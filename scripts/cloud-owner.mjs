@@ -92,7 +92,9 @@ Switches:
                                          gravity_timed_cards off|testers|all, gravity_routed_cards off|testers|all,
                                          gravity_timed_minutes 15|5|10|20|30|45|60, gravity_card_gap_minutes 5|2|3|10|15|30,
                                          gravity_active_minutes 5|2|3|10|15|30, gravity_card_daily 60|20|30|40|90|120,
-                                         gravity_routed_daily 96|24|48|72|120|144|192
+                                         gravity_routed_daily 96|24|48|72|120|144|192,
+                                         resend_daily_soft_cap 50|off|10-90 in steps of 10 (welcome and campaign emails wait for
+                                         the next UTC day once this many emails of any kind went out)
   ab [--days N]                          the sponsored formats' A/B scoreboard (default 14 days)
   ad-price [--days N]                    Pricing v3: ad income against what the ad price took off, by product (default 30 days)
 
@@ -594,13 +596,16 @@ switch (command) {
     const confirm = options.confirm === true;
     console.log(`${confirm ? "SENDING" : "Dry run (nothing is sent)"}: ${userIds.length} accounts`);
     const totals = {};
-    for (let index = 0; index < userIds.length; index += 50) {
+    let paused = null;
+    for (let index = 0; index < userIds.length && !paused; index += 50) {
       const answer = await call("lifecycle", { action: "send", campaign: "winback", userIds: userIds.slice(index, index + 50), confirm });
       if (index === 0) console.log(`Campaign ${answer.enabled ? "on" : "off"} · sender ${answer.sender}`);
       for (const recipient of answer.recipients) console.log(`  ${recipient.userId}  ${recipient.result}${recipient.reason ? ` (${recipient.reason})` : ""}`);
       for (const [key, value] of Object.entries(answer.summary)) totals[key] = (totals[key] ?? 0) + value;
+      paused = answer.paused ?? null;
     }
     console.table(Object.entries(totals).map(([outcome, accounts]) => ({ outcome, accounts })));
+    if (paused) endUnfinished(`Stopped before the end of the list (${paused}). Run the same command again after midnight UTC; nobody gets it twice.`);
     break;
   }
   case "launch-live": {

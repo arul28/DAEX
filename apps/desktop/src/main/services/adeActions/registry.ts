@@ -6289,102 +6289,57 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       ? {
           tellAgent: async (chatSessionId: string, text: string) => {
             const holder = await chatHolding(chatSessionId);
-            if (holder && typeof holder.chat.messageSession === "function") {
-              await holder.chat.messageSession({
-                sessionId: chatSessionId,
-                kind: "wake",
-                text,
-                metadata: { hostContinuation: { reason: "card_answer" } },
-              });
-            }
+            if (typeof holder?.chat.messageSession !== "function") throw new Error("DAEX can't reach this chat now.");
+            // The person's own answer: a Scout's chain of wakes never counts or refuses it.
+            await holder.chat.messageSession({
+              sessionId: chatSessionId,
+              kind: "wake",
+              text,
+              metadata: { hostContinuation: { reason: "card_answer" } },
+            }, { wakeChain: "person" });
           },
         }
       : {}),
     ...(typeof local?.chat.queueAgentNote === "function" || cloudCardChatLocator
       ? {
-          noteForNextTurn: (chatSessionId: string, note: string) => {
-            void chatHolding(chatSessionId)
-              .then((holder) => holder?.chat.queueAgentNote?.({ sessionId: chatSessionId, note }))
-              .catch((error: unknown) => runtime.logger.warn("cloud.approval_note_failed", { error: getErrorMessage(error) }));
+          noteForNextTurn: async (chatSessionId: string, note: string) => {
+            const holder = await chatHolding(chatSessionId);
+            if (typeof holder?.chat.queueAgentNote !== "function") throw new Error("DAEX can't reach this chat now.");
+            holder.chat.queueAgentNote({ sessionId: chatSessionId, note });
           },
         }
       : {}),
-    chatResumedSince: async (chatSessionId: string, requestId: string, askedAt: string | null) => {
+    chatResumedSince: async (chatSessionId: string, askedAt: string | null) => {
       const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
-      // This computer runs since before the agent asked, so it did not restart for the change: that was one of another
-      // computer, and a message they wrote here meanwhile tells the agent nothing about its end. Nor is it known for a
-      // card with no time: hearing it twice is better than never.
+      // Running since before the agent asked: not restarted for the change yet. Nor is it known for a card with no
+      // time: the agent hears it twice rather than never.
       if (!(Date.parse(askedAt ?? "") < hostBootMs)) return false;
       const holder = await chatHolding(chatSessionId);
       if (!holder || typeof holder.chat.getChatEventHistory !== "function") return false;
-      // Host-local clock & transcript sequence only (zero cross-machine clock skew):
-      // check for any non-host human `user_message` written AFTER both the size-request
-      // card and this host process's boot time (after a resize/move reboot). Do NOT
-      // short-circuit on `summary.status === "active"` / `turnAcceptedAt`, because host
-      // auto-resume after a reboot can mark the chat active without a human message.
-      // If a long active turn pushed the triggering `user_message` past the 250-event
-      // tail while still within this boot window, page backward via `getChatEventHistoryPage`
-      // until we reach the card, a human `user_message`, or pre-boot timestamps.
-      const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 }).catch((error: unknown) => {
-        runtime.logger.warn("cloud.tier_request_resume_check_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
-        return null;
-      });
-      const initialEvents = history?.events ?? [];
-      if (!initialEvents.length) return false;
-      const targetCardId = cloudTierRequestCardId(requestId);
-      type ChatEventList = typeof initialEvents;
-      const chunks: ChatEventList[] = [initialEvents];
-      const findCard = (list: ChatEventList): boolean =>
-        list.some((entry) => entry.event.type === "ade_card" && entry.event.cardId === targetCardId);
-      const oldestTimestampOf = (list: ChatEventList): number => {
-        for (const entry of list) {
-          const ts = Date.parse(entry.timestamp);
-          if (Number.isFinite(ts)) return ts;
-        }
-        return Number.NEGATIVE_INFINITY;
+      // Only what the person wrote counts, never a running or finished turn: the chat goes on by itself after a
+      // restart. This computer's clock and transcript alone, back to its start, over a bounded number of pages.
+      type ChatEvents = Awaited<ReturnType<typeof holder.chat.getChatEventHistory>>["events"];
+      const wroteSinceBoot = (events: ChatEvents): boolean => events.some(({ event, timestamp }) =>
+        Date.parse(timestamp) >= hostBootMs && event.type === "user_message"
+        && isNewWritingOfPerson(event.metadata) && !isDroppedSteerDeliveryState(event.deliveryState));
+      const reachesBoot = (events: ChatEvents): boolean => {
+        const oldest = events.map((entry) => Date.parse(entry.timestamp)).find(Number.isFinite);
+        return oldest === undefined || oldest < hostBootMs;
       };
-      if (
-        !findCard(initialEvents)
-        && oldestTimestampOf(initialEvents) >= hostBootMs
-        && history?.hasOlderHistory === true
-        && typeof history.tailStartOffset === "number"
-        && history.tailStartOffset > 0
-        && typeof holder.chat.getChatEventHistoryPage === "function"
-      ) {
-        let cursor: number | null = history.tailStartOffset;
-        for (let pageIndex = 0; pageIndex < 16 && cursor != null && cursor > 0; pageIndex += 1) {
-          const page: Awaited<ReturnType<typeof holder.chat.getChatEventHistoryPage>> | null = await holder.chat
-            .getChatEventHistoryPage(chatSessionId, { beforeOffset: cursor })
-            .catch((error: unknown) => {
-              runtime.logger.warn("cloud.tier_request_resume_page_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
-              return null;
-            });
-          const pageEvents = page?.events ?? [];
-          if (!pageEvents.length) break;
-          chunks.unshift(pageEvents);
-          if (
-            findCard(pageEvents)
-            || oldestTimestampOf(pageEvents) < hostBootMs
-            || !page?.hasMore
-            || page.startOffset >= cursor
-          ) {
-            break;
-          }
-          cursor = page.startOffset;
+      try {
+        const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 });
+        if (wroteSinceBoot(history.events)) return true;
+        let cursor = history.hasOlderHistory === true && !reachesBoot(history.events) ? history.tailStartOffset ?? 0 : 0;
+        for (let page = 0; page < 16 && cursor > 0 && typeof holder.chat.getChatEventHistoryPage === "function"; page += 1) {
+          const older = await holder.chat.getChatEventHistoryPage(chatSessionId, { beforeOffset: cursor });
+          if (wroteSinceBoot(older.events)) return true;
+          if (!older.hasMore || older.startOffset >= cursor || reachesBoot(older.events)) return false;
+          cursor = older.startOffset;
         }
+      } catch (error) {
+        runtime.logger.warn("cloud.tier_request_resume_check_failed", { chatSessionId, error: getErrorMessage(error) });
       }
-      const events = chunks.length === 1 ? initialEvents : chunks.flat();
-      const cardShown = findCard(events);
-      return events.some((entry) => {
-        const ts = Date.parse(entry.timestamp);
-        if (!Number.isFinite(ts) || ts < hostBootMs) return false;
-        if (entry.event.type === "user_message") {
-          return isNewWritingOfPerson(entry.event.metadata) && !isDroppedSteerDeliveryState(entry.event.deliveryState);
-        }
-        // If even after bounded paging the card scrolled off and a turn completed
-        // after this container booted without a hostContinuation marker, treat as resumed.
-        return !cardShown && entry.event.type === "done";
-      });
+      return false;
     },
     notice: (chatSessionId, message) => {
       void chatHolding(chatSessionId)
@@ -7200,7 +7155,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
                     kind: "wake",
                     text,
                     metadata: { hostContinuation: { reason: "card_answer" } },
-                  });
+                  }, { wakeChain: "person" });
                 }
               : undefined),
           // A remembered choice used without a card leaves a one-line receipt in its chat.

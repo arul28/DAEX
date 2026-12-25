@@ -15,17 +15,12 @@ import { presentChatFailure } from "../../../shared/chatErrorPresentation";
 import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import { cursorWebToolSourceRefs } from "./chatSourceAdapters";
 import { appendLiveShellOutput, liveShellOutputChunks, type LiveShellOutput } from "./liveShellOutput";
+import { readRecord } from "../../../shared/guards";
 
 export const CURSOR_SDK_WORKING_ACTIVITY_DETAIL = "Preparing response";
 const CURSOR_WORKING_ACTIVITY_DETAIL = CURSOR_SDK_WORKING_ACTIVITY_DETAIL;
 
 type SdkMessageRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
 
 function readString(value: unknown): string | null {
   const text = typeof value === "string" ? value : "";
@@ -35,7 +30,7 @@ function readString(value: unknown): string | null {
 function summarizeUnknown(value: unknown): string | null {
   const direct = readString(value);
   if (direct) return direct;
-  const record = asRecord(value);
+  const record = readRecord(value);
   if (record) {
     const nested =
       readString(record.message)
@@ -56,8 +51,8 @@ function readStatusDetail(record: SdkMessageRecord): string | null {
     record.error,
     record.reason,
     record.description,
-    asRecord(record.data)?.message,
-    asRecord(record.data)?.error,
+    readRecord(record.data)?.message,
+    readRecord(record.data)?.error,
   ]) {
     const text = summarizeUnknown(value)?.trim();
     if (text) return text;
@@ -107,12 +102,12 @@ function summarizeResult(result: unknown): string {
 }
 
 function extractCommand(args: unknown): string | null {
-  const record = asRecord(args);
+  const record = readRecord(args);
   return readString(record?.command) ?? readString(record?.cmd) ?? readString(record?.shellCommand);
 }
 
 function extractCwd(args: unknown, fallback: string): string {
-  const record = asRecord(args);
+  const record = readRecord(args);
   return readString(record?.cwd) ?? readString(record?.workingDirectory) ?? fallback;
 }
 
@@ -123,7 +118,7 @@ function extractCwd(args: unknown, fallback: string): string {
  * reads a denied command or a missing file as a success.
  */
 function cursorToolResultFailed(status: string, result: unknown): boolean {
-  return status === "error" || readString(asRecord(result)?.status)?.toLowerCase() === "error";
+  return status === "error" || readString(readRecord(result)?.status)?.toLowerCase() === "error";
 }
 
 /**
@@ -133,7 +128,7 @@ function cursorToolResultFailed(status: string, result: unknown): boolean {
  * keep their structured result.
  */
 function cursorReadableToolResult(lowerTool: string, result: unknown): unknown {
-  const value = asRecord(asRecord(result)?.value);
+  const value = readRecord(readRecord(result)?.value);
   if (!value) return result;
   if (lowerTool === "read" && typeof value.content === "string") return value.content;
   if (lowerTool === "edit" && typeof value.diffString === "string") return value.diffString;
@@ -142,9 +137,9 @@ function cursorReadableToolResult(lowerTool: string, result: unknown): unknown {
 
 /** The message of a failed tool result, without Cursor's note to the model. */
 function cursorToolErrorMessage(result: unknown): string | null {
-  const record = asRecord(result);
+  const record = readRecord(result);
   const error = record?.error;
-  const message = typeof error === "string" ? error : readString(asRecord(error)?.message);
+  const message = typeof error === "string" ? error : readString(readRecord(error)?.message);
   const visible = message?.split(/\n\s*\nAgent note:/)[0]?.trim();
   return visible || null;
 }
@@ -167,8 +162,8 @@ function cursorShellOutcome(status: string, result: unknown): {
   durationMs: number | null;
   failed: boolean;
 } {
-  const record = asRecord(result);
-  const value = asRecord(record?.value) ?? record;
+  const record = readRecord(result);
+  const value = readRecord(record?.value) ?? record;
   if (cursorToolResultFailed(status, result)) {
     return {
       output: cursorToolErrorMessage(result) ?? (typeof result === "string" ? result : ""),
@@ -230,12 +225,12 @@ const CURSOR_TODO_STATUS: Readonly<Record<string, Omit<CursorTodoItem, "text">>>
  * the row: an unrecognised status must never remove a step the model planned.
  */
 function cursorTodoItems(args: unknown, result: unknown): CursorTodoItem[] {
-  const resultValue = asRecord(asRecord(result)?.value);
-  const source = Array.isArray(resultValue?.todos) ? resultValue.todos : asRecord(args)?.todos;
+  const resultValue = readRecord(readRecord(result)?.value);
+  const source = Array.isArray(resultValue?.todos) ? resultValue.todos : readRecord(args)?.todos;
   if (!Array.isArray(source)) return [];
   const items: CursorTodoItem[] = [];
   for (const entry of source) {
-    const record = asRecord(entry);
+    const record = readRecord(entry);
     const text = readString(record?.content) ?? readString(record?.text);
     if (!text) continue;
     // `Object.hasOwn`, not a bare index: `status` is model-controlled, and
@@ -252,7 +247,7 @@ function cursorMcpSource(args: unknown): {
   source: NonNullable<Extract<AgentChatEvent, { type: "tool_call" }>["mcp"]>;
   args: unknown;
 } | null {
-  const record = asRecord(args);
+  const record = readRecord(args);
   const server = readString(record?.providerIdentifier);
   const tool = readString(record?.toolName);
   if (!server && !tool) return null;
@@ -263,26 +258,26 @@ function cursorMcpSource(args: unknown): {
 }
 
 function cursorMcpResultFailed(result: unknown): boolean {
-  const record = asRecord(result);
+  const record = readRecord(result);
   if (readString(record?.status)?.toLowerCase() === "error") return true;
-  const value = asRecord(record?.value);
+  const value = readRecord(record?.value);
   return value?.isError === true;
 }
 
 function cursorGeneratedImagePath(result: unknown): string | null {
-  const record = asRecord(result);
-  return readString(asRecord(record?.value)?.filePath)
+  const record = readRecord(result);
+  return readString(readRecord(record?.value)?.filePath)
     ?? readString(record?.filePath)
     ?? null;
 }
 
 function extractTextContent(message: unknown): string[] {
-  const record = asRecord(message);
-  const content = asRecord(record?.message)?.content;
+  const record = readRecord(message);
+  const content = readRecord(record?.message)?.content;
   if (!Array.isArray(content)) return [];
   const out: string[] = [];
   for (const block of content) {
-    const blockRecord = asRecord(block);
+    const blockRecord = readRecord(block);
     if (blockRecord?.type === "text") {
       const text = readString(blockRecord.text);
       if (text) out.push(text);
@@ -493,7 +488,7 @@ export function mapCursorSdkMessageToChatEvents(
   message: unknown,
   meta: CursorSdkEventMapperMeta,
 ): AgentChatEvent[] {
-  const record = asRecord(message) as SdkMessageRecord | null;
+  const record = readRecord(message) as SdkMessageRecord | null;
   if (!record) return [];
   const type = readString(record.type);
   const turnId = meta.turnId;
@@ -603,9 +598,9 @@ export function mapCursorSdkMessageToChatEvents(
         ];
       }
       if (lowerTool === "generateimage" || lowerTool === "generate_image") {
-        const input = asRecord(args);
+        const input = readRecord(args);
         const prompt = readString(input?.description) ?? "Generated image";
-        const failed = status === "error" || readString(asRecord(result)?.status)?.toLowerCase() === "error";
+        const failed = status === "error" || readString(readRecord(result)?.status)?.toLowerCase() === "error";
         const savedPath = cursorGeneratedImagePath(result);
         return [tagRuntime({
           type: "codex_image_generation" as const,
@@ -617,10 +612,10 @@ export function mapCursorSdkMessageToChatEvents(
         }, runtime)];
       }
       if (lowerTool === "task") {
-        const taskArgs = asRecord(args);
-        const taskResult = asRecord(result);
-        const taskValue = asRecord(taskResult?.value);
-        const subagentType = asRecord(taskArgs?.subagentType);
+        const taskArgs = readRecord(args);
+        const taskResult = readRecord(result);
+        const taskValue = readRecord(taskResult?.value);
+        const subagentType = readRecord(taskArgs?.subagentType);
         const description = readString(taskArgs?.description) ?? "Cursor subagent";
         const agentType = readString(subagentType?.name) ?? readString(subagentType?.kind);
         const model = readString(taskArgs?.model);
@@ -717,7 +712,7 @@ export function mapCursorSdkMessageToChatEvents(
       const openedAsTool = shellTool && running.get(callId)?.command === "";
       const opened = shellTool && !openedAsTool ? running.get(callId) : undefined;
       const command = shellTool && !openedAsTool
-        ? extractCommand(args) ?? opened?.command ?? extractCommand(asRecord(asRecord(result)?.error))
+        ? extractCommand(args) ?? opened?.command ?? extractCommand(readRecord(readRecord(result)?.error))
         : null;
       if (shellTool && status !== "running") {
         if (openedAsTool) running.delete(callId);
@@ -726,7 +721,7 @@ export function mapCursorSdkMessageToChatEvents(
       }
       if (command) {
         const outcome = status === "running" ? null : cursorShellOutcome(status, result);
-        const cwd = asRecord(args) ? extractCwd(args, opened?.cwd ?? meta.cwd) : opened?.cwd ?? meta.cwd;
+        const cwd = readRecord(args) ? extractCwd(args, opened?.cwd ?? meta.cwd) : opened?.cwd ?? meta.cwd;
         if (!outcome) {
           openRunningShellCall(running, callId, { ...opened, command, cwd });
         } else {
@@ -805,8 +800,8 @@ export function mapCursorSdkMessageToChatEvents(
           return [];
         }
         const runId = meta.runId ?? readString(record.run_id) ?? "";
-        const gitBranch = readString(record.gitBranch ?? asRecord(record.git)?.branch);
-        const prUrl = readString(record.prUrl ?? asRecord(record.git)?.prUrl);
+        const gitBranch = readString(record.gitBranch ?? readRecord(record.git)?.branch);
+        const prUrl = readString(record.prUrl ?? readRecord(record.git)?.prUrl);
         const cloudEvent: Extract<AgentChatEvent, { type: "cloud_status" }> = {
           type: "cloud_status",
           turnId,
@@ -844,7 +839,7 @@ export function mapCursorSdkMessageToChatEvents(
         // The streamed ERROR status often carries no reason; the worker injects
         // the run result/store detail after the run settles.
         const errorCode = readString(record.adeErrorCode);
-        const errorDetail = asRecord(record.adeErrorDetail);
+        const errorDetail = readRecord(record.adeErrorDetail);
         const detailMessage = readString(errorDetail?.message);
         const detailCode = readString(errorDetail?.code);
         const detailName = readString(errorDetail?.name);
@@ -971,14 +966,14 @@ export function mapCursorSdkRunResultToDoneEvent(
   result: unknown,
   meta: CursorSdkRunResultMeta,
 ): Extract<AgentChatEvent, { type: "done" }> {
-  const record = asRecord(result);
+  const record = readRecord(result);
   const status = readString(record?.status);
   const doneStatus =
     status === "cancelled" ? "interrupted"
       : status === "error" ? "failed"
       : "completed";
   // `RunResult.usage` is the SDK's sum over every turn-ended report in the run.
-  const counts = readCursorUsageCounts(asRecord(record?.usage));
+  const counts = readCursorUsageCounts(readRecord(record?.usage));
   const usage = {
     ...(counts.inputTokens != null ? { inputTokens: counts.inputTokens } : {}),
     ...(counts.outputTokens != null ? { outputTokens: counts.outputTokens } : {}),
@@ -986,7 +981,7 @@ export function mapCursorSdkRunResultToDoneEvent(
     ...(counts.cacheWriteTokens != null ? { cacheCreationTokens: counts.cacheWriteTokens } : {}),
     ...(counts.reasoningTokens != null ? { reasoningTokens: counts.reasoningTokens } : {}),
   };
-  const telemetry = asRecord(record?.[CURSOR_SDK_TURN_TELEMETRY_KEY]);
+  const telemetry = readRecord(record?.[CURSOR_SDK_TURN_TELEMETRY_KEY]);
   const email = readString(telemetry?.accountEmail);
   const servedModel = readString(telemetry?.servedModel);
   return {
@@ -1014,8 +1009,8 @@ export function mapTurnEndedTokensToEvent(
   update: unknown,
   meta: CursorSdkTurnEndedTokensMeta,
 ): Extract<AgentChatEvent, { type: "tokens" }> | null {
-  const record = asRecord(update);
-  const usage = asRecord(record?.usage) ?? record;
+  const record = readRecord(update);
+  const usage = readRecord(record?.usage) ?? record;
   if (!usage) return null;
   const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens } = readCursorUsageCounts(usage);
   if (inputTokens == null && outputTokens == null && cacheReadTokens == null && cacheWriteTokens == null) {

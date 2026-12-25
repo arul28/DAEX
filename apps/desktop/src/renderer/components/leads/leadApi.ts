@@ -8,6 +8,7 @@ import {
 } from "../../../shared/lead";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
+import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
   LaneSummary,
@@ -446,7 +447,7 @@ export type LeadCrewSummary = {
   hasFailed: boolean;
   /** At rest with nothing left to do. */
   isDone: boolean;
-  /** Snoozed, or only watching a pull request or a monitor. */
+  /** Snoozed, parked on a scheduled wake, or only watching a pull request or a monitor. */
   isWaiting: boolean;
 };
 
@@ -492,7 +493,8 @@ export function summarizeLeadCrew(
     || phase === "needs_you"
     || Boolean(leadInput && sessionNeedsYou(leadInput));
   const hasFailed = anyFailed && !needsYou && !atWork;
-  const isWaiting = lead != null && !isLeadRunning && (watching || isSessionSnoozed(lead, nowMs));
+  const isWaiting = lead != null && !isLeadRunning
+    && (watching || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
   return {
     isLeadRunning,
     activeCrewCount,

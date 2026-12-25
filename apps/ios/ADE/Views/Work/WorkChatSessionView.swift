@@ -1557,6 +1557,10 @@ struct WorkChatSessionView: View, Equatable {
   /// Set on a Lead's chat only. Its live status sits above the composer
   /// (`leadWorkingFooter`) instead of in the thread.
   var leadConfig: SessionLeadConfig? = nil
+  /// The Lead's own status line, for its footer.
+  var leadStatusNote: String? = nil
+  /// Opens a Lead's child chat, or Chat Info on it when the phone can't route to it.
+  var onOpenLeadThread: ((WorkSubagentSnapshot) -> Void)? = nil
   /// Set when this chat runs enough threads to be offered to become a Lead.
   var leadPromotion: WorkLeadPromotionOffer? = nil
   var onMakeLead: (@MainActor () async -> Void)? = nil
@@ -2039,6 +2043,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.workToolsEnabled == rhs.workToolsEnabled,
           lhs.ctoLive === rhs.ctoLive,
           lhs.leadConfig == rhs.leadConfig,
+          lhs.leadStatusNote == rhs.leadStatusNote,
           lhs.leadPromotion == rhs.leadPromotion,
           lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
           lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
@@ -3646,27 +3651,39 @@ struct WorkChatSessionView: View, Equatable {
     return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput }
   }
 
-  /// One quiet line above the composer while the Lead or its crew works.
+  /// A child chat of the Lead that waits for the person.
+  private var leadWaitingThread: WorkSubagentSnapshot? {
+    subagentSnapshots.first { $0.needsInput && workChatInfoChildSessionId($0) != nil }
+  }
+
+  /// One quiet line above the composer while the Lead or its crew works. Not
+  /// over an open card: that already says what is needed.
   @ViewBuilder
   private var leadWorkingFooter: some View {
-    if let leadConfig {
-      let crew = leadActiveCrew
-      if let status = workLeadStatusLine(
+    if let leadConfig, !pendingInputs.contains(where: \.blocksComposer) {
+      let waiting = leadWaitingThread
+      if let status = waiting.map({ ctoClipWords(workSubagentMeaningfulName($0), max: 42) }) ?? workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
-        activity: frame?.activityPresentation?.label,
-        crewNames: crew.map(workSubagentMeaningfulName)
+        step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
+        statusNote: leadStatusNote,
+        crew: leadActiveCrew
       ) {
         WorkLeadWorkingFooter(
           lead: leadConfig,
           seed: session.id,
           status: status,
-          onOpen: isStreamingTurn && turnToolActivity.active != nil
-            ? { toolActivitySheet = .active }
-            : onOpenChatInfo
+          needsYou: waiting != nil,
+          onOpen: leadFooterAction(waiting: waiting)
         )
         .transition(.opacity)
       }
     }
+  }
+
+  private func leadFooterAction(waiting: WorkSubagentSnapshot?) -> (() -> Void)? {
+    if let waiting { return { onOpenLeadThread?(waiting) } }
+    if isStreamingTurn, turnToolActivity.active != nil { return { toolActivitySheet = .active } }
+    return onOpenChatInfo
   }
 
   /// No turn runs yet, but a message DAEX Cloud holds is on its way (the
@@ -5363,6 +5380,7 @@ func workSubagentSnapshotsRenderSignature(_ snapshots: [WorkSubagentSnapshot]) -
     hasher.combine(snapshot.resultLanded)
     hasher.combine(snapshot.lastActivity)
     hasher.combine(snapshot.needsInput)
+    hasher.combine(snapshot.childStatusNote)
   }
   return hasher.finalize()
 }

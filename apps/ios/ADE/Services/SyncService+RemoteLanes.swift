@@ -203,6 +203,16 @@ struct SyncCopyLaneIds {
   /// By machine: the plain ids more than one of its copies has.
   let shared: [String: Set<String>]
 
+  /// `laneId`, a namespaced lane of `repo`, as an id that leads back to `repo`:
+  /// with the checkout in it when another copy there has a lane with this id.
+  func laneId(_ laneId: String, in repo: WorkRemoteMachineRepo) -> String {
+    guard let shared = shared[repo.machineKey], !shared.isEmpty,
+          let remote = workParseRemoteLaneId(laneId), shared.contains(remote.laneId) else { return laneId }
+    return workRemoteLaneId(machineKey: remote.machineKey, laneId: remote.laneId, checkoutProjectId: repo.projectId)
+  }
+}
+
+extension SyncCopyLaneIds {
   /// From the plain lane ids each copy has, by machine.
   init(ofCopies copies: [String: [Set<String>]]) {
     shared = copies.mapValues { copies in
@@ -214,14 +224,6 @@ struct SyncCopyLaneIds {
       }
       return shared
     }
-  }
-
-  /// `laneId`, a namespaced lane of `repo`, as an id that leads back to `repo`:
-  /// with the checkout in it when another copy there has a lane with this id.
-  func laneId(_ laneId: String, in repo: WorkRemoteMachineRepo) -> String {
-    guard let shared = shared[repo.machineKey], !shared.isEmpty,
-          let remote = workParseRemoteLaneId(laneId), shared.contains(remote.laneId) else { return laneId }
-    return workRemoteLaneId(machineKey: remote.machineKey, laneId: remote.laneId, checkoutProjectId: repo.projectId)
   }
 }
 
@@ -780,9 +782,9 @@ extension SyncService {
   /// Every lane the open project is known to have, archived ones too.
   func openProjectLaneIds() -> Set<String> {
     let open = activeProject.flatMap { rosterProject(for: $0) }
-    return Set(open?.lanes.map(\.id) ?? [])
-      .union(open?.chats.map(\.laneId) ?? [])
-      .union(localLaneIds())
+    let listed = Set(open?.lanes.map(\.id) ?? []).union(open?.chats.map(\.laneId) ?? [])
+    // The account's list of a repository opens no copy of it.
+    return isAccountProjectScope ? listed : listed.union(localLaneIds())
   }
 
   /// The plain ids of the lanes a copy other than `projectId` has on the same
@@ -838,20 +840,6 @@ extension SyncService {
   /// `copyLaneIds` once instead.
   func laneId(_ laneId: String, inCheckout repo: WorkRemoteMachineRepo) -> String {
     copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey)).laneId(laneId, in: repo)
-  }
-
-  /// Lane rows just read from `repo`: each says its copy, and its id leads back
-  /// to `repo`.
-  func laneSnapshots(_ snapshots: [LaneListSnapshot], in repo: WorkRemoteMachineRepo) -> [LaneListSnapshot] {
-    let ids = copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey)) { copy in
-      copy.id == repo.id ? snapshots.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId } : []
-    }
-    return snapshots.map { snapshot in
-      var next = snapshot
-      next.lane.id = ids.laneId(snapshot.lane.id, in: repo)
-      next.checkoutProjectId = repo.projectId
-      return next
-    }
   }
 
   /// The open lanes among `lanes`, read from `repo`, for a picker: each id leads

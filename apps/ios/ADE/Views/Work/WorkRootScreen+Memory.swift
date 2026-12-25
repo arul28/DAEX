@@ -291,7 +291,7 @@ struct WorkListChoices: Equatable {
   let machines: String
   let organization: String
   let foldBusyLanes: Bool
-  let pinnedLanes: String
+  let pinnedLanes: LanePins
   let archived: String
 }
 

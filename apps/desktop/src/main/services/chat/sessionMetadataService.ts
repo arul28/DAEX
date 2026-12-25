@@ -38,6 +38,7 @@ export type SessionMetadataManagedSession = {
   deleted: boolean;
   sessionMetadataGenerationVersion: number;
   sessionMetadataTitleRevision: number;
+  leadAskRevision?: number;
 };
 
 export type SessionMetadataSessionRow = {
@@ -144,6 +145,7 @@ export function createSessionMetadataRegenerator<ManagedSession extends SessionM
       titleRevision: managed.sessionMetadataTitleRevision,
       laneName: initialLane?.name ?? initialRow.laneName,
       statusLine: initialRow.statusNote ?? null,
+      leadAskRevision: managed.leadAskRevision,
     };
     const applied: AgentChatSessionMetadataField[] = [];
     const skipped: AgentChatSessionMetadataField[] = [];
@@ -358,7 +360,10 @@ export function createSessionMetadataRegenerator<ManagedSession extends SessionM
 
       if (fields.includes("statusLine")) {
         const current = dependencies.getSession(sessionId);
-        if (metadata.statusLine && current?.statusNote === snapshot.statusLine) {
+        if (
+          metadata.statusLine && current?.statusNote === snapshot.statusLine
+          && managed.leadAskRevision === snapshot.leadAskRevision
+        ) {
           if (dependencies.setStatusNote(sessionId, metadata.statusLine)) applied.push("statusLine");
           else skipped.push("statusLine");
         } else {

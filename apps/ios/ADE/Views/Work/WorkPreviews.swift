@@ -4529,6 +4529,8 @@ struct WorkChatInfoPreviewHost: View {
 /// chat chip and a message its side chat sent it, and (for `side-chat`) the
 /// side-chat panel slid up over it with a sent and a still-sending block.
 private struct WorkSideChatPreviewHost: View {
+  /// The seeded borrowed computer arrives after the first draw (`CloudBorrowedPreviewSeed`).
+  @ObservedObject var sync = SyncMenuSafePublisher.shared
   @State var panelPresented: Bool
   var panelState: WorkSideChatPanelState = .open(sideSessionId: "preview-side-chat", created: nil)
 
@@ -4550,7 +4552,7 @@ private struct WorkSideChatPreviewHost: View {
         crossProjectContext: nil,
         lanes: [WorkPreviewData.lane],
         isLive: true,
-        borrowedComputers: { SyncMenuSafePublisher.shared.service.cloudBorrowedInstances(deletingChats: ["preview-side-chat"]) },
+        borrowedComputers: { sync.service.cloudBorrowedInstances(deletingChats: ["preview-side-chat"]) },
         onEnd: {},
         onChoose: { _ in },
         onCancelChoice: {},

@@ -130,6 +130,7 @@ import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
 import { cloudLaneOfMainCheckout } from "../adeCloud/cloudComputerRules";
 import { BRAND } from "../../../shared/brand";
+import { cloudSizeFieldsOf } from "../../../shared/cloudTiers";
 import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
@@ -4861,7 +4862,7 @@ export function createAutomationService({
       prompt: args.chat?.message.text ?? "",
       laneConfig,
       ...(args.chat ? { chat: args.chat, provider: args.chat.create.provider, ...(args.chat.create.modelId ? { modelId: args.chat.create.modelId } : {}) } : {}),
-      cloud: { sizeId: target.sizeId ?? null } as ChatLaunchArgs["cloud"],
+      cloud: { sizeId: null, ...cloudSizeFieldsOf(target) } as ChatLaunchArgs["cloud"],
     };
     const cloudApproval = args.rule.savedBy === "agent"
       ? { by: "agent" as const, chatSessionId: null }
@@ -6902,7 +6903,8 @@ export function createAutomationService({
           name: rule.name,
           project: { origin: originUrl },
           triggers,
-          sizeId: cloud?.sizeId ?? "small",
+          sizeId: "small",
+          ...cloudSizeFieldsOf(cloud),
           chat: {
             provider: resolvedChat.provider,
             modelId: resolved.modelId,

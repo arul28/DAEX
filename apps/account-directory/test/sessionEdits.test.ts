@@ -12,13 +12,14 @@ const DAY_MS = 24 * 60 * 60_000;
 
 function memoryBucket() {
   const store = new Map<string, Uint8Array>();
+  const notes = new Map<string, unknown>();
   const bucket = {
-    async put(key: string, value: Uint8Array) { store.set(key, new Uint8Array(value)); },
+    async put(key: string, value: Uint8Array, options?: { customMetadata?: unknown }) { store.set(key, new Uint8Array(value)); notes.set(key, options?.customMetadata); },
     async get(key: string) {
       const bytes = store.get(key);
       return bytes ? { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) } : null;
     },
-    async head(key: string) { return store.has(key) ? { size: store.get(key)!.byteLength } : null; },
+    async head(key: string) { return store.has(key) ? { size: store.get(key)!.byteLength, customMetadata: notes.get(key) } : null; },
     async delete(keys: string | string[]) { for (const key of [keys].flat()) store.delete(key); },
     async list({ prefix = "" }: { prefix?: string } = {}) {
       return { objects: [...store.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
@@ -133,8 +134,12 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await box.pending()).toEqual([]);
     expect(await box.ids()).toEqual(["peer", "stray"]);
     expect([...box.r2.store.keys()].some((key) => /\/(main|child|grandchild)~/.test(key))).toBe(false);
-    // This computer deleted it, so an undo stays too late.
+    // This computer deleted it, so an undo stays too late: also for a subagent that took its delete to another computer, and with another change of the chat waiting.
+    box.exec("delete from cloud_session_edits");
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, undo_with, updated_at) values ('user-1', 'mk-2', 'peer', ?, 'main', ?)", NOW, NOW);
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-1', 'main', 1, ?)", NOW);
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
+    expect(await box.ids()).toEqual(["stray"]);
   });
 
   it("leaves a subagent of another project its own delete, which that project does when it next opens", async () => {
@@ -209,9 +214,20 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const edits = new URL("https://dir.test/cloud/chats/mk-2/edits");
     const waiting = await routeSessionEdits(new Request(edits, { headers: { [CLOUD_INSTANCE_HEADER]: "inst2" } }), edits.pathname, resized.env, "user-1", NOW + 1000, undefined, async () => {});
     expect(await waiting!.json()).toMatchObject({ edits: [{ sessionId: "peer", deleted: true }] });
+
+    // It changed its size again and went. A chat that worked there after that did not go on, whatever its older copy says.
+    resized.exec("insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) select 'inst3', user_id, 'mk-3', name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at from cloud_computers where instance_id = 'inst2'");
+    resized.exec("insert into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values ('inst2', 'inst3', 'user-1', ?)", NOW + 1);
+    resized.exec("update cloud_computers set deleted_at = ? where instance_id = 'inst2'", NOW + 3);
+    resized.exec("insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, last_activity_at, updated_at) select user_id, 'mk-2', chat_id, 'inst2', r2_key, ?, ? from cloud_chat_copies where chat_id = 'main'", NOW + 2, NOW + 2);
+    expect(await resized.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } })).toMatchObject({ error: { code: "computer_gone" } });
+    expect(await resized.call("POST", "", { sessionIds: ["stray"], edit: { deleted: true } })).toMatchObject({ ok: true });
+    // It says nothing of a change from the first computer itself, which the chat did go along with.
+    resized.exec("insert into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values ('inst1', 'inst3', 'user-1', ?)", NOW + 1);
+    expect(await resized.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } })).toMatchObject({ ok: true, sessionIds: ["main"] });
   });
 
-  it("hands a waiting delete to the new computer when the chat moves there, so it is not left running", async () => {
+  it.each([["main", "main"], ["child", "main"]])("hands a waiting delete to the new computer when %s moves there, deleted with %s, so it is not left running", async (moves, deleted) => {
     const box = await sleepingComputer();
     box.exec(
       `insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
@@ -219,20 +235,27 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       "inst2", "user-1", "mk-2", "New box", "container", 2, 4, 20, 1000, "running", NOW, NOW,
     );
     // The new computer has a change of its own yet to do.
-    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-2', 'main', 1, ?)", NOW + 2000);
-    await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
-    const url = new URL("https://dir.test/cloud/chats/mk-1/main/move");
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-2', ?, 1, ?)", moves, NOW + 2000);
+    await box.call("POST", "", { sessionIds: [deleted], edit: { deleted: true } });
+    // Also one that another computer has to do too.
+    box.exec("update cloud_session_edits set handed_to = 'inst9' where machine_key = 'mk-1'");
+    const url = new URL(`https://dir.test/cloud/chats/mk-1/${moves}/move`);
     const moved = await routeSavedChats(new Request(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ toMachineKey: "mk-2", instanceId: "inst2" }),
     }), url, url.pathname, box.env, "user-1", NOW);
     expect(moved.status).toBe(200);
-    expect(await box.pending()).toEqual([]);
+    // What stays is the old one's to delete still.
+    expect((await box.pending()).map((edit) => edit.sessionId)).toEqual(moves === deleted ? [] : [deleted]);
     const edits = new URL("https://dir.test/cloud/chats/mk-2/edits");
     const response = await routeSessionEdits(new Request(edits, { headers: { [CLOUD_INSTANCE_HEADER]: "inst2" } }), edits.pathname, box.env, "user-1", NOW + 1000, undefined, async () => {});
-    expect(await response!.json()).toMatchObject({ edits: [{ sessionId: "main", deleted: true }] });
+    expect(await response!.json()).toMatchObject({ edits: [{ sessionId: moves, deleted: true }] });
     expect(await box.ids()).toEqual(["peer", "stray"]);
+    // Until a computer has read its part, an undo of the chat takes back all that went with it, on both computers.
+    box.exec("update cloud_session_edits set taken_at = null");
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: ["main"] });
+    expect(await box.ids()).toEqual(["child", "grandchild", "main", "peer", "stray"]);
   });
 
   it("shows a new title, pin, snooze and settle while asleep and hands them to the computer", async () => {
@@ -311,8 +334,14 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.save("peer", {}, 6);
     expect(await peer()).toMatchObject({ workGroup: sleepy, lead });
     expect(JSON.stringify((await box.env.DB.prepare("select * from cloud_chat_copies").all()).results)).not.toContain("private fox");
-    await box.save("peer", { lead: null }, 7);
+    // The newest part again with the same text (its answer was lost) still brings a newer row; an older part brings nothing.
+    // Null: the chat reports to nobody now; from an older computer, which doesn't say that it knows, it says nothing.
+    await box.save("peer", { lead, parentChatId: null, spawnKind: null }, 7);
+    expect(await peer()).toMatchObject({ lead, parentChatId: "main", spawnKind: "peer" });
+    await box.save("peer", { lead: null, parentChatId: null, spawnKind: null, parentKnown: true }, 7);
+    await box.save("peer", { lead, parentChatId: "main" }, 6);
     expect(await peer()).toMatchObject({ workGroup: sleepy, lead: null });
+    expect((await peer()).parentChatId ?? null).toBeNull();
 
     // Ungrouped at rest: a save from before the computer did it never brings the group back.
     await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: null } });
@@ -428,20 +457,28 @@ describe("changes to a chat whose cloud computer is not awake", () => {
        values ('inst2', 'user-1', 'mk-2', 'Other box', 'container', 2, 4, 20, 1000, 'sleeping', ?, ?)`, NOW, NOW,
     );
     box.exec("update cloud_chat_copies set machine_key = 'mk-2', instance_id = 'inst2' where chat_id in ('helper', 'aide')");
+    // And one on the person's own machine, where its lane went, with a native subagent of its own.
+    for (const parentChatId of ["main", "peer"]) await box.save(`mac-${parentChatId}`, { parentChatId, spawnKind: "subagent", laneId: "lane-mac" });
+    await box.save("mac-native", { parentChatId: "mac-main", spawnKind: "native_subagent", laneId: "lane-mac" });
+    box.exec("update cloud_chat_copies set machine_key = 'mk-mac', instance_id = null where chat_id like 'mac-%'");
+    const onMac = ["mac-main", "mac-native", "mac-peer"];
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
-    expect(await box.ids()).toEqual(["aide", "helper", "peer", "stray"]);
+    expect(await box.ids()).toEqual(["aide", "helper", ...onMac, "peer", "stray"]);
     box.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = 'inst1'", NOW + 2 * DAY_MS);
     // A computer being replaced has its key back within a day of its deletion: nothing is final before that, however old the edit.
     expect(await finishOrphanedSessionEdits(box.env, NOW + 2 * DAY_MS + 1000)).toBe(0);
     expect(await finishOrphanedSessionEdits(box.env, NOW + 4 * DAY_MS)).toBe(1);
-    expect(await box.ids()).toEqual(["aide", "helper", "peer", "stray"]);
+    expect(await box.ids()).toEqual(["aide", "helper", ...onMac, "peer", "stray"]);
 
     // Nothing could bring this one back, so a client that didn't say so is refused.
     expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true } })).toMatchObject({ error: { code: "computer_gone" } });
-    expect(await box.ids()).toEqual(["aide", "helper", "peer", "stray"]);
+    expect(await box.ids()).toEqual(["aide", "helper", ...onMac, "peer", "stray"]);
     expect(await box.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true, permanent: true } })).toMatchObject({ sessionIds: ["peer"] });
-    expect(await box.ids()).toEqual(["aide", "helper", "stray"]);
-    expect(box.r2.store.size).toBe(3);
+    expect(await box.ids()).toEqual(["aide", "helper", ...onMac, "stray"]);
+    expect(box.r2.store.size).toBe(6);
+    // Deleted itself, the one there takes what is saved with it.
+    await box.call("POST", "", { sessionIds: ["mac-main"], edit: { deleted: true, permanent: true } });
+    expect(await box.ids()).toEqual(["aide", "helper", "mac-peer", "stray"]);
   });
 
   it("lists a chat from the main checkout under the computer's one lane, for that lane's filter too", async () => {
@@ -536,5 +573,15 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const afterDeleteRes = await routeSessionCopies(new Request(listUrl), listUrl, listUrl.pathname, box.env, "user-1", NOW + 2000);
     const afterDelete = await afterDeleteRes.json() as { sessions: CloudSessionRow[] };
     expect(afterDelete.sessions.map((entry) => entry.sessionId)).not.toContain("cli-sub-1");
+
+    // Its lane goes to the person's own machine, which reads no edits: none is handed to it.
+    box.exec("insert into machines (user_id, machine_key, name, last_seen_at, created_at) values ('user-1', 'mk-mac', 'Mac', ?, ?)", NOW, NOW);
+    box.exec("update cloud_computers set deleted_at = ? where instance_id = 'inst1'", NOW);
+    box.exec("delete from cloud_session_edits");
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-1', 'cli-sub-1', 1, ?)", NOW);
+    const move = new URL("https://dir.test/cloud/sessions/mk-1/cli-sub-1/move");
+    const moved = await routeSessionCopies(new Request(move, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ toMachineKey: "mk-mac" }) }), move, move.pathname, box.env, "user-1", NOW + 3000);
+    expect([moved.status, await moved.json()]).toEqual([200, { moved: true }]);
+    expect((await box.env.DB.prepare("select machine_key from cloud_session_edits").all()).results).toEqual([{ machine_key: "mk-1" }]);
   });
 });

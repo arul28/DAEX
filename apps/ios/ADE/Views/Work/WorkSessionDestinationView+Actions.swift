@@ -2000,8 +2000,9 @@ extension WorkSessionDestinationContent {
   }
 
   /// The header's Lead avatar opens its editor, where the computer takes changes.
+  /// Nil at rest too: only the chat's own computer changes its Lead role, as in the list's menu.
   var customizeLeadAction: (() -> Void)? {
-    guard chatLead != nil else { return nil }
+    guard chatLead != nil, syncService.cloudSessionRest(sessionId) == nil else { return nil }
     let toolType = (session ?? initialSession)?.toolType
     guard syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
     return { customizeLeadTarget = leadRow }

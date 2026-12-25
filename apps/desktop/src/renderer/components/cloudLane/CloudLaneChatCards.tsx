@@ -1,17 +1,19 @@
 import { useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
 import { CaretDown, X } from "@phosphor-icons/react";
 import type { AdeCardPayload } from "../../../shared/adeCard";
-import type { CloudAccountState } from "../../../shared/adeCloud";
+import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot } from "../../../shared/cloudLaneLife";
 import {
   CLOUD_TIER_REQUEST_CARD_VARIANT,
   cloudTierRequestAnswerOfCard,
   cloudTierRequestOfCard,
+  cloudTierRequestReportOfJob,
   isCloudTierRequestClosed,
   isCloudTierRequestCurrent,
   type CloudTierRequest,
   type CloudTierRequestAnswer,
 } from "../../../shared/cloudTierRequest";
+import { cloudAllSizes, cloudTierOfMachine, type CloudSizeId } from "../../../shared/cloudTiers";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { ipcErrorMessage } from "../../lib/format";
@@ -238,15 +240,13 @@ function useTierRequestAnswer(input: {
     rememberDismissed(request.requestId);
     setError(null);
   };
-  /** The change started: the card says so for every surface; the agent hears when it ends from what runs it. False when it could not. */
-  const started = async (job: CloudLaneJobSnapshot): Promise<boolean> => {
-    if (!cloudTierRequestAnswersAvailable()) return false;
+  /** The change started: the card says so for every surface at once. A wait and the end are told by what runs the change (`cloudTierRequestReportOfJob`). */
+  const started = async (job: CloudLaneJobSnapshot): Promise<void> => {
+    if (!cloudTierRequestAnswersAvailable() || cloudTierRequestReportOfJob(job)) return;
     try {
       await send(job.timing);
-      return true;
     } catch (startError) {
       console.warn("[cloud] marking the size request answered failed", ipcErrorMessage(startError));
-      return false;
     }
   };
   /** What the change card needs so the chat hears how the change ended. */
@@ -273,13 +273,22 @@ function AnswerError({ error, onHide, onClose }: { error: string; onHide: () => 
 }
 
 /** The account (sizes, rates, credits) and the computer's disk, read only while a card still asks. */
-function useRequestFacts(request: CloudTierRequest | null, enabled: boolean): { account: CloudAccountState | null; computer: ReturnType<typeof tierChangeComputerOf> | null } {
+function useRequestFacts(request: CloudTierRequest | null, enabled: boolean): {
+  account: CloudAccountState | null;
+  computer: ReturnType<typeof tierChangeComputerOf> | null;
+  /** The size it runs at now, for a request that names none: one with no tier. */
+  computerSize: CloudSizeId | null;
+} {
   const machines = useCloudMachines(enabled);
   const account = machines.result?.state === "ok" ? machines.result.account : null;
   const box = request && machines.result?.state === "ok"
     ? machines.result.machines.find((entry) => entry.instanceId === request.instanceId) ?? null
     : null;
-  return { account, computer: box ? tierChangeComputerOf(box) : null };
+  return {
+    account,
+    computer: box ? tierChangeComputerOf(box) : null,
+    computerSize: box ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +314,7 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
     )
     : null;
   const asking = Boolean(request) && !answered && !dismissed && !job;
-  const { account, computer } = useRequestFacts(request, asking && !pinned);
+  const { account, computer, computerSize } = useRequestFacts(request, asking && !pinned);
   const answer = useTierRequestAnswer({ request, binding });
 
   if (!request) {
@@ -333,7 +342,7 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
         facts={{
           laneName: request.computerName,
           instanceId: request.instanceId,
-          fromSizeId: request.fromSizeId,
+          fromSizeId: request.fromSizeId ?? computerSize,
           toSizeId: request.toSizeId,
           reason: request.reason || null,
         }}
@@ -405,10 +414,10 @@ function PinnedTierRequest({
 }) {
   const [folded, setFolded] = useState(false);
   const [starting, setStarting] = useState(false);
-  /** The change started: no second answer until the jobs or the answered card close this one. */
+  /** The change started: no second answer; the jobs or the answered card close this one. */
   const [started, setStarted] = useState(false);
   const bodyId = `adecl-tier-pinned-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
-  const { account, computer } = useRequestFacts(request, !folded);
+  const { account, computer, computerSize } = useRequestFacts(request, !folded);
   // Closed by the dismissed store: the box above reads it again and lets this go.
   const answer = useTierRequestAnswer({ request, binding });
   return (
@@ -450,7 +459,7 @@ function PinnedTierRequest({
             facts={{
               laneName: request.computerName,
               instanceId: request.instanceId,
-              fromSizeId: request.fromSizeId,
+              fromSizeId: request.fromSizeId ?? computerSize,
               toSizeId: request.toSizeId,
               reason: request.reason || null,
             }}
@@ -461,10 +470,7 @@ function PinnedTierRequest({
             request={answer.changeRequest}
             onStarted={(job) => {
               setStarted(true);
-              // Not marked: this window's jobs close the card. If they don't have it, it takes an answer again.
-              void answer.started(job).then((marked) => {
-                if (!marked) setStarted(false);
-              });
+              void answer.started(job);
             }}
             onStartingChange={setStarting}
             notNowLabel="Keep the size"

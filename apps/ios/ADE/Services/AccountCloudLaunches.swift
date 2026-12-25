@@ -516,8 +516,9 @@ final class AccountCloudLaunchStore: ObservableObject {
     // A new Linux lane's size, as the desktop sends it: `picked` when the
     // person chose it, `default` (the server may start a bigger one when
     // this project's setup needed it before) when the phone kept its default.
-    if os != "mac", existingLane == nil, let sizeId = sizeId.flatMap({ nonEmptyTrimmed($0) }) {
-      fields["sizeId"] = .string(sizeId)
+    let size = cloudSizeFields(sizeId, in: AccountCloudStore.shared.allSizes, orNearest: true)
+    if os != "mac", existingLane == nil, !size.isEmpty {
+      fields.merge(size.mapValues(RemoteJSONValue.string)) { _, asked in asked }
       if let sizeChoice { fields["sizeChoice"] = .string(sizeChoice) }
     }
     if checkoutMode == "primary", existingLane == nil {
@@ -602,7 +603,8 @@ final class AccountCloudLaunchStore: ObservableObject {
       laneFields["color"] = .string(color)
       fields["lane"] = .object(laneFields)
     }
-    if let sizeId { fields["sizeId"] = .string(sizeId) }
+    let size = cloudSizeFields(sizeId, in: AccountCloudStore.shared.allSizes, orNearest: true)
+    fields.merge(size.mapValues(RemoteJSONValue.string)) { _, asked in asked }
     // A kept Mac lane starts on a Mac again (only while the catalog offers one).
     if os == "mac" { fields["os"] = .string("mac") }
     let body: RemoteJSONValue = .object(fields)

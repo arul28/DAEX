@@ -413,7 +413,7 @@ struct LanesTabView: View, Equatable {
       await handleRequestedLaneNavigation()
     }
     .onChange(of: searchText) { _, _ in refreshLaneListPresentation() }
-    .onChange(of: pinnedLaneIdsStorage) { _, _ in refreshLaneListPresentation() }
+    .onChange(of: pinnedLaneIds) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.laneGithubPrItems) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in refreshLaneListPresentation() }
     .onChange(of: machineFilter) { _, _ in refreshLaneListPresentation() }

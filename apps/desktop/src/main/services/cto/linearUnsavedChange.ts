@@ -70,9 +70,10 @@ export function createLinearUnsavedChange(args: {
     save,
     settle,
     current: (): Pick<UnsavedLinearChange, "credential"> | null => change,
-    /** After another change that the store took. */
+    /** After another change that the store took. The next change here replaces what that one saved. */
     forget(): void {
       change = null;
+      readStoredToken();
     },
     /** For a caller that compares the store with the account: the stored connection is not the one in use. */
     assertSaved(): void {

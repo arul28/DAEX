@@ -291,8 +291,8 @@ export function WorkToolPickMachineState({
         : `This chat's computer can't run the ${noun}`;
   // What runs it on DAEX Cloud, ahead of the pick line.
   const cloudLead = kind !== "android" ? ""
-    : onAdeCloud === "mac" ? `Use a Large ${BRAND.CLOUD_NAME} computer. `
-      : onAdeCloud === "linux" ? `It runs on a Large or X-Large ${BRAND.CLOUD_NAME} computer. `
+    : onAdeCloud === "mac" ? `Use a full ${BRAND.CLOUD_NAME} computer. `
+      : onAdeCloud === "linux" ? `It runs on a full ${BRAND.CLOUD_NAME} computer, Large or bigger. `
         : "";
   const somewhere = kind === "ios" ? "a Mac" : "a machine that can run it";
   let line: string;

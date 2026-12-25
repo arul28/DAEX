@@ -44,18 +44,16 @@ import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
-  CLOUD_SHAPES,
   cloudAlwaysAllowIsWidened,
   cloudAlwaysAllowRuleId,
   cloudCatalogOf,
   cloudHoursRate,
+  cloudInstanceType,
+  cloudKindLabel,
   cloudOutsideAgentsAllowed,
   cloudMachineKindOf,
   cloudShapeFor,
   cloudOutOfHours,
-  cloudShape,
-  cloudShapeById,
-  cloudSizeName,
   cloudUnattendedHoursBlock,
   describeCloudAlwaysAllowRule,
   findMatchingCloudAlwaysAllow,
@@ -101,10 +99,11 @@ import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
-import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { isAdeCloudMac } from "./cloudComputerRules";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE_STEPS } from "../../../../../account-directory/src/cloud/contract";
@@ -218,15 +217,16 @@ export type CloudChatApprovals = {
   /**
    * A note the chat's agent reads once ahead of its next turn, with no turn
    * of its own (the restart-note channel). Plain text: the chat service adds
-   * the "ADE note:" prefix. Unset where the chat service can't.
+   * the "ADE note:" prefix. Fails when the chat didn't take it. Unset where
+   * the chat service can't.
    */
-  noteForNextTurn?: (chatSessionId: string, note: string) => void;
+  noteForNextTurn?: (chatSessionId: string, note: string) => Promise<void>;
   /**
-   * True when the chat already has an active/accepted turn or received a non-host
-   * user message after the size-request card / host restart (anchored strictly on
-   * host-local transcript state, immune to desktop/cloud clock skew).
+   * For a size change of the computer this chat runs on: true when that
+   * computer restarted since `askedAt` and the person wrote in the chat after
+   * it (by this computer's own clock and transcript).
    */
-  chatResumedSince?: (chatSessionId: string, requestId: string, askedAt: string | null) => Promise<boolean>;
+  chatResumedSince?: (chatSessionId: string, askedAt: string | null) => Promise<boolean>;
 };
 
 export type CloudAgentActionDeps = {
@@ -313,12 +313,12 @@ const CLOUD_LANE_PERSON_PLACE =
  * (`CLOUD_AUTO_SIZE_STEPS`), with the catalog's rate for each, for the card
  * that starts it; null when no step starts at its size. No full stop.
  */
-function moveUpWords(startSize: CloudTierId, catalog: CloudCatalog, words: CloudUnitWords): string | null {
+function moveUpWords(startSize: CloudSizeId, catalog: CloudCatalog, words: CloudUnitWords): string | null {
   const steps = CLOUD_AUTO_SIZE_STEPS.slice(Math.max(0, CLOUD_AUTO_SIZE_STEPS.findIndex((step) => step.from === startSize)));
   if (steps[0]?.from !== startSize) return null;
   const said = steps.map((step) => {
-    const size = cloudTier(catalog, step.to) ?? catalog.sizes.find((entry) => entry.id === step.to) ?? null;
-    const name = isCloudTierId(step.to) ? cloudTier(catalog, step.to)?.label ?? step.toLabel : `a ${step.toLabel} computer`;
+    const size = cloudKnownSize(catalog, step.to);
+    const name = isCloudTierId(step.to) ? size?.label ?? step.toLabel : `a ${step.toLabel} computer`;
     return { step, name: `${name} (it ${size ? cloudTierRateLabel(size, words) : "uses more credits"})` };
   });
   const [first, ...later] = said;
@@ -473,12 +473,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
    * app's default); null when it can't be read, or names a size this ADE
    * doesn't know (a newer ADE's).
    */
-  const readDefaultTier = (): CloudTierId | null => {
+  const readDefaultTier = (): CloudSizeId | null => {
     if (!deps.savedDefaultTier) return null;
     try {
       const saved = deps.savedDefaultTier();
       if (saved === undefined) return "small";
-      return isCloudTierId(saved) ? saved : null;
+      return cloudSizeIdOf(saved);
     } catch (error) {
       logger.warn?.("cloud.default_tier_read_failed", { error: getErrorMessage(error) });
       return null;
@@ -933,7 +933,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // The command's own answer may never reach the agent (its turn was the
         // one stopped), so its next turn starts with it too.
         try {
-          approvals.noteForNextTurn?.(chatSessionId, closed);
+          await approvals.noteForNextTurn?.(chatSessionId, closed);
         } catch (noteError) {
           logger.warn?.("cloud.approval_closed_note_failed", { error: getErrorMessage(noteError) });
         }
@@ -977,13 +977,21 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     ...(box.runnerChatId ? { runnerChatId: box.runnerChatId } : {}),
   });
 
-  const shapeArg = (args: Record<string, unknown>): CloudShapeId | null => {
-    const raw = text(args, "shape");
-    if (!raw) return null;
-    const named = CLOUD_SHAPES.find((candidate) => candidate.label.toLowerCase() === raw.toLowerCase().replace(/\s+/g, "-"));
-    const shape = named ?? cloudShape(raw.replace(/\s+/g, "").replace("/", "x"));
-    if (!shape) throw new AdeExpectedError(`Pick a size: ${CLOUD_SHAPES.map((candidate) => `${candidate.label.toLowerCase()} (${candidate.id})`).join(", ")}.`, "user");
-    return shape.id;
+  /**
+   * The size a resize names: `size`, a `cloudSizeWordOf` word, or `shape`, the
+   * older way (`cloudOlderShapeId`: `4x8` or `large` of the computer's own
+   * kind; a size's own id too). A resize keeps the kind, so the other kind's
+   * sizes are refused with where that change is made.
+   */
+  const resizeTarget = (args: Record<string, unknown>, box: CloudMachine, catalog: CloudCatalog): CloudTier => {
+    const type = cloudInstanceType(cloudMachineKindOf(box.type));
+    const shape = text(args, "shape");
+    const word = text(args, "size") ?? cloudOlderShapeId(shape, type) ?? shape;
+    if (!word) throw new AdeExpectedError("Pass the new size (--size medium, or --memory 16).", "user");
+    const asked = cloudSizeOfWord(catalog, word, { type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
+    if (!asked.size) throw new AdeExpectedError(asked.error, "user");
+    if (asked.size.type === type) return asked.size;
+    throw new AdeExpectedError(`${asked.size.label} is a ${cloudKindLabel(asked.size.type === "vm" ? "vm" : "box")} and this is a ${cloudKindLabel(cloudMachineKindOf(box.type))}. The lane moves to a new computer to change that: pick the size on it in Settings › ${BRAND.CLOUD_NAME}, or an agent asks with --request.`, "user");
   };
 
   const noLanes = (): never => {
@@ -1218,28 +1226,33 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async resize(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
-      const shapeId = shapeArg(args);
-      if (!shapeId) throw new AdeExpectedError("Pass the new size (--shape 4x8).", "user");
-      const shape = cloudShapeById(shapeId);
-      const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shapeId });
+      const target = resizeTarget(args, box, cloudCatalogOf(await readAccount()));
+      const shape = cloudShapeFor(target);
+      if (!shape) throw new AdeExpectedError(`${BRAND.NAME} can't make that size.`, "user");
+      if (target.cpu === box.resources?.cpu && target.memoryGb === box.resources.memoryGb) throw new AdeExpectedError(`It's already ${target.label}.`, "user");
+      const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, target);
+      const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shape.id });
       const approval = readApproval(args);
       await approve(approval, {
         action: "spend",
-        title: `Resize "${box.name ?? box.instanceId}" to ${cloudSizeName(cloudMachineKindOf(box.type), shape, cloudCatalogOf(account)) ?? `${shape.cpu} CPU, ${shape.memoryGb} GB`}`,
-        body: `It restarts to change size: files stay, running chats, terminals and processes stop. ${describeCloudHoursUse(cloudMachineKindOf(box.type), shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
+        title: `Resize "${box.name ?? box.instanceId}" to ${target.label}`,
+        body: `${lessMemory ? `${lessMemory} ` : ""}It restarts to change size: files stay, running chats, terminals and processes stop. ${describeCloudHoursUse(cloudMachineKindOf(box.type), shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
         confirm: "Resize",
         tierChange: true,
       });
       // An outside agent's resize says so too (it may wake an asleep computer): the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
-      return await runAction(box, { instanceId: box.instanceId, action: "resize", shape: shapeId, ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+      const done = await runAction(box, { instanceId: box.instanceId, action: "resize", shape: shape.id, ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+      // The person's own command shows no card: its answer says it.
+      return lessMemory ? { ...done, message: `${done.message} ${lessMemory}` } : done;
     },
 
     /**
      * `ade chat create --machine cloud` (kind `chat`) and `ade lanes create
      * --machine cloud` (kind `lane`, no chat): one new computer for one new
-     * lane, the repository there, and the chat started there, if any. With no
-     * `cloud.sizeId`, the person's saved size for new lanes. Returns at once with
+     * lane, the repository there, and the chat started there, if any. The size
+     * is `cloud.shapeId`, else `cloud.sizeId` (any `cloudSizeWordOf` word); with
+     * neither, the person's saved size for new lanes. Returns at once with
      * the launch's status; read it again with `lane_launch_status`. The same
      * launch id again answers that launch: never a second computer at once.
      * A failed one goes on from its failed step, after the same checks as a
@@ -1257,7 +1270,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // No size asked for: the size the person saved for new lanes, then Small.
       // That is ADE's default for this launch, so ADE may move it up when its
       // setup needs more memory (`CLOUD_AUTO_SIZE_STEPS`); a size asked for stays.
-      const askedSize = record(asked.cloud).sizeId;
+      const askedSize = record(asked.cloud).shapeId ?? record(asked.cloud).sizeId;
       // A Mac only when this start asks for one (`os: "mac"`, `--os mac`): a saved
       // Mac default is never read here, so agents, automations and the CLI start Linux.
       const askedOs = record(asked.cloud).os;
@@ -1265,8 +1278,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const mac = askedOs === "mac";
       const sizeDefaulted = askedSize == null || askedSize === "";
       if (mac && !sizeDefaulted) throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} has one size: leave out the size.`, "user");
-      const sizeId = sizeDefaulted ? readDefaultTier() ?? "small" : askedSize;
-      if (!isCloudTierId(sizeId)) throw new AdeExpectedError(`Pick a size: ${CLOUD_TIER_IDS.join(", ")}.`, "user");
+      const sizeAsked = async (): Promise<CloudSizeId> => {
+        const id = cloudSizeIdOf(askedSize);
+        if (id) return id;
+        const answer = cloudSizeOfWord(cloudCatalogOf(await readAccount()), askedSize);
+        if (!answer.size) throw new AdeExpectedError(answer.error, "user");
+        return answer.size.id;
+      };
+      const size = sizeDefaulted ? readDefaultTier() ?? "small" : await sizeAsked();
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
@@ -1276,7 +1295,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const launch: ChatLaunchArgs = {
         ...asked,
         ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
-        cloud: { sizeId, sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
+        cloud: { ...cloudSizeFields(size), sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
         // Who makes the lane, from the runtime's word on the caller, never the
         // caller's own; the cloud computer's brain records it on the lane.
         createdBy: approval.by === "person"
@@ -1308,13 +1327,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // Already approved when it started.
         if (!replaces) return (await host.start(startArgs)).status;
       }
-      // A retry is checked as the launch it starts again: its saved size and
-      // kind, its saved first message. Its failed computer is deleted before
+      // A retry is checked as the launch it starts again: the size first asked
+      // for (the server moves it up again only with the credits for it), its
+      // saved kind and first message. Its failed computer is deleted before
       // the replacement is made, so the server checks the disk after that;
       // the hours are checked here.
       const saved = replaces ? existing!.launch : null;
-      const savedSize = saved?.cloud?.sizeId;
-      const startSize = isCloudTierId(savedSize) ? savedSize : sizeId;
+      let startSize = (saved ? cloudSizeOfFields(saved.cloud?.askedSize ?? saved.cloud) : null) ?? size;
       const startChoice = saved ? saved.cloud?.sizeChoice ?? "picked" : launch.cloud!.sizeChoice!;
       const startsLaneOnly = saved ? saved.kind === "lane" : laneOnly;
       // A retry starts again as what it was: a Mac stays a Mac.
@@ -1433,19 +1452,27 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         return started.status;
       }
       const catalog = cloudCatalogOf(account);
-      const tier = cloudTier(catalog, startSize);
-      if (!tier) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
+      if (!saved && startChoice === "default") {
+        // A saved default that isn't offered (a newer app saved it): the nearest one that is.
+        startSize = cloudOfferedSize(catalog, startSize)?.id ?? cloudNearestTier(startSize);
+        Object.assign(launch, { cloud: { ...cloudSizeFields(startSize), sizeChoice: "default" } });
+      }
+      // A retry goes on at its own size, offered for new lanes or not.
+      const offered = saved ? null : cloudSizeOfWord(catalog, startSize);
+      const tier = offered ? offered.size : cloudKnownSize(catalog, startSize);
+      if (!tier) throw new AdeExpectedError(offered?.error ?? `${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
+      const sizeNoun = cloudSizeNoun(tier);
       const kind: CloudMachineKind = tier.type === "vm" ? "vm" : "box";
       const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
       const words = cloudUnitWords(account);
       // The steps a default size may take, said before the yes (it may also start at one, for a repository that needed it).
       const moveUp = startChoice === "default" ? moveUpWords(startSize, catalog, words) : null;
-      const linuxSpecsLine = `${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB).${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`;
+      const linuxSpecsLine = `${sizeNoun.charAt(0).toUpperCase()}${sizeNoun.slice(1)}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`;
       const linuxDetailLine = moveUp ? `${moveUp}.` : null;
       const yes = await approve(approval, {
         action: "spend",
         title: `Start a lane on ${BRAND.CLOUD_NAME}`,
-        body: `${targetPrefix}${BRAND.NAME} makes a new ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${moveUp ? ` ${moveUp}, and remembers that.` : ""}`,
+        body: `${targetPrefix}${BRAND.NAME} makes a new ${sizeNoun} for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${moveUp ? ` ${moveUp}, and remembers that.` : ""}`,
         confirm: "Start it",
         newMachine: true,
         launchId: launchId || null,
@@ -1549,6 +1576,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const machine = text(args, "machine") ?? self;
       if (!self) throw new AdeExpectedError(`Clear caches runs only on a ${BRAND.CLOUD_NAME} computer. Open it from the lane's row in Settings › ${BRAND.CLOUD_NAME}.`, "user");
       if (machine !== self) throw new Error("That request reached another computer. Nothing was cleared.");
+      if (isAdeCloudMac()) throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} clears its own caches when its drive runs low. Nothing was cleared.`, "user");
       try {
         await approve(readApproval(args), {
           action: "person_only",

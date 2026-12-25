@@ -20,7 +20,7 @@ struct CloudMachineFacts: View {
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
   var body: some View {
-    let tier = cloudPhoneTier(of: machine, in: store.tiers)
+    let tier = cloudPhoneTier(of: machine, in: store.allSizes)
     let instance = store.serverInstance(machine.instanceId)
     let now = max(store.now, observedAt ?? store.now).timeIntervalSince1970 * 1000
     let meters = machine.isAwake ? cloudTelemetryMeters(live: live, instance: instance, isMac: machine.isMac) : []
@@ -104,7 +104,7 @@ struct CloudMachineFacts: View {
     return CloudMachineHero(
       kind: machine.isMac ? .mac : .linux,
       tierId: tier?.id,
-      title: cloudMachineIdentity(isMac: machine.isMac, sizeLabel: tier?.label, cpu: machine.resources?.cpu, memoryGb: machine.resources?.memoryGb),
+      title: cloudMachineIdentity(isMac: machine.isMac, sizeLabel: tier?.nameBesideShape, cpu: machine.resources?.cpu, memoryGb: machine.resources?.memoryGb),
       subtitle: subtitle,
       stateText: machine.stateLabel,
       stateTone: cloudStateTone(machine),
@@ -225,8 +225,14 @@ struct CloudDiskParts: View {
   private var growSizes: [Int] {
     guard store.canManage, !machine.isMac, machine.allows("disk_grow"),
           let current = machine.resources?.diskGb,
-          let maxGb = cloudPhoneTier(of: machine, in: store.tiers)?.diskMaxGb else { return [] }
+          let maxGb = cloudPhoneTier(of: machine, in: store.allSizes)?.diskMaxGb else { return [] }
     return cloudDiskGrowSizes(currentGb: current, maxGb: maxGb, stepGb: store.account?.catalog?.diskStepGb ?? CloudMachineCardLimits.defaultDiskStepGb)
+  }
+
+  /// How a bigger disk shortens the days this computer may go unused; nil when it doesn't.
+  private func idleNote(growingTo size: Int) -> String? {
+    guard let account = store.account, let current = machine.resources?.diskGb else { return nil }
+    return cloudIdleDaysAfterGrowSentence(freePlan: account.plan == "free", fromGb: current, toGb: size)
   }
 
   private var canClear: Bool {
@@ -274,7 +280,7 @@ struct CloudDiskParts: View {
         Button("Grow to \(size) GB") { Task { await store.growDisk(machine, toGb: size) } }
         Button("Cancel", role: .cancel) {}
       } message: { size in
-        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. \(cloudDiskGrowBody(awake: machine.isAwake))")
+        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. \(cloudDiskGrowBody(awake: machine.isAwake, idleNote: idleNote(growingTo: size)))")
       }
     }
   }
@@ -299,11 +305,13 @@ struct CloudDiskParts: View {
 }
 
 /// What a disk grow does, in desktop's words (`tierChangeDiskOnlyWait`,
-/// `cloudTierChangeFacts.ts`). Change both together.
-func cloudDiskGrowBody(awake: Bool) -> String {
-  awake
+/// `cloudTierChangeFacts.ts`), then what the bigger disk changes about the
+/// idle cleanup (`cloudIdleDaysAfterGrowSentence`). Change both together.
+func cloudDiskGrowBody(awake: Bool, idleNote: String? = nil) -> String {
+  let grow = awake
     ? "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later."
     : "It starts and uses credits while it is on. A disk can't shrink later."
+  return idleNote.map { "\(grow)\n\n\($0)" } ?? grow
 }
 
 /// The disk sizes a computer can grow to: each step above `currentGb` up to

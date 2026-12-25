@@ -166,9 +166,19 @@ const OWN_READING_TOOLS: Readonly<Record<string, ReadonlySet<unknown>>> = {
   kimi: KIMI_READING_TOOLS,
   devin: new Set(["read", "read_file", "list_dir", "grep", "glob", "web_search", "web_fetch", "webfetch"]),
 };
+/**
+ * The same for the agent's own tools that change files. The call's kind does not tell: an MCP server says that itself.
+ * Antigravity and Kimi can give their tool only in the title.
+ */
+const OWN_CHANGING_TOOLS: Readonly<Record<string, ReadonlySet<unknown>>> = {
+  antigravity: new Set(["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"]),
+  qwen: new Set(["edit", "write_file", "notebook_edit"]),
+  grok: new Set(["write", "edit", "write_file", "search_replace", "hashline_edit"]),
+  kimi: new Set(["Write", "Edit"]),
+  devin: new Set(["edit", "write", "edit_file", "write_file"]),
+};
 /** How the title of a read starts, for a call that names no tool: "Read a.ts", "Searched for x". */
 const READING_VERB = /^(?:(?:read|view|list|search|fetch|find|open|look)(?:s|es|ed|ing)?|found|grep(?:s|ped|ping)?|glob(?:s|bed|bing)?):?$/i;
-const EDITING_VERB = /^(?:(?:edit|add|append|insert|patch)(?:s|es|ed|ing)?|(?:chang|updat|creat|delet|remov|mov|renam|replac|sav)(?:e|es|ed|ing)|modif(?:y|ies|ied|ying)|writ(?:e|es|ing|ten)|wrote):?$/i;
 /** Kinds whose title can go on with the text that changes ("a.ts: old => new", Qwen). DAEX gives none of them a read. */
 const CHANGING_KINDS: ReadonlySet<unknown> = new Set(["edit", "delete", "move"]);
 
@@ -194,10 +204,10 @@ function isMcpName(name: unknown): boolean {
 }
 
 /**
- * Whether one word of a title names an MCP tool. A path is judged by its first folder. A file that the call says it
+ * Whether one word of a title names an MCP tool. A path is judged by its first folder. A file that the agent's own tool
  * uses can have a name with `__` in it, but `github:v1.delete` and `mcp__github__v1.delete` are never a file.
  */
-function wordNamesMcpTool(toolCall: ToolCall, word: string, context: { mayBeFile: boolean; isOwnTool: boolean; isSearchText: boolean }): boolean {
+function wordNamesMcpTool(toolCall: ToolCall, word: string, context: { isOwnTool: boolean; isSearchText: boolean }): boolean {
   if (/^https?:\/\//i.test(word)) return false;
   // `C:\lane\a.ts:12-20`: neither the drive nor the lines are a tool.
   const place = word.replace(/^[a-z]:(?=[\\/])/i, "").replace(/:(?:L?\d+(?:[-:,]L?\d+)*)?$/i, "").replace(/\\/g, "/");
@@ -206,33 +216,33 @@ function wordNamesMcpTool(toolCall: ToolCall, word: string, context: { mayBeFile
   if (first === undefined || last === undefined) return /^:?mcp/i.test(word);
   if (parts.some((part) => /:./.test(part) || /^mcp(?:__.+?__.|:)/i.test(part))) return true;
   const hasExtension = /\.\w+$/.test(last);
-  const isUsedFile = (): boolean => hasExtension && context.mayBeFile
-    && (toolCall.locations ?? []).some((location) => typeof location?.path === "string"
-      && `/${location.path.replace(/\\/g, "/")}`.endsWith(`/${parts.join("/")}`));
-  // `mcp_github_get`, `daex_cto.reply`. It can be a file (`mcp_client.py`) only for the agent's own tool: an MCP server
-  // cannot call its tool an edit, and a tool with one of the agent's own names is not a server's.
-  if (parseMcpToolName(first) !== null) return !((CHANGING_KINDS.has(toolCall.kind) || context.isOwnTool) && isUsedFile());
-  if (hasServerPrefix(first) || (!hasExtension && hasServerPrefix(last))) return !isUsedFile();
+  // `mcp_github_get`, `daex_cto.reply`, `github__v1.delete`. It can be a file (`mcp_client.py`) only for the agent's own
+  // tool: a server's tool can give any kind and any files, but not one of the agent's own names.
+  if (parseMcpToolName(first) !== null || hasServerPrefix(first) || (!hasExtension && hasServerPrefix(last))) {
+    return !(context.isOwnTool && hasExtension && (toolCall.locations ?? []).some((location) => typeof location?.path === "string"
+      && `/${location.path.replace(/\\/g, "/")}`.endsWith(`/${parts.join("/")}`)));
+  }
   return parts.length === 1 && !hasExtension && !context.isSearchText && saysMcp(first);
 }
 
 /**
  * Whether a title names an MCP tool, in any word: "get_issue (github MCP Server)", "Call mcp__github__get_issue".
- * Text that the call looks for or asks can have such a name too. DAEX leaves it out only when the agent names the tool
- * itself: what a search has in quotes, and the prompt that ends the title of Qwen's `web_fetch`.
+ * Text that the call looks for, changes or asks can have such a name too. DAEX leaves it out only when the agent names
+ * its own tool: what a search has in quotes, what comes after the file of an edit ("a.ts: old => new", Qwen), and the
+ * prompt that ends the title of Qwen's `web_fetch`.
  */
 function titleNamesMcpTool(provider: string, toolCall: ToolCall, names: readonly unknown[]): boolean {
   const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
-  const isNamedSearch = names.length > 0 && toolCall.kind === "search";
+  const areAll = (tools: ReadonlySet<unknown> | undefined): boolean => names.length > 0 && names.every((name) => tools?.has(name));
+  const [reads, changes] = [areAll(OWN_READING_TOOLS[provider]), areAll(OWN_CHANGING_TOOLS[provider])];
+  const isOwnSearch = reads && toolCall.kind === "search";
   const isQwenWebFetch = provider === "qwen" && names.length > 0 && names.every((name) => name === "web_fetch");
-  const said = isNamedSearch ? title.replace(/(^|[\s(:])(['"`]).*?\2(?=$|[\s),:])/gs, "$1")
+  const said = isOwnSearch ? title.replace(/(^|[\s(:])(['"`]).*?\2(?=$|[\s),:])/gs, "$1")
     : isQwenWebFetch ? title.replace(/ with prompt: ".*"$/s, "") : title;
-  if (/\bmcp server\)|^(?:\w+\s+)?mcp\s+tool\b/i.test(isNamedSearch ? said : title)) return true;
+  if (/\bmcp server\)|^(?:\w+\s+)?mcp\s+tool\b/i.test(isOwnSearch ? said : title)) return true;
   const words = said.split(/[\s"'`()[\]{}<>,;]+/).filter(Boolean);
-  const judged = CHANGING_KINDS.has(toolCall.kind) ? words.filter((word) => /[^a-z]/i.test(word)).slice(0, 1) : words;
-  const mayBeFile = names.length > 0 || READING_VERB.test(words[0] ?? "") || EDITING_VERB.test(words[0] ?? "");
-  const isOwnTool = names.length > 0 && names.every((name) => OWN_READING_TOOLS[provider]?.has(name));
-  return judged.some((word) => wordNamesMcpTool(toolCall, word, { mayBeFile, isOwnTool, isSearchText: isNamedSearch }));
+  const judged = changes && CHANGING_KINDS.has(toolCall.kind) ? words.filter((word) => /[^a-z]/i.test(word)).slice(0, 1) : words;
+  return judged.some((word) => wordNamesMcpTool(toolCall, word, { isOwnTool: reads || changes, isSearchText: isOwnSearch }));
 }
 
 /**

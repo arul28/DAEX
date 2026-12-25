@@ -243,7 +243,7 @@ func buildWorkStreamGroupBuckets(
   foldBusyLanes: Bool = false,
   busySubagentParentIds: Set<String>? = nil,
   seenAtBySessionId: [String: Date] = [:],
-  pinnedLaneIds: Set<String> = [],
+  pinnedLaneIds: LanePins = [],
   unfilteredNesting: WorkSpawnNestingIndex? = nil,
   unfilteredShells: WorkAttachedShellFiling? = nil,
   /// Leads on the top Leads shelf: still edited and dissolved with their group,
@@ -281,7 +281,7 @@ func buildWorkStreamGroupBucketsWithFocus(
   foldBusyLanes: Bool = false,
   busySubagentParentIds: Set<String>? = nil,
   seenAtBySessionId: [String: Date] = [:],
-  pinnedLaneIds: Set<String> = [],
+  pinnedLaneIds: LanePins = [],
   unfilteredNesting: WorkSpawnNestingIndex? = nil,
   unfilteredShells: WorkAttachedShellFiling? = nil,
   /// Leads on the top Leads shelf: still edited and dissolved with their group,
@@ -340,6 +340,7 @@ func buildWorkStreamGroupBucketsWithFocus(
   let resolvedNesting = unfilteredNesting ?? workIndexNestedSubagents(
     sessions: unfiltered,
     chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
     now: now,
     visibleParentIds: Set(unfiltered.map(\.id))
   )
@@ -751,7 +752,7 @@ private func workStreamLaneClusters(
   _ sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
   lanesById: [String: LaneSummary],
-  pinnedLaneIds: Set<String>,
+  pinnedLaneIds: LanePins,
   unfilteredTimesByLaneId: [String: WorkStreamLaneTimes],
   sortMode: WorkLaneSortMode
 ) -> [WorkStreamLaneCluster] {

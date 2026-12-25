@@ -333,6 +333,18 @@ describe("Linear webhook relay", () => {
       nextCursor: "seq:3",
     }));
     expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Past the newest row: from before the table's numbers started again, so read from the start.
+    const pastNewest = await handleRequest(
+      new Request("https://relay.test/linear/orgs/org-1/events?after=seq:900", {
+        headers: { authorization: "Bearer lin_oauth_read_org_1" },
+      }),
+      env,
+    );
+    expect(await pastNewest.json()).toMatchObject({
+      events: [{ eventId: "delivery-1" }, { eventId: "delivery-2" }, { eventId: "delivery-3" }],
+      nextCursor: "seq:3",
+    });
   });
 
   it("accepts OAuth-app-signed deliveries without per-org registration", async () => {

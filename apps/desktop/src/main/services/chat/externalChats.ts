@@ -953,6 +953,8 @@ export type ExternalParentRouter = {
    * child records or cancelling Cloud provisioning.
    */
   pruneMirroredCardsForDeletedParents?(parentSessionIds: readonly string[]): void;
+  /** Clears a persisted deleted-parent tombstone when a chat is reopened under its own id. */
+  clearDeletedParent?(parentSessionId: string): void;
   /**
    * The chat on this machine that started `foreignSessionId`, a chat on
    * another machine as it is named here (`remote:<device>:<chat>`), and a

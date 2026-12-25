@@ -864,7 +864,7 @@ struct WorkCloudLaunchSetupCard: View {
   }
 
   private var header: some View {
-    let showsSubtitleRows = running || record?.autoSize != nil
+    let showsSubtitleRows = running || record?.autoSizeNote != nil
     return HStack(alignment: showsSubtitleRows ? .top : .center, spacing: 10) {
       WorkChatLaunchStageTile(symbol: headerSymbol, status: phaseStatus, size: 28)
       VStack(alignment: .leading, spacing: 6) {
@@ -904,8 +904,8 @@ struct WorkCloudLaunchSetupCard: View {
             }
           }
         }
-        if let autoSize = record?.autoSize {
-          Text(autoSize.sentence)
+        if let note = record?.autoSizeNote {
+          Text(note)
             .font(.caption)
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -956,10 +956,8 @@ struct WorkCloudLaunchSetupCard: View {
   /// recorded (after its own auto-size rule), not the one the phone asked for.
   private var sizeChip: (label: String, id: String?, mac: Bool)? {
     if record?.os == "mac" { return ("Mac", nil, true) }
-    guard let id = record?.sizeId else { return nil }
-    let tier = cloudPhoneTiers(AccountCloudStore.shared.account?.catalog).first { $0.id == id }
-    guard let label = tier?.label ?? cloudPhoneTierLabel(id: id) else { return nil }
-    return (label, id, false)
+    guard let key = record?.sizeKey, let label = cloudSizeLabel(key: key, in: AccountCloudStore.shared.allSizes) else { return nil }
+    return (label, key, false)
   }
 
   // MARK: Steps

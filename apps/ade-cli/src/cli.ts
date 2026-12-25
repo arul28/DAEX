@@ -68,6 +68,7 @@ import {
   setSharedAccountRollupFetcher,
 } from "../../desktop/src/main/services/usage/sharedUsageTracking";
 import { consumeCliViaCmdMarker } from "../../desktop/src/main/services/cli/windowsCliLauncher";
+import { isCloudOlderShapeWord } from "../../desktop/src/shared/cloudTiers";
 import { liveOnlyCallLabel } from "./lib/liveRuntimeActions";
 import {
   LEDGER_HELP,
@@ -96,6 +97,7 @@ import {
   wordIndexOutsideFreeText,
   formatMachineFanOut,
   formatMachinesRoster,
+  cloudSizeWordArg,
   isCloudLaneMachineSelector,
   ensureCloudRunnerTarget,
   isCloudRunnerRemoteWorkPrimary,
@@ -1110,6 +1112,8 @@ export type GlobalOptions = {
   machine?: string | null;
   /** `--all-machines`: run a list command on every machine and merge the rows. */
   allMachines?: boolean;
+  /** One machine's part of an `--all-machines` list: it reads no folder but the ones named here. */
+  listsOnly?: boolean;
   /** Verified borrowed DAEX Cloud runner target for this command (set by `ensureCloudRunnerTarget` or `withChatDeviceChoice`). */
   cloudRunner?: {
     os?: "linux" | "mac";
@@ -1137,6 +1141,14 @@ export type GlobalOptions = {
    * computer's copy, or to the project on the `--machine` machine.
    */
   projectSelector?: string | null;
+  /**
+   * With `--all-machines`: the folder an `owner/name` typed for
+   * `--project-root` can also be, not looked at yet. The list reads it only
+   * once this machine's brain says that its disk answers.
+   */
+  selectorFolder?: string | null;
+  /** Why the account has no such project, for when `selectorFolder` is no folder here either. */
+  selectorRefusal?: string | null;
   /** `--clone`: set the repository up on that machine when it is missing. */
   machineClone?: boolean;
   cloneDir?: string;
@@ -1148,7 +1160,7 @@ export type GlobalOptions = {
    * so every call of it may start a sleeping cloud computer, its lookups too.
    */
   machineCommandWakes?: boolean;
-  /** `--size` with `--machine cloud`: the new ADE Cloud computer's size (the person's saved size for new lanes when unset). */
+  /** `--size`, `--shape`, or `--type` with `--memory`, with `--machine cloud`: the new ADE Cloud computer's size as one word (`cloudSizeWordOf`; the person's saved size for new lanes when unset). */
   cloudSize?: string | null;
   /** `--os mac` with `--machine cloud`: a DAEX Cloud Mac for this start only (never a saved default). */
   cloudOs?: "linux" | "mac" | null;
@@ -2192,7 +2204,8 @@ let cliCloudEnabled = false;
 
 const NEW_CLOUD_HELP = `    --machine cloud        Start the chat in a new lane on its own new ${BRAND.CLOUD_NAME}
                            computer, from the pushed code. --size small | medium |
-                           large | xlarge, or --os mac. --lane-name names the lane.
+                           large | xlarge, or --type standard | full with
+                           --memory <GB>, or --os mac. --lane-name names the lane.
                            --no-wait answers once it started, so several can start at
                            once. From an agent's chat it reports back when it is done.
                            Chats only. Everything else: daex help chat.
@@ -2201,7 +2214,8 @@ const NEW_CLOUD_HELP = `    --machine cloud        Start the chat in a new lane 
 const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
                                                     A new lane on its own new ${BRAND.CLOUD_NAME} computer: ${BRAND.NAME} makes the
                                                     computer, gets the repository there (the pushed branch) and
-                                                    starts the chat there. --size small, medium, large, xlarge
+                                                    starts the chat there. --size small, medium, large, xlarge,
+                                                    or --type standard|full with --memory <GB>
                                                     (default: the size you saved for new lanes; when its setup
                                                     needs more memory it moves up by itself, Small to Medium to
                                                     a standard 16 GB, and later ones of the repo may start there).
@@ -2217,7 +2231,7 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     --machine cloud checks it or stops it.
 `;
 
-const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --os mac] [--launch-id <id>] --name <name> [...]
+const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --type standard|full --memory <GB> | --os mac] [--launch-id <id>] --name <name> [...]
                    (the lane alone, with no chat, on its own new ${BRAND.CLOUD_NAME} computer; asks you first.
                    --os mac: a ${BRAND.CLOUD_NAME} Mac, one size; no --os is Linux. --no-wait answers once it started.
                    No --size: the size you saved for new lanes (when its setup needs more memory it moves up
@@ -6125,9 +6139,11 @@ ${ASC_HELP}`,
   People see all of them as one machine, "${BRAND.CLOUD_NAME}". Each lane's
   computer sleeps on its own after a few idle minutes and uses no credits while
   asleep; a message wakes it in about 20 seconds. Reading a sleeping lane's
-  saved chats does not wake it. Sizes: small, medium, large, xlarge
-  (daex cloud status lists each one's CPU, memory and credits an hour). large and
-  xlarge are full computers: Android and Docker need one.
+  saved chats does not wake it. Two kinds: a standard computer runs agents, builds
+  and tests; a full computer adds Docker, Android and Windows VMs. Name a size
+  with --size small|medium (standard) or large|xlarge (full), with --type
+  standard|full and --memory <GB>, or with --shape <id>. daex cloud status lists
+  the sizes offered now, with each one's CPU, memory, disk and credits an hour.
 
     $ daex cloud status --text                    Everything in one read: can a new lane start (and why not),
                                                     plan, hours, computers (N of your plan's), each lane, sizes
@@ -6143,7 +6159,7 @@ ${ASC_HELP}`,
     $ daex cloud lanes delete <lane>              Delete the lane, its computer and its saved chats.
                                                     ${BRAND.NAME} checks its work first; the card also offers Keep for later
     $ daex cloud lanes free <lane>                Keep for later: push its work, remove its computer, keep the lane
-    $ daex cloud lanes start <lane> [--size medium]
+    $ daex cloud lanes start <lane> [--size medium | --type standard --memory 16]
                                                     A new computer for a lane whose computer was deleted, on its branch
     $ daex cloud lanes keep <lane>                Stop the idle cleanup's delete (no wake, no credits)
     $ daex cloud lanes git <lane> --text          Its Git summary as the computer saved it
@@ -6176,8 +6192,11 @@ ${ASC_HELP}`,
                                                     again. Wakes it if it rests; ${BRAND.NAME} there restarts
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
-    $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
+    $ daex cloud resize <machine> --size medium   Same kind, new size; it restarts (or --memory 8, or --shape
+                                                    c-4x8). Small and Medium are Standard, Large and X-Large
+                                                    Full: the other kind is a move, asked for with --request
     $ daex cloud resize --request --size large --reason "Android needs it"
+    $ daex cloud resize --request --memory 16 --reason "tsc ran out of memory"
                                                     An agent asks the person (a card in its chat); nothing changes until they confirm
     $ daex cloud recommend --need "a hosted Postgres for the orders table"
                                                     On ${BRAND.CLOUD_NAME} Free, for a real need the person has now: a Sponsored pick from
@@ -6195,8 +6214,8 @@ ${ASC_HELP}`,
     $ daex cloud always-allowed                   Who may start a cloud computer without asking: what you saved on
                                                     approval cards. Remove one in Settings › ${BRAND.CLOUD_NAME}
     $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
-                                                    A new lane on its own new computer (sizes: small, medium,
-                                                    large, xlarge); the chat starts there
+                                                    A new lane on its own new computer (--size, or --type
+                                                    with --memory); the chat starts there
     $ daex lanes create --machine cloud --name <n>  The lane alone on its own new computer, no chat
 
   daex cloud alone is daex cloud status. status, list, hours, always-allowed,
@@ -8421,6 +8440,8 @@ function parseCliArgs(argv: string[]): ParsedCli {
     timeoutMs: 10 * 60 * 1000,
   };
 
+  const words = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
+  const allMachines = words.includes("--all-machines");
   let pendingWaitValue = false;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
@@ -8474,7 +8495,7 @@ function parseCliArgs(argv: string[]): ParsedCli {
       if (valueFlag.consumed === 1 && valueFlag.value?.startsWith("-")) {
         throw new CliUsageError(`${valueFlag.flag} needs a value.`);
       }
-      GLOBAL_VALUE_FLAG_HANDLERS[valueFlag.flag](options, requireValue(valueFlag.value, valueFlag.flag));
+      GLOBAL_VALUE_FLAG_HANDLERS[valueFlag.flag](options, requireValue(valueFlag.value, valueFlag.flag), allMachines);
       index += valueFlag.consumed;
       continue;
     }
@@ -8638,19 +8659,25 @@ function readGlobalValueFlag(
  * `path.resolve` alone turns it into `<cwd>/~/app`: a folder that does not
  * exist, or a project under the current directory picked by mistake.
  */
-const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOptions, value: string) => void> = {
-  "--project-root": (options, value) => {
+const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOptions, value: string, allMachines?: boolean) => void> = {
+  "--project-root": (options, value, allMachines = false) => {
     const resolved = resolveCliPathArg(value);
-    // A folder always wins (it must be a project here: the brain never adds
-    // one on its own), so `--project-root src/app` names that folder; an
-    // account project id or `owner/name` with no such folder names the
-    // account's project, and a local id (`project_<24 hex>`) a project of the
-    // machine's registry (both resolved in `applyAccountProjectSelector`).
+    const selector = parseAccountProjectSelector(value);
+    options.selectorFolder = null;
+    // An id is never read as a folder (`./project_…` names one): an account
+    // project's, or one of the machine's registry (`project_<24 hex>`), both
+    // resolved in `applyAccountProjectSelector`. For `owner/name` a folder
+    // wins (it must be a project here: the brain never adds one on its own),
+    // so `--project-root src/app` names that folder, and with no such folder
+    // the account's project. With `--all-machines` that folder is looked at
+    // later (`selectorFolder`): the shell's disk may never answer.
     // A network path is never probed here (reading one can start an SMB sign-in).
     // Nor is any other value that can only be a path: its drive may never answer.
-    if ((parseAccountProjectSelector(value) || isLocalProjectId(value)) && !isNetworkPath(resolved) && !fs.existsSync(resolved)) {
+    const isId = isLocalProjectId(value) || selector?.kind === "id";
+    if (isId || (selector && !isNetworkPath(resolved) && (allMachines || !fs.existsSync(resolved)))) {
       options.projectSelector = value.trim();
       options.projectRoot = null;
+      if (allMachines && !isId) options.selectorFolder = resolved;
       return;
     }
     options.projectSelector = null;
@@ -26382,12 +26409,37 @@ const CLOUD_ON_COMPUTER_PLANS = new Map<string, (args: string[]) => CliPlan>([
   ["adopt-scouts", buildCloudAdoptScoutsPlan],
 ]);
 
+/**
+ * The size a `daex cloud` command names, as one word. `older`: as a resize named
+ * one before sizes had ids (`cloudOlderShapeId`: `--shape large`, `--shape 4x8`),
+ * which only a resize reads that way.
+ */
+type CloudSizeWord = { word: string; older: boolean };
+
+const olderCloudSizeWord = (value: string): string => value.toLowerCase().replace(/[\s-]+/g, "").replace("/", "x");
+
+function readCloudSizeWord(args: string[]): CloudSizeWord | null {
+  const ask = { size: readValue(args, ["--size"]), shape: readValue(args, ["--shape"]), type: readValue(args, ["--type"]), memoryGb: readValue(args, ["--memory"]) };
+  // `--size` names a tier, as everywhere else; a CPU x GB pair there is the older way too.
+  const older = ask.size == null ? ask.shape : /^\s*\d+\s*[x/]\s*\d+\s*$/i.test(ask.size) ? ask.size : null;
+  if (older != null && isCloudOlderShapeWord(older) && [ask.size, ask.shape, ask.type, ask.memoryGb].filter((value) => value != null).length === 1) {
+    return { word: olderCloudSizeWord(older), older: true };
+  }
+  const word = cloudSizeWordArg(ask);
+  return word === null ? null : { word, older: false };
+}
+
+/** `daex cloud resize <machine> large`: a size typed with no flag was always the older way. */
+const positionalCloudSizeWord = (value: string | null): CloudSizeWord | null =>
+  (value === null ? null : isCloudOlderShapeWord(value) ? { word: olderCloudSizeWord(value), older: true } : { word: value, older: false });
+
 function buildCloudPlan(args: string[]): CliPlan {
   if (hasHelpFlag(args)) {
     return { kind: "help", text: HELP_BY_COMMAND.cloud ?? topLevelHelpText() };
   }
   // Every value flag first: positionals are what is left.
-  const shape = readValue(args, ["--shape", "--size"]);
+  const asked = readCloudSizeWord(args);
+  const size = asked?.word ?? null;
   const reason = readValue(args, ["--reason"]);
   const project = readValue(args, ["--project", "--origin"]);
   const machineKey = readValue(args, ["--machine-key"]);
@@ -26471,15 +26523,14 @@ function buildCloudPlan(args: string[]): CliPlan {
       }
       // An agent asks; the person confirms on the card in its chat.
       if (args.includes("--request")) {
-        const size = shape;
-        if (!size || !reason) throw new CliUsageError("daex cloud resize [machine] --request --size large --reason \"why\"");
+        if (!size || !reason) throw new CliUsageError("daex cloud resize [machine] --request --size large --reason \"why\" (or --type standard|full --memory <GB>)");
         const machine = firstPositional(args);
         return cloudStep("resize request", "tier_request", { size, reason, ...(machine ? { machine } : {}) });
       }
       const machine = target();
-      const size = shape ?? firstPositional(args);
-      if (!size) throw new CliUsageError("daex cloud resize <machine> --shape 4x8");
-      return cloudStep("resize", "resize", { machine, shape: size }, "cloud-result", true);
+      const named = asked ?? positionalCloudSizeWord(firstPositional(args));
+      if (!named) throw new CliUsageError("daex cloud resize <machine> --size medium (or --memory <GB>)");
+      return cloudStep("resize", "resize", { machine, ...(named.older ? { shape: named.word } : { size: named.word }) }, "cloud-result", true);
     }
     case "delete":
     case "rm":
@@ -26490,7 +26541,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       return cloudStep("always-allowed", "limits", {});
     case "lanes":
     case "lane":
-      return buildCloudLanesPlan(args, { project, size: shape });
+      return buildCloudLanesPlan(args, { project, size });
     case "chats":
     case "chat": {
       const verb = firstPositional(args) ?? "list";
@@ -32242,7 +32293,7 @@ function projectNotRegisteredMessage(input: {
 let inheritedProjectRootWarned = false;
 
 /** Says once per command, on stderr, that it uses the inherited project and not this folder's. */
-function warnInheritedProjectRoot(conflict: { inherited: string; here: string }): void {
+export function warnInheritedProjectRoot(conflict: { inherited: string; here: string }): void {
   if (inheritedProjectRootWarned) return;
   inheritedProjectRootWarned = true;
   // `DAEX:`, not `daex:`, which starts a failure (`daex: proof attach failed — …`).
@@ -36586,7 +36637,7 @@ async function runServe(
   }
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
-  projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  projectRegistry.setFolderReadSkip((projectId, rootPath) => projectOpenStrikes.blocked(projectId) !== null || folderIsNotAnswering(rootPath));
   // DAEX-WINDOW: projects a failed home move left in the list under the
   // home's other name come back once, before any client asks for the list.
   try {
@@ -36604,13 +36655,13 @@ async function runServe(
   }, 20_000).unref();
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
-  setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
+  setMachineProjectReader(() => projectRegistry.list({ skipOrigins: true }).filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
   // A refused project's folder is not counted for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
     // With no refusal the project list is not needed.
     if (!projectOpenStrikes.anyBlocked()) return false;
     const resolved = path.resolve(rootPath);
-    const record = projectRegistry.list().find((entry) => entry.rootPath === resolved);
+    const record = projectRegistry.list({ skipOrigins: true }).find((entry) => entry.rootPath === resolved);
     return Boolean(record && projectOpenStrikes.blocked(record.projectId));
   };
   const brainAccountAuthService = getSharedAccountAuthService({
@@ -36815,7 +36866,7 @@ async function runServe(
   };
   /** Every runtime this brain has open: each project's, the personal chats', then the Scouts'. Boots none. */
   const bootedRuntimes = async () => {
-    const projects = await Promise.all(projectRegistry.list().map((record) => bootedProjectRuntime(record.projectId)));
+    const projects = await Promise.all(projectRegistry.list({ skipOrigins: true }).map((record) => bootedProjectRuntime(record.projectId)));
     const personal = await personalChatScope.bootedRuntime().catch(() => null);
     const bots = await botsScopeForTimers?.bootedRuntime().catch(() => null);
     return [...projects, personal, bots].filter((runtime): runtime is NonNullable<typeof runtime> => Boolean(runtime));
@@ -36892,7 +36943,7 @@ async function runServe(
     // no project and no personal chat. One used before stays unknown.
     startChatStartedMarker(chatStartedMarkerFile(layout.adeDir), () => {
       const personalChatsState = layout.personalChatsStateRoot ?? path.join(layout.adeDir, "personal-chats", "state");
-      return projectRegistry.list().length === 0
+      return projectRegistry.list({ skipOrigins: true }).length === 0
         && (!fs.existsSync(personalChatsState) || fs.readdirSync(personalChatsState).length === 0);
     });
     let rememberedDirectory: string | null | undefined;
@@ -37005,9 +37056,11 @@ async function runServe(
         instanceId: cloudInstanceId,
         adeHome: layout.adeDir,
         stateFile: path.join(layout.adeDir, "cloud", "disk-usage.json"),
-        projectRoots: () => projectRegistry.list().map((project) => project.rootPath).filter((root) => !refusedRoot(root)),
+        projectRoots: () => projectRegistry.list({ skipOrigins: true }).map((project) => project.rootPath).filter((root) => !refusedRoot(root)),
         readWork: cloudComputerReports.readWork,
         readIgnored: cloudComputerReports.readIgnored,
+        // The measure is Linux only; a Mac's drive has its own care (`cloudMacDriveCare`).
+        ...(isAdeCloudMac() ? { measure: async () => null } : {}),
         send: cloudComputerReports.send,
         logger: headlessProjectLogger,
       })
@@ -37018,7 +37071,7 @@ async function runServe(
     const cleanup = setTimeout(() => {
       void import("./services/github/savedGithubHeaderCleanup")
         .then(({ removeSavedGithubHeaders }) => removeSavedGithubHeaders(
-          projectRegistry.list().map((project) => project.rootPath),
+          projectRegistry.list({ skipOrigins: true }).map((project) => project.rootPath),
           { logger: headlessProjectLogger },
         ))
         .catch((error: unknown) => headlessProjectLogger.warn("github.saved_header_cleanup_failed", { error: error instanceof Error ? error.message : String(error) }));
@@ -37083,7 +37136,7 @@ async function runServe(
           const launcher = cloudAdeLauncherPath(layout.adeDir);
           await ensureCloudGitCredentialHelper({ adeHome: layout.adeDir, launcher, logger: headlessProjectLogger });
           if (!launcher) return;
-          for (const project of projectRegistry.list()) {
+          for (const project of projectRegistry.list({ skipOrigins: true })) {
             await repairCloudLocalCredentialHelper(project.rootPath, { launcher, logger: headlessProjectLogger });
           }
         })
@@ -37159,7 +37212,7 @@ async function runServe(
     const notedAt = macDriveNoteAt[kind];
     const since = Date.now() - 2 * 60 * 60_000;
     let told = 0;
-    for (const record of projectRegistry.list()) {
+    for (const record of projectRegistry.list({ skipOrigins: true })) {
       try {
         const chatService = scopeRegistry.getIfReady(record.projectId)?.runtime.agentChatService;
         if (!chatService) continue;
@@ -37240,7 +37293,7 @@ async function runServe(
         // no agent work yet; the next check reads it once it is up, and until
         // then it keeps the computer awake (below).
         const opening = Date.now() - cloudBrainStartedAt < cloudProjectsOpeningBusyMs
-          && projectRegistry.list().some((record) =>
+          && projectRegistry.list({ skipOrigins: true }).some((record) =>
             scopeRegistry.getIfBooted(record.projectId) != null && !scopeRegistry.getIfReady(record.projectId));
         const readyScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
           getIfBooted: (projectId) => {
@@ -37387,7 +37440,7 @@ async function runServe(
         return null;
       }
       const root = chat.projectRoot ? path.resolve(chat.projectRoot) : null;
-      const project = root ? projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root)) : null;
+      const project = root ? projectRegistry.list({ skipOrigins: true }).find((entry) => pathsEqual(entry.rootPath, root)) : null;
       if (!project) return null;
       return (await scopeRegistry.get(project.projectId)).runtime.agentChatService ?? null;
     };
@@ -37427,7 +37480,7 @@ async function runServe(
           active.push({ ...target, chatSessionId: fact.sessionId });
         }
       };
-      for (const project of projectRegistry.list()) {
+      for (const project of projectRegistry.list({ skipOrigins: true })) {
         const scope = scopeRegistry.getIfReady(project.projectId);
         collect(scope?.runtime.agentChatService, { projectRoot: project.rootPath });
       }
@@ -37921,7 +37974,7 @@ async function runServe(
       typeof input.rootPath === "string" && input.rootPath.trim()
         ? path.resolve(input.rootPath)
         : "";
-    const records = projectRegistry.list();
+    const records = projectRegistry.list({ skipOrigins: true });
     const idRecord =
       requestedId.length > 0
         ? records.find((candidate) => candidate.projectId === requestedId) ?? null
@@ -37931,7 +37984,9 @@ async function runServe(
         ? records.find((candidate) => path.resolve(candidate.rootPath) === requestedRootPath) ?? null
         : null;
     const conflict = Boolean(idRecord && rootRecord && idRecord.projectId !== rootRecord.projectId);
-    return { requestedId, requestedRootPath, record: conflict ? null : idRecord ?? rootRecord, conflict };
+    // Only the project asked for has its folder read, for its origin.
+    const found = conflict ? null : idRecord ?? rootRecord;
+    return { requestedId, requestedRootPath, record: found && projectRegistry.get(found.projectId), conflict };
   };
   const forgetHeadlessMobileProject = async (
     input: SyncProjectForgetRequestPayload,
@@ -38040,16 +38095,16 @@ async function runServe(
     listProjects: async () => {
       const activeHostProjectId = scopeRegistry.getActiveSyncHostProjectId();
       const catalogHostProjectId = activeHostProjectId ?? preferredSyncProjectId;
+      // Asks each folder whether it is there before it reads one.
+      const listed = await projectRegistry.listForRpc();
       const records = includeHostProjectInCatalog(
-        projectRegistry.listRecent(),
-        catalogHostProjectId
-          ? projectRegistry.get(catalogHostProjectId)
-          : null,
+        listed.filter((record) => record.catalogVisibility === "recent"),
+        listed.find((record) => record.projectId === catalogHostProjectId) ?? null,
       );
       const states = await readProjectFolderStates(records);
       const projects = records
         .map((record, index) => {
-          // The check above is the only look at the folder: a blocking one
+          // The checks above are the only look at the folder: a blocking one
           // on a mount that never answers would hold the whole brain. A
           // refused project is there (it froze while opening), and a disk
           // that did not answer in time may still hold its folder.
@@ -38901,7 +38956,7 @@ async function runServe(
       if (cloudWaits) {
         runtime.automationService?.eventWaits.setAdmissionCheck(() => {
           // The rest save registers no wakes at all while a project's rules and waits can't be read.
-          if (projectRegistry.list().some((record) => !scopeRegistry.getIfReady(record.projectId))) {
+          if (projectRegistry.list({ skipOrigins: true }).some((record) => !scopeRegistry.getIfReady(record.projectId))) {
             throw new Error("This Cloud computer cannot register an event wake while one of its projects is not open. Open or remove that project, then try again.");
           }
           const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
@@ -40045,7 +40100,7 @@ async function runServe(
       // registry still opens a project with open strikes alone
       // (`opensAlone`), and a cloud computer holds few projects, each open
       // from here on anyway.
-      await Promise.all(projectRegistry.list().map((project) =>
+      await Promise.all(projectRegistry.list({ skipOrigins: true }).map((project) =>
         // Not a use of the project: its "last opened" (and the folder a new
         // project defaults to beside) stays the person's.
         scopeRegistry.get(project.projectId, { touch: false }).then(
@@ -40209,7 +40264,7 @@ async function runServe(
   if (cloudInstanceId) {
     // A history fill that died with the last brain left git's automatic maintenance off in its copy.
     void import("../../desktop/src/main/services/projects/cloudPartialClone").then(async ({ clearStaleHistoryFillPause }) => {
-      for (const project of projectRegistry.list()) await clearStaleHistoryFillPause(project.rootPath, headlessProjectLogger);
+      for (const project of projectRegistry.list({ skipOrigins: true })) await clearStaleHistoryFillPause(project.rootPath, headlessProjectLogger);
     }).catch((error: unknown) => {
       headlessProjectLogger.warn("project_scaffold.history_fill_pause_clear_failed", { error: error instanceof Error ? error.message : String(error) });
     });
@@ -40393,7 +40448,7 @@ async function runServe(
       machineKey: thisMachineKey,
       // A missing registered project makes subscription snapshots incomplete.
       openRuntimes: async () => {
-        const booted = await Promise.all(projectRegistry.list().map(async (record) => {
+        const booted = await Promise.all(projectRegistry.list({ skipOrigins: true }).map(async (record) => {
           const runtime = await bootedProjectRuntime(record.projectId);
           return runtime ? { projectId: record.projectId, runtime } : null;
         }));
@@ -40424,7 +40479,7 @@ async function runServe(
         : {}),
       backupLanes: laneBackup.createBackupLaneLister({
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
-        projects: () => projectRegistry.list().map((record) => ({
+        projects: () => projectRegistry.list({ skipOrigins: true }).map((record) => ({
           projectId: record.projectId,
           rootPath: record.rootPath,
           booted: () => bootedProjectRuntime(record.projectId),
@@ -40457,7 +40512,7 @@ async function runServe(
       api: accountCloudApi,
       // The message's own project first, then any project here that has the chat.
       locateChat: async (message) => {
-        const records = projectRegistry.list();
+        const records = projectRegistry.list({ skipOrigins: true });
         const named = message.projectId ? records.find((record) => record.projectId === message.projectId) : undefined;
         for (const record of named ? [named, ...records.filter((entry) => entry !== named)] : records) {
           const scope = await scopeRegistry.get(record.projectId).catch(() => null);
@@ -40499,7 +40554,7 @@ async function runServe(
         const laneId = message.laneId;
         if (!laneId) return null;
         const { chatRestoreSettled, restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
-        for (const record of projectRegistry.list()) {
+        for (const record of projectRegistry.list({ skipOrigins: true })) {
           const scope = await scopeRegistry.get(record.projectId).catch(() => null);
           if (!scope) continue;
           const found = { projectId: record.projectId, rootPath: record.rootPath };
@@ -41372,6 +41427,8 @@ async function runServe(
     scouts?.router.dispose();
     await scouts?.botsScope.dispose().catch(() => undefined);
     scouts?.registry.dispose();
+    // Flush any dirty shared state (e.g. deleted-parent tombstones) and stop timers after scopes end.
+    crossScopeChats?.stop();
     // Machine desktops end with the brain (their apps quit; no hand-off).
     setProcessMachineDesktopHost(null);
     await machineDesktopHost.dispose().catch(() => undefined);
@@ -42093,7 +42150,7 @@ async function runServe(
           void runMachineWipe({
             adeHome: layout.adeDir,
             platform: process.platform,
-            projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
+            projectRoots: () => projectRegistry.list({ skipOrigins: true }).map((project) => project.rootPath),
             signReceipt: wipe.signReceipt,
             signOut: () => brainAccountAuthService.signOut(),
             sendReceipt: (receipt, gaps) => postMachineWipeReceipt(receipt, gaps),
@@ -42309,7 +42366,7 @@ async function runServe(
               }
             : null;
           const { opened } = await openLiveTurnScopesAfterStop(roots, {
-            projectIdAt: (root) => projectRegistry.list().find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
+            projectIdAt: (root) => projectRegistry.list({ skipOrigins: true }).find((entry) => pathsEqual(entry.rootPath, root))?.projectId ?? null,
             openProject: (projectId) => scopeRegistry.get(projectId),
             botsScope,
             stopping: () => serveShutdownStarted,
@@ -42740,7 +42797,7 @@ async function runServe(
         || brainAccountUserId() != null,
       accountOtherMachines: readAccountOtherMachines,
       // Every registered project, open or not: a guest's claim opens a closed one.
-      hostedLaneShares: () => countHostedLaneSharesOnDisk(projectRegistry.list().map((record) => record.rootPath)),
+      hostedLaneShares: () => countHostedLaneSharesOnDisk(projectRegistry.list({ skipOrigins: true }).map((record) => record.rootPath)),
       // `scouts` is null here only when their optional start failed: unknown, not none.
       scouts: () => (scouts ? scouts.registry.read().bots.length : null),
       updateInFlight: isMachineUpdateInFlight,
@@ -52550,7 +52607,12 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     // A project id of a machine's own registry: the other machine matches it
     // against its projects; here it is this computer's project with that id.
     const { ProjectRegistry } = await import("./services/projects/projectRegistry");
-    const findRecord = () => new ProjectRegistry(resolveMachineAdeLayout()).getFollowingMoves(typed);
+    const findRecord = () => {
+      const registry = new ProjectRegistry(resolveMachineAdeLayout());
+      // Another project's folder can be on a disk that never answers, and the saved ids are enough here.
+      if (remote) registry.setFolderReadSkip(() => true);
+      return registry.getFollowingMoves(typed);
+    };
     if (remote) {
       // `--all-machines` reads this computer too, where a moved folder has a new id.
       options.machineProject = (options.allMachines ? findRecord()?.projectId : null) ?? typed;
@@ -52594,11 +52656,15 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     );
   }
   const resolved = resolveAccountProject(selector, listed ? state.projects : {});
-  if (resolved.kind === "unknown") {
-    throw new CliUsageError(`Your ${BRAND.NAME} account has no project ${typed}. \`daex projects list --account\` lists them.`);
-  }
-  if (resolved.kind === "removed") {
-    throw new CliUsageError(`${resolved.name} was removed from your ${BRAND.NAME} account. Add it again from ${BRAND.NAME} to use it.`);
+  if (resolved.kind === "unknown" || resolved.kind === "removed") {
+    const refusal = resolved.kind === "unknown"
+      ? `Your ${BRAND.NAME} account has no project ${typed}. \`daex projects list --account\` lists them.`
+      : `${resolved.name} was removed from your ${BRAND.NAME} account. Add it again from ${BRAND.NAME} to use it.`;
+    if (!options.selectorFolder) throw new CliUsageError(refusal);
+    options.selectorRefusal = refusal;
+    options.machineProject = typed;
+    options.projectSelector = null;
+    return;
   }
   if (remote) {
     // The other machine matches the final id or the repository address.
