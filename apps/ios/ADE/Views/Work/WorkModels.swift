@@ -2052,11 +2052,27 @@ func workLatestTurnEndTurnId(in timeline: [WorkTimelineEntry]) -> String? {
 /// question every collapsible card asks — "is my turn still going?" — and it
 /// answers "no" for the whole transcript when nothing is streaming, which is
 /// what makes a reopened chat render entirely collapsed.
-func workEntryIdsAfterLatestTurnEnd(in timeline: [WorkTimelineEntry]) -> Set<String> {
+func workEntryIdsAfterLatestTurnEnd(
+  in timeline: [WorkTimelineEntry],
+  endedTurnIds: Set<String> = []
+) -> Set<String> {
   var ids = Set<String>()
   for entry in timeline.reversed() {
     if case .turnEndMarker = entry.payload {
       return ids
+    }
+    if !endedTurnIds.isEmpty {
+      if let turnId = normalizedWorkTurnId(entry.turnId), endedTurnIds.contains(turnId) {
+        return ids
+      }
+      if case .message(let message) = entry.payload {
+        if let turnId = normalizedWorkTurnId(message.turnId), endedTurnIds.contains(turnId) {
+          return ids
+        }
+        if message.leadUserUpdate {
+          continue
+        }
+      }
     }
     ids.insert(entry.id)
   }

@@ -1555,15 +1555,38 @@ struct WorkSessionDestinationContent: View {
     refreshArtifactContentRenderSignature()
   }
 
+  /// The chat's raw Lead config before deterministic avatar fallback resolution.
+  /// Prefers the live source for this chat: local `session` for active-project
+  /// chats, live fleet/hub roster for remote & foreign-project chats, falling
+  /// back to `initialSession` only last so remote promote/customize/demote
+  /// never freeze on the open-time snapshot.
+  var rawChatLead: SessionLeadConfig? {
+    if isRemoteOnlyChat {
+      if let rosterChat = syncService.remoteMachineRosterChat(sessionId: sessionId) {
+        return rosterChat.lead
+      }
+      return (session ?? initialSession)?.lead
+    }
+    if let session {
+      return session.lead
+    }
+    if let rosterChat = syncService.remoteMachineRosterChat(sessionId: sessionId) {
+      return rosterChat.lead
+    }
+    return initialSession?.lead
+  }
+
   /// The chat's Lead identity; nil for any other chat.
   var chatLead: SessionLeadConfig? {
-    let row = session ?? initialSession
-    guard var lead = row != nil ? row?.lead : syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
-    else { return nil }
+    guard var lead = rawChatLead else { return nil }
+    let titleRow = session ?? initialSession
     // Settled here, where the title is known, so every face in the chat matches its row.
     lead.avatar.definition = resolveLeadAvatarSpec(
       lead,
-      seed: leadAvatarSeed(title: chatSummary?.title ?? row?.title, sessionId: sessionId)
+      seed: leadAvatarSeed(
+        title: chatSummary?.title ?? titleRow?.title ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.title,
+        sessionId: sessionId
+      )
     )
     return lead
   }
@@ -3715,6 +3738,7 @@ struct WorkSessionDestinationContent: View {
       hydratedLaneSubagentSessions: column.wrappedValue.hydratedLaneSubagentSessions,
       settledHydrationKey: column.wrappedValue.settledHydrationKey,
       remoteRosterTitlePublisher: column.wrappedValue.remoteRosterTitlePublisher,
+      remoteRosterLeadPublisher: column.wrappedValue.remoteRosterLeadPublisher,
       remoteRosterRowWait: RemoteRosterRowWait(
         sessionId: column.wrappedValue.sessionId,
         machineKey: column.wrappedValue.remoteRosterRowMachineKey,
@@ -3789,6 +3813,7 @@ struct WorkSessionDestinationContent: View {
       },
       onSettledSubagentsTask: { await column.wrappedValue.hydrateSettledSubagents() },
       onRemoteRosterTitle: { title in column.wrappedValue.followRemoteRosterTitle(title) },
+      onRemoteRosterLead: { snapshot in column.wrappedValue.followRemoteRosterLead(snapshot) },
       onLiveModelChangeHeard: {
         column.wrappedValue.reconcileChatSummaryModeFromCacheIfNeeded()
         Task { await column.wrappedValue.refreshChatSummaryFromHost() }
@@ -5101,6 +5126,44 @@ struct WorkSessionDestinationContent: View {
       .eraseToAnyPublisher()
   }
 
+  /// This chat's Lead config in its live remote or foreign-project roster.
+  /// Distinct `.unlisted` vs `.listed(nil)` ensures an explicit demote clears
+  /// the open chat's Lead state without clobbering pre-roster opens.
+  private var remoteRosterLeadPublisher: AnyPublisher<WorkRemoteRosterLeadSnapshot, Never> {
+    guard isRemoteOnlyChat, !personalChat else {
+      return Just(.unlisted).eraseToAnyPublisher()
+    }
+    let sessionId = sessionId
+    let syncService = syncService
+    let focusedPublisher = syncService.$rosterRevision
+      .map { [weak syncService] _ -> WorkRemoteRosterLeadSnapshot in
+        guard let syncService,
+              let chat = syncService.remoteMachineRosterChat(sessionId: sessionId)
+        else { return .unlisted }
+        return .listed(chat.lead)
+      }
+    guard let fleet = syncService.machineFleet else {
+      return focusedPublisher
+        .removeDuplicates()
+        .eraseToAnyPublisher()
+    }
+    let focusedKey = syncService.focusedMachineKey
+    let fleetPublisher = fleet.$machines
+      .map { machines -> WorkRemoteRosterLeadSnapshot in
+        for machine in machines where machine.machineKey != focusedKey {
+          for project in machine.projects {
+            if let chat = project.chats.first(where: { $0.id == sessionId }) {
+              return .listed(chat.lead)
+            }
+          }
+        }
+        return .unlisted
+      }
+    return Publishers.Merge(fleetPublisher, focusedPublisher)
+      .removeDuplicates()
+      .eraseToAnyPublisher()
+  }
+
   /// The computer whose roster can name this chat's row: the route's, when
   /// it is not the focused one. Nil for a chat on the focused computer.
   private var remoteRosterRowMachineKey: String? {
@@ -5139,6 +5202,20 @@ struct WorkSessionDestinationContent: View {
     remoteRosterTitleSeen = rosterTitle
     guard rosterTitle != chatSummary?.title else { return }
     Task { await refreshChatSummaryFromHost() }
+  }
+
+  @MainActor
+  private func followRemoteRosterLead(_ snapshot: WorkRemoteRosterLeadSnapshot) {
+    guard case .listed(let rosterLead) = snapshot else { return }
+    if var current = session {
+      if current.lead != rosterLead {
+        current.lead = rosterLead
+        session = current
+      }
+    } else if var initial = initialSession, initial.lead != rosterLead {
+      initial.lead = rosterLead
+      session = initial
+    }
   }
 
   @MainActor
@@ -5268,7 +5345,11 @@ struct WorkSessionDestinationContent: View {
       await refreshArtifacts(force: true)
     }
     await refreshChatSummaryFromHost()
-    if !isRemoteOnlyChat, let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != session {
+    if isRemoteOnlyChat {
+      if let rosterChat = syncService.remoteMachineRosterChat(sessionId: sessionId) {
+        followRemoteRosterLead(.listed(rosterChat.lead))
+      }
+    } else if let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != session {
       session = refreshedSession
     }
   }
@@ -6398,6 +6479,11 @@ private struct WorkSessionDestinationCloudAndStateModifier: ViewModifier {
   }
 }
 
+private enum WorkRemoteRosterLeadSnapshot: Equatable {
+  case unlisted
+  case listed(SessionLeadConfig?)
+}
+
 private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let syncService: SyncService
   let sessionId: String
@@ -6419,6 +6505,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let hydratedLaneSubagentSessions: [TerminalSessionSummary]
   let settledHydrationKey: String
   let remoteRosterTitlePublisher: AnyPublisher<String?, Never>
+  let remoteRosterLeadPublisher: AnyPublisher<WorkRemoteRosterLeadSnapshot, Never>
   let remoteRosterRowWait: RemoteRosterRowWait
 
   let onAppear: () -> Void
@@ -6444,6 +6531,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let onChildRosterChanged: () -> Void
   let onSettledSubagentsTask: () async -> Void
   let onRemoteRosterTitle: (String?) -> Void
+  let onRemoteRosterLead: (WorkRemoteRosterLeadSnapshot) -> Void
   let onLiveModelChangeHeard: () -> Void
   let onAdoptRemoteRosterRow: () async -> Void
   let onDisappear: () -> Void
@@ -6553,6 +6641,7 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
       .onChange(of: hydratedLaneSubagentSessions) { _, _ in onChildRosterChanged() }
       .task(id: settledHydrationKey) { await onSettledSubagentsTask() }
       .onReceive(remoteRosterTitlePublisher) { title in onRemoteRosterTitle(title) }
+      .onReceive(remoteRosterLeadPublisher) { snapshot in onRemoteRosterLead(snapshot) }
       .onReceive(syncService.chatLiveModelChangeHeard) { changedSessionId in
         guard changedSessionId == sessionId else { return }
         onLiveModelChangeHeard()

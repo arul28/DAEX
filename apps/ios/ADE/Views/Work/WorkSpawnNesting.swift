@@ -469,13 +469,15 @@ func workIsTopLevelWorkSession(
   }
 }
 
-/// Nested status, highest first: failed > needs you > running > nothing.
+/// Nested status, highest first: needs you > running > failed > nothing.
 /// Declared lowest to highest so `Comparable` ranks them.
+/// Matches desktop `summarizeLeadCrew` (`needsYou > running > failed`), so an
+/// old failed child never hides an actionable prompt or zeroes running crew.
 enum WorkNestedStatus: Int, Comparable {
   case none
+  case failed
   case running
   case needsYou
-  case failed
 
   static func < (lhs: WorkNestedStatus, rhs: WorkNestedStatus) -> Bool {
     lhs.rawValue < rhs.rawValue
@@ -572,6 +574,7 @@ func workNestedSubagentMarks(
     var inListSettled = 0
     var worst = WorkNestedStatus.none
     var statusCount = 0
+    var runningCount = 0
     for child in children {
       let row = workSessionRowPresentation(
         session: child,
@@ -587,6 +590,9 @@ func workNestedSubagentMarks(
       } else {
         status = .none
       }
+      if status == .running {
+        runningCount += 1
+      }
       if status > worst {
         worst = status
         statusCount = 1
@@ -600,7 +606,8 @@ func workNestedSubagentMarks(
     marks[parentId] = WorkNestedSubagentMark(
       count: totalCount,
       status: worst,
-      statusCount: statusCount
+      statusCount: statusCount,
+      runningCount: runningCount
     )
   }
   return marks
@@ -636,13 +643,22 @@ private func workNestedChildSort(_ lhs: TerminalSessionSummary, _ rhs: TerminalS
 }
 
 /// The one mark a parent's Work row shows for its nested subagents: how many,
-/// and the worst state among them (failed > needs you > running). The children
-/// themselves are listed only in the parent's Chat Info.
+/// the worst state among them (needs you > running > failed), and how many
+/// children are actively running regardless of whether another needs you.
 struct WorkNestedSubagentMark: Hashable {
   let count: Int
   let status: WorkNestedStatus
   /// Children in `status`; 0 when `status` is `.none`.
   let statusCount: Int
+  /// Active running children count, even when another child is `.needsYou`.
+  let runningCount: Int
+
+  init(count: Int, status: WorkNestedStatus, statusCount: Int, runningCount: Int? = nil) {
+    self.count = count
+    self.status = status
+    self.statusCount = statusCount
+    self.runningCount = runningCount ?? (status == .running ? statusCount : 0)
+  }
 
   /// "2 subagents, 1 needs you". Mirrors desktop `nestedSubagentMarkLabel`.
   var accessibilityLabel: String {

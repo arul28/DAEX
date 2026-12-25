@@ -524,26 +524,35 @@ func buildWorkRootSessionPresentation(
     now: now
   )
   let displaySessionIds = Set(displaySessions.map(\.id))
-  let spawnIndex = organization == .byLane
-    ? workIndexNestedSubagents(
-      sessions: displaySessions,
-      chatSummaries: chatSummaries,
-      now: now,
-      visibleParentIds: displaySessionIds
-    )
-    : WorkSpawnNestingIndex.empty
+  // Always compute full subagent nesting so Leads keep live crew marks (active
+  // rings, counts, needs-you/failed badges) in `.byStatus` and `.byTime`, while
+  // visual row nesting stays `.byLane`-only.
+  let fullSpawnIndex = workIndexNestedSubagents(
+    sessions: displaySessions,
+    chatSummaries: chatSummaries,
+    now: now,
+    visibleParentIds: displaySessionIds
+  )
+  let spawnIndex = organization == .byLane ? fullSpawnIndex : WorkSpawnNestingIndex.empty
   let shellFiling = workAttachedShellGroupsByParentId(
     sessions: displaySessions,
     nestedChildToRootParentId: spawnIndex.nestedChildToRootParentId,
     chatSummaries: chatSummaries,
     now: now
   )
-  let subagentMarkByParentId = workNestedSubagentMarks(
-    from: spawnIndex,
+  let allSubagentMarks = workNestedSubagentMarks(
+    from: fullSpawnIndex,
     sessions: displaySessions,
     chatSummaries: chatSummaries,
     now: now
   )
+  let subagentMarkByParentId: [String: WorkNestedSubagentMark]
+  if organization == .byLane {
+    subagentMarkByParentId = allSubagentMarks
+  } else {
+    let leadIds = Set(displaySessions.lazy.filter(\.isLead).map(\.id))
+    subagentMarkByParentId = allSubagentMarks.filter { leadIds.contains($0.key) }
+  }
   // Nested subagents (listed nowhere; the parent row carries their mark) and
   // every filed shell, archived ones included: those are filed under their
   // chat but not listed, so they must not surface as top-level rows either.

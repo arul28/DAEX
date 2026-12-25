@@ -91,7 +91,8 @@ func buildWorkChatTimelineSnapshot(
     sourceList: sourceList,
     taskList: taskList,
     timeline: timeline,
-    isLead: isLead
+    isLead: isLead,
+    endedTurnIds: isLead ? workEndedTurnIds(from: transcript) : []
   )
 }
 
@@ -112,11 +113,17 @@ func makeWorkChatTimelineSnapshot(
   sourceList: WorkChatSourceList,
   taskList: WorkChatTaskListSnapshot?,
   timeline: [WorkTimelineEntry],
-  isLead: Bool = false
+  isLead: Bool = false,
+  endedTurnIds: Set<String> = []
 ) -> WorkChatTimelineSnapshot {
   // A Lead's hidden turn draws nothing, so the last reply on screen can belong
-  // to a finished turn. That one is not what is streaming.
-  let latestAssistantTail = latestWorkTimelineAssistantTail(timeline, openTurnOnly: isLead)
+  // to a finished turn (including a quiet turn whose turn-end marker was
+  // dropped). That reply is not what is streaming.
+  let latestAssistantTail = latestWorkTimelineAssistantTail(
+    timeline,
+    openTurnOnly: isLead,
+    endedTurnIds: endedTurnIds
+  )
   return WorkChatTimelineSnapshot(
     signature: signature,
     pendingInputs: pendingInputQueue.liveItems,
@@ -138,7 +145,7 @@ func makeWorkChatTimelineSnapshot(
     latestMessageAssistantId: latestAssistantTail?.id,
     latestMessageAssistantItemId: latestAssistantTail?.itemId,
     latestTurnEndTurnId: workLatestTurnEndTurnId(in: timeline),
-    liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline),
+    liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline, endedTurnIds: isLead ? endedTurnIds : []),
     timeline: timeline,
     firstTeamStartToolCardId: toolCards.first(where: { workTeamStartProvider($0) != nil })?.id
   )
@@ -678,13 +685,42 @@ private struct WorkTimelineAssistantTail {
   let itemId: String?
 }
 
+/// Every turn id that has already received a `.done` event in `transcript`,
+/// including quiet background turns whose `.turnEndMarker` is hidden from a
+/// Lead's timeline.
+func workEndedTurnIds(from transcript: [WorkChatEnvelope]) -> Set<String> {
+  var ids = Set<String>()
+  for envelope in transcript {
+    if case .done(_, _, _, let turnId, _, _, _) = envelope.event,
+       let key = normalizedWorkTurnId(turnId) {
+      ids.insert(key)
+    }
+  }
+  return ids
+}
+
 private func latestWorkTimelineAssistantTail(
   _ timeline: [WorkTimelineEntry],
-  openTurnOnly: Bool
+  openTurnOnly: Bool,
+  endedTurnIds: Set<String> = []
 ) -> WorkTimelineAssistantTail? {
   for entry in timeline.reversed() {
     if openTurnOnly, case .turnEndMarker = entry.payload { return nil }
+    if openTurnOnly,
+       let turnId = normalizedWorkTurnId(entry.turnId),
+       endedTurnIds.contains(turnId) {
+      return nil
+    }
     guard case .message(let message) = entry.payload else { continue }
+    if openTurnOnly {
+      // `leadUserUpdate` is a complete one-shot post (never streamed deltas),
+      // and a completed quiet turn's marker is dropped from the Lead timeline —
+      // never reopen either as streaming during a subsequent quiet wake.
+      if message.leadUserUpdate { return nil }
+      if let turnId = normalizedWorkTurnId(message.turnId), endedTurnIds.contains(turnId) {
+        return nil
+      }
+    }
     return WorkTimelineAssistantTail(
       id: message.role == "assistant" ? message.id : nil,
       itemId: message.role == "assistant" ? message.itemId : nil

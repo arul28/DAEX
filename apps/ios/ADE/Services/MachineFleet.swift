@@ -1213,6 +1213,20 @@ final class MachineFleet: ObservableObject {
     }
   }
 
+  /// Mirrors a Lead promote/customize/generate/demote into the in-memory fleet
+  /// roster immediately so open remote chats and the customize sheet read the
+  /// authoritative config without waiting for the next roster delta.
+  func applyLocalSessionLeadUpdate(sessionId: String, lead: SessionLeadConfig?) {
+    var anyChanged = false
+    for connection in connections.values {
+      if connection.applyLocalSessionLeadUpdate(sessionId: sessionId, lead: lead) {
+        anyChanged = true
+      }
+    }
+    guard anyChanged else { return }
+    publish()
+  }
+
   /// Republish with the order and live set of the last reconcile. Roster
   /// deltas land here; they must not re-read saved profiles or the keychain.
   private func publish() {

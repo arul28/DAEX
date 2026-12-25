@@ -4603,7 +4603,9 @@ struct WorkRootListScreen: View, Equatable {
     // Typed locals keep the row initializer (at the type-checker's limit)
     // free of conditional closure expressions.
     let live = rest == nil
-    let leadActionsAvailable = live && syncService.supportsLeadActions(sessionId: session.id)
+    let leadActionsAvailable = live
+      && session.toolType != "t3-chat"
+      && syncService.supportsLeadActions(sessionId: session.id)
     let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
       ? WorkSessionLeadMenuActions(
         onPromote: promoteSessionToLead,

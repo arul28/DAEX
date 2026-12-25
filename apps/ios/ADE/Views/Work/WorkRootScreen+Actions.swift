@@ -86,25 +86,43 @@ extension WorkRootListScreen {
     }
   }
 
+  /// Whether a Lead lives on another machine or in a foreign project (outside
+  /// the active project's local SQLite replica) and needs a remote refresh.
+  private func leadNeedsRemoteRefresh(_ sessionId: String) -> Bool {
+    syncService.isRemoteMachineChat(sessionId: sessionId)
+      || syncService.remoteMachineChat(sessionId: sessionId) != nil
+      || syncService.localSession(id: sessionId) == nil
+  }
+
   /// Turns a regular Work chat into a DAEX Lead.
   @MainActor
   func promoteSessionToLead(_ session: TerminalSessionSummary) {
-    changeLead { try await syncService.promoteToLead(sessionId: session.id, title: session.title) }
+    guard session.toolType != "t3-chat" else { return }
+    changeLead(refreshRemote: leadNeedsRemoteRefresh(session.id)) {
+      try await syncService.promoteToLead(sessionId: session.id, title: session.title)
+    }
   }
 
   /// Turns a Lead back into a regular Work chat.
   @MainActor
   func demoteSessionFromLead(_ session: TerminalSessionSummary) {
-    changeLead { try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true) }
+    changeLead(refreshRemote: leadNeedsRemoteRefresh(session.id)) {
+      try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true)
+    }
   }
 
   /// `keepsThreads`: the person's answer to the Lead's delete question.
   @MainActor
-  func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) {
-    changeLead(refreshRemote: true) {
+  func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
+    do {
       try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
       forgetArchivedSession(plan.lead.id)
+      ADEHaptics.success()
+    } catch {
+      ADEHaptics.error()
+      leadErrorMessage = error.localizedDescription
     }
+    await reloadAfterLeadChange(refreshRemote: true)
   }
 
   /// Shows a change at once (it is in this phone's database before the machine
@@ -132,7 +150,7 @@ extension WorkRootListScreen {
   func leadDeletePlan(for session: TerminalSessionSummary) -> WorkLeadDeletePlan? {
     syncService.leadDeletePlan(
       for: session,
-      sessions: mergedSessions,
+      sessions: syncService.leadDeleteCandidateSessions(additional: mergedSessions),
       chatSummaries: chatSummaries,
       listedCount: max(
         sessionPresentation.subagentMarkByParentId[session.id]?.count ?? 0,
@@ -147,7 +165,9 @@ extension WorkRootListScreen {
       savingAsScout: $scoutLeadTarget,
       deleting: $leadDeletePlan,
       errorMessage: $leadErrorMessage,
-      onChanged: { await reloadAfterLeadChange() },
+      onChanged: { sessionId in
+        await reloadAfterLeadChange(refreshRemote: leadNeedsRemoteRefresh(sessionId))
+      },
       onDelete: deleteLead,
       onMadeScout: { Task { await reloadAfterLeadChange(refreshRemote: true) } }
     )

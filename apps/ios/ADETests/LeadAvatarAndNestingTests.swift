@@ -381,6 +381,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "lead-1",
       sessions: [lead, managedChild, sameLaneChild],
       chatSummaries: [:],
+      focusedMachineKey: nil,
       now: now
     )
 
@@ -508,6 +509,213 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       XCTAssertEqual(resumed.timeline, full.timeline)
       XCTAssertEqual(resumed.signature, full.signature)
     }
+  }
+
+  func testCompletedLeadUserUpdateIsNotTaggedStreamingDuringSubsequentQuietWake() {
+    let subsequentWake = """
+      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:00.000Z","sequence":14,"event":{"type":"status","turnStatus":"started","turnId":"t3"}}
+      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:01.000Z","sequence":15,"event":{"type":"tool_call","tool":"Bash","args":{"command":"git status"},"itemId":"i3","turnId":"t3"}}
+      """
+    let transcript = parseWorkChatTranscript(leadThreadJSONL + "\n" + subsequentWake)
+    let full = buildWorkChatTimelineSnapshot(
+      transcript: transcript,
+      fallbackEntries: [],
+      artifacts: [],
+      localEchoMessages: [],
+      isLead: true
+    )
+    var fold = ChatThreadTimelineFold()
+    let resumed = fold.snapshot(
+      transcript: transcript,
+      artifacts: [],
+      localEchoMessages: [],
+      usageLimitTurnId: nil,
+      isLead: true
+    )
+
+    XCTAssertTrue(full.transcriptIndicatesActiveTurn)
+    XCTAssertNil(full.latestMessageAssistantId, "Completed leadUserUpdate from quiet turn t2 must not be tagged streaming during quiet wake t3")
+    XCTAssertNil(full.latestMessageAssistantItemId)
+    XCTAssertEqual(resumed.latestMessageAssistantId, full.latestMessageAssistantId)
+    XCTAssertEqual(resumed.liveTurnEntryIds, full.liveTurnEntryIds)
+
+    let updateEntry = full.timeline.first { entry in
+      if case .message(let message) = entry.payload {
+        return message.markdown == "The release is out"
+      }
+      return false
+    }
+    XCTAssertNotNil(updateEntry)
+    if let updateEntry {
+      XCTAssertFalse(full.liveTurnEntryIds.contains(updateEntry.id))
+    }
+  }
+
+  // MARK: - Delete Safety, Crew Precedence & Start Config Contracts
+
+  func testLeadDeletePlanTracksDeletedComputerSavedCopiesForPermanentWarning() {
+    let leadConfig = createDefaultLeadConfig(seed: "lead-del", promotedAt: "2026-12-24T09:00:00Z")
+    let lead = makeSession(id: "lead-del", laneId: "lane-main", lead: leadConfig)
+    let liveThread = makeSession(id: "t-live", laneId: "lane-a", spawnKind: .subagent, parentId: "lead-del")
+    let goneThread = makeSession(id: "t-gone", laneId: "lane-b", spawnKind: .subagent, parentId: "lead-del")
+
+    let safePlan = WorkLeadDeletePlan(
+      lead: lead,
+      threads: [liveThread],
+      threadCount: 1,
+      cloudCount: 1,
+      leadComputerGone: false,
+      deletedThreadIds: []
+    )
+    XCTAssertEqual(safePlan.deletedThreadCount, 0)
+    XCTAssertFalse(safePlan.warnsPermanentSavedCopyLoss)
+
+    let mixedPlan = WorkLeadDeletePlan(
+      lead: lead,
+      threads: [liveThread, goneThread],
+      threadCount: 2,
+      cloudCount: 2,
+      leadComputerGone: false,
+      deletedThreadIds: ["t-gone"]
+    )
+    XCTAssertEqual(mixedPlan.deletedThreadCount, 1)
+    XCTAssertTrue(mixedPlan.warnsPermanentSavedCopyLoss)
+
+    let goneLeadPlan = WorkLeadDeletePlan(
+      lead: lead,
+      threads: [liveThread],
+      threadCount: 1,
+      cloudCount: 1,
+      leadComputerGone: true,
+      deletedThreadIds: []
+    )
+    XCTAssertTrue(goneLeadPlan.warnsPermanentSavedCopyLoss)
+  }
+
+  func testLeadCrewStatusPrecedenceMatchesDesktopAndPersistsOutsideByLane() {
+    let now = ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z")!
+    let leadConfig = createDefaultLeadConfig(seed: "lead-crew", promotedAt: "2026-12-24T09:00:00Z")
+
+    let lead = makeSession(id: "lead-crew", laneId: "lane-main", status: "running", runtimeState: "idle", lead: leadConfig)
+    let failedChild = makeSession(
+      id: "c-failed",
+      laneId: "lane-a",
+      status: "failed",
+      runtimeState: "failed",
+      spawnKind: .subagent,
+      parentId: "lead-crew"
+    )
+    let runningA = makeSession(
+      id: "c-run-1",
+      laneId: "lane-b",
+      status: "running",
+      runtimeState: "running",
+      spawnKind: .subagent,
+      parentId: "lead-crew"
+    )
+    let runningB = makeSession(
+      id: "c-run-2",
+      laneId: "lane-c",
+      status: "running",
+      runtimeState: "running",
+      spawnKind: .subagent,
+      parentId: "lead-crew"
+    )
+    let needsYouChild = makeSession(
+      id: "c-needs",
+      laneId: "lane-d",
+      status: "running",
+      runtimeState: "waiting-input",
+      pendingInputItemId: "ask-1",
+      spawnKind: .subagent,
+      parentId: "lead-crew"
+    )
+
+    // 1. Running crew outranks an older failed child (`running > failed`) and preserves runningCount.
+    let runningOverFailed = [lead, failedChild, runningA, runningB]
+    let runIndex = workIndexNestedSubagents(
+      sessions: runningOverFailed,
+      chatSummaries: [:],
+      now: now,
+      visibleParentIds: Set(runningOverFailed.map(\.id))
+    )
+    let runMark = workNestedSubagentMarks(from: runIndex, sessions: runningOverFailed, chatSummaries: [:], now: now)["lead-crew"]
+    XCTAssertEqual(runMark?.status, .running)
+    XCTAssertEqual(runMark?.runningCount, 2)
+    XCTAssertEqual(leadAvatarAppearance(session: lead, summary: nil, crew: runMark, now: now).state, .working)
+    XCTAssertEqual(workLeadUrgency(session: lead, summary: nil, crew: runMark, now: now), .none)
+
+    // 2. Needs-you outranks both running and failed (`needsYou > running > failed`) while keeping runningCount accurate.
+    let allCrew = [lead, failedChild, runningA, needsYouChild]
+    let needsIndex = workIndexNestedSubagents(
+      sessions: allCrew,
+      chatSummaries: [:],
+      now: now,
+      visibleParentIds: Set(allCrew.map(\.id))
+    )
+    let needsMark = workNestedSubagentMarks(from: needsIndex, sessions: allCrew, chatSummaries: [:], now: now)["lead-crew"]
+    XCTAssertEqual(needsMark?.status, .needsYou)
+    XCTAssertEqual(needsMark?.runningCount, 1)
+    XCTAssertEqual(leadAvatarAppearance(session: lead, summary: nil, crew: needsMark, now: now).state, .blocked)
+    XCTAssertEqual(workLeadUrgency(session: lead, summary: nil, crew: needsMark, now: now), .needsYou)
+
+    // 3. Failed surfaces when no crew needs you or is actively running.
+    let failedOnly = [lead, failedChild]
+    let failIndex = workIndexNestedSubagents(
+      sessions: failedOnly,
+      chatSummaries: [:],
+      now: now,
+      visibleParentIds: Set(failedOnly.map(\.id))
+    )
+    let failMark = workNestedSubagentMarks(from: failIndex, sessions: failedOnly, chatSummaries: [:], now: now)["lead-crew"]
+    XCTAssertEqual(failMark?.status, .failed)
+    XCTAssertEqual(failMark?.runningCount, 0)
+    XCTAssertEqual(leadAvatarAppearance(session: lead, summary: nil, crew: failMark, now: now).state, .blocked)
+    XCTAssertEqual(workLeadUrgency(session: lead, summary: nil, crew: failMark, now: now), .failed)
+
+    // 4. `.byStatus` and `.byTime` preserve Lead crew marks while keeping flat rows un-nested.
+    for org in [WorkSessionOrganization.byStatus, .byTime] {
+      let presentation = buildWorkRootSessionPresentation(
+        sessions: runningOverFailed,
+        optimisticSessions: [:],
+        chatSummaries: [:],
+        archivedSessionIds: [],
+        selectedStatus: .all,
+        selectedLaneId: "all",
+        searchText: "",
+        organization: org,
+        orderedLanes: [],
+        now: now
+      )
+      XCTAssertEqual(presentation.subagentMarkByParentId["lead-crew"]?.status, .running)
+      XCTAssertEqual(presentation.subagentMarkByParentId["lead-crew"]?.runningCount, 2)
+      XCTAssertTrue(presentation.topLevelDisplaySessionIds.contains("c-run-1"))
+      XCTAssertTrue(presentation.topLevelDisplaySessionIds.contains("c-run-2"))
+    }
+  }
+
+  func testNewLeadStartConfigOmitsStarterDefinitionAndDraftPreservesSavedBaseline() throws {
+    let config = newLeadStartConfig(promotedAt: "2026-12-24T09:00:00Z")
+    XCTAssertNil(config.avatar.definition)
+    XCTAssertEqual(config.avatar.material, .fluffy)
+
+    let encoded = try XCTUnwrap(SessionLeadConfigCoding.encode(config))
+    XCTAssertFalse(encoded.contains("\"definition\""), "Omitted definition lets host Stage 1 Jev quick-pick run")
+    XCTAssertFalse(resolveLeadAvatarSpec(config, seed: "lead-new").body.path.isEmpty)
+
+    // Sequential picks after markSaved must build on the saved baseline rather than clobbering prior shape picks.
+    var draft = LeadAvatarDraft(lead: config, seed: "lead-new")
+    let rocket = try XCTUnwrap(lookupLeadCatalogItem("rocket")?.spec)
+    draft.pick(spec: rocket)
+    let firstEdit = draft
+    let firstSaved = firstEdit.config()
+    XCTAssertEqual(firstSaved.avatar.definition?.id, "rocket")
+    draft.markSaved(firstEdit, saved: firstSaved)
+
+    draft.pick(colorHex: "#3ecf8e")
+    let secondSaved = draft.config()
+    XCTAssertEqual(secondSaved.avatar.definition?.id, "rocket")
+    XCTAssertEqual(secondSaved.avatar.color, "#3ecf8e")
   }
 
   private var leadThreadJSONL: String {

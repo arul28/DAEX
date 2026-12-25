@@ -54,15 +54,22 @@ func leadAvatarAppearance(
   let interrupted = session.lastTurnInterrupted == true || summary?.lastTurnInterrupted == true
   let neverPrompted = session.awaitingFirstPrompt == true
     || workChatAwaitingFirstPrompt(session: session, summary: summary)
+  let activeCrewCount = crew?.runningCount ?? 0
+  let atWork = isLeadRunning || activeCrewCount > 0
+  let needsYou = phase == .needsYou || crew?.status == .needsYou
+  // Matches desktop `summarizeLeadCrew`: `needsYou > running > failed`, so an
+  // active crew or actionable prompt outranks an older failed child.
+  let hasFailed = (phase == .failed || crew?.status == .failed) && !needsYou && !atWork
   return deriveLeadAvatarAppearance(
     isLeadRunning: isLeadRunning,
-    activeCrewCount: crew?.status == .running ? (crew?.statusCount ?? 0) : 0,
-    needsYou: phase == .needsYou || crew?.status == .needsYou,
-    hasFailed: phase == .failed || crew?.status == .failed,
+    activeCrewCount: activeCrewCount,
+    needsYou: needsYou,
+    hasFailed: hasFailed,
     isWaiting: canonical.restingOnPrWatch
       || session.isSnoozed(now: now)
       || workScheduledWakeIsPending(summary?.nextWakeAt, now: now),
-    isDone: (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
+    isDone: !atWork && !needsYou && !hasFailed
+      && (phase == .ready || phase == .idle) && !interrupted && !neverPrompted
   )
 }
 

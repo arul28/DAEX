@@ -268,7 +268,9 @@ struct WorkSessionSettingsSheet: View {
             }
           }
 
-          if syncService.supportsLeadActions(sessionId: sessionId) {
+          if summary.provider != "t3-chat",
+             (syncService.localSession(id: sessionId)?.toolType ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.toolType) != "t3-chat",
+             syncService.supportsLeadActions(sessionId: sessionId) {
             leadCard
           }
 

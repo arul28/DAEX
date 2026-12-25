@@ -1696,6 +1696,34 @@ final class MachineConnection {
   }
 
 
+  /// Updates one chat's Lead configuration in this connection's cached roster
+  /// immediately after a Lead mutation succeeds, before the host's next roster
+  /// delta lands. Returns true when any row changed.
+  @discardableResult
+  func applyLocalSessionLeadUpdate(sessionId: String, lead: SessionLeadConfig?) -> Bool {
+    var changed = false
+    for pIndex in rosterProjects.indices {
+      if let cIndex = rosterProjects[pIndex].chats.firstIndex(where: { $0.id == sessionId }),
+         rosterProjects[pIndex].chats[cIndex].lead != lead {
+        rosterProjects[pIndex].chats[cIndex].lead = lead
+        changed = true
+      }
+    }
+    for projectId in rosterOlderChats.keys {
+      if var state = rosterOlderChats[projectId],
+         let cIndex = state.chats.firstIndex(where: { $0.id == sessionId }),
+         state.chats[cIndex].lead != lead {
+        state.chats[cIndex].lead = lead
+        rosterOlderChats[projectId] = state
+        changed = true
+      }
+    }
+    guard changed else { return false }
+    rosterRevision &+= 1
+    schedulePersistRoster()
+    return true
+  }
+
   /// Drops a roster save that waits to run. The fleet calls it when the
   /// account leaves: the account change purges the roster caches, and a save
   /// that captured the old roster must not write it back.
