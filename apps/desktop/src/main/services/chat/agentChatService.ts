@@ -52125,7 +52125,7 @@ export function createAgentChatService(args: {
       });
       if (zenReason) {
         markOpenCodeZenModelUnhealthy(runtime.modelDescriptor.id, zenReason);
-        if (turn.zenFallbackRetry && turn.mapper.finalText().length === 0) {
+        if (turn.zenFallbackRetry && turn.mapper.finalText().length === 0 && !turn.mapper.hasToolWork()) {
           const replacementId = pickHealthyOpenCodeZenReplacement({
             currentModelId: runtime.modelDescriptor.id,
             triedModelIds: turn.triedZenModelIds,
@@ -53485,9 +53485,13 @@ export function createAgentChatService(args: {
             ...(nativeSkillId ? { skills: [{ id: nativeSkillId }] } : {}),
           });
           // The prompt's message id, the point a file rewind restores to
-          // (`session.revert.stage`).
+          // (`session.revert.stage`). Preserve the original admission point if
+          // a retry runs under the same user turn id.
           if (typeof admitted?.id === "string" && admitted.id) {
-            managed.rewindPointIds = { ...rewindPointIdsOf(managed), [turn.turnId]: admitted.id };
+            const existingRewind = rewindPointIdsOf(managed);
+            if (!existingRewind[turn.turnId]) {
+              managed.rewindPointIds = { ...existingRewind, [turn.turnId]: admitted.id };
+            }
           }
         }
         turn.admittedAt = Date.now();

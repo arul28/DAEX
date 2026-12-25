@@ -296,6 +296,21 @@ describe("preConnectAnalytics sign-up attribution", () => {
     expect(handoff.get("utm_source")).toBe("twitter");
     expect(handoff.get("utm_medium")).toBe("social");
     expect(handoff.get("utm_campaign")).toBe("launch");
+
+    // Also survives when localStorage.getItem succeeds (returning null) while setItem throws QuotaExceededError.
+    vi.resetModules();
+    const { localStorage: quotaStore } = installFakeBrowser(VALID_UA);
+    vi.spyOn(quotaStore, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
+    (window.location as { href: string }).href =
+      "https://app.ade-app.dev/?daex_src=x&daex_entry=hero&daex_campaign=surge-13&utm_source=twitter";
+    const quotaMod = await import("./preConnectAnalytics");
+    quotaMod.rememberSignupSourceFromUrl();
+    (window.location as { href: string }).href = "https://app.ade-app.dev/";
+    const quotaHandoff = new URL(quotaMod.webBrowserHandoffHref()).searchParams;
+    expect(quotaHandoff.get("daex_src")).toBe("x");
+    expect(quotaHandoff.get("daex_entry")).toBe("hero");
+    expect(quotaHandoff.get("daex_campaign")).toBe("surge-13");
+    expect(quotaHandoff.get("utm_source")).toBe("twitter");
   });
 
   // Privacy policy, Ads section: a Gravity click is kept only in the US or Canada, and daex.dev's "no" drops it.

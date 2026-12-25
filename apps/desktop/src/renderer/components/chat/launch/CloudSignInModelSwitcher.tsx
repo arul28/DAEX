@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
 import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
-import { isFreeModelId } from "../../../../shared/freeModels";
 import { getModelById } from "../../../../shared/modelRegistry";
 import { extractError } from "../../../lib/format";
 import { resolveChatRuntimeProvider } from "../../../lib/nativeLaunchControls";
@@ -19,6 +18,7 @@ import { Banner } from "../../ui/notice";
 export function CloudSignInModelSwitcher({
   launchId,
   currentModelId,
+  freeModelId = null,
   freeModelLabel = null,
   emphasize = false,
   disabled,
@@ -26,6 +26,8 @@ export function CloudSignInModelSwitcher({
 }: {
   launchId: string;
   currentModelId?: string | null;
+  /** Server's default free model id, used to guard legacy `/free-model` fallback so we never launch a different model than picked. */
+  freeModelId?: string | null;
   /** Label of the server's default free model, used only when falling back to legacy `/free-model`. */
   freeModelLabel?: string | null;
   emphasize?: boolean;
@@ -68,9 +70,10 @@ export function CloudSignInModelSwitcher({
         ? await switchCall({ launchId, provider, modelId: trimmed })
         : null;
 
-      // Older server fallback: if the user picked a free model and `/model` is
-      // not deployed yet, fall back cleanly to `/free-model`.
-      if ((!answer || (!answer.ok && answer.code === "unsupported")) && isFreeModelId(trimmed) && freeCall) {
+      // Older server fallback: only route to `/free-model` when the user picked
+      // the exact server-default free model (never silently launch a different model).
+      const matchesLegacyFreeDefault = Boolean(freeModelId && trimmed === freeModelId);
+      if ((!answer || (!answer.ok && answer.code === "unsupported")) && matchesLegacyFreeDefault && freeCall) {
         let freeAnswer = await freeCall({ launchId });
         if (!freeAnswer.ok && freeAnswer.code === "free_models_consent") {
           if (!(await askAdeFreeModelsConsentAnswer())) return;

@@ -183,6 +183,7 @@ function CloudSignInWayOuts({
             <CloudSignInModelSwitcher
               launchId={launchId}
               currentModelId={currentModelId}
+              freeModelId={signIn.freeModel?.modelId ?? null}
               freeModelLabel={signIn.freeModel?.label ?? null}
               emphasize={emphasizeWayOut && !hasFreeButton}
               disabled={freeMoved}

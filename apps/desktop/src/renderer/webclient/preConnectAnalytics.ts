@@ -1012,19 +1012,22 @@ function signupAttributionFromParams(params: URLSearchParams, source: string | n
 /** The kept campaign and first-touch utm values, for the sign-up's metadata (`daex_signup_campaign`, `daex_signup_utm_*`). */
 export function webSignupAttribution(): Record<string, string> | null {
   if (!allowed()) return null;
+  const fromMemory = (): Record<string, string> | null => (memorySignupAttribution ? { ...memorySignupAttribution } : null);
   try {
     const store = storage();
-    if (!store) return memorySignupAttribution ? { ...memorySignupAttribution } : null;
-    const parsed = JSON.parse(store.getItem(SIGNUP_ATTRIBUTION_KEY) ?? "null") as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== "object") return null;
+    if (!store) return fromMemory();
+    const raw = store.getItem(SIGNUP_ATTRIBUTION_KEY);
+    if (raw === null) return fromMemory();
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return fromMemory();
     const out: Record<string, string> = {};
     for (const key of ["campaign", ...UTM_PARAMS]) {
       const value = parsed[key];
       if (typeof value === "string" && signupCampaignSlug(value) === value) out[key] = value;
     }
-    return Object.keys(out).length > 0 ? out : null;
+    return Object.keys(out).length > 0 ? out : fromMemory();
   } catch {
-    return memorySignupAttribution ? { ...memorySignupAttribution } : null;
+    return fromMemory();
   }
 }
 
@@ -1044,8 +1047,14 @@ export function webSignupEntry(): string | null {
   try {
     const store = storage();
     if (!store) return fallback();
-    const parsed = JSON.parse(store.getItem(SIGNUP_ENTRY_KEY) ?? "null") as { entry?: unknown; at?: unknown } | null;
-    if (!parsed || typeof parsed.entry !== "string" || typeof parsed.at !== "number") return null;
+    const raw = store.getItem(SIGNUP_ENTRY_KEY);
+    if (raw === null) return fallback();
+    const parsed = JSON.parse(raw) as { entry?: unknown; at?: unknown } | null;
+    if (!parsed || typeof parsed.entry !== "string" || typeof parsed.at !== "number") return fallback();
+    if (memorySignupEntry && memorySignupEntry.at > parsed.at) {
+      const fresher = fallback();
+      if (fresher) return fresher;
+    }
     if (Date.now() - parsed.at > SIGNUP_ENTRY_TTL_MS || !SIGNUP_ENTRY.test(parsed.entry)) return null;
     return parsed.entry;
   } catch {
@@ -1276,13 +1285,15 @@ export function forgetWebGravityAttribution(): void {
 /** The kept first-touch slug, for the sign-up's metadata; the account server checks it against its list. */
 export function webSignupSource(): string | null {
   if (!allowed()) return null;
+  const fromMemory = (): string | null => (memorySignupSource && SIGNUP_SOURCE.test(memorySignupSource) ? memorySignupSource : null);
   try {
     const store = storage();
-    if (!store) return memorySignupSource && SIGNUP_SOURCE.test(memorySignupSource) ? memorySignupSource : null;
-    const value = store.getItem(SIGNUP_SOURCE_KEY) ?? null;
-    return value && SIGNUP_SOURCE.test(value) ? value : null;
+    if (!store) return fromMemory();
+    const value = store.getItem(SIGNUP_SOURCE_KEY);
+    if (value === null) return fromMemory();
+    return SIGNUP_SOURCE.test(value) ? value : fromMemory();
   } catch {
-    return memorySignupSource && SIGNUP_SOURCE.test(memorySignupSource) ? memorySignupSource : null;
+    return fromMemory();
   }
 }
 

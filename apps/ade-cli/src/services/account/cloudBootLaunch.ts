@@ -620,6 +620,26 @@ function launchPayloadOf(
       }
     : facts;
   const baseCreate = baseChat?.create && typeof baseChat.create === "object" ? baseChat.create as Record<string, unknown> : null;
+  const baseModelId = typeof baseCreate?.modelId === "string"
+    ? baseCreate.modelId
+    : typeof baseCreate?.model === "string"
+      ? baseCreate.model
+      : null;
+  const modelOrProviderChanged = Boolean(
+    baseCreate && chat && (
+      (typeof baseCreate.provider === "string" && baseCreate.provider !== chat.provider)
+      || (baseModelId !== null && baseModelId !== chat.modelId)
+    ),
+  );
+  // When the user switched models or providers during sign-in, drop the old
+  // model's effort/fast options so the replacement model starts cleanly.
+  const keptBaseCreate = baseCreate
+    ? (modelOrProviderChanged
+      ? Object.fromEntries(
+        Object.entries(baseCreate).filter(([key]) => key !== "reasoningEffort" && key !== "fastMode"),
+      )
+      : baseCreate)
+    : {};
   // An older app built the server's word from `permissionMode` alone, so a
   // pick made in the provider's own fields (Claude's full access) arrived as
   // the fallback "default" and the chat started asking. That fallback never
@@ -633,7 +653,7 @@ function launchPayloadOf(
     ? {
         chat: {
           create: {
-            ...(baseCreate ?? {}),
+            ...keptBaseCreate,
             provider: chat.provider,
             model: chat.modelId,
             modelId: chat.modelId,
