@@ -348,11 +348,11 @@ func cloudLaneStatusModel(
   // What it costs when on, from the catalog's prices (both under Pricing v3), for a computer that isn't on now:
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
   // The new-computer line's words (`CloudStartWords`), so a size reads one price everywhere.
-  // A second computer borrowed by a cloud-hosted chat runs at full price: omit ad pricing here.
-  let rateAdWords = (isBorrowed && chatRunsOnCloudComputer) ? nil : adWords
+  // A second computer borrowed by a cloud-hosted chat runs at full price: these words show no price with ads.
+  let adWords = adWords?.forComputer(borrowedByCloudChat: isBorrowed && chatRunsOnCloudComputer)
   let rateWhenOn: String? = isMac
-    ? offer.flatMap { $0.creditMilliPerMinute > 0 ? CloudStartWords.macPrice($0, words: words, ad: rateAdWords) : nil }
-    : tier.map { CloudStartWords.linuxPrice($0, words: words, ad: rateAdWords) }
+    ? offer.flatMap { $0.creditMilliPerMinute > 0 ? CloudStartWords.macPrice($0, words: words, ad: adWords) : nil }
+    : tier.map { CloudStartWords.linuxPrice($0, words: words, ad: adWords) }
   let whenOn: (String) -> String = { "When on: \($0)" }
 
   // Stopped or asleep with nothing wrong: four short lines at most.
@@ -390,16 +390,10 @@ func cloudLaneStatusModel(
     if let adWords, let listed = adWords.pricing.computer(instance?.id) {
       let now = CloudShownPrice(computer: listed, mac: isMac)
       let other = adWords.otherPrice(now)
-      let why: String?
-      if isBorrowed && chatRunsOnCloudComputer && !now.isAd && !now.onePrice && adWords.pricing.ads.available && adWords.pricing.ads.on && now.reason == "not_in_use" {
-        why = "Full price: this chat's ads cover its own computer."
-      } else {
-        why = adWords.whyLine(now, timeText: timeText, inChat: inChat && !(isBorrowed && chatRunsOnCloudComputer))
-      }
       price = CloudLaneStatusPrice(
         text: adWords.rateNow(now),
         other: other,
-        why: why,
+        why: adWords.whyLine(now, timeText: timeText, inChat: inChat),
         reduced: other == nil ? nil : now.isAd
       )
     } else if adWords == nil, let rateWhenOn {

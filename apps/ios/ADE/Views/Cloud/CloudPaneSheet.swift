@@ -1109,6 +1109,7 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   if instance.isUpdating { object["updating"] = true }
   if let runnerChatId = instance.runnerChatId { object["runnerChatId"] = runnerChatId }
   if let runnerProjectOrigin = instance.runnerProjectOrigin { object["runnerProjectOrigin"] = runnerProjectOrigin }
+  if let runnerChatInstanceIds = instance.runnerChatInstanceIds { object["runnerChatInstanceIds"] = runnerChatInstanceIds }
   guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
   return try? JSONDecoder().decode(CloudPhoneMachine.self, from: data)
 }

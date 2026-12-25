@@ -3642,7 +3642,7 @@ struct WorkSessionDestinationContent: View {
         let base = syncService.cloudSessionRest(sessionId) == .deleted
           ? "Its computer was deleted, so this can't be undone."
           : ""
-        Text(cloudPrependingBorrowedDelete(borrowed, subject: .chat, to: base))
+        Text(cloudPrependingBorrowedDelete(borrowed, subject: session.map(isChatSession) == false ? .session : .chat, to: base))
       }
       .alert("Rename session", isPresented: $sessionActionRenamePresented) {
         TextField("Title", text: $sessionActionRenameText)

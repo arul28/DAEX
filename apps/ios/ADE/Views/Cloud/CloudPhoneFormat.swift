@@ -774,9 +774,13 @@ func cloudComputersPhrase(_ count: Int) -> String {
 /// Whose borrowed DAEX Cloud computers a delete question warns about.
 enum CloudBorrowedDeleteSubject: Equatable {
   case chat
+  case sideChat
   case chats
+  case session
   case lane
   case lanes
+  /// A cloud computer that holds no lane.
+  case computer
   case scout
 }
 
@@ -790,12 +794,42 @@ func cloudBorrowedDeleteSentence(
   let owner: String
   switch subject {
   case .chat: owner = "this chat borrowed"
+  case .sideChat: owner = "the side chat borrowed"
   case .chats: owner = "these chats borrowed"
+  case .session: owner = "this session borrowed"
   case .lane: owner = "this lane's chats borrowed"
   case .lanes: owner = "these lanes' chats borrowed"
+  case .computer: owner = "this computer's chats borrowed"
   case .scout: owner = "this scout borrowed"
   }
-  return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). Anything saved only on \(borrowed.count == 1 ? "it" : "them") is gone."
+  return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). \(cloudBorrowedFilesGo(borrowed.count))"
+}
+
+private func cloudBorrowedFilesGo(_ count: Int) -> String {
+  "Anything saved only on \(count == 1 ? "it" : "them") is gone."
+}
+
+/// The delete question of a borrowed computer alone (the desktop's `deleteRunnerNow` and `BORROWED_COMPUTER_GOES`).
+enum CloudBorrowedDeleteWords {
+  /// "borrowed Mac": what a person calls one in a sentence.
+  static func noun(mac: Bool) -> String { mac ? "borrowed Mac" : "borrowed computer" }
+  static func name(mac: Bool) -> String { mac ? "Borrowed Mac" : "Borrowed computer" }
+  static func button(mac: Bool) -> String { "Delete \(noun(mac: mac))" }
+
+  /// What stays. In the borrowing chat: its own computer (`ownComputer`: "Mac", "Linux computer"), or its machine when it has none.
+  static func chatStays(ownComputer: String?) -> String {
+    ownComputer.map { "This chat and its \($0) stay." } ?? "This chat and the code on its machine stay."
+  }
+
+  /// In a list of computers.
+  static let borrowerStays = "The chat that borrowed it stays."
+
+  static func message(stays: String) -> String {
+    "\(cloudBorrowedFilesGo(1)) It stops and uses no more credits. \(stays)"
+  }
+
+  /// Where only the computer goes and no price shows (the computer limit).
+  static let goes = "\(cloudBorrowedFilesGo(1)) \(borrowerStays)"
 }
 
 /// "the DAEX Cloud Mac", "the DAEX Cloud computer and DAEX Cloud Mac".
@@ -812,7 +846,7 @@ private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
 func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
   let sentences = [
     cloudBorrowedDeleteSentence(lead, subject: .chat),
-    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed.",
+    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
   ].compactMap { $0 }
   return sentences.isEmpty ? nil : sentences.joined(separator: " ")
 }
@@ -1233,7 +1267,7 @@ enum CloudMacWords {
 
   /// The rate a Mac uses now: its ad price while ads are on (and two prices show), else the full one.
   private static func rateNow(_ offer: CloudMacOffer, ad: CloudAdPriceWords?) -> Double {
-    guard let ad, ad.pricing.showsTwoPrices, ad.pricing.ads.on, let adRate = offer.adCreditMilliPerMinute,
+    guard let ad, ad.pricing.showsTwoPrices, ad.pricing.ads.on, !ad.adsCoverAnother, let adRate = offer.adCreditMilliPerMinute,
           adRate > 0, adRate < offer.creditMilliPerMinute else { return offer.creditMilliPerMinute }
     return adRate
   }
@@ -1250,8 +1284,9 @@ enum CloudMacWords {
 
   /// How long `leftMilli` lasts on a Mac at the price paid now, rounded down:
   /// "1 h 40 min", "45 min", "20 h". Pass every credit the person can spend.
-  static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil) -> String {
-    minutesText(leftMilli, per: rateNow(offer, ad: ad))
+  /// `paysNow`: what one Mac pays a minute now, as the server says (`CloudShownPrice.nowMilli`).
+  static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil, paysNow: Double? = nil) -> String {
+    minutesText(leftMilli, per: paysNow ?? rateNow(offer, ad: ad))
   }
 
   /// Why `provider` can't start on a Mac (`cloudMacProviderRefusal`), or nil.

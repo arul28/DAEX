@@ -375,7 +375,7 @@ struct WorkLeadPresentations: ViewModifier {
         presenting: deleting
       ) { plan in
         if !plan.leadComputerGone {
-          Button("Delete Lead, keep threads") { runDelete(plan, keepsThreads: true) }
+          Button("Delete Lead, keep threads", role: .destructive) { runDelete(plan, keepsThreads: true) }
         }
         Button("Delete Lead & threads", role: .destructive) { runDelete(plan, keepsThreads: false) }
         Button("Cancel", role: .cancel) {}

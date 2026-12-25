@@ -729,7 +729,7 @@ struct CloudKeptLaneRow: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      let borrowed = syncService.cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [lane.laneId])
+      let borrowed = syncService.cloudBorrowedInstances(ofKeptLane: lane.laneId, chats: chats)
       Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
     }
   }
@@ -855,7 +855,7 @@ struct CloudKeptLaneActionsCard: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      let borrowed = syncService.cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [lane.laneId])
+      let borrowed = syncService.cloudBorrowedInstances(ofKeptLane: lane.laneId, chats: chats)
       Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
     }
   }

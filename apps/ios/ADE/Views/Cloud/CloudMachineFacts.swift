@@ -83,7 +83,7 @@ struct CloudMachineFacts: View {
   /// The price it pays now (Pricing v3), while awake: the rate, the other
   /// price beside it, and one sentence why.
   private var priceNow: CloudLaneStatusPrice? {
-    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account), let listed = adWords.pricing.computer(machine.instanceId) else { return nil }
+    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account, for: machine), let listed = adWords.pricing.computer(machine.instanceId) else { return nil }
     let price = CloudShownPrice(computer: listed, mac: machine.isMac)
     return CloudLaneStatusPrice(
       text: adWords.rateNow(price),
@@ -118,18 +118,22 @@ struct CloudMachineFacts: View {
   /// drive, the last run), then the inspector facts every surface shows.
   private func facts(tier: CloudPhoneTier?, instance: CloudServerInstance?) -> [CloudInspectorFact] {
     var facts: [CloudInspectorFact] = []
+    let adWords = CloudAdPriceWords(accountStore.account, for: machine)
+    let listed = cloudPricing()?.computer(machine.instanceId)
     if let origin = machine.lane?.projectOrigin ?? machine.runnerProjectOrigin { facts.append(.init(key: "repo", label: "Repository", value: origin)) }
     if machine.isMac {
       // Time left on it, as a Linux size says it; the rate's home is the Sizes card.
       if let offer = store.account?.macOffer, let left = store.hoursLeftMilli {
-        facts.append(.init(key: "left", label: store.words.title, value: "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: CloudAdPriceWords(accountStore.account))) on it"))
+        facts.append(.init(key: "left", label: store.words.title, value: "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: adWords, paysNow: listed.map { CloudShownPrice(computer: $0, mac: true).nowMilli })) on it"))
       }
       if let drive = CloudMacWords.driveText(machine.mac) { facts.append(.init(key: "drive", label: "Drive", value: drive)) }
     } else if let tier {
       // At the price this computer pays now (the ad price while ads are on).
       // A size that uses credits, free now only for its ad window: free in its
       // chats with ads, while a wake from here (no message) pays the full price.
-      let priceNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
+      // One that a cloud chat borrowed has no price with ads of its own: it counts at the full price, unless it pays less now.
+      let paysNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
+      let priceNow = adWords?.adsCoverAnother == true && (listed == nil || !paysNow.usesHours) ? tier : paysNow
       facts.append(.init(key: "left", label: store.words.title, value: tier.isFreeOnlyWithAds(now: priceNow)
         ? "Free in chats with ads; a wake from here uses \(store.words.unit)"
         : priceNow.hoursLine(leftMilli: store.hoursLeftMilli, words: store.words)))

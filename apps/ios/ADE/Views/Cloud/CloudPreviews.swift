@@ -201,7 +201,8 @@ enum CloudPreviews {
         nextPlan: .init(planId: "pro", computerLimit: 10)
       )))
     case "duo-cloud-machine":
-      return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "k2p8a1b2c3") })
+      // Its "Delete lane" asks through the app's root, which a preview does not have.
+      return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "k2p8a1b2c3") }.cloudLaneActionsHost())
     case "duo-cloud-mac-machine":
       return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "mac0stopped") })
     case "duo-cloud-invite":
@@ -386,7 +387,7 @@ enum CloudPreviews {
     if borrowed {
       json = json.replacingOccurrences(
         of: #""lane":{"laneId":"l-mac0running","laneName":"ios-snapshot-tests","projectOrigin":"github.com/arul/ade"}"#,
-        with: #""runnerChatId":"preview-borrowing-chat","runnerProjectOrigin":"github.com/arul/ade""#
+        with: #""runnerChatId":"preview-borrowing-chat","runnerProjectOrigin":"github.com/arul/ade","runnerChatInstanceIds":["preview-lane-computer"]"#
       )
       CloudBorrowedPreviews.seed(chatId: "preview-borrowing-chat", laneId: "l-borrowing")
     }

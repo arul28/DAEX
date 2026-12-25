@@ -864,7 +864,7 @@ private struct CloudLaneStatusFixture: View {
     }
     .sheet(isPresented: $open) {
       if kind == .borrowed {
-        CloudLaneStatusSheet(subject: .borrowed(instanceId: Self.borrowedMacId, chatOnCloud: true), turnRunning: true)
+        CloudLaneStatusSheet(subject: .borrowed(instanceId: Self.borrowedMacId, chatComputer: "Linux computer"), turnRunning: true)
       } else {
         CloudLaneStatusSheet(subject: .lane(fleetKey: fleetKey), turnRunning: true)
       }
