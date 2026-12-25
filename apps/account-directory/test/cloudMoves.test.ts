@@ -196,6 +196,7 @@ describe("a move's copy", () => {
   it.each<[string, number, Row, boolean]>([
     ["the account's third move of the day", 2, {}, true],
     ["its fourth", 3, {}, false],
+    ["its fourth, after three whose rows say a later time", 3, { made: NOW + MINUTE }, false],
     ["its first, after three that still wait for their agents and made none", 3, { target_instance_id: null, state: "making", step: "wait_idle" }, true],
     ["its first, after three of the day before", 3, { made: NOW - DAY }, true],
   ])("runs the new computer free beside the old one for %s: %s before it", async (_label, before, { made = NOW - HOUR, ...facts }, free) => {

@@ -478,15 +478,17 @@ async function waitIdle(env: CloudEnv, job: JobRow, ctx: JobContext, params: Mov
 /**
  * Whether a move's new computer is one of the account's free ones of its day:
  * fewer than `FREE_MOVES_PER_DAY` were made by its moves before it. Counted by
- * the computers, in the order they were made: a move that still waits, or
- * never made one, takes no place, and one made later changes nothing here.
+ * the computers, in the order their rows were written (`rowid`; a row's id
+ * changes when it is adopted, and its time is read before the write): a move
+ * that still waits, or never made one, takes no place, and one made later
+ * changes nothing here.
  */
 async function runsTargetFree(env: CloudEnv, target: ComputerRow): Promise<boolean> {
   const before = await env.DB.prepare(`
     select count(*) as n from cloud_computers t where t.user_id = ? and t.created_at >= ?
-      and (t.created_at < ? or (t.created_at = ? and t.instance_id < ?))
+      and t.rowid < (select rowid from cloud_computers where instance_id = ?)
       and exists (select 1 from cloud_jobs j where j.user_id = t.user_id and j.kind = ? and (j.target_instance_id = t.instance_id or j.target_launch_id = t.request_id))
-  `).bind(target.user_id, Date.parse(`${utcDay(target.created_at)}T00:00:00Z`), target.created_at, target.created_at, target.instance_id, MOVE_JOB_KIND).first<{ n: number }>();
+  `).bind(target.user_id, Date.parse(`${utcDay(target.created_at)}T00:00:00Z`), target.instance_id, MOVE_JOB_KIND).first<{ n: number }>();
   return (before?.n ?? 0) < FREE_MOVES_PER_DAY;
 }
 
