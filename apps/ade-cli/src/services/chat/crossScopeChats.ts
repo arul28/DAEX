@@ -59,7 +59,7 @@ import {
 import { chatLivenessReader } from "../../../../desktop/src/main/services/prs/prMergeAutoSettlementService";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { cutTextAtCodePoint } from "../../../../desktop/src/shared/codePointText";
-import { isHeldForChatMove } from "../../../../desktop/src/shared/crossMachineMoveLock";
+import { isChatMoveInFlightError, isMovedAwayChatError } from "../../../../desktop/src/shared/crossMachineMoveLock";
 import {
   buildTerminalWatchWakeMessage,
   isSafeTerminalWatchId,
@@ -153,7 +153,10 @@ export type CrossScopeChatsDeps = {
     scope: MachineCallScope;
     method: string;
     params: Record<string, unknown>;
+    /** The chat the other machine knows the request by. */
     callerChatSessionId: string;
+    /** The chat that owns the work now, when it was started under another id (a Lead that became a Scout). */
+    ownerChatSessionId?: string;
   }) => Promise<unknown>) | null;
   /** Cancels an in-flight DAEX Cloud lane launch whose parent chat was deleted before the child started. */
   cancelCloudLaunch?: ((input: { launchId: string; parentChatSessionId: string }) => Promise<unknown>) | null;
@@ -2359,6 +2362,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         arguments: { domain: "terminal", action: "unwatch", args },
       },
       callerChatSessionId: targetCallerId,
+      ownerChatSessionId: grant.callerChatSessionId,
     }).catch((error: unknown) => {
       logger?.info("cross_scope_chats.remote_terminal_unwatch_skipped", {
         grantId: grant.grantId,
@@ -2584,6 +2588,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     lifetimeMs: number;
   }): boolean => reserveProvisionalRemoteTerminalWatch(input) === "ok";
 
+  /**
+   * Records what the other machine armed. A watch stopped or replaced here
+   * while that machine was still arming it is live there with nobody
+   * listening, so it is stopped there too, and the answer says so: the caller
+   * must not be told the watch is active.
+   */
   const finalizeRemoteTerminalWatch = (input: {
     grantId: string;
     watchId: string;
@@ -2597,17 +2607,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     match: string | null;
     startedAtMs?: number;
     expiresAtMs: number;
-  }): void => {
+  }): { status: "active" } | { status: "stopped"; stopReason: TerminalWatchStopReason | null } => {
     const at = now();
-    const apply = (): { changed: boolean; notify: { chatSessionId: string; scope: ExternalChatScope | null } | null } => {
+    const apply = (): RemoteTerminalWatchGrantRecord | null => {
       const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === input.grantId);
-      if (!grant) return { changed: false, notify: null };
+      if (!grant) return null;
       if (input.machineKey?.trim()) grant.machineKey = input.machineKey.trim();
       if (!isSafeTerminalWatchId(input.watchId) || !isSafeTerminalWatchId(input.terminalId)) {
         grant.retiredAtMs = grant.retiredAtMs ?? at;
         grant.stopReason = grant.stopReason ?? "delivery_failed";
         grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
-        return { changed: true, notify: null };
+        return { ...grant };
       }
       const isStrictlyNewerArm = (a: RemoteTerminalWatchGrantRecord, b: RemoteTerminalWatchGrantRecord): boolean =>
         a.startedAtMs > b.startedAtMs || (a.startedAtMs === b.startedAtMs && a.armOrder > b.armOrder);
@@ -2621,17 +2631,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           && other.terminalId === input.terminalId
           && isStrictlyNewerArm(other, grant));
         if (supersededByNewer) {
-          grant.watchId = input.watchId;
-          grant.projectId = input.projectId;
-          grant.terminalId = input.terminalId;
           grant.retiredAtMs = at;
           grant.stopReason = "replaced";
-          grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
-          return { changed: true, notify: null };
         }
         for (const other of remoteTerminalWatchGrants) {
           if (
-            other.grantId !== grant.grantId
+            !supersededByNewer
+            && other.grantId !== grant.grantId
             && other.retiredAtMs == null
             && other.callerChatSessionId === grant.callerChatSessionId
             && other.machineKey === grant.machineKey
@@ -2654,23 +2660,27 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       // Keep caller's authoritative `match` and provisional `startedAtMs`/`armOrder`.
       grant.expiresAtMs = input.expiresAtMs;
       grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
-      return { changed: true, notify: { chatSessionId: grant.callerChatSessionId, scope: grant.callerScope } };
+      return { ...grant };
     };
     const res = withRemoteWatchGrantsLock(() => {
       const applied = apply();
-      return { save: applied.changed, result: applied.notify };
+      return { save: applied != null, result: applied };
     });
-    let notifyTarget: { chatSessionId: string; scope: ExternalChatScope | null } | null = null;
-    if (res.ok) {
-      notifyTarget = res.result;
-    } else {
-      const applied = apply();
-      if (applied.changed) remoteTerminalWatchesDirty = true;
-      notifyTarget = applied.notify;
+    const grant = res.ok ? res.result : apply();
+    if (!res.ok && grant) remoteTerminalWatchesDirty = true;
+    // No record of it here at all: its wakes would be refused, so it is no live watch.
+    if (!grant) return { status: "stopped", stopReason: null };
+    if (grant.retiredAtMs != null) {
+      logger?.info("cross_scope_chats.remote_terminal_watch_armed_after_stop", {
+        grantId: grant.grantId,
+        machineKey: grant.machineKey,
+        stopReason: grant.stopReason,
+      });
+      sendBestEffortRemoteUnwatch(grant);
+      return { status: "stopped", stopReason: grant.stopReason };
     }
-    if (notifyTarget) {
-      notifyRemoteWatchChatChanged(notifyTarget.chatSessionId, notifyTarget.scope);
-    }
+    notifyRemoteWatchChatChanged(grant.callerChatSessionId, grant.callerScope);
+    return { status: "active" };
   };
 
   const retireRemoteTerminalWatch = (
@@ -2811,12 +2821,19 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     callerChatSessionId: string;
     machine?: string | null;
     machineKey?: string | null;
+    /**
+     * Also the ones stopped here before their time was up. A stop made while
+     * that computer was offline never reached it, so its watch may still run
+     * and count toward the chat's limit there.
+     */
+    includeRetiredUnexpired?: boolean;
   }): ReadonlyArray<Readonly<RemoteTerminalWatchGrantRecord>> => {
     const caller = input.callerChatSessionId.trim();
     if (!caller) return [];
     mergeRemoteTerminalWatchGrantsFromDisk();
+    const at = now();
     return remoteTerminalWatchGrants.filter((grant) =>
-      grant.retiredAtMs == null
+      (grant.retiredAtMs == null || (input.includeRetiredUnexpired === true && grant.expiresAtMs > at))
       && grant.callerChatSessionId === caller
       && matchesMachineSelector(grant, { machineKey: input.machineKey, machine: input.machine }));
   };
@@ -3270,7 +3287,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           }));
       } catch (error) {
         releaseRemoteTerminalWatchDelivery(payload.grantId, claim.owner);
-        if (isHeldForChatMove(error)) {
+        // The move may still fail, and then the chat stays here with its watch: that machine asks again.
+        if (isChatMoveInFlightError(error)) return payload.finalReason ? "failed" : "pending";
+        if (isMovedAwayChatError(error)) {
           const retireStatus = retireRemoteTerminalWatch(currentForBuild.grantId, "chat_moved", { expectedOwner: locatedChatId });
           return retireStatus === "owner_changed" ? "failed" : "parent_gone";
         }
@@ -3486,7 +3505,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           }
         } catch (error) {
           releaseRemoteTerminalWatchDelivery(candidate.grantId, claim.owner);
-          if (isHeldForChatMove(error)) {
+          // Still expired, so the next pass tries again: by then the chat has moved, or the move failed.
+          if (isChatMoveInFlightError(error)) return;
+          if (isMovedAwayChatError(error)) {
             retireRemoteTerminalWatch(latest.grantId, "chat_moved", { expectedOwner: locatedChatId });
           } else {
             logger?.warn("cross_scope_chats.remote_terminal_watch_lost_wake_failed", {
@@ -5092,6 +5113,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (timer) clearInterval(timer);
       timer = null;
       if (deletedParentsDirty) saveDeletedParents();
+      if (remoteTerminalWatchesDirty) saveRemoteTerminalWatchGrants();
       deletedParentsDirty = false;
       deletedParentsLoaded = false;
       deletedParentsFileStamp = null;

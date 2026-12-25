@@ -182,27 +182,37 @@ export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs
         || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
     };
     let target = null;
-    const probeX = a.untargeted ? Math.round(innerWidth / 2) : a.x;
-    const probeY = a.untargeted ? Math.round(innerHeight / 2) : a.y;
-    let hit = document.elementFromPoint(probeX, probeY);
     // The document answers with the shadow host; the panel under the point
     // may be inside its (open) shadow root, or one nested in it.
-    for (let depth = 0; hit && hit.shadowRoot && depth < 32; depth += 1) {
-      const inner = hit.shadowRoot.elementFromPoint(probeX, probeY);
-      if (!inner || inner === hit) break;
-      hit = inner;
-    }
+    const deepestAt = (px, py) => {
+      let el = document.elementFromPoint(px, py);
+      for (let depth = 0; el && el.shadowRoot && depth < 32; depth += 1) {
+        const inner = el.shadowRoot.elementFromPoint(px, py);
+        if (!inner || inner === el) break;
+        el = inner;
+      }
+      return el;
+    };
+    // The first box around an element that can scroll that way, in the flat tree; null when only the document is left.
+    const scrollContainerOf = (el) => {
+      for (let n = el; n && n !== document.body && n !== document.documentElement;) {
+        // A page may turn a wheel of its own on a document or a shadow root, which have no box.
+        if (n.tagName && canScroll(n)) return n;
+        const rootNode = n.getRootNode && n.getRootNode();
+        n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
+      }
+      return null;
+    };
+    const hit = deepestAt(a.untargeted ? Math.round(innerWidth / 2) : a.x, a.untargeted ? Math.round(innerHeight / 2) : a.y);
+    // Where the wheel itself lands: an untargeted scroll picks its container by the middle of the view, not by this point.
+    const under = a.untargeted ? deepestAt(a.x, a.y) : hit;
     // Over an embedded frame the wheel scrolls inside it, which this document
     // cannot see: report nothing to scroll here, so no fallback moves the outer page.
     if (hit && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(hit.tagName)) {
       forget(a.id);
       return answer(false, null);
     }
-    for (let n = hit; n && n !== document.body && n !== document.documentElement;) {
-      if (canScroll(n)) { target = n; break; }
-      const rootNode = n.getRootNode && n.getRootNode();
-      n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
-    }
+    target = scrollContainerOf(hit);
     if (!target && canScroll(root)) target = root;
     // Untargeted scroll when the outer document has no room (e.g. fixed-viewport
     // apps, virtualized tables, split panes): pick the largest visible scrollable
@@ -233,8 +243,10 @@ export function scrollProbeSource(phase: ScrollProbePhase, args: ScrollProbeArgs
         const atPoint = Math.abs(event.clientX - a.x) <= 2 && Math.abs(event.clientY - a.y) <= 2;
         const path = event.composedPath();
         const on = path[0];
-        // Around or inside it counts only at the point. An element the page took away since says nothing.
-        const ours = on === hit || (atPoint && (!hit || !hit.isConnected || path.includes(hit) || Boolean(on && on.contains && on.contains(hit))));
+        // Around or inside it counts only at the point, and only in the same scroll container: a panel
+        // inside this one takes its own wheel. An element the page took away since says nothing.
+        const near = () => (path.includes(under) || Boolean(on && on.contains && on.contains(under))) && scrollContainerOf(on) === scrollContainerOf(under);
+        const ours = on === under || (atPoint && (!under || !under.isConnected || near()));
         const sameWay = Math.sign(event.deltaX) === Math.sign(a.dx) && Math.sign(event.deltaY) === Math.sign(a.dy);
         if (sameWay && ours && wheels.length < 32) wheels.push(event);
       };

@@ -135,6 +135,41 @@ export function readAppleTapTokens(verb: string, tokens: readonly string[], crea
   return kept;
 }
 
+/** What `readAppleTapTokens` checked for a tap. A generic argument that sets one again would undo the check. */
+const APPLE_TAP_CHECKED_FIELDS: ReadonlySet<string> = new Set(["x", "y", "query", "deviceUdid", "count", "holdMs"]);
+
+/**
+ * Refuses a generic argument (`--arg x=5`, `--input-json '{"query":…}'`) that
+ * sets where, on which device or how a tap lands: it is applied last, so it
+ * would move the tap off the one target the command was checked for. `tokens`
+ * come from `readAppleTapTokens`. Malformed values are left to the reader that
+ * parses them.
+ */
+export function refuseAppleTapOverrides(verb: string, tokens: readonly string[], createUsageError: (message: string) => Error): void {
+  for (const token of tokens) {
+    const eq = token.indexOf("=");
+    const name = token.slice(0, eq);
+    if (eq <= 0 || !APPLE_TAP_GENERIC_FLAGS.includes(name)) continue;
+    const value = token.slice(eq + 1);
+    let keys: string[] = [];
+    if (/^--(?:input|input-json|json-input)$/.test(name)) {
+      try {
+        const parsed: unknown = JSON.parse(value);
+        if (isRecord(parsed)) keys = Object.keys(parsed);
+      } catch { /* The reader says what is wrong with it. */ }
+    } else {
+      keys = [value.split("=", 1)[0]!];
+    }
+    for (const key of keys) {
+      const field = key.split(".").map((part) => part.trim()).find(Boolean) ?? "";
+      if (!APPLE_TAP_CHECKED_FIELDS.has(field)) continue;
+      throw createUsageError(
+        `daex apple ${verb}: ${name} can't set ${key.trim()}. Use the tap's own flags: <x> <y>, --label, --identifier, --text, --role, --index, --ref, --device, --count, --hold-ms.`,
+      );
+    }
+  }
+}
+
 function isValueCarrierFlag(surface: string, verb: string, token: string): boolean {
   if ((surface === "browser" || surface === "app-control") && verb === "scroll" && (token === "--down" || token === "--up" || token === "--left" || token === "--right")) {
     return true;

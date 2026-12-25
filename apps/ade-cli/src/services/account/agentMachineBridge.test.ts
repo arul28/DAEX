@@ -285,6 +285,26 @@ describe("agent machine bridge", () => {
     expect(target.received.at(-1)?.params.projectId).toBe("project-private");
   });
 
+  it("asks about the chat that owns a terminal watch now, and never sets a repository up for a watch call", async () => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const checkRemoteWorkTarget = vi.fn(async () => ({ allowAutoClone: true }));
+    const bridge = createAgentMachineBridge({ appVersion: "test", checkRemoteWorkTarget });
+    const call = (action: string, repo: string) => bridge.call({
+      machine: "Mac mini", scope: { kind: "repo", originUrl: `https://github.com/example/${repo}.git` }, method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "terminal", action, args: {} } },
+      caller: { chatSessionId: "lead-1" }, ownerChatSessionId: "scout-1",
+    });
+    target.received.length = 0;
+    for (const action of ["watch", "unwatch", "listWatches"]) await expect(call(action, "absent"), action).rejects.toThrow(/doesn't have this repository/);
+    expect(target.received.some((entry) => entry.method === "machines.cloneForAgent")).toBe(false);
+    await call("unwatch", "repo");
+    expect(checkRemoteWorkTarget.mock.calls.map((args: unknown[]) => args[1])).toEqual(Array(4).fill("scout-1"));
+    // That computer still knows the watch by the chat that armed it, and never hears of the other id.
+    const sent = target.received.find((entry) => entry.method === "ade/actions/call")?.params;
+    expect(sent?.remoteCaller).toMatchObject({ chatSessionId: "lead-1" });
+    expect(JSON.stringify(sent)).not.toContain("scout-1");
+  });
+
   it("limits a remote projects clone to the canonical origin and target folder", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     const bridge = createAgentMachineBridge({ appVersion: "test" });

@@ -259,6 +259,8 @@ describe("account-directory event wakes number/targetBranch filtering", () => {
     expect(await deliver({ ...baseFact, conclusion: "skipped" })).toEqual({ subscribed: true, woken: 0 });
     expect(await deliver({ ...baseFact, headRepo: "fork/Widgets" })).toEqual({ subscribed: true, woken: 0 });
     expect(await deliver({ ...baseFact, branch: "Main" })).toEqual({ subscribed: true, woken: 0 });
+    // A fork's branch of the same name: GitHub reports such a run on the base repository.
+    expect(await deliver({ ...baseFact, workflowEvent: "pull_request_target" })).toEqual({ subscribed: true, woken: 0 });
     expect(wokenIds).toEqual([]);
 
     expect(await deliver(baseFact)).toEqual({ subscribed: true, woken: 1 });

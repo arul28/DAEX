@@ -25,7 +25,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { agentHasElementTarget, isRecord, stringOrNull } from "../../../shared/agentObservationNormalizers";
+import { isRecord, stringOrNull } from "../../../shared/agentObservationNormalizers";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type {
   AppControlAgentPressArgs,
@@ -833,37 +833,6 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
   };
 
   /**
-   * The viewport in CSS pixels: the layout metrics, else the page's own
-   * `innerWidth` / `innerHeight`. Never 0×0 — a wheel at the origin scrolls
-   * whatever sits in the corner, not the page.
-   */
-  const viewportSize = async (attachment: Attachment): Promise<{ width: number; height: number }> => {
-    const positive = (value: unknown): number | null =>
-      typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-    await ensurePageEnabled(attachment);
-    const metrics = await attachment.page.send<{ cssVisualViewport?: { clientWidth?: number; clientHeight?: number } }>(
-      "Page.getLayoutMetrics",
-    ).catch(() => null);
-    let width = positive(metrics?.cssVisualViewport?.clientWidth);
-    let height = positive(metrics?.cssVisualViewport?.clientHeight);
-    if (width == null || height == null) {
-      const evaluated = await attachment.page.send<{ result?: { value?: unknown } }>("Runtime.evaluate", {
-        expression: "({ width: window.innerWidth, height: window.innerHeight })",
-        returnByValue: true,
-      }).catch(() => null);
-      const value = isRecord(evaluated?.result?.value) ? evaluated.result.value : {};
-      width = positive(value.width);
-      height = positive(value.height);
-    }
-    if (width == null || height == null) {
-      throw new UserBrowserAttachError(
-        "Could not read the tab's viewport size to scroll at its center. Pass --x and --y to scroll at a point.",
-      );
-    }
-    return { width, height };
-  };
-
-  /**
    * The top frame for a saved login's fill. The world belongs to the page that
    * is open now: after a navigation each call fails, so a login never goes
    * into the page that came after it.
@@ -986,11 +955,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       const within = (px: unknown): number | null =>
         typeof px === "number" ? Math.max(-APP_CONTROL_SCROLL_MAX_PX, Math.min(APP_CONTROL_SCROLL_MAX_PX, px)) : null;
       const args: AppControlAgentScrollArgs = { ...input, deltaX: within(input.deltaX), deltaY: within(input.deltaY) };
-      if ((args.x == null || args.y == null) && !agentHasElementTarget(input)) {
-        // No point given: wheel at the middle of the viewport, as a person would.
-        const { width, height } = await viewportSize(attachment);
-        return await attachment.actions.agentScroll({ ...args, x: width / 2, y: height / 2, coordinateSpace: "viewport" });
-      }
+      // With no point the engine turns the wheel at the middle of the view, and it refuses half a point.
       return await attachment.actions.agentScroll({ coordinateSpace: "viewport", ...args });
     },
     wait: (attachment, args) => attachment.actions.agentWait(args),

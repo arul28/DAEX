@@ -205,6 +205,19 @@ describe("apple tap", () => {
     }
   });
 
+  it("refuses a generic argument that would move the tap off the target it checked", () => {
+    for (const verb of ["tap", "tap-element"]) {
+      const target = verb === "tap" ? ["10", "20"] : ["--label", "Go"];
+      for (const generic of [
+        ["--arg", "x=99"], ["--set", " y =99"], ["--arg", "query.label=Delete"], ["--arg", ".count=3"], ["--arg-json", 'query={"label":"Delete"}'],
+        ["--set-json", "holdMs=5000"], ["--input-json", '{"deviceUdid":"OTHER"}'], ["--input", '{"laneId":"l","x":1}'], ["--json-input={\"count\":3}"],
+      ]) {
+        expect(() => plan("apple", verb, ...target, ...generic), generic.join(" ")).toThrow(CliUsageError);
+      }
+    }
+    expect(readers.mac("10", "20", "--arg", "noRecord=true")).toMatchObject({ action: "tap", args: { x: 10, y: 20, noRecord: true } });
+  });
+
   it("refuses a second target instead of dropping one", () => {
     const element = (...argv: string[]) => plan("apple", "tap-element", ...argv);
     const cloudElement = (...argv: string[]) => cloudAppleCall("tap-element", argv, () => dir);
@@ -254,6 +267,38 @@ describe("apple tap", () => {
       expect(readers.fast(...argv)).toBeUndefined();
       expect(() => readers.cloud(...argv)).toThrow(/not both|either/i);
     }
+  });
+});
+
+describe("an event wait", () => {
+  it.each([
+    ["chat", "wait-event", "github.pr_merged"], ["chats", "wait-event", "github.pr_merged"], ["work", "--compact", "wait-event", "github.pr_merged"],
+    ["prs", "watch", "--on", "merge"], ["pr", "--compact", "watch", "--on", "merge"],
+  ])("%s %s %s … keeps a value that looks like a flag", (...command) => {
+    const argv = [...command, ...(command.includes("wait-event") ? ["--numbers", "12"] : ["12"]), "--session-id", "chat-1", "--title", "--json", "--prompt", "--text"];
+    const parsed = parseCliArgs(argv);
+    expect(parsed.options).toMatchObject({ text: false, json: false });
+    const built = buildCliPlan(parsed.command);
+    expect(built).toMatchObject({ kind: "execute", steps: [{ params: { arguments: { args: { sessionId: "chat-1", numbers: [12], title: "--json", prompt: "--text" } } } }] });
+  });
+
+  it("takes --text before its words as the output switch", () => {
+    expect(parseCliArgs(["chat", "--text", "wait-event", "github.pr_merged"])).toMatchObject({ options: { text: true }, command: ["chat", "wait-event", "github.pr_merged"] });
+    expect(parseCliArgs(["chat", "event-waits", "--text", "--session-id", "chat-1"]).options.text).toBe(true);
+    expect(firstCall("chat", "event-waits", "--session-id", "chat-1")).toMatchObject({ sessionId: "chat-1" });
+  });
+});
+
+describe("a terminal watch on another machine", () => {
+  const there = (...argv: string[]) => buildCliPlan(["terminal", ...argv], { machine: "Studio" } as Parameters<typeof buildCliPlan>[1]);
+
+  it("is only ever the current chat's: any other request says where to run it instead of finding nothing", () => {
+    expect(() => there("watches")).toThrow(/ADE_CHAT_SESSION_ID.*without --machine/);
+    expect(() => there("unwatch", "watch-1")).toThrow(/without --machine: daex terminal unwatch watch-1/);
+    vi.stubEnv("ADE_CHAT_SESSION_ID", "chat-1");
+    expect(() => there("watches", "--chat", "chat-2")).toThrow(/daex terminal watches --chat <chat-id>/);
+    expect(there("watches")).toMatchObject({ steps: [{ params: { arguments: { action: "listWatches", args: { chatSessionId: "chat-1" } } } }] });
+    expect(there("unwatch", "watch-1")).toMatchObject({ steps: [{ params: { arguments: { action: "unwatch", args: { watchId: "watch-1" } } } }] });
   });
 });
 

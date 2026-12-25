@@ -558,12 +558,12 @@ describe("one-shot chat event delivery", () => {
     expect(sibling2.status).toBe("ready");
 
     // Slow SHA initial lookup defers expiry while in flight (preserving the original updatedAt deadline),
-    // falls back from narrowed workflow-file query when no eligible run matched, and surfaces truncation warnings.
+    // reads past the named file when another workflow has that name, and surfaces truncation warnings.
     const slowShaStart = Date.now();
     let resolveSlowSha!: (result: { runs: Array<{
       runId: string; runAttempt: number; status: string; conclusion: string;
       workflowName: string; workflowPath: string; branch: string; sha: string; repo: string; headRepo: string; updatedAt: string;
-    }>; narrowedByWorkflowFile?: boolean; truncated?: boolean }) => void;
+    }>; nameMatchesAnotherWorkflow?: boolean; truncated?: boolean }) => void;
     const shaCalls: Array<{ skipWorkflowFileQuery?: boolean }> = [];
     const slowShaPromise = registry.arm(
       { sessionId: "chat10", event: "github.workflow_run_completed", sha: fullSha, workflow: "CI.yml", timeoutSeconds: 1 },
@@ -580,7 +580,6 @@ describe("one-shot chat event delivery", () => {
               workflowName: "CI.yml", workflowPath: ".github/workflows/deploy.yml", branch: "main", sha: fullSha,
               repo, headRepo: repo, updatedAt: new Date(slowShaStart + 500).toISOString(),
             }],
-            narrowedByWorkflowFile: false,
           };
         },
       },
@@ -592,7 +591,7 @@ describe("one-shot chat event delivery", () => {
         workflowName: "CI", workflowPath: ".github/workflows/CI.yml", branch: "main", sha: fullSha,
         repo, headRepo: repo, updatedAt: new Date(slowShaStart + 400).toISOString(),
       }],
-      narrowedByWorkflowFile: true,
+      nameMatchesAnotherWorkflow: true,
     });
     const slowShaWait = await slowShaPromise;
     expect(shaCalls).toEqual([{ skipWorkflowFileQuery: undefined }, { skipWorkflowFileQuery: true }]);
@@ -606,21 +605,18 @@ describe("one-shot chat event delivery", () => {
     expect(truncatedShaWait.status).toBe("waiting");
     expect(truncatedShaWait.warning).toMatch(/1,000 workflow runs/i);
 
-    // Reconcile avoids false truncation warning when 1,000 fetched runs already reach back past wait.createdAt,
-    // and filename fallback does not inherit truncation warnings from a repo-wide listing when the file listing was complete.
+    // Reconcile warns whenever GitHub had more runs than it lists: a rerun of an old run is as new as its last attempt.
+    // A complete listing of the named file needs no second look, so it takes no warning from a repo-wide one.
     registry.dispose();
-    const olderCreatedAt = new Date(Date.now() - 3_600_000).toISOString();
     registry = createChatEventWaitRegistry({
       db, projectId: "project", logger, changed() {}, deliver,
-      recoverWorkflowRuns: async (_repo, q) => q.skipWorkflowFileQuery
-        ? { runs: [], truncated: true, oldestCreatedAt: new Date(Date.now() + 60_000).toISOString() }
-        : { runs: [], truncated: q.workflow ? false : true, oldestCreatedAt: olderCreatedAt, narrowedByWorkflowFile: Boolean(q.workflow) },
+      recoverWorkflowRuns: async (_repo, q) => ({ runs: [], truncated: Boolean(q.skipWorkflowFileQuery) || !q.workflow }),
     });
     registry.start(null);
-    const nonTruncatedWait = await registry.arm({ sessionId: "chat12", event: "github.workflow_run_completed", branch: "main" }, { repo });
+    const branchWait = await registry.arm({ sessionId: "chat12", event: "github.workflow_run_completed", branch: "main" }, { repo });
     const filenameWait = await registry.arm({ sessionId: "chat12", event: "github.workflow_run_completed", workflow: "deploy.yml", branch: "main" }, { repo });
     await registry.reconcile(repo, "cursor-2");
-    expect(registry.list({ sessionId: "chat12" }).find(w => w.id === nonTruncatedWait.id)?.warning).toBeUndefined();
+    expect(registry.list({ sessionId: "chat12" }).find(w => w.id === branchWait.id)?.warning).toMatch(/1,000 workflow runs/i);
     expect(registry.list({ sessionId: "chat12" }).find(w => w.id === filenameWait.id)?.warning).toBeUndefined();
 
     // Unmatched overdue SHA lookup returns expired synchronously; resume catch-up still protects a wait
@@ -670,5 +666,130 @@ describe("one-shot chat event delivery", () => {
     resolveHung1({ runs: [] });
     resolveHung2({ runs: [] });
     await Promise.all([hung1, hung2]);
+  });
+
+  describe("workflow run waits", () => {
+    const event = "github.workflow_run_completed";
+    const sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    const completed = (runId: string, runAttempt = 1, at = new Date().toISOString()) => ({
+      event, at, repo, headRepo: repo, runId, runAttempt, workflowName: "CI", branch: "main", sha, conclusion: "success",
+    });
+    const snapshot = (runId: string, runAttempt = 1, updatedAt = new Date().toISOString()) => ({
+      runId, runAttempt, status: "completed", conclusion: "success", workflowName: "CI",
+      branch: "main", sha, repo, headRepo: repo, updatedAt,
+    });
+    const restartWith = (recoverWorkflowRuns: NonNullable<Parameters<typeof createChatEventWaitRegistry>[0]["recoverWorkflowRuns"]>) => {
+      registry.dispose();
+      registry = createChatEventWaitRegistry({ db, projectId: "project", logger, changed() {}, deliver, recoverWorkflowRuns });
+      registry.start(null);
+    };
+
+    it("never wakes for a pull_request_target run unless its own run ID was asked for", async () => {
+      // A fork names its branch "main"; the run is still reported on the base repository.
+      const spoofed = { ...completed("701"), workflowEvent: "pull_request_target" };
+      await registry.arm({ sessionId: "chat", event, branch: "main" }, { repo });
+      expect(registry.signal(spoofed)).toBe(false);
+      expect(registry.signal({ ...completed("702"), workflowEvent: "push" })).toBe(true);
+      await registry.arm({ sessionId: "other", event, runId: "701" }, { repo });
+      expect(registry.signal(spoofed)).toBe(true);
+    });
+
+    it("suppresses a run attempt that woke this chat before the wait was armed, and no other", async () => {
+      // The first wake is still being delivered when its turn arms the next wait.
+      deliver.mockResolvedValueOnce("pending");
+      await registry.arm({ sessionId: "chat", event, branch: "main", prompt: "first" }, { repo });
+      expect(registry.signal(completed("711"))).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      const next = await registry.arm({ sessionId: "chat", event, branch: "main", prompt: "next" }, { repo });
+      expect(registry.signal(completed("711"))).toBe(false);
+      expect(registry.signal(completed("711", 2))).toBe(true);
+      expect(registry.list({ sessionId: "chat" }).find(w => w.id === next.id)?.matchedRun?.runAttempt).toBe(2);
+
+      // Two waits of one millisecond: the first one's delivery does not use up the second's run.
+      await registry.arm({ sessionId: "twins", event, runId: "712", prompt: "a" }, { repo, readWorkflowRuns: async () => [snapshot("712")] });
+      const twin = await registry.arm({ sessionId: "twins", event, branch: "main", prompt: "b" }, { repo });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(registry.list({ sessionId: "twins", includeHistory: true }).map(w => w.status).sort()).toEqual(["delivered", "waiting"]);
+      expect(registry.signal(completed("712"))).toBe(true);
+      expect(registry.list({ sessionId: "twins", includeHistory: true }).find(w => w.id === twin.id)?.status).toBe("ready");
+
+      // A wait saved before this list existed still goes by time.
+      const legacy = await registry.arm({ sessionId: "twins", event, branch: "main", prompt: "old build" }, { repo });
+      const { suppressedRunAttempts: _saved, ...oldRow } = legacy;
+      db.run("update chat_event_waits set payload=? where id=?", [JSON.stringify(oldRow), legacy.id]);
+      expect(registry.signal(completed("712"))).toBe(false);
+
+      // If an in-flight delivery later fails, a wait armed while it was delivering stops suppressing that run attempt.
+      deliver.mockResolvedValueOnce("pending");
+      const firstFail = await registry.arm({ sessionId: "fail-deliver", event, branch: "main", prompt: "first" }, { repo });
+      expect(registry.signal(completed("713"))).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      const afterDelivering = await registry.arm({ sessionId: "fail-deliver", event, branch: "main", prompt: "second" }, { repo });
+      expect(registry.signal(completed("713"))).toBe(false);
+      registry.dispatchFailed(firstFail.id);
+      expect(registry.signal(completed("713"))).toBe(true);
+      expect(registry.list({ sessionId: "fail-deliver" }).find(w => w.id === afterDelivering.id)?.status).toBe("ready");
+    });
+
+    it("takes a rerun that finished during the first read over GitHub's older answer", async () => {
+      await registry.arm({ sessionId: "chat", event, runId: "721", prompt: "first" }, { repo });
+      registry.signal(completed("721"));
+      await vi.advanceTimersByTimeAsync(0);
+      const wait = await registry.arm({ sessionId: "chat", event, runId: "721", prompt: "rerun" }, {
+        repo,
+        readWorkflowRuns: async () => {
+          registry.signal(completed("721", 2));
+          return [snapshot("721")];
+        },
+      });
+      expect(wait).toMatchObject({ status: "ready", matchedRun: { runAttempt: 2 } });
+    });
+
+    it("recovers a run that finished in time while a relay drain still holds the wait's expiry", async () => {
+      const wait = await registry.arm({ sessionId: "chat", event, branch: "main", timeoutSeconds: 1 }, { repo });
+      const inTime = new Date(Date.parse(wait.expiresAt) - 100).toISOString();
+      const recover = vi.fn(async () => [snapshot("731", 1, inTime)]);
+      restartWith(recover);
+      vi.setSystemTime(Date.parse(wait.expiresAt) + 200);
+      await registry.reconcile(repo);
+      expect(recover).not.toHaveBeenCalled();
+      const endDrain = registry.beginGithubDrain();
+      await registry.reconcile(repo);
+      endDrain();
+      expect(registry.list({ sessionId: "chat" })).toEqual([expect.objectContaining({ id: wait.id, status: "ready" })]);
+    });
+
+    it("keeps a wait whose second look by display name fails, and stops paging once every wait has its run", async () => {
+      const reads: Array<{ skip: boolean; stopsAt: string | undefined }> = [];
+      restartWith(async (_repo, query) => {
+        const runs = [snapshot("740"), snapshot("741"), snapshot("742")].map(run => ({ ...run, branch: run.runId === "741" ? "release" : "other" }));
+        reads.push({ skip: Boolean(query.skipWorkflowFileQuery), stopsAt: runs.find(run => query.matchesSnapshot?.(run))?.runId });
+        if (query.skipWorkflowFileQuery) throw new Error("GitHub 503");
+        return { runs: query.workflow ? [] : runs, nameMatchesAnotherWorkflow: Boolean(query.workflow) };
+      });
+      const named = await registry.arm({ sessionId: "chat", event, workflow: "ci.yml" }, { repo });
+      for (let attempt = 0; attempt < 3; attempt += 1) await registry.reconcile(repo, "cursor");
+      expect(registry.list({ sessionId: "chat" })).toEqual([expect.objectContaining({ id: named.id, status: "waiting" })]);
+      expect(reads.filter(({ skip }) => skip)).toHaveLength(3);
+
+      registry.cancel({ sessionId: "chat", id: named.id });
+      reads.length = 0;
+      for (const prompt of ["a", "b"]) await registry.arm({ sessionId: "chat", event, branch: "release", prompt }, { repo });
+      await registry.reconcile(repo, "cursor-2");
+      expect(reads).toEqual([{ skip: false, stopsAt: "741" }]);
+      expect(registry.list({ sessionId: "chat" }).map(w => w.matchedRun?.runId)).toEqual(["741", "741"]);
+    });
+
+    it("leaves the database alone when the project closes during the first commit read", async () => {
+      let answer!: (value: { runs: never[]; truncated: boolean }) => void;
+      const arming = registry.arm({ sessionId: "chat", event, sha }, { repo, readWorkflowRuns: () => new Promise((resolve) => { answer = resolve; }) });
+      await vi.advanceTimersByTimeAsync(0);
+      registry.dispose();
+      const writes = vi.spyOn(db, "runChanged");
+      const reads = vi.spyOn(db, "get");
+      answer({ runs: [], truncated: true });
+      expect((await arming).status).toBe("waiting");
+      expect([writes.mock.calls.length, reads.mock.calls.length]).toEqual([0, 0]);
+    });
   });
 });

@@ -32,6 +32,7 @@ import {
 import { lowerCaseHeaders, queryRecord } from "./webhookRequest";
 import { WEBHOOK_MAX_BODY_BYTES } from "../../../shared/automationWebhooks";
 import { workflowRunWaitFact } from "../../../shared/routineEventFilter";
+import { CLOCK_SKEW_SLACK_MS, githubWaitIsStateful } from "../chat/chatEventWaitRegistry";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
@@ -1479,6 +1480,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
               runAttempt: fact.runAttempt,
               workflowName: fact.workflowName ?? undefined,
               workflowPath: fact.workflowPath ?? undefined,
+              workflowEvent: fact.workflowEvent ?? undefined,
               branch: fact.branch ?? null,
               sha: fact.sha ?? undefined,
               conclusion: fact.conclusion ?? undefined,
@@ -1495,8 +1497,13 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         if (!waits?.has("github")) return;
         // Usually the entire retained history predates the first wait. The
         // one-row head read already proves that, even on a very busy repo.
+        // It says nothing for a wait that takes an older event, or for one
+        // still being set up, which the list does not show yet.
         const active = waits.list?.().filter(wait => wait.status === "waiting" && wait.event.startsWith("github."));
-        if (active?.length && active.every(wait => Date.parse(wait.createdAt) > headTime)) return;
+        if (active?.length && !waits.hasArmingWorkflow?.() && active.every(wait => {
+          const slackMs = wait.event === "github.workflow_run_completed" ? CLOCK_SKEW_SLACK_MS : 0;
+          return !githubWaitIsStateful(wait) && Date.parse(wait.createdAt) - slackMs > headTime;
+        })) return;
         let after: string | null = null;
         const visited = new Set<string>();
         while (waits.has("github")) {

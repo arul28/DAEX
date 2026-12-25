@@ -160,7 +160,7 @@ export function EventWaitFacts({ wait }: { wait: ChatEventWait }) {
   return (
     <div className="space-y-3">
       {wait.error ? <p className={cn("break-words text-[12px] leading-relaxed", toneTextCls.crit)}>{wait.error}</p> : null}
-      {wait.warning && wait.status === "waiting" ? (
+      {wait.warning && (wait.status === "waiting" || wait.status === "expired") ? (
         <p className={cn("break-words text-[12px] leading-relaxed", toneTextCls.warn)}>{wait.warning}</p>
       ) : null}
       {note ? <p className="text-[12px] leading-relaxed text-fg/80">{note}</p> : null}

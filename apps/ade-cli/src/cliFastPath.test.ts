@@ -199,8 +199,14 @@ describe("fast path against a running brain", () => {
       vi.mocked(process.cwd).mockReturnValue(os.tmpdir());
       await unhandled(note);
       vi.mocked(process.cwd).mockReturnValue(fs.realpathSync.native(home));
-      // The full CLI decides whether a named brain may take the project this shell inherited.
+      // A named brain does not know this machine's project ids, whether or not the shell inherited a project.
       await unhandled(["--socket", endpoint, ...note]);
+      for (const [name, value] of [["ADE_CHAT_SESSION_ID", "chat-1"], ["ADE_LANE_ID", "lane-1"], ["ADE_WORKSPACE_ROOT", process.cwd()]] as const) vi.stubEnv(name, value);
+      await unhandled(["--socket", endpoint, "app-control", "do", "Save"]);
+      const inherited = process.env.ADE_PROJECT_ROOT!;
+      vi.stubEnv("ADE_PROJECT_ROOT", "");
+      await unhandled([`--socket=${endpoint}`, ...note]);
+      vi.stubEnv("ADE_PROJECT_ROOT", inherited);
       for (const other of [{ buildHash: "other" }, { version: "9.9.9" }, { defaultRole: null }]) {
         const own = { ...runtimeInfo };
         Object.assign(runtimeInfo, other);

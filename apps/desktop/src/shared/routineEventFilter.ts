@@ -155,6 +155,8 @@ export type RoutineEventFacts = {
   runAttempt?: number | null;
   workflowName?: string | null;
   workflowPath?: string | null;
+  /** GitHub `workflow_run_completed`: the event that started the run (`push`, `pull_request_target`, …). */
+  workflowEvent?: string | null;
   sha?: string | null;
   conclusion?: string | null;
   headRepo?: string | null;
@@ -277,7 +279,7 @@ export function workflowRunFilterHasSelector(
  */
 export function workflowRunMatchesFilter(
   filter: Pick<RoutineEventFilter, "runId" | "minRunAttempt" | "workflow" | "branch" | "sha" | "repo">,
-  facts: Pick<RoutineEventFacts, "repo" | "headRepo" | "runId" | "runAttempt" | "workflowName" | "workflowPath" | "branch" | "sha" | "conclusion">,
+  facts: Pick<RoutineEventFacts, "repo" | "headRepo" | "runId" | "runAttempt" | "workflowName" | "workflowPath" | "workflowEvent" | "branch" | "sha" | "conclusion">,
 ): boolean {
   if (!workflowRunFilterHasSelector(filter)) return false;
   if (filter.runId) {
@@ -293,6 +295,8 @@ export function workflowRunMatchesFilter(
   // is paired with runId, so untrusted fork workflow runs cannot spoof same-repo conditions.
   if (!filter.runId || filter.branch || filter.workflow) {
     if (!facts.repo || !facts.headRepo || facts.headRepo.toLowerCase() !== facts.repo.toLowerCase()) return false;
+    // A fork's pull request can start a `pull_request_target` run that reports the base repository as its head.
+    if (facts.workflowEvent?.trim().toLowerCase() === "pull_request_target") return false;
   }
   if (filter.workflow && !workflowMatchesSelector(filter.workflow, facts.workflowName, facts.workflowPath)) return false;
   if (filter.branch && facts.branch !== filter.branch) return false;
@@ -341,6 +345,7 @@ export function workflowRunWaitFact(payload: Record<string, unknown>): WorkflowR
   const headRepo = readStr(headRepoObj, "full_name") ?? null;
   const workflowName = readStr(runObj, "name") ?? readStr(workflowObj, "name") ?? null;
   const workflowPath = readStr(runObj, "path") ?? readStr(workflowObj, "path") ?? null;
+  const workflowEvent = readStr(runObj, "event")?.toLowerCase();
   const branch = typeof runObj.head_branch === "string" && runObj.head_branch.trim().length > 0 ? runObj.head_branch.trim() : null;
   const sha = normalizeWorkflowSha(runObj.head_sha) ?? null;
   const conclusion = readStr(runObj, "conclusion")?.toLowerCase() ?? null;
@@ -354,6 +359,7 @@ export function workflowRunWaitFact(payload: Record<string, unknown>): WorkflowR
     runAttempt,
     workflowName,
     workflowPath,
+    ...(workflowEvent ? { workflowEvent } : {}),
     branch,
     sha,
     conclusion,
@@ -642,7 +648,7 @@ export function clipRoutineEventFacts(facts: RoutineEventFacts, maxChars = ROUTI
   const short = (value: string | null | undefined) => (typeof value === "string" ? value.slice(0, TEXT_MAX) : value);
   const list = (value: string[] | null | undefined) => (Array.isArray(value) ? value.slice(0, 50).map((entry) => String(entry).slice(0, TEXT_MAX)) : value);
   const out: RoutineEventFacts = { ...facts };
-  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "runId", "workflowName", "workflowPath", "sha", "conclusion", "headRepo", "branch", "targetBranch", "author", "title", "draftState", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "runId", "workflowName", "workflowPath", "workflowEvent", "sha", "conclusion", "headRepo", "branch", "targetBranch", "author", "title", "draftState", "project", "team", "assignee", "stateTransition"] as const) {
     if (key in out) (out as Record<string, unknown>)[key] = short(out[key] as string | null | undefined);
   }
   for (const key of ["labels", "keywords", "changedFields"] as const) {

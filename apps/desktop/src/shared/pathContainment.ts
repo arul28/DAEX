@@ -31,6 +31,19 @@ import { foldsCase, withoutExtendedLengthPrefix, type ContainmentPlatform } from
  * package need it; the CLI already imports across that boundary.
  */
 
+/**
+ * The path rules of another computer: its folders compare by its own rules,
+ * whatever this machine is. The account directory reports either a Node
+ * platform or the sync spelling. An unknown one never folds case.
+ */
+export function containmentPlatformOf(platform: string | null | undefined): ContainmentPlatform {
+  const value = platform?.trim().toLowerCase() ?? "";
+  if (value === "win32" || value === "windows") return "win32";
+  if (value === "darwin" || value === "macos" || value === "mac") return "darwin";
+  if (value === "linux") return "linux";
+  return "posix";
+}
+
 /** Windows path grammar for win32, POSIX grammar everywhere else. */
 export function pathApiFor(platform: ContainmentPlatform): path.PlatformPath {
   return platform === "win32" ? path.win32 : path.posix;

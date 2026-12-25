@@ -9,6 +9,7 @@ import {
 } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
+import { ChatMoveInFlightError, MovedAwayChatError } from "../../../../desktop/src/shared/crossMachineMoveLock";
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60_000;
 const req = {
@@ -417,5 +418,76 @@ describe("cross-scope deleted-parent tombstones", () => {
     expect(brainA.router.collectExternalChildPendingInputs?.("lead-reopened")).toHaveLength(1);
     brainA.stop();
     brainB.stop();
+  });
+});
+
+describe("a terminal watch on another machine", () => {
+  const scope = { kind: "project" as const, projectId: "proj-a" };
+  function watching(options: { stateDir?: string } = {}) {
+    const messageSession = vi.fn(async (_message: { clientSendId: string }): Promise<void> => undefined);
+    const base = fakeRuntime(["chat-1", "scout-1"]).runtime as unknown as { agentChatService: object };
+    const runtime = {
+      agentChatService: { ...base.agentChatService, messageSession, getLiveness: async () => ({ status: "idle" }) },
+      sessionService: { get: (id: string) => ({ id, archivedAt: null }), notifyChanged: vi.fn() },
+    } as never;
+    const brain = createBrain({ ...options, scopeGet: async () => ({ runtime }), scopeGetIfBooted: () => Promise.resolve({ runtime }) });
+    return { ...brain, messageSession, watches: (chatSessionId: string) => brain.service.listRemoteTerminalWatches({ chatSessionId }).length };
+  }
+  const arm = (service: ReturnType<typeof watching>["service"]) => {
+    service.createProvisionalRemoteTerminalWatch({
+      grantId: "g1", wakeToken: "tok", callerChatSessionId: "chat-1", callerScope: scope, machineKey: "mk-1", machineName: "M1",
+      terminalId: "term-1", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    service.finalizeRemoteTerminalWatch({
+      grantId: "g1", watchId: "w1", projectId: "p1", terminalId: "term-1", terminalTitle: "t", match: null, expiresAtMs: 1_060_000,
+    });
+  };
+  const wake = (seq: number, finalReason: string | null = null) => ({
+    wakeToken: "tok",
+    terminalWatch: {
+      version: 1, grantId: "g1", watchId: "w1", seq, terminalId: "term-1", terminalTitle: "t", match: null, excerpt: "out",
+      omittedLines: 0, matchedLines: 0, bytesSinceWake: 3, droppedChars: 0, wakeCount: 0, finalReason, exitCode: null, mayWakeCloud: true,
+    },
+  });
+  const moving = () => new ChatMoveInFlightError("chat-1", "Laptop");
+
+  it("outlives a move that is only being sent, and ends once the chat has moved", async () => {
+    const { service, messageSession, watches } = watching();
+    arm(service);
+    messageSession.mockRejectedValueOnce(moving()).mockRejectedValueOnce(moving());
+    expect(await service.acceptRemoteWake(wake(1))).toBe("pending");
+    expect(await service.acceptRemoteWake(wake(1, "terminal_exited"))).toBe("failed");
+    expect(watches("chat-1")).toBe(1);
+    // The move failed: the same wake is taken here.
+    expect(await service.acceptRemoteWake(wake(1))).toBe("delivered");
+
+    messageSession.mockRejectedValueOnce(new MovedAwayChatError("chat-1", {
+      handoffId: "h1", targetMachineKey: "mk-2", targetMachineName: "Laptop", targetSessionId: "chat-2",
+    }));
+    expect(await service.acceptRemoteWake(wake(2))).toBe("parent_gone");
+    expect(watches("chat-1")).toBe(0);
+  });
+
+  it("still says it was lost when its time ran out during a move that then failed", async () => {
+    const { service, messageSession, watches, advance } = watching();
+    arm(service);
+    advance(121_000);
+    messageSession.mockRejectedValueOnce(moving());
+    await service.checkExpiredRemoteTerminalWatches();
+    expect(watches("chat-1")).toBe(1);
+    await service.checkExpiredRemoteTerminalWatches();
+    expect(messageSession.mock.calls.map(([message]) => message.clientSendId)).toEqual(["remote-tw-lost:g1", "remote-tw-lost:g1"]);
+    expect(watches("chat-1")).toBe(0);
+  });
+
+  it("keeps a change it could not save yet when the brain stops", () => {
+    const { service, stateDir } = watching();
+    arm(service);
+    const lock = path.join(stateDir, "remote-terminal-watches.json.lock");
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+    service.rebindRemoteChildrenParent("chat-1", "scout-1", scope);
+    fs.rmSync(lock);
+    service.stop();
+    expect(watching({ stateDir }).watches("scout-1")).toBe(1);
   });
 });

@@ -1139,6 +1139,49 @@ describe("automationIngressService", () => {
     expect(signal).toHaveBeenCalledWith(expect.objectContaining({ number: 44, repo: "arul28/ADE" }));
   });
 
+  it("shows skipped history to a wait that an earlier event can satisfy, and only then", async () => {
+    const run = {
+      cursor: "seq:1", eventId: "delivery-1", githubEvent: "workflow_run", createdAt: receivedAt,
+      payload: {
+        action: "completed", repository: { full_name: "arul28/ADE" },
+        workflow_run: {
+          id: 900, run_attempt: 1, name: "CI", status: "completed", conclusion: "success", event: "push",
+          head_branch: "main", head_repository: { full_name: "arul28/ADE" },
+        },
+      },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ events: [run], nextCursor: "seq:1", hasMore: false }));
+    const armedAfter = (ms: number, selector: object) => ({
+      status: "waiting", event: "github.workflow_run_completed", createdAt: new Date(Date.parse(receivedAt) + ms).toISOString(), ...selector,
+    });
+    const signalled = async (wait: object, arming = false) => {
+      const signal = vi.fn();
+      let cursor: string | null = null;
+      service = createAutomationIngressService({
+        logger: makeLogger() as never,
+        automationService: {
+          updateIngressStatus: vi.fn(),
+          eventWaits: { has: () => true, start() {}, signal, list: () => [wait], hasArmingWorkflow: () => arming },
+          getIngressCursor: () => cursor,
+          setIngressCursor: (entry: { cursor: string | null }) => { cursor = entry.cursor; },
+        } as never,
+        secretService: { getSecret: () => null } as never,
+        githubService: {
+          detectRepo: async () => ({ owner: "arul28", name: "ADE" }),
+          getAppUserTokenForRelay: async () => "ghu_app_user_token",
+        },
+        listRules: () => [],
+      });
+      await service.pollNow();
+      service.dispose();
+      return signal.mock.calls.length;
+    };
+    expect(await signalled(armedAfter(60_000, { branch: "main" })), "a branch wait armed well after").toBe(0);
+    expect(await signalled(armedAfter(60_000, { runId: "900" })), "a named run stays finished").toBe(1);
+    expect(await signalled(armedAfter(2_000, { branch: "main" })), "within the clocks' difference").toBe(1);
+    expect(await signalled(armedAfter(60_000, { branch: "main" }), true), "a run wait still being set up").toBe(1);
+  });
+
   it("repairs waits after an absence longer than the history the relay still holds, also when that is under a day", async () => {
     const HOUR_MS = 60 * 60_000;
     vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(receivedAt) });

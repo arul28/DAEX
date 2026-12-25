@@ -24,7 +24,7 @@ import { peerGitRemoteIdentity } from "../../../../desktop/src/main/services/git
 import type { AccountProjectView } from "../../../../desktop/src/shared/accountProject";
 import { sameRepository } from "../../../../desktop/src/shared/repositoryAliases";
 import { accountMachinePresence } from "../../../../desktop/src/shared/machinePresence";
-import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
+import { containmentPlatformOf, samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
 import { githubRepoIdentityFromOrigin } from "../../../../desktop/src/shared/accountProject";
 import {
   parseAccountProjectSelector,
@@ -103,18 +103,6 @@ const FORWARDABLE_METHODS: ReadonlySet<string> = new Set([
 /** Methods that run in a project on the target and need one resolved. */
 const PROJECT_SCOPED_METHODS: ReadonlySet<string> = new Set(["ade/actions/call"]);
 
-/**
- * A root path on the target compares by the TARGET's rules (a Windows host
- * folds case and separators), whatever this machine is. The directory reports
- * either a Node platform or the sync spelling.
- */
-function targetPathPlatform(platform: string | null): ContainmentPlatform {
-  const value = platform?.trim().toLowerCase() ?? "";
-  if (value === "win32" || value === "windows") return "win32";
-  if (value === "darwin" || value === "macos" || value === "mac") return "darwin";
-  if (value === "linux") return "linux";
-  return "posix";
-}
 export type MachineCallScope =
   /** The project on the target that has this git origin (the caller's repo). */
   | { kind: "repo"; originUrl: string }
@@ -137,6 +125,13 @@ export type MachineCallRequest = {
   method: string;
   params?: Record<string, unknown>;
   caller: RemoteCallerClaim;
+  /**
+   * The chat that owns the work now, when the target knows it by another id: a
+   * terminal watch a Lead armed keeps the Lead's id there after the Lead
+   * became a Scout, while the borrowed cloud computer is the Scout's. Only the
+   * check of whose computer this is reads it; it never goes to the target.
+   */
+  ownerChatSessionId?: string | null;
   timeoutMs?: number;
   /**
    * When the repository is not on the target, set it up there first
@@ -513,7 +508,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
         throw new Error(`${machineName(machine)} has no copy of ${selector}. ${CLONE_HINT} \`daex projects list --account\` shows where its copies are.`);
       }
     }
-    const platform = targetPathPlatform(machine.platform ?? null);
+    const platform = containmentPlatformOf(machine.platform ?? null);
     const byPath = records.find((record) => samePathOnPlatform(record.rootPath, selector, platform));
     if (byPath) return byPath;
     const byName = records.filter((record) => record.displayName?.toLowerCase() === needle);
@@ -542,7 +537,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     onProgress?: (progress: MachineWakeProgress) => void,
   ): Promise<AdeAccountMachine | null> => {
     if (!options.wakeForUse || !(await options.wakeForUse(machine))) return null;
-    const mac = targetPathPlatform(machine.platform ?? null) === "darwin";
+    const mac = containmentPlatformOf(machine.platform ?? null) === "darwin";
     const budgetMs = mac ? WOKEN_MAC_ONLINE_WAIT_MS : WOKEN_MACHINE_ONLINE_WAIT_MS;
     const startedAt = Date.now();
     const report = (state: MachineWakeProgress["state"]) => {
@@ -693,7 +688,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
         }
         // The long wait only for a computer that said it sleeps: one that is silent may as well be broken.
         if (refusedForSleep) refusedOnce = true;
-        const mac = targetPathPlatform(machine.platform ?? null) === "darwin";
+        const mac = containmentPlatformOf(machine.platform ?? null) === "darwin";
         const budgetMs = !refusedOnce ? CLOUD_FREEZE_LINUX_CALL_WAIT_MS : mac ? CLOUD_FREEZE_MAC_CALL_WAIT_MS : CLOUD_SLEEP_REFUSAL_WAIT_MS;
         if (waitStartedAt === null) {
           waitStartedAt = Date.now();
@@ -774,7 +769,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       const roots = Array.isArray(value?.projectRoots)
         ? value.projectRoots.filter((root): root is string => typeof root === "string")
         : [];
-      const platform = targetPathPlatform(machine.platform ?? null);
+      const platform = containmentPlatformOf(machine.platform ?? null);
       const holdsCopy = (record: RemoteProjectRecord) => roots.some((root) => samePathOnPlatform(record.rootPath, root, platform));
       // The usual pick when it holds a copy too: a second copy elsewhere must not move the chat.
       choice = holdsCopy(picked) ? picked : candidates.find(holdsCopy) ?? picked;
@@ -845,6 +840,10 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       || (domain === "terminal" && (args.action === "watch" || args.action === "unwatch" || args.action === "listWatches"));
   };
 
+  /** A terminal watch call is about a shell that is already there: with no project for it, there is nothing to set up. */
+  const isTerminalWatchCall = (method: string, params: Record<string, unknown>): boolean =>
+    /^terminal\.(?:watch|unwatch|listWatches)$/.test(callLabel(method, params));
+
   /** `domain.action` for an action, else the method. */
   const callLabel = (method: string, params: Record<string, unknown>): string =>
     method === "ade/actions/call" && isRecord(params.arguments)
@@ -866,13 +865,13 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     let allowAutoClone = false;
     let forbidWake = false;
     if (options.checkRemoteWorkTarget && isRemoteWorkTargetCall(method, params)) {
-      const checked = await options.checkRemoteWorkTarget(selected, input.caller?.chatSessionId?.trim() || null);
-      allowAutoClone = checked?.allowAutoClone === true;
+      const checked = await options.checkRemoteWorkTarget(selected, input.ownerChatSessionId?.trim() || input.caller?.chatSessionId?.trim() || null);
+      allowAutoClone = checked?.allowAutoClone === true && !isTerminalWatchCall(method, params);
       forbidWake = checked?.forbidWake === true;
     }
     // Once per call: a replay goes to the machine the first try was allowed on.
     if (!input.authorized) {
-      await input.authorize?.({ machineKey: selected.machineKey, onMac: targetPathPlatform(selected.platform ?? null) === "darwin", ownRunner: forbidWake });
+      await input.authorize?.({ machineKey: selected.machineKey, onMac: containmentPlatformOf(selected.platform ?? null) === "darwin", ownRunner: forbidWake });
       markAuthorized?.();
     }
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.

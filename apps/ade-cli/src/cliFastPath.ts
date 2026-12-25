@@ -465,11 +465,13 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
     || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS
     || env.ADE_ACTIVITY_SESSION_ID === chat) return { handled: false };
   const leading = takeLeadingFlags(argv);
+  // This machine's project ids are its own brain's: on a named brain the full CLI registers the project first.
+  if (leading.socket) return { handled: false };
   const cuaArgv = [...(leading.text ? ["--text"] : []), ...(leading.json ? ["--json"] : []), ...leading.command];
   const plan = localCuaCall(cuaArgv, lane, chat);
   const registered = plan ? lookupRegisteredProject(root, resolveMachineAdeDir(env), false) : null;
   if (!plan || !registered) return { handled: false };
-  const socket = fastPathEndpoint(env, leading.socket);
+  const socket = fastPathEndpoint(env, null);
   if (!socket) return { handled: false };
   return await onMatchingBrain(socket, async (client) => {
     const projectId = registered.projectId
@@ -554,6 +556,9 @@ function takeReportOutput(leading: LeadingFlags): { words: string[]; text: boole
 async function runChatNote(argv: readonly string[]): Promise<CliFastPathResult> {
   const env = process.env;
   const leading = takeLeadingFlags(argv);
+  // This machine's project ids are its own brain's: on a named brain the full CLI registers the project first,
+  // or refuses to pair that brain with the project this shell inherited.
+  if (leading.socket) return { handled: false };
   const report = takeReportOutput(leading);
   if (!report || env.ADE_CHAT_SCOPE?.trim() === "personal" || env.ADE_CHAT_SESSION_ID?.trim().startsWith("remote:")
     || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) return { handled: false };
@@ -588,9 +593,7 @@ async function runChatNote(argv: readonly string[]): Promise<CliFastPathResult> 
   if (!here || (envRoot && (!path.isAbsolute(envRoot) || lookupRegisteredProject(envRoot, adeDir, false)?.projectId !== here.projectId))) {
     return { handled: false };
   }
-  // A named brain with an inherited project: the full CLI may refuse to pair them.
-  if (leading.socket && envRoot) return { handled: false };
-  const socket = fastPathEndpoint(env, leading.socket);
+  const socket = fastPathEndpoint(env, null);
   if (!socket) return { handled: false };
   const args = {
     note: note.join(" "),
