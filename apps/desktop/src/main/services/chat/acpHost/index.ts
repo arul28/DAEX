@@ -72,7 +72,7 @@ export {
   type AcpToolRowKind,
 } from "./acpEventTranslator";
 export type { AcpDoneTelemetry } from "./acpTurnTelemetry";
-export { acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads, type AcpSessionGrant } from "./acpToolApproval";
+export { acpCallNamesMcpTool, acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads, type AcpSessionGrant } from "./acpToolApproval";
 export {
   createAcpPermissionBridge,
   normalizePermissionOption,

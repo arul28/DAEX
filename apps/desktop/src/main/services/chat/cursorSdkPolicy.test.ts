@@ -434,6 +434,96 @@ describe("Cursor SDK policy", () => {
     });
   });
 
+  /** A lane, and two links outside it: `app` leads to the lane's own folder, `sub` to its `src`. Commands run in `cwd`. */
+  function withLinkedLane(run: (at: { root: string; lane: string; app: string; sub: string; shell: (command: string, cwd?: string, mode?: string) => string }) => void): void {
+    withTempRoot("ade-cursor-policy-", (root) => {
+      const lane = path.join(fs.realpathSync.native(root), "lane");
+      const [app, sub] = [path.join(root, "app"), path.join(root, "sub")];
+      fs.mkdirSync(path.join(lane, "src"), { recursive: true });
+      fs.symlinkSync(lane, app, "junction");
+      fs.symlinkSync(path.join(lane, "src"), sub, "junction");
+      run({ root, lane, app, sub, shell: (command, cwd = lane, mode = "agent") => evaluateCursorSdkHook({
+        request: summarizeCursorHook({ toolName: "shell", toolInput: { command } }, cwd),
+        policy: resolveCursorSdkPolicy({ cursorModeId: mode }),
+        laneRoot: lane,
+      }) });
+    });
+  }
+
+  it("takes `-C` as the folder to run in only where the command itself does", () => {
+    withLinkedLane(({ app, shell }) => {
+      const answers = (commands: string[]) => commands.map((command) => [command, shell(command)]);
+      const all = (commands: string[], answer: string) => commands.map((command) => [command, answer]);
+      const others = [
+        `pnpm exec rm -f -- -C ${app}`, `pnpm exec node unlink.js -C ${app}`, `pnpm -C ${app} exec rimraf x`, `pnpm --filter web -C ${app} dlx rimraf x`,
+        `git rm -f -- -C ${app}`, `git -c alias.x=!rm x -C ${app}`, `git -c alias.x=!rm -C ${app} x`, `git -C ${app} --config-env=alias.x=RM x`,
+        `make clean -C ${app}`, `ninja -- -C ${app}`, `tar -cf a.tar src -C ${app}`, `tar --remove-files -C ${app} -cf a.tar src`, `tar -C ${app} -cf a.tar src --remove-files`,
+      ];
+      expect(answers(others)).toEqual(all(others, "deny"));
+      const own = [
+        `git --no-pager -c user.name=x -C ${app} log`, `pnpm --filter web -C ${app} install`, `make -j 8 -C ${app} all`, `ninja -C ${app}`,
+        `tar -xzf a.tgz -C ${app}`, `tar xzf a.tgz -C ${app}`, `tar -czf a.tgz -C ${app} src`,
+      ];
+      expect(answers(own)).toEqual(all(own, "ask"));
+    });
+  });
+
+  // `cd <link> && cd ..` goes to the folder that holds the link, not to the one above the link's target.
+  it("refuses a `cd` to a link outside the lane when the command can go up from it", () => {
+    withLinkedLane(({ lane, app, sub, shell }) => {
+      const src = path.join(lane, "src");
+      const answers = (commands: string[]) => commands.map((command) => [command, shell(command, src)]);
+      const all = (commands: string[], answer: string) => commands.map((command) => [command, answer]);
+      const leaves = [
+        `cd ${sub} && cd .. && rm notes`, `pushd ${sub}; pushd ..; rm notes`, `cd ${app} && cd .. && rm notes`, `cd -P ${app} && cd .. && rm notes`,
+        `bash -c "cd ${sub} && cd .. && rm notes"`, `cd ${sub} && c""d "."".." && rm notes`, `cd ${sub} && rm $PWD/../notes`,
+        `cd ${sub} && cd "$(dirname "$PWD")" && rm notes`, `cd ${src} && cd ${sub} && popd`,
+      ];
+      expect(answers(leaves)).toEqual(all(leaves, "deny"));
+      const stays = [`cd ${sub} && npm test`, `cd -P ${sub} && cd api && npm test`, `cd ${app} && cd src && npm test`, `cd ${sub} && git log main..HEAD`];
+      expect(answers(stays)).toEqual(all(stays, "ask"));
+    });
+  });
+
+  it("follows a link whose target does not exist yet", () => {
+    withLinkedLane(({ root, lane }) => {
+      const link = (name: string, target: string) => fs.symlinkSync(target, path.join(lane, name), "junction");
+      fs.mkdirSync(path.join(lane, ".daex", "secrets"), { recursive: true });
+      link("outside", path.join(root, "new"));
+      link("chain", path.join(lane, "outside"));
+      link("secret", path.join(lane, ".daex", "secrets", "key"));
+      link("circle", path.join(lane, "circle-2"));
+      link("circle-2", path.join(lane, "circle"));
+      link("inside", path.join(lane, "src", "new"));
+      const answer = (file: string) => decide("agent", "write", { path: file, contents: "x" }, { laneRoot: lane });
+      const names = ["outside", "outside/a.txt", "chain", "secret", "secret/a.txt", "circle", "circle/a.txt", "inside", "inside/a.txt", "src/new/a.txt"];
+      expect(names.map((name) => [name, answer(name).decision])).toEqual(names.map((name) => [name, /new|inside/.test(name) ? "ask" : "deny"]));
+      expect(answer("secret").reason).toContain("protected");
+      expect(decide("agent", "shell", { command: "echo x > ./outside" }, { laneRoot: lane }).decision).toBe("deny");
+    });
+  });
+
+  it("lets a command name the lane from a folder that is a link to it", () => {
+    withLinkedLane(({ root, app, shell }) => {
+      const src = path.join(app, "src");
+      expect(["ls ./", "find ./ -name x.ts", "git status ./"].map((command) => [shell(command, app), shell(command, app, "plan")]))
+        .toEqual([["ask", "allow"], ["ask", "allow"], ["ask", "allow"]]);
+      expect([shell("ls ..", src), shell("ls ../src", src), shell("rm ./a.ts", app)]).toEqual(["ask", "ask", "ask"]);
+      // The link itself stays out of reach, and so does the folder around it.
+      expect([shell(`rm ${app}`, app), shell("ls ..", app), shell("ls ../..", src), shell("ls ../a", path.join(root, "sub"))])
+        .toEqual(["deny", "deny", "deny", "deny"]);
+    });
+  });
+
+  // WINDOWS-GATE: names of Windows programs and cmd's own `cd /d`.
+  it.runIf(process.platform === "win32")("knows a Windows program that runs in a linked folder by any spelling of its name", () => {
+    withLinkedLane(({ app, sub, shell }) => {
+      const commands = [`GIT -C ${app} status`, `git.exe -C ${app} status`, `pnpm.cmd -C ${app} install`, `cd /d ${app}`, `cmd /c cd /d ${app}`, `cmd /c "cd /d ${app}"`];
+      expect(commands.map((command) => [command, shell(command)])).toEqual(commands.map((command) => [command, "ask"]));
+      expect([shell(`cmd /c cd /d ${sub} && cd ..`), shell(`git.exe rm -- -C ${app}`), shell(`cmd /c rmdir ${app}`)]).toEqual(["deny", "deny", "deny"]);
+    });
+  });
+
   it.skipIf(process.platform === "win32")("denies symlink escapes through paths that appear to be inside the lane", () => {
     withTempRoot("ade-cursor-policy-", (root) => {
       const laneRoot = path.join(root, "lane");
@@ -444,6 +534,8 @@ describe("Cursor SDK policy", () => {
       fs.symlinkSync(outside, path.join(laneRoot, "linked-outside"), "dir");
 
       expect(decide("agent", "read", { path: "linked-outside/secret.txt" }, { laneRoot }).decision).toBe("deny");
+      // The system goes up from the folder that the link leads to.
+      expect(decide("agent", "read", { path: "linked-outside/../secret.txt" }, { laneRoot }).decision).toBe("deny");
     });
   });
 

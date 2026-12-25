@@ -488,6 +488,13 @@ With `mcp` on, the worker adds `createMcpExtension()`,
   outside the lane, with read-only exceptions for this lane's
   `~/.cursor/projects/<slug>/` folders and the project's `.ade/attachments`.
   `fullAuto` only partitions the pool; it is not the SDK's `local.force`.
+  Links count by where they lead, also when the target does not exist yet. A
+  command may name a link outside the lane only as the folder to run in (`cd`,
+  `git -C`) and only when the link leads into the lane; with `..`, `popd` or a
+  second `cd` in the command, not at all.
+- A worker answers calls by the access it starts with. When the chat's access or
+  model changes while a worker starts, `ensureCursorSdkRuntime` releases it and
+  starts again; a chat that left Cursor opens none.
 - Hook timeout: the gate entry states `timeout: 86400`, the script denies 15 s
   earlier; an abandoned hook retires the card
   (`agent_chat.cursor_permission_hook_abandoned`).

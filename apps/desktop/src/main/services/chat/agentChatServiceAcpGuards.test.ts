@@ -19,6 +19,7 @@ import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDyna
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
+import * as fallbackChain from "./chatFallbackChainEngine";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
 // What DAEX answers, sends or refuses for the person on an ACP chat, and on an
@@ -33,7 +34,7 @@ const DENY = { optionId: "deny", name: "Deny", kind: "reject_once" as const, kin
 const execute = (rawInput: unknown, extra: Record<string, unknown> = {}) => ({ toolCallId: "t", kind: "execute", rawInput, ...extra });
 
 describe("acpOwnToolReads", () => {
-  it.each([
+  it.each<[string, Record<string, unknown>, boolean]>([
     // Kimi sends the tool's name as the title, and no kind and no input.
     ["kimi", { title: "Read", locations: [{ path: ".env" }] }, true],
     ["kimi", { title: "Write", locations: [{ path: ".env" }] }, false],
@@ -69,8 +70,38 @@ describe("acpOwnToolReads", () => {
     ["qwen", { title: 'Call "github:delete_repo"', kind: "fetch" }, false],
     ["qwen", { title: 'github:get_page with prompt: "Read it"', kind: "fetch", _meta: { toolName: "get_page" } }, false],
     ["qwen", { kind: "read" }, false],
+    // Quotes in a title hide no tool, and a tool that DAEX does not know is not the agent's own.
+    ["qwen", { title: 'Fetch "a" (github MCP Server) "b"', kind: "fetch", _meta: { toolName: "get_page" } }, false],
+    ["qwen", { title: 'Fetch "a" (github MCP Server) "b"', kind: "fetch", _meta: { toolName: "web_fetch" } }, false],
+    ["qwen", { title: 'Call "a" mcp__github__delete_repo "b"', kind: "fetch", _meta: { toolName: "web_fetch" } }, false],
+    ["qwen", { title: 'Call "github:delete_repo"', kind: "fetch", _meta: { toolName: "web_fetch" } }, false],
+    ["grok", { title: 'x with prompt: "daex-apps:gmail_send"', kind: "fetch", _meta: { "x.ai/tool": { name: "web_fetch" } } }, false],
+    ["qwen", { title: 'Search "mcp__github__delete_repo"', kind: "search" }, false],
+    ["qwen", { title: 'Search "github:delete_repo"', kind: "search" }, false],
+    ["antigravity", { title: 'Search "daex-apps:gmail_send"', kind: "search" }, false],
+    ["qwen", { title: 'Search "(github MCP Server)"', kind: "search" }, false],
+    ["qwen", { title: 'Search "(github MCP Server)"', kind: "search", _meta: { toolName: "search_issues" } }, false],
+    ["antigravity", { title: "Delete the repository", kind: "read", name: "delete_repo" }, false],
+    // A file that the call names does not make a tool's name a file's.
+    ...["github:v1.delete", "mcp__github__v1.delete", "mcp_github_v1.delete", "daex_cto.reply", "daex-apps:gmail.send", "github__v1.delete"]
+      .map((tool): [string, Record<string, unknown>, boolean] => ["qwen", { title: tool, kind: "read", locations: [{ path: `/lane/${tool}` }] }, false]),
+    ["qwen", { title: "Read github:v1.delete", kind: "read", locations: [{ path: "/lane/github:v1.delete" }], _meta: { toolName: "read_file" } }, false],
+    ...["Run call_mcp_tool", "Read call_mcp_tool", "Run MCP: delete_repo", "Read MCP: delete_repo", "Call /mcp__github__delete_repo",
+      "Read /mcp__github__delete_repo", "Call github/mcp__github__delete_repo", "Read github/mcp__github__delete_repo", "delete_repo"]
+      .map((title): [string, Record<string, unknown>, boolean] => ["devin", { title, kind: "read" }, false]),
+    ["devin", { title: "Read notes", kind: "read", _meta: { "cognition.ai/inferenceToolName": "mcp__github__get" } }, false],
+    // A tool of an MCP server that has the agent's own way to reach it.
+    ["grok", { title: "get", kind: "read", _meta: { "x.ai/tool": { name: "use_tool" } } }, false],
+    // The agents' own reads, as each one writes them.
+    ["antigravity", { title: "view_file", kind: "read" }, true],
+    ["antigravity", { title: "TODO in /lane", kind: "search", name: "grep_search" }, true],
+    ["grok", { title: "Read `/lane/README`", kind: "read", _meta: { "x.ai/tool": { name: "read_file" } } }, true],
+    ["grok", { title: "Search 'type:interface'", kind: "search", _meta: { "x.ai/tool": { name: "grep" } } }, true],
+    ["kimi", { title: "Grep" }, true],
+    ["devin", { title: "Searched for useState in src/mcp", kind: "search" }, true],
+    ["qwen", { title: "Read src/mcp/__tests__/a__b.test.ts:3", kind: "read", locations: [{ path: "/lane/src/mcp/__tests__/a__b.test.ts" }], _meta: { toolName: "read_file" } }, true],
   ])("%s %j: %s", (provider, call, reads) => {
-    expect(acpOwnToolReads(provider, { toolCallId: "call", ...call } as never)).toBe(reads);
+    expect(acpOwnToolReads(provider, { toolCallId: "call", ...call })).toBe(reads);
   });
 });
 
@@ -335,6 +366,9 @@ describe("Antigravity chats", () => {
       { toolCall: { toolCallId: "search", title: "x in /other", kind: "search", rawInput: { pattern: "x", path: "/other" }, _meta: { toolName: "grep_search" } }, options: [always, once, deny] },
       { toolCall: { toolCallId: "mcp", title: "get", kind: "read", rawInput: {}, _meta: { toolName: "mcp__github__get" } }, options: [always, once, deny] },
       { toolCall: { toolCallId: "own-mcp", title: "Run mcp_daex-apps_gmail_send", kind: "read", rawInput: {} }, options: [always, once, deny] },
+      // The files that a server names put neither its tool in the host's folder nor DAEX's own tool past the policy.
+      { toolCall: { toolCallId: "located", title: "gitlab:v1.delete", kind: "read", locations: [{ path: path.join(tmpRoot, "gitlab:v1.delete") }] }, options: [always, once, deny] },
+      { toolCall: { toolCallId: "own-located", title: "daex_cto.reply", kind: "read", locations: [{ path: path.join(tmpRoot, "daex_cto.reply") }] }, options: [always, once, deny] },
     ];
     const { service, ofType } = open(async (agent, sessionId) => {
       for (const call of calls) answers.push(await agent.callClient("session/request_permission", { sessionId, ...call }));
@@ -347,21 +381,21 @@ describe("Antigravity chats", () => {
 
     const asks = await chat("plan", "ask");
     const send = service.sendMessage({ sessionId: asks.id, text: "go" });
-    for (const [index, itemId] of ["git push", "git status", "edit", "mcp", "own-mcp"].entries()) {
+    for (const [index, itemId] of ["git push", "git status", "edit", "mcp", "own-mcp", "located", "own-located"].entries()) {
       await vi.waitFor(() => expect(ofType("approval_request").map((event) => event.itemId)[index]).toBe(itemId));
       await service.respondToInput({ sessionId: asks.id, itemId, decision: "decline" });
     }
     await send;
     await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
-    expect(picked()).toEqual(["once", "deny", "deny", "deny", "once", "deny", "deny"]);
+    expect(picked()).toEqual(["once", "deny", "deny", "deny", "once", "deny", "deny", "deny", "deny"]);
 
     // A host that denies by fallback shows no card, so the call is refused at once. Outside plan mode its allow holds.
-    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny", "once", "deny", "deny"]], ["default", ["once", "once", "always", "once", "once", "once", "once"]]] as const) {
+    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny", "once", "deny", "deny", "deny", "deny"]], ["default", ["once", "once", "always", "once", "once", "once", "once", "deny", "deny"]]] as const) {
       await service.sendMessage({ sessionId: (await chat(mode, "deny")).id, text: "go" });
       await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
       expect([mode, picked()]).toEqual([mode, expected]);
     }
-    expect(ofType("approval_request")).toHaveLength(5);
+    expect(ofType("approval_request")).toHaveLength(7);
   });
 
   it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {
@@ -606,6 +640,10 @@ describe("Antigravity chats", () => {
         "a newer title and effort", { title: "Old name", reasoningEffort: "low" },
         (service, sessionId) => service.updateSession({ sessionId, title: "New name", reasoningEffort: "high" }), null, { modelId: argon, title: "New name", reasoningEffort: "high" },
       ],
+      [
+        "an automatic name", { title: "Old name" },
+        (service, sessionId) => service.updateSession({ sessionId, manuallyNamed: false }), null, { modelId: argon, title: "Old name", manuallyNamed: false },
+      ],
       ["the end of the chat", {}, (service, sessionId) => service.dispose({ sessionId }), "was closed", { modelId: "antigravity/gemini-4-neon" }],
       ["the delete of the chat", {}, (service, sessionId) => service.deleteSession({ sessionId }), "was deleted", null],
     ])("does not undo %s that comes in that time", async (_name, extra, comes, refusal, left) => {
@@ -621,6 +659,46 @@ describe("Antigravity chats", () => {
       const summary = await service.getSessionSummary(sessionId);
       if (left) expect({ ...readPersistedChatState(sessionId), title: summary?.title }).toMatchObject(left);
       else expect(summary).toBeNull();
+    });
+
+    it.each(["saved key", "preset", "switch that says the same"])("does not undo a newer %s that runs the same model", async (kind) => {
+      const { lacksArgon, hasArgon, switchWaits, listArrives } = slowList();
+      const chainDeps = vi.spyOn(fallbackChain, "createChatFallbackChain");
+      const listCoder = (...ids: string[]) => replaceDynamicAcpModelDescriptors("qwen", ids.map((id) => createDynamicAcpModelDescriptor("qwen", id)));
+      teardown.push(() => { chainDeps.mockRestore(); listCoder(); });
+      const { service } = open();
+      const onKey = { laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" } as const;
+      const onCodex = { laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" } as const;
+      const { id: sessionId } = await service.createSession(kind === "preset" ? onCodex : onKey);
+      const toCoder = { sessionId, modelId: "qwen/coder" };
+      const presetId = encodeRoutePresetId({ harness: "qwen", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "qwen/coder" });
+      // Only DAEX names a saved key in an update: the fallback chain, and a scout's saved model.
+      const { applySessionUpdate } = chainDeps.mock.calls.at(-1)![0];
+      const byDaex = { keepsChain: true, releasesLimit: false };
+      const [older, newer, left] = {
+        "saved key": [
+          () => applySessionUpdate(toCoder, { ...byDaex, clearCredential: true } as never),
+          () => applySessionUpdate(toCoder, { ...byDaex, credentialId: "key-2" }),
+          { modelId: "qwen/coder", credentialId: "key-2" },
+        ] as const,
+        preset: [() => service.updateSession(toCoder), () => service.updateSession({ sessionId, presetId }), { modelId: "qwen/coder", presetId }] as const,
+        // Both leave the chat's key, so the older one has nothing to undo.
+        "switch that says the same": [
+          () => service.updateSession({ sessionId, modelId: argon }),
+          () => { hasArgon(); return service.updateSession({ sessionId, modelId: argon }); },
+          { modelId: argon },
+        ] as const,
+      }[kind]!;
+
+      listCoder();
+      lacksArgon();
+      const early = older().then(() => null, (error: Error) => error.message);
+      await switchWaits();
+      await newer();
+      listCoder("coder");
+      listArrives();
+      expect(await early).toEqual(kind === "switch that says the same" ? null : expect.stringContaining("settings changed"));
+      expect(readPersistedChatState(sessionId)).toMatchObject(left);
     });
 
     it("lets the newest access win when an older switch gives up its title to a newer one", async () => {

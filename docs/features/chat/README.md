@@ -793,9 +793,10 @@ ignored and logged once.
 - **Plan mode and side chats:** an "allow" of the policy opens only a call that
   reads. On an ACP agent the answer is `allow_once`, never "always", and a read is a
   command that DAEX knows as one, or the agent's own tool for a file, a search or a web
-  page (`acpOwnToolReads`). Any other call
-  gets the `fallback` (`policyVerdictInPosture`). A Codex command that a person allowed
-  for the session is also accepted only once there.
+  page. `acpOwnToolReads` knows those tools by name, for each agent; a call that names an
+  MCP tool, or a tool that is not on the list, is not one of them. Any other call
+  gets the `fallback` (`policyVerdictInPosture`). A Codex command or MCP call that a person
+  allowed for the session is also accepted only once there.
 - `PERMISSION_POLICY_SUPPORT` in `shared/hostSessionConfig.ts` is the source of
   truth. See [DAEX SDK](../sdk/README.md#permission-policy-and-approvals).
 
