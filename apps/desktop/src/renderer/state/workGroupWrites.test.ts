@@ -68,7 +68,7 @@ function openTab() {
     ],
     send,
   );
-  return { tab, move };
+  return { tab, move, writer, origin };
 }
 
 const laptopGroup = () =>
@@ -171,7 +171,7 @@ describe("createWorkGroupWriter", () => {
 
   it("gives up on a machine that never answers: what the other one took stays, and the next change goes out", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    const { tab, move } = openTab();
+    const { tab, move, writer, origin } = openTab();
     const ownReads = () => applyHeldWorkGroup(tab.held, chat("own", group("start")), Date.now()).workGroup;
     const sent: Array<Parameters<WorkGroupSend>[0]> = [];
     const first = move(null, (write) => {
@@ -183,6 +183,15 @@ describe("createWorkGroupWriter", () => {
       sent.push(write);
       return new Promise(() => undefined);
     });
+    // A chat that moved has the same id on the laptop. That copy has its own group, and its own queue.
+    let laptopCopy: WorkGroupChanges | undefined;
+    void writer.write(
+      origin,
+      [{ sessionId: "own", binding: laptop, current: group("elsewhere"), next: null }],
+      async ({ confirmed }) => { laptopCopy = confirmed; },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(laptopCopy).toEqual(new Map([["own", group("elsewhere")]]));
 
     await vi.advanceTimersByTimeAsync(WORK_GROUP_WRITE_MAX_MS - 1);
     expect(sent).toHaveLength(1);

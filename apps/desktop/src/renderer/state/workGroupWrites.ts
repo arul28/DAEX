@@ -98,6 +98,10 @@ type Write = { confirmed: { workGroup: SessionWorkGroup | null }; done: Promise<
 /** The newest unfinished write of each chat, over every Work page: two project tabs can list the same chat. */
 const newestWrites = new Map<string, Write>();
 
+/** One copy of a chat: a chat that moved to another computer has the same id on both. */
+const chatCopyKey = (origin: WorkGroupWriteOrigin, { sessionId, binding }: WorkGroupWriteTarget): string =>
+  `${(binding ?? origin.binding)?.key ?? ""}\0${sessionId}`;
+
 /**
  * Sends group changes to the machines that own the chats. Changes to one chat
  * go out in the order they were made, and every change ends as landed or as
@@ -148,7 +152,8 @@ export function createWorkGroupWriter(view: {
       targets: ReadonlyArray<WorkGroupWriteTarget>,
       send: WorkGroupSend,
     ): Promise<void> {
-      const earlier = targets.map(({ sessionId }) => newestWrites.get(sessionId));
+      const keys = targets.map((target) => chatCopyKey(origin, target));
+      const earlier = keys.map((key) => newestWrites.get(key));
       let finish!: () => void;
       const done = new Promise<void>((resolve) => { finish = resolve; });
       // Overlapping writes share what is confirmed, so the last one to fail
@@ -157,16 +162,16 @@ export function createWorkGroupWriter(view: {
         confirmed: earlier[index]?.confirmed ?? { workGroup: current },
         done,
       }));
-      targets.forEach(({ sessionId }, index) => {
-        newestWrites.set(sessionId, writes[index]!);
-        shown.set(sessionId, writes[index]!);
+      keys.forEach((key, index) => {
+        newestWrites.set(key, writes[index]!);
+        shown.set(key, writes[index]!);
       });
-      const isNewest = (index: number) => newestWrites.get(targets[index]!.sessionId) === writes[index];
+      const isNewest = (index: number) => newestWrites.get(keys[index]!) === writes[index];
       const showNext = () => show(
         origin,
         targets
           .map((target, index) => ({ target, workGroup: target.next, newest: isNewest(index) }))
-          .filter(({ target }, index) => shown.get(target.sessionId) === writes[index]),
+          .filter((_row, index) => shown.get(keys[index]!) === writes[index]),
         "writing",
       );
       const landed = new Map<string, SessionWorkGroup | null>();
@@ -194,13 +199,14 @@ export function createWorkGroupWriter(view: {
         const released: Row[] = [];
         targets.forEach((target, index) => {
           const { sessionId } = target;
+          const key = keys[index]!;
           const write = writes[index]!;
           const took = landed.has(sessionId);
           if (took) write.confirmed.workGroup = landed.get(sessionId) ?? null;
           const newest = isNewest(index);
-          if (newest) newestWrites.delete(sessionId);
-          if (shown.get(sessionId) !== write) return;
-          shown.delete(sessionId);
+          if (newest) newestWrites.delete(key);
+          if (shown.get(key) !== write) return;
+          shown.delete(key);
           // A change that another page overtook holds nothing: the next read brings the newer one.
           (took && newest ? settled : released).push({ target, workGroup: write.confirmed.workGroup, newest });
         });
