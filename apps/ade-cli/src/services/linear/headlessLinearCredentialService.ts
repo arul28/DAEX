@@ -347,7 +347,8 @@ export function createHeadlessLinearCredentialService(args: {
     logger: args.logger,
     accountSync,
     store: {
-      read: syncStoredCredential,
+      // No renewal while the project folder is away: the lock would make it again.
+      read: () => fs.existsSync(path.dirname(args.adeDir)) ? syncStoredCredential() : null,
       reload: syncStoredCredential,
       readClient: readOAuthClientCredentials,
       waitUntilWritable: () => credentialStore.waitUntilWritable(refreshTokenKey),

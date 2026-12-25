@@ -106,6 +106,10 @@ describe("shell helpers", () => {
     }
   });
 
+  it("reads sc as a program on PowerShell 7", () => {
+    expect(commandArrayToWindowsShellLine(["sc", "-Force:$false"], { kind: "powershell", shellPath: "pwsh.exe" })).toBe('sc "-Force:`$false"');
+  });
+
   it.each(["docker-compose", "test-storybook"])("escapes the quotes of the program %s for Windows PowerShell 5.1", (program) => {
     const line = (...argv: string[]) => commandArrayToWindowsShellLine(argv, { kind: "powershell", shellPath: "powershell.exe" });
     expect(line(program, 'say "hi there" now', "")).toBe(program + ' "say \\`"hi there\\`" now" \'""\'');

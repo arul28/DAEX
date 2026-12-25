@@ -952,6 +952,7 @@ describe("linearCredentialService OAuth token refresh", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     for (const key of ENV_KEYS) {
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
@@ -1067,8 +1068,12 @@ describe("linearCredentialService OAuth token refresh", () => {
   ] as const)("stays signed out after $how while $fault", async ({ how, fault }) => {
     const { root, store, vault, linear, start, service, signOut } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", expires_in: 86399 }));
     let repair = () => fs.renameSync(`${root}-away`, root);
-    if (fault === "the drive is away") fs.renameSync(root, `${root}-away`);
-    else {
+    // No read follows this sign-in, so the sign-out must know by itself what it replaces.
+    if (how === "clearToken") service.setOAuthToken({ accessToken: "at_own", refreshToken: "rt_own", expiresAt: new Date(Date.now() - 60_000).toISOString() });
+    if (fault === "the drive is away") {
+      fs.renameSync(root, `${root}-away`);
+      expect(start().getToken()).toBeNull();
+    } else {
       const writes = (["setSync", "deleteSync"] as const).map((write) => vi.spyOn(store, write).mockImplementation(() => {
         throw new Error("ENOSPC: no space left on device");
       }));
@@ -1166,7 +1171,6 @@ describe("linearCredentialService OAuth token refresh", () => {
     account.userId = "account-a";
     await vi.advanceTimersByTimeAsync(5_000);
     expect(vault.remove).toHaveBeenCalledTimes(2);
-    vi.useRealTimers();
     fs.rmSync(root, { recursive: true, force: true });
   });
 

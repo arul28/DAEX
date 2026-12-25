@@ -418,8 +418,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     if (!credentialStore) return;
     // The migration ends in a write (the migrated-roots record), and a write
     // through the lazy store throws while the OS credential store has not
-    // answered. Defer it: this runs on a read path, and the next read retries.
-    if (isSecureStorageCheckPending()) return;
+    // answered, or the project folder is away. Defer it: this runs on a read path, and the next read retries.
+    if (isSecureStorageCheckPending() || !projectIsThere()) return;
     const projectRoot = path.resolve(path.dirname(args.adeDir));
     const migratedRoots = readMigratedProjectRoots();
     if (migratedRoots.has(projectRoot)) return;
@@ -737,6 +737,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     writeFromAccount: (record, accountUserId) => {
       const provenance = accountProvenance(accountUserId);
       persistTokenLocally(record, provenance, provenance);
+      unsavedChange.forget();
       invalidateCache();
     },
     clearFromAccount: clearConnection,
