@@ -6272,19 +6272,24 @@ struct WorkFreeModelErrorPreviewHarness: View {
 /// CLI error, expanded `Details`, and GitHub auth action).
 private struct WorkLeadPromotionPreview: View {
   private let titles = ["Fix checkout and write tests", "Speed up product search", "Plan the 1.4 release"]
+  /// New on each launch, so a saved "Not now" never hides a card here.
+  @State private var launchId = UUID().uuidString
 
   var body: some View {
-    VStack(spacing: 20) {
-      ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
-        WorkLeadPromotionCard(
-          sessionId: "preview-lead-promotion-\(index)",
-          offer: WorkLeadPromotionOffer(title: title, threadCount: index + 3),
-          enabled: true,
-          onMakeLead: { try? await Task.sleep(for: .seconds(600)) }
-        )
+    ScrollView {
+      VStack(spacing: 20) {
+        ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+          WorkLeadPromotionCard(
+            sessionId: "preview-lead-promotion-\(launchId)-\(index)",
+            offer: WorkLeadPromotionOffer(title: title, threadCount: index + 3),
+            enabled: true,
+            onMakeLead: { try? await Task.sleep(for: .seconds(600)) }
+          )
+        }
       }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 20)
     }
-    .padding(.horizontal, 12)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(ADEColor.pageBackground)
   }
