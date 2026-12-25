@@ -1,6 +1,7 @@
 import { ACCOUNT_PROJECT_ID_PATTERN, coerceAccountProjectView, daexRepoIdentityFromOrigin } from "../../../shared/accountProject";
 import { adeCloudAccountProjectId } from "../../../shared/adeCloud/binding";
 import { codedError, encodeCodedErrorMessage, isCodedError } from "../../../shared/codedError";
+import { isTransientNetworkError } from "../../../shared/fetchTransportFailure";
 import type { BrowserAccountClient } from "../account/client";
 import type { AdapterProjectState } from "./infra/projectState";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
@@ -310,6 +311,7 @@ function errorCode(body: unknown, status: number): string {
 }
 
 function sendErrorCode(cause: unknown): string {
+  if (isTransientNetworkError(cause)) return "network";
   const message = cause instanceof Error ? cause.message : String(cause);
   const match = /^([a-z_]+):/.exec(message);
   return match?.[1] ?? "unavailable";

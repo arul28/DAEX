@@ -282,12 +282,31 @@ export function createPrPollingService({
   let lastDiscoveryAtMs = 0;
   const discoveryFailures = createRepeatedFailureGate();
 
+  let lastGoodIntervalMs = DEFAULT_INTERVAL_MS;
+  let lastConfigReadWarnAtMs = 0;
+
   const readIntervalMs = (): number => {
-    const seconds = projectConfigService.get().effective.github?.prPollingIntervalSeconds;
-    if (typeof seconds === "number" && Number.isFinite(seconds)) {
-      return clampMs(Math.round(seconds * 1000), MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+    try {
+      const seconds = projectConfigService.get().effective.github?.prPollingIntervalSeconds;
+      if (typeof seconds === "number" && Number.isFinite(seconds)) {
+        lastGoodIntervalMs = clampMs(Math.round(seconds * 1000), MIN_INTERVAL_MS, MAX_INTERVAL_MS);
+        return lastGoodIntervalMs;
+      }
+      lastGoodIntervalMs = DEFAULT_INTERVAL_MS;
+      return lastGoodIntervalMs;
+    } catch (error) {
+      // Never let a transient config-read or mkdirSync failure inside `tick()`'s
+      // reschedule / `finally` path permanently kill PR polling (ADE-BRAIN-D8).
+      const now = Date.now();
+      if (now - lastConfigReadWarnAtMs >= 5 * 60_000) {
+        lastConfigReadWarnAtMs = now;
+        logger.warn("pr.poll.config_read_failed", {
+          error: error instanceof Error ? error.message : String(error),
+          fallbackIntervalMs: lastGoodIntervalMs,
+        });
+      }
+      return lastGoodIntervalMs;
     }
-    return DEFAULT_INTERVAL_MS;
   };
 
   // The per-PR poll cursor lives in memory, not in the replicated
