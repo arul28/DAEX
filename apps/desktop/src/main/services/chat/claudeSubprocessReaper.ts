@@ -511,9 +511,14 @@ export function createClaudeSubprocessReaper(args: {
     }
   };
 
+  // Windows: a new Claude can get the pid of a dead one, whose record must stay
+  // for the orphan cleanup (`keptGoneRecord`).
+  const withoutPid = (records: ClaudeSubprocessRecord[], pid: number): ClaudeSubprocessRecord[] =>
+    records.filter((record) => record.pid !== pid || (isWindows && record.ownerPid !== process.pid));
+
   const removeRegistryPid = (pid: number): void => {
     if (!registryPath) return;
-    writeRegistry(readRegistry().filter((record) => record.pid !== pid));
+    writeRegistry(withoutPid(readRegistry(), pid));
   };
 
   const isSameRecord = (a: ClaudeSubprocessRecord, b: ClaudeSubprocessRecord): boolean =>
@@ -526,9 +531,7 @@ export function createClaudeSubprocessReaper(args: {
 
   const upsertRegistryRecord = (record: ClaudeSubprocessRecord): void => {
     if (!registryPath) return;
-    const records = readRegistry().filter((entry) => entry.pid !== record.pid);
-    records.push(record);
-    writeRegistry(records);
+    writeRegistry([...withoutPid(readRegistry(), record.pid), record]);
   };
 
   /** Windows: by when this Claude's owner was dead, if it is the brain that crashed; else undefined. */

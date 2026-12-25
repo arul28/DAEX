@@ -870,6 +870,7 @@ describe("createClaudeSubprocessReaper", () => {
     ["leaves a program that Windows gives no start time for", null, []],
     ["leaves a program that Windows does not name", -500, [], new Error("timed out")],
   ])("on Windows %s", async (_label, startedAfterMs, killed, tasklistError: Error | null = null) => {
+    const marksItself = tasklistError != null;
     const createdAt = Date.parse("2026-12-24T10:00:00.000Z");
     const registryPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-")), "registry.json");
     const record = {
@@ -889,10 +890,11 @@ describe("createClaudeSubprocessReaper", () => {
           if (pid !== 7300) throw new Error("missing");
           return true;
         },
+        crashedOwner: () => (marksItself ? { pid: 999_001, lived: { fromMs: createdAt, untilMs: createdAt + 60_000 } } : null),
       });
-      // Meanwhile the reaper of another open project marks the record for the orphan cleanup.
+      // The mark for the orphan cleanup: from this reaper, or meanwhile from the one of another open project.
       const marked = { ...record, goneSinceMs: Date.now(), ownerAliveUntilMs: createdAt + 60_000 };
-      fs.writeFileSync(registryPath, JSON.stringify([marked]));
+      if (!marksItself) fs.writeFileSync(registryPath, JSON.stringify([marked]));
       // `node.exe` proves nothing: a shim's Claude and the person's own program both run as it.
       taskkill.capture.shift()!.done(tasklistError, '"node.exe","7300","Console","1","12,345 K"');
       await vi.advanceTimersByTimeAsync(0);
@@ -938,6 +940,10 @@ describe("createClaudeSubprocessReaper", () => {
         crashedOwner: () => (crashedPid ? { pid: crashedPid, lived: { fromMs: startedAt, untilMs: aliveUntilMs } } : null),
       });
       const projects = [openProject()];
+      // A new Claude gets the dead one's pid, and ends: the record of the dead one stays.
+      const next = createProcess(3456);
+      projects[0]!.register(next, { sessionId: "chat-new", laneId: "lane-1", cwd: "C:\\lane" }, "claude.exe", []);
+      next.emitExit();
       // An installer that ended the brain by force replaces this one first.
       await vi.advanceTimersByTimeAsync(10_000);
       expect(taskkill.capture).toEqual([]);
