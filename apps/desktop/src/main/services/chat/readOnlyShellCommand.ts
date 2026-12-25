@@ -29,7 +29,7 @@ import {
 import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
-import { foldersAfterCd, foldersFrom, insideEmbeddedRepository, realPlace } from "./shellFolders";
+import { foldersAfterCd, foldersFrom, insideEmbeddedRepository, realPlaces } from "./shellFolders";
 import { FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
 
 /**
@@ -335,11 +335,13 @@ function dateCommandIsReadOnly(args: string[]): boolean {
  * Whether an argument names a process's folder on Linux (`/proc/<process>`).
  * `environ` holds its environment, tokens included, and `fd`, `cwd` and `root`
  * reach the files it has open, the data folder's too, by another name. A walk
- * that starts above those folders reaches them as well.
+ * that starts above those folders reaches them as well. PowerShell takes `\`
+ * for `/` on Linux too. In Git Bash on Windows
+ * `/proc` also holds the registry and other names for every drive.
  */
 function namesProcessData(program: string, word: string): boolean {
-  const place = path.posix.normalize(word.replace(/^-[^=]*=/, ""));
-  if (/(^|\/)(proc\/(self|thread-self|\d+)(\/|$)|environ\/?$)/.test(place)) return true;
+  const place = path.posix.normalize(word.replace(/^-[^=]*=/, "").replace(/\\/g, "/"));
+  if (/(^|\/)(proc\/((self|thread-self|\d+|registry\w*|cygdrive)(\/|$)|sys\/(?!fs|kernel|net|vm))|environ\/?$)/i.test(place)) return true;
   if (FOLDER_PROGRAMS.has(program)) return /(^|\/)proc\/?$|^\/$/.test(place);
   return (program === "rg" || GREP_PROGRAMS.has(program)) && /^\/(proc\/?)?$/.test(place);
 }
@@ -678,12 +680,10 @@ const WINDOWS_SHARE = /(^(-[^=:]*[=:]|-[A-Za-z])?|,)[\\/]{2}[^\\/\s]/;
  * of the project leads to that data (`docs -> ../../secrets`) or a process's.
  */
 function reachesPastItsText(start: string, root: string, segments: Segment[]): boolean {
-  const realRoot = realPlace(root, "") ?? root;
-  const leadsIntoData = (folder: string, place: string): boolean => {
-    const real = realPlace(folder, place);
-    return real !== null && (startsInsideAdeData(real, realRoot) || namesProcessData("", real));
-  };
-  const namesData = (folder: string): boolean => ADE_DIR_ARGUMENT.test(folder) || ADE_DIR_ARGUMENT.test(realPlace(folder, "") ?? "");
+  const [realRoot = root] = realPlaces(root, "");
+  const leadsIntoData = (folder: string, place: string): boolean =>
+    realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
+  const namesData = (folder: string): boolean => [folder, ...realPlaces(folder, "")].some((place) => ADE_DIR_ARGUMENT.test(place));
   const outsideData = !namesData(start);
   if (insideEmbeddedRepository(start)) return true;
   let folders = [start];

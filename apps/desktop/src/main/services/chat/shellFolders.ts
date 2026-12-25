@@ -7,13 +7,34 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/** Where a place is on disk, links and `..` followed as the system does, or null when nothing is there. */
-export function realPlace(folder: string, place: string): string | null {
-  try {
-    return fs.realpathSync.native(path.isAbsolute(place) ? place : `${folder}${path.sep}${place}`);
-  } catch {
-    return null;
+/** The names a shell can mean: `/c/x` in Git Bash on Windows is `c:/x`, and `a\b` in PowerShell is `a/b` elsewhere too. */
+function spellings(place: string): string[] {
+  if (path.sep === "\\") return [place.replace(/^\/([a-z])(?=\/|$)/i, "$1:/")];
+  return place.includes("\\") ? [place, place.replace(/\\/g, "/")] : [place];
+}
+
+/**
+ * Where a place can be on disk. After a link, a `..` goes up from where the
+ * link leads for a POSIX program (Git Bash's on Windows too), and only shortens
+ * the text for PowerShell, `cd` and Windows itself. Empty when nothing is there.
+ */
+export function realPlaces(folder: string, place: string): string[] {
+  const found = new Set<string>();
+  const add = (find: () => string): void => {
+    try {
+      found.add(find());
+    } catch {
+      // Nothing is there.
+    }
+  };
+  for (const name of spellings(place)) {
+    add(() => fs.realpathSync.native(path.resolve(folder, name)));
+    if (!name.includes("..")) continue;
+    const { root } = path.parse(name);
+    const parts = name.slice(root.length).split(path.sep === "\\" ? /[\\/]+/ : /\/+/);
+    add(() => parts.reduce((real, part) => fs.realpathSync.native(path.join(real, part)), fs.realpathSync.native(path.resolve(folder, root))));
   }
+  return [...found];
 }
 
 /**
@@ -24,15 +45,11 @@ export function realPlace(folder: string, place: string): string | null {
  */
 export function foldersFrom(folders: string[], place: string): string[] | null {
   if (/^(~|[A-Za-z]:)[^\\/]/.test(place) || folders.length > 16) return null;
-  let name = place;
-  if (path.sep === "\\" && place.startsWith("/")) {
-    const drive = /^\/([a-z])(\/.*)?$/i.exec(place);
-    if (!drive) return null;
-    name = `${drive[1]}:${drive[2] ?? "/"}`;
-  }
-  const named = folders.map((folder) => path.resolve(folder, name));
-  if (name.includes("..")) named.push(...folders.map((folder) => realPlace(folder, name)).filter((real) => real !== null));
-  if (name.startsWith("~")) named.push(path.join(os.homedir(), name.slice(1)));
+  const names = spellings(place);
+  if (path.sep === "\\" && names[0]!.startsWith("/")) return null;
+  const named = names.flatMap((name) => folders.map((folder) => path.resolve(folder, name)));
+  if (place.includes("..")) named.push(...folders.flatMap((folder) => realPlaces(folder, place)));
+  if (place.startsWith("~")) named.push(...names.map((name) => path.join(os.homedir(), name.slice(1))));
   return [...new Set(named)];
 }
 

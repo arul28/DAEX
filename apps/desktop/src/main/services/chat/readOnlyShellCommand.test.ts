@@ -10,6 +10,9 @@ import {
   shellInvocationIsReadOnly,
 } from "./readOnlyShellCommand";
 
+/** An absolute path has a drive on Windows. */
+const DRIVE = process.platform === "win32" ? "C:" : "";
+
 // Plan mode and side chats run every command this calls read-only, across
 // Claude, Cursor, Pi, OpenCode, Copilot, Codex and the ACP agents: a false
 // "read-only" is a write the chat was promised not to make.
@@ -171,7 +174,7 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["git diff main...HEAD -- src/a.ts", true],
     ["git diff main..dev /repo/.ade/worktrees/lane-1/src/a.ts", true],
     ["git diff HEAD~2 HEAD -- src", true],
-    ["cd /repo/.ade/worktrees/lane-1 && git diff --stat main...HEAD -- src/a.ts", true],
+    [`cd ${DRIVE}/repo/.ade/worktrees/lane-1 && git diff --stat main...HEAD -- src/a.ts`, true],
     ["cd .. && git diff --stat", true],
     // Git compares any two folders when one is outside the repository, or when it runs outside one, `--` or not.
     ["git diff empty .", false],
@@ -217,6 +220,9 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["grep -rl '--exclude-dir=.*' TOKEN=a /proc", false],
     ["rg TOKEN /", false],
     ["cat /proc/cpuinfo", true],
+    // Git Bash on Windows shows the registry and each drive there.
+    ["cat /proc/registry/HKEY_CURRENT_USER/Environment/x", false],
+    ["cat /proc/cygdrive/c/x", false],
     // Files written by an operand, by an option inside a cluster, or by a redirection that reads as `2>&1`.
     ["cat a | uniq - package.json", false],
     ["uniq -- in.txt out.txt", false],
@@ -460,10 +466,12 @@ describe("folders on disk", () => {
   });
 
   it("follows the paths that PowerShell reads after a colon or in a list, and judges the folder a call starts in", () => {
-    for (const word of ["secrets/key", "-Path:secrets/key", "src/a.md,secrets/key"]) {
+    // A cmdlet reads `link/..` as text, a program goes up from where the link leads.
+    for (const word of ["secrets/key", "-Path:secrets/key", "src/a.md,secrets/key", "link/../secrets/key", "link/../../secrets/key"]) {
       expect(shellCommandIsReadOnly(`Get-Content ${word}`, "powershell", { cwd: project }), word).toBe(false);
     }
     expect(shellCommandIsReadOnly("Get-Content -Path:other/key", "powershell", { cwd: project })).toBe(true);
+    expect(shellCommandIsReadOnly("cd bare\\src; git status", "powershell", { cwd: project })).toBe(false);
     // `gh` runs git too.
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "bare"), root: project })).toBe(false);
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "src"), root: project })).toBe(true);
@@ -471,17 +479,17 @@ describe("folders on disk", () => {
 });
 
 describe("a folder inside DAEX's data", () => {
-  const lane = "/repo/.ade/worktrees/lane-1";
+  const lane = `${DRIVE}/repo/.ade/worktrees/lane-1`;
   it.each([
     [lane, "cat src/a.ts", true],
     [lane, "cat ../../secrets/key", false],
     [lane, "cd ../../secrets && cat key", false],
     [lane, "rg token ../..", false],
-    ["/repo", "cat ../notes.md", true],
-    ["/repo", `git -C ${lane} log`, true],
+    [`${DRIVE}/repo`, "cat ../notes.md", true],
+    [`${DRIVE}/repo`, `git -C ${lane} log`, true],
     // The next command could start there and go up with `..`.
-    ["/repo", `cd ${lane} && git log`, false],
-    ["/repo/.ade", "cat local.secret.yaml", false],
+    [`${DRIVE}/repo`, `cd ${lane} && git log`, false],
+    [`${DRIVE}/repo/.ade`, "cat local.secret.yaml", false],
   ])("from %s, %j is read-only: %s", (folder, command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "bash", { startsIn: folder, root: lane })).toBe(readOnly);
     expect(shellCommandIsReadOnly(command, "bash", { cwd: folder, root: lane })).toBe(readOnly);
@@ -500,6 +508,7 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["Write-Output @(rm x)", false],
     ["Set-Content x y", false],
     ["git log -3 > NUL", true],
+    ["Get-Content \\proc\\self\\environ", false],
     // PowerShell takes the word after `-S:` as its value and cuts that one at its colon.
     ["git diff -S: -M:--output=x", false],
     // A look at another computer's folder sends the person's sign-in there.
@@ -700,9 +709,9 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
   const root = process.platform === "win32" ? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-real-shells-"))) : "";
   afterAll(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
-  const run = (program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, verbatim = false): Promise<void> => new Promise((resolve) => {
+  const run = (program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, verbatim = false): Promise<void> => new Promise((resolve, reject) => {
     const child = spawn(program, args, { cwd, env, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: verbatim, timeout: 600_000 });
-    child.on("error", () => resolve());
+    child.on("error", reject);
     child.on("close", () => resolve());
   });
   const git = path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git");
@@ -723,8 +732,10 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     fs.writeFileSync(path.join(bin, "m"), "#!/bin/sh\ntouch \"$(dirname \"$0\")/../work/z0\"\n");
     fs.writeFileSync(path.join(bin, "daex.cmd"), "@node -e 0 -- %*\r\n");
     const tools = path.join(git, "usr", "bin");
+    // A worker thread's copy of the environment has the key as Windows wrote it.
+    const old = Object.entries(process.env).find(([key]) => key.toUpperCase() === "PATH")?.[1];
     const others = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH"));
-    const env = { ...others, PATH: [bin, ...(gitFirst ? [tools] : []), process.env.PATH, tools].join(";"), GIT_PAGER: "cat" };
+    const env = { ...others, PATH: [bin, ...(gitFirst ? [tools] : []), old, tools].join(";"), GIT_PAGER: "cat" };
     reset();
     for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "x"]]) await run("git", args, cwd, env);
     const found: string[] = [];
