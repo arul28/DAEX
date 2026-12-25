@@ -102,8 +102,11 @@ const WINDOWS_GONE_RECORD_KEEP_MS = 60 * 60_000;
  * them; it replaces this brain within that time.
  */
 const WINDOWS_ORPHAN_REAP_DELAY_MS = 30_000;
-/** Those cleanups that run now, over all open projects: one project's reaper takes the records of all. */
-let windowsOrphanReapsRunning = 0;
+/**
+ * The chats of each such cleanup that runs now. Shared, because the reaper of
+ * one open project takes the records of all, also of one that opens meanwhile.
+ */
+const windowsOrphanReapsRunning = new Set<ReadonlySet<string>>();
 
 type ClaudeChildProcess = ChildProcessByStdio<Writable, Readable, Readable>;
 
@@ -549,7 +552,8 @@ export function createClaudeSubprocessReaper(args: {
     // Off the list first: each open project has a reaper, and one cleanup is enough.
     writeRegistry(records.filter((record) => record.ownerAliveUntilMs == null));
     const leaders = due.map(({ pid }) => pid);
-    windowsOrphanReapsRunning += 1;
+    const chats = new Set(due.map(({ sessionId }) => sessionId));
+    windowsOrphanReapsRunning.add(chats);
     void killOrphansOfDeadWindowsProcesses(due.map((record) => ({
       pid: record.pid,
       aliveFromMs: Date.parse(record.createdAt),
@@ -562,7 +566,7 @@ export function createClaudeSubprocessReaper(args: {
         error: error instanceof Error ? error.message : String(error),
       });
     }).finally(() => {
-      windowsOrphanReapsRunning -= 1;
+      windowsOrphanReapsRunning.delete(chats);
     });
   };
 
@@ -981,7 +985,8 @@ export function createClaudeSubprocessReaper(args: {
     reapStaleRegistry,
     /** Windows, soon after a crash: what this chat's dead Claude left can still run, and is about to be stopped. */
     stopsLeftoversOf: (sessionId: string): boolean =>
-      chatsWithLeftovers.has(sessionId) && (orphanReapDue || windowsOrphanReapsRunning > 0),
+      (orphanReapDue && chatsWithLeftovers.has(sessionId))
+      || [...windowsOrphanReapsRunning].some((chats) => chats.has(sessionId)),
     /** Whether ADE itself signalled one of this chat's processes at or after `sinceMs`. */
     terminatedByAdeSince: (sessionId: string, sinceMs: number): boolean =>
       (adeTerminatedAt.get(sessionId) ?? Number.NEGATIVE_INFINITY) >= sinceMs,

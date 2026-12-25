@@ -1084,16 +1084,21 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       }
 
       if (!receiptStep("unlocked")) {
-        const latestMove = deps.chat.readMove(address.sessionId);
-        const reopens = latestMove?.record.handoffId === address.arrivalHandoffId
-          && latestMove.record.state === "continued"
-          && !latestMove.record.resumedHere;
-        await recreateScheduledWork(capsule, address.sessionId, { reopens });
-        if (reopens) {
+        const lockingMove = () => {
+          const move = deps.chat.readMove(address.sessionId);
+          return move?.record.handoffId === address.arrivalHandoffId
+            && move.record.state === "continued"
+            && !move.record.resumedHere
+            ? move
+            : null;
+        };
+        await recreateScheduledWork(capsule, address.sessionId, { reopens: lockingMove() !== null });
+        const move = lockingMove();
+        if (move) {
           deps.chat.writeMove(address.sessionId, {
-            ...latestMove,
+            ...move,
             record: {
-              ...latestMove.record,
+              ...move.record,
               state: "returned",
               checkpoint: "marked",
               targetLaneId: null,

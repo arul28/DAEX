@@ -887,13 +887,14 @@ describe("createClaudeSubprocessReaper", () => {
     taskkill.capture = [];
     vi.useFakeTimers();
     try {
-      const reaper = createClaudeSubprocessReaper({
+      const openProject = () => createClaudeSubprocessReaper({
         logger: createLogger(),
         platform: "win32",
         registryPath,
         processKill: () => { throw new Error("missing"); },
         crashedOwner: () => (crashedPid ? { pid: crashedPid, lastAliveMs } : null),
       });
+      const projects = [openProject()];
       // An installer that ended the brain by force replaces this one first.
       await vi.advanceTimersByTimeAsync(10_000);
       expect(taskkill.capture).toEqual([]);
@@ -901,10 +902,13 @@ describe("createClaudeSubprocessReaper", () => {
       expect(taskkill.capture.map((call) => call.args)).toEqual(killed);
 
       // The chat's wakes wait for the end of it: its agent must not find a command that then stops.
-      expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(crashedPid != null);
+      // Its project can also open while another one's reaper does the cleanup.
+      projects.push(openProject());
+      const waits = () => projects.map((reaper) => reaper.stopsLeftoversOf("chat-orphan"));
+      expect(waits()).toEqual([crashedPid != null, crashedPid != null]);
       for (const { done } of taskkill.capture) done(null);
       await vi.advanceTimersByTimeAsync(0);
-      expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(false);
+      expect(waits()).toEqual([false, false]);
 
       // Kept for the brain that knows how its owner ended: another channel can start first.
       expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toHaveLength(crashedPid ? 0 : 1);
