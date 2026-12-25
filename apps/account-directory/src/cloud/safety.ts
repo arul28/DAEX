@@ -2,10 +2,10 @@ import { OWNER_MAC_TESTERS_PATH, handleOwnerMacTesters } from "./macSwitch";
 import { OWNER_UPSTREAM_PATH, handleOwnerUpstream } from "./upstream";
 import { OWNER_MAC_TEMPLATE_PATH, handleOwnerMacTemplate } from "./macDrives";
 import { stopAccountMacs } from "./macProvider";
-import { deletedAccountKey } from "./accountDeletion";
+import { deletedAccountKey, deletedKeyOf } from "./accountDeletion";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
-import { blockEmailHash, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
+import { blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
 import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { lastFreeNetwork } from "./freeNetworks";
 import { fail, json, readJson } from "./http";
@@ -121,7 +121,7 @@ export async function enforceBlockAfterCreate(env: CloudEnv, provider: CloudProv
     if (!(await isCloudBlocked(env, userId))) return;
     const computer = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId).first<ComputerRow>();
     if (computer) await enforceBlockOnComputer(env, provider, computer, now);
-    await reportCloudAbuse(env, "blocked_computer_made", userId, { instanceId }, now);
+    await reportCloudAbuse(env, "blocked_computer_made", await deletedKeyOf(env, userId) ?? userId, { instanceId }, now);
   } catch (error) {
     reportCloudFailure("cloud.block_after_create_failed", { userId, instanceId, message: error instanceof Error ? error.message : "unknown" });
   }
@@ -208,12 +208,13 @@ async function identityOf(env: CloudEnv, userId: string, gone: string, blockIp =
     })
     : [];
   const cards = [...new Set([...(claimed.results ?? []).map((row) => row.card_fingerprint), ...saved])];
-  const emailHash = await blockEmailHash(env, userId).catch(() => {
+  const email = await blockEmailOf(env, userId).catch(() => {
     reportCloudFailure("cloud.block_email_hash_failed", { surface: "worker", component: "cloud-safety" });
-    return null;
+    return { hash: null, missing: false };
   });
   const ipPrefixHash = blockIp ? await lastFreeNetwork(env, userId, gone) : null;
-  return { githubUserId: github?.github_user_id ?? null, cards, emailHash, ipPrefixHash };
+  // Clerk has no such account and DAEX Cloud never had a row for it: only its ID would be left of it.
+  return { githubUserId: github?.github_user_id ?? null, cards, emailHash: email.hash, ipPrefixHash, unknown: email.missing && !customer };
 }
 
 /** One block list row: an account, a GitHub account, a card, or several of them. */
@@ -228,25 +229,25 @@ function blockRowStatement(env: CloudEnv, row: { userId: string | null; githubUs
  * computer is counted and left to the tick. The block rows, the abuse row and
  * the safety event are written before Stripe is called, so a Stripe failure
  * loses none of them; it throws, and the owner can send the block again.
+ * A deleted account is listed under its hash, never its ID, and so is one
+ * nobody knows any more. One that Clerk no longer has but whose row isn't
+ * marked deleted keeps its ID: its projects and computers are still read by
+ * it, and its deletion moves the block (`accountDeletion.ts`).
  */
 export async function blockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, reason: string, now: number, waitUntil?: CloudWaitUntil, options: { hardLock?: boolean; blockIp?: boolean } = {}): Promise<BlockSummary> {
   const gone = await deletedAccountKey(userId);
-  // While a deletion still repeats, a sign-in token may work: the ID refuses it, and the next run moves the block to the
-  // hash (`accountErasure.ts`). After the last run, the block goes there itself.
-  const erased = await env.DB.prepare(`select 1 from cloud_accounts where user_id = ?1 and deleted_at is not null
-    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first();
-  const listedAs = erased ? gone : userId;
-  const alreadyBlocked = await isCloudBlocked(env, listedAs);
+  const alreadyBlocked = await isCloudBlocked(env, userId);
   // The owner needs the current identity even if this user just changed email.
   forgetNotBlocked(userId);
-  const { githubUserId, cards, emailHash, ipPrefixHash } = await identityOf(env, userId, gone, options.blockIp);
+  const { githubUserId, cards, emailHash, ipPrefixHash, unknown } = await identityOf(env, userId, gone, options.blockIp);
+  const listedAs = unknown ? gone : await deletedKeyOf(env, userId) ?? userId;
   await env.DB.batch([
     ...(!alreadyBlocked ? [
       blockRowStatement(env, { userId: listedAs, githubUserId, card: cards[0] ?? null, reason, now }),
       ...cards.slice(1).map((card) => blockRowStatement(env, { userId: listedAs, githubUserId: null, card, reason, now })),
     ] : []),
-    env.DB.prepare("update cloud_blocks set email_hash = coalesce(?,email_hash), ip_prefix_hash = coalesce(?,ip_prefix_hash) where user_id = ?")
-      .bind(emailHash, ipPrefixHash, listedAs),
+    env.DB.prepare("update cloud_blocks set user_id = ?, email_hash = coalesce(?,email_hash), ip_prefix_hash = coalesce(?,ip_prefix_hash) where user_id in (?, ?)")
+      .bind(listedAs, emailHash, ipPrefixHash, userId, gone),
     env.DB.prepare("update daex_git_tokens set revoked_at = ? where user_id = ? and revoked_at is null").bind(now, userId),
     ...(options.hardLock ? [env.DB.prepare("update daex_hosted_repos set hard_locked_at = ?, hard_lock_reason = ? where user_id = ?")
       .bind(now, reason, userId)] : []),

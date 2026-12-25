@@ -488,13 +488,21 @@ export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, us
  * the backstop both call it, so it may run again for one session: the unlock
  * and the card's claim are once-only in SQL, an account already unlocked
  * claims no second card, and a refused session is kept (`refusedUnlockKey`, a
- * row that alerts nobody) so the person hears it once.
+ * row that alerts nobody) so the person hears it once. Stripe sends an event
+ * again for days: nothing is claimed, written or sent for an account deleted
+ * by then, or with no row (its Checkout made one, `createFreeUnlockUrl`).
  * True when this call unlocked the account.
  */
 export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject, now: number, waitUntil: CloudWaitUntil): Promise<boolean> {
   const metadata = objectOf(session.metadata);
   const userId = textOf(session.client_reference_id) ?? textOf(metadata?.ade_user_id);
   if (!userId) return false;
+  const live = await env.DB.prepare(`select 1 as one from cloud_accounts where user_id = ?1 and deleted_at is null
+    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<{ one: number }>();
+  if (!live) {
+    logCloud("cloud.free_unlock_no_account", { status: textOf(session.status) });
+    return false;
+  }
   // Dated when the page opened, so a later look at the same page counts nothing more.
   const openedAt = typeof session.created === "number" ? session.created * 1000 : now;
   if (session.status !== "complete") {

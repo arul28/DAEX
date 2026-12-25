@@ -1,4 +1,4 @@
-import { deletedAccountKey } from "./accountDeletion";
+import { deletedAccountKey, deletedKeyOf, isDeletedAccountKey } from "./accountDeletion";
 import { workerKeyedHash } from "./freePlan";
 import { clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../../../worker-common/src/crypto";
@@ -38,9 +38,10 @@ export const accountBlocked = (): Response => fail("account_blocked", ACCOUNT_BL
 
 /* ---- The block list ---- */
 
-/** Whether the account is on the block list. One indexed read. */
+/** Whether the account is on the block list, by its ID or its key once deleted: its sign-in token still works for up to an hour then. One indexed read. */
 export async function isCloudBlocked(env: CloudDb, userId: string): Promise<boolean> {
-  const row = await env.DB.prepare("select 1 as one from cloud_blocks where user_id = ? limit 1").bind(userId).first<{ one: number }>();
+  const row = await env.DB.prepare("select 1 as one from cloud_blocks where user_id in (?, ?) limit 1")
+    .bind(userId, await deletedAccountKey(userId)).first<{ one: number }>();
   return row != null;
 }
 
@@ -57,10 +58,11 @@ export class BlockLookupUnavailable extends Error {
 
 const emailHashes = new Map<string, { hash: string; until: number }>();
 
-export async function blockEmailHash(env: CloudEnv, userId: string) {
-  if (!env.CLERK_SECRET_KEY?.trim()) return null;
+/** The account's email as the block list keeps it (null without one), and whether Clerk has no such account. */
+export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ hash: string | null; missing: boolean }> {
+  if (!env.CLERK_SECRET_KEY?.trim()) return { hash: null, missing: false };
   const cached = emailHashes.get(userId);
-  if (cached && cached.until > Date.now()) return cached.hash;
+  if (cached && cached.until > Date.now()) return { hash: cached.hash, missing: false };
   let lookup;
   try {
     lookup = await lookupClerkUser(env, userId);
@@ -69,12 +71,14 @@ export async function blockEmailHash(env: CloudEnv, userId: string) {
   }
   if (lookup.kind === "unavailable") throw new BlockLookupUnavailable();
   const email = lookup.kind === "found" ? lookup.user.email?.trim().toLowerCase() : null;
-  if (!email) return null;
+  if (!email) return { hash: null, missing: lookup.kind === "missing" };
   const hash = await workerKeyedHash(env, "ade-cloud-block-email-v1", email);
   if (emailHashes.size >= NOT_BLOCKED_MAX) emailHashes.clear();
   emailHashes.set(userId, { hash, until: Date.now() + NOT_BLOCKED_TTL_MS });
-  return hash;
+  return { hash, missing: false };
 }
+
+export const blockEmailHash = async (env: CloudEnv, userId: string): Promise<string | null> => (await blockEmailOf(env, userId)).hash;
 
 // Never reuse an allow decision for an IP on a different network. Avoid a Clerk
 // round trip entirely until the owner has recorded an email block.
@@ -269,6 +273,7 @@ const ageText = (ms: number): string => {
 
 /** The facts every owner alert carries about an account: id, plan, ADE account age, GitHub login and its age. Never an email address. */
 async function accountAlertLines(env: CloudDb, userId: string, now: number): Promise<string[]> {
+  if (isDeletedAccountKey(userId)) return [`Account: ${userId}`, "This account was deleted."];
   const row = await env.DB.prepare(`
     select a.plan, a.paid_plan, a.stripe_status, a.comp_plan, coalesce(a.account_created_at, a.created_at) as created_at,
       g.github_login, g.github_user_id, ga.github_created_at
@@ -348,19 +353,42 @@ async function abuseAlreadySaved(env: CloudDb, alert: OwnerAlert, keyHash: strin
 }
 
 /**
+ * The alert with a deleted account's key in place of its ID, wherever it has it: an event about an account can come
+ * after its deletion (a webhook sent again), and what is kept of it then is never cleaned again.
+ */
+async function withoutDeletedId(env: CloudDb, alert: OwnerAlert): Promise<OwnerAlert> {
+  const { userId } = alert;
+  const gone = userId ? await deletedKeyOf(env, userId) : null;
+  if (!userId || !gone) return alert;
+  const hide = (text: string): string => text.replaceAll(userId, gone);
+  return {
+    ...alert,
+    key: hide(alert.key),
+    userId: gone,
+    subject: hide(alert.subject),
+    reason: hide(alert.reason),
+    ...(alert.counts ? { counts: Object.fromEntries(Object.entries(alert.counts).map(([name, value]) => [name, typeof value === "string" ? hide(value) : value])) } : {}),
+    ...(alert.more ? { more: alert.more.map(hide) } : {}),
+  };
+}
+
+/**
  * Sends an owner alert at once, unless this event (its key) was already
  * alerted: never throttled, one email per event. A send that fails, or an
  * error after the key was taken, gives the key back, so the next time the
  * event is seen it is tried again; that try saves no second abuse row or
- * Sentry event. Never throws.
+ * Sentry event. Never names a deleted account by its ID. Never throws.
  */
-export async function sendOwnerAlert(env: OwnerAlertEnv, alert: OwnerAlert, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
+export async function sendOwnerAlert(env: OwnerAlertEnv, event: OwnerAlert, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
   let claimed = false;
+  let alert = event;
   try {
+    alert = await withoutDeletedId(env, event);
     claimed = await claimAlertKey(env, alert.key, alert.kind, alert.userId, now);
     if (!claimed) return;
     if (alert.abuse) {
-      const keyHash = (await sha256Hex(alert.key)).slice(0, 16);
+      // Of the key as the event was made, so a row saved before the account's deletion is still found after it.
+      const keyHash = (await sha256Hex(event.key)).slice(0, 16);
       if (!(await abuseAlreadySaved(env, alert, keyHash))) {
         await reportCloudAbuse(
           env,
@@ -392,7 +420,8 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, alert: OwnerAlert, now:
     await env.DB.prepare("update cloud_owner_alerts set sent_at = ? where alert_key = ?").bind(now, alert.key).run();
     claimed = false;
     // Once the key is kept, so a retried send never counts the step twice.
-    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId, alert.step, alert.key, now, alert.safetyExtra);
+    // A deleted account's counts for no person.
+    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId && isDeletedAccountKey(alert.userId) ? null : alert.userId, alert.step, alert.key, now, alert.safetyExtra);
   } catch (error) {
     reportCloudFailure("cloud.owner_alert_failed", { alert: alert.kind, message: error instanceof Error ? error.message : "unknown" });
     if (claimed) {

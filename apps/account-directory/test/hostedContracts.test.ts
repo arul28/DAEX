@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -17,7 +18,10 @@ import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
 import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, pruneUnverifiedSpend, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { noteFreeNetwork } from "../src/cloud/freeNetworks";
 import type { GravityEnv } from "../src/cloud/gravity";
-import { blockAccount } from "../src/cloud/safety";
+import { blockAccount, unblockAccount } from "../src/cloud/safety";
+import { onFreeUnlockCompleted } from "../src/cloud/billing";
+import { handleCloudRequest } from "../src/cloud/routes";
+import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import { alertSignupBurst, recordSignupIp } from "../src/cloud/abuseSignals";
 import { sendOwnerAlert } from "../src/cloud/blocks";
 import { deletedAccountKey } from "../src/cloud/accountDeletion";
@@ -453,6 +457,151 @@ it("deleting an account and making a new one never empties its network's week or
   expect(rows("select * from cloud_signup_ips")).toEqual([]);
   await pruneUnverifiedSpend(env, now + 9 * day);
   expect([...rows("select * from cloud_free_ip_accounts"), ...rows("select * from cloud_unverified_ip_accounts")]).toEqual([]);
+});
+
+/** What the deletion needs besides the database: the push relay it purges last. */
+const relay = {
+  PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "test",
+  ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+};
+
+it("a deleted account's sign-in that still works neither writes its ID by a network nor counts it there twice, one that had GitHub included", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, relay);
+  const now = Date.now();
+  const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.70" } });
+  const counted = () => rows("select user_id from cloud_unverified_ip_accounts order by user_id");
+  for (const [id, github] of [["user_plain", false], ["user_github", true]] as const) {
+    await unverifiedLimit(env, request, await loadAccount(env, id, now), "cloud_create", now);
+    if (github) exec("insert into cloud_free_github_claims values (77, ?, ?)", id, now);
+    expect(await eraseAccountData(env, id)).toBeNull();
+    const kept = counted();
+    for (const kind of ["cloud_create", "hosted_create", "free_model_turn"] as const) {
+      expect(await unverifiedLimit(env, request, await loadAccount(env, id, now), kind, now + 60_000)).toEqual({ refusal: null, soft: false });
+    }
+    expect(counted()).toEqual(kept);
+  }
+  expect(counted()).toEqual((await Promise.all(["user_plain", "user_github"].map(deletedAccountKey))).sort().map((user_id) => ({ user_id })));
+});
+
+it("a blocked account that deletes itself stays blocked for the sign-in that still works, through the deletion's repeats and until the owner unblocks it", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, relay);
+  const blocked = "user_blocked_then_gone";
+  const authorization = "Bearer " + await mintToken({ sub: blocked });
+  const launch = async () => {
+    const answer = await handleCloudRequest(new Request("https://directory.test/cloud/launches", {
+      method: "POST", headers: { authorization, "content-type": "application/json" }, body: "{}",
+    }), env);
+    return ((await answer.json()) as { error: { code: string } }).error.code;
+  };
+  await loadAccount(env, blocked, Date.now());
+  await blockAccount(env, null, blocked, "spam", Date.now());
+  expect(await launch()).toBe("account_blocked");
+  await recordAccountErasure(env.DB, blocked, Date.now());
+  expect(await eraseAccountData(env, blocked)).toBeNull();
+  expect(await launch()).toBe("account_blocked");
+  exec("update account_erasures set next_run_at = 1");
+  await runAccountErasureRepeats(env, Date.now());
+  expect([await launch(), rows("select user_id from cloud_blocks")]).toEqual(["account_blocked", [{ user_id: await deletedAccountKey(blocked) }]]);
+  await unblockAccount(env, null, blocked, Date.now());
+  expect(await launch()).not.toBe("account_blocked");
+});
+
+it("Clerk's sign-up webhook sent again after the account's deletion raises the burst alarm under its hash: no alert, event or email has its ID", async () => {
+  const { env, exec, rows } = await setup();
+  const signingKey = Buffer.from("clerk-webhook-secret-for-this-test");
+  Object.assign(env, relay, { CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${signingKey.toString("base64")}`, RESEND_API_KEY: "resend", CLOUD_ALERT_EMAIL: "owner@example.test" });
+  const emails: string[] = [];
+  vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+    emails.push(String(init?.body));
+    return Response.json({ id: "email" });
+  });
+  const now = Date.now();
+  const signUp = async (id: string) => {
+    const body = JSON.stringify({ type: "user.created", data: { id, created_at: now }, event_attributes: { http_request: { client_ip: "203.0.113.71" } } });
+    const at = String(Math.floor(now / 1000));
+    const signature = createHmac("sha256", signingKey).update(`msg_${id}.${at}.${body}`).digest("base64");
+    await handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+      method: "POST", headers: { "svix-id": `msg_${id}`, "svix-timestamp": at, "svix-signature": `v1,${signature}` }, body,
+    }), env as never);
+  };
+  const gone = "user_deleted_before_retry";
+  for (let index = 0; index < 4; index += 1) await signUp(`user_burst_${index}`);
+  await loadAccount(env, gone, now);
+  // Past the day the deletion repeats: nothing cleans what is written from here on.
+  expect(await eraseAccountData(env, gone)).toBeNull();
+  expect(rows("select * from account_erasures")).toEqual([]);
+  await signUp(gone);
+  const key = await deletedAccountKey(gone);
+  expect(rows("select user_id from cloud_owner_alerts where kind = 'signup_burst'")).toEqual([{ user_id: key }]);
+  expect(rows("select user_id from cloud_abuse_events")).toEqual([{ user_id: key }]);
+  expect(emails).toHaveLength(1);
+  expect(emails[0]).toContain(key);
+  expect(JSON.stringify([emails, rows("select * from cloud_owner_alerts"), rows("select * from cloud_abuse_events")])).not.toContain(gone);
+
+  // The command in that email blocks the account it names, under the same key, though it never had a DAEX Cloud row.
+  exec("delete from cloud_accounts where user_id = ?", gone);
+  for (const named of [key, gone]) await blockAccount(env, null, named, "signup_burst", now);
+  expect(rows("select user_id from cloud_blocks")).toEqual([{ user_id: key }]);
+});
+
+it("a card page Stripe reports after the account's deletion claims no card and alarms nobody, its own earlier claim included", async () => {
+  const { env, exec, rows } = await setup();
+  const stripe = vi.fn(async () => Response.json({ id: "seti", status: "succeeded", payment_method: { id: "pm", card: { fingerprint: "fp_new" } } }));
+  vi.stubGlobal("fetch", stripe);
+  Object.assign(env, { STRIPE_SECRET_KEY: "sk_test" });
+  const now = Date.now();
+  const finish = (id: string) => onFreeUnlockCompleted(env, {
+    id: `cs_${id}`, status: "complete", setup_intent: "seti", client_reference_id: id, metadata: { ade_user_id: id, ade_purpose: "free_unlock" },
+  }, now, undefined);
+  const written = () => [rows("select card_fingerprint, user_id from cloud_free_card_claims"), rows("select * from cloud_owner_alerts"), rows("select * from cloud_abuse_events")];
+  // Deleted for good, deleted a moment ago (its row not marked yet), and one with no row left.
+  for (const id of ["user_long_gone", "user_just_gone"]) await loadAccount(env, id, now);
+  exec("update cloud_accounts set deleted_at = 1 where user_id = 'user_long_gone'");
+  exec("insert into account_erasures (user_id, deleted_at) values ('user_just_gone', ?)", now);
+  for (const id of ["user_long_gone", "user_just_gone", "user_no_row"]) expect([id, await finish(id), written()]).toEqual([id, false, [[], [], []]]);
+  const own = { card_fingerprint: "fp_new", user_id: await deletedAccountKey("user_long_gone") };
+  exec("insert into cloud_free_card_claims (card_fingerprint, user_id, claimed_at) values (?, ?, 1)", own.card_fingerprint, own.user_id);
+  expect([await finish("user_long_gone"), written()]).toEqual([false, [[own], [], []]]);
+  expect(stripe).not.toHaveBeenCalled();
+  expect(rows("select user_id from cloud_accounts order by user_id")).toEqual([{ user_id: "user_just_gone" }, { user_id: "user_long_gone" }]);
+});
+
+it("an owner's block of a deleted account finds the block it has, adds the network to it, and never leaves the ID", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, relay);
+  const now = Date.now();
+  const id = "user_blocked_twice";
+  const key = await deletedAccountKey(id);
+  const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.72" } });
+  const block = (userId = id) => blockAccount(env, null, userId, "spam", now, undefined, { blockIp: true });
+  const listed = () => rows("select user_id, ip_prefix_hash is not null as network from cloud_blocks");
+  const events = () => rows("select user_id from cloud_abuse_events where kind = 'account_blocked'");
+  await blockAccount(env, null, id, "spam", now);
+  await noteFreeNetwork(env as GravityEnv, request, await loadAccount(env, id, now), now);
+  await recordAccountErasure(env.DB, id, now);
+  expect(await eraseAccountData(env, id)).toBeNull();
+  // The deletion still repeats: the same block, now with its network, and no second event.
+  expect(await block()).toMatchObject({ alreadyBlocked: true, networkBlocked: true });
+  expect([listed(), events()]).toEqual([[{ user_id: key, network: 1 }], [{ user_id: key }]]);
+  // First blocked while it repeats: under the hash at once. A row an earlier version left under the ID moves there.
+  exec("delete from cloud_blocks");
+  expect(await block()).toMatchObject({ alreadyBlocked: false });
+  expect(listed()).toEqual([{ user_id: key, network: 1 }]);
+  exec("update cloud_blocks set user_id = ?", id);
+  expect(await block()).toMatchObject({ alreadyBlocked: true });
+  expect(listed()).toEqual([{ user_id: key, network: 1 }]);
+
+  // Clerk no longer has it and DAEX Cloud never had a row for it: under the hash. One with a row is read by its ID until its deletion comes.
+  exec("delete from cloud_blocks");
+  exec("delete from cloud_abuse_events");
+  Object.assign(env, { CLERK_SECRET_KEY: "sk_test_clerk" });
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
+  await loadAccount(env, "user_has_row", now);
+  for (const missing of ["user_never_had_row", "user_has_row"]) await blockAccount(env, null, missing, "spam", now);
+  const expected = [{ user_id: await deletedAccountKey("user_never_had_row") }, { user_id: "user_has_row" }];
+  expect([rows("select user_id from cloud_blocks order by id"), events()]).toEqual([expected, expected]);
 });
 
 it("migration 0160 takes the ID of an account deleted before it out of what its deletion kept", async () => {

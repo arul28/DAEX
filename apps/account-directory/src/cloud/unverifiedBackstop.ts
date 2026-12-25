@@ -51,6 +51,8 @@ export async function clientPrefixHash(env: CloudEnv, request: Request) {
  * is also noted as the network of any Free account (`freeNetworks.ts`). A model
  * call isn't: its request is rebuilt from the viewer's address, with nothing to
  * tell DAEX Cloud's own network by, and `/seen` noted that network already.
+ * A deleted account's sign-in token works for up to an hour more: its networks
+ * are counted already, under its hash, so nothing is written or held here.
  */
 export async function unverifiedLimit(
   env: CloudEnv,
@@ -61,6 +63,7 @@ export async function unverifiedLimit(
   waitUntil?: CloudWaitUntil,
 ) {
   const none = { refusal: null, soft: false };
+  if (account.deleted_at != null) return none;
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
   if (!(await isUnverifiedFreeAccount(env, account))) return none;
   let hash = await clientPrefixHash(env, request);

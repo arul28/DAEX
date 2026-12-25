@@ -1,4 +1,4 @@
-import { deletedAccountKey } from "./accountDeletion";
+import { ACCOUNT_DELETED_SQL, deletedAccountKey } from "./accountDeletion";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
@@ -124,10 +124,9 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
     const hash = await workerKeyedHash(env, SIGNUP_IP_KEY_LABEL, ip);
     await env.DB.prepare(`
       insert into cloud_signup_ips (user_id, ip_hash, signed_up_at)
-      select case when exists (select 1 from account_erasures where user_id = ?1 union all select 1 from cloud_accounts where user_id = ?1 and deleted_at is not null)
-        then ?4 else ?1 end, ?2, ?3 where true
+      select case when ${ACCOUNT_DELETED_SQL} then ?2 else ?1 end, ?3, ?4 where true
       on conflict (user_id) do nothing
-    `).bind(userId, hash, signedUpAt, await deletedAccountKey(userId)).run();
+    `).bind(userId, await deletedAccountKey(userId), hash, signedUpAt).run();
     return hash;
   } catch (error) {
     reportCloudFailure("cloud.signup_ip_record_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
