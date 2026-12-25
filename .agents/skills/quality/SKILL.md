@@ -268,6 +268,18 @@ Windows service manager or installer, path/drive handling, `win32` branches),
 open the PR with `--label windows` so CI runs the native Windows job; other PRs
 skip it.
 
+When the diff is a heavy or high-risk change in a surface Greptile TREX can run
+in its offline Linux sandbox — desktop renderer UI (`apps/desktop/src/renderer/**`),
+marketing site (`apps/web/**`), CLI/headless runtime (`apps/ade-cli/**`), or
+Cloudflare Workers (`apps/account-directory/**`, `apps/push-relay/**`,
+`apps/tunnel-relay/**`, `apps/webhook-relay/**`, `apps/password-key-service/**`) —
+open the PR with `--label trex` so TREX runs sandbox QA (only triggers on PRs
+authored by `arul28`; costs extra credits and ~25 min). Skip `--label trex` for
+small fixes, docs, dependency pins, iOS-only changes, or flows that require live
+external APIs (Clerk, Stripe, GitHub, cloud VMs, macOS/Windows native helpers).
+If adding `--label trex` after open does not trigger the `On PR opened` hook,
+comment `@greptileai trex` once on the PR.
+
 Skip this step only when the branch is `main`, the tree holds changes that do
 not belong to this lane, or the user asked for no PR. Say which one applied.
 When a PR already exists, push the checkpoint only if HEAD is ahead of the
