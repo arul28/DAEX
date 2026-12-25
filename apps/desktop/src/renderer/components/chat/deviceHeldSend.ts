@@ -1,4 +1,5 @@
 import type { AgentChatFileRef, OpenProjectBinding } from "../../../shared/types";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import { chatSendReach, isCloudChatPin, SAVED_CHAT_COMPUTER_GONE_MESSAGE } from "../../state/cloudSavedChats";
 import type { AgentChatApi } from "./agentChatApi";
@@ -9,6 +10,7 @@ import { hasHeldAttachments, isHeldAttachmentPath, stageHeldAttachments } from "
 import { GUEST_COMMENT_CHANGED_NOT_SENT, isThreadCommentRevisionChanged } from "./threadCommentErrors";
 import { threadCommentsHeldOnDevice } from "./threadCommentsHeldOnDevice";
 import { handOverHeldThreadComments } from "./threadCommentsSend";
+import { reconcileThreadComments } from "./threadCommentsSync";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -68,6 +70,9 @@ function rememberCopyForSend(key: string, copy: Promise<string>): void {
  *   the host and every other device; while it rests such a send goes to the
  *   account's queue without waiting for the wake, and they go with the first
  *   send once it is awake.
+ *
+ * A send that carries comments to a resting computer then reads its list
+ * again, so the pane checks and names the comments as they are now.
  *
  * Throws a sentence when either can't reach the machine: nothing is sent,
  * and each file and comment that did not go stays here. `stagedHeldPaths`
@@ -182,6 +187,26 @@ export async function prepareDeviceHeldForSend(args: {
       await handOverHeldThreadComments(sessionId, api.threadComments, onSendMachine);
     } catch (error) {
       throw notReached("comments", args.machineName, error);
+    }
+  }
+  // The list shown is from before the computer went to sleep: a guest's edit or
+  // another device's send may be missing from it, and the host skips such a
+  // comment without a word. The send wakes the computer anyway.
+  const { threadComments } = api;
+  if (sessionId && args.carriesComments && (args.machineRests || isAccountAnsweredPin(pin)) && threadComments) {
+    let readError: unknown;
+    try {
+      await onSendMachine(async (callPin) => {
+        try {
+          if (!await reconcileThreadComments(sessionId, callPin, threadComments)) throw new Error("The chat's comments could not be read.");
+        } catch (error) {
+          readError = error;
+          throw error;
+        }
+      });
+    } catch (error) {
+      // A wake that was refused keeps its own sentence, as the send shows it.
+      throw error === readError ? notReached("comments", args.machineName, error) : error;
     }
   }
   return { attachments, stagedHeldPaths, pin: landedPin };

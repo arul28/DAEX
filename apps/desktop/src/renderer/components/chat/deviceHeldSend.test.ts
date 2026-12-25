@@ -16,7 +16,6 @@ import { createThreadCommentService } from "../../../main/services/chat/threadCo
 import {
   flushThreadCommentsForSend,
   guestCommentsForNextSend,
-  hasCommentsHostWillTakeForSend,
   threadCommentClientIdsToExclude,
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
@@ -220,7 +219,7 @@ describe("prepareDeviceHeldForSend", () => {
     // The pane is still on the saved copy and misses the live pending-list events.
     const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
     const create = vi.fn(async (args: Parameters<typeof host.create>[0], _pin: OpenProjectBinding) => host.create(args));
-    let saveDuringRead = true;
+    let saveDuringRead = false;
     let queuedReview: ReturnType<typeof host.takeForSend> | undefined;
     const api = withSavedChatReads(
       {
@@ -272,6 +271,7 @@ describe("prepareDeviceHeldForSend", () => {
       expect(create.mock.calls.every(([, callPin]) => callPin === wokePin)).toBe(true);
 
       expect(threadCommentsReadyToSend(sessionId, null)).toHaveLength(2);
+      saveDuringRead = true;
       await api.send({ sessionId, text: "", includeThreadComments: true }, syntheticPin);
       await vi.dynamicImportSettled();
       expect(visibleThreadComments(sessionId).map((comment) => comment.body)).toEqual(["New comment"]);
@@ -620,7 +620,7 @@ describe("prepareDeviceHeldForSend", () => {
     }
   });
 
-  it("cleans up deleted held comments through the woken Cloud pin instead of the stale cloud-saved pin", async () => {
+  it("hands held deletes and ticks to the woken Cloud pin, and reads the comments there again before the send", async () => {
     const sessionId = "chat-cloud-gone-cleanup";
     const syntheticId = `${SAVED_CHATS_MACHINE_PREFIX}mk-gone-1`;
     const syntheticPin: OpenProjectBinding = {
@@ -675,8 +675,12 @@ describe("prepareDeviceHeldForSend", () => {
       if (pin !== wokePin) throw new Error("The saved copy cannot delete.");
       return host.delete(args);
     });
+    const updateSpy = vi.fn(async (args: Parameters<typeof host.update>[0], pin: OpenProjectBinding) => {
+      if (pin !== wokePin) throw new Error("The saved copy cannot update.");
+      return host.update(args);
+    });
     const api = withSavedChatReads(
-      { threadComments: { list: listSpy, delete: deleteSpy } } as unknown as AgentChatApi,
+      { threadComments: { list: listSpy, update: updateSpy, delete: deleteSpy } } as unknown as AgentChatApi,
       {} as never,
       (id) => id === wokePin.targetId,
       { pinFor: vi.fn(async () => wokePin), reached: vi.fn() },
@@ -709,18 +713,8 @@ describe("prepareDeviceHeldForSend", () => {
       expect(heldChat(sessionId).changes).toHaveLength(1);
       // Guest edits the comment to rev 1 on the host before Send wakes the computer.
       host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 1" });
-      const updateSpy = vi.fn(async (args: Parameters<typeof host.update>[0], pin: OpenProjectBinding) => {
-        if (pin !== wokePin) throw new Error("The saved copy cannot update.");
-        return host.update(args);
-      });
-      const apiWithUpdate = withSavedChatReads(
-        { threadComments: { list: listSpy, update: updateSpy, delete: deleteSpy } } as unknown as AgentChatApi,
-        {} as never,
-        (id) => id === wokePin.targetId,
-        { pinFor: vi.fn(async () => wokePin), reached: vi.fn() },
-      );
       await expect(prepareDeviceHeldForSend({
-        api: apiWithUpdate,
+        api,
         sessionId,
         pin: syntheticPin,
         attachments: [],
@@ -733,22 +727,26 @@ describe("prepareDeviceHeldForSend", () => {
         { id: guestComment.id, body: "Edited rev 1", revision: 1, includeInNextSend: false },
       ]);
 
-      // Comments-only empty-send guard must ignore unpicked guest comments that the host skips.
-      const ownerComment = host.create({ sessionId, messageKey: "m3", messageExcerpt: "line", anchor, body: "Owner note" });
-      const otherGuest = host.create(
-        { sessionId, messageKey: "m4", messageExcerpt: "line", anchor, body: "Unpicked guest" },
-        { author: { kind: "guest", userId: "user_guest", name: "Pat" } },
-      );
-      host.update({ sessionId, commentId: otherGuest.id, includeInNextSend: true });
-      // Another device removed ownerComment while ticking otherGuest; intended at Enter was only [ownerComment].
-      host.delete({ sessionId, commentId: ownerComment.id });
+      // Nothing is held here now, and the guest edits it once more while the
+      // computer rests: the send still reads it again, so the owner is asked.
+      host.update({ sessionId, commentId: guestComment.id, includeInNextSend: true });
       setThreadComments(sessionId, host.list({ sessionId }));
-      const { picks, changed } = guestCommentsForNextSend([ownerComment], visibleThreadComments(sessionId));
-      expect(changed).toBe(false);
-      expect(picks).toEqual([]);
-      expect(threadCommentsReadyToSend(sessionId, null).map((c) => c.id)).toEqual([otherGuest.id]);
-      expect(hasCommentsHostWillTakeForSend(sessionId, null, picks)).toBe(false);
-      expect(hasCommentsHostWillTakeForSend(sessionId, null, [{ id: otherGuest.id, revision: 0 }])).toBe(true);
+      const atEnter = visibleThreadComments(sessionId);
+      host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 2" });
+      const send = () => prepareDeviceHeldForSend({
+        api,
+        sessionId,
+        pin: syntheticPin,
+        attachments: [],
+        carriesComments: true,
+        machineRests: true,
+        machineName: "DAEX Cloud",
+      });
+      expect((await send()).pin).toBe(wokePin);
+      expect(guestCommentsForNextSend(atEnter, visibleThreadComments(sessionId))).toEqual({ picks: [], changed: true });
+      // Unread, it stops: the host would skip the comment without a word.
+      listSpy.mockRejectedValueOnce(new Error("The computer refused the read."));
+      await expect(send()).rejects.toThrow(/^Not sent\./);
     } finally {
       resetThreadCommentsForTests(sessionId);
       fs.rmSync(dir, { recursive: true, force: true });

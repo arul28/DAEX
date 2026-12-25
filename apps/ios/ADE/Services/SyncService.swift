@@ -22871,8 +22871,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let attachments, !attachments.isEmpty {
       args["attachments"] = chatAttachmentArgs(attachments)
     }
-    // Only a composer send that shows pending comments sets this; the key is
-    // left out otherwise so older hosts see the payload they always did.
     if let compactFirst { args["compactFirst"] = compactFirst }
     let includeThreadComments = sendingThreadComments != nil
     // A chat on an ADE Cloud computer with no live link (asleep, or deleted):
@@ -22910,8 +22908,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       case .refused(let message), .failed(let message):
         throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: message])
       case .routeMissing:
+        // An older computer with no queue.
         await wakeSavedCloudChatComputer(key, reason: .userMessage)
-        try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
         wokeForSend = true
       }
     } else if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
@@ -22926,24 +22924,28 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
             ?? "This chat's \(Brand.cloudName) computer didn't wake. Your message is still here; try again.",
         ])
       }
-      try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
       wokeForSend = true
     }
+    // No queue took the picks. Also when `flushThreadCommentsForSend` woke the
+    // computer already, and the chat reads live by now.
+    if let key = chatThreadKey(for: sessionId) {
+      try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
+    }
     if wokeForSend, let sendingThreadComments {
-      // Refresh from the woken computer before confirming or building send args:
-      // pre-sleep state may be stale (a guest edited a ticked comment, or another
-      // device sent/deleted comments), and concurrent steer hides may have changed.
-      try? await refreshThreadComments(sessionId: sessionId, retryOnChange: true)
+      try await readThreadCommentsAfterWake(sessionId: sessionId)
       try confirmThreadCommentsForSend(
         sendingThreadComments,
         hasOtherContent: !text.isEmpty || !(attachments ?? []).isEmpty || !cloudFiles.isEmpty
       )
     }
-    // Files read for the queue, but the computer came back meanwhile: the
-    // caller uploads them over the live link instead of sending text alone.
+    // Files read for the queue, but the computer came back meanwhile or has no
+    // queue: the caller uploads them over the live link instead of sending text alone.
     if (attachments ?? []).isEmpty, !cloudFiles.isEmpty {
       throw CloudChatFilesNeedLiveLink()
     }
+    // Only a composer send that shows pending comments sets these; the keys are
+    // left out otherwise so older hosts see the payload they always did. Read
+    // after the wait above: the comments, and what other sends take, change meanwhile.
     if let sendingThreadComments {
       args["includeThreadComments"] = true
       let guestPicks = guestCommentsForNextSend(sendingThreadComments)

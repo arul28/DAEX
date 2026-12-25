@@ -22,7 +22,6 @@ import { outboxChange, outboxChat } from "./threadCommentsOutbox";
 import {
   hostThreadComments,
   isTakenByAnotherSend,
-  readHostThreadComments,
   shownThreadComments,
   visibleThreadComments,
   type SendingThreadCommentsHandle,
@@ -30,6 +29,7 @@ import {
 import {
   addHostComment,
   flushThreadCommentSync,
+  reconcileThreadComments,
   threadCommentCreateArgs,
   threadCommentFailed,
   threadCommentWorkInFlight,
@@ -221,17 +221,12 @@ async function applyHeldChanges(sessionId: string, api: ThreadCommentsApi, reach
         dropHeldChange(sessionId, change);
       } catch (error) {
         // The guest edited it while this tick waited. This send stops for a
-        // review; drop the stale tick and refresh through `reach` so the woken
-        // computer's new text shows right away instead of the stale pre-sleep copy.
+        // review of the new text; the stale tick must not stop the next one too.
         if (isThreadCommentRevisionChanged(error)) {
           dropHeldChange(sessionId, change);
-          const read = async () => {
-            const list = await reach((callPin) => api.list({ sessionId }, callPin));
-            return Array.isArray(list) ? list : null;
-          };
-          await readHostThreadComments(sessionId, read)
-            .then((ok) => (ok ? true : readHostThreadComments(sessionId, read)))
-            .catch(() => undefined);
+          await reach((callPin) => reconcileThreadComments(sessionId, callPin, api)).catch((readError: unknown) => {
+            console.warn("[thread-comments] changed-comment-read-failed", { sessionId, error: threadCommentRawError(readError) });
+          });
         }
         throw error;
       }
