@@ -1,9 +1,7 @@
-import type { CloudWaitUntil } from "./analytics";
 import { deleteSavedChatsForLaneEverywhere, deleteSavedDataForMachine } from "./chats";
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { deleteMentionSnapshotsForMachineStatement } from "./mentionSnapshots";
-import type { CloudProvider } from "./provider";
-import { releaseBorrowedComputersForDeletedComputer } from "./runnerComputers";
+import { releaseBorrowedComputersForDeletedComputer, type RunnerReleaseRuntime } from "./runnerComputers";
 import { reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /** Another live, unmarked computer of the same account holding this `machine_key` or `lane_id`. */
@@ -55,7 +53,7 @@ export async function afterComputerDeleted(
   computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
   personDeletedLane: boolean,
   options: AfterDeleteOptions = {},
-  runtime?: { provider?: CloudProvider | null; now?: number; waitUntil?: CloudWaitUntil },
+  runtime?: RunnerReleaseRuntime,
 ): Promise<boolean> {
   // Only the person's delete takes the lane's backups. A failed create, a cancelled
   // launch, a move or a cleanup also keeps no lane, but the backup may be the lane's only copy.

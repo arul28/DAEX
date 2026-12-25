@@ -27,7 +27,7 @@ import { freeRuleCharges, noteComputerNetwork, rateMilliFor, smallUsesNoHours, s
 import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { matchTrustedWebClientOrigin, trustedHttpsOrigin } from "../trustedOrigin";
-import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, scheduleAfterDeleteRetry, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
+import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, runAfterSteps, scheduleAfterDeleteRetry, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
 import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
@@ -41,10 +41,13 @@ import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { tryOwedDelete } from "./owedDeletes";
 import {
   LIVE_RUNNER_COMPUTER_SQL,
   RUNNER_HAS_COMPUTER_MESSAGE,
+  handleRunnerChatMove,
   liveRunnerComputerBinds,
+  markBorrowedComputerOwed,
   releaseBorrowedComputersForDeletedComputer,
   releaseBorrowedComputersForLane,
   runnerMetadataOf,
@@ -1063,10 +1066,12 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds));
   }
   if (liveRunner && runnerChatId) {
+    // The chat its launch names now: it can have moved to a new id since the launch was claimed (`handleRunnerChatMove`).
     batchStatements.push(env.DB.prepare(`
       insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
-      select ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
-    `).bind(pendingId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
+      select ?, ?, coalesce((select runner_chat_id from cloud_launches where launch_id = ? and user_id = ? and kind = 'runner'), ?), ?, ?
+      where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
+    `).bind(pendingId, account.user_id, args.requestId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
   }
   const [result] = batchStatements.length > 1 ? await env.DB.batch(batchStatements) : [await insert.run()];
   if (result?.meta.changes === 1) return { ok: true, pendingId };
@@ -2667,6 +2672,33 @@ export async function deleteComputerAsAsked(
   // too, unless the caller explicitly asked to keep chats or is finishing a move
   // (including a scout moved off DAEX Cloud, which also keeps its lane backups).
   const afterOptions = afterDeleteOptionsFor(reason, { keepChats: body.keepChats === true });
+  /** What runs once the computer is gone, as a mark keeps it for the sweep. */
+  const after = { personDeletedLane: reason === "user", laneId: computer.lane_id ?? null, machineKey: computer.machine_key ?? null, ...afterOptions };
+  /** Hidden from the person before its provider let it go: release what its chats borrowed, then drop its saved
+   * chats, CLI/shell copies, capsules and Git summaries, so no ghost "Computer deleted" lane lingers meanwhile.
+   * Backups and @ menus wait for the sweep's `afterComputerDeleted`. */
+  const dropSavedData = async (): Promise<void> => {
+    if (afterOptions.keepChats) return;
+    const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
+    if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
+  };
+  const deletedAnswer = async (): Promise<Response> => {
+    const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
+    // An agent's delete names its chat; a person's desktop leaves `who` unset.
+    const deletedPlan = await planFactsFor(env, computer.user_id);
+    captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
+    return json({ deleted: true });
+  };
+  // A borrowed computer goes with its chat, often when nobody looks any more: its delete is owed before the provider
+  // is asked (no charge from here, gone for the person), so one the provider refuses is the sweep's to finish.
+  if (computer.runner_chat_id && !keepLane && !onlyIfSaved) {
+    const owed = await markBorrowedComputerOwed(env, computer, { who, reason, after }, now);
+    if (owed) {
+      if (await tryOwedDelete(env, provider, computer, owed, now)) await runAfterSteps(env, provider, computer, after, now, reason);
+      else await dropSavedData();
+    }
+    return await deletedAnswer();
+  }
   // Whether the provider's delete ran: until it did, every way out gives the mark and the claim back.
   let providerDeleted = false;
   /** A Mac marked for the sweep's delete: what runs after the delete runs there. */
@@ -2697,23 +2729,9 @@ export async function deleteComputerAsAsked(
       await markMacDeleteAfterSave(env, computer, {
         who,
         reason,
-        ...(keepLane ? {} : {
-          after: {
-            personDeletedLane: reason === "user",
-            laneId: computer.lane_id ?? null,
-            machineKey: computer.machine_key ?? null,
-            ...afterOptions,
-          },
-        }),
+        ...(keepLane ? {} : { after }),
       }, now);
-      // The Mac is confirmed stopped and hidden from the person immediately: release borrowed
-      // computers of its chats first, then drop its saved chats, CLI/shell copies, capsules and
-      // Git summaries so no ghost "Computer deleted" lane lingers while NoMac finishes saving its
-      // drive. Backups and @ menus wait for the sweep's `afterComputerDeleted` once NoMac lets go.
-      if (!keepLane && !afterOptions.keepChats) {
-        const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
-        if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
-      }
+      if (!keepLane) await dropSavedData();
       providerDeleted = true;
       waitsForMac = true;
       logCloud("cloud.mac_delete_after_save", { userId: computer.user_id, instanceId: computer.instance_id, reason });
@@ -2734,20 +2752,11 @@ export async function deleteComputerAsAsked(
   if (!keepLane && !waitsForMac) {
     const afterOk = await afterComputerDeleted(env, computer, reason === "user", afterOptions, { provider, now, waitUntil });
     if (!afterOk) {
-      await scheduleAfterDeleteRetry(env, computer, {
-        personDeletedLane: reason === "user",
-        laneId: computer.lane_id ?? null,
-        machineKey: computer.machine_key ?? null,
-        ...afterOptions,
-      }, now, reason).catch((error: unknown) =>
+      await scheduleAfterDeleteRetry(env, computer, after, now, reason).catch((error: unknown) =>
         reportCloudFailure("cloud.after_delete_retry_schedule_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" }));
     }
   }
-  const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-  // An agent's delete names its chat; a person's desktop leaves `who` unset.
-  const deletedPlan = await planFactsFor(env, computer.user_id);
-  captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
-  return json({ deleted: true });
+  return await deletedAnswer();
 }
 
 async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now }: CloudRequestContext): Promise<Response> {
@@ -3988,6 +3997,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (edited) return edited;
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil);
   }
+  if (path === CLOUD_PATHS.runnerChat) return handleRunnerChatMove(request, env, caller.userId, now);
   // Lanes without a computer are rows only: readable with no provider, like saved chats.
   if (path === CLOUD_PATHS.lanesWithoutComputer || path.startsWith(`${CLOUD_PATHS.lanesWithoutComputer}/`)) {
     // A forgotten lane's saved work and its chats under every computer go with it.

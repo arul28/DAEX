@@ -14,7 +14,7 @@ import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./ch
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import type { CloudProvider } from "./provider";
-import { SAVED_RUNNER_OWNERS_SQL, releaseBorrowedComputersForChats } from "./runnerComputers";
+import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, releaseBorrowedComputersForChats, type RunnerReleaseRuntime } from "./runnerComputers";
 import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
@@ -171,15 +171,9 @@ async function knownCloudChatIds(env: CloudEnv, userId: string, chatIds: readonl
   const rows = (await env.DB.prepare(`
     select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ?1 and chat_id in (select value from json_each(?2))
     union
-    select session_id as chat_id from cloud_launches
-    where user_id = ?1 and ?3 is not null and instance_id = ?3 and coalesce(kind, '') <> 'runner'
-      and session_id in (select value from json_each(?2))
-    union
-    select continue_chat_id as chat_id from cloud_launches
-    where user_id = ?1 and ?3 is not null and instance_id = ?3 and coalesce(kind, '') <> 'runner'
-      and continue_chat_id in (select value from json_each(?2))
+    select chat_id from ${LAUNCHED_CHATS_SQL} where user_id = ?1 and instance_id = ?3 and chat_id in (select value from json_each(?2))
   `).bind(userId, idsJson, instanceId).all<{ chat_id: string }>()).results ?? [];
-  return rows.map((row) => row.chat_id).filter(Boolean);
+  return rows.map((row) => row.chat_id);
 }
 
 /** The saved rows of these sessions, chats and CLI or shell copies. No `machineKey`: wherever they are saved. */
@@ -214,7 +208,7 @@ async function handleEdit(
   machineKey: string,
   now: number,
   nudge: (computer: ComputerRow) => void,
-  runnerDeps: { provider?: CloudProvider | null; waitUntil?: CloudWaitUntil },
+  runtime: RunnerReleaseRuntime,
 ): Promise<Response> {
   const body = await readJson(request);
   const edit = readEdit(body?.edit);
@@ -239,7 +233,7 @@ async function handleEdit(
   const changed: string[] = [];
   for (const { computer, key, ids } of targets) {
     if (!ids.length) continue;
-    if (edit.deleted !== undefined) changed.push(...await editDelete(env, userId, computer, key, ids, edit.deleted, now, runnerDeps));
+    if (edit.deleted !== undefined) changed.push(...await editDelete(env, userId, computer, key, ids, edit.deleted, now, runtime));
     else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now));
     if (computer && edit.deleted !== false) nudge(computer);
   }
@@ -248,21 +242,14 @@ async function handleEdit(
 }
 
 /** Deletes the computers these deleted sessions borrowed. False when that could not be read or marked. */
-async function releaseBorrowed(
+function releaseBorrowed(
   env: CloudEnv,
   userId: string,
   sessionIds: readonly string[],
   own: { instanceId: string | null; machineKey: string },
-  now: number,
-  runnerDeps: { provider?: CloudProvider | null; waitUntil?: CloudWaitUntil },
+  runtime: RunnerReleaseRuntime,
 ): Promise<boolean> {
-  try {
-    const cloudIds = await knownCloudChatIds(env, userId, sessionIds, own.instanceId);
-    return await releaseBorrowedComputersForChats(env, userId, cloudIds, { exclude: own, now, ...runnerDeps });
-  } catch (error) {
-    reportCloudFailure("cloud.runner_release_failed", { userId, instanceId: own.instanceId, message: error instanceof Error ? error.message : "unknown" });
-    return false;
-  }
+  return releaseBorrowedComputersForChats(env, userId, () => knownCloudChatIds(env, userId, sessionIds, own.instanceId), { ...runtime, exclude: own });
 }
 
 /** Deletes, or takes back the delete of, sessions of one computer; null when it is gone and only their copies are left. */
@@ -274,13 +261,13 @@ async function editDelete(
   sessionIds: string[],
   deleted: boolean,
   now: number,
-  runnerDeps: { provider?: CloudProvider | null; waitUntil?: CloudWaitUntil },
+  runtime: RunnerReleaseRuntime,
 ): Promise<string[]> {
   if (deleted && computer) {
     const deletedIds = await markDeleted(env, userId, machineKey, sessionIds, now);
     // The computer may sleep until its next wake: borrowed computers go right now. When this
     // fails, the computer deletes them itself with the chat, or they go when it is deleted.
-    await releaseBorrowed(env, userId, deletedIds, { instanceId: computer.instance_id, machineKey }, now, runnerDeps);
+    await releaseBorrowed(env, userId, deletedIds, { instanceId: computer.instance_id, machineKey }, runtime);
     return sessionIds;
   }
   const changed: string[] = [];
@@ -293,7 +280,7 @@ async function editDelete(
     let gone = false;
     const members = await withSubagents(env, userId, id, now);
     // No computer is left to do it later, and these copies are how a next try finds what was borrowed.
-    if (!await releaseBorrowed(env, userId, members, { instanceId: null, machineKey }, now, runnerDeps)) continue;
+    if (!await releaseBorrowed(env, userId, members, { instanceId: null, machineKey }, runtime)) continue;
     for (const member of [...members].reverse()) {
       for (const key of await copyKeys(env, userId, member)) {
         if (await deleteCopies(env, userId, key, member) && member === id) gone = true;
@@ -510,7 +497,7 @@ export async function routeSessionEdits(
         logCloud("cloud.session_edit_nudge_failed", { userId, instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
       });
       waitUntil?.(told);
-    }, { provider, waitUntil });
+    }, { provider, now, waitUntil });
   }
   if (request.method !== (step ? "POST" : "GET")) return null;
   // Reading its edits and answering for them is the computer's alone.
