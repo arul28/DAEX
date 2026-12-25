@@ -541,6 +541,88 @@ final class AccountProjectsJoinTests: XCTestCase {
     }
   }
 
+  /// The open project's computer holds a second clone of the repository. A
+  /// command for a lane or a chat there names that clone's project on the wire,
+  /// with the lane's own id: in the open project it would change another lane,
+  /// or answer nobody.
+  @MainActor
+  func testCommandsForTheOpenComputersOtherCloneNameThatClone() async throws {
+    let defaults = UserDefaults.standard
+    let savedDefaults = [
+      "ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.connectionDraft",
+      "ade.sync.autoReconnectPausedByUser", "ade.sync.activeProjectHostIdentity", "ade.sync.remoteCommandDescriptors",
+    ].map { ($0, defaults.object(forKey: $0)) }
+    let database = DatabaseService(
+      baseURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    )
+    let service = SyncService(database: database)
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
+    defer {
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false)
+      for (key, value) in savedDefaults { defaults.set(value, forKey: key) }
+      database.close()
+    }
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "host-two-clones", "deviceName": "Mac Studio"],
+      "features": ["crossProjectChat": true],
+    ])
+    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "chat.approve"].map {
+      SyncRemoteCommandDescriptor(action: $0, policy: SyncRemoteCommandPolicy(viewerAllowed: true))
+    })
+    service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in
+      MobileProjectSummary(
+        id: id, displayName: "Repo", rootPath: "/\(id)/Repo", repoOwner: "owner", repoName: "repo",
+        laneCount: 1, isAvailable: true, isCached: true
+      )
+    })
+    service.setActiveProjectForTesting(projectId: "main", rootPath: "/main/Repo")
+    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: ["main", "clone"].map { id in
+      RemoteRosterProject(
+        projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
+        booted: true, runningCount: 0, attentionCount: 0,
+        lanes: [RemoteRosterLane(id: "lane-\(id)", name: id, color: nil, icon: nil, laneType: "worktree", branchRef: id)],
+        chats: [
+          RemoteRosterChat(
+            id: "chat-\(id)", laneId: "lane-\(id)", chatSessionId: nil, title: "Chat", provider: "codex", model: nil,
+            toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil
+          ),
+        ],
+        repoOriginUrl: "https://github.com/owner/repo.git"
+      )
+    }))
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+
+    func sent(_ action: String, _ run: @escaping @MainActor () async -> Void) async throws -> (projectId: String?, args: [String: Any]?) {
+      service.resetOutboundEnvelopeCaptureForTesting()
+      let task = Task { await run() }
+      var id: String?
+      for _ in 0..<50 where id == nil {
+        await Task.yield()
+        id = service.capturedOutboundRequestIdsForTesting(type: "command")
+          .first { service.capturedCommandForTesting(requestId: $0)?.action == action }
+      }
+      let requestId = try XCTUnwrap(id, action)
+      let command = (service.capturedCommandForTesting(requestId: requestId)?.projectId, service.capturedCommandArgsForTesting(requestId: requestId))
+      service.completeCapturedRequestForTesting(requestId: requestId, result: ["ok": true])
+      await task.value
+      return command
+    }
+
+    let lane = try await sent("lanes.rename") {
+      try? await service.renameLane(workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone"), name: "Renamed")
+    }
+    XCTAssertEqual(lane.projectId, "clone")
+    XCTAssertEqual(lane.args?["laneId"] as? String, "lane-clone")
+
+    // A notification's Approve names only the chat, and the Work tab may never have listed it.
+    let chat = try await sent("chat.approve") {
+      _ = await service.sendRemoteCommand(.approveSession, payload: ["sessionId": "chat-clone", "itemId": "item"])
+    }
+    XCTAssertEqual(chat.projectId, "clone")
+  }
+
   private func projectId(_ seed: String) -> String {
     "ap_" + String(repeating: seed, count: 32)
   }

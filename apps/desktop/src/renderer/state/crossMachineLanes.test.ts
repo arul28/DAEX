@@ -21,6 +21,7 @@ import {
   retainCrossMachineHydratedSession,
   selectOtherMachineBranchStates,
   startCrossMachineLaneSync,
+  useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
 } from "./crossMachineLanes";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
@@ -205,6 +206,60 @@ function pinnedMachineReads(read: (request: MachineReadRequest, binding: unknown
     prs: { listAll: vi.fn((binding: unknown) => read({ domain: "pr", action: "listAll" }, binding)) },
   };
 }
+
+describe("this computer's other checkouts of the tab's repository", () => {
+  it("lists the chats of a clone only the brain registers, read from that clone, once the brain connects", async () => {
+    const origin = "git@github.com:acme/repo-a.git";
+    const folder = (rootPath: string, extra: Record<string, unknown> = {}) => ({
+      rootPath, displayName: "Repo A", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: origin, ...extra,
+    });
+    const status: { emit: ((next: unknown) => void) | null } = { emit: null };
+    let brainAnswers = false;
+    const readFrom = new Set<string>();
+    window.ade = {
+      ...pinnedMachineReads(async (request, binding) => {
+        const key = (binding as OpenProjectBinding).key;
+        readFrom.add(key);
+        if (request.domain === "lane") return [makeLane()];
+        return request.domain === "session" ? [makeSession({ id: `chat of ${key}` })] : [];
+      }),
+      app: { onRuntimeStatusChanged: (listener: (next: unknown) => void) => { status.emit = listener; return () => undefined; } },
+      project: {
+        listRecent: async () => [folder("C:\\Work\\repo-a")],
+        // The brain spells the tab's own folder in its own way, and registers a lane's worktree too.
+        listThisComputer: async () => (brainAnswers
+          ? [
+            folder("c:/work/repo-a"),
+            folder("D:\\sandbox\\repo-a"),
+            folder("D:\\lanes\\one", { worktreeOf: { rootPath: "C:\\Work\\repo-a", displayName: "Repo A" } }),
+          ]
+          : null),
+      },
+      remoteRuntime: {
+        getConnectionSnapshot: async () => ({ connections: [], connectedCount: 0, updatedAt: 1 }),
+        onConnectionSnapshotChanged: () => () => undefined,
+      },
+    } as unknown as typeof window.ade;
+    useAppStore.setState({
+      project: { rootPath: "C:\\Work\\repo-a", displayName: "Repo A", baseRef: "main" } as never,
+      projectBinding: { kind: "local", key: "local:C:\\Work\\repo-a", rootPath: "C:\\Work\\repo-a", displayName: "Repo A" },
+    });
+
+    const surface = renderHook(() => useCrossMachineLaneSync(true));
+    await act(async () => {});
+    expect(readFrom).toEqual(new Set());
+
+    brainAnswers = true;
+    await act(async () => { status.emit?.({ connectionState: "connected", pid: 1 }); });
+    await vi.waitFor(() => {
+      const chats = Object.values(useAppStore.getState().crossMachineLanesByMachineId).flatMap((slice) => slice.sessions.map((session) => session.id));
+      expect(chats).toEqual(["chat of local:D:\\sandbox\\repo-a"]);
+    });
+    expect(readFrom).toEqual(new Set(["local:D:\\sandbox\\repo-a"]));
+    surface.unmount();
+    useAppStore.setState({ project: null });
+  });
+});
 
 describe("cross-machine refresh scheduling", () => {
 

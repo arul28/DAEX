@@ -54,6 +54,11 @@ daex usage limits --all-machines --text
   projectless chats. This shell's lane is never sent.
 - An offline machine fails at once with its last-seen time; nothing queues.
   `--all-machines` reports each failing machine as a row.
+- `--all-machines` reads every clone of this repo on each machine, never a Git
+  worktree registered beside it (`repositoryCheckouts` in `cliAllMachines.ts`),
+  a session id once per machine. A second
+  clone's rows name its folder; commands without `--machine-project` still go
+  to the main copy.
 - `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
   `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
   `screen`, `app-control`, `files push|pull`, `providers status` and `secrets

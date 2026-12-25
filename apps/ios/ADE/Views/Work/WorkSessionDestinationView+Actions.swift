@@ -1838,9 +1838,8 @@ extension WorkSessionDestinationContent {
   }
 
   func openSessionLane() {
-    guard let currentSession = session ?? initialSession else { return }
-    let laneId = resolvedWorkNavigationLaneId(for: currentSession, lanes: lanes)
-    syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: laneId)
+    guard session ?? initialSession != nil else { return }
+    syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: headerMenuLaneId)
   }
 
   /// Routes a standalone spawned chat back to its parent through the same
@@ -1856,8 +1855,9 @@ extension WorkSessionDestinationContent {
       // active one. Its project CTO is not this project's CTO, so the link
       // opens the Hub's Scout list instead of naming the wrong CTO.
       let activeProjectId = syncService.activeProjectId
-      let chatProjectId = syncService.fleetChatLocation(sessionId: row.id)?.projectId
-      let sameProject = activeProjectId != nil && (chatProjectId == nil || chatProjectId == activeProjectId)
+      let inActiveProject = syncService.fleetChatLocation(sessionId: row.id)
+        .map { syncService.isActiveProject(id: $0.projectId, rootPath: $0.rootPath) } ?? true
+      let sameProject = activeProjectId != nil && inActiveProject
       // A project page needs an open project: with none, the link goes to the
       // Hub's Scouts list (as `daex://bot/<id>` does) instead of a page the
       // root cannot open.
@@ -1875,9 +1875,7 @@ extension WorkSessionDestinationContent {
     let isForeignParent = workParseForeignCallerSessionId(rawParentId) != nil
     let laneId: String?
     if let location = syncService.fleetChatLocation(sessionId: parentId) {
-      laneId = location.machineKey == syncService.focusedMachineKey
-        ? location.chat.laneId
-        : workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
+      laneId = syncService.navigationLaneId(of: location)
     } else if let remote = syncService.remoteMachineChat(sessionId: parentId),
               let rosterChat = syncService.remoteMachineRosterChat(sessionId: parentId) {
       laneId = workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId)
@@ -2257,8 +2255,7 @@ extension WorkSessionDestinationContent {
     // session's lane name when a remote-machine chat opens before `lanes` loads.
     let resolvedLane: LaneSummary? = {
       if let found = lanes.first(where: { $0.id == trimmed }) { return found }
-      if let remote = workParseRemoteLaneId(trimmed),
-         let repo = syncService.remoteLaneRepo(machineKey: remote.machineKey),
+      if let repo = syncService.remoteLaneRepo(laneId: trimmed),
          let rosterLane = laneRemoteRosterSnapshots(repo).map(\.lane).first(where: { $0.id == trimmed }) {
         return rosterLane
       }

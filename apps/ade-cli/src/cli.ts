@@ -81,7 +81,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   CLOUD_COMPUTER_LIST_BUDGET_MS,
   CLOUD_COMPUTER_LIST_REQUEST,
-  MACHINE_ROW_KEY,
   cloudCanRunNote,
   cloudCanRunOf,
   cloudComputerKeysOf,
@@ -107,8 +106,8 @@ import {
   locateChatOnOtherMachines,
   otherMachinesForRefusalHint,
   runCloudLaneLaunch,
-  withMachineColumns,
 } from "./cliMachineTargeting";
+import { MACHINE_ROW_KEY, withMachineColumns } from "./cliAllMachines";
 import {
   chatIdForLookup,
   chatDeletedSentence,
@@ -1116,6 +1115,12 @@ export type GlobalOptions = {
   } | null;
   /** The project on the other machine, by id, display name, root path, account project id or GitHub `owner/name`. */
   machineProject?: string | null;
+  /**
+   * Set by a list that reads another folder of the repository on this computer:
+   * its project id, as the brain registers it. The folder is not looked up
+   * again, since that lookup would mark it as just opened.
+   */
+  registeredProjectId?: string | null;
   /**
    * `--project-root ap_<id>` or `--project-root owner/name` (no such folder):
    * the account project. Resolved after machine targeting: to this
@@ -33127,7 +33132,9 @@ async function createConnection(
           ),
         close: () => socketClient?.close(),
       };
-      if (autoRegisterProject) {
+      if (autoRegisterProject && options.registeredProjectId) {
+        activeProjectId = options.registeredProjectId;
+      } else if (autoRegisterProject) {
         const registered = await connection.request(
           "projects.add",
           automaticProjectRegistrationParams(roots.projectRoot),

@@ -37,21 +37,22 @@ struct SyncFleetChatLocation: Equatable {
 }
 
 extension SyncService {
-  /// Finds `sessionId` across every machine in `machineFleet` (including
+  /// Finds `sessionId` across every machine this phone reads (including
   /// resting DAEX Cloud computers' synthetic rosters). Checks `preferredMachineKey`
   /// and `remoteMachineChat(sessionId:)` first, then other non-focused machines,
-  /// then the focused machine.
+  /// then the focused machine. The focused machine's chats are in the phone's
+  /// own roster, not in `machineFleet`.
   func fleetChatLocation(
     sessionId: String,
     preferredMachineKey: String? = nil
   ) -> SyncFleetChatLocation? {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, let fleet = machineFleet else { return nil }
-    func find(in machine: MachineFleet.Machine) -> SyncFleetChatLocation? {
-      for project in machine.projects {
+    guard !trimmed.isEmpty else { return nil }
+    func find(in projects: [RemoteRosterProject], machineKey: String) -> SyncFleetChatLocation? {
+      for project in projects {
         if let chat = project.chats.first(where: { $0.id == trimmed }) {
           return SyncFleetChatLocation(
-            machineKey: machine.machineKey,
+            machineKey: machineKey,
             projectId: project.projectId,
             rootPath: project.rootPath,
             chat: chat
@@ -60,27 +61,34 @@ extension SyncService {
       }
       return nil
     }
-    if let key = preferredMachineKey,
-       let machine = fleet.machine(for: key),
-       let found = find(in: machine) {
-      return found
+    func find(on machineKey: String) -> SyncFleetChatLocation? {
+      let projects = machineKey == focusedMachineKey
+        ? rosterProjectsIncludingOlderChats
+        : machineFleet?.machine(for: machineKey)?.projects
+      return projects.flatMap { find(in: $0, machineKey: machineKey) }
     }
+    if let key = preferredMachineKey, let found = find(on: key) { return found }
     if let key = remoteMachineChat(sessionId: trimmed)?.machineKey,
-       key != preferredMachineKey,
-       let machine = fleet.machine(for: key),
-       let found = find(in: machine) {
+       key != preferredMachineKey, let found = find(on: key) {
       return found
     }
     // Resting (unpaired) DAEX Cloud rosters too: a sleeping computer's chats live there.
-    for machine in fleet.machines + fleet.restingCloudMachines where machine.machineKey != focusedMachineKey {
-      if let found = find(in: machine) { return found }
+    for machine in (machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? [])
+    where machine.machineKey != focusedMachineKey {
+      if let found = find(in: machine.projects, machineKey: machine.machineKey) { return found }
     }
-    if let focusedKey = focusedMachineKey,
-       let machine = fleet.machine(for: focusedKey),
-       let found = find(in: machine) {
-      return found
-    }
-    return nil
+    return focusedMachineKey.flatMap(find(on:))
+  }
+
+  /// The lane id that opens the chat at `location`: plain for the focused
+  /// machine's open project, else namespaced, also for the focused machine's
+  /// other checkouts.
+  func navigationLaneId(of location: SyncFleetChatLocation) -> String {
+    let isPlain = location.machineKey == focusedMachineKey
+      && !focusedMachineOtherCheckouts().contains { $0.projectId == location.projectId }
+    return isPlain
+      ? location.chat.laneId
+      : workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
   }
 }
 

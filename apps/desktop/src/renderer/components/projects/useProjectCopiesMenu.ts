@@ -14,6 +14,7 @@ import { hostedPublishTargetFor } from "./hostedPublishTarget";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { buildRepositoryCopies, copyComputers, repositoryTabFromAccountProject, type RepositoryCopy } from "../../../shared/repositoryTab";
 import { useAccountProjectList, useRepositoryCopySources, useThisMachineKey } from "../../state/useRepositoryCopies";
+import { useThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import { REQUEST_COPIES_MENU_EVENT, type CopiesMenuRequest } from "./removeProjectRequest";
 
 /** ADE Web has no recents of its own. */
@@ -158,6 +159,9 @@ export function useProjectCopiesMenu(args: {
     [accountProjectList, webMode],
   );
 
+  const localCatalog = useThisComputerCatalog(!webMode);
+  const localProjects = useMemo(() => withCatalogFolders(recentProjects, localCatalog), [localCatalog, recentProjects]);
+
   /** The copies of one tab's repository, one row per machine: what the copies menu and the remove dialog show. */
   const copiesModelFor = useCallback((groupId: string) => {
     const group = tabGroups.find((entry) => entry.id === groupId);
@@ -190,7 +194,7 @@ export function useProjectCopiesMenu(args: {
         canPublish,
       };
     }
-    const existing = existingCopiesForRepo(repoKey, { recents: recentProjects, snapshot: remoteSnapshot });
+    const existing = existingCopiesForRepo(repoKey, { recents: localProjects, snapshot: remoteSnapshot });
     const rows: CopiesMenuRow[] = machines.map((machine) => {
       // The tab's own checkout of each machine wins: two checkouts on this
       // computer are two tabs, and each menu shows its own folder.
@@ -221,7 +225,7 @@ export function useProjectCopiesMenu(args: {
     accountCanPublish,
     hasOrigin,
     projectRootPath,
-    recentProjects,
+    localProjects,
     recordNameFor,
     remoteSnapshot,
     tabGroups,

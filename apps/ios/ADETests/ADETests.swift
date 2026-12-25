@@ -490,10 +490,9 @@ final class ADETests: XCTestCase {
       identity: workRepoIdentity(owner: "Owner", name: "Repo"),
       folderKey: "repo"
     )
-    // One checkout per machine: the sandbox clone is the same repository but
-    // not the checkout the machine is working in, and merging it would put its
-    // chats in this Work list under the same machine name.
-    XCTAssertEqual(workRepos.map(\.projectId), ["remote-same-repo"])
+    // Every checkout, the one new work goes to first: the Hub draws the clone on
+    // the same card, so its chats have no other list. The other repository is not one.
+    XCTAssertEqual(workRepos.map(\.projectId), ["remote-same-repo", "remote-sandbox-clone"])
 
     let hub = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: [machine])
     XCTAssertEqual(hub.mergedRosters[focused.id]?.projectId, focused.id)
