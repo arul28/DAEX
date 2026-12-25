@@ -313,6 +313,16 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t3", text: "how is it going?" });
     await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes", "how is it going?"]));
     expect(scout.chat.respondToInput).not.toHaveBeenCalled();
+
+    // A text that waited behind a card goes before the newer one that closes a card a restart left open.
+    const [secret, approval] = scout.open.splice(0);
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(false);
+    scout.open.push(secret!);
+    await scout.arrive({ id: "t4", text: "older" });
+    scout.open.splice(0, 1, approval!);
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(true);
+    await scout.arrive({ id: "t5", text: "newer" });
+    await vi.waitFor(() => expect(taken().slice(3)).toEqual(["older", "newer"]));
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

@@ -689,7 +689,8 @@ once those are taken.
   turn that failed ("I ran into a problem" already covers it).
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
-  asked or answered by text: the text links to the scout in DAEX.
+  asked or answered by text: the text links to the scout in DAEX. A text that waits
+  behind a question goes before any newer one (`sendHeld`).
 - **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
   with no text a warning email goes out, and on day 15 the number is given back.
   Deleting the texted scout gives it back too, from any of the person's computers.

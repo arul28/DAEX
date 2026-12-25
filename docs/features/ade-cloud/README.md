@@ -3031,8 +3031,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   freeze, so the server wakes it again once that sleep is done
   (`idle_sleep_rewoken` power log row with the message id, then a `wake`):
   once a message, and only for one that came in the minute before the ask or
-  during it. A Mac's rewake is a new session that waits for the stop's drive
-  save; its brain drains the queue at its start.
+  during it. After that wake the server also ends the freeze (`ade cloud
+  unfreeze`), since a pause of a few seconds looks like none to the brain. A
+  Mac's rewake is a new session that waits for the stop's drive save; its brain
+  drains the queue at its start.
   The person's Sleep, the server's own sleeps and stops, and a delete never
   wait.
 - **The idle sleep's freeze** (`cloudKeepAwake.ts`, `cloudDeleteFreeze.ts`).
@@ -3085,8 +3087,9 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   wakes the computer again once the sleep is done, once a message, as after an
   idle sleep; an older one waits for the next wake. After the prepare the brain
   watches its clocks as it does for its idle sleep (`watchPersonSleep`), so it
-  notices every wake within seconds, however short the sleep: the freeze ends
-  and its queue, timers and pings go on.
+  notices every wake within seconds: the freeze ends and its queue, timers and
+  pings go on. An idle sleep still being asked for gives its freeze up to the
+  person's Sleep, so its refusal can't open the door for work after the backups.
 - `prepare-stop` marks chats whose turn it interrupted, so their saved row reads
   Stopped, not Done.
 - Capsules and copies are replaced atomically and each owns its storage key

@@ -6340,8 +6340,8 @@ describe("ADE Cloud without a computer", () => {
     expect((await idleAsk()).status).toBe(200);
     expect(computer(harness).status).toBe("running");
     expect(powerRows()).toEqual(rewokenFor("m1", "idle_request"));
-    // The queue's own drain met the freeze; the rewake asks again once the computer is awake.
-    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => call.body?.command)).toEqual(["ade cloud messages drain --json", "ade cloud messages drain --json"]);
+    // The queue's own drain met the freeze; the rewake ends the freeze and asks again once the computer is awake.
+    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => String(call.body?.command))).toEqual(["ade cloud messages drain --json", expect.stringContaining("ade cloud unfreeze --json"), "ade cloud messages drain --json"]);
 
     // Never delivered (its chat isn't on the computer, say): it holds the computer twice, then the third ask sleeps it, for
     // good, even with the message still under a minute old: it woke the computer once already.

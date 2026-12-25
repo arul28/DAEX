@@ -562,11 +562,18 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
   };
 
-  /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
-  const sendHeld = async (botId: BotId): Promise<void> => {
+  /**
+   * Sends the scout what waited behind a question, once none is open but `closes`: a card a restart left, which the
+   * person's newer text closes anyway. A text it can't take yet stays.
+   */
+  const sendHeld = async (botId: BotId, closes: string | null): Promise<void> => {
     try {
       const host = await deps.host(botId);
-      while (state.botId === botId && state.held.length && !blockingRequest(host)) {
+      const blocked = (): boolean => {
+        const request = blockingRequest(host);
+        return request !== null && pendingInputItemId(request) !== closes;
+      };
+      while (state.botId === botId && state.held.length && !blocked()) {
         const next = state.held[0]!;
         try {
           await deliver(host, next);
@@ -585,10 +592,10 @@ export function createBotTexting(deps: BotTextingDeps) {
   };
 
   /** One at a time. A caller waits for the one under way, then sends what that one had to leave. */
-  const releaseHeld = async (botId: BotId): Promise<void> => {
+  const releaseHeld = async (botId: BotId, closes: string | null = null): Promise<void> => {
     while (releasing) await releasing;
     if (!state.held.length) return;
-    releasing = sendHeld(botId).finally(() => { releasing = null; });
+    releasing = sendHeld(botId, closes).finally(() => { releasing = null; });
     await releasing;
   };
 
@@ -611,12 +618,15 @@ export function createBotTexting(deps: BotTextingDeps) {
       return;
     }
     const words = event.text.trim();
+    let closes: string | null = null;
     if (request) {
       if (words && await takeAnswer(botId, host, request, words, event.id)) return;
       if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
         // As in the chat: a message instead of a yes declines the card and says what to do.
         // One a restart left open is closed by the message itself, with no "no" to the agent.
-        if (!leftByRestart(host, request)) {
+        if (leftByRestart(host, request)) {
+          closes = pendingInputItemId(request);
+        } else {
           await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
         }
         state.asked = null;
@@ -625,7 +635,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         return;
       }
     }
-    await releaseHeld(botId);
+    await releaseHeld(botId, closes);
     // An older text made the scout ask meanwhile: this one waits behind that question too.
     // (A card a restart left open is still there, and this message closes it.)
     const asked = blockingRequest(host);
@@ -633,6 +643,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       await holdBehind(botId, event, asked);
       return;
     }
+    // The chat didn't take an older text: this one is tried again after it. Its last try goes, so one text never holds all.
+    if (state.held.length && (tries.get(event.id) ?? 0) + 1 < HANDLE_TRIES) throw new Error("an older text still waits");
     await deliver(host, event);
   };
 
