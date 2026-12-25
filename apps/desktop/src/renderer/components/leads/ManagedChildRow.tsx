@@ -28,6 +28,7 @@ import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
 import type { ChildChat } from "../chat/chatSubagentRoster";
 import { withChatPin } from "../chat/chatMachinePin";
 import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
+import { borrowedLead } from "../cloudLane/borrowedLead";
 import { borrowedRunnersWarningForChats, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { sleepLaneComputer } from "../cloudLane/CloudLaneHeaderButton";
 import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
@@ -142,9 +143,8 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
     const borrowed = borrowedRunnersWarningForChats([session.id], "chat", [session]);
     const confirmed = await confirmDialog({
       title: "Delete thread?",
-      message: (
+      message: borrowedLead(borrowed, (
         <>
-          {borrowed ? <span className="block font-medium text-fg">{borrowed}</span> : null}
           <span className="line-clamp-2 break-words font-medium text-fg/80" title={title}>{title}</span>
           <span className="block">
             {permanent
@@ -153,7 +153,7 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
           </span>
           <span className="block">Its subagents are deleted too.</span>
         </>
-      ),
+      )),
       confirmLabel: "Delete thread",
       destructive: true,
     });

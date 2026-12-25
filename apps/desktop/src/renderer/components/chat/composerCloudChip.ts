@@ -80,18 +80,20 @@ export function composerCloudInfo(
   const macOffer = cloudMacOfferOf(account ?? null);
   const ads = cloudAdsViewOf(account ?? null);
   const words = cloudUnitWords(account ?? null);
+  // A chat on a cloud computer pays the full price for one it borrows: its ads cover its own.
+  const fullPriceFirst = hostCloudOs ? false : undefined;
   const sizeDetails: Partial<Record<CloudMentionSize, string>> = {
     auto: "Agent picks for the task",
   };
   for (const tier of tiers) {
-    const rate = cloudRateText(cloudTierRatePair(tier), ads, words, "hour");
+    const rate = cloudRateText(cloudTierRatePair(tier), ads, words, "hour", fullPriceFirst);
     const kind = tier.type === "vm" ? " · Docker/Android" : "";
     sizeDetails[tier.id] = `${tier.cpu} CPU · ${tier.memoryGb} GB${kind}${rate ? ` · ${rate}` : ""}`;
   }
   const macDetail = macOffer
     ? [
       cloudMacShapeText(macOffer),
-      cloudRateText(cloudMacRatePair(macOffer), ads, words, "minute", hostCloudOs ? false : undefined),
+      cloudRateText(cloudMacRatePair(macOffer), ads, words, "minute", fullPriceFirst),
     ].filter(Boolean).join(" · ")
     : null;
   return {

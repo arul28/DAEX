@@ -1579,7 +1579,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     });
     const cloudLaneIds = new Set(cloudDeletes.map((entry) => entry.lane.id));
     // The brain still refuses a lane that turned dirty since the dialog.
-    const actionable = lanesToDelete(targets.filter((lane) => !cloudLaneIds.has(lane.id)), deleteForce);
+    const actionable = lanesToDelete(targets.filter((lane) => !cloudLaneIds.has(lane.id)), deleteForce, targets.length > 1);
 
     // Close the dialog and reset the transient delete UI before any async work.
     // The delete itself runs in the background: each lane's row shows the live
