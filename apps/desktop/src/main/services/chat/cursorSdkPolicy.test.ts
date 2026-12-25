@@ -511,7 +511,7 @@ describe("Cursor SDK policy", () => {
         // A backslash at the line end, a comment and a here-document are of a POSIX shell only.
         ...(process.platform === "win32" ? [] : [
           `npm run build && \\\ncd ${sub}`, `# it's here\ncd ${sub} && npm test`, `cat <<E\nit's\nE\ncd ${sub} && npm test`,
-          `cat > run.sh <<'E'\n# it's\ncd ${sub}\nE\nchmod +x run.sh`, `bash <<'E'\ncd ${sub}\nnpm test\nE`,
+          `cat > run.sh <<'E'\n# it's\ncd ${sub}\nE\nchmod +x run.sh`, `bash <<'E'\ncd ${sub}\nnpm test\nE`, `bash <<'E'\necho a \\\n b \\\n c \\\n d\nE\ncd ${sub} && npm test`,
           `cd ${app} && cat > a.js <<'E'\nfunction foo() { bar(); }\nE`,
         ]),
       ];

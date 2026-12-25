@@ -109,8 +109,8 @@ function looseShellWords(command: string, from: number, to: number): ShellWord[]
       words.push({ text: piece.startsWith("\n") ? "\n" : piece, begin, end, isOperator: true });
       continue;
     }
-    // On Windows a backslash is a part of a path, and `^` (cmd) and a backtick (PowerShell) are the escapes.
-    const text = isWindows ? piece.replace(/["'^`]/gu, "") : piece.replace(/\\\n|["']|\\(?=.)/gsu, "");
+    // On Windows a backslash is a part of a path, and `^` (cmd, not in `"…"`) and a backtick (PowerShell) are the escapes.
+    const text = isWindows ? piece.replace(piece.length > 1 && piece.startsWith('"') ? /["'`]/gu : /["'^`]/gu, "") : piece.replace(/\\\n|["']|\\(?=.)/gsu, "");
     const last = words.at(-1);
     if (last && !last.isOperator && last.end === begin) {
       last.text += text;
@@ -260,7 +260,11 @@ function readPosixText(source: string, joins: boolean, depth = 0, within: "" | "
       } else if (isWhole && goesTo === "shell" && isLiteral) {
         const body = readPosixText(lines, joins, depth + 1);
         command = command.slice(0, start) + body.command + command.slice(bodyEnd);
+        const longEnd = at;
         at += body.command.length - lines.length;
+        // What follows is not read yet.
+        marks.text.fill(false, at, longEnd);
+        marks.captured.fill(false, at, longEnd);
         bodyEnd = start + body.command.length;
         for (let index = start; index < bodyEnd; index += 1) {
           marks.text[index] = outer.isText || (body.text[index - start] ?? true);

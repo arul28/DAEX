@@ -39570,6 +39570,12 @@ export function createAgentChatService(args: {
       getTools: buildLocalTools,
     });
     const config = await server.start();
+    // Another start of this chat can have opened one in that time. The chat holds, and closes, only one.
+    const opened = managed.httpMcpServers[toolSet];
+    if (opened) {
+      server.close().catch((error) => logger.warn("agent_chat.http_mcp_close_failed", { sessionId: managed.session.id, toolSet, error: getErrorMessage(error) }));
+      return opened;
+    }
     const lease: HttpMcpLease = { config, close: () => server.close() };
     managed.httpMcpServers[toolSet] = lease;
     return lease;
@@ -106659,7 +106665,9 @@ export function createAgentChatService(args: {
     ...(Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && !NOT_PLAIN_FIELDS.has(field)),
     ...(update.title !== undefined ? ["manuallyNamed" as const] : []),
     ...((update.fastMode ?? update.codexFastMode ?? update.fastTier) !== undefined || foldLegacyCursorFastConfigValue(undefined, update.cursorConfigValues).folded
-      ? ["fastMode" as const, "codexFastMode" as const, "fastTier" as const] : []),
+      ? ["fastMode" as const, "codexFastMode" as const] : []),
+    // Fast off ends the tier. Fast on keeps the one that the chat has.
+    ...((update.fastMode ?? update.codexFastMode) === false ? ["fastTier" as const] : []),
   ];
   /** An update without the fields that newer updates set while it waited. The same object when there is none. */
   const withoutNewerFields = (update: AgentChatUpdateSessionArgs, updateNumber: number, fields: ReadonlyMap<UpdateField, number>): AgentChatUpdateSessionArgs => {

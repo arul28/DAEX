@@ -436,7 +436,10 @@ describe("Cursor runs what the user picked", () => {
     }
   });
 
-  it("keeps a newer Ultrafast choice when a switch that turned Fast off waits", async () => {
+  it.each([
+    ["keeps a newer Ultrafast choice when a switch that turned Fast off waits", { fastMode: false }, { fastTier: "ultrafast" as const }],
+    ["turns Fast off when that is newer than a waiting Ultrafast choice", { fastTier: "ultrafast" as const }, { fastMode: false }],
+  ])("%s", async (_name, waiting, newer) => {
     const presetId = encodeRoutePresetId({ harness: "codex", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "gpt-5.5" });
     const { service } = createService();
     let waitEnds = (): void => {};
@@ -444,13 +447,13 @@ describe("Cursor runs what the user picked", () => {
     try {
       const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", modelId: "openai/gpt-5.5", fastMode: true });
       prepare.mockClear().mockImplementationOnce(() => new Promise<boolean>((resolve) => { waitEnds = () => resolve(false); }));
-      const change = service.updateSession({ sessionId, presetId, fastMode: false });
+      const change = service.updateSession({ sessionId, presetId, ...waiting });
       await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
-      await service.updateSession({ sessionId, fastTier: "ultrafast" });
+      await service.updateSession({ sessionId, ...newer });
       waitEnds();
       await change;
       // The preset's model is not known to have Ultrafast, so Fast is what stays.
-      expect(await service.getSessionSummary(sessionId)).toMatchObject({ presetId, fastMode: true });
+      expect(await service.getSessionSummary(sessionId)).toMatchObject({ presetId, fastMode: "fastTier" in newer });
     } finally {
       prepare.mockRestore();
       service.forceDisposeAll();

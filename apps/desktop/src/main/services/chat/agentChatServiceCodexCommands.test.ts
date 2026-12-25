@@ -220,16 +220,16 @@ describe("createAgentChatService", () => {
       };
       const answer = async (id: string) => {
         await service.respondToInput({ sessionId, itemId: `mcp-elicitation:github:${id}`, decision: "accept_for_session" });
-        return (mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result as { _meta?: unknown })._meta;
+        return mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result;
       };
       expect(await ask("before")).toMatchObject({ persistenceSupported: true });
-      expect(await answer("before")).toEqual({ persist: "session" });
+      expect(await answer("before")).toEqual({ action: "accept", content: {}, _meta: { persist: "session" } });
       // The card is open when the plan starts.
       await ask("open");
       await service.updateSession({ sessionId, permissionMode: "plan" });
-      expect(await answer("open")).toBeNull();
+      expect(await answer("open")).toEqual({ action: "accept", content: {}, _meta: null });
       expect(await ask("after")).not.toMatchObject({ persistenceSupported: true });
-      expect(await answer("after")).toBeNull();
+      expect(await answer("after")).toEqual({ action: "accept", content: {}, _meta: null });
     });
 
     it("routes Codex /inject to thread/inject_items and emits a notice", async () => {
