@@ -171,24 +171,36 @@ function isPowerShellOwnCommand(command: string): boolean {
     || /^[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*$/u.test(command);
 }
 
+/** The other names of a cmdlet that Windows has from the start: an alias, or `Verb-Noun` without its capitals. */
+const POWERSHELL_CMDLET_NAME = new RegExp(
+  "^(?:cat|clc|clear|copy|cp|cpi|del|dir|erase|gc|gci|kill|ls|md|mi|mkdir|move|mv|ni|rd|ren|ri|rm|rmdir|rni|rp|saps|sort|sp|spps|spsv|start|tee|type"
+  + "|(?:add|clear|compress|copy|disable|enable|expand|export|get|import|install|invoke|join|move|new|out|register|remove|rename|resolve"
+  + "|restart|set|split|start|stop|test|uninstall|unregister|update)-[a-z]+)$",
+  "iu",
+);
+
+/** `-Force`, `-Level:3`, `-Confirm:$false`: the name, and the value when it is `$true` or `$false`. */
+const POWERSHELL_PARAMETER = /^-([A-Za-z][A-Za-z0-9_-]*)(?::(?:(\$(?:true|false))|[A-Za-z0-9_]+))?$/i;
+
 /**
- * Whether an argument is a parameter that PowerShell must read, so it stays
- * without quotes: a cmdlet or a script reads a quoted `"-Force"` as a value and
- * never sets the switch.
- * - `-Force`: for each command, because `rm` can be the alias of a cmdlet. A
- *   program gets the same text with or without the quotes.
- * - `-Confirm:$false`, `-Level:3`: only for PowerShell's own command. A program
- *   would get `-Confirm:False`.
+ * Whether PowerShell must read an argument as a parameter, so it gets no
+ * quotes: a cmdlet or a script reads a quoted `"-Force"` as a value and never
+ * sets the switch.
  * - The words of an output command are text. Without quotes, `-v` is the start
  *   of `-Verbose` and the command fails. Only the full name of one of the two
  *   parameters of `Write-Output` is a parameter there.
+ * - `$true` and `$false` are for PowerShell's own command. A program would get
+ *   `-Confirm:False`.
+ * - The other parameters are for each command, because a user can give each
+ *   cmdlet an alias. A program gets the same text with or without the quotes.
  */
 function isPowerShellParameter(command: string, arg: string): boolean {
+  const [, name, switchValue] = POWERSHELL_PARAMETER.exec(arg) ?? [];
+  if (!name) return false;
   if (POWERSHELL_OUTPUT_COMMAND.test(command)) {
-    return /^write-output$/iu.test(command) && /^-(?:InputObject|NoEnumerate)$/iu.test(arg);
+    return /^write-output$/iu.test(command) && /^(?:InputObject|NoEnumerate)$/iu.test(name);
   }
-  return /^-[A-Za-z][A-Za-z0-9_-]*$/u.test(arg)
-    || (isPowerShellOwnCommand(command) && /^-[A-Za-z][A-Za-z0-9_-]*:(?:\$(?:true|false)|[A-Za-z0-9_]+)$/i.test(arg));
+  return !switchValue || isPowerShellOwnCommand(command) || POWERSHELL_CMDLET_NAME.test(command);
 }
 
 /**

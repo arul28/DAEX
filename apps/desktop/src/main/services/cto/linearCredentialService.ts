@@ -17,6 +17,7 @@ import { isRecord, getErrorMessage, isEnoentError } from "../shared/utils";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { findProjectHome } from "../projects/projectHome";
 import { createLinearTokenRefresher } from "./linearTokenRefresher";
+import { createLinearUnsavedChange } from "./linearUnsavedChange";
 import { writeFileAtomic } from "../state/durableFile";
 
 // Bundled OAuth client ID — ships with ADE so users get "Sign in with Linear"
@@ -611,6 +612,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   const getStoredToken = (): StoredLinearToken | null => {
     if (cachedToken !== undefined) return cachedToken;
     const read = (): StoredLinearToken | null => {
+      const unsaved = unsavedRenewal.settle();
+      if (unsaved) return unsaved.credential;
       if (credentialStore) {
         migrateLegacyProjectCredentialsIfNeeded();
         const machineToken = readMachineToken();
@@ -642,13 +645,23 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     return readEncryptedToken();
   };
 
+  const unsavedRenewal = createLinearUnsavedChange({
+    readStored: () => toAccountCredential(readLocalStoredToken()),
+    storeIsUnreadable: () => isSecureStorageCheckPending()
+      || credentialStore?.getLastReadState?.() === "unreadable"
+      || !fs.existsSync(path.dirname(args.adeDir)),
+  });
+
   const accountSync = createLinearAccountSync({
     projectRoot: path.dirname(args.adeDir),
     getAccountVault: args.getAccountVault,
     getAccountUserId: args.getAccountUserId,
     getDeviceId: args.getDeviceId,
     logger: args.logger,
-    readLocal: () => toAccountCredential(readLocalStoredToken()),
+    readLocal: () => {
+      unsavedRenewal.assertSaved();
+      return toAccountCredential(readLocalStoredToken());
+    },
     localIsFromAccount: () => getCredentialProvenance(MACHINE_TOKEN_KEY).source === "account",
     hasEnvToken: () => readEnvToken() !== null,
     writeFromAccount: (record, accountUserId) => {
@@ -695,22 +708,28 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     return null;
   }
 
+  const reloadStoredCredential = (): LinearAccountCredential | null => {
+    invalidateCache();
+    return toAccountCredential(getStoredToken());
+  };
+
   const tokenRefresher = createLinearTokenRefresher({
     logger: args.logger,
     accountSync,
     fetchImpl: args.fetchImpl,
     store: {
-      read: () => toAccountCredential(getStoredToken()),
-      reload: () => {
-        invalidateCache();
-        return toAccountCredential(getStoredToken());
-      },
+      // An unsaved renewal goes to the store again before each request.
+      read: () => unsavedRenewal.current() ? reloadStoredCredential() : toAccountCredential(getStoredToken()),
+      reload: reloadStoredCredential,
       readClient: readOAuthClientCredentials,
       waitUntilWritable: async () => await credentialStore?.waitUntilWritable?.(MACHINE_REFRESH_TOKEN_KEY) ?? true,
       lockDir: credentialStore ? secretsDir : null,
       saveRenewed: (record) => {
-        persistToken(record, undefined, undefined, { publish: false });
-        invalidateCache();
+        try {
+          unsavedRenewal.save(record, () => persistToken(record, undefined, undefined, { publish: false }));
+        } finally {
+          invalidateCache();
+        }
       },
       saveRevoked: ({ publish }) => {
         persistToken(null, undefined, undefined, { publish });

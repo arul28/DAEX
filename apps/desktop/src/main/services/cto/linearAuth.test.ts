@@ -935,12 +935,12 @@ describe("linearCredentialService OAuth token refresh", () => {
     }
   });
 
-  function makeService(fetchImpl: unknown) {
+  function makeService(fetchImpl: unknown, credentialStore = new MemoryCredentialStore()) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refresh-"));
     return createLinearCredentialService({
       adeDir: path.join(root, ".ade"),
       logger: createLogger(),
-      credentialStore: new MemoryCredentialStore(),
+      credentialStore,
       fetchImpl: fetchImpl as typeof fetch,
     });
   }
@@ -967,6 +967,25 @@ describe("linearCredentialService OAuth token refresh", () => {
     expect(String(fetchImpl.mock.calls[0][1]?.body ?? "")).toContain("grant_type=refresh_token");
     expect(service.getToken()).toBe("at_refreshed");
     expect(service.getStatus()).toMatchObject({ authMode: "oauth", refreshTokenStored: true });
+  });
+
+  it("keeps a renewed grant that the store refused, and does not send the spent token again", async () => {
+    const fetchImpl = vi.fn(async () => okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 }));
+    const store = new MemoryCredentialStore();
+    const service = makeService(fetchImpl, store);
+    service.setOAuthToken({ accessToken: "at_1", refreshToken: "rt_1", expiresAt: new Date(Date.now() + 30_000).toISOString() });
+    expect(service.getToken()).toBe("at_1");
+    const fullDisk = vi.spyOn(store, "setSync").mockImplementation(() => {
+      throw new Error("ENOSPC: no space left on device");
+    });
+    await expect(service.ensureFreshToken()).rejects.toThrow("ENOSPC");
+    await service.ensureFreshToken();
+    expect([service.getToken(), service.getRefreshToken()]).toEqual(["at_2", "rt_2"]);
+
+    fullDisk.mockRestore();
+    await service.ensureFreshToken();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect([store.getSync("linear.token.v1"), store.getSync("linear.refreshToken.v1")]).toEqual(["at_2", "rt_2"]);
   });
 
   it("does not refresh a Linear grant owned by another machine", async () => {

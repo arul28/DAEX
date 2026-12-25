@@ -142,7 +142,7 @@ describe("headless Linear credential service", () => {
     const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
     /** A repository, the account's vault that every service of it shares, and Linear, which spends a refresh token once. */
-    const setUp = () => {
+    const setUp = (account = true) => {
       const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-headless-linear-refused-"));
       fs.mkdirSync(path.join(projectRoot, ".git"), { recursive: true });
       fs.writeFileSync(path.join(projectRoot, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/app.git\n');
@@ -176,12 +176,13 @@ describe("headless Linear credential service", () => {
       });
       vi.stubGlobal("fetch", linear);
       return {
+        root: projectRoot,
         vault,
         linear,
         start: () => createHeadlessLinearCredentialService({
           adeDir: path.join(projectRoot, ".ade"),
           getAccountVault: () => vault as never,
-          getAccountUserId: () => "user_ada",
+          getAccountUserId: () => (account ? "user_ada" : null),
           getDeviceId: () => "this-device",
         }),
         cleanUp: () => {
@@ -191,50 +192,107 @@ describe("headless Linear credential service", () => {
         },
       };
     };
-    const refuse = () => {
-      throw new Error("ENOSPC: no space left on device");
+    /** The disk is full after `room` more writes. */
+    const fillDisk = (room: number) => {
+      const store = EncryptedFileCredentialStore.prototype as unknown as { writeAll(values: Record<string, string>): void };
+      const write = store.writeAll;
+      return vi.spyOn(store, "writeAll").mockImplementation(function (this: typeof store, values) {
+        if (room-- <= 0) throw new Error("ENOSPC: no space left on device");
+        write.call(this, values);
+      });
     };
 
-    it("keeps a renewed connection in use, and never ends it on the account's other computers", async () => {
-      const { vault, linear, start, cleanUp } = setUp();
+    it.each([
+      { next: "a new process starts", account: true },
+      { next: "the account syncs", account: true },
+      { next: "the store works again", account: false },
+    ] as const)("keeps a renewed connection when $next (account: $account)", async ({ next, account }) => {
+      const { vault, linear, start, cleanUp } = setUp(account);
       try {
         const service = start();
         service.setOAuthToken({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: at(1) });
-        const write = vi.spyOn(EncryptedFileCredentialStore.prototype, "updateSync").mockImplementation(refuse);
+        const fullDisk = fillDisk(0);
         await expect(service.ensureFreshToken()).rejects.toThrow("ENOSPC");
         await service.ensureFreshToken();
-        write.mockRestore();
-        await service.ensureFreshToken();
-
-        expect(linear).toHaveBeenCalledTimes(1);
+        await service.hydrateFromVault();
         expect([service.getToken(), service.getRefreshToken()]).toEqual(["access-2", "refresh-2"]);
-
-        // The project's store still holds the spent token, so a new process sends it.
+        fullDisk.mockRestore();
         const restarted = start();
+        if (next === "the store works again") await service.ensureFreshToken();
+        if (next === "a new process starts") {
+          // The disk still holds the spent token, and the new process sends it. That ends nothing in the account.
+          await restarted.ensureFreshToken();
+          expect(vault.remove).not.toHaveBeenCalled();
+          linear.mockClear();
+          await restarted.hydrateFromVault();
+        } else {
+          expect(linear).toHaveBeenCalledTimes(1);
+          linear.mockClear();
+        }
+        if (next === "the account syncs") {
+          // The account has no copy, so this one becomes it.
+          await vault.remove();
+          vault.remove.mockClear();
+          await service.hydrateFromVault();
+          expect((await vault.get()).value).toContain("refresh-2");
+        }
         await restarted.ensureFreshToken();
-        await restarted.hydrateFromVault();
-        expect(restarted.getToken()).toBe("access-2");
+        expect([restarted.getToken(), restarted.getRefreshToken()]).toEqual(["access-2", "refresh-2"]);
+        expect(linear).not.toHaveBeenCalled();
         expect(vault.remove).not.toHaveBeenCalled();
       } finally {
         cleanUp();
       }
     });
 
-    it.each(["clearToken", "purgeAccountCredentials"] as const)("does not sign in again after %s", async (signOut) => {
+    it.each([
+      { signOut: "clearToken", room: 0, account: null },
+      { signOut: "clearToken", room: 1, account: null },
+      { signOut: "purgeAccountCredentials", room: 0, account: "access-1" },
+      { signOut: "purgeAccountCredentials", room: 1, account: "access-1" },
+    ] as const)("does not sign in again after $signOut with room for $room writes", async ({ signOut, room, account }) => {
       const { vault, linear, start, cleanUp } = setUp();
       try {
         await vault.set("", "", "", JSON.stringify({ v: 1, authMode: "oauth", token: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) }), { refreshOwner: "this-device" });
         const service = start();
         await service.hydrateFromVault();
         expect(service.getToken()).toBe("access-1");
-        const write = vi.spyOn(EncryptedFileCredentialStore.prototype, "deleteSync").mockImplementation(refuse);
+        const signedOut = async () => {
+          await service.ensureFreshToken();
+          expect([service.getToken(), service.getRefreshToken()]).toEqual([null, null]);
+          expect(service.getStatus()).toMatchObject({ tokenStored: false, authMode: null, refreshTokenStored: false });
+        };
+        const fullDisk = fillDisk(room);
         expect(() => service[signOut]()).toThrow("ENOSPC");
-        write.mockRestore();
-        await service.ensureFreshToken();
-
+        await signedOut();
+        await service.hydrateFromVault();
+        await signedOut();
+        fullDisk.mockRestore();
+        await signedOut();
+        expect(start().getRefreshToken()).toBeNull();
         expect(linear).not.toHaveBeenCalled();
-        expect([service.getToken(), service.getRefreshToken()]).toEqual([null, null]);
-        expect(service.getStatus()).toMatchObject({ tokenStored: false, authMode: null, refreshTokenStored: false });
+        // The account's own copy stays only when this computer left the account.
+        await service.hydrateFromVault();
+        expect([service.getToken(), start().getToken()]).toEqual([account, account]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each(["clearToken", "purgeAccountCredentials"] as const)("does not sign in again after %s while the drive is away", async (signOut) => {
+      const { root, vault, linear, start, cleanUp } = setUp();
+      try {
+        await vault.set("", "", "", JSON.stringify({ v: 1, authMode: "oauth", token: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) }), { refreshOwner: "this-device" });
+        const service = start();
+        await service.hydrateFromVault();
+        fs.renameSync(root, `${root}-away`);
+        if (signOut === "clearToken") expect(() => service.clearToken()).toThrow("isn't there");
+        else service.purgeAccountCredentials();
+        const away = [service.getToken(), service.getRefreshToken()];
+        fs.renameSync(`${root}-away`, root);
+        await service.ensureFreshToken();
+        expect([away, [service.getToken(), start().getRefreshToken()]]).toEqual([[null, null], [null, null]]);
+        expect(linear).not.toHaveBeenCalled();
       } finally {
         cleanUp();
       }
