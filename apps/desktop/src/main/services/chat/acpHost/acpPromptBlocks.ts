@@ -98,6 +98,8 @@ export type BuildAcpPromptBlocksArgs = {
   attachmentByteSize?: (attachment: AcpResolvedAttachment) => number | null;
   /** Absent: every audio, video and PDF file goes as a path hint. */
   inlineMedia?: AcpInlineMedia;
+  /** Name each text file by its path instead of sending its text. */
+  textFilesAsPaths?: boolean;
 };
 
 export async function buildAcpPromptBlocks(
@@ -218,6 +220,8 @@ export async function buildAcpPromptBlocks(
         blocks.push(inlineAttachmentHintPart(attachment.path, bytes.byteLength, MAX_INLINE_TEXT_BYTES));
       } else if (hasNullByte(bytes)) {
         blocks.push(textBlock(`\n${binaryFileHint(attachmentPathHint(attachment))}`));
+      } else if (args.textFilesAsPaths) {
+        blocks.push(textBlock(`\n${attachmentPathHint(attachment)}`));
       } else {
         blocks.push(textBlock(`\n[File: ${attachment.path}]\n${bytes.toString("utf8")}`));
       }
@@ -227,4 +231,34 @@ export async function buildAcpPromptBlocks(
   }
 
   return blocks;
+}
+
+/** The UTF-8 bytes of a prompt's text blocks: what an agent with `promptTextMaxBytes` counts. */
+export function acpPromptTextBytes(blocks: readonly AcpContentBlock[]): number {
+  return blocks.reduce((total, block) => (block.type === "text" ? total + Buffer.byteLength(block.text, "utf8") : total), 0);
+}
+
+/**
+ * {@link buildAcpPromptBlocks} for an agent that reads only the first
+ * `maxTextBytes` of a prompt's text (`AcpDialect.promptTextMaxBytes`). Text
+ * files that push the prompt over it go as paths, which the agent can open.
+ * `textBytes` can still be over the limit: the caller then refuses the prompt.
+ */
+export async function buildAcpPromptBlocksWithin(
+  args: BuildAcpPromptBlocksArgs,
+  maxTextBytes: number | undefined,
+): Promise<{ blocks: AcpContentBlock[]; args: BuildAcpPromptBlocksArgs; textBytes: number }> {
+  const build = async (candidate: BuildAcpPromptBlocksArgs) => {
+    const blocks = await buildAcpPromptBlocks(candidate);
+    if (maxTextBytes === undefined) return { blocks, args: candidate, textBytes: 0 };
+    // The retry for an agent that refuses media names each media file by its path, which is more text.
+    const retry = candidate.inlineMedia && blocks.some((block) => block.type !== "text")
+      ? await buildAcpPromptBlocks({ ...candidate, inlineMedia: undefined })
+      : blocks;
+    return { blocks, args: candidate, textBytes: Math.max(acpPromptTextBytes(blocks), acpPromptTextBytes(retry)) };
+  };
+  const inline = await build(args);
+  return maxTextBytes === undefined || inline.textBytes <= maxTextBytes
+    ? inline
+    : build({ ...args, textFilesAsPaths: true });
 }

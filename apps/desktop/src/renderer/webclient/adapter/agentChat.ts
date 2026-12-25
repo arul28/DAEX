@@ -155,6 +155,20 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         // renderer's history merge preserves chronological transcript order.
         snapshot: (snapshot) => {
           snapshot.events.forEach((payload) => emitChatEvent(payload));
+          // Comment mutations are transient on the host (never written to the
+          // transcript log), so every subscribe/reconnect ack carries the
+          // authoritative list. Emit directly so empty or unchanged-timestamp
+          // snapshots still converge stale clients in zero extra RTTs.
+          if (Array.isArray(snapshot.threadComments)) {
+            events.emit("agentChatEvent", {
+              sessionId: snapshot.sessionId || sessionId,
+              timestamp: snapshot.capturedAt || new Date().toISOString(),
+              event: {
+                type: "session_meta_updated",
+                threadComments: snapshot.threadComments,
+              },
+            });
+          }
           if (!opening || opening.snapshotStart != null || snapshot.resumed || !snapshot.truncated) return;
           const firstRow = snapshot.events.find((row) => typeof row.sequence === "number");
           opening.snapshotStart = firstRow

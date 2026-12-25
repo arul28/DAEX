@@ -211,7 +211,10 @@ Two runtime actions in the `ai` domain, reachable remotely:
 {provider}` (calls `retryPinnedToolDownload`, ignores the failure backoff,
 returns at once). The preload methods take a `pin` and route through
 `callPinnedOrBoundRuntimeActionOr`, so Settings and the chat card act on the
-machine that owns the row or chat. `usePinnedToolStatus` reads once per
+machine that owns the row or chat. A pin on this computer goes to its machine
+scope (`toolsCachePin`), not the project: the brain that downloads is then the
+one that answers, and a first-run gate can hold a pin to a folder its window
+may not use yet. `usePinnedToolStatus` reads once per
 provider and `pin?.key`, polling 1 s only while downloading.
 
 Runtime starts, one-shots and automations call
@@ -507,7 +510,7 @@ A bump is a product change: run the new version in DAEX before it merges.
   desktop/CLI bumps and manifest regeneration stay owned by Bucket 1), and
   external API/partner updates are checked daily by `DAEX BOT` (Bucket 3).
 - **Before merging**: `npm run tools:manifest:check` passes (the CI drift gate
-  and `pretest`); a chat or terminal, sign-in status, model list and resume work
+  and `test:ci`); a chat or terminal, sign-in status, model list and resume work
   on a real machine with a temp `ADE_TOOLS_ROOT`; the self-update switch and
   entry paths still hold.
 

@@ -84,8 +84,8 @@ daex asc screenshots list --help
 daex asc asset-library view --app <APP_ID>
 
 # Diagnostics, feedback, reviews & CloudKit
-daex asc crashes --help
-daex asc feedback --help
+daex asc testflight crashes list --app <APP_ID>
+daex asc testflight feedback list --app <APP_ID>
 daex asc reviews list --app <APP_ID>
 daex asc cloudkit --help
 

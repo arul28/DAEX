@@ -10,8 +10,67 @@ import {
   stagedAttachmentDestPath,
 } from "../../../desktop/src/shared/chatAttachmentStagingFs";
 import { sniffImageMimeType } from "../../../desktop/src/shared/imageSniff";
+import { pathIsWithinRoot } from "../../../desktop/src/shared/pathContainment";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../desktop/src/shared/types/chat";
-export { readImageFileAsDataUrl } from "../../../desktop/src/main/services/chat/imageAttachmentConverter";
+import { readImageFileAsDataUrl, type ImageAttachmentConverterOptions } from "../../../desktop/src/main/services/chat/imageAttachmentConverter";
+export { readImageFileAsDataUrl };
+
+function isMissingImageErrno(error: unknown): boolean {
+  const code = error && typeof error === "object" && "code" in error
+    ? (error as { code?: unknown }).code
+    : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
+ * Reads an image as a data URL only when `inputPath` resolves inside one of
+ * `allowedRoots`. Checks lexical containment (against both unresolved and
+ * realpath'd roots so macOS `/var` -> `/private/var` stays accepted) BEFORE
+ * calling `realpath(candidate)` so outside-root paths never act as a file
+ * existence oracle, then re-checks containment after `realpath` to block
+ * symlink escapes, letter for letter: `realpath` gives each folder's name as
+ * the disk has it, and a case-sensitive disk can hold both `chat` and `CHAT`.
+ * Maps `ENOENT`/`ENOTDIR` to the caller's expected error.
+ */
+export async function readScopedImageDataUrl(args: {
+  baseDir: string;
+  inputPath: string;
+  allowedRoots: readonly string[];
+  onOutsideRoot: () => Error;
+  onMissing: () => Error;
+  options?: ImageAttachmentConverterOptions;
+}): Promise<{ dataUrl: string; mimeType: string }> {
+  const candidate = path.resolve(args.baseDir, args.inputPath);
+  const resolvedRoots = args.allowedRoots.map((root) => path.resolve(root));
+  const realRoots = (await Promise.all(
+    resolvedRoots.map((root) => fs.promises.realpath(root).catch(() => null)),
+  )).filter((root): root is string => root !== null);
+  const lexicalRoots = new Set<string>([...resolvedRoots, ...realRoots]);
+  if (![...lexicalRoots].some((root) => pathIsWithinRoot(root, candidate))) {
+    throw args.onOutsideRoot();
+  }
+  let requested: string;
+  try {
+    requested = await fs.promises.realpath(candidate);
+  } catch (cause) {
+    if (!isMissingImageErrno(cause)) throw cause;
+    // A Mac disk can hold a `CHAT` beside the chat's `chat`: a path that only
+    // matches in another letter case learns nothing about that folder.
+    const exactCase = process.platform === "win32" ? "win32" : "posix";
+    throw [...lexicalRoots].some((root) => pathIsWithinRoot(root, candidate, exactCase))
+      ? args.onMissing()
+      : args.onOutsideRoot();
+  }
+  if (!realRoots.some((root) => requested.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`))) {
+    throw args.onOutsideRoot();
+  }
+  try {
+    return await readImageFileAsDataUrl(requested, args.options);
+  } catch (cause) {
+    if (isMissingImageErrno(cause)) throw args.onMissing();
+    throw cause;
+  }
+}
 
 // The base64/in-memory ceiling, single-sourced so the constant and every
 // rejection message that renders it stay in step.

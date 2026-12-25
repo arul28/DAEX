@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
+import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
+import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import { projectCtoBotId } from "./botMigration";
 import { getSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
 import type { BotHome, BotId } from "../../../../desktop/src/shared/types/bots";
@@ -54,12 +55,12 @@ function setup(
   };
   const bridgeCall = vi.fn(async (input: { machine: string; params?: Record<string, unknown> }) => ({ result: { from: input.machine } }));
   const scopesGet = vi.fn(async () => { throw new Error("no project runtime in this test"); });
-  const hostScout = vi.fn(async () => {
-    if (!chat) throw new Error("no bots scope runtime in this test");
-    return { runtime: { agentChatService: chat }, set: {} };
-  });
   const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "ade-bot-router-"));
   dirs.push(stateDir);
+  const hostScout = vi.fn(async () => {
+    if (!chat) throw new Error("no bots scope runtime in this test");
+    return { runtime: { agentChatService: chat, workspaceRoot: stateDir, projectRoot: stateDir }, set: {} };
+  });
   const router = createBotHostRouter({
     registry: registry as unknown as BotHostRouterDeps["registry"],
     // This machine has the app's checkout.
@@ -808,5 +809,19 @@ describe("asks kept for a resting cloud home", () => {
     await expect(
       router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Third msg", clientSendId: "send-3" } }, person),
     ).rejects.toThrow("queue is full");
+  });
+
+  it("maps missing screenshot files in chat.getImageDataUrl to expected not_found BotCallError", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], {
+      listBotSessions: vi.fn(async () => [{ sessionId: "chat-1" }]),
+    });
+    const err = await router
+      .call({ botId: SCOUT, method: "chat.getImageDataUrl", args: { path: "screenshots/cleaned-up.png" } }, person)
+      .catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(BotCallError);
+    expect((err as BotCallError).code).toBe("not_found");
+    expect((err as Error).message).toBe("That picture is no longer on this computer.");
+    expect(expectedErrorKind(err)).toBe("user");
   });
 });

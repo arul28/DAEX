@@ -43,6 +43,18 @@ export function isCursorSdkResolutionError(error: unknown): boolean {
     || /Cannot find module ['"]@cursor\/sdk['"]/i.test(message);
 }
 
+/**
+ * The SDK's own exports. An `import()` that lands on its CommonJS build gives
+ * only `default`: Node cannot read named exports out of a webpack bundle. The
+ * boot shim of an installed app decides which build a JS layer gets, so this
+ * copes with both.
+ */
+function cursorSdkExports(loaded: CursorSdkModule & { default?: CursorSdkModule }): CursorSdkModule {
+  return typeof loaded.createAgentPlatform !== "function" && typeof loaded.default?.createAgentPlatform === "function"
+    ? loaded.default
+    : loaded;
+}
+
 function loadCursorSdkWithRequire(originalError: unknown): CursorSdkModule {
   try {
     return requireFromRuntime("@cursor/sdk") as CursorSdkModule;
@@ -101,8 +113,8 @@ export async function loadCursorSdk(): Promise<CursorSdkModule> {
         return loadCursorSdkWithRequire(error);
       })
       .then((loaded) => {
-        sdkModule = loaded;
-        return loaded;
+        sdkModule = cursorSdkExports(loaded);
+        return sdkModule;
       })
       .catch((error) => {
         sdkModulePromise = null;

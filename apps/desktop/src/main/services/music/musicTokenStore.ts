@@ -6,10 +6,8 @@ import { isSecureStorageAvailable, isSecureStorageCheckPending } from "../shared
 import { BRAND } from "../../../shared/brand";
 
 /**
- * Where a music provider's sign-in lives: one small file per provider in this
- * app's own user data, encrypted with this app's safeStorage key. Apple Music
- * keeps its Music-User-Token in `apple-music-user-token.enc`, Spotify its
- * refresh token in `spotify-session.enc`.
+ * Where the Apple Music sign-in lives: its Music-User-Token, in one small file
+ * in this app's own user data, encrypted with this app's safeStorage key.
  *
  * Not the shared machine credential files. safeStorage's key belongs to the
  * app's user-data folder, so a second build (a dev app, another channel)
@@ -20,13 +18,9 @@ import { BRAND } from "../../../shared/brand";
  */
 export function createMusicTokenStore(args: {
   dir: string;
-  /** The file's name in `dir`; Apple Music's by default. */
-  fileName?: string;
-  /** Who the sign-in is for, in the error shown when secure storage is missing. */
-  serviceName?: string;
   logger?: { warn: (event: string, data?: Record<string, unknown>) => void };
 }) {
-  const file = path.join(args.dir, args.fileName ?? "apple-music-user-token.enc");
+  const file = path.join(args.dir, "apple-music-user-token.enc");
   const values = new Map<string, string>();
   let loaded = false;
 
@@ -52,7 +46,7 @@ export function createMusicTokenStore(args: {
 
   const save = () => {
     if (!isSecureStorageAvailable(safeStorage)) {
-      throw new Error(`This computer's secure storage is unavailable, so ${BRAND.NAME} can't remember your ${args.serviceName ?? "Apple Music"} sign-in.`);
+      throw new Error(`This computer's secure storage is unavailable, so ${BRAND.NAME} can't remember your Apple Music sign-in.`);
     }
     fs.mkdirSync(args.dir, { recursive: true });
     const tmp = `${file}.tmp`;
@@ -72,7 +66,7 @@ export function createMusicTokenStore(args: {
    * the next call.
    */
   const refuseUntilLoaded = (): never => {
-    throw new Error(`This computer's secure storage is not ready yet, so ${BRAND.NAME} can't remember your ${args.serviceName ?? "Apple Music"} sign-in. Try again in a moment.`);
+    throw new Error(`This computer's secure storage is not ready yet, so ${BRAND.NAME} can't remember your Apple Music sign-in. Try again in a moment.`);
   };
 
   return {

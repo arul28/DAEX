@@ -449,9 +449,17 @@ export type MobilePlanStaleNotice = {
   message: string;
 };
 
+/** What a TestFlight release builds, when the default scheme or the Release configuration is not the one. */
+export type ApplePlanBuild = {
+  scheme?: string;
+  configuration?: string;
+};
+
 export type MobilePlan = {
   /** Acknowledges the one-run request so a newer CLI can reject a legacy planner's saved choice. */
   targetPreference?: string;
+  /** Acknowledges the requested build for the same reason: an older planner's step would upload the default one. */
+  build?: ApplePlanBuild;
   schemaVersion: typeof MOBILE_PLAN_SCHEMA_VERSION;
   planId: string;
   generatedAt: string;
@@ -538,6 +546,8 @@ export const ASC_WEB_SESSION_NOTE = "The .p8 API key covers App Store Connect AP
 export type ApplePlanRequestArgs = {
   /** A one-run preview/test preference. Never authorizes cloud spend. */
   targetPreference?: string;
+  /** `ship` only: the scheme and the build configuration to archive. */
+  build?: ApplePlanBuild;
   intent: MobilePlanIntent;
   ask?: boolean;
   path?: string | null;

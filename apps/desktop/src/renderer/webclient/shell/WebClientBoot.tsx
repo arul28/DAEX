@@ -27,6 +27,7 @@ import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
+import { reloadForStaleChunk } from "../../lib/staleChunkReload";
 
 const WELCOME_PATH = "/work";
 const LEGACY_PATHS = new Set(["/pair", "/hub"]);
@@ -313,6 +314,7 @@ export function WebClientBoot() {
       });
     })().catch((error) => {
       if (disposed) return;
+      if (reloadForStaleChunk(error)) return;
       setPhase({
         kind: "error",
         message: error instanceof Error ? error.message : String(error),

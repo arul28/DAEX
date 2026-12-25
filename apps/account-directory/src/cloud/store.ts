@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_REPO_SNAPSHOT_METADATA, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, snapshotInfoFor, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -291,10 +291,14 @@ export type ComputerRow = {
   last_active_at?: number | null;
   /** Its lane's work (`CloudLaneWork`), as JSON. */
   lane_work_json?: string | null;
-  /** Idle cleanup (migration 0034, `idleCleanup.ts`): the warning, the delete time it announced, the last email. */
+  /** Idle cleanup (migration 0034, `idleCleanup.ts`): the warning, the delete time it announced, the last warning email that went out. */
   idle_warned_at?: number | null;
   idle_deletes_at?: number | null;
   idle_emailed_at?: number | null;
+  /** A warning email claimed and not out yet (`cloud_idle_email_tries`, `idleCleanup.ts`): the last try and how many. Never a column. */
+  idle_email_try?: { tried_at: number; tries: number } | null;
+  /** An event may still wake it (`idleCleanup.ts` `withEventWakes`): read for big disks only, never a column. */
+  event_wakes?: boolean;
   /** The person pressed "Keep it": the idle clock restarts here. */
   idle_kept_at?: number | null;
   /** A save-and-delete run in flight. */
@@ -1551,6 +1555,7 @@ export function closedComputerStatements(
     `).bind(COMPUTER_DELETED_MESSAGE_ERROR, COMPUTER_DELETED_CLAIMED_ERROR, now, computer.user_id, computer.instance_id),
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
     // The pull requests the server watched for it at rest (`prWakes.ts`).
     env.DB.prepare("delete from cloud_pr_wakes where instance_id = ? and user_id = ?").bind(computer.instance_id, computer.user_id),
@@ -1660,6 +1665,18 @@ export async function deleteComputer(
   }
 }
 
+export const REPO_SNAPSHOTS_SETTING_KEY = "repo_snapshots";
+
+/** Whether per-repo snapshots are enabled in Worker env config. */
+export function isRepoSnapshotsEnvEnabled(env: Pick<CloudEnv, "CLOUD_REPO_SNAPSHOTS_DISABLED">): boolean {
+  return env.CLOUD_REPO_SNAPSHOTS_DISABLED?.trim() !== "1";
+}
+
+/** Whether the D1 `repo_snapshots` setting allows per-repo snapshots. */
+export function isRepoSnapshotsSettingEnabled(value: string | null | undefined): boolean {
+  return value?.trim().toLowerCase() !== "off";
+}
+
 /**
  * A reservation becoming the real row. `not exists`: a deleted row keeps its id,
  * and a clash here must adopt nothing. The log line needs the row this update
@@ -1667,11 +1684,26 @@ export async function deleteComputer(
  */
 export function adoptionStatements(
   env: CloudEnv,
-  args: { pendingId: string; instance: CloudInstance; machineKey: string | null; now: number; reason: string },
+  args: { pendingId: string; instance: CloudInstance; machineKey: string | null; now: number; reason: string; snapshotId?: string },
 ): D1PreparedStatement[] {
   const { pendingId, instance, machineKey, now, reason } = args;
   // A reservation made before the row kept lane facts gets them from the instance.
   const lane = laneFactsOf(instance.metadata);
+  const usedSnapshot = instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1";
+  const snapshotId = usedSnapshot ? args.snapshotId : undefined;
+  const snapshotName = usedSnapshot && !snapshotId ? instance.template?.split("@")[0]?.trim() || "" : "";
+  const snapshotMatch = snapshotId
+    ? { column: "id", value: snapshotId }
+    : snapshotName
+      ? { column: "snapshot_name", value: snapshotName }
+      : null;
+  const touchSnapshot = snapshotMatch
+    ? env.DB.prepare(`
+        update cloud_repo_snapshots set last_used_at = ?
+        where ${snapshotMatch.column} = ? and status in ('ready', 'saving')
+          and user_id in (select user_id from cloud_computers where instance_id = ? and status_changed_at = ? and deleted_at is null)
+      `).bind(now, snapshotMatch.value, instance.id, now)
+    : null;
   return [
     env.DB.prepare(`
       update cloud_computers set instance_id = ?, machine_key = coalesce(?, machine_key), status = ?, status_changed_at = ?,
@@ -1719,8 +1751,87 @@ export function adoptionStatements(
       insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
       select ?, user_id, 'start', ?, ? from cloud_computers where instance_id = ? and status_changed_at = ?
     `).bind(instance.id, reason, now, instance.id, now),
-    lostStartLinkStatement(env, instance.id, now, instance.os === "mac"),
+    ...(touchSnapshot ? [touchSnapshot] : []),
+    lostStartLinkStatement(env, instance, now),
   ];
+}
+
+/**
+ * Private SQL fragment + binds computing `snapshot_info_json` when linking an
+ * adopted computer to its `cloud_launches` row. Matches `startServerLaunch`'s
+ * eligibility rule (`chat`/`lane`, non-Mac `default`/`vm`, snapshots enabled
+ * for cold launches; warm launches always keep `used: true` since `buildQueued`
+ * is false) so 524/replay/tick/list adoptions still queue warm snapshot builds.
+ */
+function adoptedLaunchSnapshotSql(
+  env: Pick<CloudEnv, "CLOUD_REPO_SNAPSHOTS_DISABLED">,
+  instance: Pick<CloudInstance, "id" | "metadata" | "os">,
+): { sql: string; binds: unknown[] } {
+  if (instance.os === "mac") return { sql: "snapshot_info_json", binds: [] };
+  const usedSnapshot = instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1";
+  if (!usedSnapshot && !isRepoSnapshotsEnvEnabled(env)) return { sql: "snapshot_info_json", binds: [] };
+  const settingGate = usedSnapshot
+    ? ""
+    : "\n          and not exists (select 1 from cloud_settings where key = ? and lower(trim(value)) = 'off')";
+  const binds: unknown[] = usedSnapshot
+    ? [instance.id, JSON.stringify(snapshotInfoFor(true))]
+    : [instance.id, REPO_SNAPSHOTS_SETTING_KEY, JSON.stringify(snapshotInfoFor(false))];
+  return {
+    sql: `coalesce(
+      snapshot_info_json,
+      case
+        when state = 'making'
+          and kind in ('chat', 'lane')
+          and exists (
+            select 1 from cloud_computers c
+            where c.instance_id = ? and c.deleted_at is null
+              and c.type in ('default', 'vm')
+              and coalesce(c.os, 'linux') <> 'mac'
+          )${settingGate}
+        then ?
+        else null
+      end
+    )`,
+    binds,
+  };
+}
+
+function adoptedLaunchJoinExpiresSql(
+  instance: Pick<CloudInstance, "id" | "os">,
+  now: number,
+): { sql: string; binds: unknown[] } {
+  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
+  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
+  if (instance.os === "mac") return { sql: "?", binds: [macExpiresAt] };
+  return {
+    sql: "case when exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ? else ? end",
+    binds: [instance.id, macExpiresAt, linuxExpiresAt],
+  };
+}
+
+/**
+ * Links a single `making` launch row to an already-adopted computer (for
+ * `GET /cloud/launches/:id` fallback linking of `machine` launches or rows
+ * whose computer was adopted earlier). Shares the Mac join-window and
+ * `snapshot_info_json` rules with `lostStartLinkStatement`.
+ */
+export function linkAdoptedLaunchStatement(
+  env: CloudEnv,
+  launchId: string,
+  instance: Pick<CloudInstance, "id" | "metadata" | "os">,
+  now: number,
+): D1PreparedStatement {
+  const joinExpires = adoptedLaunchJoinExpiresSql(instance, now);
+  const snapshot = adoptedLaunchSnapshotSql(env, instance);
+  return env.DB.prepare(`
+    update cloud_launches
+       set instance_id = coalesce(instance_id, ?),
+           join_expires_at = coalesce(join_expires_at, ${joinExpires.sql}),
+           snapshot_info_json = ${snapshot.sql},
+           state = case when state = 'making' then 'joining' else state end,
+           updated_at = ?
+     where launch_id = ? and state = 'making' and instance_id is null
+  `).bind(instance.id, ...joinExpires.binds, ...snapshot.binds, now, launchId);
 }
 
 /**
@@ -1737,23 +1848,18 @@ export function adoptionStatements(
  * (`failUnjoinedLaunches`). A create that answered links its own launch after
  * this (`onMade`); server copies and moves (`machine`) bind their own.
  */
-function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, isMac = false): D1PreparedStatement {
-  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
-  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
+function lostStartLinkStatement(env: CloudEnv, instance: Pick<CloudInstance, "id" | "metadata" | "os">, now: number): D1PreparedStatement {
+  const joinExpires = adoptedLaunchJoinExpiresSql(instance, now);
+  const snapshot = adoptedLaunchSnapshotSql(env, instance);
   return env.DB.prepare(`
     update cloud_launches set instance_id = ?,
-      join_expires_at = case
-        when state = 'making' then case
-          when ? = 1 or exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
-          else ?
-        end
-        else join_expires_at
-      end,
+      join_expires_at = case when state = 'making' then ${joinExpires.sql} else join_expires_at end,
+      snapshot_info_json = ${snapshot.sql},
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
     where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner', 'bot')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
-  `).bind(instanceId, isMac ? 1 : 0, instanceId, macExpiresAt, linuxExpiresAt, now, instanceId);
+  `).bind(instance.id, ...joinExpires.binds, ...snapshot.binds, now, instance.id);
 }
 
 export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<string, T[]> {
@@ -1994,10 +2100,11 @@ export function freeShareSql(userIdSql: string, costSql: string): string {
  * about to change size). `billable` counts only disk the provider made: a
  * create or copy not yet adopted (`pending:`) counts nothing, and a computer
  * whose grow it hasn't confirmed (`disk_reserved_at`) counts its confirmed size.
+ * `largest`: the biggest of those disks, not their sum.
  */
-export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean } = {}): string {
+export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean } = {}): string {
   const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end" : "dc.disk_gb";
-  return `(select coalesce(sum(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
+  return `(select coalesce(${options.largest ? "max" : "sum"}(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
     // A Mac's drive comes with the Mac (its minute price); it is no disk of the plan.
     + " and dc.type <> 'mac'"
     + " and not exists (select 1 from cloud_computers dm where dm.moving_from = dc.instance_id and dm.deleted_at is null)"
@@ -2020,7 +2127,8 @@ export async function accountDiskGb(env: CloudDb, userId: string, except = ""): 
 export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "comp_plan">;
 
 /**
- * Raises today's peak disk for the account to what its computers hold now.
+ * Raises today's peak disk for the account to what its computers hold now,
+ * and its largest single disk (`largest_gb`, for the daily analytics).
  * Run once the provider has made every change that adds disk (a reservation
  * alone counts nothing), after every plan change, and when a move runs past
  * `MOVE_GRACE_MS`; the daily run writes each day's starting row. The rows
@@ -2032,13 +2140,14 @@ export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_statu
  */
 export function diskDayStatement(env: CloudDb, account: DiskDayAccount, now: number): D1PreparedStatement {
   return env.DB.prepare(`
-    insert into cloud_disk_days (user_id, day, peak_gb, plan_gb, billable, free)
-    values (?, ?, ${accountDiskSql("?", { billable: true })}, 0, 0, ?)
+    insert into cloud_disk_days (user_id, day, peak_gb, largest_gb, plan_gb, billable, free)
+    values (?, ?, ${accountDiskSql("?", { billable: true })}, ${accountDiskSql("?", { billable: true, largest: true })}, 0, 0, ?)
     on conflict (user_id, day) do update set
       peak_gb = max(peak_gb, excluded.peak_gb),
+      largest_gb = max(coalesce(largest_gb, 0), excluded.largest_gb),
       billable = 0,
       free = min(free, excluded.free)
-  `).bind(account.user_id, utcDay(now), account.user_id, accountRules(account) === "free" ? 1 : 0);
+  `).bind(account.user_id, utcDay(now), account.user_id, account.user_id, accountRules(account) === "free" ? 1 : 0);
 }
 
 /*

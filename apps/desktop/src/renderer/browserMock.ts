@@ -96,9 +96,12 @@ import { deriveSmartLinkPreview } from "../shared/smartLinks";
 import { buildSponsoredPickCard } from "../shared/sponsoredPick";
 import {
   THREAD_COMMENT_MISSING_MESSAGE,
+  THREAD_COMMENT_REVISION_CHANGED_MESSAGE,
   formatThreadReviewBlock,
   normalizeThreadCommentAnchor,
   prependThreadReview,
+  threadCommentMovedOn,
+  threadCommentRevision,
   type ChatThreadComment,
   type ChatThreadCommentCreateArgs,
   type ChatThreadCommentUpdateArgs,
@@ -11685,6 +11688,46 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       get: async (sessionId: string) =>
         MOCK_SESSIONS.find((session) => session.id === sessionId) ?? null,
+      setWorkGroup: async (sessionId: string, group: any) => {
+        const row = MOCK_SESSIONS.find((session) => session.id === sessionId);
+        if (!row) return false;
+        row.workGroup = group ?? null;
+        for (const listener of browserMockSessionListeners) {
+          listener({ sessionId, reason: "meta-updated" });
+        }
+        return true;
+      },
+      updateWorkGroup: async (groupId: string, patch: { name?: string | null; icon?: string | null; color?: string | null }) => {
+        let updated = 0;
+        let updatedGroup: any = null;
+        for (const row of MOCK_SESSIONS) {
+          if (row.workGroup?.id !== groupId) continue;
+          row.workGroup = {
+            ...row.workGroup,
+            ...(patch.name !== undefined ? { name: patch.name ?? row.workGroup.name } : {}),
+            ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
+            ...(patch.color !== undefined ? { color: patch.color } : {}),
+          };
+          updatedGroup = row.workGroup;
+          updated += 1;
+          for (const listener of browserMockSessionListeners) {
+            listener({ sessionId: row.id, reason: "meta-updated" });
+          }
+        }
+        return { updated, group: updatedGroup };
+      },
+      dissolveWorkGroup: async (groupId: string) => {
+        let updated = 0;
+        for (const row of MOCK_SESSIONS) {
+          if (row.workGroup?.id !== groupId) continue;
+          row.workGroup = null;
+          updated += 1;
+          for (const listener of browserMockSessionListeners) {
+            listener({ sessionId: row.id, reason: "meta-updated" });
+          }
+        }
+        return updated;
+      },
       readTranscriptTail: async (args: any = {}) => {
         const sessionId = String(args?.sessionId ?? "").trim();
         const lines = getMockChatTranscriptEvents(sessionId).map((entry) =>
@@ -12320,10 +12363,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           const current = browserMockThreadComments.get(args.sessionId) ?? [];
           const previous = current.find((comment) => comment.id === args.commentId);
           if (!previous) throw new Error(THREAD_COMMENT_MISSING_MESSAGE);
+          if (threadCommentMovedOn(previous, args.expectedRevision)) throw new Error(THREAD_COMMENT_REVISION_CHANGED_MESSAGE);
+          const body = typeof args.body === "string" ? args.body.trim() : previous.body;
+          const bodyChanged = body !== previous.body;
           const next: ChatThreadComment = {
             ...previous,
-            ...(typeof args.body === "string" ? { body: args.body.trim() } : {}),
-            ...(typeof args.includeInNextSend === "boolean" ? { includeInNextSend: args.includeInNextSend } : {}),
+            body,
+            ...(bodyChanged ? { revision: threadCommentRevision(previous) + 1 } : {}),
+            includeInNextSend: args.includeInNextSend
+              ?? (previous.author?.kind === "guest" && bodyChanged ? false : previous.includeInNextSend),
             updatedAt: new Date().toISOString(),
           };
           setBrowserMockThreadComments(args.sessionId, current.map((comment) => (comment.id === next.id ? next : comment)));

@@ -1,4 +1,5 @@
 import type { ListSessionsArgs, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { SessionWorkGroup } from "../../shared/workGroups";
 import { normalizeSettledCursor } from "../../shared/sessionPagination";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
 import { isHiddenFromWork } from "../../shared/types/sessions";
@@ -439,6 +440,73 @@ export function removeSessionListCacheRow(
   }
 
   return removedAny;
+}
+
+/** Value equality for two optional Workstream Group snapshots. */
+export function sameSessionWorkGroupValue(
+  a: SessionWorkGroup | null | undefined,
+  b: SessionWorkGroup | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id
+    && a.name === b.name
+    && (a.icon ?? null) === (b.icon ?? null)
+    && (a.color ?? null) === (b.color ?? null);
+}
+
+/** `rows` with each changed chat in its new group; the same array when nothing changed. */
+export function withSessionWorkGroups(
+  rows: TerminalSessionSummary[],
+  changes: ReadonlyMap<string, SessionWorkGroup | null>,
+): TerminalSessionSummary[] {
+  let changed = false;
+  const next = rows.map((row) => {
+    const workGroup = changes.get(row.id);
+    if (workGroup === undefined || sameSessionWorkGroupValue(row.workGroup, workGroup)) return row;
+    changed = true;
+    return { ...row, workGroup };
+  });
+  return changed ? next : rows;
+}
+
+/** {@link withSessionWorkGroups} for rows kept by id. */
+export function setSessionWorkGroups(
+  rows: Map<string, TerminalSessionSummary> | undefined,
+  changes: ReadonlyMap<string, SessionWorkGroup | null>,
+): void {
+  for (const [id, workGroup] of changes) {
+    const row = rows?.get(id);
+    if (row && !sameSessionWorkGroupValue(row.workGroup, workGroup)) rows?.set(id, { ...row, workGroup });
+  }
+}
+
+/**
+ * Patch `workGroup` across the cached session lists of one project and machine,
+ * on screen or not, so an optimistic group assignment/ungroup/dissolve is never
+ * overwritten by a cached pre-mutation list read, and a failed one is not kept.
+ */
+export function patchSessionListCacheWorkGroups(
+  pin: OpenProjectBinding | null,
+  projectKey: string | null,
+  changes: ReadonlyMap<string, SessionWorkGroup | null>,
+): void {
+  if (!pin || changes.size === 0) return;
+  for (const [key, entry] of [...cache]) {
+    let parsed: { projectKey?: string | null; machine?: string | null };
+    try {
+      parsed = JSON.parse(key) as typeof parsed;
+    } catch {
+      continue;
+    }
+    if (parsed.machine !== pin.key || parsed.projectKey !== projectKey) continue;
+    if (entry.inFlight) {
+      cache.delete(key);
+      continue;
+    }
+    const value = entry.value && withSessionWorkGroups(entry.value, changes);
+    if (value !== entry.value) cache.set(key, { ...entry, value });
+  }
 }
 
 /**

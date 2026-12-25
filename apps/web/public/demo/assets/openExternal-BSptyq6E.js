@@ -1,0 +1,1 @@
+import{avt as e,fvt as t}from"./demo-shared-Db4-E2T8.js";export{e as openExternalUrl,t as tryOpenExternalUrl};

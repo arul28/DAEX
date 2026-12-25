@@ -762,5 +762,28 @@ describe("AccountMachineDirectoryService", () => {
     expect(pruned).toEqual(["acct-1"]);
     expect(removedPairings).toEqual(expect.arrayContaining(["dev-laptop", "MK-LAPTOP"]));
     expect(targetRegistry.list().map((t) => t.id)).toEqual(["ssh-2", "ssh-3"]);
+
+    // When pairedStore exposes removeMany, dropped machine pruning batches all ids into one call.
+    const batchedCalls: string[][] = [];
+    const singleRemove = vi.fn(() => true);
+    pruneLocalTargetsForDroppedMachines(
+      [
+        { machineKey: "mk-a", deviceId: "dev-a" },
+        { machineKey: "mk-b", deviceId: "dev-b" },
+      ],
+      {
+        targetRegistry: targetRegistry as never,
+        pairedStore: {
+          remove: singleRemove,
+          removeMany: (ids) => {
+            batchedCalls.push([...ids]);
+            return true;
+          },
+        },
+      },
+    );
+    expect(batchedCalls).toHaveLength(1);
+    expect(batchedCalls[0]).toEqual(expect.arrayContaining(["mk-a", "dev-a", "mk-b", "dev-b"]));
+    expect(singleRemove).not.toHaveBeenCalled();
   });
 });

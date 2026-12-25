@@ -22,7 +22,7 @@ import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, startsNewProviderContext, warmIdleCompactAtMs } from "../../../shared/compactFirst";
-import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
+import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import type { CtoAccountCopyRoutine } from "../../../shared/ctoAccountCopy";
 import {
   normalizeRemoteWorkUses,
@@ -485,7 +485,9 @@ import {
   CROSS_PROVIDER_REPLAY_USER_DIVIDER,
   envelopesAfterSequence,
   fitTranscriptReplayTextToBudget,
+  fitTranscriptReplayTextToBytes,
   fitTranscriptReplayToBudget,
+  newestLinesWithin,
   replayBudgetChars,
   MISSED_TURNS_REPLAY_HEADER,
   type TranscriptReplayMessage,
@@ -494,6 +496,7 @@ import {
   replayMaxCharsForProvider,
   sliceTranscriptThroughTurn,
   toReplayForkDisclosure,
+  type ReplayByteLimit,
   type TranscriptReplayFit,
 } from "./crossProviderReplayFork";
 import {
@@ -762,10 +765,13 @@ import {
 import { spawnReportingTakenOver } from "../../../shared/sessionSpawnNesting";
 import type { FreeModelsRelay, FreeModelsRelayRegistration } from "../freeModels/freeModelsRelay";
 import {
+  ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE,
+  ADE_FREE_MODELS_SCHEDULED_WORK_PAUSED_NOTICE,
   ADE_FREE_MODELS_SIGN_IN_MESSAGE,
   ADE_FREE_MODELS_UNWATCHED_MESSAGE,
   adeFreeOpenCodeProviderBlock,
 } from "../freeModels/adeFreeModelsLaunch";
+import { isDatabaseClosedError } from "../ai/aiSettingsStatus";
 import { crossMachineRouteFor, crossMachineRouteNotice, launchRouteTransition, readCrossMachineRoute, readPresetLaunchTarget } from "./chatLaunchRoute";
 import {
   DAEX_APPS_MCP_SERVER_NAME,
@@ -804,7 +810,7 @@ import {
   encodeOpenCodeCustomCredentialId,
   listLaunchableCredentials,
 } from "./harnessPresetCredentialCatalog";
-import { HARNESS_EFFORT_VALUES, HARNESS_PRESET_BODIES, type HarnessPreset, type HarnessPresetBody } from "../../../shared/harnessPresets";
+import { HARNESS_EFFORT_VALUES, HARNESS_PRESET_BODIES, isHarnessPresetBody, type HarnessPreset, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { AdeRecoveryErrorCode } from "../../../shared/types/recovery";
 import { CLAUDE_RUNTIME_AUTH_ERROR, isClaudeRuntimeAuthError } from "../ai/claudeRuntimeProbe";
 import { resolveCodexExecutable, type CodexExecutableResolution } from "../ai/codexExecutable";
@@ -1537,6 +1543,7 @@ import {
   getAppDefaultModelDescriptor,
   getDefaultModelDescriptor,
   getDynamicOpenCodeModelDescriptors,
+  getLiveOpenCodeZenFreeModelIds,
   getDynamicPiModelDescriptors,
   replaceDynamicPiModelDescriptors,
   getModelById,
@@ -1577,6 +1584,15 @@ import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
 import { codexAppServerApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneForNewWork, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
 import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellResultLooksKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
+import {
+  isOpenCodeZenModelUnavailableError,
+  isOpenCodeZenModelUnhealthy,
+  markOpenCodeZenModelUnhealthy,
+  OPENCODE_ZEN_MAX_AUTO_FALLBACKS_PER_TURN,
+  openCodeZenFallbackReason,
+  pickHealthyOpenCodeZenReplacement,
+  type OpenCodeZenFallbackReason,
+} from "./openCodeZenFallback";
 import {
   claudeCodeRefusesBypassHere,
   claudeRootRuleApplies,
@@ -2062,7 +2078,11 @@ import {
   AcpModeUnsupportedError,
   AcpRuntimeSupersededError,
   acpInlineMedia,
+  acpModelRefusal,
+  acpSessionGrantFor,
+  acpToolCallOnlyReads,
   buildAcpPromptBlocks,
+  buildAcpPromptBlocksWithin,
   type BuildAcpPromptBlocksArgs,
   acpSessionPool,
   createAcpRuntime,
@@ -2267,7 +2287,13 @@ import {
   normalizeLaneBranchVarValues,
   renderConfiguredLaneBranch,
 } from "../../../shared/laneBranchName";
-import { freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import {
+  freeModelEntry,
+  isFreeModelId,
+  OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL,
+  OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL,
+  OPENCODE_ZEN_FREE_UNAVAILABLE_DETAIL,
+} from "../../../shared/freeModels";
 import type { ResolveLaneBranchVarsArgs, ResolveLaneBranchVarsResult } from "../../../shared/types/lanes";
 import { createStatusLineStaleRegen } from "./statusLineStaleCheck";
 import {
@@ -2584,6 +2610,7 @@ import {
   brainRestartCauseRun,
   brainStoppingForUpdate,
   continueAfterRestartAllowed,
+  crashedBrain,
   noteRestartContinuation,
 } from "../runtime/brainUnplannedRestart";
 import { providerFromTool } from "../../utils/terminalSessionSignals";
@@ -3808,6 +3835,8 @@ type PersistedChatState = {
   pendingMissedTurnsRange?: PendingMissedTurnsRange;
   /** See ManagedChatSession.claudeFreshThreadPending. */
   claudeFreshThreadPending?: true;
+  /** See ManagedChatSession.freeModelPausedWork. */
+  freeModelPausedWork?: string[];
   /** CTO only: see ManagedChatSession.ctoRefreshPending. */
   ctoRefreshPending?: CtoProviderThreadRefreshReason;
   /**
@@ -5181,8 +5210,6 @@ async function replyToOpenCodePendingApproval(
 const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_RETRIES = 3;
 const OPENCODE_ZEN_FREE_MAX_RATE_LIMIT_WAIT_MS = 75_000;
 const OPENCODE_ZEN_FREE_INTERRUPT_TIMEOUT_MS = 5_000;
-const OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL = "opencode_zen_free_rate_limited";
-const OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL = "opencode_zen_free_allowance";
 
 class OpenCodeZenFreeRateLimitCappedError extends Error {
   readonly modelDisplayName: string;
@@ -5230,6 +5257,12 @@ type OpenCodeActiveTurn = {
   zenFreeRateLimitCount?: number;
   /** Cap timer that stops multi-hour 429 retry loops on `opencode_zen_free`. */
   zenFreeRateLimitTimer?: ReturnType<typeof setTimeout> | null;
+  /** OpenCode Zen free models already attempted on this turn. */
+  triedZenModelIds?: Set<string>;
+  /** Triggered instead of terminal error when a live Zen sibling can immediately retry this turn. */
+  zenFallbackRetry?: ((nextDescriptor: ModelDescriptor, reason: OpenCodeZenFallbackReason) => void) | null;
+  /** True once `zenFallbackRetry` took ownership of retrying this turn on the live runtime. */
+  zenFallbackTriggered?: boolean;
   /** True while the rate-limit cap is stopping the OpenCode execution before settling the turn. */
   zenFreeRateLimitCapping?: boolean;
   /** Resolves when the turn has been settled (done emitted). */
@@ -7886,6 +7919,12 @@ type ManagedChatSession = {
    * brain the old thread. Cleared once a message writes the new thread.
    */
   claudeFreshThreadPending?: boolean;
+  /**
+   * The ids of the scheduled rows DAEX paused because this chat runs an ADE
+   * Free Model (`pauseScheduledWorkOnFreeModel`). A move to another model lifts
+   * those; a row or a chat the person paused is not listed, and stays paused.
+   */
+  freeModelPausedWork?: string[];
   /**
    * The launch routes a model switch left (see `updateSession`). A persist
    * with no live runtime restores `presetId` / `credentialId` from disk, which
@@ -10577,13 +10616,6 @@ function isPlanningApprovalGuarded(
 
 /** The programs a Codex plan may leave its sandbox for: they need ADE's pipe or the network. */
 const CODEX_PLAN_ESCALATION_PROGRAMS: ReadonlySet<string> = new Set(["ade", "gh", "cd"]);
-
-/** An ACP `execute` call's command, when it is one string that only reads. */
-function acpToolCallCommandIsReadOnly(rawInput: unknown): boolean {
-  const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? rawInput as Record<string, unknown> : null;
-  const command = input?.command ?? input?.cmd;
-  return typeof command === "string" && shellInvocationIsReadOnly(command);
-}
 
 function buildPlanningApprovalViolation(toolName: string): string {
   return `PLANNER CONTRACT VIOLATION: '${toolName}' requested a provider-native approval flow during a planning step. Planning workers must stay inspect-only and return the plan via report_result instead.`;
@@ -16188,7 +16220,10 @@ export function createAgentChatService(args: {
   };
 
 
-  const claudeSubprocessReaper = injectedClaudeSubprocessReaper ?? createClaudeSubprocessReaper({ logger });
+  const claudeSubprocessReaper = injectedClaudeSubprocessReaper ?? createClaudeSubprocessReaper({
+    logger,
+    crashedOwner: () => crashedBrain(processRegistry),
+  });
 
   // Materialize the session's attached Linear issues into a per-session context
   // file the spawned agent (ADE chat or CLI) can read without Linear creds.
@@ -16743,6 +16778,100 @@ export function createAgentChatService(args: {
     }
     return null;
   };
+
+  /** Whether the chat runs an ADE Free Model, loaded or not. */
+  const chatRunsAdeFreeModel = (sessionId: string): boolean =>
+    isAdeFreeModelId(managedSessions.get(sessionId)?.session.modelId ?? readPersistedState(sessionId)?.modelId);
+
+  /**
+   * Pause the scheduled work of a chat that runs an ADE Free Model, which
+   * takes no scheduled wake (`adeFreeModelBlockReason`). Refused one at a
+   * time, a recurring wake failed at every occurrence for good, and kept a
+   * cloud computer awake for the next one.
+   *
+   * Row by row, not the chat's own pause: that one is the person's, it also
+   * holds event waits, and its Resume starts timers made on another computer.
+   */
+  const pauseScheduledWorkOnFreeModel = async (
+    managed: ManagedChatSession,
+    trigger: "model_switch" | "wake" | "restore",
+  ): Promise<void> => {
+    const sessionId = managed.session.id;
+    const scheduler = scheduledWorkScheduler;
+    if (!scheduler || scheduler.isSessionPaused(sessionId)) return;
+    const elsewhere = new Set(scheduler.waitingForResume(sessionId).map(({ id }) => id));
+    const rows = scheduler.list(sessionId).filter((schedule) =>
+      schedule.status !== "done" && schedule.status !== "cancelled" && !isHostContinueScheduledWork(schedule));
+    const due = rows.filter((schedule) => !schedule.pausedFlag && !elsewhere.has(schedule.id)
+      // A one-shot whose turn runs already has nothing left to pause.
+      && (schedule.kind === "cron" || !schedule.activeTurnId));
+    if (due.length === 0) return;
+    const paused = new Set(managed.freeModelPausedWork);
+    const told = rows.some((schedule) => schedule.pausedFlag && paused.has(schedule.id));
+    for (const { id } of due) paused.add(id);
+    // Listed before they pause: a crash in between must not leave DAEX's pause looking like the person's.
+    managed.freeModelPausedWork = [...paused];
+    persistChatState(managed);
+    for (const { id } of due) await scheduler.setSchedulePaused(id, true);
+    logger.info("agent_chat.free_model_scheduled_work_paused", {
+      sessionId,
+      trigger,
+      schedules: due.length,
+      modelId: managed.session.modelId ?? null,
+    });
+    if (told) return;
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "info",
+      message: ADE_FREE_MODELS_SCHEDULED_WORK_PAUSED_NOTICE,
+    });
+  };
+
+  /** A wake due in a chat on an ADE Free Model pauses the chat's scheduled work instead. False: it may go on. */
+  const pauseDueWakeOnFreeModel = async (schedule: ChatScheduledWorkRecord): Promise<boolean> => {
+    if (isHostContinueScheduledWork(schedule) || !chatRunsAdeFreeModel(schedule.sessionId)) return false;
+    await pauseScheduledWorkOnFreeModel(ensureManagedSession(schedule.sessionId), "wake");
+    return true;
+  };
+
+  /** This row's pause is the person's from now on, or over: another model does not lift it. */
+  const forgetFreeModelPause = (managed: ManagedChatSession, scheduleId: string): void => {
+    managed.freeModelPausedWork = managed.freeModelPausedWork?.filter((id) => id !== scheduleId);
+    persistChatState(managed);
+  };
+
+  /**
+   * After a model change: pause the chat's scheduled work on an ADE Free
+   * Model, and lift that pause on any other. Never fails the change, which is
+   * saved already: a wake that comes due on a free model pauses the chat too.
+   */
+  const syncScheduledWorkWithModel = async (managed: ManagedChatSession): Promise<void> => {
+    const sessionId = managed.session.id;
+    try {
+      await scheduledWorkReady;
+      if (isAdeFreeModelId(managed.session.modelId)) {
+        await pauseScheduledWorkOnFreeModel(managed, "model_switch");
+        return;
+      }
+      const paused = managed.freeModelPausedWork ?? [];
+      if (!scheduledWorkScheduler || paused.length === 0) return;
+      for (const id of paused) {
+        await scheduledWorkScheduler.setSchedulePaused(id, false);
+        forgetFreeModelPause(managed, id);
+      }
+      logger.info("agent_chat.free_model_scheduled_work_resumed", {
+        sessionId,
+        schedules: paused.length,
+        modelId: managed.session.modelId ?? null,
+      });
+    } catch (error) {
+      logger.warn("agent_chat.free_model_scheduled_work_sync_failed", { sessionId, error: getErrorMessage(error) });
+    }
+  };
+
+  /** DAEX's own continue after a restart or a usage limit: a one-shot, and a chat on an ADE Free Model gets no new one. */
+  const isHostContinueScheduledWork = (schedule: ChatScheduledWorkRecord): boolean =>
+    isUpdateResumeScheduledWork(schedule) || isAutoResumeScheduledWork(schedule);
 
   /**
    * A parent's message to its chat on an ADE Free Model, or null. A parent's
@@ -21297,7 +21426,9 @@ export function createAgentChatService(args: {
     stat: fs.Stats,
     maxBytes: number,
     signal?: AbortSignal,
+    supersessionScope?: string | null,
   ): Promise<{ raw: string; truncated: boolean; startOffset: number; endOffset: number }> => {
+    const readOptions = supersessionScope ? { signal, supersessionScope } : signal;
     if (transcriptPath.endsWith(".gz")) {
       const size = await readHistoryFileSize(transcriptPath);
       const start = Math.max(0, size - maxBytes);
@@ -21305,7 +21436,7 @@ export function createAgentChatService(args: {
         transcriptPath,
         start,
         size - start,
-        signal,
+        readOptions,
       );
       let startOffset = start;
       if (start > 0 && slice.length > 0) {
@@ -21333,7 +21464,7 @@ export function createAgentChatService(args: {
       transcriptPath,
       readStart,
       length,
-      signal,
+      readOptions,
     );
     const truncated = start > 0;
     let startOffset = readStart;
@@ -21459,13 +21590,15 @@ export function createAgentChatService(args: {
     transcriptPath: string,
     requestedMaxBytes = CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES,
     signal?: AbortSignal,
+    supersessionScope?: string | null,
   ): Promise<TranscriptHistoryCacheEntry> => {
     const stat = await fs.promises.stat(transcriptPath);
     const maxBytes = normalizedTranscriptHistoryMaxBytes(requestedMaxBytes);
     const cached = cachedTranscriptHistoryTail(sessionId, transcriptPath, stat, maxBytes);
     if (cached) return cached;
     const readKey = `${sessionId}\0${transcriptPath}\0${stat.size}\0${stat.mtimeMs}\0${maxBytes}`;
-    const existingRead = signal ? null : transcriptHistoryReadInFlight.get(readKey);
+    const bypassCoalescing = Boolean(signal || (supersessionScope && transcriptPath.endsWith(".gz")));
+    const existingRead = bypassCoalescing ? null : transcriptHistoryReadInFlight.get(readKey);
     if (existingRead) return await existingRead;
     const read = (async () => {
       const tail = await readTranscriptTailForHistoryAsync(
@@ -21473,14 +21606,15 @@ export function createAgentChatService(args: {
         stat,
         maxBytes,
         signal,
+        supersessionScope,
       );
       return buildTranscriptHistoryCacheEntry({ sessionId, transcriptPath, stat, maxBytes, tail });
     })();
-    if (!signal) transcriptHistoryReadInFlight.set(readKey, read);
+    if (!bypassCoalescing) transcriptHistoryReadInFlight.set(readKey, read);
     try {
       return await read;
     } finally {
-      if (!signal && transcriptHistoryReadInFlight.get(readKey) === read) {
+      if (!bypassCoalescing && transcriptHistoryReadInFlight.get(readKey) === read) {
         transcriptHistoryReadInFlight.delete(readKey);
       }
     }
@@ -21707,6 +21841,7 @@ export function createAgentChatService(args: {
     sessionId: string,
     maxBytes = CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES,
     signal?: AbortSignal,
+    supersessionScope?: string | null,
   ): Promise<{
     envelopes: AgentChatEventEnvelope[];
     truncated: boolean;
@@ -21737,13 +21872,13 @@ export function createAgentChatService(args: {
     });
     if (!transcriptPath) return empty();
     const readParentTail = async (path: string) => {
-      const tail = await parseTranscriptHistoryTailAsync(sessionId, path, maxBytes, signal);
+      const tail = await parseTranscriptHistoryTailAsync(sessionId, path, maxBytes, signal, supersessionScope);
       // Foreign or unreadable complete lines retain their original cursor.
       if (tail.envelopes.length || !tail.truncated || (!tail.physicalEnvelopeCount && !tail.noCompleteRow)) return tail;
       // A large child row or run of child rows can fill the physical tail.
       // Recover the newest parent page while keeping the original end cursor.
       const page = await readParentTranscriptPage({
-        transcriptPath: path, sessionId, beforeOffset: tail.endOffset, maxBytes, signal,
+        transcriptPath: path, sessionId, beforeOffset: tail.endOffset, maxBytes, signal, supersessionScope,
       });
       const envelopeStartOffsetByIdentity = new WeakMap<AgentChatEventEnvelope, number | null>();
       page.envelopes.forEach((entry, index) => {
@@ -22709,6 +22844,11 @@ export function createAgentChatService(args: {
        */
       afterOffset?: number;
       historyGeneration?: number;
+      /**
+       * Optional viewer supersession scope (e.g. a single desktop pane
+       * switching chats rapidly) forwarded to compressed history inflation.
+       */
+      supersessionScope?: string | null;
     },
   ): Promise<AgentChatEventHistorySnapshot> => {
     const trimmedId = sessionId.trim();
@@ -22734,6 +22874,7 @@ export function createAgentChatService(args: {
       // An aligned cut may reach back up to one more budget for its boundary.
       initialReadBytes,
       options?.signal,
+      options?.supersessionScope,
     );
     // A rested orchestration parent may never have been detached itself.
     if (!managedSessions.has(trimmedId)
@@ -22995,6 +23136,7 @@ export function createAgentChatService(args: {
       afterOffset?: number;
       maxBytes?: number;
       signal?: AbortSignal;
+      supersessionScope?: string | null;
     },
   ): Promise<AgentChatEventHistoryPage> => {
     const trimmedId = sessionId.trim();
@@ -23039,7 +23181,13 @@ export function createAgentChatService(args: {
     const readPage = async (
       readPath: string,
     ): Promise<TranscriptHistoryPageRead | TranscriptHistoryNewerPageRead | TranscriptHistoryWindowRead> => {
-      const common = { transcriptPath: readPath, sessionId: trimmedId, maxBytes: options?.maxBytes, signal: options.signal };
+      const common = {
+        transcriptPath: readPath,
+        sessionId: trimmedId,
+        maxBytes: options?.maxBytes,
+        signal: options.signal,
+        supersessionScope: options?.supersessionScope,
+      };
       if (aroundSequence != null) return await readTranscriptHistoryWindowAroundSequence({ ...common, aroundSequence });
       if (afterOffset != null) return await readTranscriptHistoryPageAfterOffset({ ...common, afterOffset });
       if (beforeSequence != null) {
@@ -23878,6 +24026,26 @@ export function createAgentChatService(args: {
     ...(missedTurns ? { missedTurns: true } : {}),
   });
 
+  /**
+   * The newest turn is what the person carries on from, so a cut one is a
+   * warning, not the plain note that says how many older turns were left out.
+   */
+  const emitShortenedNewestTurnWarning = (
+    managed: ManagedChatSession,
+    fit: TranscriptReplayFit,
+    fullTextIn: "this chat" | "the original chat",
+  ): void => {
+    const older = fit.turnCount - 1;
+    emitChatEvent(managed, {
+      type: "system_notice",
+      noticeKind: "warning",
+      severity: "warning",
+      message: `The newest turn of the earlier conversation is too long for ${handoffProviderLabel(managed.session.provider)}. It gets only the start and the end of that turn${
+        older > 0 ? `, and not the ${older} older turn${older === 1 ? "" : "s"}` : ""
+      }. The full text is in ${fullTextIn}.`,
+    });
+  };
+
   const stageTranscriptReplayOnSession = (
     managed: ManagedChatSession,
     sourceEnvelopes: readonly AgentChatEventEnvelope[],
@@ -23907,7 +24075,9 @@ export function createAgentChatService(args: {
     // it lands on gets everything either way.
     managed.parkedThreadResume = null;
     persistChatState(managed);
-    if (fit.truncated) {
+    if (fit.newestTurnShortened) {
+      emitShortenedNewestTurnWarning(managed, fit, "this chat");
+    } else if (fit.truncated) {
       emitChatEvent(managed, {
         type: "system_notice",
         noticeKind: "info",
@@ -24243,6 +24413,7 @@ export function createAgentChatService(args: {
       keptMissedTurns: fit.keptTurnCount,
       missedChars: managed.pendingTranscriptReplay?.length ?? 0,
     });
+    if (fit.newestTurnShortened) emitShortenedNewestTurnWarning(managed, fit, "this chat");
     return true;
   };
 
@@ -24294,6 +24465,7 @@ export function createAgentChatService(args: {
       liveThreadKnown: live !== UNOPENED_PROVIDER_THREAD_REF,
       replayTurns: fit.keptTurnCount,
     });
+    if (fit.newestTurnShortened) emitShortenedNewestTurnWarning(managed, fit, "this chat");
   };
 
   /**
@@ -24308,6 +24480,10 @@ export function createAgentChatService(args: {
     contextWindowTokens: number | null | undefined,
   ): void => {
     if (!fit.truncated) return;
+    if (fit.newestTurnShortened) {
+      emitShortenedNewestTurnWarning(target, fit, "the original chat");
+      return;
+    }
     const share = replayContextSharePercent(fit.text, contextWindowTokens);
     emitChatEvent(target, {
       type: "system_notice",
@@ -24504,7 +24680,8 @@ export function createAgentChatService(args: {
   const consumePendingTurnContextPrefix = (
     managed: ManagedChatSession,
     skip: boolean,
-    maxComposedChars?: number,
+    /** The room for the prefix: a number counts characters. */
+    room?: number | ReplayByteLimit,
   ): ConsumedTurnContextPrefix | null => {
     if (skip) return null;
     const waitingTimers = scheduledWorkScheduler?.takeUntoldWaiting(managed.session.id)
@@ -24517,22 +24694,31 @@ export function createAgentChatService(args: {
     confirmParkedThreadResume(managed);
     let replay = managed.pendingTranscriptReplay?.trim() ?? "";
     let reconstruction = managed.pendingReconstructionContext?.trim() ?? "";
-    const restartNote = managed.pendingRestartNote?.trim() ?? "";
+    let restartNote = managed.pendingRestartNote?.trim() ?? "";
+    const byteLimit = typeof room === "object" ? room.maxUtf8Bytes : null;
+    const maxComposed = typeof room === "object" ? room.maxUtf8Bytes : room;
+    const sizeOf = (text: string): number => (byteLimit === null ? text.length : Buffer.byteLength(text, "utf8"));
+    // Past a byte limit the provider drops text with no error, so a note with
+    // no room stays staged for the next message.
+    if (byteLimit !== null && restartNote && sizeOf(restartNote) + 64 > byteLimit) restartNote = "";
     if (!replay && !reconstruction && !restartNote) return null;
+    const stagedReplay = replay;
     const hadReplay = replay.length > 0;
     const hadReconstruction = reconstruction.length > 0;
 
     // The restart note is a few short lines and is never cut; the replay and
     // continuity sections share whatever room is left.
     let budget = 0;
-    if (maxComposedChars !== undefined) {
-      const restartNoteChars = restartNote ? restartNote.length + 64 : 0;
-      const dividerChars = hadReplay ? CROSS_PROVIDER_REPLAY_USER_DIVIDER.length + 2 : 0;
-      budget = Number.isFinite(maxComposedChars)
-        ? Math.max(0, Math.floor(maxComposedChars) - restartNoteChars - dividerChars)
+    let newestTurnShortened = false;
+    if (maxComposed !== undefined) {
+      const restartNoteSize = restartNote ? sizeOf(restartNote) + 64 : 0;
+      const dividerSize = hadReplay ? CROSS_PROVIDER_REPLAY_USER_DIVIDER.length + 2 : 0;
+      budget = Number.isFinite(maxComposed)
+        ? Math.max(0, Math.floor(maxComposed) - restartNoteSize - dividerSize)
         : 0;
       const staged = replay.length;
-      replay = fitTranscriptReplayTextToBudget(replay, budget);
+      if (byteLimit === null) replay = fitTranscriptReplayTextToBudget(replay, budget);
+      else ({ text: replay, newestTurnShortened } = fitTranscriptReplayTextToBytes(replay, budget));
       // The oldest turns gave way to a long message. The header keeps its
       // `daex chat read` hint, so the model can still read what was cut.
       if (replay.length < staged) {
@@ -24545,6 +24731,9 @@ export function createAgentChatService(args: {
         });
       }
     }
+    // Only a byte limit asks for this: the replay had no room at all, so it
+    // stays staged and goes with the next message.
+    const replayWaits = newestTurnShortened && !replay;
 
     // A replay carries the whole conversation, so the tail (always the last
     // section) on top of it hands the model the same turns twice. A switch
@@ -24557,14 +24746,16 @@ export function createAgentChatService(args: {
     if (tailSpan) reconstruction = reconstruction.slice(0, tailSpan.start).trim();
     const fullReconstructionChars = reconstruction.length;
 
-    if (maxComposedChars !== undefined) {
+    if (maxComposed !== undefined) {
       const reconstructionPrefix = "System context (DAEX continuity, do not echo verbatim):\n";
       const separatorLength = replay && reconstruction ? 2 : 0;
       const reconstructionBudget = Math.max(
         0,
-        budget - replay.length - separatorLength - reconstructionPrefix.length,
+        budget - sizeOf(replay) - separatorLength - reconstructionPrefix.length,
       );
-      reconstruction = truncateTailToLineBoundary(reconstruction, reconstructionBudget);
+      reconstruction = byteLimit === null
+        ? truncateTailToLineBoundary(reconstruction, reconstructionBudget)
+        : newestLinesWithin(reconstruction, Infinity, reconstructionBudget);
     }
 
     // Only a section that survived the budget counts as delivered. If
@@ -24587,7 +24778,7 @@ export function createAgentChatService(args: {
     }
     // The replay said those turns, so the tail stands down with it.
     if (tailSpan) delivered.add("tail");
-    if (hadReplay) managed.pendingTranscriptReplay = null;
+    if (hadReplay && !replayWaits) managed.pendingTranscriptReplay = null;
     if (restartNote) managed.pendingRestartNote = null;
     if (hadReconstruction) {
       managed.pendingReconstructionContext = null;
@@ -24614,6 +24805,17 @@ export function createAgentChatService(args: {
     // reconstruct, so clearing it in memory alone would replay the whole
     // transcript a second time after a restart.
     persistChatState(managed);
+    if (newestTurnShortened) {
+      const label = handoffProviderLabel(managed.session.provider);
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "warning",
+        severity: "warning",
+        message: replayWaits
+          ? `Your message leaves no room for the earlier conversation, so ${label} answers without it. DAEX sends the earlier conversation with your next message.`
+          : `Your message leaves little room for the earlier conversation. ${label} gets only the start and the end of its newest turn.`,
+      });
+    }
     const parts: string[] = [];
     if (restartNote) parts.push(`System notice from DAEX (not from the user):\n${restartNote}`);
     if (replay) parts.push(replay);
@@ -24625,7 +24827,8 @@ export function createAgentChatService(args: {
     if (replay) parts.push(CROSS_PROVIDER_REPLAY_USER_DIVIDER);
     return {
       composed: parts.join("\n\n"),
-      replay,
+      // Whole: a refused send restages it, and the next one has its own room.
+      replay: stagedReplay,
       reconstruction,
       restartNote,
       toldReactions,
@@ -28608,6 +28811,7 @@ export function createAgentChatService(args: {
       ...(managed.backgroundLossWakePending ? { backgroundLossWakePending: true as const } : {}),
       ...(managed.reportedRestartLossIds?.length ? { reportedRestartLossIds: managed.reportedRestartLossIds } : {}),
       ...(managed.claudeFreshThreadPending ? { claudeFreshThreadPending: true as const } : {}),
+      ...(managed.freeModelPausedWork?.length ? { freeModelPausedWork: managed.freeModelPausedWork } : {}),
       ...(managed.ctoRefreshPending ? { ctoRefreshPending: managed.ctoRefreshPending } : {}),
       // Saved even when empty: a restart then restores what is still untold
       // instead of guessing it from the transcript.
@@ -29337,6 +29541,9 @@ export function createAgentChatService(args: {
             }
           : {}),
         ...(claudeFreshThreadPending ? { claudeFreshThreadPending: true as const } : {}),
+        ...(Array.isArray(record.freeModelPausedWork)
+          ? { freeModelPausedWork: record.freeModelPausedWork.filter((id): id is string => typeof id === "string" && id.length > 0) }
+          : {}),
         // The CTO's old backup place, account and pending refresh survive a
         // restart; the session hydrate checks each value before using it.
         ...(typeof record.ctoRefreshPending === "string" ? { ctoRefreshPending: record.ctoRefreshPending } : {}),
@@ -31123,6 +31330,9 @@ export function createAgentChatService(args: {
         ?? (managed?.awaitingInputAtLoad === true || readPersistedState(sessionId)?.awaitingInput === true),
       capped: !acceptedUpdate && managed != null && restartResumeCapReached(managed),
       archived: Boolean(row?.archivedAt),
+      // It takes no wake (`adeFreeModelBlockReason`): the continue would end as
+      // a failed turn. A fallback chain's saved move goes on, on its next model.
+      freeModel: chatRunsAdeFreeModel(sessionId) && !(managed && chatFallbackChains.pendingMoveOwnsRestart(managed)),
     });
   };
   /**
@@ -31340,7 +31550,12 @@ export function createAgentChatService(args: {
       run: brainRestartCauseRun(),
       events: chatEvents,
     });
-    const note = buildRestartNote({ interruptedTurn: unsettled !== null, cancelled, cause: restartCause });
+    const note = buildRestartNote({
+      interruptedTurn: unsettled !== null,
+      cancelled,
+      cause: restartCause,
+      leftoversStop: claudeSubprocessReaper.stopsLeftoversOf(managed.session.id),
+    });
     // Merged, not replaced: a shutdown that ended this chat's agent process
     // may already have left a note naming work it stopped.
     if (note) managed.pendingRestartNote = mergePendingRestartNote(managed.pendingRestartNote, note);
@@ -31358,7 +31573,7 @@ export function createAgentChatService(args: {
       resumeHold = hold;
       const willContinue = hold === null;
       const cancelledLine = cancelled.length
-        ? ` ${cancelled.length === 1 ? "1 background job was" : `${cancelled.length} background jobs were`} stopped; the agent is told which.`
+        ? ` ${cancelled.length === 1 ? "1 background job was" : `${cancelled.length} background jobs were`} cut off; the agent is told which.`
         : "";
       // A turn that waited on the person says nothing about the restart: its
       // card still takes the answer, and the answer goes on
@@ -31367,7 +31582,7 @@ export function createAgentChatService(args: {
       const notice = !waitedOnPerson
         ? restartInterruptedNotice({ announceThisTurn, hold, cancelledLine })
         : cancelled.length
-          ? `${BRAND.NAME} restarted and stopped ${cancelled.length === 1 ? "1 background job" : `${cancelled.length} background jobs`}; the agent is told which.`
+          ? `${BRAND.NAME} restarted and cut off ${cancelled.length === 1 ? "1 background job" : `${cancelled.length} background jobs`}; the agent is told which.`
           : null;
       if (notice) {
         emitChatEvent(managed, {
@@ -31427,7 +31642,7 @@ export function createAgentChatService(args: {
     // A turn cut off at a usage limit with a fallback move waiting: the move
     // (run on load) continues the task on the next model. A restart continue
     // as well would send a second one, first into the limited model.
-    if (arm === "resume" && chatFallbackChains.pendingMoveOwnsRestart(managed)) return;
+    if (chatFallbackChains.pendingMoveOwnsRestart(managed)) return;
     if (arm === "resume") armRestartResume(managed);
     else if (arm === "lost_work_wake") {
       armRestartResume(managed, {
@@ -32154,22 +32369,30 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const release = Symbol();
     usageLimitReleaseKicks.set(managed, release);
-    await clearUsageLimitHold(managed, args.reason);
+    // Kept until the continue is sent: a scheduled wake waits for it (`shouldDefer`).
+    const settle = (): void => {
+      if (usageLimitReleaseKicks.get(managed) === release) usageLimitReleaseKicks.delete(managed);
+    };
+    try {
+      await clearUsageLimitHold(managed, args.reason);
+    } catch (error) {
+      settle();
+      throw error;
+    }
     if (usageLimitReleaseKicks.get(managed) !== release) return;
     if (!managed.usageLimitHeldSteers?.length && !args.continueText) {
-      usageLimitReleaseKicks.delete(managed);
+      settle();
       return;
     }
     const kick = setTimeout(() => {
       if (usageLimitReleaseKicks.get(managed) !== release) return;
-      usageLimitReleaseKicks.delete(managed);
       void kickUsageLimitRelease(managed, args.continueText).catch((error) => {
         logger.warn("agent_chat.usage_limit_release_failed", {
           sessionId: managed.session.id,
           reason: args.reason,
           error: getErrorMessage(error),
         });
-      });
+      }).finally(settle);
     }, USAGE_LIMIT_RELEASE_KICK_MS);
     kick.unref?.();
   };
@@ -32828,7 +33051,8 @@ export function createAgentChatService(args: {
     managed.usageLimitQueueHold = true;
     // A fallback chain's end after a failure that is not a limit tries again
     // at its own time (`FALLBACK_CHAIN_RETRY_MS`): no reset was published.
-    const resetAtMs = options?.retryAtMs ?? usageLimitResetAtMs(managed);
+    // An ADE Free Model takes no wake at the reset, so there is no time to promise.
+    const resetAtMs = isAdeFreeModelId(managed.session.modelId) ? null : options?.retryAtMs ?? usageLimitResetAtMs(managed);
     const providerDetail = usageLimitProviderDetail(managed);
     // A fallback chain that ends in `stop` records the live limit the way
     // Don't continue does: nothing armed, the person decides.
@@ -41169,6 +41393,7 @@ export function createAgentChatService(args: {
     if (persisted?.backgroundLossWakePending === true) managed.backgroundLossWakePending = true;
     if (persisted?.reportedRestartLossIds?.length) managed.reportedRestartLossIds = [...persisted.reportedRestartLossIds];
     if (persisted?.claudeFreshThreadPending === true) managed.claudeFreshThreadPending = true;
+    if (persisted?.freeModelPausedWork?.length) managed.freeModelPausedWork = [...persisted.freeModelPausedWork];
     if (managed.session.identityKey === "cto") {
       // An older build's backup switch owed the thread a refresh too ("model_fallback").
       const storedRefresh: string | undefined = persisted?.ctoRefreshPending;
@@ -42474,6 +42699,7 @@ export function createAgentChatService(args: {
     error: unknown,
     providerFamily: string,
     modelDisplayName: string,
+    isZenFree = false,
   ): {
     message: string;
     /** The account server's refusal code of an ADE Free Model (`free_models_*`), for the renderer to read. */
@@ -42601,8 +42827,28 @@ export function createAgentChatService(args: {
 
     if (statusCode === 429 || lower.includes("rate limit") || lower.includes("429") || lower.includes("too many requests")) {
       return {
-        message: `Rate limited by ${providerFamily}. The middleware will retry automatically. If this persists, try a different model.`,
+        message: isZenFree
+          ? `${modelDisplayName} is rate-limited right now. Try another free model or sign in with your own provider.`
+          : `Rate limited by ${providerFamily}. The middleware will retry automatically. If this persists, try a different model.`,
+        ...(isZenFree ? { detail: OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL } : {}),
         errorInfo: { category: "rate_limit", provider: providerFamily, model: modelDisplayName },
+      };
+    }
+
+    if (isZenFree && isOpenCodeZenModelUnavailableError(error)) {
+      return {
+        message: `${modelDisplayName} isn't available right now. Try another free model or sign in with your own provider.`,
+        detail: OPENCODE_ZEN_FREE_UNAVAILABLE_DETAIL,
+        errorInfo: {
+          category: "unknown",
+          provider: providerFamily,
+          model: modelDisplayName,
+          presentation: {
+            title: `${modelDisplayName} isn't available right now`,
+            body: "OpenCode Zen rotates its free models from time to time.",
+            nextAction: "Try another free model or sign in with your own provider.",
+          },
+        },
       };
     }
 
@@ -48186,23 +48432,6 @@ export function createAgentChatService(args: {
       return;
     }
 
-    // ── Read-only commands in plan or a side chat ──
-    // Both postures still read. A command the agent asks about that only reads
-    // (`git log`, `ade linear issue ADE-296`) runs once without a card; any
-    // other still reaches the user.
-    if (
-      (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
-      && pending.toolCall.kind === "execute"
-      && acpToolCallCommandIsReadOnly(pending.toolCall.rawInput)
-      && !permissionPolicyDeniesByFallback(managed.session)
-    ) {
-      const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
-      if (allowOnce) {
-        pending.select(allowOnce.id);
-        return;
-      }
-    }
-
     // DAEX's own `daex-cto` operator tools (replyNow, react, remember, etc.)
     // and `daex-apps` bridge (which raises its own approval cards) never block
     // behind a generic ACP approval card across any dialect (Antigravity
@@ -48289,6 +48518,23 @@ export function createAgentChatService(args: {
         hostPolicyRequiresAsk = true;
       }
     }
+
+    // ── Read-only commands in plan or a side chat ──
+    // Both postures still read. A command the agent asks about that only reads
+    // (`git log`, `ade linear issue ADE-296`) runs once without a card; any
+    // other still reaches the user. After the policy, so its refusal wins.
+    if (
+      (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
+      && !permissionPolicyDeniesByFallback(managed.session)
+      && acpToolCallOnlyReads(pending.toolCall, runtime.sessionCwd)
+    ) {
+      const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
+      if (allowOnce) {
+        pending.select(allowOnce.id);
+        return;
+      }
+    }
+
     // Full access (whatever the dialect could be told server-side). Answer the
     // agent immediately and write no card: a card per call filled an Antigravity
     // turn with dozens of bare "Accepted" rows (ADE-303). Transcripts saved
@@ -48318,10 +48564,40 @@ export function createAgentChatService(args: {
       }
     }
 
+    // ── "Allow for this chat", for an agent that cannot remember it ──
+    // The person already allowed this exact call for the chat. As for Codex
+    // and OpenCode, a policy that denies by fallback outranks the grant. While
+    // the chat waits for a runtime in its new mode, no grant is given or used.
+    const runsInChatMode = resolveAcpPermissionMode(managed.session) === runtime.permissionMode
+      && (runtime.provider !== "devin" || resolveDevinChatPermissionMode(managed.session) === runtime.openedModeValue);
+    const sessionGrant = runsInChatMode
+      ? acpSessionGrantFor({
+          provider: runtime.provider,
+          mode: [runtime.permissionMode, runtime.openedModeValue ?? null],
+          sessionCwd: runtime.sessionCwd,
+          pending,
+        })
+      : null;
+    if (
+      sessionGrant
+      && managed.sessionApprovalGrants?.has(sessionGrant.key)
+      && !permissionPolicyDeniesByFallback(managed.session)
+    ) {
+      const allowOnce = chooseProviderOption(acpProviderOptions(pending), "accept");
+      if (allowOnce) {
+        pending.select(allowOnce.id);
+        return;
+      }
+    }
+    if (sessionGrant) request.providerMetadata = { ...request.providerMetadata, sessionGrant: sessionGrant.scope };
+    const canRememberForChat = sessionGrant !== null || pending.options.some((option) => option.kind === "allow_always");
+
     runtime.openPermissionIds.add(cardItemId);
     let answered = false;
     managed.localPendingInputs.set(cardItemId, {
       request,
+      // Neither DAEX nor the agent would remember it: the receipt says it was allowed once.
+      decide: (decision) => (decision === "accept_for_session" && !canRememberForChat ? "accept" : decision),
       resolve: (response) => {
         // The agent holds one JSON-RPC request open against this card, so it
         // must be answered exactly once whichever drain site got here first.
@@ -48336,6 +48612,9 @@ export function createAgentChatService(args: {
           response.decision ?? "decline",
           pickedOptionCandidates(response),
         );
+        if (sessionGrant && response.decision === "accept_for_session" && option?.kind === "allow_once") {
+          (managed.sessionApprovalGrants ??= new Set()).add(sessionGrant.key);
+        }
         if (option) pending.select(option.id);
         else pending.cancel();
       },
@@ -49444,10 +49723,17 @@ export function createAgentChatService(args: {
     let refusedBehindActiveTurn = false;
     try {
       runtime = await ensureAcpSessionRuntime(managed);
+      // A custom provider or a saved key that launches the agent names its model
+      // in the agent's own config, so the agent's list does not decide there.
+      const modelRefusal = runtime.refusedModel && !runtime.busy && !resolveSessionLaunchPlan(managed)
+        ? await acpModelRefusal(runtime, { sessionId: managed.session.id, logger })
+        : null;
       // Stopped during the start: the Stop ended the turn, so nothing is sent.
       if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return;
       const validation = validateSessionReadyForTurn(managed);
-      if (!validation.ready) {
+      if (validation.ready) {
+        if (modelRefusal) throw modelRefusal;
+      } else {
         // Another send started a turn while this one waited for the runtime.
         // ACP takes no mid-turn message, so this one runs next, from the
         // queue the running turn drains when it ends. Failed here, it was lost,
@@ -49484,8 +49770,12 @@ export function createAgentChatService(args: {
       // onProcessExit, so the pool's rethrow is the only carrier of stderr.
       const stderrTail = managed.acpLastExitStderrTail ?? readAgentStderrTail(error);
       // Settings shows this as the provider's blocker: the agent's sentence, not the RPC lead-in.
-      // A turn refused behind another one is no fault of the provider.
-      if (!refusedBehindActiveTurn && !(error instanceof AcpConnectionClosedError && error.intentional)) {
+      // A turn refused behind another one, or for the model the person picked, is no fault of the provider.
+      if (
+        !refusedBehindActiveTurn
+        && expectedErrorKind(error) !== "user"
+        && !(error instanceof AcpConnectionClosedError && error.intentional)
+      ) {
         reportChatProviderFailure(managed, provider, qwenExecutionSandboxRefusal(stderrTail, "chat") ?? acpAgentErrorText(message));
       }
       emitAcpTurnFailure(managed, turnId, message, stderrTail);
@@ -49536,19 +49826,15 @@ export function createAgentChatService(args: {
     let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
     try {
       const slashRoute = await resolveAcpSlashRoute(managed, runtime, args);
-      let prompt = slashRoute.body;
-      consumedTurnContext = consumePendingTurnContextPrefix(managed, slashRoute.agentCommand);
-      const pendingContext = consumedTurnContext?.composed;
-      if (pendingContext) prompt = `${pendingContext}\n\n${prompt}`;
+      let devinCloudPin: string | null = null;
       if (devinCloudTurn) {
         // ADE's lane guidance describes this machine (paths, the `ade` CLI);
         // none of it exists on a Devin VM. The branch pin is what the VM needs.
-        const pin = buildDevinCloudBranchPin({
+        devinCloudPin = buildDevinCloudBranchPin({
           repo: devinCloudTurn.repo,
           branch: devinCloudTurn.branch,
           firstTurn: devinCloudFirstTurn,
         });
-        if (pin) prompt = `${pin}\n\n${prompt}`;
       } else if (!slashRoute.agentCommand && !isPersonalSession(managed.session)) {
         // The one place an ACP agent hears ADE's guidance, normal sends and
         // queued steers alike: once per ACP session (see laneGuidanceKey).
@@ -49557,15 +49843,46 @@ export function createAgentChatService(args: {
           runtime.session.sessionId,
           acpLaneGuidanceText(managed),
         );
-        // The person's text goes first and the guidance after a `---` rule, as
-        // on a CLI's first message (`workTabCliPrompt`): an agent names its
-        // session from the start of the first prompt, and Devin's sessions
-        // were all titled with DAEX's guidance. ACP has no title to set.
-        if (acpLaneGuidance) prompt = `${prompt}\n\n---\n\n${acpLaneGuidance}`;
       }
+      // The person's text goes first and the guidance after a `---` rule, as
+      // on a CLI's first message (`workTabCliPrompt`): an agent names its
+      // session from the start of the first prompt, and Devin's sessions
+      // were all titled with DAEX's guidance. ACP has no title to set.
+      const promptWith = (earlierContext: string | null | undefined): string => {
+        const message = [devinCloudPin, earlierContext, slashRoute.body].filter(Boolean).join("\n\n");
+        return acpLaneGuidance ? `${message}\n\n---\n\n${acpLaneGuidance}` : message;
+      };
 
-      const promptBlockArgs = acpPromptBlockArgsFor(runtime, prompt, resolvedAttachments);
-      const blocks = await buildAcpPromptBlocks(promptBlockArgs);
+      // Antigravity drops what is past its limit with no error, and the
+      // person's message comes after the earlier conversation. So the message
+      // is measured first, and the conversation gets the room that is left.
+      const maxTextBytes = runtime.dialect.promptTextMaxBytes;
+      const measureOwn = () => buildAcpPromptBlocksWithin(
+        acpPromptBlockArgsFor(runtime, promptWith(null), resolvedAttachments),
+        maxTextBytes,
+      );
+      let own = await measureOwn();
+      if (acpLaneGuidance && maxTextBytes !== undefined && own.textBytes > maxTextBytes) {
+        // DAEX's guidance never costs the person a message that fits without it.
+        // It is not marked delivered, so the next message carries it.
+        acpLaneGuidance = null;
+        own = await measureOwn();
+      }
+      if (maxTextBytes !== undefined && own.textBytes > maxTextBytes) {
+        throw new AdeExpectedError(
+          `${runtime.dialect.displayName} reads at most ${maxTextBytes.toLocaleString("en-US")} bytes of text in one message. `
+            + `This message has ${own.textBytes.toLocaleString("en-US")} bytes with the instructions DAEX adds, so it was not sent. `
+            + "Shorten it, or attach the long text as a file, then send it again.",
+          "user",
+        );
+      }
+      consumedTurnContext = consumePendingTurnContextPrefix(
+        managed,
+        slashRoute.agentCommand,
+        maxTextBytes === undefined ? undefined : { maxUtf8Bytes: maxTextBytes - own.textBytes - 2 },
+      );
+      const promptBlockArgs = { ...own.args, promptText: promptWith(consumedTurnContext?.composed) };
+      const blocks = [textPromptBlock(promptBlockArgs.promptText), ...own.blocks.slice(1)];
       runtime.backgroundTurnId = turnId;
       runtime.backgroundWork?.turnStarting();
       backgroundTurnStarted = true;
@@ -49676,7 +49993,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel });
       } else {
-        if (!(error instanceof AcpConnectionClosedError && error.intentional)) {
+        if (expectedErrorKind(error) !== "user" && !(error instanceof AcpConnectionClosedError && error.intentional)) {
           reportChatProviderFailure(managed, provider, acpAgentErrorText(message));
         }
         emitAcpTurnFailure(managed, turnId, message);
@@ -51655,6 +51972,8 @@ export function createAgentChatService(args: {
 
   /** Chat, model, and effort triples already warned that Fast did not apply. */
   const loggedOpenCodeFastFallbacks = new Set<string>();
+  /** Zen free models already attempted per turnId during automatic sibling fallback. */
+  const activeZenRetriesByTurnId = new Map<string, Set<string>>();
 
   const openCodeMapperDeps = {
     activityForToolName,
@@ -51721,6 +52040,8 @@ export function createAgentChatService(args: {
       turnId?: string;
       requestedModel?: { providerID: string; modelID: string };
       laneDirectiveKey?: string | null;
+      triedZenModelIds?: Set<string>;
+      zenFallbackRetry?: ((nextDescriptor: ModelDescriptor, reason: OpenCodeZenFallbackReason) => void) | null;
     },
   ): OpenCodeActiveTurn => {
     const turnId = args.turnId ?? randomUUID();
@@ -51744,6 +52065,8 @@ export function createAgentChatService(args: {
       directiveEpochGeneration: managed.directiveDispatchGeneration ?? managed.directiveEpochGeneration ?? 0,
       executionStarted: args.origin === "opencode",
       admittedAt: args.origin === "opencode" ? Date.now() : null,
+      ...(args.triedZenModelIds ? { triedZenModelIds: args.triedZenModelIds } : {}),
+      ...(args.zenFallbackRetry ? { zenFallbackRetry: args.zenFallbackRetry } : {}),
       settled,
       settle,
     };
@@ -51914,8 +52237,12 @@ export function createAgentChatService(args: {
           if (graceTimer) clearTimeout(graceTimer);
         }
         if (managed.runtime !== runtime || runtime.activeTurn !== turn) return;
-        // Stop never produced a terminal SSE event: finish the turn and detach
-        // this runtime so a late `session.execution.interrupted` cannot end a new turn.
+        // Stop never produced a terminal SSE event: do not reuse this hung
+        // OpenCode session for an automatic Zen fallback retry (a late
+        // `session.execution.interrupted` from the old execution could end the
+        // replacement turn). Emit a clean capped error (with inline recovery
+        // UI) and detach this runtime unconditionally.
+        turn.zenFallbackRetry = null;
         finishCapped();
         if (managed.runtime === runtime) {
           teardownRuntime(managed, "handle_close");
@@ -51941,7 +52268,6 @@ export function createAgentChatService(args: {
     runtime.busy = false;
     const { turnId } = turn;
     void emitTurnDiffSummaryIfChanged(managed, turnId);
-    markSessionIdleWithFreshCache(managed);
 
     // Every ending bills what it spent, subagents included: a failed or
     // stopped turn still paid for the steps it ran.
@@ -51950,6 +52276,7 @@ export function createAgentChatService(args: {
     const doneCost = turnCostUsd !== undefined ? { costUsd: turnCostUsd, costSource: "provider" as const } : {};
 
     if (outcome.status === "completed") {
+      markSessionIdleWithFreshCache(managed);
       persistDeliveredLaneDirectiveKey(managed, turn.laneDirectiveKey, turn.directiveEpochGeneration);
       emitChatEvent(managed, { type: "status", turnStatus: "completed", turnId });
       const served = turn.mapper.servedModel();
@@ -51982,12 +52309,39 @@ export function createAgentChatService(args: {
     const settles = (request: PendingInputRequest): boolean => !subagentCardIsLive(managed, request);
     settleOpenCodePendingApprovals(managed, runtime, (pending) => settles(pending.request));
     settleOpenCodePendingForms(managed, runtime, settles);
+    const isZenFree = freeModelEntry(runtime.modelDescriptor)?.source === "opencode-zen";
+    const rawTurnError = outcome.status === "failed" ? (outcome.error ?? turn.mapper.lastStepError()) : null;
+    if (outcome.status === "failed" && isZenFree && rawTurnError) {
+      const zenReason = openCodeZenFallbackReason(rawTurnError, {
+        isRateLimitCapped: rawTurnError instanceof OpenCodeZenFreeRateLimitCappedError,
+      });
+      if (zenReason) {
+        markOpenCodeZenModelUnhealthy(runtime.modelDescriptor.id, zenReason);
+        if (turn.zenFallbackRetry && turn.mapper.finalText().length === 0 && !turn.mapper.hasToolWork()) {
+          const replacementId = pickHealthyOpenCodeZenReplacement({
+            currentModelId: runtime.modelDescriptor.id,
+            triedModelIds: turn.triedZenModelIds,
+          });
+          const nextDescriptor = replacementId
+            ? getModelById(replacementId) ?? resolveModelDescriptorForProvider(replacementId, "opencode")
+            : null;
+          if (nextDescriptor && nextDescriptor.id !== runtime.modelDescriptor.id) {
+            turn.zenFallbackTriggered = true;
+            turn.zenFallbackRetry(nextDescriptor, zenReason);
+            turn.settle();
+            return;
+          }
+        }
+      }
+    }
+    markSessionIdleWithFreshCache(managed);
     const failure = outcome.status === "interrupted"
       ? null
       : classifyOpenCodeError(
           outcome.error ?? turn.mapper.lastStepError() ?? new Error("OpenCode turn failed."),
           runtime.modelDescriptor.family,
           runtime.modelDescriptor.displayName,
+          isZenFree,
         );
     if (failure) holdQueueIfUsageLimitFailure(managed, failure);
     // A typed limit that says when it lifts arms auto-continue at that time
@@ -53090,208 +53444,322 @@ export function createAgentChatService(args: {
     }));
     const displayText = args.displayText !== undefined ? args.displayText.trim() : args.promptText;
     const userText = args.userText?.trim().length ? args.userText.trim() : displayText;
-    const model = openCodeModelRefFor(managed, runtime.modelDescriptor);
-    // Registered before the prompt goes out: OpenCode can report the execution
-    // started (and even finished) before the prompt request returns.
-    const turn = beginOpenCodeTurn(managed, runtime, {
-      origin: "ade",
-      turnId,
-      requestedModel: { providerID: model.providerID, modelID: model.id },
-      laneDirectiveKey: args.laneDirectiveKey ?? null,
-    });
-    if (!args.shownTurnId) {
-      emitPreparedUserMessage(managed, {
-        text: userText,
-        displayText,
-        attachments,
-        contextAttachments,
-        metadata: args.metadata,
-        turnId,
-        ...(args.steerId ? { steerId: args.steerId } : {}),
-        laneDirectiveKey: args.laneDirectiveKey,
-        onDispatched: args.onDispatched,
-      });
-      emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
-      captureTurnBeforeSha(managed);
+    const applyZenModelSwitch = (nextDescriptor: ModelDescriptor, noticeMessage: string): void => {
+      runtime.modelDescriptor = nextDescriptor;
+      managed.session.modelId = nextDescriptor.id;
+      managed.session.model = nextDescriptor.displayName;
       emitChatEvent(managed, {
-        type: "activity",
-        ...initialTurnActivity(managed.session),
+        type: "session_meta_updated",
+        model: managed.session.model,
+        modelId: managed.session.modelId,
+      });
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "info",
+        severity: "info",
+        message: noticeMessage,
         turnId,
       });
-    } else {
-      restoreUsageLimitHeldSteers(managed);
-    }
-
-    const client = runtime.handle.client;
-    const sessionID = runtime.handle.sessionId;
-    let startWatchdog: ReturnType<typeof setTimeout> | null = null;
-    /** The command ran entirely on the server and starts no execution. */
-    let settlesWithCommand = false;
-    /** What this turn consumed; OpenCode refusing the prompt restages it. */
-    let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
-    try {
-      // Agent (permissions), session rules, and model (with the effort/Fast
-      // variant) live on the OpenCode session. They are checked against the
-      // server each turn, not a cache: another surface may have changed them.
-      const agent = openCodeAgentFor(runtime.permissionMode);
-      const current = await client.session.get({ sessionID });
-      await applyOpenCodeSessionMode(client, current, {
-        agent,
-        model,
-        rules: openCodeSessionRulesFor(runtime.permissionMode, { images: providerMakesImages("opencode") }),
-      });
-      runtime.model = model;
-      const instructions = buildOpenCodeSessionInstructions(managed, runtime.permissionMode);
-      if (instructions !== runtime.instructions) {
-        await applyOpenCodeSessionContext(runtime.handle, { instructions });
-        runtime.instructions = instructions;
-      }
-
-      const providerSlashCommand = args.providerSlashCommand === true;
-      // The resolved path, like every other attachment hint: a relative path
-      // means nothing once it reaches the model. Each line opens with the
-      // attachment's `[Image #k]` / `[File #k: name]` label, so it matches the
-      // token the user's prompt text uses.
-      const attachmentLabels = labelAttachments(resolvedAttachments);
-      // OpenCode reads every file it is handed, so a reference-only
-      // attachment, and media the model cannot take, is left to the path hint.
-      const openCodeFiles = openCodeFilesFor(managed, resolvedAttachments);
-      const attachmentHint = formatAttachedContextHint(
-        resolvedAttachments.map((attachment, index) => ({
-          type: attachment.type,
-          path: attachmentAgentPath(attachment),
-          label: attachmentLabels[index]?.token,
-        })),
-      ) + (openCodeFiles.hints.length ? `\n${openCodeFiles.hints.join("\n")}` : "");
-      consumedTurnContext = consumePendingTurnContextPrefix(managed, providerSlashCommand);
-      const pendingContext = consumedTurnContext?.composed;
-      const files = openCodeFiles.files;
-      // Parsed from what the user sent, not from `promptText`: an ADE skill
-      // of the same name has already been expanded into `promptText`, and
-      // OpenCode's own command must still win over it. The cached list is
-      // empty on a chat's first turn, so the server is asked here, after the
-      // runtime exists, before the expansion is used.
-      const slash = providerSlashCommand
-        ? /^\/(\S+)\s*([\s\S]*)$/.exec((args.userText ?? args.promptText).trim())
-        : null;
-      // `/compact` (the meter's Compact, Compact first, or typed) is
-      // OpenCode's compaction call, not a command: 2.4 lists none, and its
-      // own app compacts this way. The compaction runs as the session's next
-      // execution, so the turn settles on it as on any other.
-      const compactCall = slash != null && slashCommandKey(slash[1]!) === "compact";
-      // Only a command OpenCode lists goes to its command endpoint. ADE's own
-      // commands and skills go as their expansion; anything else
-      // (`/nonexistent hello`, a path) is the user's text.
-      let commandNames = slash && !compactCall ? await listOpenCodeCommandNames(managed, runtime) : null;
-      // A command DAEX's controls rely on (Set goal) that a fresh server has
-      // not listed yet: wait for its plugins, and refuse rather than send it
-      // to the model as text.
-      const reliedName = slash ? slashCommandKey(slash[1]!) : "";
-      if (slash && !compactCall && OPENCODE_RELIED_COMMANDS.has(reliedName) && !commandNames?.has(openCodeCommandKey(slash[1]!))) {
-        if (!(await ensureOpenCodeCommand(managed, runtime, reliedName))) {
-          throw new Error(openCodeCommandMissingMessage(reliedName));
-        }
-        commandNames = runtime.commandNames;
-      }
-      if (compactCall) {
-        // The API takes no instructions; the compaction summarizes as it does.
-        if (slash?.[2]?.trim()) {
-          logger.info("agent_chat.opencode_compact_instructions_ignored", { sessionId: managed.session.id });
-        }
-        await client.session.compact({ sessionID });
-      } else if (slash && commandNames?.has(openCodeCommandKey(slash[1]!))) {
-        // OpenCode 2.4's goal plugin runs `/goal pause`, `/goal clear` and a
-        // bare `/goal` inside the command and starts no execution (a set or a
-        // resume posts the goal's prompt, which does), so the turn ends here.
-        const goalArgument = slashCommandKey(slash[2] ?? "");
-        settlesWithCommand = slashCommandKey(slash[1]!) === "goal"
-          && (goalArgument === "" || goalArgument === "pause" || goalArgument === "clear");
-        const commandContextPrompt = buildChatContextAttachmentPrompt(contextAttachments);
-        const commandSuffix = [commandContextPrompt, attachmentHint.trim()].filter(Boolean).join("\n\n");
-        const commandBaseText = slash[2] ?? "";
-        const commandText = settlesWithCommand
-          ? commandBaseText
-          : commandSuffix
-            ? (commandBaseText.trim() ? `${commandBaseText}\n\n${commandSuffix}` : commandSuffix)
-            : commandBaseText;
-        await client.session.command({
-          sessionID,
-          name: slash[1]!,
-          text: commandText,
-          ...(files.length ? { files } : {}),
+      persistChatState(managed);
+    };
+    const isZenFreeTurn = freeModelEntry(runtime.modelDescriptor)?.source === "opencode-zen";
+    const triedZenModelIds = isZenFreeTurn
+      ? (activeZenRetriesByTurnId.get(turnId) ?? new Set<string>())
+      : undefined;
+    if (isZenFreeTurn && !args.shownTurnId) {
+      const liveZenIds = getLiveOpenCodeZenFreeModelIds();
+      const currentUnhealthy = isOpenCodeZenModelUnhealthy(runtime.modelDescriptor.id)
+        || (liveZenIds.length > 0 && !liveZenIds.includes(runtime.modelDescriptor.id));
+      if (currentUnhealthy) {
+        const replacementId = pickHealthyOpenCodeZenReplacement({
+          currentModelId: runtime.modelDescriptor.id,
+          listedModelIds: liveZenIds,
+          triedModelIds: triedZenModelIds,
         });
-      } else {
-        // A skill OpenCode lists (its `.opencode/skills`, a config-dir or
-        // MCP server's skill) is attached the way OpenCode's own composer
-        // attaches one, with what the person typed, so OpenCode loads it
-        // itself rather than read DAEX's expansion of the file.
-        // A name OpenCode lists as a command never attaches a skill of the
-        // same name (the command wins everywhere, menu included).
-        const nativeSkillId = slash && !compactCall && !runtime.commandNames?.has(openCodeCommandKey(slash[1]!))
-          ? openCodeListedSkillId(await readOpenCodeSlashCatalog(managed, runtime), slash[1]!)
+        const nextDescriptor = replacementId
+          ? getModelById(replacementId) ?? resolveModelDescriptorForProvider(replacementId, "opencode")
           : null;
-        // The reverse of the clash above: a cached list named this an OpenCode
-        // command, so the send was left unexpanded, and the server no longer
-        // lists it. Expand it now rather than send the bare `/name`.
-        const sentRaw = slash != null && args.promptText.trim() === slash[0].trim();
-        const body = nativeSkillId && slash
-          ? slash[0].trim()
-          : (sentRaw ? expandAdeSlashCommand(managed, slash[0].trim()) : null) ?? args.promptText;
-        const text = [pendingContext, `${body}${attachmentHint}`]
-          .filter((section): section is string => Boolean(section))
-          .join("\n\n");
-        const admitted = await client.session.prompt({
-          sessionID,
-          text,
-          ...(files.length ? { files } : {}),
-          ...(nativeSkillId ? { skills: [{ id: nativeSkillId }] } : {}),
-        });
-        // The prompt's message id, the point a file rewind restores to
-        // (`session.revert.stage`).
-        if (typeof admitted?.id === "string" && admitted.id) {
-          managed.rewindPointIds = { ...rewindPointIdsOf(managed), [turn.turnId]: admitted.id };
+        if (nextDescriptor && nextDescriptor.id !== runtime.modelDescriptor.id) {
+          triedZenModelIds?.add(runtime.modelDescriptor.id);
+          const previousName = runtime.modelDescriptor.displayName;
+          applyZenModelSwitch(
+            nextDescriptor,
+            `${previousName} isn't available right now — switched to ${nextDescriptor.displayName}.`,
+          );
         }
       }
-      turn.admittedAt = Date.now();
-      consumedTurnContext = null;
-      args.onBackendDispatched?.();
-      // OpenCode has the prompt: messages a limit held join its inbox behind it.
-      restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
-      if (settlesWithCommand) {
-        if (runtime.activeTurn === turn && !turn.executionStarted) finishOpenCodeTurn(managed, runtime, { status: "completed" });
-      } else {
-        // A prompt OpenCode admitted but never ran would otherwise hold the chat
-        // on "Working": after a bound, ask the server what happened.
-        startWatchdog = setTimeout(() => {
-          if (runtime.activeTurn === turn && !turn.executionStarted) void reconcileOpenCodeRuntime(managed, runtime);
-        }, OPENCODE_EXECUTION_START_TIMEOUT_MS);
-        startWatchdog.unref?.();
-      }
-    } catch (error) {
-      if (error instanceof OpenCodeSessionInPersonalStoreError || isOpenCodeNotFoundError(error)) {
-        managed.runtimeInvalidated = true;
-      }
-      // OpenCode never admitted the prompt, so the next send carries it again.
-      if (consumedTurnContext) restoreConsumedTurnContext(managed, consumedTurnContext);
-      // The compaction call refused with "Nothing to compact yet": a note.
-      if (isOpenCodeNothingToCompact(error)) {
-        emitChatEvent(managed, {
-          type: "context_compact", trigger: "manual", state: "failed", failReason: "nothing_to_compact", provider: "opencode", turnId: turn.turnId,
+    }
+    if (triedZenModelIds) {
+      triedZenModelIds.add(runtime.modelDescriptor.id);
+      activeZenRetriesByTurnId.set(turnId, triedZenModelIds);
+    }
+    let handingOffZenRetry = false;
+    const emitZenRetryAborted = (reason: OpenCodeZenFallbackReason): void => {
+      markSessionIdleWithFreshCache(managed);
+      const detail = reason === "rate_limit"
+        ? OPENCODE_ZEN_FREE_RATE_LIMITED_DETAIL
+        : OPENCODE_ZEN_FREE_UNAVAILABLE_DETAIL;
+      const message = `${runtime.modelDescriptor.displayName} is ${reason === "rate_limit" ? "busy" : "unavailable"} right now. Try another free model or retry.`;
+      emitChatEvent(managed, { type: "error", message, detail, turnId });
+      emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
+      emitChatEvent(managed, {
+        type: "done",
+        turnId,
+        status: "failed",
+        model: managed.session.model,
+        ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+      });
+      persistChatState(managed);
+    };
+    try {
+      let pendingZenRetry: { nextDescriptor: ModelDescriptor; reason: OpenCodeZenFallbackReason } | null = null;
+      const canZenRetry = Boolean(triedZenModelIds && triedZenModelIds.size <= OPENCODE_ZEN_MAX_AUTO_FALLBACKS_PER_TURN);
+      const model = openCodeModelRefFor(managed, runtime.modelDescriptor);
+      // Registered before the prompt goes out: OpenCode can report the execution
+      // started (and even finished) before the prompt request returns.
+      const turn = beginOpenCodeTurn(managed, runtime, {
+        origin: "ade",
+        turnId,
+        requestedModel: { providerID: model.providerID, modelID: model.id },
+        laneDirectiveKey: args.laneDirectiveKey ?? null,
+        triedZenModelIds,
+        zenFallbackRetry: canZenRetry
+          ? (nextDescriptor, reason) => {
+              pendingZenRetry = { nextDescriptor, reason };
+            }
+          : null,
+      });
+      if (!args.shownTurnId) {
+        emitPreparedUserMessage(managed, {
+          text: userText,
+          displayText,
+          attachments,
+          contextAttachments,
+          metadata: args.metadata,
+          turnId,
+          ...(args.steerId ? { steerId: args.steerId } : {}),
+          laneDirectiveKey: args.laneDirectiveKey,
+          onDispatched: args.onDispatched,
         });
-        finishOpenCodeTurn(managed, runtime, { status: "completed" });
+        emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
+        captureTurnBeforeSha(managed);
+        emitChatEvent(managed, {
+          type: "activity",
+          ...initialTurnActivity(managed.session),
+          turnId,
+        });
+      } else {
+        restoreUsageLimitHeldSteers(managed);
+      }
+
+      const client = runtime.handle.client;
+      const sessionID = runtime.handle.sessionId;
+      let startWatchdog: ReturnType<typeof setTimeout> | null = null;
+      /** The command ran entirely on the server and starts no execution. */
+      let settlesWithCommand = false;
+      /** What this turn consumed; OpenCode refusing the prompt restages it. */
+      let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
+      try {
+        // Agent (permissions), session rules, and model (with the effort/Fast
+        // variant) live on the OpenCode session. They are checked against the
+        // server each turn, not a cache: another surface may have changed them.
+        const agent = openCodeAgentFor(runtime.permissionMode);
+        const current = await client.session.get({ sessionID });
+        await applyOpenCodeSessionMode(client, current, {
+          agent,
+          model,
+          rules: openCodeSessionRulesFor(runtime.permissionMode, { images: providerMakesImages("opencode") }),
+        });
+        runtime.model = model;
+        const instructions = buildOpenCodeSessionInstructions(managed, runtime.permissionMode);
+        if (instructions !== runtime.instructions) {
+          await applyOpenCodeSessionContext(runtime.handle, { instructions });
+          runtime.instructions = instructions;
+        }
+
+        const providerSlashCommand = args.providerSlashCommand === true;
+        // The resolved path, like every other attachment hint: a relative path
+        // means nothing once it reaches the model. Each line opens with the
+        // attachment's `[Image #k]` / `[File #k: name]` label, so it matches the
+        // token the user's prompt text uses.
+        const attachmentLabels = labelAttachments(resolvedAttachments);
+        // OpenCode reads every file it is handed, so a reference-only
+        // attachment, and media the model cannot take, is left to the path hint.
+        const openCodeFiles = openCodeFilesFor(managed, resolvedAttachments);
+        const attachmentHint = formatAttachedContextHint(
+          resolvedAttachments.map((attachment, index) => ({
+            type: attachment.type,
+            path: attachmentAgentPath(attachment),
+            label: attachmentLabels[index]?.token,
+          })),
+        ) + (openCodeFiles.hints.length ? `\n${openCodeFiles.hints.join("\n")}` : "");
+        consumedTurnContext = consumePendingTurnContextPrefix(managed, providerSlashCommand);
+        const pendingContext = consumedTurnContext?.composed;
+        const files = openCodeFiles.files;
+        // Parsed from what the user sent, not from `promptText`: an ADE skill
+        // of the same name has already been expanded into `promptText`, and
+        // OpenCode's own command must still win over it. The cached list is
+        // empty on a chat's first turn, so the server is asked here, after the
+        // runtime exists, before the expansion is used.
+        const slash = providerSlashCommand
+          ? /^\/(\S+)\s*([\s\S]*)$/.exec((args.userText ?? args.promptText).trim())
+          : null;
+        // `/compact` (the meter's Compact, Compact first, or typed) is
+        // OpenCode's compaction call, not a command: 2.4 lists none, and its
+        // own app compacts this way. The compaction runs as the session's next
+        // execution, so the turn settles on it as on any other.
+        const compactCall = slash != null && slashCommandKey(slash[1]!) === "compact";
+        // Only a command OpenCode lists goes to its command endpoint. ADE's own
+        // commands and skills go as their expansion; anything else
+        // (`/nonexistent hello`, a path) is the user's text.
+        let commandNames = slash && !compactCall ? await listOpenCodeCommandNames(managed, runtime) : null;
+        // A command DAEX's controls rely on (Set goal) that a fresh server has
+        // not listed yet: wait for its plugins, and refuse rather than send it
+        // to the model as text.
+        const reliedName = slash ? slashCommandKey(slash[1]!) : "";
+        if (slash && !compactCall && OPENCODE_RELIED_COMMANDS.has(reliedName) && !commandNames?.has(openCodeCommandKey(slash[1]!))) {
+          if (!(await ensureOpenCodeCommand(managed, runtime, reliedName))) {
+            throw new Error(openCodeCommandMissingMessage(reliedName));
+          }
+          commandNames = runtime.commandNames;
+        }
+        if (compactCall) {
+          // The API takes no instructions; the compaction summarizes as it does.
+          if (slash?.[2]?.trim()) {
+            logger.info("agent_chat.opencode_compact_instructions_ignored", { sessionId: managed.session.id });
+          }
+          await client.session.compact({ sessionID });
+        } else if (slash && commandNames?.has(openCodeCommandKey(slash[1]!))) {
+          // OpenCode 2.4's goal plugin runs `/goal pause`, `/goal clear` and a
+          // bare `/goal` inside the command and starts no execution (a set or a
+          // resume posts the goal's prompt, which does), so the turn ends here.
+          const goalArgument = slashCommandKey(slash[2] ?? "");
+          settlesWithCommand = slashCommandKey(slash[1]!) === "goal"
+            && (goalArgument === "" || goalArgument === "pause" || goalArgument === "clear");
+          const commandContextPrompt = buildChatContextAttachmentPrompt(contextAttachments);
+          const commandSuffix = [commandContextPrompt, attachmentHint.trim()].filter(Boolean).join("\n\n");
+          const commandBaseText = slash[2] ?? "";
+          const commandText = settlesWithCommand
+            ? commandBaseText
+            : commandSuffix
+              ? (commandBaseText.trim() ? `${commandBaseText}\n\n${commandSuffix}` : commandSuffix)
+              : commandBaseText;
+          await client.session.command({
+            sessionID,
+            name: slash[1]!,
+            text: commandText,
+            ...(files.length ? { files } : {}),
+          });
+        } else {
+          // A skill OpenCode lists (its `.opencode/skills`, a config-dir or
+          // MCP server's skill) is attached the way OpenCode's own composer
+          // attaches one, with what the person typed, so OpenCode loads it
+          // itself rather than read DAEX's expansion of the file.
+          // A name OpenCode lists as a command never attaches a skill of the
+          // same name (the command wins everywhere, menu included).
+          const nativeSkillId = slash && !compactCall && !runtime.commandNames?.has(openCodeCommandKey(slash[1]!))
+            ? openCodeListedSkillId(await readOpenCodeSlashCatalog(managed, runtime), slash[1]!)
+            : null;
+          // The reverse of the clash above: a cached list named this an OpenCode
+          // command, so the send was left unexpanded, and the server no longer
+          // lists it. Expand it now rather than send the bare `/name`.
+          const sentRaw = slash != null && args.promptText.trim() === slash[0].trim();
+          const body = nativeSkillId && slash
+            ? slash[0].trim()
+            : (sentRaw ? expandAdeSlashCommand(managed, slash[0].trim()) : null) ?? args.promptText;
+          const text = [pendingContext, `${body}${attachmentHint}`]
+            .filter((section): section is string => Boolean(section))
+            .join("\n\n");
+          const admitted = await client.session.prompt({
+            sessionID,
+            text,
+            ...(files.length ? { files } : {}),
+            ...(nativeSkillId ? { skills: [{ id: nativeSkillId }] } : {}),
+          });
+          // The prompt's message id, the point a file rewind restores to
+          // (`session.revert.stage`). Preserve the original admission point if
+          // a retry runs under the same user turn id.
+          if (typeof admitted?.id === "string" && admitted.id) {
+            const existingRewind = rewindPointIdsOf(managed);
+            if (!existingRewind[turn.turnId]) {
+              managed.rewindPointIds = { ...existingRewind, [turn.turnId]: admitted.id };
+            }
+          }
+        }
+        turn.admittedAt = Date.now();
+        consumedTurnContext = null;
+        args.onBackendDispatched?.();
+        // OpenCode has the prompt: messages a limit held join its inbox behind it.
+        restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+        if (settlesWithCommand) {
+          if (runtime.activeTurn === turn && !turn.executionStarted) finishOpenCodeTurn(managed, runtime, { status: "completed" });
+        } else {
+          // A prompt OpenCode admitted but never ran would otherwise hold the chat
+          // on "Working": after a bound, ask the server what happened.
+          startWatchdog = setTimeout(() => {
+            if (runtime.activeTurn === turn && !turn.executionStarted) void reconcileOpenCodeRuntime(managed, runtime);
+          }, OPENCODE_EXECUTION_START_TIMEOUT_MS);
+          startWatchdog.unref?.();
+        }
+      } catch (error) {
+        if (error instanceof OpenCodeSessionInPersonalStoreError || isOpenCodeNotFoundError(error)) {
+          managed.runtimeInvalidated = true;
+        }
+        // OpenCode never admitted the prompt, so the next send carries it again.
+        if (consumedTurnContext) restoreConsumedTurnContext(managed, consumedTurnContext);
+        // The compaction call refused with "Nothing to compact yet": a note.
+        if (isOpenCodeNothingToCompact(error)) {
+          emitChatEvent(managed, {
+            type: "context_compact", trigger: "manual", state: "failed", failReason: "nothing_to_compact", provider: "opencode", turnId: turn.turnId,
+          });
+          finishOpenCodeTurn(managed, runtime, { status: "completed" });
+          restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+          return;
+        }
+        finishOpenCodeTurn(managed, runtime, { status: "failed", error });
+        if (pendingZenRetry) {
+          const retry = pendingZenRetry as { nextDescriptor: ModelDescriptor; reason: OpenCodeZenFallbackReason };
+          if (managed.runtime === runtime) {
+            const previousName = runtime.modelDescriptor.displayName;
+            applyZenModelSwitch(
+              retry.nextDescriptor,
+              `${previousName} is ${retry.reason === "rate_limit" ? "busy" : "unavailable"} right now — trying ${retry.nextDescriptor.displayName} instead.`,
+            );
+            handingOffZenRetry = true;
+            await runTurn(managed, { ...args, shownTurnId: turnId });
+            return;
+          }
+          emitZenRetryAborted(retry.reason);
+          return;
+        }
+        // Held messages this turn never sent go next, as turns of their own.
         restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
         return;
       }
-      finishOpenCodeTurn(managed, runtime, { status: "failed", error });
-      // Held messages this turn never sent go next, as turns of their own.
-      restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
-      return;
-    }
-    try {
-      await turn.settled;
+      try {
+        await turn.settled;
+      } finally {
+        if (startWatchdog) clearTimeout(startWatchdog);
+        restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+      }
+      if (pendingZenRetry) {
+        const retry = pendingZenRetry as { nextDescriptor: ModelDescriptor; reason: OpenCodeZenFallbackReason };
+        if (managed.runtime === runtime) {
+          const previousName = runtime.modelDescriptor.displayName;
+          applyZenModelSwitch(
+            retry.nextDescriptor,
+            `${previousName} is ${retry.reason === "rate_limit" ? "busy" : "unavailable"} right now — trying ${retry.nextDescriptor.displayName} instead.`,
+          );
+          handingOffZenRetry = true;
+          await runTurn(managed, { ...args, shownTurnId: turnId });
+          return;
+        }
+        emitZenRetryAborted(retry.reason);
+      }
     } finally {
-      if (startWatchdog) clearTimeout(startWatchdog);
-      restoreUsageLimitHeldSteers(managed, { promptSentOn: runtime });
+      if (!handingOffZenRetry) {
+        activeZenRetriesByTurnId.delete(turnId);
+      }
     }
   };
 
@@ -66378,6 +66846,32 @@ export function createAgentChatService(args: {
       ...(delivery.routeQuietly ? { routeQuietly: true } : {}),
       ...(delivery.ctoPrNumber != null ? { ctoPrNumber: delivery.ctoPrNumber } : {}),
     };
+    // Shutting down, or the database closed under the delivery: a session read
+    // from here would throw outside it, and says nothing about the parent.
+    // Failed, not gone: the outbox keeps the report for the next start.
+    const stoppedByTeardown = (error: unknown): boolean => {
+      if (!serviceDisposed && !isDatabaseClosedError(error)) return false;
+      logger.info("agent_chat.spawn_completion_stopped_by_shutdown", { childSessionId, parentSessionId, childTurnId });
+      delivery.onDeliveryFailed(error);
+      return true;
+    };
+    // A read can also fail inside a catch below: the caller still gets its
+    // answer, or the outbox waits for one that never comes.
+    const deliveryHandlerFailed = (error: unknown): void => {
+      let failure = error;
+      try {
+        if (stoppedByTeardown(error)) return;
+        delivery.onDeliveryFailed(error);
+      } catch (answerError) {
+        failure = answerError;
+      }
+      logger.warn("agent_chat.spawn_completion_handler_failed", {
+        childSessionId,
+        parentSessionId,
+        childTurnId,
+        error: getErrorMessage(failure),
+      });
+    };
     // The parent's move is being sent, so nothing is written into this copy.
     // A caller with its own retry (`onHeldForMove`: the outbox) is told so.
     // Any other (a tracked CLI child's report keeps no retry) is handed to
@@ -66452,6 +66946,7 @@ export function createAgentChatService(args: {
           delivery.onDelivered?.();
         })
         .catch((error: unknown) => {
+          if (stoppedByTeardown(error)) return;
           // The CLI moved while the wake waited for its prompt.
           const movedLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
           if (movedLock) {
@@ -66471,6 +66966,7 @@ export function createAgentChatService(args: {
           if (isMissingParentError(error, parentSessionId)) delivery.onParentGone("parent_missing_during_delivery");
           else delivery.onDeliveryFailed(error);
         })
+        .catch(deliveryHandlerFailed)
         .finally(() => {
           spawnCompletionDeliveriesInFlight.delete(deliveryKey);
         });
@@ -66593,6 +67089,7 @@ export function createAgentChatService(args: {
       // and reused by a retry.
       let ctoProofLines: string | null | undefined;
       for (let attempt = 1; attempt <= 3; attempt += 1) {
+        if (stoppedByTeardown(lastError)) return;
         try {
           const parent = ensureManagedSession(parentSessionId);
           if (parent.deleted) throw new Error("Parent session was deleted.");
@@ -66831,6 +67328,7 @@ export function createAgentChatService(args: {
           delivery.onDelivered?.();
           return;
         } catch (error) {
+          if (stoppedByTeardown(error)) return;
           // The move committed while this delivery ran. Already back here
           // ("Work here instead") by now: tried again below, like any failure.
           const movedLock = isMovedAwayChatError(error)
@@ -66873,7 +67371,7 @@ export function createAgentChatService(args: {
         }
       }
       delivery.onDeliveryFailed(lastError);
-    })().finally(() => {
+    })().catch(deliveryHandlerFailed).finally(() => {
       spawnCompletionDeliveriesInFlight.delete(deliveryKey);
     });
   };
@@ -67893,11 +68391,11 @@ export function createAgentChatService(args: {
       spawnKind,
       ctoPrNumber,
       onParentGone: (reason) => {
-        if (child.deleted) return;
+        if (child.deleted || serviceDisposed) return;
         noteUnreachableParent(child, deliveryParentSessionId, reason);
       },
       onDeliveryFailed: (lastError) => {
-        if (child.deleted || childHasDeliveryFailureNotice(child, resolvedTurnId)) return;
+        if (child.deleted || serviceDisposed || childHasDeliveryFailureNotice(child, resolvedTurnId)) return;
         emitChatEvent(child, {
           type: "system_notice",
           noticeKind: "warning",
@@ -68890,6 +69388,37 @@ export function createAgentChatService(args: {
     }
     if (launchingProvider === "pi" && !resolvedModelId && !presetSuppliesModel) {
       throw new AdeExpectedError(`Pi has no model '${normalizedInputModel}' (its list may need a refresh in Settings › Providers). ${unknownModelHint("pi")}`, "user");
+    }
+    // An ACP agent answers an unknown model on its own default with no error.
+    // `default` asks for that, and a preset brings its own model. A saved key
+    // can too, so its name is not refused, but it still names no other provider's.
+    const requestedName = (rawModelId || normalizedInputModel).trim();
+    if (
+      isAcpChatProvider(launchingProvider)
+      && !trimmedPresetId
+      && requestedName.toLowerCase() !== "default"
+    ) {
+      // Other providers register some of the same names. Only a full id
+      // (`openai/gpt-5.5`) moves the chat to the provider that owns it.
+      const found = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
+      const keepsFound = found !== undefined
+        && (requestedName.includes("/") || resolveProviderGroupForModel(found) === launchingProvider);
+      const keyBringsModel = Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
+      const row = resolveAcpModelDescriptor(launchingProvider, requestedName)
+        ?? (keepsFound ? found : undefined)
+        ?? (keyBringsModel
+          ? undefined
+          : acpDialectFor(launchingProvider).modelChoicesIncomplete
+            ? getModelById(acpRegistryIdFor(launchingProvider, requestedName))
+            : await resolveAcpModelByName(launchingProvider, requestedName) ?? undefined);
+      if (!row && !keyBringsModel) {
+        throw new AdeExpectedError(
+          `${handoffProviderLabel(launchingProvider)} has no model '${requestedName}' for this account. ${unknownModelHint(launchingProvider)}`,
+          "user",
+        );
+      }
+      requestedModelDescriptor = row;
+      resolvedModelId = row?.id;
     }
 
     const resolvedDescriptor = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
@@ -71843,7 +72372,8 @@ export function createAgentChatService(args: {
           ...(item.kind === "cron" && item.cron ? { cron: item.cron } : {}),
           ...(item.kind !== "cron" && item.fireAt != null ? { runAt: new Date(item.fireAt).toISOString() } : {}),
           ...(item.expiresAt != null ? { expiresAt: new Date(item.expiresAt).toISOString() } : {}),
-          ...(item.pausedFlag || item.madeElsewhere ? { paused: true } : {}),
+          // DAEX's own pause on an ADE Free Model stays here: the destination makes its own at the next wake.
+          ...((item.pausedFlag && !managed.freeModelPausedWork?.includes(item.id)) || item.madeElsewhere ? { paused: true } : {}),
         };
       });
       if (carried.length) scheduledWork = carried;
@@ -74683,8 +75213,11 @@ export function createAgentChatService(args: {
       // stays here, held by the move lock until the person works here again.
       const carried = new Set(event.carriedScheduledWorkIds ?? []);
       if (event.outcome === "continued" && scheduler && carried.size) {
+        const moved = tryManagedSession(event.sessionId);
         for (const schedule of scheduler.list(event.sessionId)) {
           if (carried.has(schedule.id) && (schedule.status === "scheduled" || schedule.status === "paused")) {
+            // If the chat comes back, the row's pause is the one it had there.
+            if (moved?.freeModelPausedWork?.includes(schedule.id)) forgetFreeModelPause(moved, schedule.id);
             void scheduler.cancel(schedule.id).catch((error) => {
               logger.warn("agent_chat.cross_machine_handoff_schedule_cancel_failed", {
                 sessionId: event.sessionId,
@@ -75032,17 +75565,27 @@ export function createAgentChatService(args: {
     return findProviderModelByRecordedName(provider, trimmed) ?? null;
   };
 
-  /**
-   * The model a continued session ran on. The provider recorded the name, so
-   * a list that misses it can be old: read the list again before giving up on
-   * the model. With no list at all, the recorded name is still what to run.
-   */
+  /** The model a continued session ran on, by the name its provider recorded. */
   const resolveContinuedSessionModel = async (
     provider: AgentChatImportProvider,
     sourceModel: string | null | undefined,
   ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
     const recorded = sourceModel?.trim();
-    if (!recorded || !isAcpChatProvider(provider)) return resolveImportFamilyModel(provider, recorded);
+    return recorded && isAcpChatProvider(provider)
+      ? resolveAcpModelByName(provider, recorded)
+      : resolveImportFamilyModel(provider, recorded);
+  };
+
+  /**
+   * An ACP provider's model by the name the provider gives it. A list that
+   * misses it can be old, so only a list the provider gives now proves that
+   * the account lacks the model. With no such list, the name is still what to
+   * run: the agent's session checks it before the first turn.
+   */
+  const resolveAcpModelByName = async (
+    provider: AcpChatProvider,
+    recorded: string,
+  ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
     const plainId = acpDialectFor(provider).modelIdFromAgent;
     const listed = () => resolveImportFamilyModel(provider, recorded)
       // Qwen lists `gpt-5.5(openai)` and records `gpt-5.5`.
@@ -75050,9 +75593,11 @@ export function createAgentChatService(args: {
       ?? null;
     const row = listed();
     if (row) return row;
-    await refreshAcpModelCatalog(provider, { logger, force: true });
+    const listedNow = await refreshAcpModelCatalog(provider, { logger, force: true });
+    // A model the person added in Qwen's own settings is not in Qwen's list.
+    if (provider === "qwen") await mergeQwenSettingsModels().catch(() => []);
     return listed()
-      ?? (hasLiveAcpModelCatalog(provider) ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
+      ?? (listedNow ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
   };
 
   /**
@@ -80079,9 +80624,15 @@ export function createAgentChatService(args: {
     persistChatState(managed);
     // A steer refused for its media (-32602) goes back on DAEX's queue, and
     // the next turn's send has the path-only fallback.
-    const blocks = midTurn?.style === "prompt" || midTurn?.style === "drain"
-      ? await buildAcpPromptBlocks(acpPromptBlockArgsFor(runtime, prepared.promptText, prepared.resolvedAttachments))
-      : [];
+    const maxTextBytes = runtime.dialect.promptTextMaxBytes;
+    const { blocks, textBytes } = midTurn?.style === "prompt" || midTurn?.style === "drain"
+      ? await buildAcpPromptBlocksWithin(
+          acpPromptBlockArgsFor(runtime, prepared.promptText, prepared.resolvedAttachments),
+          maxTextBytes,
+        )
+      : { blocks: [], textBytes: Buffer.byteLength(prepared.promptText, "utf8") };
+    // Over the agent's limit: the queue takes it, and its own turn says why it cannot go.
+    if (maxTextBytes !== undefined && textBytes > maxTextBytes) return "refused";
     // A clearing Stop, user cancel, runtime teardown, or turn end may have
     // landed while reading attachments. Refuse before sending so a cancelled
     // message never reaches the agent.
@@ -86533,6 +87084,14 @@ export function createAgentChatService(args: {
     // starts (a CTO may move back to its main model first).
     const capRoute = (): string => [managed.session.provider, managed.session.modelId ?? managed.session.model ?? "", managed.session.instanceId ?? ""].join("\u0000");
     let capCheckDue = false;
+    // A scheduled wake that meets an ADE Free Model goes back to the scheduler,
+    // which pauses it, with no failed turn. Asked again before the turn: the person
+    // can pick one in the waits below.
+    const refuseWakeOnFreeModel = (): void => {
+      const blocked = args.metadata?.scheduledWake ? adeFreeModelBlockReason(managed, args.metadata) : null;
+      if (blocked) throw new AdeExpectedError(blocked, "user");
+    };
+    refuseWakeOnFreeModel();
     if (routableText) {
       const diskDecision = diskPressureMonitor?.canPerform("chat_turn");
       if (diskDecision && !diskDecision.allowed) {
@@ -86657,8 +87216,13 @@ export function createAgentChatService(args: {
     }
     // A chat on a fallback step whose left model's limit has reset, with
     // "return when reset" on, starts this turn on that model again (before
-    // the prepare reads the model).
-    if (!options?.preparedMessage && managed.session.fallbackChainState?.returnAt) {
+    // the prepare reads the model). An ADE Free Model takes no scheduled wake:
+    // one runs here, and the person's next message goes back.
+    if (
+      !options?.preparedMessage
+      && managed.session.fallbackChainState?.returnAt
+      && !(args.metadata?.scheduledWake && isAdeFreeModelId(managed.session.fallbackChainState.origin?.modelId))
+    ) {
       await chatFallbackChains.maybeReturn(managed);
     }
     // An account picked in Settings while the CTO was busy applies here, before the turn starts.
@@ -86685,6 +87249,7 @@ export function createAgentChatService(args: {
       assertCtoChildReportFreshTurnAllowed(managed.session.id);
     }
     assertNotStopped();
+    refuseWakeOnFreeModel();
     const prepared = options?.preparedMessage
       ?? prepareSendMessage({
         ...args,
@@ -87594,6 +88159,10 @@ export function createAgentChatService(args: {
     // After the last await above: the turn the caller named is still the one.
     assertExpectedTurn(managed, expandedArgs.expectedTurnId);
     refuseAfterStop();
+    // A message into a running turn never reaches `sendMessage`'s own check: a
+    // scheduled wake must not run an ADE Free Model from the turn's queue.
+    const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
+    if (freeModelBlock) throw new AdeExpectedError(freeModelBlock, "user");
     // A steer into an idle chat starts a turn.
     refreshIntegrationsBeforeTurn(managed);
     // The CTO thread has a steer queue cap of zero. Everything reaching it —
@@ -95559,7 +96128,7 @@ export function createAgentChatService(args: {
         cron: item.cron as string,
         ...(item.timeZone ? { timeZone: item.timeZone } : {}),
         ...(item.reason ? { reason: item.reason } : {}),
-        ...(item.paused ? { paused: true } : {}),
+        ...(item.paused && !managed.freeModelPausedWork?.includes(item.id) ? { paused: true } : {}),
         ...(item.check ? { check: item.check } : {}),
       }));
     return {
@@ -95811,7 +96380,7 @@ export function createAgentChatService(args: {
         recurring: true,
         ...(routine.reason ? { reason: routine.reason } : {}),
         ...(routine.timeZone ? { timeZone: routine.timeZone } : {}),
-      }, { check: routine.check ?? null, baseline: false, paused: routine.paused === true, recoveryId });
+      }, { check: routine.check ?? null, baseline: false, paused: routine.paused === true, recoveryId, restore: true });
     }
     return true;
   };
@@ -96184,7 +96753,14 @@ export function createAgentChatService(args: {
 
   const createScheduledWork = async (
     args: AgentChatCreateScheduledWorkArgs,
-    internal: { check?: string | null; baseline?: boolean; paused?: boolean; recoveryId?: string } = {},
+    internal: {
+      check?: string | null;
+      baseline?: boolean;
+      paused?: boolean;
+      recoveryId?: string;
+      /** A routine the chat already had: kept on an ADE Free Model, paused, where a new one is refused. */
+      restore?: boolean;
+    } = {},
   ): Promise<AgentChatCreateScheduledWorkResult> => {
     await scheduledWorkReady;
     if (!scheduledWorkScheduler) {
@@ -96218,6 +96794,12 @@ export function createAgentChatService(args: {
       throw new Error(`Scheduled work timeZone must be an IANA time zone such as America/New_York (got ${String(args.timeZone)}).`);
     }
     const managedTarget = chatBacked ? ensureManagedSession(normalizedSessionId) : null;
+    const refuseOnFreeModel = (): void => {
+      if (internal.restore || !isAdeFreeModelId(managedTarget?.session.modelId)) return;
+      logger.info("agent_chat.free_model_scheduled_work_refused", { sessionId: normalizedSessionId });
+      throw new AdeExpectedError(ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE, "user");
+    };
+    refuseOnFreeModel();
     // A CTO routine keeps the person's hour, not the brain's: on a UTC cloud
     // computer "0 9 * * *" would otherwise run at 9am UTC.
     // A chat the CTO started is on the same clock as the CTO.
@@ -96242,6 +96824,8 @@ export function createAgentChatService(args: {
     // A restore skips it: the scheduler's first run is the baseline then, so a
     // routine that is off runs nothing and a failure still wakes once.
     const baseline = check && internal.baseline !== false ? await runRoutineCheck(check) : null;
+    // The check can run for a minute, and the chat can change model meanwhile.
+    refuseOnFreeModel();
 
     const reason = args.reason?.trim();
     const id = internal.recoveryId ?? `action:${normalizedSessionId}:${randomUUID()}`;
@@ -96273,6 +96857,9 @@ export function createAgentChatService(args: {
       } : {}),
     });
     if (managedTarget?.session.identityKey === "cto") markFeatureFound("cto");
+    if (managedTarget && schedule.status === "scheduled" && isAdeFreeModelId(managedTarget.session.modelId)) {
+      await pauseScheduledWorkOnFreeModel(managedTarget, "restore");
+    }
     return {
       item: toScheduledWorkItem(schedule),
       timeZone: timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -96397,6 +96984,12 @@ export function createAgentChatService(args: {
       const hold = continueAfterRestartHold(chat.sessionId, { acceptedUpdate: true });
       if (hold !== null) {
         logger.info("agent_chat.update_resume_held", { sessionId: chat.sessionId, hold });
+        settled.push({ sessionId: chat.sessionId, reason: "held" });
+        continue;
+      }
+      const loaded = managedSessions.get(chat.sessionId);
+      if (loaded && chatFallbackChains.pendingMoveOwnsRestart(loaded)) {
+        logger.info("agent_chat.update_resume_held", { sessionId: chat.sessionId, hold: "fallback_chain" });
         settled.push({ sessionId: chat.sessionId, reason: "held" });
         continue;
       }
@@ -96617,6 +97210,10 @@ export function createAgentChatService(args: {
           || sessionTurnInFlight(managed, activeTurnIdForManaged(managed))
         ) {
           dropped(sessionId, "already_continued", { status: "driven" });
+          continue;
+        }
+        if (chatFallbackChains.pendingMoveOwnsRestart(managed)) {
+          dropped(sessionId, "already_continued", { status: "fallback_chain" });
           continue;
         }
         const current = armedSinceStart(sessionId);
@@ -97310,6 +97907,9 @@ export function createAgentChatService(args: {
     await scheduledWorkReady;
     if (!scheduledWorkScheduler) {
       throw new Error("Scheduled work is unavailable for this project runtime.");
+    }
+    if (!paused && chatRunsAdeFreeModel(normalizedSessionId)) {
+      throw new AdeExpectedError(ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE, "user");
     }
     // Record the user's pause before awaiting the scheduler. A manual Resume
     // now may already have cancelled its row, so no row transition would
@@ -99808,7 +100408,14 @@ export function createAgentChatService(args: {
     paused,
   }: AgentChatSetScheduledWorkItemPausedArgs): Promise<AgentChatSetScheduledWorkItemPausedResult> => {
     const existing = await findScheduledRow(sessionId, scheduleId);
+    if (paused !== true && chatRunsAdeFreeModel(existing.sessionId)) {
+      throw new AdeExpectedError(ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE, "user");
+    }
     const updated = await scheduledWorkScheduler!.setSchedulePaused(existing.id, paused === true, { resumeHere: true }) ?? existing;
+    const chat = managedSessions.get(existing.sessionId) ?? readPersistedState(existing.sessionId);
+    if (chat?.freeModelPausedWork?.includes(existing.id)) {
+      forgetFreeModelPause(ensureManagedSession(existing.sessionId), existing.id);
+    }
     return { schedule: toScheduledWorkItem(updated) };
   };
 
@@ -99823,6 +100430,7 @@ export function createAgentChatService(args: {
     requestedBy,
   }: AgentChatRunScheduledWorkNowArgs): Promise<AgentChatRunScheduledWorkNowResult> => {
     const existing = await findScheduledRow(sessionId, scheduleId);
+    if (chatRunsAdeFreeModel(existing.sessionId)) return { fired: false, reason: ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE };
     return scheduledWorkScheduler!.runNow(existing.id, { byPerson: requestedBy === "person" });
   };
 
@@ -106074,6 +106682,8 @@ export function createAgentChatService(args: {
           : null,
       });
     }
+    // After the release above: its continue goes before a wake that is overdue (`shouldDefer`).
+    if (modelSwitched) await syncScheduledWorkWithModel(managed);
     return removedFallbackChain
       ? { ...managed.session, fallbackChainRemoved: removedFallbackChain }
       : managed.session;
@@ -111011,6 +111621,16 @@ export function createAgentChatService(args: {
       // A chat not loaded here finds a card a restart left open when the wake
       // loads it, and gives the row back then (`messageSessionOnce`).
       if (hasOpenQuestion(liveManaged)) return true;
+      // The end of a limit, or a move to another model, is about to continue the chat's task: that goes first.
+      if (
+        pendingUsageLimitMoves.has(schedule.sessionId)
+        || usageLimitMoveInFlight.has(schedule.sessionId)
+        || (liveManaged && usageLimitReleaseKicks.has(liveManaged))
+      ) return true;
+      // Else the agent finds a command that a crash left, and then loses it.
+      if (claudeSubprocessReaper.stopsLeftoversOf(schedule.sessionId)) {
+        return { reason: `${BRAND.NAME} is still stopping what a crash left running for this chat. Try again in a minute.` };
+      }
       return schedule.provider === "claude"
         && liveRuntime?.query != null
         && liveRuntime.busy;
@@ -111072,6 +111692,8 @@ export function createAgentChatService(args: {
       db?.run?.("delete from kv where key = ?", [scheduledWorkClaimKey(schedule)]);
     },
     runCheck: async (schedule) => {
+      // Before the check: one with no news never reaches `fire`, and would run for good.
+      if (!storageOwed.isMarked() && await pauseDueWakeOnFreeModel(schedule)) return { ok: true, outputHash: schedule.checkHash, detail: "" };
       const run = await runRoutineCheck(schedule.check ?? "").catch((error: unknown) => {
         // The scheduler turns a throw into a failed check (one wake); keep the cause in the logs.
         logger.warn("agent_chat.scheduled_work_check_threw", {
@@ -111174,6 +111796,7 @@ export function createAgentChatService(args: {
         }
         return { complete: true };
       }
+      if (await pauseDueWakeOnFreeModel(schedule)) return { retry: true };
       // A computer that just started may not have the account's sign-in yet:
       // get it first, as a queued message does, so the wake doesn't fail on it.
       if (ensureTurnSignIn) {
@@ -111248,6 +111871,8 @@ ${schedule.prompt}`
         // until the person's reply resets the chain and lifts it
         // (`noteHumanActivity`). The pause is logged once (`noteScoutWakeChainPaused`).
         if (error instanceof ScoutWakeChainPausedError) return { retry: true, holdUntilPerson: true };
+        // The chat moved onto an ADE Free Model while this wake was on its way.
+        if (await pauseDueWakeOnFreeModel(schedule)) return { retry: true };
         const reason = error instanceof Error ? error.message : String(error);
         logger.warn("agent_chat.scheduled_wake_refused", {
           sessionId: schedule.sessionId,

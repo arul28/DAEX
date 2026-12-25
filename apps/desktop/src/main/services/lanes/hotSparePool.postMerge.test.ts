@@ -1,0 +1,643 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { foldsCase } from "../../../shared/pathCase";
+import { createTestDirectoryLink } from "../../../test/symlinks";
+import { retryWindowsSyncLock } from "../shared/layers/layerFileIo";
+import { createLaneHotSparePool, renameWithWindowsRetry, type SpareDepRoot } from "./hotSparePool";
+import { STALE_CLAIM_LOCK_MS } from "./hotSpareFs";
+import { createLaneEnvironmentService } from "./laneEnvironmentService";
+
+const LANE_ID = "00000001-1111-4111-8111-111111111111";
+const COMMAND = ["npm", "ci", "--offline", "--no-audit", "--no-fund"];
+const WEB = "apps/web/node_modules";
+const DOCS = "docs/node_modules";
+const tempDirs: string[] = [];
+
+function tempDir(): string {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-spare-record-")));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function write(root: string, rel: string, content: unknown): void {
+  const file = path.join(root, ...rel.split("/"));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content));
+}
+
+/** Puts a link to the same folder in `elsewhere` in the place of the pool's folder `dir`. */
+function redirect(poolRoot: string, dir: string, elsewhere: string): void {
+  fs.renameSync(path.join(poolRoot, dir), path.join(poolRoot, `old-${dir}`));
+  createTestDirectoryLink(path.join(elsewhere, dir), path.join(poolRoot, dir));
+}
+
+/** Runs `work` ten minutes from now. The files are old then: their `ctime` can't be set, so `utimes` doesn't make them old. */
+async function tenMinutesLater(work: () => Promise<unknown>): Promise<void> {
+  const now = Date.now;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + STALE_CLAIM_LOCK_MS * 2);
+  try {
+    await work();
+  } finally {
+    clock.mockRestore();
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  for (const dir of tempDirs.splice(0)) retryWindowsSyncLock(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+});
+
+/** A lane from a spare with npm's packages in the root folder and in `apps/web`. The spare has none for `docs`. */
+async function claimedLane() {
+  const root = tempDir();
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=DAEX Test", "-c", "user.email=test@daex.dev", ...args], { cwd: root, stdio: "pipe" });
+  git("init", "-b", "main");
+  write(root, ".gitignore", ".ade/\nnode_modules/\n");
+  const a = { version: "1.0.0", resolved: "https://r.test/a.tgz", integrity: "sha512-a" };
+  for (const dir of ["", "apps/web/", "docs/"]) {
+    write(root, `${dir}package.json`, { dependencies: { a: "*" } });
+    write(root, `${dir}package-lock.json`, { lockfileVersion: 3, packages: { "": { dependencies: { a: "*" } }, "node_modules/a": a } });
+    write(root, `${dir}node_modules/a/index.js`, "a");
+    // Last, as npm does.
+    write(root, `${dir}node_modules/.package-lock.json`, { lockfileVersion: 3, packages: { "node_modules/a": a } });
+  }
+  git("add", "-A");
+  git("commit", "-m", "first");
+  // `npm run test` sets some of these, and with them the install always runs.
+  for (const key of Object.keys(process.env)) if (/^npm_config_/i.test(key)) vi.stubEnv(key, "");
+  vi.stubEnv("HOME", tempDir());
+
+  const events: string[] = [];
+  const log = (event: string) => { events.push(event); };
+  const logger = { debug: log, info: log, warn: log, error: log } as never;
+  const worktreesDir = path.join(root, ".ade", "worktrees");
+  const hooks = { freeDisk: async (): Promise<number | null> => null };
+  const poolFor = (lanes?: string[] | (() => string[])) => createLaneHotSparePool({
+    projectRoot: root, worktreesDir, defaultBaseRef: "main", logger, getFreeDiskBytesFn: () => hooks.freeDisk(), defaultRacyWaitMs: 0,
+    ...(lanes ? { listActiveLaneIds: () => new Set(typeof lanes === "function" ? lanes() : lanes) } : {}),
+  });
+  const pool = poolFor();
+  const install = (dir: string): SpareDepRoot => ({ path: dir, npmInstall: { ignoreScripts: false } });
+  expect(await pool.warmSpare({ depRootsToClone: [install("node_modules"), install(WEB)] })).toMatchObject({ warmed: true, depRoots: [WEB, "node_modules"] });
+  // The spare is an old one.
+  const spareManifests = path.join(pool.poolRoot, "manifests");
+  for (const name of fs.readdirSync(spareManifests)) fs.utimesSync(path.join(spareManifests, name), new Date(0), new Date(0));
+  const lane = { id: LANE_ID, name: "lane", branchRef: "daex/lane", worktreePath: path.join(worktreesDir, "lane") };
+  expect(await pool.claimSpare({ laneId: lane.id, branchRef: lane.branchRef, startPoint: "main", targetWorktreePath: lane.worktreePath, branchPreexisted: false })).toMatchObject({ hit: true });
+  const service = createLaneEnvironmentService({ projectRoot: root, adeDir: path.join(root, ".ade"), logger, broadcastEvent: () => {}, hotSparePool: pool });
+  const record = () => pool.getLaneProvenance(LANE_ID);
+  const recycle = async (fallbackRemove: (trashPath: string) => void = () => {}) => {
+    const trashPath = path.join(worktreesDir, ".lane.ade-deleting-12345678");
+    // Git may still refresh the lane's index in the background.
+    await renameWithWindowsRetry(lane.worktreePath, trashPath);
+    fs.rmSync(path.join(root, ".git", "worktrees", "lane"), { recursive: true });
+    return pool.recycleOrRemoveTrash({ laneId: LANE_ID, trashPath, fallbackRemove, racyWaitMs: 0 });
+  };
+  return { root, hooks, pool, poolFor, lane: lane.worktreePath, service, laneInfo: lane as never, events, record, recycle, manifestsDir: path.join(pool.poolRoot, "lane-manifests") };
+}
+
+describe("the record of a lane whose setup copies packages itself", () => {
+  it("still tells the spare's unused copies from packages someone changed", async () => {
+    const { root, pool, lane, record, recycle } = await claimedLane();
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    // The lane is no longer new, so only the manifest says which copies nobody changed.
+    pool.endFreshHandoff(LANE_ID);
+    fs.writeFileSync(path.join(lane, "node_modules", "a", "index.js"), "mine");
+    // At the same time: neither may lose what the other one writes.
+    await Promise.all([pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]), pool.dropUnusedInstallCopies(LANE_ID, lane)]);
+    expect(fs.existsSync(path.join(lane, ...WEB.split("/")))).toBe(false);
+    expect(fs.readFileSync(path.join(lane, "node_modules", "a", "index.js"), "utf8")).toBe("mine");
+    expect(record()).toMatchObject({ depRoots: [DOCS], verifiedInstalls: [], unusedInstalls: [] });
+    // The copies that are gone don't keep the lane from becoming a spare.
+    expect(await recycle()).toMatchObject({ recycled: true, depRoots: [DOCS] });
+  });
+
+  it("still lets the spare's packages stand in for npm ci, in this lane and in the next", async () => {
+    const { pool, service, laneInfo, events, record, recycle } = await claimedLane();
+    const setUp = async () => {
+      events.length = 0;
+      const progress = await service.initLaneEnvironment(laneInfo, {
+        dependencies: [{ command: COMMAND }, { command: COMMAND, cwd: "apps/web" }],
+        copyPaths: [{ source: DOCS }],
+      }, {});
+      return { status: progress.overallStatus, reused: events.filter((event) => event === "lane_env_init.dependency_reused_from_spare").length };
+    };
+    expect(await setUp()).toEqual({ status: "completed", reused: 2 });
+    await vi.waitFor(() => expect(record()?.depRoots).toEqual([WEB, DOCS, "node_modules"]), { timeout: 10_000 });
+    expect(record()?.verifiedInstalls?.map((entry) => entry.path).sort()).toEqual([WEB, "node_modules"]);
+    pool.endFreshHandoff(LANE_ID);
+    expect(await setUp()).toEqual({ status: "completed", reused: 2 });
+    expect(await recycle()).toMatchObject({ recycled: true, depRoots: [WEB, DOCS, "node_modules"] });
+  });
+
+  it("never says that packages are for a lockfile that came after them", async () => {
+    const { root, pool, lane, record } = await claimedLane();
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    write(lane, "apps/web/package-lock.json", { lockfileVersion: 3, packages: {} });
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(record()?.depRoots).toEqual([DOCS, "node_modules"]);
+    expect(record()?.verifiedInstalls?.map((entry) => entry.path)).toEqual(["node_modules"]);
+    // It is still a copy to take away before an install.
+    pool.endFreshHandoff(LANE_ID);
+    await pool.dropUnusedInstallCopies(LANE_ID, lane, WEB);
+    expect(fs.existsSync(path.join(lane, ...WEB.split("/")))).toBe(false);
+  });
+
+  it("names the manifest it was written with, also when saving the record fails", async () => {
+    const { root, pool, lane, record, recycle, manifestsDir } = await claimedLane();
+    const npmInstall = { ignoreScripts: false };
+    const manifests = () => fs.readdirSync(manifestsDir).filter((name) => name.endsWith(".dep-manifest.json"));
+    pool.endFreshHandoff(LANE_ID);
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    write(lane, `${WEB}/a/index.js`, "not from npm");
+    const before = record()!;
+    const manifest = fs.readFileSync(path.join(manifestsDir, before.depManifestFile!), "utf8");
+    const openSync = fs.openSync;
+    const failing = vi.spyOn(fs, "openSync").mockImplementation((file, ...rest) => {
+      if (String(file).includes(`${LANE_ID}.meta.json`)) throw new Error("disk full");
+      return openSync(file, ...rest);
+    });
+    await expect(pool.recordLaneDepManifest(LANE_ID, lane, [WEB])).rejects.toThrow("disk full");
+    failing.mockRestore();
+    expect(record()).toEqual(before);
+    expect(fs.readFileSync(path.join(manifestsDir, before.depManifestFile!), "utf8")).toBe(manifest);
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([before.depManifestFile!, `${LANE_ID}.meta.json`].sort());
+    // The next one doesn't take the new packages for npm's either.
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall })).toBe(false);
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, "node_modules", { npmInstall })).toBe(true);
+    expect(manifests()).toEqual([record()!.depManifestFile]);
+    // The deleted lane leaves nothing, but another lane's manifest stays.
+    const other = "00000002-1111-4111-8111-111111111111.0a1b2c3d.dep-manifest.json";
+    for (const name of [`${LANE_ID}.0a1b2c3d.dep-manifest.json`, `${LANE_ID}.0a1b2c3d.dep-manifest.json.writing`, `${LANE_ID}.dep-manifest.json`, other]) write(manifestsDir, name, "{}");
+    await recycle();
+    expect(fs.readdirSync(manifestsDir)).toEqual([other]);
+  });
+
+  it("keeps the manifest that another process gave it right after", async () => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    pool.endFreshHandoff(LANE_ID);
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    const [first, theirs] = [record()!.depManifestFile!, `${LANE_ID}.0b0b0b0b.dep-manifest.json`];
+    const renameSync = fs.renameSync;
+    let isPublished = false;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      renameSync(from, to);
+      if (isPublished || !String(to).endsWith(".meta.json")) return;
+      isPublished = true;
+      const ours = record()!;
+      fs.copyFileSync(path.join(manifestsDir, ours.depManifestFile!), path.join(manifestsDir, theirs));
+      write(manifestsDir, `${LANE_ID}.meta.json`, { ...ours, depManifestFile: theirs });
+    });
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(record()?.depManifestFile).toBe(theirs);
+    expect(fs.readdirSync(manifestsDir)).toContain(theirs);
+    expect(fs.readdirSync(manifestsDir)).not.toContain(first);
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall: { ignoreScripts: false } })).toBe(true);
+  });
+
+  it("doesn't keep a deleted lane's folder when a program holds one of its files", async () => {
+    const { pool, recycle, events, manifestsDir } = await claimedLane();
+    const held = `${LANE_ID}.0a0a0a0a.dep-manifest.json`;
+    write(manifestsDir, held, "{}");
+    const rmSync = fs.rmSync;
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (String(target).endsWith(held)) throw Object.assign(new Error("EPERM: in use"), { code: "EPERM" });
+      rmSync(target, options);
+    });
+    pool.stop();
+    const fallbackRemove = vi.fn();
+    expect(await recycle(fallbackRemove)).toEqual({ recycled: false, reason: "stopped" });
+    expect(fallbackRemove).toHaveBeenCalledTimes(1);
+    expect(fs.readdirSync(manifestsDir)).toEqual([held]);
+    expect(events).toContain("lane.hot_spare.lane_file_cleanup_failed");
+  });
+
+  it("loses only old manifests that it doesn't name, and none while it can't be read", async () => {
+    const { poolFor, record, manifestsDir } = await claimedLane();
+    const good = record()!;
+    const live = good.depManifestFile!;
+    const [old, fresh, meta] = [`${LANE_ID}.0a0a0a0a.dep-manifest.json`, `${LANE_ID}.0b0b0b0b.dep-manifest.json`, `${LANE_ID}.meta.json`];
+    for (const name of [old, fresh]) write(manifestsDir, name, "{}");
+    const longAgo = new Date(Date.now() - STALE_CLAIM_LOCK_MS * 2);
+    for (const name of [live, old]) fs.utimesSync(path.join(manifestsDir, name), longAgo, longAgo);
+    const maintained = async () => {
+      await poolFor([LANE_ID]).recoverAndMaintain();
+      return fs.readdirSync(manifestsDir).sort();
+    };
+    write(manifestsDir, meta, "{");
+    expect(await maintained()).toEqual([live, old, fresh, meta].sort());
+    write(manifestsDir, meta, good);
+    expect(await maintained()).toEqual([live, fresh, meta].sort());
+  });
+
+  it("gets a new manifest from a process that was paused for long, while maintenance runs", async () => {
+    const { pool, poolFor, lane, record, manifestsDir } = await claimedLane();
+    pool.endFreshHandoff(LANE_ID);
+    const before = record()!;
+    const next = `${LANE_ID}.0a0a0a0a.dep-manifest.json`;
+    const [marker, meta] = [`${next}.writing`, `${LANE_ID}.meta.json`];
+    const longAgo = new Date(Date.now() - STALE_CLAIM_LOCK_MS * 2);
+    // It always runs, and belongs to the system.
+    write(manifestsDir, marker, { pid: process.platform === "win32" ? 4 : 1 });
+    fs.copyFileSync(path.join(manifestsDir, before.depManifestFile!), path.join(manifestsDir, next));
+    for (const name of [next, marker]) fs.utimesSync(path.join(manifestsDir, name), longAgo, longAgo);
+    await poolFor([LANE_ID]).recoverAndMaintain();
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([before.depManifestFile!, next, marker, meta].sort());
+    // It goes on just when the next maintenance looks for its marker.
+    const readFileSync = fs.readFileSync;
+    let isDone = false;
+    vi.spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof readFileSync>) => {
+      if (!isDone && String(args[0]).endsWith(marker)) {
+        isDone = true;
+        write(manifestsDir, meta, { ...before, depManifestFile: next });
+        for (const name of [marker, before.depManifestFile!]) fs.rmSync(path.join(manifestsDir, name));
+      }
+      return readFileSync(...args);
+    }) as never);
+    await poolFor([LANE_ID]).recoverAndMaintain();
+    expect(isDone).toBe(true);
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([next, meta].sort());
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall: { ignoreScripts: false } })).toBe(true);
+    await pool.dropUnusedInstallCopies(LANE_ID, lane);
+    expect(fs.existsSync(path.join(lane, "node_modules"))).toBe(false);
+  });
+
+  it("has a marker beside its new manifest until it names that one", async () => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    const renameSync = fs.renameSync;
+    const steps: string[] = [];
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const isMarked = fs.readdirSync(manifestsDir).some((name) => name.endsWith(".writing"));
+      if (String(to).startsWith(manifestsDir)) steps.push(`${isMarked ? "marked" : "unmarked"} ${path.extname(String(to).replace(/\.json$/, ""))}`);
+      renameSync(from, to);
+    });
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(steps).toEqual(["unmarked .writing", "marked .dep-manifest", "marked .meta"]);
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([record()!.depManifestFile!, `${LANE_ID}.meta.json`].sort());
+  });
+
+  it("loses what a crashed process left, and a deleted lane its saved index", async () => {
+    const { pool, poolFor, record, manifestsDir } = await claimedLane();
+    const left = `${LANE_ID}.0a0a0a0a.dep-manifest.json`;
+    write(manifestsDir, left, "{}");
+    write(manifestsDir, `${left}.writing`, { pid: 99_999_999 });
+    const longAgo = new Date(Date.now() - STALE_CLAIM_LOCK_MS * 2);
+    fs.utimesSync(path.join(manifestsDir, left), longAgo, longAgo);
+    const indexDir = path.join(pool.poolRoot, "recycle-index");
+    for (const id of [LANE_ID, "deleted"]) write(indexDir, `${id}.index`, "index");
+    const temp = `.${LANE_ID}.meta.json.tmp-1-0a0a`;
+    const tempDirsOfPool = [manifestsDir, pool.slotsDir, path.join(pool.poolRoot, "manifests")];
+    for (const dir of tempDirsOfPool) {
+      write(dir, temp, "{");
+      fs.utimesSync(path.join(dir, temp), new Date(0), new Date(0));
+    }
+    write(manifestsDir, "deleted.0a0a0a0a.dep-manifest.json.writing", { pid: process.pid });
+    await tenMinutesLater(() => poolFor([LANE_ID]).recoverAndMaintain());
+    expect(tempDirsOfPool.filter((dir) => fs.existsSync(path.join(dir, temp)))).toEqual([]);
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([record()!.depManifestFile!, `${LANE_ID}.meta.json`].sort());
+    expect(fs.readdirSync(indexDir)).toEqual([`${LANE_ID}.index`]);
+  });
+
+  it("keeps its files while the deleted lane becomes a spare, whatever their age, and not after that", async () => {
+    const { root, hooks, pool, poolFor, recycle, manifestsDir } = await claimedLane();
+    const indexDir = path.join(pool.poolRoot, "recycle-index");
+    const files = () => [manifestsDir, indexDir].flatMap((dir) => fs.readdirSync(dir)).sort();
+    pool.captureIndexForRecycle(LANE_ID, path.join(root, ".git", "worktrees", "lane"));
+    const before = files();
+    expect(before).toEqual([`${LANE_ID}.dep-manifest.json`, `${LANE_ID}.index`, `${LANE_ID}.meta.json`]);
+    let during: string[] = [];
+    // The recycler asks for the free disk space before it reads any of them.
+    hooks.freeDisk = async () => {
+      hooks.freeDisk = async () => null;
+      const [lock] = fs.readdirSync(pool.slotsDir).filter((name) => name.endsWith(".claim.lock"));
+      await tenMinutesLater(() => {
+        // As its worker does.
+        fs.utimesSync(path.join(pool.slotsDir, lock!), new Date(Date.now()), new Date(Date.now()));
+        return poolFor([]).recoverAndMaintain();
+      });
+      during = files();
+      return null;
+    };
+    expect(await recycle()).toMatchObject({ recycled: true, depRoots: [WEB, "node_modules"] });
+    expect(during).toEqual(before);
+    expect(files()).toEqual([]);
+    // One that a program held, so the recycler could not remove it.
+    write(indexDir, `${LANE_ID}.index`, "index");
+    await tenMinutesLater(() => poolFor([]).recoverAndMaintain());
+    expect(files()).toEqual([]);
+  });
+
+  it("keeps its files from its claim until it is in the database, and an old one that never got there loses them", async () => {
+    const { pool, poolFor, manifestsDir } = await claimedLane();
+    const files = () => fs.readdirSync(manifestsDir).sort();
+    const claimed = files();
+    expect(claimed).toEqual([`${LANE_ID}.dep-manifest.json`, `${LANE_ID}.meta.json`]);
+    // Not on every disk does the rename for the lane say that it is new.
+    expect(Date.now() - fs.statSync(path.join(manifestsDir, claimed[0]!)).mtimeMs).toBeLessThan(STALE_CLAIM_LOCK_MS);
+    // Where that could not be set, the rename does.
+    fs.utimesSync(path.join(manifestsDir, claimed[0]!), new Date(0), new Date(0));
+    await poolFor([]).recoverAndMaintain();
+    expect(files()).toEqual(claimed);
+    // The claim takes long, and still has the slot's lock.
+    const lock = path.join(pool.slotsDir, "spare-0a0a0a0a.claim.lock");
+    await tenMinutesLater(async () => {
+      fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, laneId: LANE_ID }));
+      fs.utimesSync(lock, new Date(Date.now()), new Date(Date.now()));
+      await poolFor([]).recoverAndMaintain();
+      expect(files()).toEqual(claimed);
+      fs.rmSync(lock);
+      await poolFor([]).recoverAndMaintain();
+    });
+    expect(files()).toEqual([]);
+  });
+
+  it("keeps its files when another process makes it right after maintenance read which lanes there are", async () => {
+    const { poolFor, manifestsDir } = await claimedLane();
+    let isMade = false;
+    // Later, so it is not the age of the files that keeps them.
+    await tenMinutesLater(() => poolFor(() => {
+      if (isMade) return [LANE_ID];
+      isMade = true;
+      write(manifestsDir, "new.meta.json", "{}");
+      write(manifestsDir, "new.dep-manifest.json", "{}");
+      return [LANE_ID];
+    }).recoverAndMaintain());
+    expect(fs.readdirSync(manifestsDir)).toEqual(expect.arrayContaining(["new.dep-manifest.json", "new.meta.json"]));
+  });
+
+  it.each([
+    ["was just made", false], ["is in the database by then", true],
+  ])("keeps its files when maintenance is paused for long after it read the lanes, and the lane %s", async (_what, isSaved) => {
+    const { poolFor, manifestsDir } = await claimedLane();
+    const claimed = fs.readdirSync(manifestsDir);
+    const now = Date.now;
+    let offset = isSaved ? STALE_CLAIM_LOCK_MS * 2 : 0;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
+    let reads = 0;
+    await poolFor(() => {
+      reads += 1;
+      if (reads > 1) return isSaved ? [LANE_ID] : [];
+      // As with the computer asleep.
+      offset += STALE_CLAIM_LOCK_MS * 2;
+      return [];
+    }).recoverAndMaintain();
+    expect(reads).toBeGreaterThan(0);
+    expect(fs.readdirSync(manifestsDir)).toEqual(claimed);
+  });
+
+  it("takes nothing out of a folder that a pool folder became a link to, nor puts anything there", async () => {
+    const { hooks, pool, poolFor, lane, recycle } = await claimedLane();
+    const elsewhere = tempDir();
+    const dirs = ["slots", "manifests", "lane-manifests", "recycle-index"];
+    const temp = ".x.meta.json.tmp-1-0a0a";
+    for (const dir of dirs) {
+      for (const name of [temp, `${LANE_ID}.meta.json`, `${LANE_ID}.dep-manifest.json`, `${LANE_ID}.index`]) write(elsewhere, `${dir}/${name}`, "{}");
+      fs.utimesSync(path.join(elsewhere, dir, temp), new Date(0), new Date(0));
+    }
+    const files = () => dirs.map((dir) => fs.readdirSync(path.join(elsewhere, dir)));
+    const before = files();
+    // Only after maintenance looked whether the pool is in its place.
+    hooks.freeDisk = async () => {
+      for (const dir of dirs) redirect(pool.poolRoot, dir, elsewhere);
+      return null;
+    };
+    await tenMinutesLater(() => poolFor([]).recoverAndMaintain());
+    expect(fs.readdirSync(pool.poolRoot)).toContain("old-slots");
+    expect(files()).toEqual(before);
+    // A lane that has no record yet, whose setup copied packages.
+    await pool.recordLaneDepManifest("other", lane, [WEB]);
+    expect(files()).toEqual(before);
+    const fallbackRemove = vi.fn();
+    expect(await recycle(fallbackRemove)).toEqual({ recycled: false, reason: "disabled" });
+    expect(fallbackRemove).toHaveBeenCalledTimes(1);
+    expect(files()).toEqual(before);
+  });
+
+  it("takes nothing out of a folder that a link leads to since maintenance last read the lanes", async () => {
+    const { pool, poolFor } = await claimedLane();
+    const elsewhere = tempDir();
+    const gone = [["lane-manifests", "gone.meta.json"], ["recycle-index", "gone.index"]] as const;
+    for (const [dir, name] of gone) for (const root of [pool.poolRoot, elsewhere]) write(root, `${dir}/${name}`, "{}");
+    let reads = 0;
+    await tenMinutesLater(() => poolFor(() => {
+      reads += 1;
+      // In each folder the lanes are read at the start, and again before its one file goes.
+      if (reads % 2 === 0) redirect(pool.poolRoot, gone[reads / 2 - 1]![0], elsewhere);
+      return [LANE_ID];
+    }).recoverAndMaintain());
+    expect(reads).toBe(4);
+    for (const [dir, name] of gone) expect(fs.readdirSync(path.join(elsewhere, dir))).toEqual([name]);
+  });
+
+  it("isn't written into a folder that a link leads to since its packages were being read", async () => {
+    const { pool, lane } = await claimedLane();
+    const elsewhere = tempDir();
+    fs.mkdirSync(path.join(elsewhere, "lane-manifests"));
+    const lstat = fs.promises.lstat;
+    const read = vi.spyOn(fs.promises, "lstat").mockImplementationOnce((async (...args: Parameters<typeof lstat>) => {
+      redirect(pool.poolRoot, "lane-manifests", elsewhere);
+      return lstat(...args);
+    }) as never);
+    // Also not for a moment.
+    const renamed = vi.spyOn(fs, "renameSync");
+    await pool.recordLaneDepManifest("other", lane, [WEB]);
+    expect(read).toHaveBeenCalled();
+    expect(fs.existsSync(path.join(pool.poolRoot, "old-lane-manifests"))).toBe(true);
+    // The one rename is that of the folder itself.
+    expect(renamed).toHaveBeenCalledTimes(1);
+    expect(fs.readdirSync(path.join(elsewhere, "lane-manifests"))).toEqual([]);
+  });
+
+  it("loses the marker of a finished manifest that a program held, while this process still runs", async () => {
+    const { root, pool, poolFor, lane, record, manifestsDir } = await claimedLane();
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    const rmSync = fs.rmSync;
+    const held = vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (String(target).endsWith(".writing")) throw Object.assign(new Error("EPERM: in use"), { code: "EPERM" });
+      rmSync(target, options);
+    });
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    held.mockRestore();
+    const kept = [record()!.depManifestFile!, `${LANE_ID}.meta.json`];
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([...kept, `${kept[0]}.writing`].sort());
+    await poolFor([LANE_ID]).recoverAndMaintain();
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual(kept.sort());
+  });
+
+  // WINDOWS-GATE: only Windows refuses to remove a file that is open; verified green on native Windows.
+  it.runIf(process.platform === "win32")("leaves no file behind that a virus scanner holds for a moment", async () => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    const rmSync = fs.rmSync;
+    const refusals = new Map<string, number>();
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      const file = String(target);
+      const count = refusals.get(file) ?? 0;
+      refusals.set(file, count + 1);
+      if (path.dirname(file) === manifestsDir && count < 2) throw Object.assign(new Error("in use"), { code: count ? "EPERM" : "EBUSY" });
+      rmSync(target, options);
+    });
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([record()!.depManifestFile!, `${LANE_ID}.meta.json`].sort());
+  });
+
+  it("keeps its manifest while the lane is there, also when it is replaced during a check", async () => {
+    const { root, pool, poolFor, lane, record, manifestsDir } = await claimedLane();
+    pool.endFreshHandoff(LANE_ID);
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    const lstat = fs.promises.lstat;
+    vi.spyOn(fs.promises, "lstat").mockImplementationOnce((async (...args: Parameters<typeof lstat>) => {
+      await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+      return lstat(...args);
+    }) as never);
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall: { ignoreScripts: false } })).toBe(true);
+    await poolFor([LANE_ID]).recoverAndMaintain();
+    expect(fs.readdirSync(manifestsDir).sort()).toEqual([record()!.depManifestFile, `${LANE_ID}.meta.json`].sort());
+    await tenMinutesLater(() => poolFor([]).recoverAndMaintain());
+    expect(fs.readdirSync(manifestsDir)).toEqual([]);
+  });
+
+  it("is not used, nor given to the next lane, for a copy that has another lockfile in the manifest", async () => {
+    const { pool, lane, record, recycle, manifestsDir } = await claimedLane();
+    pool.endFreshHandoff(LANE_ID);
+    const file = record()!.depManifestFile!;
+    const manifest = JSON.parse(fs.readFileSync(path.join(manifestsDir, file), "utf8"));
+    const npmInstall = { ignoreScripts: false };
+    // Used first, so it isn't one to take away.
+    for (const root of [WEB, "node_modules"]) expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, root, { npmInstall })).toBe(true);
+    write(manifestsDir, file, { ...manifest, lockfileHashes: { ...manifest.lockfileHashes, "apps/web/package-lock.json": "other" } });
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall })).toBe(false);
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, "node_modules", { npmInstall })).toBe(true);
+    expect(await recycle()).toMatchObject({ recycled: true, depRoots: ["node_modules"] });
+  });
+
+  it("still lets an unused copy go that has another lockfile in the manifest", async () => {
+    const { pool, lane, record, manifestsDir } = await claimedLane();
+    pool.endFreshHandoff(LANE_ID);
+    const file = record()!.depManifestFile!;
+    write(manifestsDir, file, { ...JSON.parse(fs.readFileSync(path.join(manifestsDir, file), "utf8")), lockfileHashes: {} });
+    await pool.dropUnusedInstallCopies(LANE_ID, lane);
+    expect(fs.existsSync(path.join(lane, ...WEB.split("/")))).toBe(false);
+    expect(record()).toMatchObject({ depRoots: [], unusedInstalls: [] });
+  });
+
+  it("is not used for a copy whose own lockfile is gone, nor for one that has another lockfile in the manifest", async () => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    const npmInstall = { ignoreScripts: false };
+    const lockfile = path.join(lane, "apps", "web", "package-lock.json");
+    const text = fs.readFileSync(lockfile);
+    fs.rmSync(lockfile);
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall })).toBe(false);
+    fs.writeFileSync(lockfile, text);
+    const file = `${LANE_ID}.dep-manifest.json`;
+    const manifest = JSON.parse(fs.readFileSync(path.join(manifestsDir, file), "utf8"));
+    write(manifestsDir, file, { ...manifest, lockfileHashes: { ...manifest.lockfileHashes, "apps/web/package-lock.json": "other" } });
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(record()).toMatchObject({ depRoots: [DOCS, "node_modules"], verifiedInstalls: [{ path: "node_modules" }] });
+  });
+
+  it("has no copy that no lockfile speaks for", async () => {
+    const { pool, lane, record, recycle } = await claimedLane();
+    fs.rmSync(path.join(lane, "package-lock.json"));
+    write(lane, "tools/node_modules/a/index.js", "a");
+    write(lane, "docs/node_modules/a/index.js", "a");
+    await pool.recordLaneDepManifest(LANE_ID, lane, ["tools/node_modules", DOCS]);
+    expect(record()?.depRoots).toEqual([DOCS]);
+    // The commit has a lockfile that this lane had deleted, so its spare starts without packages.
+    expect(await recycle()).toMatchObject({ recycled: true, depRoots: [] });
+  });
+
+  it.each(["gone", "without the copy"])("still has an unused copy when the manifest is %s, and no install runs on top of it", async (what) => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    const file = path.join(manifestsDir, `${LANE_ID}.dep-manifest.json`);
+    if (what === "gone") fs.rmSync(file);
+    else fs.writeFileSync(file, JSON.stringify({ version: 1, roots: [], lockfileHashes: {}, entries: [] }));
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    pool.endFreshHandoff(LANE_ID);
+    const drop = () => pool.dropUnusedInstallCopies(LANE_ID, lane, WEB);
+    await expect(drop()).rejects.toThrow("or delete the folder, then run the lane's setup again");
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(record()).toMatchObject({ depRoots: [DOCS], verifiedInstalls: [] });
+    expect(record()?.unusedInstalls?.sort()).toEqual([WEB, "node_modules"]);
+    await expect(drop()).rejects.toThrow("or delete the folder, then run the lane's setup again");
+    // What the message says to do helps.
+    fs.rmSync(path.join(lane, ...WEB.split("/")), { recursive: true });
+    await drop();
+    expect(record()?.unusedInstalls).toEqual(["node_modules"]);
+  });
+
+  it.runIf(foldsCase(process.platform))("knows a folder by another spelling", async () => {
+    const { pool, lane, record } = await claimedLane();
+    const spelled = "apps/WEB/node_modules";
+    const file = path.join(lane, ...WEB.split("/"), "a", "index.js");
+    pool.endFreshHandoff(LANE_ID);
+    // Copied over the spare's: it is the lane's own now, under one name.
+    fs.writeFileSync(file, "copied");
+    await pool.recordLaneDepManifest(LANE_ID, lane, [spelled, WEB]);
+    expect(record()).toMatchObject({ depRoots: [spelled, "node_modules"], verifiedInstalls: [{ path: "node_modules" }], unusedInstalls: ["node_modules"] });
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB)).toBe(true);
+    await pool.dropUnusedInstallCopies(LANE_ID, lane, "NODE_MODULES");
+    await pool.dropUnusedInstallCopies(LANE_ID, lane);
+    expect(fs.existsSync(path.join(lane, "node_modules"))).toBe(false);
+    expect(fs.readFileSync(file, "utf8")).toBe("copied");
+  });
+
+  it.each([
+    ["is damaged", false], ["is damaged", true], ["is held", true],
+  ])("stays as it is when the saved manifest %s (copies already used: %s)", async (what, isUsed) => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    if (isUsed) for (const dir of [WEB, "node_modules"]) expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, dir, { npmInstall: { ignoreScripts: false } })).toBe(true);
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    const before = record()!;
+    expect(before.depRoots).toEqual([WEB, "node_modules"]);
+    expect(before.unusedInstalls).toHaveLength(isUsed ? 0 : 2);
+    expect(before.verifiedInstalls).toHaveLength(2);
+    const files = fs.readdirSync(manifestsDir);
+    const readFileSync = fs.readFileSync;
+    if (what === "is damaged") write(manifestsDir, before.depManifestFile!, "{");
+    else vi.spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof readFileSync>) => {
+      if (String(args[0]).endsWith(before.depManifestFile!)) throw Object.assign(new Error("in use"), { code: "EBUSY" });
+      return readFileSync(...args);
+    }) as never);
+    await expect(pool.recordLaneDepManifest(LANE_ID, lane, [DOCS])).rejects.toThrow("can't be read");
+    expect(record()).toEqual(before);
+    expect(fs.readdirSync(manifestsDir)).toEqual(files);
+  });
+});
+
+it("nothing is used, moved or thrown for a lane whose record is damaged, and an install says how to go on", async () => {
+  const { pool, lane, record, manifestsDir, recycle } = await claimedLane();
+  const good = record()!;
+  const install = { path: WEB, manager: "npm", ignoreScripts: false };
+  write(pool.poolRoot, "escape.json", fs.readFileSync(path.join(manifestsDir, good.depManifestFile!), "utf8"));
+  const damage: Record<string, unknown[]> = {
+    worktreePath: ["", undefined],
+    claimedFromSpare: ["false", 1, null],
+    claimedAt: [[], 0, "", "yesterday"],
+    depRoots: [undefined, ["../a"], ["C:/a"], ["a:b"]],
+    lockfileHashes: [undefined],
+    unusedInstalls: [["C:/a"]],
+    verifiedInstalls: [[{ ...install, path: "../a" }], [{ ...install, manager: "other" }], [{ ...install, ignoreScripts: undefined }]],
+    depManifestFile: ["../escape.json", "..\\escape.json", ".", "..", "C:escape.json"],
+  };
+  for (const [key, values] of Object.entries(damage)) for (const value of values) {
+    write(manifestsDir, `${LANE_ID}.meta.json`, { ...good, [key]: value });
+    expect({ key, value, record: record() }).toEqual({ key, value, record: null });
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall: { ignoreScripts: false } })).toBe(false);
+    await expect(pool.dropUnusedInstallCopies(LANE_ID, lane, WEB)).rejects.toThrow("or delete the file, then run the lane's setup again");
+  }
+  expect(fs.existsSync(path.join(lane, ...WEB.split("/"), "a", "index.js"))).toBe(true);
+  // One from before spares could stand in for installs, which has neither list, is good.
+  const { verifiedInstalls: _verified, unusedInstalls: _unused, ...old } = good;
+  write(manifestsDir, `${LANE_ID}.meta.json`, old);
+  expect(record()).toEqual({ ...old, unusedInstalls: [] });
+  write(manifestsDir, `${LANE_ID}.meta.json`, { ...good, depRoots: undefined });
+  expect(await recycle()).toEqual({ recycled: false, reason: "no-provenance" });
+});

@@ -5,11 +5,10 @@ import { BaseSequencer } from "vitest/node";
 import { createDurationShardSequencer } from "../../scripts/ci/test-shards.mjs";
 import { windowsScaledTimeout } from "./vitest.timeouts";
 
-// Windows runners do real file, SQLite and pipe work several times slower than
-// macOS/Linux, so the 5 s default times out there on tests that pass. Assertion
-// failures still fail; only the clock is loosened, and only on Windows.
-// Factor 3 keeps the 15 s Windows default this config used before the helper.
-const timeoutMs = windowsScaledTimeout(5_000, 3);
+// These tests do real file, SQLite and socket work, and a busy CI runner can be
+// several times slower than a Mac, so the 5 s default times out on tests that
+// pass. The same limit as the desktop package. Assertion failures still fail.
+const timeoutMs = windowsScaledTimeout(20_000);
 
 export default defineConfig({
   test: {

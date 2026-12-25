@@ -52,6 +52,9 @@ import {
   settledRoomFor,
 } from "../../shared/sessionPagination";
 import { readWorkHistoryPage, type WorkHistoryCursor } from "../lib/workHistoryPage";
+import { sameSessionWorkGroupValue, setSessionWorkGroups, withSessionWorkGroups } from "../lib/sessionListCache";
+import type { SessionWorkGroup } from "../../shared/workGroups";
+import { isHiddenFromWork } from "../../shared/types/sessions";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import {
   buildOptimisticChatSessionSummary,
@@ -115,6 +118,13 @@ import {
   type RemoteReadTier,
 } from "./machineReadTimeout";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
+import {
+  applyHeldWorkGroup,
+  holdWorkGroups,
+  type HeldWorkGroup,
+  type WorkGroupChanges,
+  type WorkGroupHoldState,
+} from "./workGroupWrites";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
@@ -405,6 +415,7 @@ export function useForeignSettledPagingState(): { hasMore: boolean; loading: boo
 
 registerAccountOwnedCache("crossMachineLanes: hydrated foreign sessions", () => {
   hydratedForeignSessionsByBinding.clear();
+  pendingForeignWorkGroupsByBinding.clear();
   clearForeignSettledPagingState();
 });
 
@@ -1391,6 +1402,75 @@ function applyPendingForeignPins(
   return changed ? next : sessions;
 }
 
+/** A Workstream Group change shown before its foreign write lands, per binding and session id. */
+const pendingForeignWorkGroupsByBinding = new Map<string, Map<string, HeldWorkGroup>>();
+
+/**
+ * Show a Workstream Group assignment/ungroup/dissolve on another machine's rows
+ * immediately in the cross-machine union store.
+ */
+export function patchCrossMachineSessionsWorkGroup(
+  binding: OpenProjectBinding,
+  changes: WorkGroupChanges,
+  state: WorkGroupHoldState,
+): void {
+  if (changes.size === 0) return;
+  const held = pendingForeignWorkGroupsByBinding.get(binding.key) ?? new Map<string, HeldWorkGroup>();
+  holdWorkGroups(held, changes, state, Date.now());
+  if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
+  else pendingForeignWorkGroupsByBinding.set(binding.key, held);
+
+  const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
+  for (const [id, workGroup] of changes) {
+    const entry = optimistic?.get(id);
+    if (entry && !sameSessionWorkGroupValue(entry.session.workGroup, workGroup)) {
+      optimistic?.set(id, { ...entry, session: { ...entry.session, workGroup } });
+    }
+  }
+  setSessionWorkGroups(hydratedForeignSessionsByBinding.get(binding.key), changes);
+  setSessionWorkGroups(olderSettledForeignSessionsByBinding.get(binding.key), changes);
+
+  const store = rootAppStoreApi.getState();
+  const existing = machineEntryForBinding(store, binding);
+  if (!existing) return;
+  const sessions = withSessionWorkGroups(existing.sessions, changes);
+  if (sessions === existing.sessions) return;
+  store.mergeCrossMachineLanes({
+    machineId: existing.machineId,
+    machineName: existing.machineName,
+    sessions,
+  });
+}
+
+/** Keep a Workstream Group change the person just made over a stale foreign read. */
+function applyPendingForeignWorkGroups(
+  binding: OpenProjectBinding,
+  sessions: TerminalSessionSummary[],
+  nowMs: number,
+): TerminalSessionSummary[] {
+  const held = pendingForeignWorkGroupsByBinding.get(binding.key);
+  if (!held?.size) return sessions;
+  for (const [id, entry] of held) {
+    if (entry.expiresAtMs <= nowMs) held.delete(id);
+  }
+  let changed = false;
+  const next = sessions.map((session) => {
+    const shown = applyHeldWorkGroup(held, session, nowMs);
+    if (shown !== session) changed = true;
+    return shown;
+  });
+  if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
+  return changed ? next : sessions;
+}
+
+function applyPendingForeignMetadata(
+  binding: OpenProjectBinding,
+  sessions: TerminalSessionSummary[],
+  nowMs: number,
+): TerminalSessionSummary[] {
+  return applyPendingForeignWorkGroups(binding, applyPendingForeignPins(binding, sessions, nowMs), nowMs);
+}
+
 /** Chat-shaped entry point for {@link seedCrossMachineOptimisticSession}. */
 export function seedCrossMachineOptimisticChatSession(
   session: AgentChatSession,
@@ -1449,7 +1529,7 @@ export function reconcileCrossMachineOptimisticSessions(
     machineId?: string;
   } = {},
 ): TerminalSessionSummary[] {
-  const sessions = applyPendingForeignPins(binding, incoming, nowMs);
+  const sessions = applyPendingForeignMetadata(binding, incoming, nowMs);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
   const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
   let older = olderSettledForeignSessionsByBinding.get(binding.key);
@@ -1523,10 +1603,10 @@ export function reconcileCrossMachineOptimisticSessions(
     if (older.size === 0) olderSettledForeignSessionsByBinding.delete(binding.key);
   }
   const merged = retainedHydrated.length > 0
-    ? mergeSessionsByStartedAtDesc(sessions, applyPendingForeignPins(binding, retainedHydrated, nowMs))
+    ? mergeSessionsByStartedAtDesc(sessions, applyPendingForeignMetadata(binding, retainedHydrated, nowMs))
     : sessions;
   return retainedOptimistic.length > 0
-    ? [...applyPendingForeignPins(binding, retainedOptimistic, nowMs), ...merged]
+    ? [...applyPendingForeignMetadata(binding, retainedOptimistic, nowMs), ...merged]
     : merged;
 }
 
@@ -2520,7 +2600,7 @@ function mergeOlderForeignSessions(
     olderBucket = new Map();
     olderSettledForeignSessionsByBinding.set(binding.key, olderBucket);
   }
-  const pinnedAdded = applyPendingForeignPins(binding, newlyAdded, Date.now());
+  const pinnedAdded = applyPendingForeignMetadata(binding, newlyAdded, Date.now());
   for (const row of pinnedAdded) {
     olderBucket.set(row.id, row);
   }
@@ -4735,6 +4815,112 @@ export function requestCrossMachineLanesForMachine(machineId: string): void {
   scheduleRefresh("status");
 }
 
+const MAX_DIRECT_SESSION_METADATA_REFRESH = 6;
+
+/**
+ * Lightweight session-only refresh for one foreign machine binding after a
+ * session metadata write (such as changing or dissolving a workstream group).
+ * Unlike {@link requestCrossMachineLanesForMachine}, this never clears lane
+ * status clocks or queues a full multi-machine `lanes.list({ includeStatus: true })`
+ * + `pr.listAll` refresh behind the background poll.
+ */
+export function refreshCrossMachineSessionsForBinding(
+  binding: OpenProjectBinding,
+  sessionIds?: readonly string[],
+): void {
+  const store = rootAppStoreApi.getState();
+  const existing = machineEntryForBinding(store, binding);
+  if (!existing) return;
+  const generation = runtime.generation;
+  const uniqueIds = sessionIds
+    ? Array.from(new Set(sessionIds.map((id) => id.trim()).filter((id) => id.length > 0)))
+    : [];
+  const timeoutMs = binding.kind === "remote" ? machineReadTimeoutMs(binding.targetId) : MACHINE_READ_TIMEOUT_MS;
+
+  if (
+    uniqueIds.length > 0
+    && uniqueIds.length <= MAX_DIRECT_SESSION_METADATA_REFRESH
+    && isAdeAvailable(window.ade?.sessions?.get)
+  ) {
+    const getSession = window.ade.sessions.get;
+    void Promise.all(
+      uniqueIds.map((id) =>
+        withTimeout(getSession(id, binding, { authoritative: true }), timeoutMs, "sessions.get")
+          .then((row) => ({ id, row, ok: true as const }))
+          .catch(() => ({ id, row: null, ok: false as const })),
+      ),
+    ).then((results) => {
+      if (generation !== runtime.generation) return;
+      const latestStore = rootAppStoreApi.getState();
+      const latestEntry = latestStore.crossMachineLanesByMachineId[existing.machineId];
+      if (!latestEntry || (latestEntry.binding && latestEntry.binding.key !== binding.key)) return;
+      const byId = new Map<string, TerminalSessionSummary | null>();
+      for (const item of results) {
+        if (!item.ok) continue;
+        const hidden = item.row && isHiddenFromWork(item.row) && isChatToolType(item.row.toolType);
+        byId.set(item.id, item.row && !item.row.archivedAt && !hidden ? item.row : null);
+      }
+      if (byId.size === 0) return;
+      const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+      const older = olderSettledForeignSessionsByBinding.get(binding.key);
+      let changed = false;
+      const nextRaw: TerminalSessionSummary[] = [];
+      for (const session of latestEntry.sessions) {
+        if (!byId.has(session.id)) {
+          nextRaw.push(session);
+          continue;
+        }
+        const fresh = byId.get(session.id) ?? null;
+        if (!fresh) {
+          hydrated?.delete(session.id);
+          older?.delete(session.id);
+          changed = true;
+          continue;
+        }
+        if (hydrated?.has(fresh.id)) hydrated.set(fresh.id, fresh);
+        if (older?.has(fresh.id)) older.set(fresh.id, fresh);
+        nextRaw.push(fresh);
+        changed = true;
+      }
+      if (!changed) return;
+      latestStore.mergeCrossMachineLanes({
+        machineId: latestEntry.machineId,
+        machineName: latestEntry.machineName,
+        sessions: reconcileCrossMachineOptimisticSessions(binding, nextRaw),
+      });
+    });
+    return;
+  }
+
+  if (!isAdeAvailable(window.ade?.sessions?.list)) return;
+  const listSessions = window.ade.sessions.list;
+  void withTimeout(
+    listSessions(foreignSessionListArgs(existing.machineId), binding, { authoritative: true }),
+    timeoutMs,
+    "sessions.list",
+  ).then((raw) => {
+    if (generation !== runtime.generation) return;
+    const latestStore = rootAppStoreApi.getState();
+    const latestEntry = latestStore.crossMachineLanesByMachineId[existing.machineId];
+    if (!latestEntry || (latestEntry.binding && latestEntry.binding.key !== binding.key)) return;
+    const listed = decodeForeignSessions(raw);
+    const sessions = binding.kind === "remote"
+      ? withoutDeletesWaiting(binding.targetId, listed)
+      : listed;
+    latestStore.mergeCrossMachineLanes({
+      machineId: latestEntry.machineId,
+      machineName: latestEntry.machineName,
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: true,
+        previousSessions: latestEntry.sessions,
+        machineId: latestEntry.machineId,
+      }),
+    });
+  }).catch(() => {
+    // Periodic sync retains optimistic rows and reconciles on the next tick.
+  });
+}
+
 /**
  * Resolves once `laneId` is no longer in `machineId`'s lane list in the union
  * (true), or once `timeoutMs` has passed (false), whichever comes first. Never
@@ -4896,6 +5082,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
   inFlightForeignPagingDropsByToken.clear();
   clearForeignSettledPagingState();
   pendingForeignPinsByBinding.clear();
+  pendingForeignWorkGroupsByBinding.clear();
   clearRetainedSlots();
   projectListReadAtMs.clear();
   refusedLocalCopyKeys.clear();

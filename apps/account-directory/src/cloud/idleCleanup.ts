@@ -1,15 +1,20 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
-import { captureCloudAction, captureCloudIdleCleanup, type CloudIdleCleanupEvent, type CloudWaitUntil } from "./analytics";
+import { captureCloudAction, captureCloudIdleCleanup, cloudDiskBucket, type CloudIdleCleanupEvent, type CloudWaitUntil } from "./analytics";
 import {
+  CLOUD_IDLE_BIG_DISK_OVER_GB,
   CLOUD_IDLE_CLEANUP_DAYS,
+  CLOUD_IDLE_DISK_DAYS,
+  CLOUD_IDLE_OUTSIDE_LANE_SENTENCE,
   CLOUD_IGNORED_FILES_MAX_PATHS,
   CLOUD_PR_WAKE_MAX_AGE_MS,
   CLOUD_SAVE_UNREACHABLE_SENTENCE,
+  cloudIdleCleanupDays,
   idleCleanupSaveSentence,
   idleCleanupWhen,
   idleHeldKindOf,
   idleHeldReasonNow,
   idleHeldWords,
+  idleSoonerSentence,
   ignoredFilesSentence,
   type CloudIdleCleanupEntry,
   type CloudIgnoredFiles,
@@ -47,6 +52,11 @@ import {
  *   more email about 6 hours before, deleted at 3 days.
  * - Paid (Plus, Pro and up; a `past_due` paid plan too): warned at 7 days
  *   ("deleted in 3 days"), then one email a day, deleted at 10 days.
+ * - A disk over 20 GB costs as much asleep as awake, so its computer goes
+ *   sooner (`cloudIdleCleanupDays`: the shorter of the plan's days and the
+ *   disk's, so Free never gets more than its 3). Over 20 GB (24 to 40): 4
+ *   days, warned at 2, then once a day. Over 40 GB (44 and up): 2 days on any
+ *   plan, warned at 1, one more email 6 hours before.
  *
  * Idle counts from the computer's last real use: when it last went to sleep
  * after being awake (`last_awake_at`; a free wake, such as an automatic
@@ -63,7 +73,9 @@ import {
  * warning, the delete time is the later of the one announced and the new
  * plan's (an upgrade moves it later and warns again at the new plan's warning
  * time; a downgrade keeps the announced one). The first warning always gives
- * the plan's full lead (1 day free, 3 days paid), even if it goes out late.
+ * the rule's full lead (`IdleRule.leadMs`), even if it goes out late: a
+ * computer already past a rule's days when the rule arrives (a shorter one
+ * shipped, a downgrade) is warned first and deleted a full lead later.
  *
  * The computer is deleted without a wake, and only when it rested with every
  * lane's work saved (`saveBeforeDelete`, `laneBackups.ts`): before each rest
@@ -77,9 +89,26 @@ import {
  * ... days, at most 14). A run that
  * fails after the save (a refused delete) waits 1, 2, 4 ... hours (at most a
  * day) before it tries again. Each email is claimed with a conditional write
- * before it is sent, so overlapping ticks send it once; a send that fails
- * keeps its claim (the in-app warning stands), so it never blocks the steps
- * after it. A person who starts, runs a command on, or signs in on the
+ * before it is sent, so overlapping ticks send it once.
+ *
+ * Nothing is deleted on a warning that never arrived: `idle_emailed_at` is the
+ * last warning email that went out, and the delete waits for the last one
+ * (`IdleRule.afterLastEmailMs`). A held computer whose work is saved waits for
+ * delivered warning emails before its retry deletes it (waiting until the lead
+ * window before the retry to re-warn after an email reset or plan upgrade);
+ * an unsaved held computer waits without false delete warnings until its work
+ * is saved. One that failed (Resend refused it, Clerk
+ * couldn't say the address) is sent again after 5, 10, 20 ... minutes, at most
+ * 6 hours (`cloud_idle_email_tries`), under one idempotency
+ * key, and each try moves the delete back so the email, once out, gives its
+ * full time. An account with no address, or a server with no email set up,
+ * has the in-app warning only, and that counts.
+ *
+ * A computer with a saved rule or a chat waiting on an event (`cloud_event_wakes`:
+ * Linear, GitHub, a webhook) keeps its plan's days whatever its disk: it
+ * can rest for days between events, and its delete would end the automation.
+ *
+ * A person who starts, runs a command on, or signs in on the
  * computer while its save runs marks real use (`recordIdleUse`), and the
  * delete is called off. Just before the provider delete the run claims it in
  * one conditional write (`claimDelete`): a Keep it, start, command or sign-in
@@ -93,6 +122,8 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
 type IdleRule = {
+  plan: "free" | "paid";
+  days: number;
   /** Deleted this long after the last use. */
   afterMs: number;
   /** The first warning goes out this long before the delete, and never gives less. */
@@ -101,13 +132,29 @@ type IdleRule = {
   lastEmailMs: number;
   /** The delete waits at least this long after the last email went out (a late email is never followed at once by the delete). */
   afterLastEmailMs: number;
-  days: number;
+  /** One email a day between the warning and the last one. */
+  daily: boolean;
+  /** The disk, when it is over 20 GB, and the plan's days for a smaller one, when this disk makes it go sooner. */
+  bigDiskGb: number | null;
+  usualDays: number | null;
 };
 
-export const IDLE_CLEANUP: Readonly<Record<"free" | "paid", IdleRule>> = {
-  free: { afterMs: CLOUD_IDLE_CLEANUP_DAYS.free * DAY, leadMs: DAY, lastEmailMs: 6 * HOUR, afterLastEmailMs: 5 * HOUR, days: CLOUD_IDLE_CLEANUP_DAYS.free },
-  paid: { afterMs: CLOUD_IDLE_CLEANUP_DAYS.paid * DAY, leadMs: 3 * DAY, lastEmailMs: DAY, afterLastEmailMs: 20 * HOUR, days: CLOUD_IDLE_CLEANUP_DAYS.paid },
-};
+/** The emails before a delete, by how many days the computer may go unused: the longest `minDays` that fits. */
+const EMAIL_TIMES = [
+  { minDays: 10, leadMs: 3 * DAY, lastEmailMs: DAY, afterLastEmailMs: 20 * HOUR },
+  { minDays: 4, leadMs: 2 * DAY, lastEmailMs: DAY, afterLastEmailMs: 20 * HOUR },
+  { minDays: 0, leadMs: DAY, lastEmailMs: 6 * HOUR, afterLastEmailMs: 5 * HOUR },
+] as const;
+
+function idleRuleFor(plan: "free" | "paid", diskGb: number, keepsPlanDays = false): IdleRule {
+  const usual = CLOUD_IDLE_CLEANUP_DAYS[plan];
+  const days = keepsPlanDays ? usual : cloudIdleCleanupDays(plan, diskGb);
+  const { leadMs, lastEmailMs, afterLastEmailMs } = EMAIL_TIMES.find((times) => days >= times.minDays)!;
+  return {
+    plan, days, afterMs: days * DAY, leadMs, lastEmailMs, afterLastEmailMs, daily: plan === "paid",
+    bigDiskGb: diskGb > CLOUD_IDLE_BIG_DISK_OVER_GB ? diskGb : null, usualDays: days < usual ? usual : null,
+  };
+}
 
 /** A tick a little early still counts for an email due now. */
 const EMAIL_SLACK_MS = 30 * MINUTE;
@@ -117,26 +164,71 @@ const HELD_RETRY_MAX_MS = 14 * DAY;
 /** A run that failed after the save (a refused delete) is tried again after this long, doubled each time, at most `FAILED_RETRY_MAX_MS`. */
 const FAILED_RETRY_MS = HOUR;
 const FAILED_RETRY_MAX_MS = DAY;
+/** A warning email that didn't go out is tried again after this long, doubled each time, at most `EMAIL_RETRY_MAX_MS`. */
+const EMAIL_RETRY_MS = 5 * MINUTE;
+const EMAIL_RETRY_MAX_MS = 6 * HOUR;
 /** A run that died left its claim; it stops counting after this long. */
 const CLAIM_STALE_MS = 20 * MINUTE;
 /** No run holds the delete (one older than `CLAIM_STALE_MS` died): binds the stale cutoff. */
 const NOT_DELETING_SQL = "(idle_deleting_at is null or idle_deleting_at < ?)";
 /** Save-and-delete runs one tick starts (each can take minutes on the computer). */
 const SAVES_PER_TICK = 3;
-/** The youngest idle a computer can have and still need a warning (the free plan's). */
-const MIN_IDLE_TO_WARN_MS = Math.min(...Object.values(IDLE_CLEANUP).map((rule) => rule.afterMs - rule.leadMs));
+/**
+ * Warning emails one tick sends (the first and the later ones). Each calls Clerk
+ * and Resend, so a rule that makes many computers due at once, or an outage that
+ * ends, sends them over a few minutes. Nobody loses time: each deadline counts from its own warning.
+ */
+const WARNINGS_PER_TICK = 10;
+/** The youngest idle a computer can have and still need a warning (the biggest disks'). */
+const MIN_IDLE_TO_WARN_MS = Math.min(...(["free", "paid"] as const).flatMap((plan) =>
+  [0, ...CLOUD_IDLE_DISK_DAYS.map((step) => step.overGb + 1)].map((diskGb) => idleRuleFor(plan, diskGb)))
+  .map((rule) => rule.afterMs - rule.leadMs));
 
 type IdleColumns = Pick<ComputerRow,
-  | "last_awake_at" | "created_at" | "awake_since" | "status" | "instance_id" | "multiplier_milli"
-  | "idle_warned_at" | "idle_deletes_at" | "idle_emailed_at" | "idle_kept_at" | "idle_held_at" | "idle_held_reason" | "idle_held_count"
+  | "last_awake_at" | "created_at" | "awake_since" | "status" | "instance_id" | "multiplier_milli" | "disk_gb" | "disk_confirmed_gb" | "event_wakes"
+  | "backup_rest_at" | "backup_report_state"
+  | "idle_warned_at" | "idle_deletes_at" | "idle_emailed_at" | "idle_email_try" | "idle_kept_at" | "idle_held_at" | "idle_held_reason" | "idle_held_count"
   | "idle_failed_at" | "idle_failed_count">;
 
 /** The wait after the `count`th failure in a row: `base`, doubled each time, at most `max`. */
 const backoffMs = (base: number, max: number, count: number): number => Math.min(max, base * 2 ** Math.min(20, Math.max(0, count - 1)));
 
-/** Free rules for the free plan; a paid or gifted plan (a past-due paid plan too) keeps the paid rules. */
-export function idleRuleOf(account: Pick<AccountRow, "plan" | "comp_plan">): IdleRule {
-  return account.plan === "paid" || isCompAccount(account) ? IDLE_CLEANUP.paid : IDLE_CLEANUP.free;
+/** The disk it really has: a grow the provider hasn't confirmed yet doesn't count. */
+const heldDiskGb = (computer: Pick<ComputerRow, "disk_gb" | "disk_confirmed_gb">): number => computer.disk_confirmed_gb ?? computer.disk_gb;
+
+/** The plan's rule for this disk: free rules for the free plan; a paid or gifted plan (a past-due paid plan too) keeps the paid rules. */
+function idleRuleOf(account: Pick<AccountRow, "plan" | "comp_plan">, computer: Pick<ComputerRow, "disk_gb" | "disk_confirmed_gb" | "event_wakes">): IdleRule {
+  return idleRuleFor(account.plan === "paid" || isCompAccount(account) ? "paid" : "free", heldDiskGb(computer), computer.event_wakes === true);
+}
+
+/** Marks the computers whose warning email was tried and isn't out yet. */
+async function withEmailTries(env: CloudEnv, computers: ComputerRow[]): Promise<void> {
+  const warned = computers.filter((computer) => computer.idle_warned_at != null);
+  if (warned.length === 0) return;
+  const rows = (await env.DB.prepare("select instance_id, tried_at, tries from cloud_idle_email_tries where instance_id in (select value from json_each(?))")
+    .bind(JSON.stringify(warned.map((computer) => computer.instance_id))).all<{ instance_id: string; tried_at: number; tries: number }>()).results ?? [];
+  const byId = new Map(rows.map((row) => [row.instance_id, row]));
+  for (const computer of warned) computer.idle_email_try = byId.get(computer.instance_id) ?? null;
+}
+
+/**
+ * SQL: whether an event may still wake the computer `instanceCol` names: a
+ * topic of a saved rule, or one only chats wait on (`{"waits": …}`,
+ * `eventWakes.ts`) while one of those waits runs. A topic's row stays after its waits end.
+ */
+const eventWakeSql = (instanceCol: string, now: number): string => `exists (select 1 from cloud_event_wakes ew where ew.instance_id = ${instanceCol}
+  and (coalesce(ew.filter_json, '') not like '{%' or exists (
+    select 1 from json_each(ew.filter_json, '$.waits') w where unixepoch(json_extract(w.value, '$.waitUntil')) > ${Math.trunc(now / 1000)})))`;
+
+/** Marks the computers an event may still wake (`event_wakes`). Read only for big disks, whose days it changes. */
+export async function withEventWakes(env: Pick<CloudEnv, "DB">, computers: ComputerRow[], now: number): Promise<ComputerRow[]> {
+  const big = computers.filter((computer) => heldDiskGb(computer) > CLOUD_IDLE_BIG_DISK_OVER_GB);
+  if (big.length === 0) return computers;
+  const rows = await env.DB.prepare(`select value as instance_id from json_each(?) ids where ${eventWakeSql("ids.value", now)}`)
+    .bind(JSON.stringify(big.map((computer) => computer.instance_id))).all<{ instance_id: string }>();
+  const listening = new Set((rows.results ?? []).map((row) => row.instance_id));
+  for (const computer of big) computer.event_wakes = listening.has(computer.instance_id);
+  return computers;
 }
 
 /** When the idle clock started: the last real use, a "Keep it", or hours coming back. */
@@ -150,8 +242,11 @@ export type IdleState = {
   deletesAt: number;
   /** A warning for this idle stretch is out, and its delete time is the one in force. */
   announced: boolean;
+  /** The warning emails required for the active deadline have been delivered and waited out. */
+  emailedForDelete: boolean;
   needsWarning: boolean;
-  needsFollowUp: boolean;
+  /** A warning email is due: a follow-up, or one that didn't go out and may be tried again. */
+  needsEmail: boolean;
   deleteReady: boolean;
   /** The save-and-delete should run now: its time came, or a kept computer's retry did. */
   saveDue: boolean;
@@ -167,7 +262,7 @@ export type IdleState = {
  */
 export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed: number, now: number, scheduled = false): IdleState | null {
   if (scheduled || isPendingId(computer.instance_id) || computer.awake_since != null || !isRestingStatus(computer.status) || isOutOfHoursFor(account, liveUsed, computer.multiplier_milli)) return null;
-  const rule = idleRuleOf(account);
+  const rule = idleRuleOf(account, computer);
   const since = idleSinceOf(computer, account);
   const ruleDue = since + rule.afterMs;
   const warned = computer.idle_warned_at != null && computer.idle_warned_at >= since && computer.idle_deletes_at != null;
@@ -184,14 +279,22 @@ export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed
     ? computer.idle_failed_at + backoffMs(FAILED_RETRY_MS, FAILED_RETRY_MAX_MS, Math.max(1, computer.idle_failed_count ?? 1))
     : 0;
   const lastEmailDue = deletesAt - rule.lastEmailMs;
+  // The last warning email that went out; null until the first one did.
   const emailed = warned ? computer.idle_emailed_at ?? null : null;
-  const needsWarning = !held && !announced && now >= deletesAt - rule.leadMs;
-  const needsFollowUp = !held && announced && emailed != null && emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule === IDLE_CLEANUP.paid);
-  const deleteReady = !held && announced && now >= deletesAt && now >= failedUntil && emailed != null
+  const lastTry = warned ? computer.idle_email_try ?? null : null;
+  const emailRetryAt = lastTry ? lastTry.tried_at + backoffMs(EMAIL_RETRY_MS, EMAIL_RETRY_MAX_MS, lastTry.tries) : 0;
+  const targetDeletesAt = Math.max(deletesAt, held?.retryAt ?? 0);
+  const emailedForDelete = announced && emailed != null
     && emailed >= lastEmailDue - EMAIL_SLACK_MS && now - emailed >= rule.afterLastEmailMs;
-  // A held retry waits for the deadline in force too: an upgrade since the hold moved it later.
-  const saveDue = deleteReady || (held != null && now >= held.retryAt && now >= failedUntil && now >= deletesAt);
-  return { since, rule, deletesAt: Math.max(deletesAt, held?.retryAt ?? 0, failedUntil), announced, needsWarning, needsFollowUp, deleteReady, saveDue, held };
+  // A held computer whose lanes aren't saved cannot be deleted yet: never send false delete warnings while unsaved.
+  const unsaved = held != null && (computer.backup_rest_at == null || computer.backup_report_state !== "current");
+  const needsWarning = !unsaved && !announced && now >= targetDeletesAt - rule.leadMs;
+  const needsEmail = !unsaved && announced && now >= emailRetryAt && (!held || now >= held.retryAt - rule.leadMs)
+    && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));
+  const deleteReady = !held && emailedForDelete && now >= deletesAt && now >= failedUntil;
+  // A held retry waits for the deadline and (when saved) its delivered warning emails: an upgrade or email reset since the hold moves them later.
+  const saveDue = deleteReady || (held != null && (unsaved || emailedForDelete) && now >= held.retryAt && now >= failedUntil && now >= deletesAt);
+  return { since, rule, deletesAt: Math.max(deletesAt, held?.retryAt ?? 0, failedUntil), announced, emailedForDelete, needsWarning, needsEmail, deleteReady, saveDue, held };
 }
 
 /**
@@ -222,8 +325,10 @@ export function idleCleanupEntries(account: AccountRow, computers: ComputerRow[]
         branch: computer.lane_branch ?? null,
         warnedAt: computer.idle_warned_at ?? null,
         idleDays: state.rule.days,
+        ...(state.rule.bigDiskGb != null ? { bigDiskGb: state.rule.bigDiskGb } : {}),
+        ...(state.rule.usualDays != null ? { usualDays: state.rule.usualDays } : {}),
         ignoredFiles: ignoredFilesOf(computer),
-        held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.held.retryAt, kind: idleHeldKindOf(state.held.reason) } : null,
+        held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
       }];
     })
     .sort((a, b) => a.deletesAt - b.deletesAt);
@@ -302,14 +407,16 @@ const daysText = (ms: number): string => {
 };
 
 /** The warning email (the first and each follow-up): when, what is saved, which ignored files go, how to keep it. */
-export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "since" | "deletesAt">, now: number): { subject: string; text: string } {
+export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "since" | "deletesAt" | "rule">, now: number): { subject: string; text: string } {
   const label = labelOf(computer);
+  const sooner = idleSoonerSentence(state.rule);
   if (computer.bot_id) {
     // A bot's computer holds no lane: its memory, skills and routines are in the account, and a message brings it back.
     return {
       subject: `${label} will be ${idleCleanupWhen(state.deletesAt, now)}`,
       text: [
         `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
+        ...(sooner ? [sooner] : []),
         `Its memory, skills and routines stay in your ${BRAND.NAME} account.`,
         `To keep it, open ${BRAND.NAME} and choose Keep it in Settings › ${BRAND.CLOUD_NAME}, or send your ${BRAND.BOT_NOUN} a message.`,
       ].join("\n"),
@@ -320,6 +427,7 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
       subject: `${label} will be ${idleCleanupWhen(state.deletesAt, now)}`,
       text: [
         `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
+        ...(sooner ? [sooner] : []),
         `Your local chat and code on your own computer stay untouched.`,
         `To keep it, open ${BRAND.NAME} and choose Keep it in the chat header or Settings › ${BRAND.CLOUD_NAME}.`,
       ].join("\n"),
@@ -329,7 +437,9 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
     subject: `${label} will be ${idleCleanupWhen(state.deletesAt, now)}`,
     text: [
       `${label} hasn't been used for ${daysText(now - state.since)}, so DAEX Cloud will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
+      ...(sooner ? [sooner] : []),
       idleCleanupSaveSentence(computer.lane_branch),
+      ...(state.rule.bigDiskGb != null ? [CLOUD_IDLE_OUTSIDE_LANE_SENTENCE] : []),
       ignoredFilesSentence(ignoredFilesOf(computer)),
       "To keep it, open DAEX and choose Keep it in Settings › DAEX Cloud, or send a message in the lane.",
     ].join("\n"),
@@ -341,12 +451,13 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
  * notice's words (`idleHeldWords`). "Delete anyway" and "Keep it" are in ADE,
  * never a link here: a link that deletes work is too easy to press.
  */
-export function idleHeldEmail(computer: ComputerRow, reason: string, retryAt: number, now: number, idleDays: number): { subject: string; text: string } {
+export function idleHeldEmail(computer: ComputerRow, reason: string, retryAt: number, now: number, rule: Pick<IdleRule, "days" | "usualDays">): { subject: string; text: string } {
   const words = idleHeldWords({
     laneName: computer.lane_name,
     name: computer.name,
     branch: computer.lane_branch,
-    idleDays,
+    idleDays: rule.days,
+    ...(rule.usualDays != null ? { usualDays: rule.usualDays } : {}),
     ignoredFiles: ignoredFilesOf(computer),
     deletesAt: retryAt,
     held: { at: now, reason, retryAt, kind: idleHeldKindOf(reason) },
@@ -396,8 +507,7 @@ function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept
 
 /**
  * Sends one of the cleanup's emails. A failure is reported (Sentry, the log,
- * PostHog) and never retried here: the caller keeps its claim, so a send that
- * keeps failing can't loop every minute or hold up the steps after it.
+ * PostHog). Only a warning is tried again (`emailWarning`).
  */
 async function sendStepEmail(
   env: CloudEnv,
@@ -407,8 +517,9 @@ async function sendStepEmail(
   kind: "warning" | "follow_up" | "held" | "deleted",
   email: { subject: string; text: string },
   now: number,
+  idempotencyKey?: string,
 ): Promise<"sent" | "skipped" | "failed"> {
-  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}` }).catch((error: unknown) => {
+  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, ...(idempotencyKey ? { idempotencyKey } : {}) }).catch((error: unknown) => {
     logCloud("cloud.idle_cleanup_email_threw", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     return "failed" as const;
   });
@@ -448,44 +559,81 @@ function stillIdleGuard(computer: ComputerRow, account: AccountRow, now: number)
   };
 }
 
-/** The first warning, claimed with the row as it was read so overlapping ticks send it once. */
-async function warn(env: CloudEnv, waitUntil: CloudWaitUntil, account: AccountRow, computer: ComputerRow, state: IdleState, now: number): Promise<void> {
-  // The full lead, even when this tick is late: the person always has the plan's warning time.
+/** The first warning, claimed with the row as it was read so overlapping ticks send it once. Whether this call claimed it. */
+async function warn(env: CloudEnv, waitUntil: CloudWaitUntil, account: AccountRow, computer: ComputerRow, state: IdleState, now: number): Promise<boolean> {
+  // The full lead, even when this tick is late: the person always has the rule's warning time.
   const deletesAt = Math.max(state.deletesAt, now + state.rule.leadMs);
   const guard = stillIdleGuard(computer, account, now);
-  const claimed = await env.DB.prepare(`
-    update cloud_computers set idle_warned_at = ?, idle_deletes_at = ?, idle_emailed_at = ?, idle_held_at = null, idle_held_reason = null,
-      idle_held_count = null, idle_failed_at = null, idle_failed_count = null
-    where instance_id = ? and deleted_at is null and idle_warned_at is ? and idle_deletes_at is ? and ${guard.sql}
-  `).bind(now, deletesAt, now, computer.instance_id, computer.idle_warned_at ?? null, computer.idle_deletes_at ?? null, ...guard.binds).run();
-  if ((claimed.meta?.changes ?? 0) !== 1) return;
+  const [claimed] = await env.DB.batch([
+    env.DB.prepare(`
+      update cloud_computers set idle_warned_at = ?, idle_deletes_at = ?, idle_emailed_at = null, idle_held_at = null, idle_held_reason = null,
+        idle_held_count = null, idle_failed_at = null, idle_failed_count = null
+      where instance_id = ? and deleted_at is null and idle_warned_at is ? and idle_deletes_at is ? and ${guard.sql}
+    `).bind(now, deletesAt, computer.instance_id, computer.idle_warned_at ?? null, computer.idle_deletes_at ?? null, ...guard.binds),
+    // The email's first try; it replaces what an earlier idle stretch left.
+    env.DB.prepare(`
+      insert into cloud_idle_email_tries (instance_id, user_id, tried_at, tries)
+      select instance_id, user_id, ?1, 1 from cloud_computers where instance_id = ?2 and idle_warned_at = ?1 and idle_emailed_at is null
+      on conflict (instance_id) do update set tried_at = excluded.tried_at, tries = 1
+    `).bind(now, computer.instance_id),
+  ]);
+  if ((claimed?.meta?.changes ?? 0) !== 1) return false;
   computer.idle_warned_at = now;
   computer.idle_deletes_at = deletesAt;
-  computer.idle_emailed_at = now;
+  computer.idle_emailed_at = null;
   logCloud("cloud.idle_cleanup_warned", { instanceId: computer.instance_id, deletesAt });
-  await logStep(env, computer, "warned", state.rule === IDLE_CLEANUP.free ? "free" : "paid", now);
-  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "warned", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}) }, computer.instance_id, now);
-  // A failed send keeps the warning (it shows in ADE); the follow-ups and the delete still wait on their own times.
-  await sendStepEmail(env, waitUntil, account, computer, "warning", idleWarningEmail(computer, { since: state.since, deletesAt }, now), now);
+  await logStep(env, computer, "warned", state.rule.plan, now);
+  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "warned", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), disk: cloudDiskBucket(computer.disk_gb) }, computer.instance_id, now);
+  // The warning shows in ADE from here, whatever the email does.
+  await sendWarning(env, waitUntil, account, computer, { ...state, deletesAt }, now);
+  return true;
+}
+
+/** This tick holds the claim on the computer's warning email: binds the tick's time. */
+const EMAIL_CLAIMED_SQL = "exists (select 1 from cloud_idle_email_tries t where t.instance_id = cloud_computers.instance_id and t.tried_at = ?)";
+
+/**
+ * A follow-up, or a warning email that didn't go out, claimed on the last try.
+ * Each try moves the delete back when what is left is less than the email must
+ * give: the full lead for the first one, `afterLastEmailMs` for a later one.
+ * Whether this call claimed it.
+ */
+async function emailAgain(env: CloudEnv, waitUntil: CloudWaitUntil, account: AccountRow, computer: ComputerRow, state: IdleState, now: number): Promise<boolean> {
+  const deletesAt = Math.max(state.deletesAt, now + (computer.idle_emailed_at == null ? state.rule.leadMs : state.rule.afterLastEmailMs));
+  const guard = stillIdleGuard(computer, account, now);
+  const [claimed] = await env.DB.batch([
+    env.DB.prepare(`
+      insert into cloud_idle_email_tries (instance_id, user_id, tried_at, tries)
+      select instance_id, user_id, ?, 1 from cloud_computers
+      where instance_id = ? and deleted_at is null and idle_emailed_at is ? and idle_warned_at is ? and ${guard.sql}
+      on conflict (instance_id) do update set tried_at = excluded.tried_at, tries = tries + 1 where tried_at is ?
+    `).bind(now, computer.instance_id, computer.idle_emailed_at ?? null, computer.idle_warned_at ?? null, ...guard.binds, computer.idle_email_try?.tried_at ?? null),
+    env.DB.prepare(`update cloud_computers set idle_deletes_at = ? where instance_id = ? and idle_warned_at is ? and ${EMAIL_CLAIMED_SQL}`)
+      .bind(deletesAt, computer.instance_id, computer.idle_warned_at ?? null, now),
+  ]);
+  if ((claimed?.meta?.changes ?? 0) !== 1) return false;
+  if (!await sendWarning(env, waitUntil, account, computer, { ...state, deletesAt }, now)) return true;
+  await logStep(env, computer, "emailed", null, now);
+  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "emailed", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}) }, computer.instance_id, now);
+  return true;
 }
 
 /**
- * A follow-up email, claimed on the last email's time. A send that fails
- * keeps the claim (reported; the in-app warning stands): retrying it would
- * call Clerk and Resend every minute and hold the delete back for good.
+ * Sends the warning email this tick claimed, and records it only once it went
+ * out (or the account has no address to send it to): until then the delete
+ * waits. One key for every try of one email, so a send whose answer was lost arrives once.
  */
-async function followUp(env: CloudEnv, waitUntil: CloudWaitUntil, account: AccountRow, computer: ComputerRow, state: IdleState, now: number): Promise<void> {
-  const guard = stillIdleGuard(computer, account, now);
-  const claimed = await env.DB.prepare(`
-    update cloud_computers set idle_emailed_at = ?
-    where instance_id = ? and deleted_at is null and idle_emailed_at is ? and idle_warned_at is ? and ${guard.sql}
-  `).bind(now, computer.instance_id, computer.idle_emailed_at ?? null, computer.idle_warned_at ?? null, ...guard.binds).run();
-  if ((claimed.meta?.changes ?? 0) !== 1) return;
-  computer.idle_emailed_at = now;
-  const result = await sendStepEmail(env, waitUntil, account, computer, "follow_up", idleWarningEmail(computer, state, now), now);
-  if (result === "failed") return;
-  await logStep(env, computer, "emailed", null, now);
-  captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "emailed", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}) }, computer.instance_id, now);
+async function sendWarning(env: CloudEnv, waitUntil: CloudWaitUntil, account: AccountRow, computer: ComputerRow, state: IdleState, now: number): Promise<boolean> {
+  const first = computer.idle_emailed_at == null;
+  const key = `idle-${computer.instance_id}-${computer.idle_warned_at}-${computer.idle_emailed_at ?? 0}`;
+  const result = await sendStepEmail(env, waitUntil, account, computer, first ? "warning" : "follow_up", idleWarningEmail(computer, state, now), now, key);
+  if (result === "failed") return false;
+  await env.DB.batch([
+    env.DB.prepare(`update cloud_computers set idle_emailed_at = ? where instance_id = ? and idle_warned_at is ? and ${EMAIL_CLAIMED_SQL}`)
+      .bind(now, computer.instance_id, computer.idle_warned_at ?? null, now),
+    env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ? and tried_at = ?").bind(computer.instance_id, now),
+  ]);
+  return true;
 }
 
 /**
@@ -600,7 +748,7 @@ export async function runIdleCleanup(env: CloudEnv, provider: CloudProvider, now
   `).bind(now - MIN_IDLE_TO_WARN_MS).all<ComputerRow>()).results ?? []).filter((computer) => !isPendingId(computer.instance_id));
   if (candidates.length === 0) return;
   // A scout's computer is named as one in its emails (`labelOf`).
-  await withBotLinks(env, candidates);
+  await Promise.all([withBotLinks(env, candidates), withEventWakes(env, candidates, now), withEmailTries(env, candidates)]);
   const byUser = groupByUser(candidates);
   const userIds = JSON.stringify([...byUser.keys()]);
   const [accounts, owned] = await Promise.all([
@@ -619,6 +767,7 @@ export async function runIdleCleanup(env: CloudEnv, provider: CloudProvider, now
   // A server move waiting on its old computer (`timing: "idle"`) hasn't made the new one yet, so no row says `moving_from`.
   const inJobs = await computersInJobs(env);
   let budget = SAVES_PER_TICK;
+  let warnings = WARNINGS_PER_TICK;
   const runs: Promise<void>[] = [];
   for (const account of accountRows) {
     try {
@@ -630,8 +779,10 @@ export async function runIdleCleanup(env: CloudEnv, provider: CloudProvider, now
         if (inMoveOrUpdate(computer, movingSources) || inJobs.has(computer.instance_id)) continue;
         const state = idleStateOf(computer, account, liveUsed, now);
         if (!state) continue;
-        if (state.needsWarning) await warn(env, waitUntil, account, computer, state, now);
-        else if (state.needsFollowUp) await followUp(env, waitUntil, account, computer, state, now);
+        if (state.needsWarning || state.needsEmail) {
+          const send = state.needsWarning ? warn : emailAgain;
+          if (warnings > 0 && await send(env, waitUntil, account, computer, state, now)) warnings -= 1;
+        }
         else if (state.saveDue && budget > 0) {
           const fresh = await claimSave(env, computer.instance_id, now);
           if (!fresh) continue;
@@ -681,6 +832,7 @@ async function freshDue(env: CloudEnv, instanceId: string, now: number): Promise
   await Promise.all([
     hydrateUpstreamCredits(env, [account]),
     withBotLinks(env, ownedRows),
+    withEventWakes(env, [computer], now),
   ]);
   if (inMoveOrUpdate(computer, movingSourcesOf(ownedRows))) return null;
   const state = idleStateOf(computer, account, liveUsedMilli(account, ownedRows, now), now, scheduled);
@@ -740,18 +892,22 @@ async function cameBack(env: CloudEnv, fresh: Fresh, now: number): Promise<CameB
  * account still read as this run read them (not used, kept, given hours back,
  * or booked a timed wake since) and the run still holds the save. The same
  * facts `cameBack` reads, closed in one statement so nothing slips between.
+ * One due sooner for its disk also has no event that can wake it, which would
+ * give it back its plan's days.
  */
 async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<boolean> {
-  const { computer, account } = fresh;
+  const { computer, account, state } = fresh;
+  if (!state.emailedForDelete || computer.backup_rest_at == null || computer.backup_report_state !== "current") return false;
   const claimed = await env.DB.prepare(`
     update cloud_computers set idle_deleting_at = ?
     where instance_id = ? and deleted_at is null and idle_claimed_at = ? and ${NOT_DELETING_SQL}
       and last_awake_at is ? and idle_kept_at is ?
       and (last_active_at is null or last_active_at <= idle_claimed_at)
-      and backup_rest_at is not null and backup_report_state = 'current'
-      and not ${bookedWakeOf("cloud_computers", now)}
+      and backup_rest_at = ? and backup_report_state = 'current'
+      and idle_emailed_at is not null
+      and not ${bookedWakeOf("cloud_computers", now)}${state.rule.usualDays != null ? ` and not ${eventWakeSql("cloud_computers.instance_id", now)}` : ""}
       and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ? and a.plan = ? and a.comp_plan is ?)
-  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
+  `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, computer.backup_rest_at, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
   return (claimed.meta?.changes ?? 0) === 1;
 }
 
@@ -824,7 +980,7 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     }
     logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept, resting: work.resting });
     await logStep(env, computer, "deleted", laneKept ? "lane_kept" : null, now);
-    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "deleted", plan, ...(comp ? { comp: true } : {}) }, computer.instance_id, now);
+    captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "deleted", plan, ...(comp ? { comp: true } : {}), disk: cloudDiskBucket(computer.disk_gb) }, computer.instance_id, now);
     const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
     captureCloudAction(env, waitUntil, account.user_id, { action: "delete", plan, ...(comp ? { comp: true } : {}), origin: "system", tier: tierOf(size) }, computer.instance_id, now);
     await sendStepEmail(env, waitUntil, account, computer, "deleted", idleDeletedEmail(computer, lane.branch, laneKept, now - fresh.state.since), now);
@@ -866,7 +1022,7 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
   }
   await logStep(env, computer, "push_refused", code, now);
   captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "push_refused", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), reason: code }, computer.instance_id, now);
-  if (first && !neverSaved) await sendStepEmail(env, waitUntil, account, computer, "held", idleHeldEmail(computer, reason, retryAt, now, state.rule.days), now);
+  if (first && !neverSaved) await sendStepEmail(env, waitUntil, account, computer, "held", idleHeldEmail(computer, reason, retryAt, now, state.rule), now);
 }
 
 /** The owner's daily report line: what the idle cleanup did on `day`, and how many computers it keeps now because their save failed. */

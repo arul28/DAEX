@@ -52,6 +52,7 @@ import { isChatToolType } from "../../lib/sessions";
 import { goalOpAllowed } from "../../../shared/chatGoals";
 import { chatProfileFor } from "../../../shared/providerCapabilities";
 import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import { restartAgentSession, setChatGoal as setChatGoalFromPalette } from "../terminals/sessionLifecycleActions";
 import {
   appendWorkSearchFilter,
@@ -147,6 +148,7 @@ import { readStoredPrsRoute } from "../prs/prsRouteState";
 import { lanePrTagRoutePath, type LaneTabPrTag } from "../lanes/lanePageModel";
 import { focusShownLanesFilter } from "../../lib/lanesFilterFocus";
 import { useCommandPaletteLanePr } from "./commandPaletteLanePr";
+import { musicPaletteCommands } from "../music/musicPaletteCommands";
 import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
 import { type CopyPlace } from "../projects/accountProjectCopies";
@@ -758,6 +760,10 @@ function CommandPaletteBody({
     // desktop and Android reads below: a closed palette shows no tools, and
     // keying on the tab alone read the simulator status on every switch.
     if (!open || !tabCopyPin) return undefined;
+    if (isBotsScopePin(tabCopyPin)) {
+      setSupportsIosSimulator(false);
+      return undefined;
+    }
     let cancelled = false;
     void window.ade?.iosSimulator?.getStatus(tabCopyPin, { known: true })?.then((status) => {
       if (!cancelled && typeof status.supported === "boolean") {
@@ -925,6 +931,7 @@ function CommandPaletteBody({
         group: "Navigation",
         run: () => navigate("/history"),
       },
+      ...musicPaletteCommands(),
       // Automations is the one tab the web client hides outright: the host
       // registers no `automations.*` action, so its page is a coming-soon
       // screen there. Offering a command that leads to it would be the palette

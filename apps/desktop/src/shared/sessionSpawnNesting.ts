@@ -274,6 +274,39 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
     nestUnderImmediate.set(session.id, parentId);
   }
 
+  // Multi-level quiet-parent pull-up: prune top-down (shallowest ancestor depth
+  // first) so a live/asking/failed/stale grandchild under a done child whose
+  // root ancestor is quiet (snoozed/settled) breaks free as a top-level row
+  // while keeping its own descendants nested under it, independent of input
+  // session order.
+  const depthById = new Map<string, number>();
+  const depthOf = (sessionId: string): number => {
+    const cached = depthById.get(sessionId);
+    if (cached !== undefined) return cached;
+    let depth = 0;
+    let current = sessionId;
+    const seen = new Set<string>([sessionId]);
+    while (true) {
+      const parentId = nestUnderImmediate.get(current);
+      if (!parentId || seen.has(parentId)) break;
+      seen.add(parentId);
+      depth += 1;
+      current = parentId;
+    }
+    depthById.set(sessionId, depth);
+    return depth;
+  };
+  const candidateIds = [...nestUnderImmediate.keys()].sort((a, b) => depthOf(a) - depthOf(b));
+  for (const sessionId of candidateIds) {
+    const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate);
+    if (!rootParentId) continue;
+    const rootParent = byId.get(rootParentId);
+    const child = byId.get(sessionId);
+    if (rootParent && child && isQuietParent(rootParent, nowMs) && isNotDone(child, nowMs)) {
+      nestUnderImmediate.delete(sessionId);
+    }
+  }
+
   const childrenByRootParentId = new Map<string, T[]>();
   const nestedChildIds = new Set<string>();
   const nestedChildToRootParentId = new Map<string, string>();
@@ -299,9 +332,10 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
  * that chat's root parent when the chat is itself a filed subagent.
  */
 export function attachedShellNestParentId(
-  session: Pick<SpawnNestingSession, "id" | "chatSessionId">,
+  session: Pick<SpawnNestingSession, "id" | "chatSessionId" | "toolType">,
   nestedChildToRootParentId: ReadonlyMap<string, string>,
 ): string | null {
+  if (isChatToolType(session.toolType)) return null;
   const parentId = session.chatSessionId?.trim() ?? "";
   if (!parentId || parentId === session.id) return null;
   return nestedChildToRootParentId.get(parentId) ?? parentId;
@@ -311,11 +345,17 @@ export function groupAttachedShellsByParentId<T extends SpawnNestingSession>(
   sessions: readonly T[],
   nestedChildToRootParentId: ReadonlyMap<string, string>,
   visibleParentIds: ReadonlySet<string>,
+  nowMs?: number,
 ): Map<string, T[]> {
+  const byId = nowMs !== undefined ? new Map(sessions.map((session) => [session.id, session] as const)) : null;
   const map = new Map<string, T[]>();
   for (const session of sessions) {
     const parentId = attachedShellNestParentId(session, nestedChildToRootParentId);
     if (!parentId || !visibleParentIds.has(parentId)) continue;
+    if (byId && nowMs !== undefined) {
+      const parent = byId.get(parentId);
+      if (parent && isQuietParent(parent, nowMs) && spawnNestingPhase(session, nowMs) === "needs_you") continue;
+    }
     const list = map.get(parentId) ?? [];
     list.push(session);
     map.set(parentId, list);
@@ -332,15 +372,17 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
     nestSubagents?: boolean;
   },
 ): WorkNesting<T> {
+  const nowMs = options?.nowMs ?? Date.now();
   const nestSubagents = options?.nestSubagents !== false;
   const index = nestSubagents
-    ? indexNestedSubagents(sessions, options)
+    ? indexNestedSubagents(sessions, { ...options, nowMs })
     : emptySpawnNestingIndex<T>();
   const visibleParentIds = options?.visibleParentIds ?? new Set(sessions.map((session) => session.id));
   const attachedShellsByParentId = groupAttachedShellsByParentId(
     sessions,
     index.nestedChildToRootParentId,
     visibleParentIds,
+    nowMs,
   );
   // Attached shells and filed subagents are listed in their chat's actions
   // pane, so here they only leave the top-level rows.

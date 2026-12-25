@@ -4,6 +4,13 @@ import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../.
 import { laneSharePresetRights, type LaneShareRights } from "../../../../desktop/src/shared/laneShareRights";
 import { createLaneShareAgentRate, createLaneShareHostService, type LaneShareAgentRate } from "./laneShareHostService";
 import { createLaneShareMoveService } from "./laneShareMoveService";
+import { filterLaneShareHistory } from "./laneShareGuestScrub";
+import {
+  LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION,
+  evaluateLaneShareGuestCommand,
+  type LaneShareGuestRole,
+} from "./laneShareGuestPolicy";
+import { createLaneShareGuestCommandPrep } from "./laneShareGuestCommandPrep";
 
 type DatabaseSyncType = {
   prepare(sql: string): { run(...params: never[]): unknown; get(...params: never[]): unknown; all(...params: never[]): unknown[] };
@@ -540,5 +547,100 @@ describe("lane share move consent", () => {
     await expect(moves.guestCommand(guest(), { op: "put", moveId: moveId("8"), index: 0, data: "AA==" })).rejects.toThrow();
     expect(landed).not.toHaveBeenCalled();
     moves.dispose();
+  });
+
+  it("scrubs pre-share threadComments from chat_subscribe snapshots without flipping hasOlderHistory", () => {
+    const cutoff = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const filtered = filterLaneShareHistory({
+      sessionId: "s1",
+      events: [{ timestamp: "2026-06-01T12:05:00.000Z", event: { type: "text", text: "after" } }],
+      hasOlderHistory: true,
+      threadComments: [
+        { id: "before", createdAt: "2026-06-01T11:59:59.000Z", body: "secret" },
+        { id: "missing-time", body: "no timestamp" },
+        { id: "after", createdAt: "2026-06-01T12:00:00.000Z", body: "visible" },
+      ],
+    }, cutoff) as { hasOlderHistory: boolean; threadComments: Array<{ id: string }> };
+    expect(filtered.threadComments.map((c) => c.id)).toEqual(["after"]);
+    expect(filtered.hasOlderHistory).toBe(true);
+  });
+
+  it("preserves guest clientId on chat.createThreadComment and allows idempotent retries at the comment cap", async () => {
+    const store = makeStore();
+    const rights = laneSharePresetRights("comment");
+    store.put({ grantId, laneId, rights });
+    const role: LaneShareGuestRole = {
+      guest: true,
+      grantId,
+      userId: "user_guest",
+      clientDeviceId: "dev-guest-1",
+      dpopPublicKey: "pk-guest-1",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: Date.now() - 60_000, receiverName: "Pat" }],
+      name: "Pat",
+      rights,
+      historyFallbackMs: Date.now() - 60_000,
+      sessionLanes: new Map(),
+      rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: Date.now() - 10_000 });
+    const evaluated = evaluateLaneShareGuestCommand({
+      action: "chat.createThreadComment",
+      args: {
+        sessionId: "s1",
+        messageKey: "m1",
+        messageExcerpt: "Reply",
+        anchor: { kind: "text", quote: "step", prefix: "", suffix: "" },
+        body: "Note",
+        clientId: "guest-cid-1",
+      },
+      role,
+      resolveSession,
+    });
+    expect(evaluated.ok).toBe(true);
+    if (evaluated.ok) expect(evaluated.args.clientId).toBe("guest-cid-1");
+
+    // Fill the guest comment cap for session s1, with comment-0 owning clientId "guest-cid-0".
+    for (let i = 0; i < LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION; i += 1) {
+      const hold = store.holdItem(grantId, "comment", "s1", LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION, true);
+      expect(hold).toBeTruthy();
+      store.settleItem(grantId, "comment", hold!, `comment-${i}`);
+    }
+    const { prepareLaneShareGuestCommand: prepare } = createLaneShareGuestCommandPrep({
+      cliTyping: { available: true, reason: null },
+      chat: () => null,
+      laneShareRights: store,
+      logger: { warn: vi.fn() },
+      runningTurns: new Map(),
+      turnOwners: new Map(),
+      resolveSession,
+      laneState: () => "active",
+      projectRoot: () => null,
+      laneWorktreePath: () => null,
+      historyCutoff: () => null,
+    });
+    const run = vi.fn(async (action: string) => {
+      if (action === "chat.listThreadComments") return [{ id: "comment-0", clientId: "guest-cid-0" }];
+      return [];
+    });
+    // Retry of an already-owned comment at the cap is allowed without allocating a new slot.
+    const retry = await prepare(
+      "chat.createThreadComment",
+      { sessionId: "s1", messageKey: "m1", messageExcerpt: "Reply", anchor: { kind: "text", quote: "step", prefix: "", suffix: "" }, body: "Note", clientId: "guest-cid-0" },
+      role,
+      {},
+      run,
+    );
+    expect(retry.ok).toBe(true);
+    if (retry.ok) expect(retry.hold).toBeUndefined();
+    // A brand new comment at the cap is still refused.
+    const brandNew = await prepare(
+      "chat.createThreadComment",
+      { sessionId: "s1", messageKey: "m1", messageExcerpt: "Reply", anchor: { kind: "text", quote: "step", prefix: "", suffix: "" }, body: "Note", clientId: "guest-cid-new" },
+      role,
+      {},
+      run,
+    );
+    expect(brandNew.ok).toBe(false);
+    if (!brandNew.ok) expect(brandNew.refusal.code).toBe("lane_share_limit");
   });
 });

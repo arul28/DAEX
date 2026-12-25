@@ -7,6 +7,9 @@ import type { KeybindingDefinition } from "./types";
  */
 export const KEYBINDING_UNASSIGNED = "none";
 
+/** Kept with a default of none: the keys on most keyboards work already, and few chords are free. */
+export const MUSIC_KEYBINDINGS = { toggle: "music.playPause", next: "music.next", previous: "music.previous" } as const;
+
 export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
   {
     id: "commandPalette.open",
@@ -30,6 +33,24 @@ export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
     id: "shell.music.open",
     description: "Open the Music tab",
     defaultBinding: "Mod+Shift+M",
+    scope: "global"
+  },
+  {
+    id: MUSIC_KEYBINDINGS.toggle,
+    description: "Play or pause music",
+    defaultBinding: KEYBINDING_UNASSIGNED,
+    scope: "global"
+  },
+  {
+    id: MUSIC_KEYBINDINGS.next,
+    description: "Next song",
+    defaultBinding: KEYBINDING_UNASSIGNED,
+    scope: "global"
+  },
+  {
+    id: MUSIC_KEYBINDINGS.previous,
+    description: "Previous song",
+    defaultBinding: KEYBINDING_UNASSIGNED,
     scope: "global"
   },
   {

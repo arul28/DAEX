@@ -209,7 +209,7 @@ userId, name }`) as `metadata.author` on user messages,
 
 - The host removes any caller-sent author and stamps its own; the guest's name comes from the directory, never the guest. An absent author is the host's user.
 - A guest's text is a plain prompt: messages starting with `/` or `!` are refused (`lane_share_plain_text_only`), and no `@chat:` expansion runs.
-- A guest's thread comment joins a send only when the owner names it in `includeGuestComments` with the body `revision` the owner saw.
+- A guest's thread comment joins a send only when the owner names it in `includeGuestComments` with the body `revision` the owner saw. The tick itself is refused when the text changed since (`expectedRevision`).
 - For a guest's message, the agent's text gets a note asking for a `Co-authored-by` trailer (`laneShareCoAuthorNote`), only with a trusted name.
 
 ## Moving a chat to the other person

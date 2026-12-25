@@ -4,9 +4,7 @@
 // the suite default, because the config's own default is already scaled.
 //
 // Assertion failures still fail; only the clock is loosened, and only on
-// Windows. The factor defaults to 2 (the desktop app's ratio); this package
-// raises it to 3 for the suite default, which was its own ratio before the
-// helper existed. Keep the shape in step with apps/desktop/vitest.timeouts.ts.
+// Windows. Keep the shape in step with apps/desktop/vitest.timeouts.ts.
 export function windowsScaledTimeout(ms: number, factor = 2): number {
   return process.platform === "win32" ? ms * factor : ms;
 }

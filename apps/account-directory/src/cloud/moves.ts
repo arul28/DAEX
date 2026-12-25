@@ -46,7 +46,7 @@ import {
 } from "./jobs";
 import { machineLaunchMinVersion, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
-import { cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, smallestSizeWith, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import {
   deleteComputer,
@@ -254,7 +254,7 @@ export function moveRecordOf(job: JobRow): CloudMoveRecord {
     sourceName: sourceNameOf(job),
     targetInstanceId: job.target_instance_id,
     to: params.to,
-    sizeId: sizeOf(params)?.tier ?? null,
+    ...sizeFactsOf(sizeOf(params)),
     state: job.state as CloudMoveState,
     step: job.step,
     message: job.message ?? "",
@@ -838,9 +838,18 @@ async function liveMoveOf(env: CloudEnv, sourceId: string): Promise<JobRow | nul
     .bind(MOVE_JOB_KIND, sourceId).first<JobRow>();
 }
 
-/** The size a move makes: the one asked for (of the new kind), else the same CPU and memory, else the smallest. */
-function moveSizeOf(source: ComputerRow, to: CloudMoveKind, sizeId: unknown, resources: unknown): CloudSize | string {
+/**
+ * The size a move makes: the one asked for (of the new kind), else the same
+ * CPU and memory, else the smallest with no less memory. To a full computer that
+ * can be a legacy shape (2 CPU, 4 GB; 4 CPU, 32 GB): apps in use move to it, asked or not.
+ */
+function moveSizeOf(source: ComputerRow, to: CloudMoveKind, { shapeId, sizeId, resources }: Record<string, unknown>): CloudSize | string {
   const type = typeOf(to);
+  if (shapeId != null) {
+    const asked = askedSize({ shapeId });
+    if (!asked) return "That size isn't one DAEX Cloud offers.";
+    return asked.type === type ? asked : `That size isn't a ${kindLabel(to)}'s.`;
+  }
   if (sizeId != null) {
     const asked = cloudSizeForTier(sizeId as CloudTierId);
     if (!asked) return "That size isn't one DAEX Cloud offers.";
@@ -851,7 +860,7 @@ function moveSizeOf(source: ComputerRow, to: CloudMoveKind, sizeId: unknown, res
     const shape = typeof resources === "object" ? resources as { cpu?: unknown; memoryGb?: unknown } : {};
     return cloudSizeFor(type, shape.cpu, shape.memoryGb) ?? `That size isn't a ${kindLabel(to)}'s.`;
   }
-  return cloudSizeFor(type, source.cpu, source.memory_gb) ?? cloudSizeFor(type, 2, 4)!;
+  return cloudSizeFor(type, source.cpu, source.memory_gb) ?? smallestSizeWith(type, source.memory_gb) ?? "Pick a size for it.";
 }
 
 /** `POST /cloud/instances/:id/move`. */
@@ -890,7 +899,7 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
   if ((source.type === "vm" ? "vm" : "default") === typeOf(to)) {
     return fail("already_that_kind", `It's already a ${kindLabel(to)}. Use Resize to change its size.`, 409);
   }
-  const size = moveSizeOf(source, to, body.sizeId, body.resources);
+  const size = moveSizeOf(source, to, body);
   if (typeof size === "string") return badRequest(size);
   // One move of a computer at a time: a second ask answers the one already running.
   const running = await liveMoveOf(env, source.instance_id);

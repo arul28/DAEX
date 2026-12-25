@@ -96,7 +96,16 @@ final class BackgroundInput {
     }
 
     /// Makes the window its app's key window, for keys that follow, and nothing else.
-    func makeKeyWindow(_ target: Target) {
+    ///
+    /// `current` is the key window the app has now. An app that is not in front
+    /// keeps that one until it hears that the window lost the focus: Safari
+    /// ignored the records for its second window, and keys went to the first.
+    func makeKeyWindow(_ target: Target, replacing current: UInt32? = nil) {
+        if let current, current != target.windowId, let psn = symbols.processSerialNumber(target.pid) {
+            _ = symbols.postRecord(psn, BackgroundEventRecord.focus(windowId: current, gained: false))
+            // The app reads the two records as one when they arrive together.
+            pause(0.01)
+        }
         _ = deliver(target) { _ in pause(0.03) }
     }
 

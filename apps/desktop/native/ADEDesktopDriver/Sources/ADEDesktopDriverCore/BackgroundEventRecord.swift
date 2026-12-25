@@ -20,12 +20,13 @@
 public enum BackgroundEventRecord {
     public static let length = 0xF8
 
-    public static func focus(windowId: UInt32) -> [UInt8] {
+    /// `gained` tells the window that it has the focus, `false` that it lost it.
+    public static func focus(windowId: UInt32, gained: Bool = true) -> [UInt8] {
         var record = [UInt8](repeating: 0, count: length)
         record[0x04] = 0xF8
         record[0x08] = 0x0D
         write(windowId, into: &record)
-        record[0x8A] = 0x01
+        record[0x8A] = gained ? 0x01 : 0x02
         return record
     }
 

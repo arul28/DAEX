@@ -376,11 +376,15 @@ extension LaneShareGuestConnection {
       }
       let turnActive = payload["turnActive"] as? Bool
       let truncated = (payload["truncated"] as? Bool) == true
+      let threadComments: [ChatThreadComment]? = (payload["threadComments"] as? [Any]).map { raw in
+        raw.compactMap { try? Self.decode($0, as: ChatThreadComment.self) }
+      }
       onChatSnapshot?(LaneShareGuestChatSnapshot(
         sessionId: sessionId,
         events: decoded,
         turnActive: turnActive,
-        truncated: truncated
+        truncated: truncated,
+        threadComments: threadComments
       ))
     case "chat_event":
       guard let payload,
@@ -398,6 +402,11 @@ extension LaneShareGuestConnection {
       }
       onChatEvent?(envelope)
       let eventType = eventDict["type"] as? String
+      if eventType == "session_meta_updated",
+         let rawComments = eventDict["threadComments"] as? [Any] {
+        let decodedComments = rawComments.compactMap { try? Self.decode($0, as: ChatThreadComment.self) }
+        onThreadComments?(sessionId, decodedComments)
+      }
       let turnStatus = eventDict["turnStatus"] as? String
       if eventType == "done" || (eventType == "status" && turnStatus != "started") {
         Task { @MainActor [weak self] in

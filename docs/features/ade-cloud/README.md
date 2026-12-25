@@ -124,7 +124,8 @@ private Cloudflare Artifacts Git hosting and serverless publish; `surveys/`
 Desktop and Web surveys.
 
 Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `store.ts`,
-`plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `provider.ts`
+`plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `cronReconcile.ts`,
+`adoptedActionAnalytics.ts`, `provider.ts`
 (the only code that knows Agent 37's API), `contract.ts`, `chats.ts`,
 `chatMessages.ts`, `sessionCopies.ts`, `gitSummaries.ts`, `mentionSnapshots.ts`,
 `forkCapsules.ts`, `prProof.ts`,
@@ -675,13 +676,26 @@ Medium-hour; the person sees credits.
 | Pro | $20 | 600 | 10 | $0.04 | yes |
 | Max | $50 | 2,000 | 20 | $0.04 | yes |
 
-- **Sizes** (`catalog.sizes`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
-  GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 50 GB), X-Large (4/16
-  full, 4x, 100 GB). The DAEX Cloud iPhone draws one credit a minute,
+- **Sizes** (`catalog.sizes`, `plans.ts`): Small (2 vCPU / 4 GB, uses no credits, disk <=12
+  GB), Medium (4/8, 1x, 20 GB), Large (4/8 full, 2.5x, 48 GB), X-Large (4/16
+  full, 4x, 60 GB). Those four rows are frozen: every app in use reads them by
+  `tier`. Four more are read but not listed yet (`offered: false`): `c-4x16`
+  (1.65x, 40 GB), `c-4x32` (2.9x, 60 GB), `vm-2x8` (2x, 40 GB) and `vm-8x32`
+  (8x, 80 GB). A request names a size by `shapeId` (the row's `id`), by `type`,
+  `cpu` and `memoryGb`, or by tier. `vm-2x4` and `vm-4x32` (`legacy`) stay only
+  for the computers that run at them (their disks grow to 48 and 60 GB):
+  nothing new starts at one or resizes into one, but a lane kept without its
+  computer may come back at the one it had. A message that restores a kept
+  lane without naming a size gets the lane's last one only when it is one of
+  the four rows, else Small, as apps in use say. The DAEX Cloud iPhone draws one credit a minute,
   charged by the second (`credits.ts`, `phones.ts`); the Mac stays by the whole minute. Pricing v3 changes the shown scale and these
   rates: [the ad price](#the-ad-price-pricing-v3-behind-a-switch).
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
-  `tier_limit`); no extra disk is sold.
+  `tier_limit`); no extra disk is sold. A computer whose disk is over its
+  size's maximum (from before the maximum came down) keeps it: it can't grow
+  further, a copy of it holds the same disk, and it can change to any size of
+  its own kind with no less memory, or from `vm-4x32` down to X-Large
+  (`keepsItsDisk`).
 - **Computer limit** counts every computer, asleep or not; at the limit, 403
   `computer_limit` with `CloudComputerLimitDetail` (least recently used lanes,
   the next plan). The count is inside `reserveComputer`'s conditional insert.
@@ -726,7 +740,18 @@ Freeing keeps the lane and chats (reason `plan_limit`).
 ### Idle cleanup
 
 `idleCleanup.ts`, minute cron. Free: warning at 2 days idle, delete at 3. Paid:
-warning at 7, delete at 10. Never sooner than the stored `idle_deletes_at` plus
+warning at 7, delete at 10. A disk bills asleep as awake, so a bigger one goes
+sooner, on the shorter of the plan's days and the disk's
+(`cloudIdleCleanupDays`): over 20 GB, 4 days (warning at 2; Free keeps its 3);
+over 40 GB, 2 days on any plan (warning at 1). A computer that a saved rule or a
+waiting chat's event can wake (`cloud_event_wakes`) keeps its plan's days. The
+first warning always gives its full lead, so a computer already past a shorter
+rule is warned first. A delete waits for the last warning email to have gone
+out: one that failed (Resend refused it, Clerk couldn't say the address) is sent
+again under the same idempotency key after 5, 10, 20 ... minutes, at most 6
+hours (`cloud_idle_email_tries`), and moves the delete back. An account with no
+address has the in-app warning only. A resize or a disk grow counts as use.
+Never sooner than the stored `idle_deletes_at` plus
 the last email's gap; never for an account out of credits, or a computer awake,
 moving, updating or with a booked wake. Use, credits back, a booked wake or
 **Keep it** (`POST /cloud/instances/:id/keep`, no wake) restart the clock. A
@@ -734,7 +759,10 @@ computer is deleted only while it rests with every lane saved
 (`saveBeforeDelete`, needs `backup_rest_at`); otherwise it is held with a reason
 and re-read with a doubling wait. The lane stays (reason `idle_cleanup`) and the
 next message makes a new computer. The warning lists ignored files that would be
-lost (`cloudIgnoredFiles.ts`).
+lost (`cloudIgnoredFiles.ts`); for a disk over 20 GB it also says why the
+computer goes sooner and that nothing outside the lane's folder (Docker volumes,
+virtual machines) is saved. A disk grow that shortens the days says so before
+it runs and on its chat card (`idleDaysAfterGrowSentence`).
 
 A held computer's notice, lane band, cloud menu, Computer tab and email share
 one word builder, `idleHeldWords` (`contract.ts`): what happened, the one
@@ -807,7 +835,8 @@ for the current branch tips.
   line out only when its id says that this save had the same stashes
   (`SAVED_STASHES_LINE_ID`). A lane kept without a computer tells its next one
   where its work was saved (`CLOUD_KEPT_LANE_MACHINE_KEY_METADATA`), so they come
-  back also for a lane with no saved chat. A move does not carry or name them yet.
+  back also for a lane with no saved chat. A move does not carry them, so they keep
+  the old computer, and the answer says so.
 - **A save never lets go of the only copy** of work that a local branch has: a
   commit, or a file with the same content. When an upload would replace it, the
   save first stores it as `branch:kept-<hash>`, which comes back as
@@ -870,8 +899,8 @@ see the restart is expected and their work/agents are safe, and auto-resumes cha
 after the restart (cause `disk_grow`). Inside the size's maximum it needs no card
 approval; past it the server refuses (`tier_limit`). Disks grow in 4 GB steps from
 a 4 GB start (warm snapshots also step up on launch via `snapshotStartDiskGb` when
-`size_bytes` would leave under 2 GB free), so a maximum off that ladder (Large's
-50 GB) tops out at the last whole step (48): a `--disk` at or under the maximum
+`size_bytes` would leave under 2 GB free), so a maximum off that ladder (50 GB, from an
+older server) tops out at the last whole step (48): a `--disk` at or under the maximum
 stops there and says why, while a `--free` that needs more than it is refused.
 
 A person grows one by hand with **Grow disk**: the chat header's menu, Manage
@@ -2604,7 +2633,9 @@ and cloud automations send it with no computer. Routes:
   `daex chat launch-cancel --machine cloud --delete-computer`
   (the person only), and `daex cloud jobs cancel`, whose approval shows it.
   Every other cancel sends none, and the desktop's own delete after a server
-  cancel skips a kept computer. A brain that restarts during a sign-in wait
+  cancel skips a kept computer. A failed launch can have a computer that sleeps
+  by now. A cancel does not wake it: when it does not answer, or no longer has
+  the launch, the server alone decides. A Retry and "Start anyway" wake it. A brain that restarts during a sign-in wait
   reports "joined" before its new wait: that is the same wait (its step and
   its end stay, nothing is charged); only the sign-in stage done, or
   "running", "done" or "failed", ends it. A failed launch with a kept computer reads its
@@ -3030,8 +3061,12 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   freeze, so the server wakes it again once that sleep is done
   (`idle_sleep_rewoken` power log row with the message id, then a `wake`):
   once a message, and only for one that came in the minute before the ask or
-  during it. A Mac's rewake is a new session that waits for the stop's drive
-  save; its brain drains the queue at its start.
+  during it. That wake's drain says when the server read the computer asleep
+  (`ade cloud messages drain --slept-at <ms>`), since a pause of a few seconds
+  looks like none to the brain: a freeze from before that time ends, also one
+  whose ask lost its answer to the sleep, and a later one holds. A message that
+  wakes a resting Linux computer says it too. A Mac's rewake is a new session
+  that waits for the stop's drive save; its brain drains the queue at its start.
   The person's Sleep, the server's own sleeps and stops, and a delete never
   wait.
 - **The idle sleep's freeze** (`cloudKeepAwake.ts`, `cloudDeleteFreeze.ts`).
@@ -3079,6 +3114,14 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   save chats and backups, freeze new work), then sleeps. A chat that waits on an
   open card keeps it (`keepWaitingOnPerson`); the backups of that sleep then
   never count as complete, so a move wakes the computer first.
+  Under the freeze the message queue claims nothing, so a message stays the
+  server's (`deliverInOrder`). A message sent after the person pressed Sleep
+  wakes the computer again once the sleep is done, once a message, as after an
+  idle sleep; an older one waits for the next wake. After the prepare the brain
+  watches its clocks as it does for its idle sleep (`watchPersonSleep`), so it
+  notices every wake within seconds: the freeze ends and its queue, timers and
+  pings go on. An idle sleep still being asked for gives its freeze up to the
+  person's Sleep, so its refusal can't open the door for work after the backups.
 - `prepare-stop` marks chats whose turn it interrupted, so their saved row reads
   Stopped, not Done.
 - Capsules and copies are replaced atomically and each owns its storage key
@@ -3204,12 +3247,16 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 - **Native typechecking** in desktop and CLI uses TypeScript 7 via
   `scripts/run-ts7-sized.mjs`. It sizes Go's soft memory limit from RAM and
   swap within container limits. Set `GOMEMLIMIT` to override the target.
-  Peak memory can exceed it.
+  Peak memory can exceed it. The desktop's `tsconfig.json` `paths` skip about
+  4,800 package declaration files: `@phosphor-icons/react` reads one generated
+  file, and `@lobehub/ui` reads the module Vite aliases it to.
+  `npm run typecheck` first fails if either does not match the installed
+  packages. After an icon update, run `npm run types:phosphor` in
+  `apps/desktop`.
 - **Node heap sizing** for desktop lint (`lint`, `lint:ci`) and the CLI's
   tsup build comes from `scripts/run-node-sized.mjs`. On macOS and Linux,
   the tool replaces the launcher process.
-  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
-  and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
+  `lint:ci` (`apps/desktop/scripts/lint-ratchet.mjs`) runs oxlint and keeps an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`
   outside CI (`--no-cache` disables it).
 - **A Mac's drive** is a fixed 20 GB and never grows. Its refusal says how to
@@ -3518,3 +3565,10 @@ migration `0106_cloud_repo_snapshots.sql`):
   `DELETE /cloud/snapshots/:id`). Snapshots are capped at 10 per account (LRU
   evicted), pruned after 14 days idle, deleted on account deletion, and never billed
   against user credits.
+- **Timeout/replay adoption parity:** Launches adopted outside the synchronous
+  create response (after a Cloudflare 524 origin timeout, replay, list read, or
+  minute tick) still populate `cloud_launches.snapshot_info_json` (queueing warm
+  builds on completion), touch `last_used_at` on `ready`/`saving` warm snapshots
+  without bumping `updated_at`, and emit `ade_cloud_action` once via the winning
+  D1 adoption (`adoptedActionAnalytics.ts`). `ade_repo_snapshot` is server-only
+  create metadata and stripped from client writes.

@@ -122,6 +122,12 @@ function writeMinimalXcodeProject(
   return projectPath;
 }
 
+/** A Mac whose only answer is its list of simulators. */
+const deviceListRun = (devicesJson: string) => vi.fn(async (command: string, commandArgs: string[]) => ({
+  stdout: command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json" ? devicesJson : "",
+  stderr: "",
+}));
+
 /**
  * A fake vendored helper.
  *
@@ -553,12 +559,7 @@ describe("iosSimulatorService Simulator.app launch visibility", () => {
     // returns into a durable agent transcript. The shape is useful there; the
     // token is the stream's only authorization and must not be.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: simulatorDevicesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
+    const runMock = deviceListRun(simulatorDevicesJson);
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
     const helper = fakeSimHelper();
     const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
@@ -599,13 +600,8 @@ describe("iosSimulatorService Simulator.app launch visibility", () => {
     // Sessions and streams are per-lane now. A project-wide stream meant
     // `stream-stop` on one lane killed the other lane's picture.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: simulatorDevicesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
-    const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
+    const { run } = simulatorRunMock();
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
     const helper = fakeSimHelper();
     const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
     const service = createIosSimulatorService({
@@ -626,6 +622,12 @@ describe("iosSimulatorService Simulator.app launch visibility", () => {
       expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(false);
       // The other lane is untouched — the whole point of keying by lane.
       expect(service.getStreamStatus({ laneId: "lane-b" }).running).toBe(true);
+
+      // Nor does a chat in no lane stop lane-b's view, or look for an element on lane-b's phone.
+      expect((await service.shutdown({ chatSessionId: "chat-c" })).released).toBe(false);
+      expect(service.getStreamStatus({ laneId: "lane-b" }).running).toBe(true);
+      await service.findElement({ chatSessionId: "chat-c", query: { text: "Save" } });
+      expect(new Set(helper.sent.filter(({ type }) => type === "ax-describe").map(({ udid }) => udid))).toEqual(new Set(["device-1"]));
     } finally {
       service.dispose();
       restoreHelper();
@@ -975,10 +977,6 @@ describe("iosSimulatorService launch concurrency and ownership", () => {
     }
   });
 
-  // `launch-progress` broadcasts project-wide. Unstamped, a second drawer
-  // renders this launch's stepper over its own live view and — never seeing a
-  // terminal step it recognises as its own — the overlay sticks there.
-
   it("transfers ownership on attach takeOver without a shutdown, and still guards plain attach", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-attach-takeover-`);
@@ -988,7 +986,7 @@ describe("iosSimulatorService launch concurrency and ownership", () => {
     const service = createIosSimulatorService({ projectRoot, logger: noopLogger });
 
     try {
-      await service.launch({ projectRoot, build: true, chatSessionId: "chat-A" });
+      await service.launch({ projectRoot, build: true, laneId: "lane-A", chatSessionId: "chat-A" });
       // A different chat cannot attach without takeOver.
       expect(() => service.attachToChatSession("chat-B", "chat-B"))
         .toThrow(new RegExp(IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE));
@@ -1022,9 +1020,13 @@ describe("iosSimulatorService launch concurrency and ownership", () => {
     const service = createIosSimulatorService({ projectRoot, logger: noopLogger });
 
     try {
-      await service.launch({ projectRoot, build: true, chatSessionId: "chat-A" });
+      await service.launch({ projectRoot, build: true, laneId: "lane-A", chatSessionId: "chat-A" });
       expect(await service.releaseIfOwnedBy("chat-B")).toMatchObject({ released: false });
       expect((await service.getStatus()).activeSession).not.toBeNull();
+      // A turn's end leaves the app up with no owner: still lane-A's, so no chat of another lane ends it.
+      expect(await service.releaseIfOwnedBy("chat-A", { keepRunning: true })).toMatchObject({ released: true });
+      expect(await service.shutdown({ chatSessionId: "chat-B" })).toMatchObject({ released: false });
+      await service.launch({ projectRoot, build: true, laneId: "lane-A", chatSessionId: "chat-A" });
       expect(await service.releaseIfOwnedBy("chat-A")).toMatchObject({ released: true });
       expect((await service.getStatus()).activeSession).toBeNull();
     } finally {
@@ -1214,12 +1216,7 @@ describe("iosSimulatorService device tool targeting", () => {
     // every appearance, location and log call fell through to "the first booted
     // iPhone", which is another simulator as soon as two are up.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: twoBootedIphonesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
+    const runMock = deviceListRun(twoBootedIphonesJson);
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
     const service = createIosSimulatorService({ projectRoot: os.tmpdir(), logger: noopLogger });
 
@@ -1247,17 +1244,10 @@ describe("iosSimulatorService device tool targeting", () => {
   it("resolves lane-less callers from their worktree before active lanes", async () => {
     // A shell with no ADE_LANE_ID — every OpenCode agent, because a shared
     // `opencode serve` cannot carry a per-chat environment — sends its
-    // workspace as projectRoot and no lane id. The service used that path for
-    // the BUILD root and then resolved the lane by "the one lane running
-    // something", so lane-b's screenshot was filed against lane-a. That is a
-    // cross-lane leak of an agent's own proof.
+    // workspace as projectRoot and no lane id. The service read that path only as
+    // the BUILD root, so lane-b's screenshot was filed against the busy lane-a.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
-      if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
-        return { stdout: twoBootedIphonesJson, stderr: "" };
-      }
-      return { stdout: "", stderr: "" };
-    });
+    const runMock = deviceListRun(twoBootedIphonesJson);
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run: runMock, commandExists: () => true });
     const laneRoots: Record<string, string> = {
       "lane-a": path.join(os.tmpdir(), "ade-lane-a"),
@@ -1279,8 +1269,10 @@ describe("iosSimulatorService device tool targeting", () => {
       const status = await service.getStatus({ projectRoot: path.join(laneRoots["lane-b"]!, "apps", "ios") } as never);
       expect(status.laneId).toBe("lane-b");
 
-      // And a caller standing nowhere in particular still reaches the one
-      // occupied lane, which is the behaviour that guard was added for.
+      // A chat, or a folder in no lane, is somebody else: never the busy lane-a's simulator.
+      expect((await service.getStatus({ chatSessionId: "chat-c" } as never)).laneId).toBeNull();
+      expect((await service.getStatus({ projectRoot: path.join(os.tmpdir(), "elsewhere") } as never)).laneId).toBeNull();
+      // Only a caller standing nowhere in particular reaches the one occupied lane.
       expect((await service.getStatus()).laneId).toBe("lane-a");
     } finally {
       service.dispose();

@@ -113,6 +113,10 @@ function buildXcodebuildTestArgs(spec: AppleTestRunSpec): string[] {
   if (spec.testPlan?.trim()) argv.push("-testPlan", spec.testPlan.trim());
   for (const id of spec.onlyTesting ?? []) if (id.trim()) argv.push(`-only-testing:${id.trim()}`);
   for (const id of spec.skipTesting ?? []) if (id.trim()) argv.push(`-skip-testing:${id.trim()}`);
+  // After a failure, and after some runs where every test passed, xcodebuild
+  // collects a simulator sysdiagnose (`simctl diagnose`, up to 10 minutes)
+  // before it exits. The result bundle holds the failures without it.
+  if (!spec.buildOnly) argv.push("-collect-test-diagnostics", "never");
   argv.push(spec.buildOnly ? "build-for-testing" : "test");
   return argv;
 }

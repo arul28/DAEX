@@ -384,6 +384,13 @@ prompt, file, project, computer, model, URL, layout or widget setting. A
 per-value 24-hour dedupe holds it to at most 19 events a day per installation,
 under the existing `ade_feature_used` budget.
 
+The desktop main process adds two facts about the Music tab
+(`main/services/music/registerMusicIpc.ts`): `music_connected`, how connecting
+Apple Music ended (`completed`, `cancelled`, `failed`), and
+`music_player_chosen`, which player the person switched to (`player_apple`,
+`player_spotify`). Never a song, a search, a playlist or an account. A one-hour
+dedupe per value bounds both.
+
 **New-chat page.** The Work tab's per-project new-chat page records two
 renderer facts as `ade_feature_used` with `feature: "work"`
 (`renderer/components/projectDashboard/projectDashboardAnalytics.ts`, at the
@@ -554,6 +561,14 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
 
+**What a DAEX Cloud day cost.** `ade_cloud_day` is sent for every account with a
+power change, a disk or any cost that day, so an account whose computers slept
+all day, or with only repository snapshots stored, is in it. A Mac's minutes are
+in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
+`phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
+on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
+(`cloud_account_days`) and the owner's daily report.
+
 **Gifted plans and owner bonus credits.** Server-side plan-bearing PostHog
 events (`ade_cloud_action`, `ade_cloud_day`, `ade_cloud_phone`,
 `ade_cloud_idle_cleanup`, `ade_free_models_refused`, `ade_free_models_bar`,
@@ -594,7 +609,7 @@ existing `ade_feature_used` budget.
 (`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)
 records why a ready automatic update waited: closed `defer_*` outcomes only
 (`defer_os_active`, `defer_runtime_busy`, `defer_unsaved_editors`,
-`defer_voice_dictation`, `defer_recording`, `defer_remote_interaction`,
+`defer_voice_dictation`, `defer_recording`, `defer_music`, `defer_remote_interaction`,
 `defer_scheduled_work`, `defer_power_event`, `defer_safety_check`,
 `defer_agents_running`, `defer_work_unknown`). Never file paths, project names,
 versions, or error strings. A four-hour dedupe key per action and outcome bounds
@@ -822,7 +837,8 @@ Only the production build receives the public `VITE_POSTHOG_*` values.
 Each settled agent turn sends one `$ai_generation`
 (`captureAgentTurnSettledAnalytics`, `agentTurnProductAnalytics.ts`, from
 desktop main and the brain): `$ai_provider` (the closed provider list),
-`$ai_model` (the model id only when it is in `MODEL_REGISTRY`, else `other`),
+`$ai_model` (the model id only when it is in `MODEL_REGISTRY` or
+`ADE_FREE_MODELS`, else `other`),
 token counts, `$ai_total_cost_usd`, `$ai_latency`, `$ai_is_error`, `feature`
 and `outcome`; a failed turn adds a closed `error_kind` (`turnFailureKind`).
 `$ai_trace_id` is the salted session hash. There is no field for a prompt,
@@ -1078,8 +1094,8 @@ Clients:
 Servers and operations:
 
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
-  `src/cloud/analytics.ts`; `apps/worker-common/src/posthogLogs.ts` for the
-  Workers.
+  `src/cloud/analytics.ts`, `src/cloud/adoptedActionAnalytics.ts`;
+  `apps/worker-common/src/posthogLogs.ts` for the Workers.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.

@@ -1661,7 +1661,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "agents.dictation",
     label: "Dictation",
-    keywords: ["voice input", "dictation", "microphone", "speech", "whisper", "transcribe"],
+    keywords: ["voice input", "dictation", "microphone", "speech", "whisper", "transcribe", "pause music"],
     tab: "voice",
     anchor: "voice-input",
     scope: "account",

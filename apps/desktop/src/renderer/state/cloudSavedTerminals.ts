@@ -23,7 +23,9 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     goal: null,
     toolType: (row.kind === "shell" ? "shell" : row.toolType ?? "shell") as TerminalSessionSummary["toolType"],
     title: row.title ?? (row.kind === "shell" ? "Shell" : "CLI"),
-    status: "completed",
+    // A CLI or shell that was still running when its cloud computer slept did
+    // not finish: mark it disposed so nesting and status pills read Stopped.
+    status: row.status === "running" ? "disposed" : "completed",
     startedAt: activity,
     endedAt: activity,
     exitCode: null,

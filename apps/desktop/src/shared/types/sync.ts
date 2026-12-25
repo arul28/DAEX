@@ -1,4 +1,5 @@
 import type { SessionToolUse } from "../sessionToolUse";
+import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type {
@@ -2754,6 +2755,13 @@ export type SyncChatSubscribeSnapshotPayload = {
    * lane was). Clients show the chat as deleted. Absent means found.
    */
   sessionFound?: boolean;
+  /**
+   * Authoritative thread comments for local project chats at subscribe time.
+   * Comment mutations are emitted as transient envelopes (never written to the
+   * transcript log), so sending the list on every snapshot and resume ack lets
+   * reconnecting clients converge immediately without a second round-trip.
+   */
+  threadComments?: ChatThreadComment[];
   /**
    * Set when the host could not serve this subscribe at all. `events` is then
    * empty and is NOT a snapshot: the client keeps what it has, shows

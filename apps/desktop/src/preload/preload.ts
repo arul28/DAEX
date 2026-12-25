@@ -20,6 +20,7 @@ import type {
 } from "../shared/types/chat";
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
 import { supportsMacPasswordAutofill } from "../shared/macPasswordAutofill";
+import { isBotsScopePin } from "../shared/botScreen";
 import { doesChatEventMutateSummaryCache } from "../shared/chatEventFilter";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
@@ -229,8 +230,8 @@ import type {
 import { isRemoteEditorOpenRequest, type EditorTarget, type OpenPathInEditorRemote, type OpenPathTarget } from "../shared/editorTargets";
 import type { InstalledBrowser } from "../shared/browserTargets";
 import { projectBindingKey } from "../shared/projectIdentity";
-import { machineNameForBinding } from "../shared/machineIdentity";
-import { THIS_MACHINE_SCOPE_KEY } from "../shared/machineScope";
+import { machineNameForBinding, THIS_MACHINE_NAME } from "../shared/machineIdentity";
+import { machineScopePin, THIS_MACHINE_SCOPE_KEY } from "../shared/machineScope";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type {
   ProjectRemovalOutcome,
@@ -255,7 +256,7 @@ import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSi
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaneBackup, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
-import type { CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
+import type { CloudLaunchFreeModelResult, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import {
   EPHEMERAL_LOOPBACK_PORT_MIN,
   loopbackOriginLabel,
@@ -3493,14 +3494,17 @@ async function listDevServersForPin(
   pin: OpenProjectBinding | null | undefined,
 ): Promise<DevServersResult> {
   const remote = await resolveRemoteBindingForPin(pin);
+  const botsScope = isBotsScopePin(pin);
   const [runtimeServers, localServers] = await Promise.all([
-    callPinnedOrBoundRuntimeActionOr<DevServersResult>(
-      pin,
-      "work_tools",
-      "listDevServers",
-      { args },
-      async () => ({ servers: [] }),
-    ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
+    botsScope
+      ? Promise.resolve([] as DevServerRecord[])
+      : callPinnedOrBoundRuntimeActionOr<DevServersResult>(
+        pin,
+        "work_tools",
+        "listDevServers",
+        { args },
+        async () => ({ servers: [] }),
+      ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
     remote
       ? Promise.resolve([] as DevServerRecord[])
       : (ipcRenderer.invoke(IPC.localhostGetDevServers, args) as Promise<DevServersResult>)
@@ -6612,18 +6616,36 @@ function bindInvokeWithArg<Input, Result>(channel: string) {
   return async (input: Input): Promise<Result> => ipcRenderer.invoke(channel, input);
 }
 
-function bindScopedInvokeWithoutArgs<Result>(domain: string, action: string, channel: string) {
+type RuntimePin = OpenProjectBinding | null | undefined;
+
+/**
+ * The route for a call about a computer's tools cache, which no project owns.
+ * A page can hold a local project's pin before this window may use that folder
+ * (a first-run gate), and main then refuses the call. The machine scope is the
+ * same brain, so a status read still sees the download that brain is running.
+ */
+function toolsCachePin(pin: RuntimePin): RuntimePin {
+  return pin?.kind === "local" ? machineScopePin({ kind: "this", name: THIS_MACHINE_NAME }) : pin;
+}
+
+function bindScopedInvokeWithoutArgs<Result>(
+  domain: string,
+  action: string,
+  channel: string,
+  route: (pin: RuntimePin) => RuntimePin = (pin) => pin,
+) {
   return async (pin?: OpenProjectBinding | null): Promise<Result> =>
-    callPinnedOrBoundRuntimeActionOr(pin, domain, action, {}, () => ipcRenderer.invoke(channel));
+    callPinnedOrBoundRuntimeActionOr(route(pin), domain, action, {}, () => ipcRenderer.invoke(channel));
 }
 
 function bindScopedInvoke<Input extends Record<string, unknown>, Result>(
   domain: string,
   action: string,
   channel: string,
+  route: (pin: RuntimePin) => RuntimePin = (pin) => pin,
 ) {
   return async (args: Input, pin?: OpenProjectBinding | null): Promise<Result> =>
-    callPinnedOrBoundRuntimeActionOr(pin, domain, action, { args }, () => ipcRenderer.invoke(channel, args));
+    callPinnedOrBoundRuntimeActionOr(route(pin), domain, action, { args }, () => ipcRenderer.invoke(channel, args));
 }
 
 // A new window can receive a request before its app shell mounts. Keep only
@@ -7814,15 +7836,15 @@ const adeBridge = {
       return aiStatusCache.get(cacheKey, pin);
     },
     getOpenCodeRuntimeDiagnostics: bindScopedInvokeWithoutArgs<OpenCodeRuntimeSnapshot>("ai", "getOpenCodeRuntimeDiagnostics", IPC.aiGetOpenCodeRuntimeDiagnostics),
-    isOpenCodeInstalled: bindScopedInvokeWithoutArgs<{ installed: boolean; source: "user-installed" | "tools-cache" | "bundled" | "missing" }>("ai", "isOpenCodeInstalled", IPC.aiIsOpenCodeInstalled),
+    isOpenCodeInstalled: bindScopedInvokeWithoutArgs<{ installed: boolean; source: "user-installed" | "tools-cache" | "bundled" | "missing" }>("ai", "isOpenCodeInstalled", IPC.aiIsOpenCodeInstalled, toolsCachePin),
     // Scoped to the machine that owns the chat/lane: Muse runs from that
     // machine's pinned binary, so its status and download go there.
-    museBinaryStatus: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "museBinaryStatus", IPC.aiMuseBinaryStatus),
-    ensureMuseBinary: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "ensureMuseBinary", IPC.aiEnsureMuseBinary),
+    museBinaryStatus: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "museBinaryStatus", IPC.aiMuseBinaryStatus, toolsCachePin),
+    ensureMuseBinary: bindScopedInvokeWithoutArgs<MuseBinaryStatus>("ai", "ensureMuseBinary", IPC.aiEnsureMuseBinary, toolsCachePin),
     // ADE's pinned copy of a provider's tool lives in the tools cache of the
     // machine that runs the provider, so its status and Download/Retry go to
     // the machine that owns the chat, lane or Settings page.
-    pinnedToolStatus: bindScopedInvoke<{ provider: string; open?: boolean }, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus),
+    pinnedToolStatus: bindScopedInvoke<{ provider: string; open?: boolean }, PinnedProviderToolStatus>("ai", "pinnedToolStatus", IPC.aiPinnedToolStatus, toolsCachePin),
     // What a provider's agent receives when a lane chat starts on the machine
     // `pin` names (a provider page's Initial context window). The service reads that
     // machine's files, so a pin always goes to its brain.
@@ -7838,7 +7860,7 @@ const adeBridge = {
     // offers the button only when the Settings page shows this computer.
     revealProviderContextPath: async (filePath: string): Promise<void> =>
       ipcRenderer.invoke(IPC.aiRevealProviderContextPath, { path: filePath }),
-    pinnedToolDownload: bindScopedInvoke<{ provider: string }, PinnedProviderToolStatus>("ai", "pinnedToolDownload", IPC.aiPinnedToolDownload),
+    pinnedToolDownload: bindScopedInvoke<{ provider: string }, PinnedProviderToolStatus>("ai", "pinnedToolDownload", IPC.aiPinnedToolDownload, toolsCachePin),
     // Antigravity sign-in runs where the provider row's machine runs the
     // agent; start, its status reads, a pasted return URL and cancel all go
     // to that same machine.
@@ -11333,6 +11355,7 @@ const adeBridge = {
         /** Resume from a held snapshot; see `AgentChatEventHistorySnapshot.tailEndOffset`. */
         afterOffset?: number;
         historyGeneration?: number;
+        supersessionScope?: string;
       },
       pin?: OpenProjectBinding | null,
     ): Promise<AgentChatEventHistorySnapshot> => {
@@ -11342,6 +11365,9 @@ const adeBridge = {
         ...(args.maxBytes != null ? { maxBytes: args.maxBytes } : {}),
         ...(args.afterOffset != null && args.historyGeneration != null
           ? { afterOffset: args.afterOffset, historyGeneration: args.historyGeneration }
+          : {}),
+        ...(typeof args.supersessionScope === "string" && args.supersessionScope.trim().length > 0
+          ? { supersessionScope: args.supersessionScope.trim() }
           : {}),
       };
       if (pin) {
@@ -11391,6 +11417,9 @@ const adeBridge = {
         ...(args.maxBytes != null ? { maxBytes: args.maxBytes } : {}),
         ...(args.aroundSequence != null ? { aroundSequence: args.aroundSequence } : {}),
         ...(args.afterOffset != null ? { afterOffset: args.afterOffset } : {}),
+        ...(typeof args.supersessionScope === "string" && args.supersessionScope.trim().length > 0
+          ? { supersessionScope: args.supersessionScope.trim() }
+          : {}),
       };
       if (pin) {
         return callPinnedRuntimeAction<AgentChatEventHistoryPage>(pin, "chat", "getChatEventHistoryPage", {
@@ -11724,26 +11753,38 @@ const adeBridge = {
     getStatus: async (
       pin?: OpenProjectBinding | null,
       args: Pick<IosSimulatorStatusArgs, "known"> = {},
-    ): Promise<IosSimulatorStatus> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorStatus> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          platform: process.platform,
+          supported: false,
+          tools: [],
+          activeDevice: null,
+          activeSession: null,
+        };
+      }
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorStatus>(
             pin,
             "ios_simulator",
             "getStatus",
             { args },
           )
-        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args })),
+        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args }));
+    },
     listDevices: async (
       pin?: OpenProjectBinding | null,
-    ): Promise<IosSimulatorDevice[]> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorDevice[]> => {
+      if (isBotsScopePin(pin)) return [];
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorDevice[]>(
             pin,
             "ios_simulator",
             "listDevices",
             {},
           )
-        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices")),
+        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices"));
+    },
     listLaunchTargets: async (
       args: IosSimulatorListLaunchTargetsArgs = {},
       pin?: OpenProjectBinding | null,
@@ -11963,10 +12004,19 @@ const adeBridge = {
     deviceList: async (
       args: AppleDeviceListArgs = {},
       pin?: OpenProjectBinding | null,
-    ): Promise<AppleDeviceListResult> =>
-      callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
+    ): Promise<AppleDeviceListResult> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          installed: [],
+          lane: null,
+          owners: [],
+          laneId: args.laneId ?? null,
+        };
+      }
+      return callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
         ipcRenderer.invoke(IPC.iosSimulatorDeviceList, args),
-      ),
+      );
+    },
     deviceDelete: (
       args: AppleDeviceDeleteArgs = {},
       pin?: OpenProjectBinding | null,
@@ -13384,6 +13434,7 @@ const adeBridge = {
      */
     probePort: async (port: number, pin?: OpenProjectBinding | null): Promise<boolean> => {
       if (await resolveRemoteBindingForPin(pin)) {
+        if (isBotsScopePin(pin)) return false;
         try {
           return Boolean(await callPinnedOrBoundRuntimeActionOr<boolean>(
             pin,
@@ -15595,6 +15646,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.cloudLaunchSignInCode, args),
     /** A launch waiting in its sign-in step starts on DAEX Free Models instead: account-level, by its id, no pin. */
     launchFreeModel: (args: { launchId: string }): Promise<CloudLaunchFreeModelResult> => ipcRenderer.invoke(IPC.cloudLaunchFreeModel, args),
+    /** A launch waiting in its sign-in step switches to any available provider/model on the same computer. */
+    launchSwitchModel: (args: { launchId: string; provider: string; modelId: string }): Promise<CloudLaunchSwitchModelResult> =>
+      ipcRenderer.invoke(IPC.cloudLaunchSwitchModel, args),
     /** The account's message queue for an existing ADE Cloud chat: account-level, by the chat's machine key, so no pin. */
     sendChatMessage: (args: CloudChatSendRequest): Promise<CloudChatSendAnswer> => ipcRenderer.invoke(IPC.cloudChatMessageSend, args),
     /** A launch the queue started, by its id: account-level, no pin. */
@@ -17205,8 +17259,11 @@ const adeBridge = {
     queue: () => ipcRenderer.invoke(MUSIC_IPC.queue),
     search: (args) => ipcRenderer.invoke(MUSIC_IPC.search, args),
     library: (args) => ipcRenderer.invoke(MUSIC_IPC.library, args),
+    home: () => ipcRenderer.invoke(MUSIC_IPC.home),
     recent: () => ipcRenderer.invoke(MUSIC_IPC.recent),
     tracks: (args) => ipcRenderer.invoke(MUSIC_IPC.tracks, args),
+    artist: (ref) => ipcRenderer.invoke(MUSIC_IPC.artist, ref),
+    artistShelf: (args) => ipcRenderer.invoke(MUSIC_IPC.artistShelf, args),
     rating: (args) => ipcRenderer.invoke(MUSIC_IPC.rating, args),
     setRating: (args) => ipcRenderer.invoke(MUSIC_IPC.setRating, args),
     charts: () => ipcRenderer.invoke(MUSIC_IPC.charts),
@@ -17215,9 +17272,11 @@ const adeBridge = {
     showSignIn: () => ipcRenderer.invoke(MUSIC_IPC.showSignIn),
     cancelSignIn: () => ipcRenderer.invoke(MUSIC_IPC.cancelSignIn),
     selectProvider: (provider) => ipcRenderer.invoke(MUSIC_IPC.selectProvider, provider),
-    configureSpotify: (args) => ipcRenderer.invoke(MUSIC_IPC.configureSpotify, args),
-    devices: () => ipcRenderer.invoke(MUSIC_IPC.devices),
-    transfer: (args) => ipcRenderer.invoke(MUSIC_IPC.transfer, args),
+    openSpotify: () => ipcRenderer.invoke(MUSIC_IPC.openSpotify),
+    allowSpotify: () => ipcRenderer.invoke(MUSIC_IPC.allowSpotify),
+    spotifyIcon: () => ipcRenderer.invoke(MUSIC_IPC.spotifyIcon),
+    hold: (on) => ipcRenderer.invoke(MUSIC_IPC.hold, on),
+    setMakeWay: (on) => ipcRenderer.invoke(MUSIC_IPC.setMakeWay, on),
     onState: bindEvent<MusicState>(MUSIC_IPC.stateEvent),
   } satisfies MusicBridge,
   perf: {

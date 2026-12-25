@@ -7,8 +7,10 @@ import { ModernRow, ModernRows, SettingsToggle } from "./primitives";
 import { Banner } from "../ui/notice";
 import { useDictation } from "../../services/globalVoiceRecorder";
 import { ipcErrorMessage } from "../../lib/format";
+import { BRAND } from "../../../shared/brand";
 import { confirmDialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
+import { musicActions, musicAvailable, useMusicState } from "../music/musicStore";
 
 function formatMb(bytes: number): string {
   return `${Math.round(bytes / 1024 / 1024)} MB`;
@@ -22,6 +24,7 @@ function formatMb(bytes: number): string {
 export function DictationSection({ install }: { install: UseVoiceModelInstall }) {
   const voiceInputEnabled = useAppStore((s) => s.voiceInputEnabled);
   const setVoiceInputEnabled = useAppStore((s) => s.setVoiceInputEnabled);
+  const makeWay = useMusicState((s) => s?.makeWay !== false);
 
   const percent =
     install.totalBytes && install.totalBytes > 0
@@ -82,6 +85,13 @@ export function DictationSection({ install }: { install: UseVoiceModelInstall })
             />
           )}
         />
+        {musicAvailable() ? (
+          <ModernRow
+            title="Pause music while you talk"
+            hint={`${BRAND.NAME}'s music waits while you dictate or are in a voice call. It also stops when a video starts in the Browser tab.`}
+            control={<SettingsToggle label="Pause music while you talk" checked={makeWay} onChange={musicActions.setMakeWay} />}
+          />
+        ) : null}
         <div
           className="ade-voice-collapse"
           data-open={showModel}

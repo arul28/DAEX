@@ -10,6 +10,9 @@
  * server maps them to the display itself, and it drops an event whose size is
  * not the current video size (the device may have rotated since the event was
  * made). `androidStream.ts` converts device pixels to video pixels.
+ *
+ * A server that has not started its capture has no map yet, and injects the
+ * video pixels as they are. Send no position before its first config packet.
  */
 
 import type { Socket } from "node:net";

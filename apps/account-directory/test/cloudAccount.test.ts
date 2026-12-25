@@ -356,15 +356,6 @@ describe("ADE Cloud account", () => {
     expect(providerCalls(harness, /POST .*\/sleep$/)).toHaveLength(1);
   });
 
-  it("the person's Sleep goes ahead while a launch for the computer is under way", async () => {
-    seedAccount(harness, OWNER);
-    seedComputer(harness, { awake_since: NOW - HOUR, machine_key: "key-a" });
-    provide(harness);
-    harness.insert("cloud_launches", { launch_id: "l-1", user_id: OWNER, state: "joined", kind: "chat", instance_id: INSTANCE, created_at: clock - MINUTE, updated_at: clock - MINUTE, expires_at: clock + DAY });
-    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/sleep`)).status).toBe(200);
-    expect(computer(harness).status).toBe("sleeping");
-  });
-
   // A launch's computer has nothing to check in with until it signed in. A person who approved after the
   // no-check-in limit gets a computer that is past it the moment the launch moves on: the tick that sees the
   // launch leave `joining` before the first check-in lands must not sleep it. Linux and Mac alike.
@@ -402,6 +393,8 @@ describe("ADE Cloud account", () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-a", backup_report_id: SLEEP_REPORT, backup_report_state: backups === "current" ? "current" : "failed" });
     provide(harness);
+    // A launch for it under way (it holds the computer's own idle sleep) never holds the person's.
+    harness.insert("cloud_launches", { launch_id: "l-1", user_id: OWNER, state: "joined", kind: "chat", instance_id: INSTANCE, created_at: clock - MINUTE, updated_at: clock - MINUTE, expires_at: clock + DAY });
     harness.net.instances.get(INSTANCE)!.status = status;
     if (backups) harness.net.hooks.exec = (_id, command) => command.includes("prepare-stop") ? { exit_code: 0, stdout: prepared(backups, frozen) } : null;
 
@@ -1418,8 +1411,8 @@ describe("ADE Cloud account", () => {
   // No account-wide disk (Pricing v2): a grow passes inside its size's own disk, whatever the
   // account's other computers hold, and is refused past it.
   it.each<[string, Row, { type: string; cpu: number; memory: number }, number, number, number, string | null]>([
-    ["a grow inside the size's disk passes beside another computer's disk", plusAccount, XLARGE, 28, 100, 200, null],
-    ["a grow past the size's disk is refused", plusAccount, XLARGE, 28, 104, 403, "tier_limit"],
+    ["a grow inside the size's disk passes beside another computer's disk", plusAccount, XLARGE, 28, 60, 200, null],
+    ["a grow past the size's disk is refused", plusAccount, XLARGE, 28, 64, 403, "tier_limit"],
     ["a free Small grows to its 12 GB beside another computer's disk", {}, { type: "default", cpu: 2, memory: 4 }, 8, 12, 200, null],
     ["a free Small can't grow past its 12 GB", {}, { type: "default", cpu: 2, memory: 4 }, 8, 16, 403, "tier_limit"],
   ])("disk grow: %s", async (_label, account, size, fromGb, toGb, status, reason) => {
@@ -1859,7 +1852,7 @@ describe("ADE Cloud account", () => {
     const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
-      // Agent 37 billed $0.50 for the computer on 2026-11-09, its 4 GB disk ($0.012) in it.
+      // Agent 37 billed $0.50 for the computer on 2026-11-09, its 4 GB disk ($0.0105) in it.
       if (url.startsWith(`${PROVIDER}/usage?`)) return reply({ instances: url.includes("from=2026-11-09") ? [{ id: INSTANCE, awake_minutes: 60, total_micros: 500_000 }] : [] });
       if (url === "https://backend.revyl.ai/api/v1/partner/usage") return reply({ meters: [{ meter: "ios_simulator_seconds", unit_price_usd: 0.001 }, { meter: "ios_build_seconds", unit_price_usd: 0.001 }] });
       // The phone's own time is counted per phone; only the 100 build seconds are the day's other cost.
@@ -1873,12 +1866,12 @@ describe("ADE Cloud account", () => {
     clock = NOW + DAY;
     await harness.tick();
 
-    expect(harness.row("select cost_micros, free_cost_micros from cloud_computer_days where instance_id = ? and day = '2026-11-09'", INSTANCE)).toEqual({ cost_micros: 488_000, free_cost_micros: 488_000 });
+    expect(harness.row("select cost_micros, free_cost_micros from cloud_computer_days where instance_id = ? and day = '2026-11-09'", INSTANCE)).toEqual({ cost_micros: 489_480, free_cost_micros: 489_480 });
     expect(harness.row("select cost_micros, free from cloud_revyl_days where user_id = ? and day = '2026-11-09'", OWNER)).toEqual({ cost_micros: 100_000, free: 1 });
     clock += 11 * 60_000;
     await harness.tick();
-    const diskMicros = Number(harness.row("select coalesce(sum(peak_gb), 0) as gb from cloud_disk_days where free = 1").gb) * 3_000;
-    expect(Number(harness.row("select value from cloud_settings where key = 'free_cost_mtd_micros'").value)).toBe(488_000 + 100_000 + diskMicros);
+    const diskMicros = Number(harness.row("select coalesce(sum(peak_gb), 0) as gb from cloud_disk_days where free = 1").gb) * 2_630;
+    expect(Number(harness.row("select value from cloud_settings where key = 'free_cost_mtd_micros'").value)).toBe(489_480 + 100_000 + diskMicros);
   });
 
   // The daily reconcile charges awake minutes nothing explains, never the provider's rounding (it rounds awake time up
@@ -2121,8 +2114,8 @@ describe("ADE Cloud saved chats list", () => {
     expect(Object.fromEntries(chats.map((row) => [row.chatId, row.computer]))).toEqual({
       "chat-live": { state: "exists" },
       // No lane on these chats: no last size (`sizeId` null: Small, or bigger if the project needs it).
-      "chat-mine": { state: "deleted", deletedAt: NOW - DAY, reason: "you", sizeId: null },
-      "chat-idle": { state: "deleted", deletedAt: NOW - 2 * DAY, reason: "idle", sizeId: null },
+      "chat-mine": { state: "deleted", deletedAt: NOW - DAY, reason: "you", sizeId: null, shapeId: null },
+      "chat-idle": { state: "deleted", deletedAt: NOW - 2 * DAY, reason: "idle", sizeId: null, shapeId: null },
       "chat-moved": { state: "exists" },
       "chat-unknown": null,
     });
@@ -6330,6 +6323,7 @@ describe("ADE Cloud without a computer", () => {
   const queueDuringSleep = (during: () => Promise<void> | void) => harness.net.after.push({ match: /POST .*\/sleep$/, run: during });
   const idleAsk = () => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/idle`);
   const powerRows = () => harness.rows("select action, reason from cloud_power_log where instance_id = ? and action <> 'idle_refused_busy' order by id", INSTANCE);
+  const rewokenFor = (messageId: string, slept: string) => [{ action: "sleep", reason: slept }, { action: "idle_sleep_rewoken", reason: messageId }, { action: "wake", reason: "idle_sleep_rewoken" }];
   const readyForMessages = async () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-a", awake_since: NOW - HOUR });
@@ -6345,22 +6339,16 @@ describe("ADE Cloud without a computer", () => {
     });
     expect((await idleAsk()).status).toBe(200);
     expect(computer(harness).status).toBe("running");
-    expect(powerRows()).toEqual([
-      { action: "sleep", reason: "idle_request" },
-      { action: "idle_sleep_rewoken", reason: "m1" },
-      { action: "wake", reason: "idle_sleep_rewoken" },
-    ]);
-    // The queue's own drain met the freeze; the rewake asks again once the computer is awake.
-    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => call.body?.command)).toEqual(["ade cloud messages drain --json", "ade cloud messages drain --json"]);
+    expect(powerRows()).toEqual(rewokenFor("m1", "idle_request"));
+    // The queue's own drain met the freeze; the rewake's says when the computer slept, which ends that freeze only.
+    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => String(call.body?.command))).toEqual(["ade cloud messages drain --json", expect.stringMatching(/^ade cloud messages drain --json --slept-at=\d{13}$/)]);
 
     // Never delivered (its chat isn't on the computer, say): it holds the computer twice, then the third ask sleeps it, for
     // good, even with the message still under a minute old: it woke the computer once already.
-    const answers: number[] = [];
-    for (let ask = 0; ask < 3; ask += 1) {
+    for (const answer of [409, 409, 200]) {
       clock += 15_000;
-      answers.push((await idleAsk()).status);
+      expect((await idleAsk()).status).toBe(answer);
     }
-    expect(answers).toEqual([409, 409, 200]);
     expect(computer(harness).status).toBe("sleeping");
     expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
   });
@@ -6373,11 +6361,19 @@ describe("ADE Cloud without a computer", () => {
     queueDuringSleep(() => harness.insert("cloud_launch_messages", { launch_id: "l-1", message_id: "lm2", user_id: OWNER, seq: 2, text: "And the header.", state: "queued", created_at: clock, updated_at: clock }));
     expect((await idleAsk()).status).toBe(200);
     expect(computer(harness).status).toBe("running");
-    expect(powerRows()).toEqual([
-      { action: "sleep", reason: "idle_request" },
-      { action: "idle_sleep_rewoken", reason: "lm2" },
-      { action: "wake", reason: "idle_sleep_rewoken" },
-    ]);
+    expect(powerRows()).toEqual(rewokenFor("lm2", "idle_request"));
+  });
+
+  it("a message sent during the person's Sleep wakes the computer once; one from before the press waits", async () => {
+    await readyForMessages();
+    const press = (action: string) => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/${action}`);
+    queueDuringSleep(async () => { expect((await harness.send(OWNER, "POST", "/cloud/chats/key-a/c1/messages", { messageId: "m1", text: "Fix the footer." })).status).toBe(201); });
+    expect((await press("sleep")).status).toBe(200);
+    expect(powerRows()).toEqual(rewokenFor("m1", "user"));
+    // Never delivered, and from before this press: the computer sleeps, as asked.
+    clock += 1;
+    expect((await press("sleep")).status).toBe(200);
+    expect(computer(harness).status).toBe("sleeping");
   });
 
   it.each<[string, () => void]>([
@@ -6438,7 +6434,7 @@ describe("ADE Cloud without a computer", () => {
     // The same id again is the same message, with no second wake.
     expect((await harness.send(OWNER, "POST", messages, { messageId: "m1", text: "Fix the footer." })).status).toBe(200);
     expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
-    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => call.body?.command)).toEqual(["ade cloud messages drain --json"]);
+    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => call.body?.command)).toEqual([expect.stringMatching(/^ade cloud messages drain --json --slept-at=\d{13}$/)]);
     // The text is sealed at rest; another account sees no such chat or computer.
     expect(JSON.stringify(harness.rows("select * from cloud_chat_messages"))).not.toContain("footer");
     expect(JSON.stringify(harness.rows("select * from cloud_chat_messages"))).not.toContain("xhigh");
@@ -17310,10 +17306,6 @@ describe("provider 524 origin timeout recovery", () => {
     clock += 15_000;
     const polled = await harness.send(OWNER, "GET", `/cloud/launches/${launchId}`);
     expect(polled.status).toBe(200);
-    expect(await polled.json()).toMatchObject({
-      launchId,
-      state: "joining",
-      instanceId: "a37late123",
-    });
+    expect(await polled.json()).toMatchObject({ launchId, state: "joining", instanceId: "a37late123", snapshot: { used: false, eligible: true, buildQueued: true } });
   });
 });

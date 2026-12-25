@@ -14,7 +14,7 @@ import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, Pr
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
 import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
-import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
+import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
@@ -5882,6 +5882,7 @@ declare global {
          */
         sendLaunchSignInCode?: (args: { instanceId: string; jobId: string; code: string }) => Promise<CloudRemoteSignInStatus>;
         launchFreeModel?: (args: { launchId: string }) => Promise<CloudLaunchFreeModelResult>;
+        launchSwitchModel?: (args: { launchId: string; provider: string; modelId: string }) => Promise<CloudLaunchSwitchModelResult>;
         /**
          * A message for an existing ADE Cloud chat whose computer is asleep
          * or gone, through the account's queue. Account-level, by the chat's
@@ -6760,7 +6761,7 @@ declare global {
       databaseCopies?: DatabaseCopiesBridge;
       /** Home page widgets backed by the desktop main process. Absent on the web client. */
       home?: HomeWidgetsBridge;
-      /** Desktop-local Music: Apple Music playback and Spotify Connect, with catalog and library browsing. */
+      /** Desktop-local Music: Apple Music, and control of the Spotify app on this computer. */
       music?: MusicBridge;
       perf: {
         getConfig: () => Promise<{

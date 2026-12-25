@@ -746,6 +746,7 @@ const ENDED_WORDS: Readonly<Record<string, string>> = {
   on_its_own: `stopped by itself (no input for its idle time, or its time limit)`,
   time_limit: "stopped by itself: its time limit",
   gone: "ended",
+  phone_server_exited: "ended: its own server stopped working (not a fault of the app)",
 };
 
 const clock = (ms: unknown): string => (typeof ms === "number" ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "?");
@@ -931,17 +932,18 @@ function textOf(call: Call, value: unknown): string {
     const minutes = isRecord(value.minutes) ? ` · credits for about ${value.minutes.left} min left this period` : "";
     const idle = `${cloudPhoneIdleMinutesOf(isRecord(value.phone) ? value.phone as { idleSeconds?: number } : null)} minutes`;
     const fold = asString(value.fold);
-    const phone = isRecord(value.phone)
+    const live = isRecord(value.phone) && value.phone.state !== "ended";
+    const phone = isRecord(value.phone) && live
       ? asString(value.phone.state) === "starting" && typeof value.phone.queueUntil === "number"
         ? `phone: queued (${asString(value.phone.device)}). Waiting for capacity; no minutes are counted until it is ready.`
         : `phone: ${asString(value.phone.state)} (${asString(value.phone.device)}).${fold ? ` ${foldWords(fold)}` : ""} It counts minutes until it stops: daex apple stop when done, or it stops by itself after ${idle} with no input (those ${idle} count too).`
-      : "phone: off. Any daex apple command starts it, reads like snapshot too, and it counts minutes from then until it stops.";
+      : `phone: off. Any daex apple command starts it, reads like snapshot too, and it counts minutes from then until it stops.${asString(value.lastStoppedWhy) ? `\nlast phone ended: ${asString(value.lastStoppedWhy)}.` : ""}`;
     // A build running now: how long, what it last said, and its full log (so a long build reads as working).
     const build = isRecord(value.build)
       ? `build: ${asString(value.build.tool) ?? "build"} running ${Math.max(1, Math.round(Number(value.build.seconds ?? 0) / 60))} min${asString(value.build.line) ? ` · ${asString(value.build.line)}` : ""}${asString(value.build.logLink) ? `\n  full log (2 hours): ${asString(value.build.logLink)}` : ""}\n`
       : "";
     return value.access === "on"
-      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${build}${usageTodayLine(value)}${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, isRecord(value.phone))}${cloudPhoneAbilityLines(value, isRecord(value.phone) && value.phone.state !== "ended")}`
+      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${build}${usageTodayLine(value)}${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, live)}${cloudPhoneAbilityLines(value, live)}`
       : `${BRAND.CLOUD_NAME} iPhone · ${asString(value.reason) ?? "not available"}\n`;
   }
   if (action === "screenshot") {
@@ -1077,6 +1079,7 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
         bundleIdFlag: asString(call.args.bundleId),
         teamIdFlag: asString(call.args.team),
         buildNumberFlag: asString(call.args.buildNumber),
+        schemeFlag: asString(call.args.scheme),
         configurationFlag: asString(call.args.configuration),
         xcodeFlag: asString(call.args.xcode),
       });

@@ -6058,7 +6058,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       messageExcerpt: typeof payload.messageExcerpt === "string" ? payload.messageExcerpt : "",
       anchor,
       body: typeof payload.body === "string" ? payload.body : "",
-      // The host cleans it (`normalizeThreadCommentClientId`); a lane-share guest's is dropped by its policy.
+      // The host cleans it (`normalizeThreadCommentClientId`) and scopes idempotency by author.
       ...(typeof payload.clientId === "string" ? { clientId: payload.clientId } : {}),
     }, { author: context.author ?? null });
   });
@@ -6068,6 +6068,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       commentId: requireString(payload.commentId, "chat.updateThreadComment requires commentId."),
       ...(typeof payload.body === "string" ? { body: payload.body } : {}),
       ...(typeof payload.includeInNextSend === "boolean" ? { includeInNextSend: payload.includeInNextSend } : {}),
+      ...(typeof payload.expectedRevision === "number" ? { expectedRevision: payload.expectedRevision } : {}),
     }));
   register("chat.deleteThreadComment", { viewerAllowed: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").deleteThreadComment({
@@ -6285,6 +6286,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const includeAiStatus = payload.includeAiStatus === true;
     const includeProjectConfig = payload.includeProjectConfig === true;
     const includeSlashCommands = payload.includeSlashCommands === true;
+    const includeThreadComments = payload.includeThreadComments === true;
     const historyOptionsObj = {
       ...(maxEvents != null ? { maxEvents } : {}),
       ...(maxBytes != null ? { maxBytes } : {}),
@@ -6328,14 +6330,23 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
         .then(async () => (await agentChatService.getSlashCommands(parseAgentChatSlashCommandsArgs({ ...payload, sessionId }))).slice(0, 200))
         .catch(() => undefined)
       : Promise.resolve(undefined);
+    const threadCommentsPromise = includeThreadComments && typeof agentChatService.listThreadComments === "function"
+      ? Promise.resolve()
+        .then(() => agentChatService.listThreadComments({ sessionId }))
+        .catch((error: unknown) => {
+          args.logger.warn("chat.open_bundle_comments_failed", { sessionId, error: getErrorMessage(error) });
+          return undefined;
+        })
+      : Promise.resolve(undefined);
 
-    const [history, summary, sessions, aiStatus, projectConfig, slashCommands] = await Promise.all([
+    const [history, summary, sessions, aiStatus, projectConfig, slashCommands, threadComments] = await Promise.all([
       historyPromise,
       summaryPromise,
       sessionsPromise,
       aiStatusPromise,
       projectConfigPromise,
       slashCommandsPromise,
+      threadCommentsPromise,
     ]);
     return {
       history,
@@ -6344,6 +6355,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(aiStatus !== undefined ? { aiStatus } : {}),
       ...(projectConfig !== undefined ? { projectConfig } : {}),
       ...(slashCommands !== undefined ? { slashCommands } : {}),
+      ...(threadComments !== undefined ? { threadComments } : {}),
     };
   });
   register("chat.getTranscript", { viewerAllowed: true, observesAbort: true }, async (payload, context) => {

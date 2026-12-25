@@ -259,7 +259,7 @@ describe("appDropShareProvider contract", () => {
     );
     await fs.promises.writeFile(
       path.join(dir, "App.entitlements"),
-      "<plist><dict><key>aps-environment</key><string>development</string><key>com.apple.security.application-groups</key><array/><key>com.apple.developer.icloud-container-identifiers</key><array/></dict></plist>",
+      "<plist><dict><key>aps-environment</key><string>development</string><key>com.apple.security.application-groups</key><array/><key>com.apple.developer.icloud-container-identifiers</key><array/><key>com.apple.developer.associated-domains</key><array/><key>com.apple.developer.applesignin</key><array/></dict></plist>",
     );
 
     const ipa = makeStoredZip([
@@ -269,7 +269,7 @@ describe("appDropShareProvider contract", () => {
 
     const warnings = await scanEntitlementWarnings({ ipaBuffer: ipa, projectRoot: dir });
     const kinds = warnings.map((w) => w.kind);
-    expect(kinds).toEqual(["push", "iap", "appGroups", "widgets", "icloud"]);
+    expect(kinds).toEqual(["push", "iap", "signInWithApple", "associatedDomains", "appGroups", "widgets", "icloud"]);
   });
 
   it("serializes concurrent shares on the same vault scope, surfaces vault write refusals, and blocks keyless explicit updates", async () => {

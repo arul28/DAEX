@@ -27,11 +27,17 @@ import {
   type AttentionTombstone,
 } from "../../../shared/types";
 import {
+  buildDeeplink,
+  deeplinkNamesItsPlace,
   deeplinkToNavigationTarget,
   parseDeeplink,
   type DeeplinkTarget,
 } from "../../../shared/deeplinks";
+import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { targetToWebUrl } from "../shell/webTargetPaths";
+import { requestWebAppNavigation } from "./appNavigation";
 import { ConditionalEtagCache, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import {
   browserAccountIsSignedIn,
@@ -85,6 +91,18 @@ type RelayResult = {
  * blocker that did not see this click as user-initiated — so the caller can
  * fall back to navigating in place rather than leaving the click dead.
  */
+function webUrlForNewTab(target: DeeplinkTarget): string {
+  if (deeplinkNamesItsPlace(target) && typeof window !== "undefined") {
+    try {
+      const built = new URL(buildDeeplink(target, { form: "https" }));
+      return `${window.location.origin}/open${built.search}${built.hash}`;
+    } catch {
+      // Fall back to direct route below.
+    }
+  }
+  return targetToWebUrl(target);
+}
+
 function openWebTargetInNewTab(target: DeeplinkTarget): boolean {
   if (typeof window === "undefined") return false;
   // The new tab must not reach back into this one, but "noopener" in the
@@ -96,11 +114,11 @@ function openWebTargetInNewTab(target: DeeplinkTarget): boolean {
     opened = window.open("about:blank", "_blank");
     if (!opened) return false;
     opened.opener = null;
-    opened.location.href = targetToWebUrl(target);
+    opened.location.href = webUrlForNewTab(target);
     return true;
   } catch {
     // The caller navigates in place instead; do not leave a blank tab behind.
-    opened?.close();
+    try { opened?.close?.(); } catch { /* ignore */ }
     return false;
   }
 }
@@ -693,6 +711,36 @@ export function createAttentionNamespace(
     return result.body ?? {};
   };
 
+  /** Open an asleep/unreachable cloud item's repository on its DAEX Cloud tab. */
+  const openAsleepItemOnAdeCloud = async (item: AttentionItem): Promise<boolean> => {
+    const machineKey = item.machine.accountMachineKey?.trim() || "";
+    const checkoutId = item.project.projectId?.trim() || "";
+    const rootPath = item.project.rootPath?.trim() || "";
+    if (!machineKey && !checkoutId && !rootPath) return false;
+    const list = await accountClient.readAccountProjects().catch(() => null);
+    if (list?.state !== "ready") return false;
+    const project = list.projects.find((entry) => entry.copies.some((row) => (
+      (!machineKey || row.machineKey === machineKey)
+      && ((checkoutId !== "" && row.checkoutId === checkoutId) || (rootPath !== "" && row.rootPath === rootPath))
+    ))) ?? (machineKey
+      ? (() => {
+          const onMachine = list.projects.filter((entry) => entry.copies.some((row) => row.machineKey === machineKey));
+          return onMachine.length === 1 ? onMachine[0]! : null;
+        })()
+      : null);
+    if (!project) return false;
+    requestWebAppNavigation({
+      target: {
+        kind: "account-project",
+        accountProjectId: project.id,
+        name: project.name,
+        reason: "no-copy",
+      },
+      source: "attention",
+    });
+    return true;
+  };
+
   /** Pair with the item's machine when needed, open its project there and show the item. */
   const openOnOwnerMachine = async (item: AttentionItem): Promise<void> => {
     const accountSnapshot = accountClient.getSnapshot();
@@ -702,7 +750,43 @@ export function createAttentionNamespace(
       : item.machine.deviceId
         ? accountSnapshot.machines.find((machine) => machine.deviceId === item.machine.deviceId)
         : null;
-    const currentHostDeviceId = infra.client.getStatus().hostDeviceId?.trim() ?? "";
+    const enrichedItem: AttentionItem = ownerMachine?.machineKey && !ownerMachineKey
+      ? { ...item, machine: { ...item.machine, accountMachineKey: ownerMachine.machineKey } }
+      : item;
+    const deeplinkUrl = attentionDestinationDeepLink(enrichedItem.destination, enrichedItem);
+    const parsed = parseDeeplink(deeplinkUrl);
+    if (!parsed.ok) throw new Error("This Activity destination is invalid.");
+
+    const status = infra.client.getStatus();
+    const envId = status.envId?.trim() ?? "";
+    const isAccountAnswered = isAdeCloudTargetId(envId) || savedChatsMachineKey(envId) != null;
+
+    // Open owned targets in a new `/open?...` tab BEFORE touching `infra.client`:
+    // keeps `window.open` synchronous with the user click, avoids mutating the
+    // current workspace tab, and prevents calling `pairWithAccountMachine` /
+    // `switchProject` on an account-answered DAEX Cloud stand-in client
+    // (ADE-WEB-1P / ADE-WEB-1M).
+    if (deeplinkNamesItsPlace(parsed.target)) {
+      if (openWebTargetInNewTab(parsed.target)) return;
+      if (
+        typeof window !== "undefined"
+        && typeof window.ade?.app?.openOwnedDeeplink === "function"
+        && await window.ade.app.openOwnedDeeplink(deeplinkUrl)
+      ) {
+        return;
+      }
+    }
+
+    if (isAccountAnswered) {
+      if (await openAsleepItemOnAdeCloud(enrichedItem)) return;
+      if (openWebTargetInNewTab(parsed.target)) return;
+      throw new AdeExpectedError(
+        `${enrichedItem.machine.name} owns this item. Open ${enrichedItem.project.name} on that machine to view it.`,
+        "user",
+      );
+    }
+
+    const currentHostDeviceId = status.hostDeviceId?.trim() ?? "";
     if (ownerMachine && ownerMachine.deviceId !== currentHostDeviceId) {
       const lease = accountClient.captureSessionLease();
       if (!lease) throw new Error("Sign in again to open this Activity item.");
@@ -748,8 +832,6 @@ export function createAttentionNamespace(
         );
       }
     }
-    const parsed = parseDeeplink(attentionDestinationDeepLink(item.destination, item));
-    if (!parsed.ok) throw new Error("This Activity destination is invalid.");
     const target = deeplinkToNavigationTarget(parsed.target);
     // Web opens the agent in a NEW TAB: the current tab is a workspace the
     // user is in the middle of, and an Activity click is a side errand.
@@ -1110,6 +1192,7 @@ export function createAttentionNamespace(
         ...webSavedChatReads(accountClient),
         openOnMachine: () => openOnOwnerMachine(item),
         openSavedChat: (copy) => openSavedChatOnWeb(accountClient, copy, { laneId: item.laneId, source: "attention" }),
+        openAsleepOnAdeCloud: () => openAsleepItemOnAdeCloud(item),
       });
     },
   };

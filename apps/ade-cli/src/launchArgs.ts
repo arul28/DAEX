@@ -60,6 +60,10 @@ import {
 } from "../../desktop/src/shared/cliLaunch";
 import { chatRunsAutoPermission } from "../../desktop/src/shared/providerCapabilityTables";
 
+const CHAT_PROVIDER_ALIASES = new Map<string, ChatProviderId>([
+  ["gemini", "antigravity"],
+]);
+
 /**
  * Parent chat-session lineage for spawned chat and agent-provider CLI
  * sessions. Defaults to the spawning agent's own session — ADE injects
@@ -270,10 +274,11 @@ export function requireLaunchProfile(
   if (typeof raw !== "string") throw launchProfileUsageError(allowShell);
   const value = raw.trim().toLowerCase();
   if (!value) return null;
-  if (!isLaunchProfile(value) || (!allowShell && value === "shell")) {
+  const resolved = CHAT_PROVIDER_ALIASES.get(value) ?? value;
+  if (!isLaunchProfile(resolved) || (!allowShell && resolved === "shell")) {
     throw launchProfileUsageError(allowShell, value);
   }
-  return value;
+  return resolved;
 }
 
 /**
@@ -572,14 +577,15 @@ export function normalizeLaunchArgs(
   return merged;
 }
 
-/** Validate a persistent chat provider, including chat-only providers. */
+/** Validate a persistent chat provider, including chat-only providers and approved aliases. */
 export function requireChatProvider(raw: unknown): ChatProviderId | null {
   if (raw == null) return null;
   if (typeof raw !== "string") throw chatProviderUsageError();
   const value = raw.trim().toLowerCase();
   if (!value) return null;
-  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(value)) throw chatProviderUsageError(value);
-  return value as ChatProviderId;
+  const resolved = CHAT_PROVIDER_ALIASES.get(value) ?? value;
+  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(resolved)) throw chatProviderUsageError(value);
+  return resolved as ChatProviderId;
 }
 
 const PROVIDER_HINTS = new Map<string, ChatProviderId>([

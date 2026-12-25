@@ -21,8 +21,10 @@ the CTO does not own):
   (`decideRotatingRenewal`) — the vault item and "one owner renews".
 - `linearOAuthService.ts` (loopback on port 19836, and worker bounce),
   `linearOAuthRefreshLock.ts`, `linearTokenRefresh.ts`.
-- `linearTokenRefresher.ts` — when to renew, and what a refusal means; the
-  desktop and the brain use it over their own store.
+- `linearTokenRefresher.ts` — when to renew, and what a refusal means;
+  `linearUnsavedChange.ts` — the change that the store refused, which stays in
+  use and is saved again later. The desktop and the brain use both over their
+  own store.
 - `linearClient.ts`, `linearClientShared.ts`, `linearQuickView.ts`,
   `linearIssueSearch.ts`, `linearInbox.ts`, `linearIssueTracker.ts`,
   `issueTracker.ts`, `linearGraphQLInput.ts` — the GraphQL client.

@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { validateAreaMap } from "./docs-areas.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const repoRoot = process.cwd();
 const ignoredTopLevel = new Set([
@@ -53,27 +56,27 @@ export function docRouteForFile(routeId) {
   return `/${withoutExtension}`;
 }
 
-async function walkDocs(dir, docFiles) {
+async function walkDocs(dir) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  for (const entry of entries) {
-    if (entry.name.startsWith(".")) {
-      if (entry.name !== ".well-known") continue;
-    }
+  const nested = await Promise.all(
+    entries.map(async (entry) => {
+      if (entry.name.startsWith(".")) {
+        if (entry.name !== ".well-known") return [];
+      }
 
-    const fullPath = path.join(dir, entry.name);
-    const routeId = toRouteId(path.relative(repoRoot, fullPath));
+      const fullPath = path.join(dir, entry.name);
+      const routeId = toRouteId(path.relative(repoRoot, fullPath));
 
-    if (entry.isDirectory()) {
-      if (dir === repoRoot && ignoredTopLevel.has(entry.name)) continue;
-      await walkDocs(fullPath, docFiles);
-      continue;
-    }
+      if (entry.isDirectory()) {
+        if (dir === repoRoot && ignoredTopLevel.has(entry.name)) return [];
+        return walkDocs(fullPath);
+      }
 
-    if (isDocFile(routeId)) {
-      docFiles.push(routeId);
-    }
-  }
+      return isDocFile(routeId) ? [routeId] : [];
+    }),
+  );
+  return nested.flat();
 }
 
 const docsStaticPrefixPattern = /^\/docs\/(?:media|assets|logo)\//;
@@ -103,17 +106,23 @@ export function normalizeTarget(rawTarget, fromFile) {
   return { absolute: `/${resolved}`, source: rawTarget, fromFile };
 }
 
-function targetExists(target, routeSet) {
+function targetExists(target, routeSet, existsCache = null) {
   const clean = target.absolute;
 
   if (routeSet.has(clean)) {
-    return true;
+    return Promise.resolve(true);
+  }
+
+  if (existsCache?.has(clean)) {
+    return existsCache.get(clean);
   }
 
   // Cross back out of the route namespace: split on "/" and rejoin natively
   // rather than handing a forward-slash string to the filesystem.
   const repoPath = path.join(repoRoot, ...clean.slice(1).split("/").filter(Boolean));
-  return fs.access(repoPath).then(() => true).catch(() => false);
+  const pending = fs.access(repoPath).then(() => true).catch(() => false);
+  existsCache?.set(clean, pending);
+  return pending;
 }
 
 function collectConfigTargets(config) {
@@ -165,15 +174,36 @@ function lineNumberForIndex(content, index) {
   return line;
 }
 
-async function validateLinks({ docFiles, routeSet, docsConfig, errors }) {
-  for (const target of collectConfigTargets(docsConfig)) {
-    if (!(await targetExists(target, routeSet))) {
-      errors.push(`${target.fromFile}: missing target ${target.source}`);
+async function readDocContents(docFiles, concurrency = 32) {
+  const contents = new Map();
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, docFiles.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < docFiles.length) {
+        const file = docFiles[nextIndex];
+        nextIndex += 1;
+        const text = await fs.readFile(path.join(repoRoot, ...file.split("/")), "utf8");
+        contents.set(file, text);
+      }
+    }),
+  );
+  return contents;
+}
+
+async function validateLinks({ docFiles, docContents, routeSet, docsConfig, existsCache, errors }) {
+  const configTargets = collectConfigTargets(docsConfig);
+  const configResults = await Promise.all(
+    configTargets.map((target) => targetExists(target, routeSet, existsCache)),
+  );
+  for (let i = 0; i < configTargets.length; i += 1) {
+    if (!configResults[i]) {
+      errors.push(`${configTargets[i].fromFile}: missing target ${configTargets[i].source}`);
     }
   }
 
   for (const file of docFiles) {
-    const content = await fs.readFile(path.join(repoRoot, ...file.split("/")), "utf8");
+    const content = docContents.get(file);
     const seenTargets = new Set();
 
     if (file.endsWith(".mdx")) {
@@ -194,6 +224,7 @@ async function validateLinks({ docFiles, routeSet, docsConfig, errors }) {
       }
     }
 
+    const targetsToCheck = [];
     for (const pattern of [inlineHrefPattern, markdownLinkPattern, componentImagePattern]) {
       pattern.lastIndex = 0;
       let match;
@@ -204,10 +235,15 @@ async function validateLinks({ docFiles, routeSet, docsConfig, errors }) {
         const dedupeKey = `${file}:${normalized.absolute}`;
         if (seenTargets.has(dedupeKey)) continue;
         seenTargets.add(dedupeKey);
-
-        if (!(await targetExists(normalized, routeSet))) {
-          errors.push(`${file}: missing target ${rawTarget}`);
-        }
+        targetsToCheck.push({ rawTarget, normalized });
+      }
+    }
+    const targetResults = await Promise.all(
+      targetsToCheck.map(({ normalized }) => targetExists(normalized, routeSet, existsCache)),
+    );
+    for (let i = 0; i < targetsToCheck.length; i += 1) {
+      if (!targetResults[i]) {
+        errors.push(`${file}: missing target ${targetsToCheck[i].rawTarget}`);
       }
     }
   }
@@ -231,13 +267,14 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function semverGitTags() {
+async function semverGitTags() {
   let output;
   try {
-    output = execFileSync("git", ["tag", "--list", "v[0-9]*.[0-9]*.[0-9]*"], {
+    ({ stdout: output } = await execFileAsync("git", ["tag", "--list", "v[0-9]*.[0-9]*.[0-9]*"], {
       cwd: repoRoot,
       encoding: "utf8",
-    });
+      windowsHide: true,
+    }));
   } catch {
     return null;
   }
@@ -248,8 +285,7 @@ function semverGitTags() {
     .sort(compareSemver);
 }
 
-async function validateReleaseDocs({ routeSet, errors }) {
-  const gitTags = semverGitTags();
+async function validateReleaseDocs({ routeSet, docContents, existsCache, gitTags, errors }) {
   if (gitTags === null) {
     errors.push("CHANGELOG.md: failed to read git tags; ensure git is installed and this is a git checkout");
     return;
@@ -258,7 +294,7 @@ async function validateReleaseDocs({ routeSet, errors }) {
   const latestTag = gitTags.at(-1) ?? null;
   if (!latestTag) {
     const message = "CHANGELOG.md: no vX.Y.Z git tags found; fetch tags before validating release docs";
-    if (process.env.CI) {
+    if (isCiEnv(process.env)) {
       errors.push(message);
     } else {
       console.warn(`Documentation validation warning: ${message}`);
@@ -295,16 +331,18 @@ async function validateReleaseDocs({ routeSet, errors }) {
     }
   }
 
-  if (!(await targetExists({ absolute: `/changelog/${docsLatestTag.raw}`, source: docsLatestTag.raw, fromFile: "CHANGELOG.md" }, routeSet))) {
+  if (!(await targetExists({ absolute: `/changelog/${docsLatestTag.raw}`, source: docsLatestTag.raw, fromFile: "CHANGELOG.md" }, routeSet, existsCache))) {
     errors.push(`changelog/${docsLatestTag.raw}.mdx: missing docs page for latest release ${docsLatestTag.raw}`);
   }
 
-  let changelogIndex;
-  try {
-    changelogIndex = await fs.readFile(path.join(repoRoot, "changelog", "index.mdx"), "utf8");
-  } catch {
-    errors.push("changelog/index.mdx: file is missing; create it with a latest-release Card");
-    return;
+  let changelogIndex = docContents.get("changelog/index.mdx");
+  if (changelogIndex === undefined) {
+    try {
+      changelogIndex = await fs.readFile(path.join(repoRoot, "changelog", "index.mdx"), "utf8");
+    } catch {
+      errors.push("changelog/index.mdx: file is missing; create it with a latest-release Card");
+      return;
+    }
   }
   if (!changelogIndex.includes(`/changelog/${docsLatestTag.raw}`)) {
     errors.push(`changelog/index.mdx: latest release card must link to /changelog/${docsLatestTag.raw}`);
@@ -313,12 +351,14 @@ async function validateReleaseDocs({ routeSet, errors }) {
     errors.push(`changelog/index.mdx: latest release copy must mention ${docsLatestTag.raw}`);
   }
 
-  let readme;
-  try {
-    readme = await fs.readFile(path.join(repoRoot, "README.md"), "utf8");
-  } catch {
-    errors.push("README.md: file is missing; add it before validating release docs");
-    return;
+  let readme = docContents.get("README.md");
+  if (readme === undefined) {
+    try {
+      readme = await fs.readFile(path.join(repoRoot, "README.md"), "utf8");
+    } catch {
+      errors.push("README.md: file is missing; add it before validating release docs");
+      return;
+    }
   }
 
   const stableChangelogUrl = "https://daex.dev/docs/changelog";
@@ -331,7 +371,7 @@ async function validateReleaseDocs({ routeSet, errors }) {
   }
 }
 
-async function validateChangelogArchives({ docFiles, errors }) {
+async function validateChangelogArchives({ docFiles, docContents, errors }) {
   const versionPages = docFiles
     .filter((file) => /^changelog\/v\d+\.\d+\.\d+\.mdx$/.test(file))
     .map((file) => file.replace(/\.mdx$/, ""));
@@ -339,7 +379,7 @@ async function validateChangelogArchives({ docFiles, errors }) {
   const seen = new Map();
 
   for (const monthPage of monthPages) {
-    const content = await fs.readFile(path.join(repoRoot, monthPage), "utf8");
+    const content = docContents.get(monthPage) ?? (await fs.readFile(path.join(repoRoot, monthPage), "utf8"));
     for (const match of content.matchAll(/\]\(\/(changelog\/v\d+\.\d+\.\d+)\)/g)) {
       const version = match[1];
       if (seen.has(version)) {
@@ -362,17 +402,96 @@ async function validateChangelogArchives({ docFiles, errors }) {
   }
 }
 
-async function validateSdkGenerated({ errors }) {
+/**
+ * Paths whose changes can affect `scripts/generate-sdk-reference.mjs --check`.
+ * Includes `sdk/` (where `sdk/api.mdx` and `sdk/types.mdx` live), `docs/sdk/`,
+ * the generator/validator scripts, and `apps/desktop/package*.json` (where
+ * TypeScript is installed and pinned, since a TS bump can change printed types).
+ */
+export const SDK_REFERENCE_INPUT_PATHS = [
+  "packages/sdk",
+  "sdk",
+  "docs/sdk",
+  "scripts/generate-sdk-reference.mjs",
+  "scripts/validate-docs.mjs",
+  "apps/desktop/package.json",
+  "apps/desktop/package-lock.json",
+];
+
+function isCiEnv(env = process.env) {
+  const raw = env?.CI;
+  if (raw == null) return false;
+  const normalized = String(raw).trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
+
+/**
+ * Decides whether `validate-docs.mjs` must spawn `generate-sdk-reference.mjs --check`.
+ * In CI, `.github/workflows/ci.yml`'s `lint-desktop` job enforces
+ * `generate-sdk-reference.mjs --check` unconditionally (with TypeScript
+ * installed), while the `docs` job intentionally runs without `node_modules`
+ * and skips when TypeScript is absent. Locally, this always runs when `CI` is
+ * truthy (excluding `"0"`, `"false"`, and empty), when `--full` is passed, if
+ * a generated output page is missing, if git status/diff fails, or if any
+ * watched input path changed relative to `origin/main` (committed or
+ * uncommitted).
+ */
+export async function shouldRunSdkReferenceCheck({
+  root = repoRoot,
+  env = process.env,
+  argv = process.argv,
+  baseRef = "origin/main",
+} = {}) {
+  if (isCiEnv(env)) return { run: true, reason: "ci" };
+  if (argv.includes("--full")) return { run: true, reason: "full" };
+
+  try {
+    await Promise.all([
+      fs.access(path.join(root, "sdk/api.mdx")),
+      fs.access(path.join(root, "sdk/types.mdx")),
+    ]);
+  } catch {
+    return { run: true, reason: "missing-output" };
+  }
+
+  try {
+    const [committed, workingTree] = await Promise.all([
+      execFileAsync(
+        "git",
+        ["diff", "--name-only", "-z", `${baseRef}...HEAD`, "--", ...SDK_REFERENCE_INPUT_PATHS],
+        { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+      ),
+      execFileAsync(
+        "git",
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...SDK_REFERENCE_INPUT_PATHS],
+        { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+      ),
+    ]);
+    if (committed.stdout.length > 0 || workingTree.stdout.length > 0) {
+      return { run: true, reason: "changed" };
+    }
+    return { run: false, reason: "unchanged" };
+  } catch {
+    return { run: true, reason: "git-error" };
+  }
+}
+
+async function validateSdkGenerated({ errors, sdkCheckDecision }) {
   try {
     await fs.access(path.join(repoRoot, "apps/desktop/node_modules/typescript/package.json"));
   } catch {
     console.warn("Documentation validation warning: TypeScript is not installed; skipped the generated SDK reference check.");
     return;
   }
+  const decision = sdkCheckDecision ?? (await shouldRunSdkReferenceCheck());
+  if (!decision.run) {
+    console.log("SDK reference check skipped locally (unchanged); pass --full to force.");
+    return;
+  }
   try {
     execFileSync(process.execPath, ["scripts/generate-sdk-reference.mjs", "--check"], {
       cwd: repoRoot,
-      stdio: "pipe"
+      stdio: "pipe",
     });
   } catch (error) {
     const detail = error.stdout?.toString().trim() || error.stderr?.toString().trim() || "generated pages are stale";
@@ -381,17 +500,23 @@ async function validateSdkGenerated({ errors }) {
 }
 
 async function main() {
-  const docFiles = [];
-  await walkDocs(repoRoot, docFiles);
+  const [docFiles, docsConfigRaw, gitTags, sdkCheckDecision] = await Promise.all([
+    walkDocs(repoRoot),
+    fs.readFile(path.join(repoRoot, "docs.json"), "utf8"),
+    semverGitTags(),
+    shouldRunSdkReferenceCheck(),
+  ]);
 
   const routeSet = new Set(docFiles.filter((file) => file.endsWith(".mdx")).map(docRouteForFile));
-  const docsConfig = JSON.parse(await fs.readFile(path.join(repoRoot, "docs.json"), "utf8"));
+  const docsConfig = JSON.parse(docsConfigRaw);
+  const docContents = await readDocContents(docFiles);
+  const existsCache = new Map();
   const errors = [];
 
-  await validateLinks({ docFiles, routeSet, docsConfig, errors });
-  await validateReleaseDocs({ routeSet, errors });
-  await validateChangelogArchives({ docFiles, errors });
-  await validateSdkGenerated({ errors });
+  await validateLinks({ docFiles, docContents, routeSet, docsConfig, existsCache, errors });
+  await validateReleaseDocs({ routeSet, docContents, existsCache, gitTags, errors });
+  await validateChangelogArchives({ docFiles, docContents, errors });
+  await validateSdkGenerated({ errors, sdkCheckDecision });
   errors.push(
     ...validateAreaMap({
       root: repoRoot,

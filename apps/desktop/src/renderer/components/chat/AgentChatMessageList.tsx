@@ -285,6 +285,8 @@ import { splitOutgoingBubbles } from "./outgoingMessages";
 import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
 import { TurnFailureLine } from "./TurnFailureLine";
+import { FreeModelFailureRecovery } from "./FreeModelFailureRecovery";
+import { isFreeModelFailureEvent } from "./freeModelFailure";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
 import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnlockDialog";
 import { classifyProviderFailure, foldTurnFailureRows } from "./turnFailureRows";
@@ -5152,9 +5154,26 @@ function renderEvent(
         />
       );
     }
-    const isOpenCodeZenFreeLimit = event.detail === "opencode_zen_free_rate_limited"
-      || event.detail === "opencode_zen_free_allowance";
     const switchFreeModel = options?.onSwitchFreeModel ?? options?.onChooseProviderFailureModel;
+    const turnModelId = options?.turnModel?.modelId ?? options?.turnModel?.model ?? null;
+    if (isFreeModelFailureEvent(event, turnModelId, freeModelsRefusal)) {
+      return (
+        <div className="flex flex-col gap-2">
+          <FreeModelFailureRecovery
+            event={event}
+            presentation={presentation}
+            modelLabel={options?.turnModel?.label ?? null}
+            repeatCount={envelope.repeatCount ?? 1}
+            disabled={Boolean(options?.sessionTurnActive)}
+            onTryAnotherFreeModel={switchFreeModel}
+            onRetry={options?.onRetryProviderFailure
+              ? () => options.onRetryProviderFailure!(event.turnId ?? null)
+              : undefined}
+          />
+          {renderAgentCliAuthCard()}
+        </div>
+      );
+    }
     return (
       <div className="flex flex-col gap-2">
         <TurnFailureLine
@@ -5164,10 +5183,6 @@ function renderEvent(
           disabled={Boolean(options?.sessionTurnActive)}
           {...(freeModelsRefusal === "locked"
             ? { action: { label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() } }
-            : isOpenCodeZenFreeLimit && switchFreeModel
-              ? { action: { label: "Switch free model", onClick: switchFreeModel } }
-            : freeModelsRefusal === "used_up" && options?.onChooseProviderFailureModel
-              ? { action: { label: "Switch model", onClick: options.onChooseProviderFailureModel } }
             : errorCategory === "budget"
               // A send the spend cap refused (`agentChatService` refusedBySpendCap).
               ? { action: { label: "Change spend cap", to: settingsRouteFor("agents.budget") } }

@@ -11,6 +11,7 @@ import {
   frameTransformFromBox,
   type CdpBoxModelResponse,
 } from "../shared/cdpFrameTransform";
+import { normalizeDimension } from "./builtInBrowserConstants";
 import {
   attachAllCrossSiteIframeTargets,
   attachCrossSiteIframeTarget,
@@ -89,6 +90,43 @@ export function isAllowedSupplementalIframe(
   }
 }
 
+/**
+ * Where the center of a sandboxed frame's control is now. Its place was read
+ * against the frame's, which moves when the page scrolls, so this scrolls the
+ * control into the window and moves the point by as much as the frame moved.
+ */
+export async function cdpFrameTargetCenter(
+  send: SendDebuggerCommand,
+  wc: WebContents,
+  element: BuiltInBrowserElementSnapshot,
+): Promise<{ x: number; y: number }> {
+  const listedAt = element.cdpFrameOrigin ?? null;
+  await send(wc, "DOM.enable").catch(() => {});
+  const owner = await send<{ backendNodeId?: number }>(wc, "DOM.getFrameOwner", {
+    frameId: element.cdpFrameId!,
+  }).catch(() => null);
+  const backendNodeId = owner?.backendNodeId;
+  let box: CdpQuadBounds | null = null;
+  if (typeof backendNodeId === "number") {
+    if (listedAt) {
+      await send(wc, "DOM.scrollIntoViewIfNeeded", {
+        backendNodeId,
+        rect: { ...element.frame, x: element.frame.x - listedAt.x, y: element.frame.y - listedAt.y },
+      }).catch(() => {});
+    }
+    const measured = await send<{ model?: { content?: number[] } }>(wc, "DOM.getBoxModel", { backendNodeId }).catch(() => null);
+    box = cdpQuadBounds(measured?.model?.content);
+  }
+  if (box && (box.width <= 0 || box.height <= 0)) {
+    throw new Error("Observed iframe element is no longer visible. Observe again before acting.");
+  }
+  const moved = box && listedAt ? { x: box.x - listedAt.x, y: box.y - listedAt.y } : { x: 0, y: 0 };
+  return {
+    x: normalizeDimension(element.center.x + moved.x),
+    y: normalizeDimension(element.center.y + moved.y),
+  };
+}
+
 export type CollectCdpSupplementalDeps = {
   sendDebuggerCommand: SendDebuggerCommand;
   ensurePageEnabled: (wc: WebContents) => Promise<void>;
@@ -98,6 +136,16 @@ export type CollectCdpSupplementalDeps = {
 };
 
 const CLOSED_INTERACTIVE_TAGS = new Set(["input", "button", "textarea", "select", "a"]);
+
+/**
+ * How many controls open a list that starts with what is on screen. Not every
+ * one in view: the page lists more plain tiles in a whole-page read, and the
+ * added ones come among what is off screen.
+ */
+export function leadingInViewCount(elements: readonly BuiltInBrowserElementSnapshot[]): number {
+  const first = elements.findIndex((element) => element.offscreen === true);
+  return first < 0 ? elements.length : first;
+}
 
 /**
  * Supplements the in-page JS DOM snapshot with elements that JS alone cannot
@@ -111,20 +159,41 @@ export async function collectCdpSupplementalElements(
   wc: WebContents,
   baseSnapshot: BuiltInBrowserDomSnapshot,
   maxElements: number,
+  wholePage = false,
 ): Promise<BuiltInBrowserElementSnapshot[]> {
   const { sendDebuggerCommand, ensurePageEnabled, normalizeDomWithContext, logger, preserveAutoAttach } = deps;
   const extras: BuiltInBrowserElementSnapshot[] = [];
-  const remaining = () => Math.max(0, maxElements - baseSnapshot.elements.length - extras.length);
+  // Only what is on screen counts against the list: the rest of a whole-page
+  // read comes after it, and must not take the room of a control in view.
+  const inViewCount = leadingInViewCount(baseSnapshot.elements);
+  const offscreenExtras: BuiltInBrowserElementSnapshot[] = [];
+  const remaining = () => Math.max(0, maxElements - inViewCount - extras.length);
+  const addExtra = (element: Omit<BuiltInBrowserElementSnapshot, "index">): void => {
+    if (!element.offscreen) extras.push({ ...element, index: inViewCount + extras.length + 1 });
+    else if (offscreenExtras.length < maxElements) offscreenExtras.push({ ...element, index: 0 });
+  };
   if (remaining() <= 0) return extras;
   const viewportW = baseSnapshot.viewport.width || 1280;
   const viewportH = baseSnapshot.viewport.height || 800;
+
+  /**
+   * Same rule as the in-page list: in view, or in a whole-page read, scrolled to vertically.
+   * A frame lists only what its own box shows: scrolling the page reaches no further into it.
+   */
+  const placeInPage = (frame: { x: number; y: number; width: number; height: number }): { offscreen?: boolean } | null => {
+    if (frame.x + frame.width < 0 || frame.x > viewportW) return null;
+    const offscreen = frame.y + frame.height < 0 || frame.y > viewportH;
+    if (offscreen && !wholePage) return null;
+    return wholePage ? { offscreen } : {};
+  };
+  const collectorInput = () => JSON.stringify({ maxElements: remaining() });
 
   const isNearDuplicate = (tagName: string | null, center: { x: number; y: number }): boolean => {
     const matches = (b: BuiltInBrowserElementSnapshot) =>
       b.tagName === tagName
       && Math.abs(b.center.x - center.x) < 4
       && Math.abs(b.center.y - center.y) < 4;
-    return baseSnapshot.elements.some(matches) || extras.some(matches);
+    return baseSnapshot.elements.some(matches) || extras.some(matches) || offscreenExtras.some(matches);
   };
 
   // 1. Sandboxed `about:srcdoc` child frames (same renderer, opaque origin).
@@ -163,7 +232,7 @@ export async function collectCdpSupplementalElements(
           if (typeof world.executionContextId !== "number") continue;
           const evalRes = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate", {
             contextId: world.executionContextId,
-            expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({ maxElements: remaining() })})`,
+            expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${collectorInput()})`,
             returnByValue: true,
             silent: true,
           });
@@ -174,13 +243,15 @@ export async function collectCdpSupplementalElements(
             if (remaining() <= 0) break;
             const fx = el.frame.x + offsetX;
             const fy = el.frame.y + offsetY;
-            if (fx + el.frame.width < 0 || fy + el.frame.height < 0 || fx > viewportW || fy > viewportH) continue;
+            const place = placeInPage({ x: fx, y: fy, width: el.frame.width, height: el.frame.height });
+            if (!place) continue;
             const center = { x: el.center.x + offsetX, y: el.center.y + offsetY };
             if (isNearDuplicate(el.tagName, center)) continue;
-            extras.push({
+            addExtra({
               ...el,
-              index: baseSnapshot.elements.length + extras.length + 1,
+              ...place,
               cdpFrameId: frameId,
+              cdpFrameOrigin: { x: offsetX, y: offsetY },
               frame: { x: fx, y: fy, width: el.frame.width, height: el.frame.height },
               center,
             });
@@ -312,6 +383,7 @@ export async function collectCdpSupplementalElements(
                 backendNodeId: frameInfo.backendNodeId,
               });
               const viewportTransform = frameTransformFromBox(box);
+              const frameBox = cdpQuadBounds(box.model?.content);
               let childSessionId = autoAttached.sessions.get(frameInfo.frameId);
               if (!childSessionId) {
                 const direct = await attachCrossSiteIframeTarget(sendDebuggerCommand, wc, frameInfo.frameId, undefined, {
@@ -328,7 +400,7 @@ export async function collectCdpSupplementalElements(
                 wc,
                 "Runtime.evaluate",
                 {
-                  expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({ maxElements: remaining() })})`,
+                  expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${collectorInput()})`,
                   returnByValue: true,
                   silent: true,
                 },
@@ -341,17 +413,14 @@ export async function collectCdpSupplementalElements(
                 if (remaining() <= 0) break;
                 const mappedFrame = frameToParentRect(el.frame, viewportTransform);
                 const mappedCenter = frameToParentPoint(el.center, viewportTransform);
-                if (
-                  mappedFrame.x + mappedFrame.width < 0
-                  || mappedFrame.y + mappedFrame.height < 0
-                  || mappedFrame.x > viewportW
-                  || mappedFrame.y > viewportH
-                ) continue;
+                const place = placeInPage(mappedFrame);
+                if (!place) continue;
                 if (isNearDuplicate(el.tagName, mappedCenter)) continue;
-                extras.push({
+                addExtra({
                   ...el,
-                  index: baseSnapshot.elements.length + extras.length + 1,
+                  ...place,
                   cdpFrameId: frameInfo.frameId,
+                  ...(frameBox ? { cdpFrameOrigin: { x: frameBox.x, y: frameBox.y } } : {}),
                   frame: mappedFrame,
                   center: mappedCenter,
                 });
@@ -379,7 +448,8 @@ export async function collectCdpSupplementalElements(
           const bounds = cdpQuadBounds(box.model?.border);
           if (!bounds) continue;
           const { x, y, width, height, center } = bounds;
-          if (width <= 0 || height <= 0 || x + width < 0 || y + height < 0 || x > viewportW || y > viewportH) continue;
+          const place = width > 0 && height > 0 ? placeInPage(bounds) : null;
+          if (!place) continue;
           const tagName = (item.node.localName || item.node.nodeName || "").toLowerCase();
           if (isNearDuplicate(tagName, center)) continue;
           const label =
@@ -392,8 +462,7 @@ export async function collectCdpSupplementalElements(
             || item.text
             || null;
           const editable = tagName === "input" || tagName === "textarea";
-          extras.push({
-            index: baseSnapshot.elements.length + extras.length + 1,
+          addExtra({
             tagName,
             role: item.attrs.role || null,
             label: label ? label.slice(0, 300) : null,
@@ -406,6 +475,7 @@ export async function collectCdpSupplementalElements(
             disabled: "disabled" in item.attrs || item.attrs["aria-disabled"] === "true",
             ...(editable ? { editable: true } : {}),
             cdpBackendNodeId: backendNodeId,
+            ...place,
             frame: { x, y, width, height },
             center,
           });
@@ -419,5 +489,5 @@ export async function collectCdpSupplementalElements(
       });
     }
   }
-  return extras;
+  return [...extras, ...offscreenExtras];
 }

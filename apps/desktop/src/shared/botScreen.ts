@@ -35,6 +35,19 @@ export function isBotsScopeRootPath(rootPath: string | null | undefined): boolea
 }
 
 /**
+ * True when `pin` targets a home's bots scope (`daex-bots-scope`), locally or
+ * on a remote/cloud machine. The bots scope exposes only a scout's screen,
+ * browser tabs, holds and chat cards — project-scoped probes like
+ * `ios_simulator.getStatus` or `work_tools.listDevServers` are refused there.
+ */
+export function isBotsScopePin(pin: OpenProjectBinding | null | undefined): boolean {
+  if (!pin) return false;
+  return pin.kind === "remote"
+    ? pin.projectId === BOTS_SCOPE_PROJECT_ID
+    : isBotsScopeRootPath(pin.rootPath);
+}
+
+/**
  * The lane commands a scout's tools take over sync, through the one runtime
  * command `bots.toolCall { botId, action, args }`. A home with no project open
  * serves them too, and each runs the lane's own handler on the scout's screen,

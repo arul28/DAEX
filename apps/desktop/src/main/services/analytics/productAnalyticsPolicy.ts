@@ -56,6 +56,8 @@ import {
   HOME_CHECKOUT_MODES,
   HOME_LANDING_GATE_MODES,
   HOME_PROMPT_DESTINATIONS,
+  WEB_NO_MACHINE_HOME_CTAS,
+  WEB_NO_MACHINE_HOME_SURFACES,
   PROJECT_COPY_OUTCOMES,
   PUBLISH_CREDENTIAL_SOURCES,
   PUBLISH_FAILURE_KINDS,
@@ -718,7 +720,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // failed. Never the title, the body, the link, or which phones got it.
   "notification_sent",
   // The dev home. Which machine-level top tab was opened, which widget was
-  // added to the home page, and how connecting Apple Music or Spotify ended.
+  // added to the home page, how connecting Apple Music ended, and whether the
+  // Music tab was switched to Apple Music or Spotify.
   // Never a URL, a tab, a song, a layout, an account, or a widget's settings.
   "tab_opened",
   "widget_added",
@@ -747,7 +750,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // the action, or which slot.
   "shortcut_changed", "quick_slot_used",
   "music_connected",
-  "spotify_connected",
+  "music_player_chosen",
   // Find in a chat or a diff (⌘F), and the ⌘K "Find … in this chat" hand-off.
   // Whether an installation opens find, on which surface, and whether the
   // palette's words get used. Never the query, the chat, the diff, or a match.
@@ -830,6 +833,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "home_prompt_sent",
   "instant_project_created",
   "cloud_chat_auto_opened",
+  "web_no_machine_home_seen",
+  "web_no_machine_cta_clicked",
   // Publish to GitHub funnel (feature "projects"): started, completed, failed
   // with closed storage_kind, credential_source, trigger, and failure_kind.
   "publish_started",
@@ -1082,7 +1087,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Linear and GitHub issues opened, edited and created in ADE.
     "issues",
     // The dev home: which machine-level tabs (Browser, Music) and home widgets
-    // an installation uses, and whether Apple Music gets connected.
+    // an installation uses, whether Apple Music gets connected, and which
+    // player the Music tab uses.
     "home",
     // Find (⌘F) in a chat or a diff, and the ⌘K hand-off into a chat's find bar.
     "find",
@@ -1154,7 +1160,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // `install_on_quit_deferred`, feature "updates"). Prefixed and closed so no
     // arbitrary blocker name or free text can cross the boundary.
     "defer_os_active", "defer_runtime_busy", "defer_unsaved_editors",
-    "defer_voice_dictation", "defer_recording", "defer_remote_interaction",
+    "defer_voice_dictation", "defer_recording", "defer_music", "defer_remote_interaction",
     "defer_scheduled_work", "defer_power_event", "defer_safety_check",
     "defer_agents_running", "defer_work_unknown",
     // Crash referee (`crash_referee`), server kill switch (`update_blocked`),
@@ -1274,6 +1280,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "enabled", "disabled", "nothing_to_reset", "no_credit", "already_redeemed",
     // Which machine-level top tab was opened, prefixed like the Work tool ids.
     "tab_browser", "tab_music",
+    // Which player the Music tab was switched to (action "music_player_chosen").
+    "player_apple", "player_spotify",
     // Where a Home prompt went (action "prompt_sent"), prefixed like the others.
     "dest_local", "dest_remote", "dest_cloud", "dest_personal",
     // Which home widget was added, prefixed for the same reason. Closed to the
@@ -1326,6 +1334,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     ...CUA_REPLAY_OUTCOMES,
     // Focus Home prompt blocked & auto-open cloud chat outcomes.
     "blocked",
+    // Hosted web "no machine" Home surface impressions and CTA clicks.
+    ...WEB_NO_MACHINE_HOME_SURFACES,
+    ...WEB_NO_MACHINE_HOME_CTAS,
     // Artifacts auto-save skipped-file categories (never file names or paths).
     "large_file", "secret_file", "large_and_secret",
     // On-demand project copy outcomes (`project_copy`).

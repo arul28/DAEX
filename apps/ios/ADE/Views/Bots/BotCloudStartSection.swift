@@ -27,6 +27,8 @@ final class BotCloudStartController: ObservableObject {
   @Published var launchCancelling = false
   @Published var cancellingMessageIds: Set<String> = []
   @Published var launchCancelError: String?
+  /// A Cancel is not done yet. A message sent now would go to the start that ends.
+  var isCancelling: Bool { launchCancelling || !cancellingMessageIds.isEmpty }
   @Published var startPollEpoch = 0
 
   /// A wake for a held first message is running (one at a time).
@@ -159,7 +161,7 @@ final class BotCloudStartController: ObservableObject {
     onUnfocus: @MainActor () -> Void
   ) async {
     let text = (overrideText ?? firstDraft).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, !firstSending else { return }
+    guard !text.isEmpty, !firstSending, !isCancelling else { return }
     let sendId = nonEmptyTrimmed(overrideSendId) ?? firstDraftSendId ?? UUID().uuidString.lowercased()
     if overrideText == nil { firstDraftSendId = sendId }
     withdrawnIds.remove(sendId)
@@ -174,10 +176,16 @@ final class BotCloudStartController: ObservableObject {
 
     let existingPending = store.pendingFirstMessages(for: bot.id)
     let phoneHeldIds = Set(store.heldFirstMessages(for: bot.id).map(\.id))
+    let existingLaunchId = activeLaunchRecord?.launchId ?? existingPending.compactMap(\.launchId).first
+    let hasActiveLaunch = !retryingFailed && !launchHadFailed && (
+      activeLaunchRecord?.inProgress == true
+        || activeLaunchRecord?.reachedRunning == true
+        || (existingLaunchId != nil && existingPending.contains { $0.failureMessage == nil })
+    )
     // A connected brain still keeps an earlier message for the computer that
     // starts now: this one goes behind it there, never before it from here.
-    let followsOnBrain = sync.hasLiveBotsBrain && !retryingFailed && phoneHeldIds.isEmpty
-      && (activeLaunchRecord?.inProgress == true || activeLaunchRecord?.reachedRunning == true)
+    let keepsEarlier = sync.startingBrainKeepsEarlier(bot)
+    let followsOnBrain = hasActiveLaunch && phoneHeldIds.isEmpty && keepsEarlier != nil
       && existingPending.contains { $0.failureMessage == nil }
 
     if view.kind == .cloud, view.fleetKey != nil, !view.live, !followsOnBrain {
@@ -199,13 +207,6 @@ final class BotCloudStartController: ObservableObject {
       await wakeForHeldMessage(bot: bot, sync: sync, store: store, setPhase: setPhase)
       return
     }
-
-    let existingLaunchId = activeLaunchRecord?.launchId ?? existingPending.compactMap(\.launchId).first
-    let hasActiveLaunch = !retryingFailed && !launchHadFailed && (
-      activeLaunchRecord?.inProgress == true
-        || activeLaunchRecord?.reachedRunning == true
-        || (existingLaunchId != nil && existingPending.contains { $0.failureMessage == nil })
-    )
 
     // While a start runs, a message waits where the earlier ones wait: behind
     // those this phone holds, also when a brain has connected since.
@@ -251,9 +252,15 @@ final class BotCloudStartController: ObservableObject {
     let effectiveLaunchId = (hasActiveLaunch ? existingLaunchId : nil) ?? launchId
     // It keeps no message this phone holds, and none whose start failed: with a
     // new start each of those goes too, in the order on screen (the brain takes
-    // one id once).
-    var outgoing = (hasActiveLaunch ? [] : existingPending)
-      .filter { $0.id == sendId || $0.failureMessage != nil || phoneHeldIds.contains($0.id) }
+    // one id once). The earlier ones go again too when the brain that keeps them
+    // is away: the account's queue takes one id once, from whichever brain.
+    let resendsEarlier = followsOnBrain && keepsEarlier == false
+    var outgoing = existingPending
+      .filter {
+        $0.id == sendId || (hasActiveLaunch
+          ? resendsEarlier && $0.failureMessage == nil
+          : $0.failureMessage != nil || phoneHeldIds.contains($0.id))
+      }
       .map { (id: $0.id, text: $0.id == sendId ? text : $0.text) }
     if !outgoing.contains(where: { $0.id == sendId }) { outgoing.append((id: sendId, text: text)) }
     guard store.noteFirstMessageSent(text, for: bot.id, launchId: effectiveLaunchId, clientSendId: sendId) else {
@@ -281,6 +288,7 @@ final class BotCloudStartController: ObservableObject {
         bot, text: message.text, sendId: message.id, launchId: effectiveLaunchId,
         // If the brain link dropped on the initial launch, the server says whether it still started.
         asksServerOnFailure: !hasActiveLaunch && index == 0,
+        followsOnBrain: followsOnBrain,
         cancelGen: cancelGen, sync: sync, store: store
       )
       guard let failure else { continue }
@@ -304,12 +312,13 @@ final class BotCloudStartController: ObservableObject {
     sendId: String,
     launchId: String,
     asksServerOnFailure: Bool,
+    followsOnBrain: Bool,
     cancelGen: Int,
     sync: SyncService,
     store: BotsStore
   ) async -> String? {
     do {
-      let raw = try await sync.botsCall(bot, method: "chat.startScout", args: ["text": text, "clientSendId": sendId, "launchId": launchId])
+      let raw = try await sync.botsCall(bot, method: "chat.startScout", args: ["text": text, "clientSendId": sendId, "launchId": launchId], toStartingBrain: followsOnBrain)
       let startedLaunchId = ((raw as? [String: Any])?["launchId"] as? String).flatMap(nonEmptyTrimmed)
       let allCancelled = cancelGen != launchCancelGeneration
       if allCancelled || withdrawnIds.contains(sendId) {
@@ -659,7 +668,7 @@ final class BotCloudStartController: ObservableObject {
   private func cancelStartOnBrainQuietly(_ bot: BotSummary, clientSendId: String?, sync: SyncService) async {
     let args: [String: Any] = nonEmptyTrimmed(clientSendId).map { ["clientSendId": $0] } ?? [:]
     do {
-      _ = try await sync.botsCall(bot, method: "chat.cancelStart", args: args)
+      _ = try await sync.botsCall(bot, method: "chat.cancelStart", args: args, toStartingBrain: true)
     } catch {
       if !Task.isCancelled {
         CrashReporting.breadcrumb("scouts.start", message: "cancel_start_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
@@ -783,7 +792,7 @@ struct BotFirstMessageView: View {
         attachments: $start.firstAttachments,
         placeholder: "Message \(bot.name)…",
         acceptsPastedImages: false,
-        sendEnabled: !start.firstSending && !start.firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        sendEnabled: !start.firstSending && !start.isCancelling && !start.firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
         sending: start.firstSending,
         sendAccessibilityLabel: "Send to \(bot.name)",
         dictationTargetId: "bot-first-\(bot.id)",
@@ -882,7 +891,7 @@ struct BotFirstMessageView: View {
             .padding(.horizontal, 2)
             .padding(.top, 2)
           HStack(spacing: 4) {
-            inlineActionButton("Try again", color: ADEColor.accent, disabled: start.firstSending) {
+            inlineActionButton("Try again", color: ADEColor.accent, disabled: start.firstSending || start.isCancelling) {
               Task {
                 await start.retryFirstMessage(bot, view: view, pending: pending, sync: syncService, store: store, setPhase: setPhase, onEnsureLive: onEnsureLive)
               }

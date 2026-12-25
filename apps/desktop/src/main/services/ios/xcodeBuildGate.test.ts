@@ -11,7 +11,7 @@ import {
 } from "./iosSimulatorService";
 import { __testResetSharedSimHelperClients } from "./simHelperClient";
 import { __testResetXcodeBuildGate } from "./xcodeBuildGate";
-import { runStreamedCommand } from "./xcodebuildProcess";
+import { processTreeCpuMs, runStreamedCommand, XCODEBUILD_STALL_MS } from "./xcodebuildProcess";
 import { APPLE_TEST_RUN_BUSY_CODE } from "../../../shared/types/iosSimulator";
 import type { IosSimulatorEventPayload } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
@@ -450,6 +450,72 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       await expect(racePromise).rejects.toMatchObject({ name: "AbortError", message: "aborted between exit and close" });
       await raceTeardown;
       expect(raceDone).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops a quiet build only when its compilers are idle too, and ends one that loops for ever", async () => {
+    // Xcode 27's real tree: every tool has its own process group, so only the parent links find it.
+    const listing = (compilerTime: string) => [
+      "    1     0     1 179:18.88",
+      "  500    20   500   0:05.19",
+      "  501   500   501   0:29.59",
+      `  502   501   502 ${compilerTime}`,
+      "  503     1   500   0:01.00",
+      "  900     1   900 990:00.00",
+    ].join("\n");
+    expect(processTreeCpuMs(listing("1-01:02:03"), 500)).toEqual(
+      new Map([[500, 5_190], [501, 29_590], [502, 90_123_000], [503, 1_000]]),
+    );
+
+    const minute = 60_000;
+    const limit = XCODEBUILD_STALL_MS / minute;
+    vi.useFakeTimers();
+    let child!: ChildProcess;
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((_pid: number, sig?: string | number) => {
+      if (sig === 0) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      queueMicrotask(() => child.emit("close", null, "SIGTERM"));
+      return true as const;
+    });
+    /** Minutes until the build was stopped, and what it said. */
+    const stoppedAfter = async (busyMinutes: number, outputAtMinute: number | null = null) => {
+      const startedAt = Date.now();
+      let cpuSeconds = 0;
+      const run = runStreamedCommand("xcodebuild", ["build"], {
+        platform: "darwin",
+        stallTimeoutMs: XCODEBUILD_STALL_MS,
+        spawnProcess: (() => {
+          child = new EventEmitter() as ChildProcess;
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          return Object.assign(child, { pid: 500, exitCode: null, signalCode: null });
+        }) as unknown as typeof spawn,
+        readTreeCpuMs: async (rootPid) => {
+          if (Date.now() - startedAt <= busyMinutes * minute) cpuSeconds += 10;
+          return processTreeCpuMs(listing(`0:${cpuSeconds}`), rootPid);
+        },
+      });
+      let stopped: { at: number; message: string } | null = null;
+      run.catch((error: Error) => { stopped = { at: Math.floor((Date.now() - startedAt) / minute), message: error.message }; });
+      for (let at = 0; !stopped && at < limit * 6; at += 1) {
+        if (at === outputAtMinute) child.stdout?.emit("data", "CompileSwift normal arm64\n");
+        await vi.advanceTimersByTimeAsync(minute);
+      }
+      return stopped as { at: number; message: string } | null;
+    };
+    try {
+      expect(await stoppedAfter(0)).toMatchObject({
+        at: limit,
+        message: expect.stringContaining(`printed nothing for ${limit} minutes and used no processor time`),
+      });
+      expect((await stoppedAfter(0, 10))?.at).toBe(limit + 10);
+      expect((await stoppedAfter(limit + 5))?.at).toBe(limit * 2 + 5);
+      expect(await stoppedAfter(Infinity)).toMatchObject({
+        at: limit * 4,
+        message: expect.stringMatching(new RegExp(`printed nothing for ${limit * 4} minutes, so`, "u")),
+      });
     } finally {
       killSpy.mockRestore();
       vi.useRealTimers();

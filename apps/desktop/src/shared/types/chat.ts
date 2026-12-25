@@ -3571,6 +3571,8 @@ export type AgentChatEventHistoryPageArgs = {
   maxBytes?: number;
   aroundSequence?: number;
   afterOffset?: number;
+  /** Per-pane viewer scope so rapid switching supersedes stale `.gz` inflations without cancelling sibling panes or CLI reads. */
+  supersessionScope?: string;
 };
 
 /**
@@ -5898,6 +5900,8 @@ export type AgentChatReplayForkDisclosure = {
   truncated: boolean;
   truncatedTurnCount: number;
   keptTurnCount: number;
+  /** The newest turn alone was over the provider's limit, so only its start and its end were sent. */
+  newestTurnShortened?: true;
 };
 
 export type AgentChatCrossMachineTargetConfig = {
@@ -9004,6 +9008,8 @@ export type AgentChatOpenBundleArgs = {
   includeSlashCommands?: boolean;
   includeThreadComments?: boolean;
   provider?: AgentChatProvider;
+  /** Per-pane viewer scope so rapid switching supersedes stale `.gz` inflations without cancelling sibling panes or CLI reads. */
+  supersessionScope?: string;
 };
 
 export type AgentChatOpenBundleResult = {

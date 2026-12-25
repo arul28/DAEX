@@ -297,6 +297,7 @@ describe("Now Playing from browser tabs", () => {
       mainFrame: frame,
       session: { fetch },
       isDestroyed: () => false,
+      isAudioMuted: () => false,
       getURL: () => "https://music.example.test/watch?v=1",
       getTitle: () => "Tab title",
     }) as unknown as WebContents & EventEmitter;

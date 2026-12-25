@@ -1,0 +1,2 @@
+import{GKt as e,KKt as t,XGt as n,lWt as r,sGt as i}from"./demo-shared-Db4-E2T8.js";var a={parse:e(async e=>{let n=await r(`info`,e);t.debug(n)},`parse`)},o={version:`11.15.0`},s={parser:a,db:{getVersion:e(()=>o.version,`getVersion`)},renderer:{draw:e((e,r,a)=>{t.debug(`rendering info diagram
+`+e);let o=i(r);n(o,100,400,!0),o.append(`g`).append(`text`).attr(`x`,100).attr(`y`,40).attr(`class`,`version`).attr(`font-size`,32).style(`text-anchor`,`middle`).text(`v${a}`)},`draw`)}};export{s as diagram};

@@ -25,7 +25,7 @@ import {
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
-import { lastLaneSizeIds, type PreloadedKeptLanes } from "./lanesWithoutComputer";
+import { lastLaneSizes, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
 import { payPromoQuietly } from "./promoCodes";
 import { rewardAfterCloudChat } from "./referrals";
@@ -798,7 +798,7 @@ async function savedChatComputers(
       : Promise.resolve([]),
     goneLaneIds.length > 0
       ? Promise.resolve(preloaded?.keptLanes).then((keptLanes) =>
-          lastLaneSizeIds(
+          lastLaneSizes(
             env,
             userId,
             goneLaneIds,
@@ -814,14 +814,15 @@ async function savedChatComputers(
   return (row) => {
     const computer = matchOf(row);
     if (!computer) return null;
-    const sizeId = row.lane_id ? sizes.get(row.lane_id) ?? null : null;
+    const last = row.lane_id ? sizes.get(row.lane_id) : undefined;
+    const size = { sizeId: last?.sizeId ?? null, shapeId: last?.shapeId ?? null };
     // A Mac that waits only for its delete (a launch's, `deleteLaunchComputer`, or a person's, `handleDelete`) reads as
     // deleted, as in the computer list, for the reason its mark keeps.
     if (computer.deleted_at == null && computer.mac_delete_after_save_at != null) {
-      return { state: "deleted", deletedAt: computer.mac_delete_after_save_at, reason: markedDeleteReason(computer.mac_delete_after_save_json), sizeId };
+      return { state: "deleted", deletedAt: computer.mac_delete_after_save_at, reason: markedDeleteReason(computer.mac_delete_after_save_json), ...size };
     }
     if (computer.deleted_at == null) return { state: "exists" };
-    return { state: "deleted", deletedAt: computer.deleted_at, reason: computerDeleteReason(reasons.get(computer.instance_id)), sizeId };
+    return { state: "deleted", deletedAt: computer.deleted_at, reason: computerDeleteReason(reasons.get(computer.instance_id)), ...size };
   };
 }
 

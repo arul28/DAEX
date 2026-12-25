@@ -44,6 +44,12 @@ export function appFallbackReason(
   // out or is missing, as on a Windows machine whose service brain died):
   // repair already failed, and a no-sync brain on an unowned socket is the
   // only way the window works. `startAppFallback` still refuses an owned socket.
-  if (status.serviceHealth.state === "unsupported") return "service_status_unreadable";
+  if (
+    status.serviceHealth.state === "unsupported"
+    || status.serviceHealth.state === "error"
+    || (status.serviceHealth.state === "unknown" && status.serviceHealth.running !== true)
+  ) {
+    return "service_status_unreadable";
+  }
   return null;
 }

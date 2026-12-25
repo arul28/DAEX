@@ -2169,6 +2169,89 @@ function shouldMergeTextRows(
 /** How far back a late fragment looks: the turn end's receipts, then the reply's own rows. */
 const ENDED_TURN_RECEIPT_ROWS = 6;
 const ENDED_TURN_REPLY_SCAN_ROWS = 40;
+/** Hard cap when skipping leaked child/async rows so historical swarm transcripts still self-heal in O(1) bounded work. */
+const CONTINUED_TEXT_MAX_SCAN_ROWS = 2_000;
+const ANTIGRAVITY_CHILD_WORK_LOG_ITEM_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:.+$/i;
+
+function isLeakedChildWorkLogRow(row: ChatTranscriptRenderEnvelope): boolean {
+  if (row.event.type === "work_log_entry") {
+    return typeof row.event.entry.itemId === "string"
+      && ANTIGRAVITY_CHILD_WORK_LOG_ITEM_ID_RE.test(row.event.entry.itemId);
+  }
+  return false;
+}
+
+/**
+ * Out-of-band / async / leaked-child rows that can land in the timeline while
+ * the parent assistant is mid-stream under one `messageId` (subagent cards,
+ * background shell updates, approval prompts, notices, or historical leaked
+ * Antigravity `<uuid>:<callId>` child tool rows). Real parent tool calls
+ * (`work_log_entry` without a child UUID, `reasoning`) are NOT in this set so
+ * providers that reuse one `messageId` across real parent server tools (such
+ * as Claude `web_search`) keep their pre- and post-tool text rows distinct.
+ */
+function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean {
+  const type = row.event.type;
+  if (
+    type === "subagent_spawn_anchor"
+    || type === "subagent_result_card"
+    || type === "background_job_line"
+    || type === "approval_request"
+    || type === "system_notice"
+    || type === "team_start"
+    || type === "workflow_script"
+  ) {
+    return true;
+  }
+  return isLeakedChildWorkLogRow(row);
+}
+
+/** True when two fragments under one `messageId` broke straight mid-word (e.g. `**ro` + `uted**`). */
+function isMidWordContinuation(previousText: string, nextText: string): boolean {
+  return /\p{L}$/u.test(previousText) && /^(?:\n\n)?\p{Ll}/u.test(nextText);
+}
+
+/** Key of the newest blocking (non-async) row at or before the end of `rows`, for continuation watermarks. */
+function lastBlockingRowKey(rows: readonly ChatTranscriptRenderEnvelope[]): string {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i]!;
+    if (!isNonBlockingInterveningRow(row)) return row.key;
+  }
+  return "";
+}
+
+function stitchContinuedText(
+  previousText: string,
+  nextText: string,
+  interveningRows: readonly ChatTranscriptRenderEnvelope[],
+): string {
+  const hasLeakedChild = interveningRows.some(isLeakedChildWorkLogRow);
+  // Self-heal historical transcripts where the old ACP translator spliced `\n\n`
+  // straight into the middle of a word across a leaked `<childUuid>:<callId>` row
+  // (e.g. `**ro` + `\n\nuted/delegated**`).
+  if (
+    hasLeakedChild
+    && /\p{L}$/u.test(previousText)
+    && /^\n\n\p{Ll}/u.test(nextText)
+  ) {
+    return `${previousText}${nextText.slice(2)}`;
+  }
+  // When leaked child rows split two finished sentences/blocks under one
+  // `messageId` with no separating whitespace, restore a paragraph break so
+  // they never glue together (`Done.Next.`), while leaving open code spans/
+  // fences and dotted identifiers (`obj.` + `method()`) intact.
+  if (
+    hasLeakedChild
+    && !markdownEndsInsideCode(previousText)
+    && /[.!?…:。！？：][)"'”’\]}*~_`]*$/u.test(previousText)
+    && !/^\s/u.test(nextText)
+    && !(/\.$/.test(previousText) && /^\p{Ll}/u.test(nextText))
+  ) {
+    return `${previousText}\n\n${nextText}`;
+  }
+  return `${previousText}${nextText}`;
+}
 
 /**
  * The text row a fragment continues when it arrives after its own turn's
@@ -2220,14 +2303,56 @@ function continuedTextRowIndex(
   context: CollapseTranscriptContext | undefined,
 ): number {
   if (!getTextIdentity(event)) return -1;
-  for (let index = rows.length - 1; index >= 0 && index >= rows.length - ENDED_TURN_REPLY_SCAN_ROWS; index -= 1) {
+  let allInterveningNonBlocking = true;
+  let hasLeakedChildIntervening = false;
+  let interveningCount = 0;
+  let blockingRowsScanned = 0;
+  let totalScanned = 0;
+  for (let index = rows.length - 1; index >= 0 && totalScanned < CONTINUED_TEXT_MAX_SCAN_ROWS; index -= 1) {
+    totalScanned += 1;
     const row = rows[index]!;
     const candidate = row.event;
     if (candidate.type === "user_message" || candidate.type === "done") return -1;
-    if (candidate.type !== "text") continue;
+    if (candidate.type !== "text") {
+      interveningCount += 1;
+      if (isLeakedChildWorkLogRow(row)) {
+        hasLeakedChildIntervening = true;
+      }
+      if (!isNonBlockingInterveningRow(row)) {
+        allInterveningNonBlocking = false;
+        blockingRowsScanned += 1;
+        if (blockingRowsScanned > ENDED_TURN_REPLY_SCAN_ROWS) return -1;
+      }
+      continue;
+    }
     if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return -1;
-    if (samePhasedTextItem(candidate, event) || markdownEndsInsideCode(candidate.text)) return index;
-    return context?.continuedTextRowWatermarks.get(row.key) === (rows.at(-1)?.key ?? "") ? index : -1;
+    // OpenCode multi-part messages share a `messageId` with distinct `itemId`s
+    // (`msg:0`, `msg:2`) across real parent tool calls; keep those distinct.
+    if (candidate.itemId && event.itemId && candidate.itemId !== event.itemId && !samePhasedTextItem(candidate, event)) {
+      return -1;
+    }
+    // Never cross a real parent tool row except for phased items, open code
+    // spans, or an already-watermarked continuation. Across non-blocking rows:
+    // - Leaked Antigravity `<uuid>:<callId>` child rows always stitch their
+    //   interrupted `step-N` fragments back together.
+    // - Other async rows (e.g. `subagent_spawn_anchor`, `approval_request`)
+    //   only stitch genuine mid-word continuations without a leading `\n\n`,
+    //   so post-anchor/post-approval paragraphs stay below those rows.
+    const stitchedAcrossLeakedChild = interveningCount > 0 && allInterveningNonBlocking && hasLeakedChildIntervening;
+    const midWordAcrossAsync =
+      interveningCount > 0
+      && allInterveningNonBlocking
+      && !/^\n\n/.test(event.text)
+      && isMidWordContinuation(candidate.text, event.text);
+    if (
+      samePhasedTextItem(candidate, event)
+      || markdownEndsInsideCode(candidate.text)
+      || stitchedAcrossLeakedChild
+      || midWordAcrossAsync
+    ) {
+      return index;
+    }
+    return context?.continuedTextRowWatermarks.get(row.key) === lastBlockingRowKey(rows) ? index : -1;
   }
   return -1;
 }
@@ -4189,10 +4314,16 @@ export function appendCollapsedChatTranscriptEvent(
     if (continuedIndex >= 0) {
       const target = rows[continuedIndex]!;
       if (target.event.type === "text") {
-        context?.continuedTextRowWatermarks.set(target.key, rows.at(-1)?.key ?? "");
+        context?.continuedTextRowWatermarks.set(target.key, lastBlockingRowKey(rows));
+        const interveningRows = rows.slice(continuedIndex + 1);
         rows[continuedIndex] = {
           ...target,
-          event: { ...target.event, text: `${target.event.text}${event.text}` },
+          event: {
+            ...target.event,
+            text: stitchContinuedText(target.event.text, event.text, interveningRows),
+            ...(event.phase && !target.event.phase ? { phase: event.phase } : {}),
+            ...(event.replyTo && !target.event.replyTo ? { replyTo: event.replyTo } : {}),
+          },
         };
         return;
       }

@@ -192,6 +192,13 @@ export type CloudPhoneStatusView = Omit<CloudPhoneState, "phone"> & {
   /** One line for a person or agent when it can't be used. */
   reason: string | null;
   /**
+   * With no phone running: why the newest one ended, as the server's code and
+   * in words. Null while one runs, when none ran this period, and for a slot
+   * other than the default one (the server's list names no slot).
+   */
+  lastEndReason?: string | null;
+  lastStoppedWhy?: string | null;
+  /**
    * When this brain last sent the live phone a tool call (ms), which resets
    * NoMac's idle clock; null when it sent none to this phone (another
    * machine's brain may have). The idle stop is due `CLOUD_PHONE_IDLE_SECONDS` after.

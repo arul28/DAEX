@@ -50,12 +50,16 @@ export function cloudPhoneCallerChat(args: unknown): string | null {
   return typeof id === "string" && id.trim() ? id.trim() : null;
 }
 
-/** Why a phone ended, as a chat reads it. */
-function endSentence(reason: string | null, idleMinutes: number): string {
-  if (reason === "idle") return `nothing used it for ${idleMinutes} minutes`;
+/** Why a phone ended, as a chat or `daex apple status` reads it. `idleMinutes` is null when the phone's own limit is not known. */
+export function cloudPhoneEndWords(reason: string | null, idleMinutes: number | null): string {
+  const idle = `nothing used it for ${idleMinutes === null ? "its idle time" : `${idleMinutes} minutes`}`;
+  if (reason === "idle") return idle;
+  if (reason === "on_its_own") return `${idle}, or it reached its session time limit`;
   if (reason === "time_limit") return "it reached its session time limit";
-  if (reason === "spend_cap" || reason === "minutes_used") return "this period's credits ran out";
+  if (reason === "spend_cap" || reason === "minutes_used" || reason === "stop_at") return "this period's credits ran out";
   if (reason === "stopped") return "it was stopped";
+  // A fault of the phone's computer: without the words, an agent looks for the crash in the app.
+  if (reason === "phone_server_exited") return "the phone's own server stopped working (phone_server_exited), which is not a fault of your app; start it again";
   return reason ? `it ended (${reason})` : "it ended";
 }
 
@@ -76,5 +80,5 @@ export function cloudPhoneEndLine(ended: { readyAt: number | null; lastActivityA
   const idleEnd = end !== "stopped" && end.why === "idle" && ended.lastActivityAt ? ended.lastActivityAt + cloudPhoneIdleSecondsOf(ended) * 1_000 : null;
   const at = end === "stopped" ? now : end.at ?? Math.min(now, idleEnd ?? now);
   const used = ended.readyAt ? ` Used ${Math.min(CLOUD_PHONE_MAX_MINUTES, Math.max(1, Math.ceil((at - ended.readyAt) / 60_000)))} min this run.` : "";
-  return end === "stopped" ? `${BRAND.CLOUD_NAME} iPhone stopped.${used}` : `${BRAND.CLOUD_NAME} iPhone stopped: ${endSentence(end.why, idleMinutes)}.${used}`;
+  return end === "stopped" ? `${BRAND.CLOUD_NAME} iPhone stopped.${used}` : `${BRAND.CLOUD_NAME} iPhone stopped: ${cloudPhoneEndWords(end.why, idleMinutes)}.${used}`;
 }

@@ -51,7 +51,10 @@ import {
   invalidateSessionListCache,
   listSessionsCached,
   patchSessionListCacheRow,
+  patchSessionListCacheWorkGroups,
   removeSessionListCacheRow,
+  setSessionWorkGroups,
+  withSessionWorkGroups,
   WORK_SESSION_LIST_QUERY,
 } from "../../lib/sessionListCache";
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
@@ -113,7 +116,10 @@ import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
   loadMoreForeignSettledSessions,
+  machineEntryForBinding,
   patchCrossMachineSessionsPinned,
+  patchCrossMachineSessionsWorkGroup,
+  refreshCrossMachineSessionsForBinding,
   requestCrossMachineLanesForMachine,
   retainCrossMachineHydratedSession,
   seedCrossMachineOptimisticSession,
@@ -121,6 +127,21 @@ import {
   useForeignSettledPagingState,
   useRetainedCrossMachineSlices,
 } from "../../state/crossMachineLanes";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
+import {
+  applyHeldWorkGroup,
+  createWorkGroupWriter,
+  holdWorkGroups,
+  machineOutsideTab,
+  workGroupWriteOrigin,
+  type HeldWorkGroup,
+  type WorkGroupChanges,
+  type WorkGroupWriteOrigin,
+  type WorkGroupWriteTarget,
+} from "../../state/workGroupWrites";
+import { assignSessionWorkGroup } from "./WorkGroupUi";
+import { showToast } from "../app/toast/toastStore";
+import { plainErrorText } from "../../lib/plainError";
 import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
 import { cachedGitRemoteIdentity, originUrlForBinding } from "../lanes/laneMachines";
 import { useWorkMachineRouter } from "./useWorkMachineRouter";
@@ -912,6 +933,115 @@ function captureWorkFocusMode(mode: "focus" | "focus_grid"): void {
 
 const SESSION_HYDRATION_TIMEOUT_MS = 15_000;
 
+/** A chat in a group change. `currentGroup`: the group its row shows, when the caller knows it. */
+type WorkGroupMember = {
+  sessionId: string;
+  binding: OpenProjectBinding | null;
+  currentGroup?: SessionWorkGroup | null;
+};
+
+type WorkGroupChat = Pick<WorkGroupWriteTarget, "sessionId" | "binding">;
+
+/**
+ * Sets one group on each chat. Every call names its machine: a change can wait
+ * for an earlier one, and the window can show another tab by then.
+ */
+async function setWorkGroupOnEach(
+  origin: WorkGroupWriteOrigin,
+  chats: ReadonlyArray<WorkGroupChat>,
+  group: SessionWorkGroup | null,
+  landed: Map<string, SessionWorkGroup | null>,
+): Promise<void> {
+  await Promise.all(chats.map(async ({ sessionId, binding }) => {
+    if (await assignSessionWorkGroup(sessionId, group, binding ?? origin.binding)) landed.set(sessionId, group);
+  }));
+}
+
+/**
+ * Changes whole groups, with one call for each group on each machine that can
+ * have part of it. A chat its machine has in none of these groups stays as it is there: the
+ * change that put it here on screen failed, and the person was told.
+ */
+async function changeWorkGroupsOnMachines(args: {
+  origin: WorkGroupWriteOrigin;
+  groupIds: ReadonlyArray<string>;
+  chats: ReadonlyArray<WorkGroupChat>;
+  /** The group each chat's machine has it in. */
+  confirmed: WorkGroupChanges;
+  landed: Map<string, SessionWorkGroup | null>;
+  /** Machines that can have chats of these groups that are not in `chats`. */
+  ownerBindings: ReadonlyArray<OpenProjectBinding | null>;
+  actionLabel: string;
+  errorTitle: string;
+  errorFallback: string;
+  treatNotFoundAsSuccess?: boolean;
+  invoke: (groupId: string, pin: OpenProjectBinding | null) => Promise<boolean>;
+  /** What a machine turns one of these groups into. */
+  changed: (groupId: string) => SessionWorkGroup | null;
+}): Promise<void> {
+  const machineKey = (pin: OpenProjectBinding | null) => machineOutsideTab(args.origin, pin)?.key ?? "__local__";
+  const machines = new Map<string, OpenProjectBinding | null>();
+  for (const pin of [...args.chats.map(({ binding }) => binding), ...args.ownerBindings]) {
+    if (!machines.has(machineKey(pin))) machines.set(machineKey(pin), pin);
+  }
+  if (machines.size === 0) machines.set("__local__", null);
+  const reached = args.chats.flatMap(({ sessionId, binding }) => {
+    const groupId = args.confirmed.get(sessionId)?.id;
+    return groupId && args.groupIds.includes(groupId)
+      ? [{ sessionId, groupId, callKey: `${machineKey(binding)}\0${groupId}` }]
+      : [];
+  });
+
+  let firstError: unknown = null;
+  await Promise.all([...machines].flatMap(([key, pin]) => args.groupIds.map(async (groupId) => {
+    const callKey = `${key}\0${groupId}`;
+    const land = () => {
+      for (const chat of reached) if (chat.callKey === callKey) args.landed.set(chat.sessionId, args.changed(groupId));
+    };
+    try {
+      if (await args.invoke(groupId, pin ?? args.origin.binding)) land();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? "");
+      if (/Workstream group ['"][^'"]+['"] was not found\./i.test(message)) {
+        if (args.treatNotFoundAsSuccess) {
+          land();
+          return;
+        }
+        // No listed chat is in this group on this machine, so not finding it is expected.
+        if (!reached.some((chat) => chat.callKey === callKey)) return;
+      }
+      firstError ??= error;
+      console.warn(`[work] ${args.actionLabel} failed on target ${key}:`, error);
+    }
+  })));
+  if (firstError) {
+    showToast({
+      tone: "error",
+      title: args.errorTitle,
+      message: plainErrorText(firstError, args.errorFallback),
+    });
+  }
+}
+
+/** Reads other machines' chats again after a change, landed or not. */
+function refreshForeignWorkGroups(
+  origin: WorkGroupWriteOrigin,
+  chats: ReadonlyArray<WorkGroupChat>,
+  ownerBindings: ReadonlyArray<OpenProjectBinding | null> = [],
+): void {
+  const machines = new Map<string, { machine: OpenProjectBinding; ids: string[] }>();
+  const idsOn = (binding: OpenProjectBinding | null): string[] | null => {
+    const machine = machineOutsideTab(origin, binding);
+    if (!machine) return null;
+    const entry = machines.get(machine.key) ?? { machine, ids: [] };
+    machines.set(machine.key, entry);
+    return entry.ids;
+  };
+  for (const { sessionId, binding } of chats) idsOn(binding)?.push(sessionId);
+  for (const binding of ownerBindings) idsOn(binding);
+  for (const { machine, ids } of machines.values()) refreshCrossMachineSessionsForBinding(machine, ids);
+}
+
 export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSessionsOptions = {}) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -1127,6 +1257,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // before the write must not flip the row back.
   const pendingPinsRef = useRef<Map<string, { pinned: boolean; expiresAtMs: number }>>(new Map());
   const pinWritesRef = useRef(new Map<string, { confirmed: { pinned: boolean }; done: Promise<void> }>());
+  // Workstream Group assignments/ungroups/dissolves shown before the owning
+  // machine confirms them (`workGroupWriter`).
+  const pendingWorkGroupsRef = useRef<Map<string, HeldWorkGroup>>(new Map());
   // A pin that differs from the active binding used to mean "stale detached
   // launch", so its updates were dropped. Under per-chat runtime routing that
   // is the normal, correct state for every chat whose lane lives on another
@@ -1934,6 +2067,163 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     },
     [machineRouter],
   );
+
+  const applyPendingLocalWorkGroupToRow = useCallback(
+    (row: TerminalSessionSummary, now: number): TerminalSessionSummary => applyHeldWorkGroup(pendingWorkGroupsRef.current, row, now),
+    [],
+  );
+
+  // Made once and never reset: a write that a project switch overtook still
+  // has to end on the machine that owns its chats. So it reads the store from
+  // a ref: the tab can get a new one.
+  const appStoreRef = useRef(appStore);
+  appStoreRef.current = appStore;
+  const [workGroupWriter] = useState(() => createWorkGroupWriter({
+    tab: () => workGroupWriteOrigin(appStoreRef.current.getState()),
+    keepTabRows: (changes, { projectStateKey: key, binding }) => {
+      patchSessionListCacheWorkGroups(binding, key, changes);
+      // The root store keeps the list of a tab that was dropped from memory.
+      for (const store of new Set([appStoreRef.current, rootAppStoreApi])) {
+        store.setState((prev) => {
+          const rows = key ? prev.sessionsCacheByProject[key] : undefined;
+          const next = rows && withSessionWorkGroups(rows, changes);
+          return !key || !next || next === rows
+            ? prev
+            : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
+        });
+      }
+    },
+    showTabRows: (changes, state) => {
+      holdWorkGroups(pendingWorkGroupsRef.current, changes, state, Date.now());
+      setSessionWorkGroups(hydratedLocalSessionsRef.current, changes);
+      setSessionWorkGroups(olderLocalRowsRef.current, changes);
+      hostSessionMutationRevRef.current += 1;
+      setHostSessions((prev) => withSessionWorkGroups(prev, changes));
+    },
+    showForeignRows: (binding, changes, state) => {
+      try {
+        patchCrossMachineSessionsWorkGroup(binding, changes, state);
+      } catch (error) {
+        console.warn("[work] could not apply optimistic workstream group update", error);
+      }
+    },
+  }));
+
+  /** The chats of a group change once each, with the group their row shows and the one it gets. */
+  const workGroupTargets = useCallback(
+    (
+      origin: WorkGroupWriteOrigin,
+      members: ReadonlyArray<WorkGroupMember>,
+      nextOf: (current: SessionWorkGroup | null) => SessionWorkGroup | null,
+    ): WorkGroupWriteTarget[] => {
+      const shownRow = (sessionId: string, binding: OpenProjectBinding | null) => {
+        const machine = machineOutsideTab(origin, binding);
+        if (machine) {
+          return machineEntryForBinding(rootAppStoreApi.getState(), machine)?.sessions.find((row) => row.id === sessionId);
+        }
+        return sessionsRef.current.find((row) => row.id === sessionId)
+          ?? hydratedLocalSessionsRef.current.get(sessionId)
+          ?? olderLocalRowsRef.current.get(sessionId);
+      };
+      return [...new Map(members.map((member) => [member.sessionId, member])).values()]
+        .map(({ sessionId, binding, currentGroup }) => {
+          const current = currentGroup === undefined ? shownRow(sessionId, binding)?.workGroup ?? null : currentGroup;
+          return { sessionId, binding, current, next: nextOf(current) };
+        });
+    },
+    [],
+  );
+
+  const assignWorkGroupSessions = useCallback(
+    async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<void> => {
+      if (members.length === 0) return;
+      const origin = workGroupWriteOrigin(appStore.getState());
+      const targets = workGroupTargets(origin, members, () => nextGroup);
+      await workGroupWriter.write(origin, targets, ({ landed }) => setWorkGroupOnEach(origin, targets, nextGroup, landed));
+      refreshForeignWorkGroups(origin, targets);
+    },
+    [appStore, workGroupTargets, workGroupWriter],
+  );
+
+  const dissolveWorkGroupSessions = useCallback(
+    async (args: {
+      groupIds: ReadonlyArray<string>;
+      members: ReadonlyArray<WorkGroupMember>;
+      ownerBindings: ReadonlyArray<OpenProjectBinding | null>;
+    }): Promise<void> => {
+      const groupIds = Array.from(new Set(args.groupIds.filter((id) => id.trim().length > 0)));
+      if (groupIds.length === 0) return;
+      const origin = workGroupWriteOrigin(appStore.getState());
+      const targets = workGroupTargets(origin, args.members, () => null);
+      const api = window.ade?.sessions?.dissolveWorkGroup;
+      await workGroupWriter.write(origin, targets, ({ confirmed, landed }) => changeWorkGroupsOnMachines({
+        origin,
+        groupIds,
+        chats: targets,
+        confirmed,
+        landed,
+        ownerBindings: args.ownerBindings,
+        actionLabel: "dissolve workstream group",
+        errorTitle: "Could not ungroup workstream group",
+        errorFallback: "Couldn't ungroup that workstream group.",
+        treatNotFoundAsSuccess: true,
+        invoke: async (groupId, pin) => {
+          if (!api) throw new Error("Sessions API is unavailable.");
+          await api(groupId, pin);
+          return true;
+        },
+        changed: () => null,
+      }));
+      refreshForeignWorkGroups(origin, targets, args.ownerBindings);
+    },
+    [appStore, workGroupTargets, workGroupWriter],
+  );
+
+  const updateWorkGroupSessions = useCallback(
+    async (args: {
+      groupIds: ReadonlyArray<string>;
+      updated: SessionWorkGroup;
+      members: ReadonlyArray<WorkGroupMember>;
+      ownerBindings: ReadonlyArray<OpenProjectBinding | null>;
+      selfHealSplitIds?: boolean;
+    }): Promise<void> => {
+      const groupIds = Array.from(new Set(args.groupIds.filter((id) => id.trim().length > 0)));
+      if (groupIds.length === 0) return;
+      const origin = workGroupWriteOrigin(appStore.getState());
+      const { updated } = args;
+      const patch = { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null };
+      // Each chat keeps showing the id it has: an ungroup made before this lands
+      // names the ids on screen.
+      const targets = workGroupTargets(origin, args.members, (current) => ({ id: current?.id ?? updated.id, ...patch }));
+      const api = window.ade?.sessions?.updateWorkGroup;
+      await workGroupWriter.write(origin, targets, async ({ confirmed, landed, signal }) => {
+        await changeWorkGroupsOnMachines({
+          origin,
+          groupIds,
+          chats: targets,
+          confirmed,
+          landed,
+          ownerBindings: args.ownerBindings,
+          actionLabel: "update workstream group",
+          errorTitle: "Could not update workstream group",
+          errorFallback: "Couldn't update that workstream group.",
+          invoke: async (groupId, pin) => {
+            if (!api) throw new Error("Sessions API is unavailable.");
+            const res = await api(groupId, patch, pin);
+            return (res?.updated ?? 0) > 0;
+          },
+          changed: (id) => ({ id, ...patch }),
+        });
+        if (!args.selfHealSplitIds || signal.aborted) return;
+        // One group made on several machines has an id from each. Its chats get
+        // one id here, before a change that waits for this one names the group.
+        const split = targets.filter(({ sessionId }) => (landed.get(sessionId)?.id ?? updated.id) !== updated.id);
+        await setWorkGroupOnEach(origin, split, { id: updated.id, ...patch }, landed);
+      });
+      refreshForeignWorkGroups(origin, targets, args.ownerBindings);
+    },
+    [appStore, workGroupTargets, workGroupWriter],
+  );
   const togglePinnedSession = useCallback(
     (sessionId: string) => {
       const session = sessionsById.get(sessionId);
@@ -2389,13 +2679,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
                 return;
               }
               pendingHydratedRevalidationIdsRef.current.delete(verifyId);
-              updateRetainedRow(verifyId, fresh && !fresh.archivedAt ? fresh : null);
-              if (!fresh || fresh.archivedAt) {
+              const verified = fresh && !fresh.archivedAt ? applyPendingLocalWorkGroupToRow(fresh, Date.now()) : null;
+              updateRetainedRow(verifyId, verified);
+              if (!verified) {
                 hydratedLocalSessionsRef.current.delete(verifyId);
                 setHostSessions((prev) => prev.filter((item) => item.id !== verifyId));
               } else {
-                touchLruMapEntry(hydratedLocalSessionsRef.current, fresh.id, fresh, MAX_HYDRATED_SESSIONS_PER_SCOPE);
-                setHostSessions((prev) => upsertSessionByStartedAt(prev, fresh));
+                touchLruMapEntry(hydratedLocalSessionsRef.current, verified.id, verified, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+                setHostSessions((prev) => upsertSessionByStartedAt(prev, verified));
               }
             })
             .catch(() => {
@@ -2418,6 +2709,15 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             continue;
           }
           rows[index] = { ...row, pinned: pending.pinned };
+        }
+      }
+      if (pendingWorkGroupsRef.current.size > 0) {
+        const now = Date.now();
+        for (let index = 0; index < rows.length; index += 1) {
+          const row = rows[index];
+          if (!row) continue;
+          const patched = applyPendingLocalWorkGroupToRow(row, now);
+          if (patched !== row) rows[index] = patched;
         }
       }
       const stoppedRuntimeSessions = stoppedRuntimeSessionsRef.current;
@@ -2767,6 +3067,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     appliedUrlFilterKeyRef.current = null;
     partiallyAppliedUrlFilterKeyRef.current = null;
     pendingOptimisticSessionsRef.current.clear();
+    pendingWorkGroupsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
@@ -2842,6 +3143,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useOnAccountOwnedDrop(projectStateKey, () => {
     hasLoadedOnceRef.current = false;
     hasAuthoritativeSessionsRef.current = false;
+    pendingWorkGroupsRef.current.clear();
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
@@ -3161,6 +3463,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           pendingPinsRef.current.delete(decorated.id);
         }
       }
+      decorated = applyPendingLocalWorkGroupToRow(decorated, now);
       const stopped = stoppedRuntimeSessionsRef.current.get(decorated.id);
       if (stopped) {
         if (stopped.expiresAtMs <= now || decorated.status !== "running" || (decorated.ptyId && decorated.ptyId !== stopped.ptyId)) {
@@ -4146,11 +4449,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         } else return;
 
         const currentById = new Map(sessionsRef.current.map((row) => [row.id, row]));
+        const now = Date.now();
         const added: TerminalSessionSummary[] = [];
         for (const row of rows) {
           const current = currentById.get(row.id);
-          const latest = changes.has(row.id) ? changes.get(row.id) : current ?? row;
-          if (!latest || latest.archivedAt) continue;
+          const candidate = changes.has(row.id) ? changes.get(row.id) : current ?? row;
+          if (!candidate || candidate.archivedAt) continue;
+          const latest = applyPendingLocalWorkGroupToRow(candidate, now);
           olderLocalRowsRef.current.set(row.id, latest);
           if (!current) added.push(latest);
         }
@@ -4248,6 +4553,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     reorderLaneSessions,
     togglePinnedSession,
     setSessionsPinned,
+    assignWorkGroupSessions,
+    dissolveWorkGroupSessions,
+    updateWorkGroupSessions,
 
     workSidebarOpen,
     setWorkSidebarOpen,

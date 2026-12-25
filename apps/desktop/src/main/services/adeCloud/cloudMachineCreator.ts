@@ -289,6 +289,7 @@ function approvalErrorMessage(status: number, code: string | null): string {
   if (status === 401) return `Your ${BRAND.NAME} sign-in on this computer has expired. Sign in again, then make the machine.`;
   if (code === "expired") return `The new machine's sign-in code expired before ${BRAND.NAME} could approve it. Try again.`;
   if (code === "already_used") return "The new machine's sign-in code was already used. Try again.";
+  if (code === "other_account") return `This cloud computer belongs to another ${BRAND.NAME} account. Use that account to approve it.`;
   if (code === "rate_limited") return "Too many sign-in approvals in a row. Wait a minute and try again.";
   if (status === 503 || code === "unavailable") return `${BRAND.NAME}'s account service can't approve sign-ins right now. Try again in a moment.`;
   return `${BRAND.NAME}'s account service refused the sign-in (${status}).`;

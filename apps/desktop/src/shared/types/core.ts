@@ -130,6 +130,17 @@ export type LocalRuntimeStatus = {
      */
     backgroundItem?: "enabled" | "requires_approval" | "not_registered" | "not_found" | "unknown" | null;
   };
+  /**
+   * Set while a bounded local service repair (install + reconnect) is actively
+   * running so renderer first-load retry waits cleanly through the repair
+   * budget instead of firing premature timeout reports. Always cleared on
+   * completion/failure and bounded by `deadlineAt`.
+   */
+  repairing?: {
+    startedAt: string;
+    deadlineAt: string;
+    reason: "missing" | "incompatible" | "isolated_recovery";
+  } | null;
 };
 
 /**
@@ -357,8 +368,8 @@ export type UpdateInterruptedChat = {
    */
   projectRoot?: string | null;
   /**
-   * False for a chat ADE cannot queue to continue (a personal chat). Absent
-   * means it can.
+   * False for a chat ADE cannot queue to continue (a personal chat, a chat on
+   * an ADE Free Model). Absent means it can.
    */
   resumable?: boolean;
   /**
@@ -370,7 +381,7 @@ export type UpdateInterruptedChat = {
 };
 
 /** Mirrors `RestartResumeHold` in shared/chatAutoResume.ts. */
-export type UpdateChatContinueHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived";
+export type UpdateChatContinueHold = "disabled" | "stale" | "awaiting_user" | "capped" | "archived" | "free_model";
 
 /**
  * Applying an update is one transaction: the app is swapped, the background

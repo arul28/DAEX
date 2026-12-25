@@ -65,7 +65,7 @@ about 21 GB during the install and settles at about 13 GB.
 
 - Grow it to the size's maximum once, now:
   `daex cloud resize --disk 48 --reason "Windows test VM"` on a Large, or
-  `--disk 100` on an X-Large. The disk grows in 4 GB steps from 4 GB, so 48 is
+  `--disk 60` on an X-Large. The disk grows in 4 GB steps from 4 GB, so 48 is
   the most a Large holds (50 is refused on older DAEX builds). The answer gives
   the real size, or the maximum if that has changed.
 - The grow restarts the computer and cuts your turn. DAEX continues the chat
@@ -224,7 +224,8 @@ daex screen show --text
   keeps the home folder), `start.sh` makes it again from the same disk, with no
   reinstall.
 - **What deletes the Windows disk:** freeing or deleting the lane, the idle
-  cleanup deleting an unused computer (on Free after 3 days unused), or
+  cleanup deleting an unused computer (its disk is over 40 GB, so after 2 days
+  unused on any plan), or
   `rm -rf ~/windows-vm`. A reinstall takes about 25 minutes, so there is nothing
   to back up. Never commit or upload the disk image.
 - **Remove it all:** `docker rm -f windows-vm && rm -rf ~/windows-vm`.

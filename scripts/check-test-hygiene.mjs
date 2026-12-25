@@ -37,7 +37,8 @@
  * only stay flat or decrease. Run `--update` to rewrite the baseline; it prints
  * every count it raised. A branch answers only for its own growth: when main
  * already has a higher count than the baseline, main's count is the limit, so two
- * merged branches that grew one file do not fail the next one.
+ * merged branches that grew one file do not fail the next one. On main itself
+ * the baseline alone is the limit.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -476,11 +477,22 @@ export function scanTestHygiene(root = DEFAULT_ROOT) {
   return counts;
 }
 
-/** Rule counts of a file at the commit this branch left main; none when git cannot say. */
-function readCountsOnMain(root) {
+/**
+ * The commit this branch left main, or "" when git cannot say. Also "" on main
+ * itself: there it is the checked commit, and no count is above its own.
+ */
+function resolveBranchPoint(root) {
+  const base = resolveBaseRef(root);
+  if (!base) return "";
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", windowsHide: true }).trim();
+  return base === head ? "" : base;
+}
+
+/** Rule counts of a file at the commit this branch left main; none on main or when git cannot say. */
+export function readCountsOnMain(root) {
   let base;
   return (file) => {
-    base ??= resolveBaseRef(root) ?? "";
+    base ??= resolveBranchPoint(root);
     if (!base) return {};
     try {
       const source = execFileSync("git", ["show", `${base}:${file}`], {

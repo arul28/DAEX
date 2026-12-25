@@ -37,12 +37,17 @@ for app in apps/desktop apps/ade-cli; do
   for root in "${roots[@]}"; do
     [ -d "$root" ] || continue
     while IFS= read -r -d '' bin_file; do
-      was_exec=0
-      [ -x "$bin_file" ] && was_exec=1
-      printf '#!/bin/sh\nexit 1\n' > "$bin_file"
-      if [ "$was_exec" -eq 1 ]; then
-        chmod +x "$bin_file" || true
-      fi
+      # A new file renamed over the old one, never a write into it: the binary
+      # can be a hard link, and a write would reach every other name it has.
+      stub="$bin_file.slim-stub"
+      printf '#!/bin/sh\nexit 1\n' > "$stub"
+      if [ -x "$bin_file" ]; then chmod +x "$stub"; fi
+      # On Windows a virus scanner can hold the file for a moment.
+      for attempt in 1 2 3 4 5; do
+        mv -f "$stub" "$bin_file" && break
+        [ "$attempt" -lt 5 ] || exit 1
+        sleep "$attempt"
+      done
       stubbed=$((stubbed + 1))
     done < <(find "$root" -type f -size +5M -print0)
   done

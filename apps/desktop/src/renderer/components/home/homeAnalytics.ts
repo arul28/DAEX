@@ -3,7 +3,10 @@ import type {
   HomeLandingGateMode,
   HomePromptDestination,
   ProductAnalyticsPropertyValue,
+  WebNoMachineHomeCta,
+  WebNoMachineHomeSurface,
 } from "../../../shared/types/productAnalytics";
+export type { WebNoMachineHomeCta, WebNoMachineHomeSurface };
 import type { HomeWidgetType } from "./homeLayout";
 
 /**
@@ -165,6 +168,46 @@ export function captureCloudChatAutoOpened(args: {
       wait_ms: Math.max(0, Math.round(args.waitMs)),
     },
     `cloud_chat_auto_opened:${args.outcome}`,
+    MINUTE_MS,
+  );
+}
+
+const seenNoMachineHomeSurfaces = new Set<string>();
+
+/**
+ * DAEX Web "no machine" Home surface impression (once per surface/state per
+ * browser session and UTC day, guarding against StrictMode double-effects and
+ * route remounts).
+ */
+export function captureWebNoMachineHomeSeen(args: {
+  surface: WebNoMachineHomeSurface;
+  hasProjects: boolean;
+  projectCount: number;
+  freeGithubGateMode: HomeLandingGateMode;
+}): void {
+  const bucket = homeProjectCountBucket(args.projectCount);
+  const key = `${args.surface}:${args.hasProjects ? "1" : "0"}:${bucket}:${args.freeGithubGateMode}`;
+  if (seenNoMachineHomeSurfaces.has(key)) return;
+  seenNoMachineHomeSurfaces.add(key);
+  capture(
+    "web_no_machine_home_seen",
+    {
+      outcome: args.surface,
+      has_projects: args.hasProjects,
+      project_count_bucket: bucket,
+      free_github_gate_mode: args.freeGithubGateMode,
+    },
+    `web_no_machine_home_seen:${key}`,
+    DAY_MS,
+  );
+}
+
+/** DAEX Web "no machine" Home CTA click or dismiss. */
+export function captureWebNoMachineCtaClicked(cta: WebNoMachineHomeCta): void {
+  capture(
+    "web_no_machine_cta_clicked",
+    { outcome: cta },
+    `web_no_machine_cta_clicked:${cta}`,
     MINUTE_MS,
   );
 }

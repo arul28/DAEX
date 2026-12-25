@@ -66,7 +66,7 @@ extension LaneShareGuestStore {
         return nil
       }
     }
-    commentsBySession[sessionId] = decoded
+    setHostComments(decoded, sessionId: sessionId)
   }
 
   func createComment(
@@ -78,8 +78,23 @@ extension LaneShareGuestStore {
     suffix: String = "",
     body: String
   ) async throws {
-    let conn = try requireActiveConnection()
-    _ = try await conn.sendCommand(
+    let clientId = workThreadCommentClientId()
+    let now = ISO8601DateFormatter().string(from: Date())
+    let optimistic = ChatThreadComment(
+      id: "local:\(clientId)",
+      sessionId: sessionId,
+      messageKey: messageKey,
+      messageExcerpt: messageExcerpt,
+      anchor: .text(quote: quote, prefix: prefix, suffix: suffix),
+      body: body,
+      includeInNextSend: false,
+      createdAt: now,
+      updatedAt: now,
+      clientId: clientId
+    )
+    try await writeComment(
+      .create(optimistic),
+      sessionId: sessionId,
       action: "chat.createThreadComment",
       args: [
         "sessionId": sessionId,
@@ -87,28 +102,27 @@ extension LaneShareGuestStore {
         "messageExcerpt": messageExcerpt,
         "anchor": ["kind": "text", "quote": quote, "prefix": prefix, "suffix": suffix],
         "body": body,
+        "clientId": clientId,
       ]
     )
-    await refreshComments(sessionId: sessionId)
   }
 
   func updateComment(sessionId: String, commentId: String, body: String) async throws {
-    let conn = try requireActiveConnection()
-    _ = try await conn.sendCommand(
+    try await writeComment(
+      .edit(id: commentId, body: body),
+      sessionId: sessionId,
       action: "chat.updateThreadComment",
       args: ["sessionId": sessionId, "commentId": commentId, "body": body]
     )
-    await refreshComments(sessionId: sessionId)
   }
 
   func deleteComment(sessionId: String, commentId: String) async throws {
-    let conn = try requireActiveConnection()
-    _ = try await conn.sendCommand(
+    try await writeComment(
+      .delete(id: commentId),
+      sessionId: sessionId,
       action: "chat.deleteThreadComment",
       args: ["sessionId": sessionId, "commentId": commentId]
     )
-    commentsBySession[sessionId]?.removeAll { $0.id == commentId }
-    await refreshComments(sessionId: sessionId)
   }
 
   func refreshDrafts() async {
@@ -190,10 +204,10 @@ extension LaneShareGuestStore {
     let epoch = accountEpoch
     let sendId = "lsg-\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(8))"
     do {
-      _ = try await conn.sendCommand(
+      try requireMessageTaken(await conn.sendCommand(
         action: "chat.send",
         args: ["sessionId": sessionId, "text": trimmed, "clientSendId": sendId]
-      )
+      ))
       guard activeGrantId == expectedGrantId, accountEpoch == epoch else { return false }
       await refreshGuestState()
       return false
@@ -214,6 +228,16 @@ extension LaneShareGuestStore {
     }
   }
 
+  /// A full queue drops the message and still answers: the words stay in the
+  /// composer, and the guest reads why.
+  private func requireMessageTaken(_ response: Any) throws {
+    guard case .dropped(let reason) = syncChatMessageDelivery(from: response) else { return }
+    throw NSError(domain: "ADE", code: 45, userInfo: [
+      NSLocalizedDescriptionKey: "Message not sent — the queue is full. Wait for the current turn to finish, then resend.",
+      "ADEErrorCode": reason ?? "queue_full",
+    ])
+  }
+
   /// Steers a running turn (or saves a draft when only drafts are allowed).
   @discardableResult
   func steerMessage(sessionId: String, text: String, dispatchMode: String? = nil) async throws -> Bool {
@@ -231,7 +255,7 @@ extension LaneShareGuestStore {
     var args: [String: Any] = ["sessionId": sessionId, "text": trimmed]
     if let dispatchMode { args["dispatchMode"] = dispatchMode }
     do {
-      _ = try await conn.sendCommand(action: "chat.steer", args: args)
+      try requireMessageTaken(await conn.sendCommand(action: "chat.steer", args: args))
       guard activeGrantId == expectedGrantId, accountEpoch == expectedEpoch, activeConnection === conn else { return false }
       await refreshGuestState()
       return false

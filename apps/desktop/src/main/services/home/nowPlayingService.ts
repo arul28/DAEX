@@ -1,24 +1,25 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile } from "node:child_process";
 
-import type { HomeNowPlayingCommand, HomeNowPlayingSession, HomeNowPlayingState } from "../../../shared/types/homeWidgets";
+import { SPOTIFY_APP_NAME, type HomeNowPlayingCommand, type HomeNowPlayingSession, type HomeNowPlayingState } from "../../../shared/types/homeWidgets";
 import type { BrowserMediaSessions } from "./browserMediaSessions";
-import { resolveNowPlayingHelperBinary } from "../native/nativeHelperPaths";
-import { appSourceName } from "./nowPlayingSources";
+import { resolveNowPlayingHelper } from "../native/nativeHelperPaths";
+import { appleScriptNumber, SPOTIFY_MAC_BUNDLE_ID, type MacSpotify } from "./macSpotify";
+import { createMediaHelper, type MediaSession } from "./mediaHelper";
+import { appSourceName, spotifyCover } from "./nowPlayingSources";
 
 /**
  * Now Playing for the home page's widget: one list of everything playing,
  * merged from three sources, best first.
  *
- * 1. ADE's own player (the Music tab: Apple Music, or Spotify as a Connect
- *    remote), through `setOverride`. An OS session of the same app and title
- *    (the Spotify app ADE is driving) is left out.
+ * 1. ADE's own player (the Music tab: Apple Music, or the Spotify app it
+ *    follows), through `setOverride`. The system's own entry for that Spotify
+ *    app is left out: it is the same player.
  * 2. ADE's built-in browser tabs playing media (`browserMediaSessions.ts`).
- * 3. Other apps on this computer, from the OS media session:
- *    - Windows: `ade-now-playing.exe` (native/ADENowPlayingWin), a long-lived
- *      helper that streams every Global System Media Transport Controls
- *      session as NDJSON (with each app's icon) and takes commands on stdin.
- *      Spawned async; nothing here ever blocks the main thread.
- *    - macOS (unverified): Music.app over AppleScript, polled every 2 s. The
+ * 3. Other apps on this computer, from the system's media sessions:
+ *    - Windows and Linux: a small helper that streams every session as NDJSON
+ *      and takes commands (`mediaHelper.ts`). The Music tab uses the same one.
+ *    - macOS has no such list. Spotify tells when it changes
+ *      (`macSpotify.ts`). Music.app is read over AppleScript, every 2 s; the
  *      script asks Music anything only while Music is already running
  *      (`application "Music" is running` sends no Apple Event), so a closed
  *      Music never launches and never raises the Automation prompt.
@@ -41,42 +42,22 @@ export type NowPlayingOverride = {
 
 type Logger = { warn: (event: string, data?: Record<string, unknown>) => void };
 
-type OsSourceKind = "windows-smtc" | "macos-music";
-
-/** What the OS source reports: every session it can see. */
+/** What the system's players say: every session it can see. */
 type OsSnapshot = { available: boolean; error?: string; sessions: HomeNowPlayingSession[] };
 
-type OsSource = { stop: () => void; command: (command: HomeNowPlayingCommand, rawId: string | null) => void };
-
-type RawSession = {
-  id?: string;
-  app?: string;
-  name?: string | null;
-  title?: string;
-  artist?: string;
-  album?: string;
-  status?: string;
-  positionMs?: number;
-  durationMs?: number;
-  updatedAtMs?: number;
-  canPlay?: boolean;
-  canPause?: boolean;
-  canNext?: boolean;
-  canPrevious?: boolean;
-  artwork?: string | null;
-  icon?: string | null;
-};
+type OsSource = { stop: () => void; command: (command: HomeNowPlayingCommand, rawId: string) => void };
 
 const dataImage = (value: unknown): string | null =>
   typeof value === "string" && value.startsWith("data:image/") ? value : null;
 
-function toSession(raw: RawSession, rawId: string): HomeNowPlayingSession | null {
+function toSession(raw: MediaSession, rawId: string): HomeNowPlayingSession | null {
   if (!raw.title && !raw.artist) return null;
   const status = raw.status === "playing" || raw.status === "paused" || raw.status === "stopped" ? raw.status : raw.status === "changing" ? "playing" : "stopped";
+  const app = appSourceName(raw.app, raw.name);
   return {
     id: `app:${rawId}`,
     kind: "app",
-    app: appSourceName(raw.app, raw.name),
+    app,
     appIcon: dataImage(raw.icon),
     title: raw.title ?? "",
     artist: raw.artist ?? "",
@@ -89,117 +70,7 @@ function toSession(raw: RawSession, rawId: string): HomeNowPlayingSession | null
     canPause: raw.canPause !== false,
     canNext: raw.canNext !== false,
     canPrevious: raw.canPrevious !== false,
-    artwork: dataImage(raw.artwork),
-  };
-}
-
-/** NDJSON lines from a stream, one callback per complete line. */
-function onLines(stream: NodeJS.ReadableStream, handle: (line: string) => void) {
-  let buffer = "";
-  stream.setEncoding?.("utf8");
-  stream.on("data", (chunk: string) => {
-    buffer += chunk;
-    let index = buffer.indexOf("\n");
-    while (index >= 0) {
-      const line = buffer.slice(0, index).trim();
-      buffer = buffer.slice(index + 1);
-      if (line) handle(line);
-      index = buffer.indexOf("\n");
-    }
-    // A runaway line (a giant artwork) never grows without bound.
-    if (buffer.length > 32 * 1024 * 1024) buffer = "";
-  });
-}
-
-/**
- * `onGone` runs once when the helper dies on its own (not after `stop`): its
- * sessions are cleared and the caller drops this source so the next subscribe
- * starts a fresh helper.
- */
-function startWindows(
-  helper: string,
-  isOwn: (appId: string) => boolean,
-  emit: (snapshot: OsSnapshot) => void,
-  onGone: () => void,
-  logger?: Logger,
-): OsSource {
-  // The helper sends artwork, icon and name only when they change; keep the last ones per session.
-  const kept = new Map<string, { artwork: string | null; icon: string | null; name: string | null }>();
-  let child: ChildProcessWithoutNullStreams | null = spawn(helper, [], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
-  const gone = (error: string) => {
-    if (!child) return;
-    child = null;
-    emit({ available: false, sessions: [], error });
-    onGone();
-  };
-  child.on("error", (error) => {
-    logger?.warn("home.now_playing.helper_error", { error: error.message });
-    gone("The Now Playing helper could not start.");
-  });
-  child.on("exit", (code) => {
-    if (child) logger?.warn("home.now_playing.helper_exit", { code });
-    gone("The Now Playing helper stopped.");
-  });
-  const remember = (rawId: string, raw: RawSession) => {
-    const previous = kept.get(rawId) ?? { artwork: null, icon: null, name: null };
-    const next = {
-      artwork: raw.artwork === undefined ? previous.artwork : raw.artwork,
-      icon: raw.icon === undefined ? previous.icon : raw.icon,
-      name: raw.name === undefined ? previous.name : raw.name,
-    };
-    kept.set(rawId, next);
-    return { ...raw, ...next };
-  };
-  onLines(child.stdout, (line) => {
-    try {
-      const message = JSON.parse(line) as { type?: string; sessions?: RawSession[]; current?: string | null; message?: string };
-      if (message.type === "sessions" && Array.isArray(message.sessions)) {
-        const seen = new Set<string>();
-        const sessions: HomeNowPlayingSession[] = [];
-        for (const raw of message.sessions) {
-          const rawId = String(raw.id ?? raw.app ?? "");
-          if (!rawId) continue;
-          seen.add(rawId);
-          const full = remember(rawId, raw);
-          if (isOwn(String(raw.app ?? rawId))) continue;
-          const session = toSession(full, rawId);
-          if (session) sessions.push(session);
-        }
-        for (const rawId of kept.keys()) if (!seen.has(rawId)) kept.delete(rawId);
-        // Windows' own idea of the current session goes first among equals.
-        const current = message.current ? `app:${message.current}` : null;
-        sessions.sort((a, b) => Number(b.id === current) - Number(a.id === current));
-        emit({ available: true, sessions });
-      } else if (message.type === "error") {
-        logger?.warn("home.now_playing.helper_message", { message: message.message });
-      }
-    } catch {
-      // A partial or foreign line: skip it.
-    }
-  });
-  child.stderr.resume();
-  return {
-    stop: () => {
-      const running = child;
-      child = null;
-      if (!running) return;
-      try {
-        running.stdin.end("quit\n");
-      } catch {
-        // Already closing.
-      }
-      // Closing stdin ends it; make sure.
-      setTimeout(() => {
-        if (running.exitCode == null) running.kill();
-      }, 1500).unref?.();
-    },
-    command: (command, rawId) => {
-      try {
-        child?.stdin.write(rawId ? `${command} ${rawId}\n` : `${command}\n`);
-      } catch {
-        // The helper exited; the next subscribe restarts it.
-      }
-    },
+    artwork: app === SPOTIFY_APP_NAME ? spotifyCover(raw.artwork) : dataImage(raw.artwork),
   };
 }
 
@@ -215,6 +86,7 @@ else
 end if`;
 
 const MUSIC_APP_PATH = "/System/Applications/Music.app";
+const SPOTIFY_APP_PATH = "/Applications/Spotify.app";
 
 function startMacMusicApp(emit: (snapshot: OsSnapshot) => void, getAppIcon: ((appPath: string) => Promise<string | null>) | undefined): OsSource {
   let stopped = false;
@@ -223,8 +95,25 @@ function startMacMusicApp(emit: (snapshot: OsSnapshot) => void, getAppIcon: ((ap
   void getAppIcon?.(MUSIC_APP_PATH).then((value) => {
     icon = value;
   }, () => {});
+  let reading = false;
+  let readAgain = false;
+  let last: HomeNowPlayingSession | null = null;
+  /** The read says nothing new: the same song, where its clock already had it. */
+  const same = (next: HomeNowPlayingSession): boolean => {
+    if (!last) return false;
+    const expected = last.positionMs + (last.status === "playing" ? next.updatedAt - last.updatedAt : 0);
+    return Math.abs(expected - next.positionMs) < 1_500
+      && JSON.stringify({ ...last, positionMs: 0, updatedAt: 0 }) === JSON.stringify({ ...next, positionMs: 0, updatedAt: 0 });
+  };
   const poll = () => {
+    // One read at a time: a second one would set a timer of its own and go on beside the first.
+    if (reading) {
+      readAgain = true;
+      return;
+    }
+    reading = true;
     execFile("/usr/bin/osascript", ["-e", MUSIC_SCRIPT], { timeout: 4000 }, (error, stdout) => {
+      reading = false;
       if (stopped) return;
       if (!error) {
         const [state, title, artist, album, position, duration] = String(stdout).trim().split("\t");
@@ -236,14 +125,17 @@ function startMacMusicApp(emit: (snapshot: OsSnapshot) => void, getAppIcon: ((ap
             artist,
             album,
             status: state,
-            positionMs: Math.round(Number(position) * 1000),
-            durationMs: Math.round(Number(duration) * 1000),
+            positionMs: Math.round(appleScriptNumber(position) * 1000),
+            durationMs: Math.round(appleScriptNumber(duration) * 1000),
             updatedAtMs: Date.now(),
           }, "com.apple.Music")
           : null;
-        emit({ available: true, sessions: session ? [session] : [] });
+        if (!session || !same(session)) last = session;
+        emit({ available: true, sessions: last ? [last] : [] });
       }
-      timer = setTimeout(poll, 2000);
+      // Each read starts a process, so nothing playing is read less often.
+      timer = setTimeout(poll, readAgain ? 0 : last?.status === "playing" ? 2000 : 5000);
+      readAgain = false;
     });
   };
   poll();
@@ -264,6 +156,39 @@ function startMacMusicApp(emit: (snapshot: OsSnapshot) => void, getAppIcon: ((ap
   };
 }
 
+/** The two players a Mac can tell about, as one source. */
+function startMac(emit: (snapshot: OsSnapshot) => void, getAppIcon: ((appPath: string) => Promise<string | null>) | undefined, spotify: MacSpotify | null): OsSource {
+  let music: HomeNowPlayingSession[] = [];
+  let spotifySession: MediaSession | null = null;
+  let icon: string | null = null;
+  const publish = () => {
+    const session = spotifySession && toSession({ ...spotifySession, icon }, SPOTIFY_MAC_BUNDLE_ID);
+    emit({ available: true, sessions: session ? [session, ...music] : music });
+  };
+  const musicApp = startMacMusicApp((snapshot) => {
+    music = snapshot.sessions;
+    publish();
+  }, getAppIcon);
+  const stopSpotify = spotify?.listen((report) => {
+    spotifySession = report.session;
+    publish();
+  });
+  void getAppIcon?.(SPOTIFY_APP_PATH).then((value) => {
+    icon = value;
+    if (spotifySession) publish();
+  }, () => {});
+  return {
+    stop: () => {
+      musicApp.stop();
+      stopSpotify?.();
+    },
+    command: (command, rawId) => {
+      if (rawId === SPOTIFY_MAC_BUNDLE_ID) void spotify?.command(command);
+      else musicApp.command(command, rawId);
+    },
+  };
+}
+
 /** Lower is better. */
 function rank(session: HomeNowPlayingSession): number {
   if (session.status === "playing") return session.kind === "ade-music" ? 0 : session.kind === "browser" ? 1 : 2;
@@ -280,7 +205,7 @@ export function createNowPlayingService(args: {
    * the Music tab's player host): skipped, since ADE reports those directly.
    */
   isOwnApp?: (appId: string) => boolean;
-  /** macOS: an app bundle's icon as a data URL (read from its `.icns`), for Music.app. */
+  /** macOS: an app bundle's icon as a data URL (read from its `.icns`). */
   getAppIcon?: (appPath: string) => Promise<string | null>;
   /** Sends a state to every subscribed renderer. */
   broadcast: (state: HomeNowPlayingState) => void;
@@ -290,7 +215,13 @@ export function createNowPlayingService(args: {
   const isOwn = args.isOwnApp ?? (() => false);
   const subscribers = new Set<number>();
   let osSource: OsSource | null = null;
-  let osKind: OsSourceKind | null = null;
+  const osKind = platform === "win32" ? "windows-smtc" : platform === "linux" ? "linux-mpris" : platform === "darwin" ? "macos-music" : null;
+  /** What tells about the players: a helper program, except on a Mac. */
+  const helper = platform === "darwin" ? null : createMediaHelper({
+    executable: () => resolveNowPlayingHelper({ ...args, platform }),
+    logger: args.logger,
+  });
+  let macSpotify: MacSpotify | null = null;
   let os: OsSnapshot = { available: true, sessions: [] };
   let override: NowPlayingOverride | null = null;
   let browser: BrowserMediaSessions | null = null;
@@ -310,8 +241,8 @@ export function createNowPlayingService(args: {
       for (const { lastPlayingAt: _ignored, ...session } of browser.sessions()) list.push(session);
     }
     for (const session of os.sessions) {
-      // ADE's Spotify remote and the Spotify app's own OS session are one song.
-      if (own && own.app === session.app && own.title === session.title) continue;
+      // The Music tab follows the Spotify app: the system's entry for it is the same player.
+      if (own?.app === SPOTIFY_APP_NAME && session.app === SPOTIFY_APP_NAME) continue;
       list.push(session);
     }
     return list;
@@ -390,23 +321,18 @@ export function createNowPlayingService(args: {
 
   const startOs = () => {
     if (osSource) return;
-    if (platform === "win32") {
-      osKind = "windows-smtc";
-      const helper = resolveNowPlayingHelperBinary({ ...args, platform });
-      if (!helper) {
-        publishOs({ available: false, sessions: [], error: "The Now Playing helper is missing from this build." });
-        return;
-      }
-      const source: OsSource = startWindows(helper, isOwn, publishOs, () => {
-        if (osSource === source) osSource = null;
-      }, args.logger);
-      osSource = source;
-    } else if (platform === "darwin") {
-      osKind = "macos-music";
-      osSource = startMacMusicApp(publishOs, args.getAppIcon);
-    } else {
-      publishOs({ available: false, sessions: [], error: "Now Playing is not available on this system yet." });
+    if (!helper) {
+      osSource = startMac(publishOs, args.getAppIcon, macSpotify);
+      return;
     }
+    const stop = helper.listen(({ sessions, error }) => publishOs({
+      available: !error,
+      error,
+      sessions: sessions
+        .filter((session) => !isOwn(String(session.app ?? session.id)))
+        .flatMap((session) => toSession(session, session.id) ?? []),
+    }));
+    osSource = { stop, command: (command, rawId) => void helper.command(command, rawId) };
   };
 
   const stopOs = () => {
@@ -421,10 +347,17 @@ export function createNowPlayingService(args: {
   };
 
   return {
+    /** The program that tells about the players here (Windows, Linux), for the Music tab to follow Spotify with. */
+    helper,
+    /** macOS: the Spotify app, which the Music tab follows too. */
+    setMacSpotify(next: MacSpotify) {
+      macSpotify = next;
+    },
     /** A renderer's widget came on screen. Returns the current state at once. */
     subscribe(id: number): HomeNowPlayingState {
       subscribers.add(id);
       startOs();
+      helper?.wake();
       lastSignature = "";
       recompute();
       lastSignature = JSON.stringify(state);
@@ -479,6 +412,7 @@ export function createNowPlayingService(args: {
     dispose() {
       subscribers.clear();
       stopOs();
+      helper?.dispose();
       browser?.dispose();
     },
   };

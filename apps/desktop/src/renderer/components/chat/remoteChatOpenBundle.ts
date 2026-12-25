@@ -303,6 +303,7 @@ export type RemoteChatOpenBundleApi = {
       includeLeadingMessage?: boolean;
       afterOffset?: number;
       historyGeneration?: number;
+      supersessionScope?: string;
     },
     pin: OpenProjectBinding,
   ) => Promise<AgentChatEventHistorySnapshot>;
@@ -317,10 +318,11 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
   maxEvents: number;
   maxBytes: number;
   resumeFrom: { offset: number; generation?: number } | null;
+  supersessionScope?: string;
   includeSummary?: boolean;
   onSummary?: (summary: AgentChatSessionSummary | null) => void;
 }): Promise<AgentChatEventHistorySnapshot> {
-  const { api, chatPin, sessionId, laneId, projectRoot, maxEvents, maxBytes, resumeFrom } = args;
+  const { api, chatPin, sessionId, laneId, projectRoot, maxEvents, maxBytes, resumeFrom, supersessionScope } = args;
   // On a live remote/awake-cloud pin, use the single-RTT `chat.openBundle` for
   // both cold opens and `afterOffset` delta resumes. Include only zero-cost
   // synchronous host fields (`summary`, `projectConfig`, `threadComments`) so
@@ -382,6 +384,7 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
         maxBytes,
         includeLeadingMessage: true,
         ...(resumeFrom ? { afterOffset: resumeFrom.offset, historyGeneration: resumeFrom.generation } : {}),
+        ...(supersessionScope ? { supersessionScope } : {}),
         includeSummary,
         includeThreadComments,
         // Fast synchronous read on the host; bundle when uncached to save an RTT.
@@ -456,5 +459,6 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
     maxBytes,
     includeLeadingMessage: true,
     ...(resumeFrom ? { afterOffset: resumeFrom.offset, historyGeneration: resumeFrom.generation } : {}),
+    ...(supersessionScope ? { supersessionScope } : {}),
   }, chatPin);
 }

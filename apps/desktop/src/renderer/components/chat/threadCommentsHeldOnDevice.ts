@@ -8,6 +8,8 @@ import {
   newThreadCommentClientId,
   normalizeThreadCommentAnchor,
   normalizeThreadCommentClientId,
+  threadCommentMovedOn,
+  threadCommentRevision,
   type ChatThreadComment,
 } from "../../../shared/threadComments";
 
@@ -21,7 +23,7 @@ import {
  * the desktop and ADE Web). The send that carries it hands it to the computer
  * first, with its client id, so the host builds the review block from its own
  * list as for any comment (`handOverHeldThreadComments` in
- * `threadCommentsStore.ts`). So does an edit, a tick or a delete of a comment
+ * `threadCommentsSend.ts`). So does an edit, a tick or a delete of a comment
  * the host already has (`holdChangeAgainst`): shown here at once,
  * applied at that send. Kept per chat id, not per pin: the same chat reads
  * under a saved copy's pin while it rests and under its connection's pin once
@@ -53,7 +55,16 @@ export type HeldChat = {
  * An edit, a tick or a delete of a host comment, by its host id: each key only
  * when changed here. A delete stands alone.
  */
-export type HeldChange = { commentId: string; body?: string; includeInNextSend?: boolean; deleted?: true };
+export type HeldChange = {
+  commentId: string;
+  /** The client id the host has for the comment: a send names it to leave out a delete or untick, after a reload too. */
+  clientId?: string;
+  body?: string;
+  includeInNextSend?: boolean;
+  /** Body revision the owner saw when ticking a guest comment without rewriting its body. */
+  expectedRevision?: number;
+  deleted?: true;
+};
 const EMPTY_HELD: HeldChat = { comments: [], tried: [], gone: [], changes: [] };
 let heldBySession: Map<string, HeldChat> | null = null;
 
@@ -78,8 +89,11 @@ export function isDeviceHeldThreadComment(commentId: string): boolean {
   return commentId.startsWith(HELD_ID_PREFIX);
 }
 
-/** A held comment as it is kept, with the host's caps; null for an entry that is not one. */
-function normalizeHeldComment(entry: unknown, sessionId: string): ChatThreadComment | null {
+/**
+ * A comment as this device stores it, with the host's caps; null for an entry
+ * that is not one. `idPrefix` says which store shows it (`device:`, `local:`).
+ */
+export function normalizeStoredComment(entry: unknown, sessionId: string, idPrefix: string): ChatThreadComment | null {
   if (!entry || typeof entry !== "object") return null;
   const value = entry as Record<string, unknown>;
   const clientId = normalizeThreadCommentClientId(value.clientId);
@@ -89,7 +103,7 @@ function normalizeHeldComment(entry: unknown, sessionId: string): ChatThreadComm
   if (!clientId || !anchor || !body || !messageKey) return null;
   const at = typeof value.createdAt === "string" ? value.createdAt : new Date(0).toISOString();
   return {
-    id: `${HELD_ID_PREFIX}${clientId}`,
+    id: `${idPrefix}${clientId}`,
     sessionId,
     messageKey,
     messageExcerpt: collapseWhitespace(typeof value.messageExcerpt === "string" ? value.messageExcerpt : "")
@@ -103,7 +117,7 @@ function normalizeHeldComment(entry: unknown, sessionId: string): ChatThreadComm
   };
 }
 
-function storedClientIds(raw: unknown): string[] {
+export function storedClientIds(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const ids = new Set<string>();
   for (const entry of raw.slice(-MAX_THREAD_COMMENTS_PER_SESSION)) {
@@ -114,7 +128,7 @@ function storedClientIds(raw: unknown): string[] {
 }
 
 /** Changes as they are kept: a host id each, at most one per comment and one per comment the chat can hold. */
-function storedChanges(raw: unknown): HeldChange[] {
+export function storedChanges(raw: unknown): HeldChange[] {
   if (!Array.isArray(raw)) return [];
   const byId = new Map<string, HeldChange>();
   for (const entry of raw.slice(-MAX_THREAD_COMMENTS_PER_SESSION)) {
@@ -122,15 +136,20 @@ function storedChanges(raw: unknown): HeldChange[] {
     const value = entry as Record<string, unknown>;
     const commentId = typeof value.commentId === "string" ? value.commentId.trim() : "";
     if (!commentId || commentId.length > 200 || isDeviceHeldThreadComment(commentId) || isLocalThreadComment(commentId)) continue;
+    const clientId = normalizeThreadCommentClientId(value.clientId);
     if (value.deleted === true) {
-      byId.set(commentId, { commentId, deleted: true });
+      byId.set(commentId, { commentId, clientId, deleted: true });
       continue;
     }
     const body = value.body === undefined ? null : cleanThreadCommentBody(value.body);
+    const includeInNextSend = typeof value.includeInNextSend === "boolean" ? value.includeInNextSend : undefined;
+    const expectedRevision = typeof value.expectedRevision === "number" ? value.expectedRevision : undefined;
     const change: HeldChange = {
       commentId,
+      clientId,
       ...(body ? { body } : {}),
-      ...(typeof value.includeInNextSend === "boolean" ? { includeInNextSend: value.includeInNextSend } : {}),
+      ...(includeInNextSend !== undefined ? { includeInNextSend } : {}),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
     };
     if (change.body !== undefined || change.includeInNextSend !== undefined) byId.set(commentId, change);
   }
@@ -149,7 +168,7 @@ function readHeldStorage(): Map<string, HeldChat> {
       const comments: ChatThreadComment[] = [];
       for (const entry of Array.isArray(value.comments) ? value.comments : []) {
         if (comments.length >= MAX_THREAD_COMMENTS_PER_SESSION) break;
-        const comment = normalizeHeldComment(entry, sessionId);
+        const comment = normalizeStoredComment(entry, sessionId, HELD_ID_PREFIX);
         if (!comment || seen.has(comment.id)) continue;
         seen.add(comment.id);
         comments.push(comment);
@@ -234,9 +253,10 @@ export function holdNewAgainst(
     throw new Error(`A chat can hold ${MAX_THREAD_COMMENTS_PER_SESSION} comments. Send or delete some first.`);
   }
   const at = new Date().toISOString();
-  const comment = normalizeHeldComment(
+  const comment = normalizeStoredComment(
     { ...fields, clientId: newThreadCommentClientId(), includeInNextSend: true, createdAt: at, updatedAt: at },
     sessionId,
+    HELD_ID_PREFIX,
   );
   if (!comment) throw new Error("Write a comment first.");
   if (!saveHeld(sessionId, { ...chat, comments: [...chat.comments, comment] })) {
@@ -291,6 +311,7 @@ export function withHeldChanges(host: ChatThreadComment[], changes: readonly Hel
   for (const comment of host) {
     const change = byId.get(comment.id);
     if (!change) shown.push(comment);
+    else if (threadCommentMovedOn(comment, change.expectedRevision)) shown.push(comment);
     else if (!change.deleted) shown.push(withChange(comment, change));
   }
   return shown;
@@ -304,8 +325,13 @@ function withChange(comment: ChatThreadComment, change: HeldChange): ChatThreadC
   };
 }
 
-function sameHeldChange(a: HeldChange, b: HeldChange): boolean {
-  return a.commentId === b.commentId && a.body === b.body && a.includeInNextSend === b.includeInNextSend && a.deleted === b.deleted;
+export function sameHeldChange(a: HeldChange, b: HeldChange): boolean {
+  return a.commentId === b.commentId
+    && a.clientId === b.clientId
+    && a.body === b.body
+    && a.includeInNextSend === b.includeInNextSend
+    && a.expectedRevision === b.expectedRevision
+    && a.deleted === b.deleted;
 }
 
 /**
@@ -315,6 +341,41 @@ function sameHeldChange(a: HeldChange, b: HeldChange): boolean {
  */
 export function threadCommentChangeHeldOnDevice(sessionId: string, commentId: string): boolean {
   return heldChat(sessionId).changes.some((change) => change.commentId === commentId);
+}
+
+/**
+ * A change to a host comment with `patch` applied on top of `previous`, the
+ * earlier change still waiting here. Throws a sentence when it can't be made.
+ */
+export function mergeCommentChange(
+  host: ChatThreadComment | undefined,
+  previous: HeldChange | undefined,
+  patch: { body?: string; includeInNextSend?: boolean },
+): HeldChange {
+  if (!host || previous?.deleted) throw new Error(THREAD_COMMENT_MISSING_MESSAGE);
+  const body = patch.body === undefined ? previous?.body : cleanThreadCommentBody(patch.body);
+  if (patch.body !== undefined && !body) throw new Error("A comment cannot be empty. Delete it instead.");
+  // As the host does: a guest's comment with new text waits for a new tick.
+  const guest = host.author?.kind === "guest";
+  const guestTextChanged = guest && patch.body !== undefined && body !== (previous?.body ?? host.body);
+  const tick = typeof patch.includeInNextSend === "boolean"
+    ? patch.includeInNextSend
+    : guestTextChanged ? false : previous?.includeInNextSend;
+  // The host unticks a guest's comment when it takes new text, so new text
+  // always goes with its tick: a tick made after the edit still reaches the host.
+  const includeInNextSend = guest && body !== undefined && body !== host.body ? tick ?? false : tick;
+  // Ticking a guest's comment without rewriting its body pins the revision the
+  // owner saw: if the guest edits meanwhile, the host refuses the stale tick.
+  const expectedRevision = guest && body === undefined && includeInNextSend === true
+    ? (patch.includeInNextSend === true ? undefined : previous?.expectedRevision) ?? threadCommentRevision(host)
+    : undefined;
+  return {
+    commentId: host.id,
+    clientId: host.clientId,
+    ...(body !== undefined ? { body } : {}),
+    ...(includeInNextSend !== undefined ? { includeInNextSend } : {}),
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+  };
 }
 
 /**
@@ -334,30 +395,26 @@ export function holdChangeAgainst(
 ): ChatThreadComment {
   const host = hostComments.find((comment) => comment.id === commentId);
   const chat = heldChat(sessionId);
-  const previous = chat.changes.find((change) => change.commentId === commentId);
-  if (!host || previous?.deleted) throw new Error(THREAD_COMMENT_MISSING_MESSAGE);
-  const body = patch.body === undefined ? previous?.body : cleanThreadCommentBody(patch.body);
-  if (patch.body !== undefined && !body) throw new Error("A comment cannot be empty. Delete it instead.");
-  // As the host does: a guest's comment with new text waits for a new tick.
-  const guestTextChanged = host.author?.kind === "guest" && patch.body !== undefined && body !== (previous?.body ?? host.body);
-  const includeInNextSend = typeof patch.includeInNextSend === "boolean"
-    ? patch.includeInNextSend
-    : guestTextChanged ? false : previous?.includeInNextSend;
-  const heldBody = body !== undefined && body !== host.body ? body : undefined;
-  // The host unticks a guest's comment when it takes new text, so with new
-  // text held the tick is always written out, even when it matches the
-  // host's tick now: a tick made after the edit still reaches the host.
-  const guestBodyHeld = host.author?.kind === "guest" && heldBody !== undefined;
-  const tick = guestBodyHeld ? includeInNextSend ?? false : includeInNextSend;
+  const merged = mergeCommentChange(host, chat.changes.find((change) => change.commentId === commentId), patch);
+  const guest = host!.author?.kind === "guest";
+  const heldBody = merged.body !== host!.body ? merged.body : undefined;
+  const guestBodyHeld = guest && heldBody !== undefined;
+  const tick = merged.includeInNextSend;
+  const heldTick = tick !== undefined && (guestBodyHeld || tick !== host!.includeInNextSend) ? tick : undefined;
+  const expectedRevision = guest && heldBody === undefined && heldTick === true
+    ? (merged.expectedRevision ?? threadCommentRevision(host!))
+    : undefined;
   const change: HeldChange = {
     commentId,
+    clientId: merged.clientId,
     ...(heldBody !== undefined ? { body: heldBody } : {}),
-    ...(tick !== undefined && (guestBodyHeld || tick !== host.includeInNextSend) ? { includeInNextSend: tick } : {}),
+    ...(heldTick !== undefined ? { includeInNextSend: heldTick } : {}),
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
   };
   const others = chat.changes.filter((entry) => entry.commentId !== commentId);
   const changed = change.body !== undefined || change.includeInNextSend !== undefined;
   saveHeld(sessionId, { ...chat, changes: changed ? [...others, change] : others });
-  return withChange(host, change);
+  return withChange(host!, change);
 }
 
 /**
@@ -373,10 +430,11 @@ export function holdDeleteAgainst(
   commentId: string,
 ): { deleted: boolean } {
   const chat = heldChat(sessionId);
-  if (!host.some((comment) => comment.id === commentId)) return { deleted: false };
+  const existing = host.find((comment) => comment.id === commentId);
+  if (!existing) return { deleted: false };
   saveHeld(sessionId, {
     ...chat,
-    changes: [...chat.changes.filter((entry) => entry.commentId !== commentId), { commentId, deleted: true }],
+    changes: [...chat.changes.filter((entry) => entry.commentId !== commentId), { commentId, clientId: existing.clientId, deleted: true }],
   });
   return { deleted: true };
 }
@@ -401,8 +459,8 @@ export function dropHeldComment(sessionId: string, commentId: string): void {
   saveHeld(sessionId, { ...chat, comments: chat.comments.filter((comment) => comment.id !== commentId) });
 }
 
-/** A held change the host applied, unless it changed again while the call was out. */
-export function dropAppliedHeldChange(sessionId: string, change: HeldChange): void {
+/** Drops a held change that is done or stale, unless it changed again meanwhile. */
+export function dropHeldChange(sessionId: string, change: HeldChange): void {
   const chat = heldChat(sessionId);
   if (chat.changes.some((entry) => sameHeldChange(entry, change))) {
     saveHeld(sessionId, { ...chat, changes: chat.changes.filter((entry) => !sameHeldChange(entry, change)) });
@@ -413,4 +471,28 @@ export function dropAppliedHeldChange(sessionId: string, change: HeldChange): vo
 export function forgetGoneHeldCopies(sessionId: string, clientIds: ReadonlySet<string>): void {
   const chat = heldChat(sessionId);
   saveHeld(sessionId, { ...chat, gone: chat.gone.filter((clientId) => !clientIds.has(clientId)) });
+}
+
+/**
+ * Takes over what the outbox (`threadCommentsOutbox.ts`) had not finished
+ * saving when the chat's computer went to rest: from here on a send hands it
+ * over, and nothing wakes the computer before that.
+ */
+export function holdUnsavedOnDevice(sessionId: string, unsaved: {
+  /** `tried`: a save was tried, so a copy may be on the host. */
+  comments: { comment: ChatThreadComment; tried: boolean }[];
+  changes: readonly HeldChange[];
+  /** Client ids of deleted comments whose host copy still has to go. */
+  gone: readonly string[];
+}): void {
+  const chat = heldChat(sessionId);
+  const have = new Set(chat.comments.map((comment) => comment.clientId));
+  const added = unsaved.comments.filter(({ comment }) => !have.has(comment.clientId));
+  const changed = new Set(unsaved.changes.map((change) => change.commentId));
+  saveHeld(sessionId, {
+    comments: [...chat.comments, ...added.map(({ comment }) => ({ ...comment, id: `${HELD_ID_PREFIX}${comment.clientId}` }))],
+    tried: [...chat.tried, ...added.flatMap(({ comment, tried }) => (tried ? [comment.clientId!] : []))],
+    gone: [...new Set([...chat.gone, ...unsaved.gone])],
+    changes: [...chat.changes.filter((change) => !changed.has(change.commentId)), ...unsaved.changes],
+  });
 }

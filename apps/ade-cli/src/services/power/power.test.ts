@@ -59,7 +59,7 @@ import { CloudProviderError } from "../../../../desktop/src/main/services/adeClo
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { cloudCatalogOf } from "../../../../desktop/src/shared/adeCloud";
 import { prepareCloudComputerToStop } from "./cloudPrepareStop";
-import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_MOVE_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
+import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_MOVE_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, freezeCloudComputerForSleep, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
 import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
@@ -1547,11 +1547,7 @@ describe("cloud idle sleep freeze", () => {
       }
     };
     return {
-      keepAwake,
-      events,
-      holds,
-      reachIdleStep,
-      passAwake,
+      keepAwake, events, holds, reachIdleStep, passAwake,
       sleepFor: (ms: number) => { clock += ms; },
       pauseFor: (ms: number) => { clock += ms; monotonicGap += ms; },
       now: () => clock,
@@ -1668,16 +1664,23 @@ describe("cloud idle sleep freeze", () => {
     }
   });
 
-  it("lifts the freeze at once when the server refuses the ask, opens the relay link and counts a wake", async () => {
-    const computer = idleComputer({
+  it.each(["", "ask", "look", "slept", "save prepares", "look prepares", "ask prepares", "slept prepares"])("lifts the freeze at once when the server refuses the ask or slept the computer after it, opens the relay link and counts a wake, but not for the person's Sleep that came meanwhile (%s)", async (sleepAt) => {
+    // The person's Sleep still saves the chats: only its own freeze is there.
+    const prepareAt = (step: string): void => { if (sleepAt === `${step} prepares`) freezeCloudComputerForSleep(computer.now()); };
+    const computer: ReturnType<typeof idleComputer> = idleComputer({ busyAtLastLook: sleepAt === "look", duringSave: () => prepareAt("save"), duringLastLook: (keepAwake) => { prepareAt("look"); if (sleepAt === "look") keepAwake.watchPersonSleep(); },
       ask: async () => {
+        ["slept", "ask"].forEach(prepareAt);
+        if (sleepAt.startsWith("slept")) return await new Promise(() => [0, 1].forEach((ms) => { computer.keepAwake.noteSlept(computer.now() + ms); computer.events.push(`slept ${computer.holds()}`); }));
+        if (sleepAt === "ask") computer.keepAwake.watchPersonSleep();
         throw Object.assign(new Error("This computer just got work, so it stays awake for now."), { code: "computer_busy" });
       },
     });
     try {
       await computer.reachIdleStep();
+      if (sleepAt.endsWith("prepares")) return expect([await computer.keepAwake.tick(), cloudFreezeHolds("sleep", computer.now()), computer.holds(), computer.steps().filter((step) => /^(ask|woke)/.test(step)), await computer.passAwake(minute), await computer.keepAwake.tick(), computer.steps().filter((step) => /^woke/.test(step))]).toEqual([undefined, true, false, /^(ask|slept)/.test(sleepAt) ? ["ask frozen=true"] : [], undefined, undefined, /^(ask|slept)/.test(sleepAt) ? ["woke frozen=false"] : []]);
+      expect(computer.holds()).toBe(/ask|look/.test(sleepAt));
+      if (sleepAt) return expect(computer.steps().filter((step) => /^(slept|woke|relay resume)/.test(step))).toEqual(sleepAt === "slept" ? ["slept true", "relay resume woke", "woke frozen=false", "slept false"] : []);
       expect(computer.steps().slice(-3)).toEqual(["ask frozen=true", "relay resume refused", "woke frozen=false"]);
-      expect(computer.holds()).toBe(false);
       expect(computer.events).toContain("cloud.idle_sleep_failed");
     } finally {
       computer.keepAwake.dispose();
@@ -1734,11 +1737,14 @@ describe("cloud idle sleep freeze", () => {
     // The Linux provider pauses the VM with both clocks counting (measured: 33.964 s wall = 33.964 s monotonic).
     ["a wake 34 s after a pause that both clocks counted", 34_000, "both"],
     ["a wake half an hour after a pause that both clocks counted", 30 * minute, "both"],
-  ] as const)("lifts the freeze at %s within seconds of the wake, once the server reads it running, and counts the wake once", async (_name, asleepMs, clocks) => {
+    ["a wake 5 s after the person's own Sleep", 5_000, "wall", "person"],
+    ["a wake half an hour after the person's own Sleep", 30 * minute, "wall", "person"],
+  ] as Array<[string, number, "wall" | "both", "person"?]>)("lifts the freeze at %s within seconds of the wake, once the server reads it running, and counts the wake once", async (_name, asleepMs, clocks, person) => {
     let state: "running" | "sleeping" = "sleeping";
     const computer = idleComputer({ readSleepState: async () => state });
     try {
-      await computer.reachIdleStep();
+      if (person) computer.keepAwake.watchPersonSleep();
+      else await computer.reachIdleStep();
       await computer.passAwake(4_000);
       // Asleep: the timers stop; the wall clock moves on, and on the Linux provider the monotonic one too. Woken, they run.
       if (clocks === "both") computer.pauseFor(asleepMs);
@@ -1747,7 +1753,7 @@ describe("cloud idle sleep freeze", () => {
       // At most 10 s awake since the yes (a short sleep); a long one is asked about at once.
       await computer.passAwake(asleepMs > 2 * minute ? 2_000 : 8_000);
       expect(computer.holds()).toBe(false);
-      expect(computer.steps().slice(-2)).toEqual(["relay resume woke", "woke frozen=false"]);
+      expect(computer.steps().slice(-2)).toEqual([person ? "server read" : "relay resume woke", "woke frozen=false"]);
       await computer.keepAwake.tick();
       expect(computer.steps().filter((step) => step.startsWith("woke"))).toHaveLength(1);
     } finally {
@@ -2192,8 +2198,8 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
 
   // An X-Large computer with an 8 GB disk and 2.7 GB free asks for 7.2 GB free: a 16 GB disk. No plan limits disk:
   // up to the size's disk maximum it grows with nothing to ask, however much the account's computers use.
-  // The computer (memory GB, disk GB, free GB), the ask, and what grows: X-Large (4/16) holds 100 GB, Large (4/8) 50,
-  // which a 4 GB start in 4 GB steps can't land on, so its last whole step is 48. Last: what the next boot (a new
+  // The computer (memory GB, disk GB, free GB), the ask, and what grows: X-Large (4/16) holds 60 GB, Large (4/8)
+  // 48. An older server's Large held 50, which a 4 GB start in 4 GB steps can't land on, so its last whole step is 48. Last: what the next boot (a new
   // grower on the same state file, as after the grow's restart) tells the chat: the size grown to, and the `--disk`
   // asked for when it stopped short of it, so its card can say why.
   it.each<[string, number, number, number, { needFreeBytes: number } | { toGb: number }, string, number[], RegExp | null, { toGb: number; askedToGb: number | null } | null]>([
@@ -2206,6 +2212,7 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
     try {
       const statfs = vi.spyOn(fs, "statfsSync").mockReturnValue(disk(freeGb, diskGb));
       const resized: number[] = [];
+      const catalog = cloudCatalogOf(null);
       const client = {
         getInstance: async () => ({ id: "i-1", type: "vm", resources: { cpu: 4, memory: memoryGb, disk: diskGb }, metadata: {} }),
         getAccount: async () => ({
@@ -2213,7 +2220,7 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
           rules: "paid",
           planId: "plus",
           disk: { usedGb: 78, limitGb: null },
-          catalog: cloudCatalogOf(null),
+          catalog: { ...catalog, sizes: catalog.sizes.map((size) => (size.tier === "large" ? { ...size, diskMaxGb: 50 } : size)) },
         }),
         resizeInstance: async (_id: string, resources: { disk?: number }) => {
           resized.push(resources.disk ?? 0);

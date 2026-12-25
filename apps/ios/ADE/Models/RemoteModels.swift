@@ -5616,13 +5616,13 @@ struct ChatMentionSuggestionResult: Codable, Equatable {
 /// What a thread comment points at. Mirrors `ChatThreadCommentAnchor` in
 /// `apps/desktop/src/shared/threadComments.ts`. An unknown `kind` fails to
 /// decode, and the list decoder skips that one comment.
-enum ChatThreadCommentAnchor: Equatable {
+enum ChatThreadCommentAnchor: Equatable, Sendable {
   case text(quote: String, prefix: String, suffix: String)
   case tableRow(tableIndex: Int, rowIndex: Int, headers: [String], cells: [String])
   case media(mediaKind: String, source: String, label: String, mediaIndex: Int)
 }
 
-extension ChatThreadCommentAnchor: Decodable {
+extension ChatThreadCommentAnchor: Codable {
   private enum CodingKeys: String, CodingKey {
     case kind, quote, prefix, suffix, tableIndex, rowIndex, headers, cells
     case mediaKind, source, label, mediaIndex
@@ -5661,6 +5661,29 @@ extension ChatThreadCommentAnchor: Decodable {
     }
   }
 
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .text(let quote, let prefix, let suffix):
+      try container.encode("text", forKey: .kind)
+      try container.encode(quote, forKey: .quote)
+      try container.encode(prefix, forKey: .prefix)
+      try container.encode(suffix, forKey: .suffix)
+    case .tableRow(let tableIndex, let rowIndex, let headers, let cells):
+      try container.encode("table_row", forKey: .kind)
+      try container.encode(tableIndex, forKey: .tableIndex)
+      try container.encode(rowIndex, forKey: .rowIndex)
+      try container.encode(headers, forKey: .headers)
+      try container.encode(cells, forKey: .cells)
+    case .media(let mediaKind, let source, let label, let mediaIndex):
+      try container.encode("media", forKey: .kind)
+      try container.encode(mediaKind, forKey: .mediaKind)
+      try container.encode(source, forKey: .source)
+      try container.encode(label, forKey: .label)
+      try container.encode(mediaIndex, forKey: .mediaIndex)
+    }
+  }
+
   /// The words the comment quotes. A table row reads "Header: cell | …" and
   /// an image or video reads "[image “label”: source]", the same as
   /// `threadCommentQuoteText` on the host.
@@ -5683,10 +5706,21 @@ extension ChatThreadCommentAnchor: Decodable {
   }
 }
 
+struct ChatThreadCommentAuthor: Codable, Equatable, Sendable {
+  var kind: String
+  var userId: String? = nil
+  var name: String? = nil
+}
+
+struct ChatThreadCommentSelection: Codable, Equatable, Sendable {
+  var id: String
+  var revision: Int
+}
+
 /// A note the user pinned to part of an agent reply, pending until a send
 /// carries it. The phone creates (text quotes only), lists, edits, holds and
 /// deletes these.
-struct ChatThreadComment: Decodable, Equatable, Identifiable {
+struct ChatThreadComment: Codable, Equatable, Identifiable, Sendable {
   var id: String
   var sessionId: String
   var messageKey: String
@@ -5697,6 +5731,18 @@ struct ChatThreadComment: Decodable, Equatable, Identifiable {
   var includeInNextSend: Bool
   var createdAt: String
   var updatedAt: String
+  var clientId: String? = nil
+  var revision: Int? = nil
+  var author: ChatThreadCommentAuthor? = nil
+
+  var isLocalPending: Bool {
+    id.hasPrefix("local:")
+  }
+
+  /// The host's count of changes to the text; absent on an older host.
+  var bodyRevision: Int { max(0, revision ?? 0) }
+
+  var isFromGuest: Bool { author?.kind == "guest" }
 }
 
 /// How a draft is armed. A plain draft is just unsent composer state; a
@@ -7612,6 +7658,10 @@ struct AgentChatSteerRequest: Codable, Equatable {
   /// True only when the user sends from a composer that shows pending thread
   /// comments: the host then adds them to this message. Nil = key omitted.
   var includeThreadComments: Bool? = nil
+  /// Guest comments the owner ticked, named with their seen revision.
+  var includeGuestComments: [ChatThreadCommentSelection]? = nil
+  /// Client ids of unsynced/failed/deleted local comments that must not ride this send.
+  var excludeThreadCommentClientIds: [String]? = nil
 }
 
 /// The host machine's last-used chat model and settings (`chat.getLaunchDefaults`).

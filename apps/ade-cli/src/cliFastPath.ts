@@ -285,7 +285,8 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     // The full CLI words the refusal (and its did-you-mean).
     return { handled: false };
   }
-  if (plan.ask || plan.help || plan.laneId || plan.planId || plan.timeoutMs) return { handled: false };
+  // (The full CLI also checks that the planner took a named scheme or configuration.)
+  if (plan.ask || plan.help || plan.laneId || plan.planId || plan.timeoutMs || plan.scheme || plan.configuration) return { handled: false };
   if (plan.projectRoot && leadingProjectRoot) return { handled: false };
   // `--project-root <folder>` names the app folder wherever it is typed (before
   // `apple` or after `plan`), as `applePlanFolderRoot` reads it. A folder that
@@ -378,6 +379,9 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
 
 // Only the ordinary local success case. The full CLI owns remote
 // targeting, Windows pipe diagnostics and all startup/recovery messages.
+// Windows always goes there: a busy or silent pipe is only noticed after a wait,
+// and falling back then waits again and sends a second `ade/initialize`, which
+// can turn the failure the full CLI reports into a success.
 async function readRuntimeStatus(text: boolean): Promise<CliFastPathResult> {
   const env = process.env;
   if (process.platform === "win32" || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) {

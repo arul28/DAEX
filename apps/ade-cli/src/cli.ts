@@ -181,6 +181,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import { createMachineDesktopHostForMachine } from "./services/machineDesktop/machineDesktopSeat";
+import { enrollSignedInAccountScreens } from "./services/machineDesktop/machineDesktopPhysicalConsent";
 import { setProcessMachineDesktopHost } from "./services/machineDesktop/machineDesktopProcessHost";
 import path from "node:path";
 import { CURSOR_HOOK_RUNNER_COMMAND, runCursorHookScript } from "../../desktop/src/main/services/chat/cursorSdkHooks";
@@ -26233,14 +26234,18 @@ function buildCloudSaveForRestPlan(args: string[]): CliPlan {
   };
 }
 
-/** `ade cloud messages drain --json`: sends the messages queued for this computer's chats (the server runs it after a wake). */
+/**
+ * `ade cloud messages drain --json`: sends the messages queued for this computer's chats (the server runs it after a
+ * wake). `--slept-at <ms>`: when the server read it asleep, so the freeze of that sleep ends first. An older DAEX ignores it.
+ */
 function buildCloudMessagesPlan(args: string[]): CliPlan {
+  const sleptAt = readIntOption(args, ["--slept-at"]);
   const action = args.filter((arg) => !arg.startsWith("-"))[1];
   if (action !== "drain") throw new CliUsageError("daex cloud messages drain --json");
   return {
     kind: "execute",
     label: "cloud messages drain",
-    steps: [{ key: "result", method: "cloud.drainMessages", params: {} }],
+    steps: [{ key: "result", method: "cloud.drainMessages", params: { ...(sleptAt != null ? { sleptAt } : {}) } }],
     machineOnly: true,
     minTimeoutMs: 60_000,
   };
@@ -35980,7 +35985,7 @@ async function runServe(
     onRecovered: (breadcrumb) => {
       const wedgeAtMs = Date.parse(breadcrumb.ts);
       if (Number.isFinite(wedgeAtMs)) {
-        restartCauseFacts.wedge = { atMs: wedgeAtMs, freezeCause: breadcrumb.freezeCause ?? null };
+        restartCauseFacts.wedge = { pid: breadcrumb.pid ?? null, atMs: wedgeAtMs, freezeCause: breadcrumb.freezeCause ?? null };
       }
       // The kill landed while projects were opening: count it against them.
       const struck = projectOpenStrikes.recordFreezeKill(breadcrumb);
@@ -37078,8 +37083,8 @@ async function runServe(
     };
     autoGrowNotice = {
       activeChats: readActiveChatsForAutoGrow,
-      onGrowing: async ({ fromGb, toGb, cardId, chats, reason }) => {
-        const card = buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, phase: "growing" });
+      onGrowing: async ({ fromGb, toGb, idleNote, cardId, chats, reason }) => {
+        const card = buildCloudDiskGrowCard({ cardId, fromGb, toGb, reason, idleNote, phase: "growing" });
         await Promise.allSettled(chats.map((chat) => postGrowCard(chat, card)));
       },
       onOutcome: async ({ phase, cardId, chats, fromGb, toGb, reason, detail, limitReason }) => {
@@ -37101,9 +37106,9 @@ async function runServe(
           stillIdle: growMayRestartNow,
           // Before the restart: awaited, so the card is saved before the computer goes down.
           onGrowing: chat
-            ? async ({ fromGb, toGb, cardId }) => {
+            ? async ({ fromGb, toGb, idleNote, cardId }) => {
               shown.card = { cardId, fromGb, toGb };
-              await postGrowCard(chat, buildCloudDiskGrowCard({ cardId, fromGb, toGb, askedToGb: ask.toGb, reason: ask.reason, phase: "growing" }));
+              await postGrowCard(chat, buildCloudDiskGrowCard({ cardId, fromGb, toGb, askedToGb: ask.toGb, reason: ask.reason, idleNote, phase: "growing" }));
             }
             : undefined,
         });
@@ -37131,7 +37136,7 @@ async function runServe(
     const told = cloudDiskGrower.afterRestart();
     if (told && !told.cardId) cloudDiskGrower.noticesSent();
     if (told?.cardId) {
-      const card = buildCloudDiskGrowCard({ cardId: told.cardId, fromGb: told.fromGb, toGb: told.toGb, askedToGb: told.askedToGb, reason: told.reason, phase: told.grew === false ? "same" : "grew", freeGb: told.freeGb });
+      const card = buildCloudDiskGrowCard({ cardId: told.cardId, fromGb: told.fromGb, toGb: told.toGb, askedToGb: told.askedToGb, reason: told.reason, phase: told.grew === false ? "same" : "grew", freeGb: told.freeGb, idleNote: told.idleNote });
       let pending = told.chats;
       let sent = 0;
       const attempt = async (left: number): Promise<void> => {
@@ -38160,14 +38165,26 @@ async function runServe(
       logger: headlessProjectLogger,
     });
   };
+  const signedInMachineUserId = () => {
+    const status = brainAccountAuthService.getStatus();
+    return status.signedIn ? status.userId ?? null : null;
+  };
+  if (!embedded && servesMachineEndpoint) {
+    const enrollAccountScreens = () => {
+      enrollSignedInAccountScreens({
+        adeDir: layout.adeDir,
+        userId: signedInMachineUserId(),
+        logger: headlessProjectLogger,
+      });
+    };
+    enrollAccountScreens();
+    brainAccountAuthService.onSignedIn(enrollAccountScreens);
+  }
   // A private desktop on this machine for the owner's own paired phone or
   // browser (`machineDesktop.*`), with no project; both sync ingresses read it.
   // Nothing starts (no helper, no display) until a device opens one.
   const machineDesktopHost = createMachineDesktopHostForMachine({
-    signedInUserId: () => {
-      const status = brainAccountAuthService.getStatus();
-      return status.signedIn ? status.userId ?? null : null;
-    },
+    signedInUserId: signedInMachineUserId,
     adeDir: layout.adeDir,
     logger: headlessProjectLogger,
     machineLabel: () => os.hostname().replace(/\.local$/i, "") || null,
@@ -40424,7 +40441,10 @@ async function runServe(
         ? async ({ capsules }: { capsules: boolean }) => await cloudRest.saveForCleanup(capsules)
         : null,
       drainCloudMessages: cloudKeepAwake && cloudRest
-        ? async () => await cloudRest.drainAnswer()
+        ? async ({ sleptAt }) => {
+            if (sleptAt != null) cloudKeepAwake.noteSlept(sleptAt);
+            return await cloudRest.drainAnswer();
+          }
         : null,
       readCloudBusyState: cloudKeepAwake
         ? () => cloudKeepAwake.readBusyState()
@@ -40448,14 +40468,19 @@ async function runServe(
               ...(forDelete && !keepTurns ? { forDelete: true } : {}),
               ...(forSleep && !keepTurns ? { forSleep: true } : {}),
             });
-            if (forSleep) await Promise.all([prepared, cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS)]);
-            return await prepared;
+            const pingsEnded = forSleep ? cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS) : null;
+            const result = await prepared;
+            // Before the wait for the last ping: an idle sleep refused in that time must not open the door.
+            if (forSleep && result.frozen) cloudKeepAwake.watchPersonSleep();
+            await pingsEnded;
+            return result;
           }
         : null,
       unfreezeCloudComputer: cloudKeepAwake
         ? async () => {
             const lifted = liftCloudDeleteFreeze();
             headlessProjectLogger.info("cloud.delete_freeze_lifted", { lifted });
+            cloudKeepAwake.noteKept();
             return { ok: true, lifted };
           }
         : null,

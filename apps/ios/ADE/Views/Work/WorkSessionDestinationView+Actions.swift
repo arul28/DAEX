@@ -108,8 +108,11 @@ extension WorkSessionDestinationContent {
     guard !sending || useSteer else { return false }
     // Pending thread comments marked for the next send ride this message. A
     // manual `/compact` is a command, not a reply, so it never takes them.
-    let includeThreadComments = !workChatIsManualCompactCommand(text)
-      && workThreadCommentsHaveSendable(sendableThreadComments)
+    let sendingThreadComments: [ChatThreadComment] = (
+      !workChatIsManualCompactCommand(text)
+      && syncService.supportsThreadComments(sessionId: sessionId)
+    ) ? syncService.threadCommentsIntendedForSend(sessionId: sessionId) : []
+    let includeThreadComments = !sendingThreadComments.isEmpty
     // With comments to carry, an empty field is a real send: the host builds
     // the message from the comments alone.
     guard !text.isEmpty || includeThreadComments else { return false }
@@ -163,23 +166,30 @@ extension WorkSessionDestinationContent {
     )
     let willStage = sendWillQueueChatMessage || (useSteer && atomicDispatchMode == nil)
     let initialDeliveryState = willStage ? "queued" : "sending"
+    // Imprint the sent comment card into the chat at 0ms (for both comments-only
+    // and text+comments sends) and clear the composer chip simultaneously.
+    let optimisticReviewBlock = includeThreadComments ? workFormatThreadReviewBlock(sendingThreadComments) : nil
+    let echoText = workPrependThreadReview(text, block: optimisticReviewBlock)
     let echo = WorkLocalEchoMessage(
-      text: text,
+      text: echoText,
       timestamp: workDateFormatter.string(from: Date()),
       deliveryState: initialDeliveryState,
       attachments: pendingUploadRefs.isEmpty ? nil : pendingUploadRefs
     )
     let echoId = echo.id
-    // A comments-only send has no typed text, so its echo would have no dedupe
-    // key and could never be retired by the host's row. Skip it; the host's
-    // own row (with the comment card) arrives instead. A send with typed text
-    // keeps its echo: the dedupe key ignores the leading review block.
-    let showsEcho = !text.isEmpty || !pendingUploadRefs.isEmpty
+    let showsEcho = !text.isEmpty || !pendingUploadRefs.isEmpty || optimisticReviewBlock != nil
     if showsEcho {
       localEchoMessages.append(echo)
     }
-    // The staged-steer chip needs some words even when the user typed none.
-    let pendingSteerText = text.isEmpty ? "Your comments" : text
+    let sendingCommentsToken = includeThreadComments
+      ? syncService.beginSendingThreadComments(sessionId: sessionId, comments: sendingThreadComments)
+      : nil
+    var sendingCommentsCommitted = false
+    defer {
+      if !sendingCommentsCommitted, let token = sendingCommentsToken {
+        syncService.restoreSendingThreadComments(token)
+      }
+    }
     // Before the first await: the echo rides this turn's overlays, so the
     // bubble is in the frame that follows the tap.
     syncThreadOverlays()
@@ -232,6 +242,25 @@ extension WorkSessionDestinationContent {
     // chip fetched the copy we just uploaded.
     WorkPendingUploadPreviewStore.shared.promote(pendingUploadRefs, to: attachmentRefs)
 
+    // The comments this send carries must be on the host first, as shown here.
+    // A send without comments carries none, so nothing pending holds it back.
+    if let sendingCommentsToken {
+      do {
+        try await syncService.flushThreadCommentsForSend(sendingCommentsToken)
+        try syncService.confirmThreadCommentsForSend(
+          sendingCommentsToken,
+          hasOtherContent: !text.isEmpty || !inputAttachments.isEmpty
+        )
+      } catch {
+        sending = false
+        ADEHaptics.error()
+        localEchoMessages.removeAll { $0.id == echoId }
+        WorkPendingUploadPreviewStore.shared.release(pendingUploadRefs)
+        errorMessage = error.localizedDescription
+        return false
+      }
+    }
+
     defer { sending = false }
     do {
       let delivery: SyncChatMessageDelivery
@@ -242,7 +271,7 @@ extension WorkSessionDestinationContent {
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
             dispatchMode: atomicDispatchMode,
-            includeThreadComments: includeThreadComments
+            sendingThreadComments: sendingCommentsToken
           )
         } catch where workChatErrorIndicatesUnsupportedDispatchMode(error) {
           // An older host rejects a mode this client offers. On a normal chat,
@@ -257,7 +286,7 @@ extension WorkSessionDestinationContent {
               text: text,
               attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
               dispatchMode: nil,
-              includeThreadComments: includeThreadComments
+              sendingThreadComments: sendingCommentsToken
             )
           } else {
             ADEHaptics.error()
@@ -274,7 +303,7 @@ extension WorkSessionDestinationContent {
             sessionId: sessionId,
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
-            includeThreadComments: includeThreadComments,
+            sendingThreadComments: sendingCommentsToken,
             compactFirst: compactFirst,
             cloudFiles: cloudFiles,
             cloudPicks: carriedPick.map { cloudPicksForSend($0) },
@@ -292,12 +321,16 @@ extension WorkSessionDestinationContent {
             chatSessionId: sessionId
           )
           updateLocalEchoAttachments(echoId: echoId, attachments: liveRefs.isEmpty ? nil : liveRefs)
+          // The woken computer may have sent a newer list meanwhile.
+          if let sendingCommentsToken {
+            try syncService.confirmThreadCommentsForSend(sendingCommentsToken, hasOtherContent: true)
+          }
           do {
             delivery = try await syncService.sendChatMessage(
               sessionId: sessionId,
               text: text,
               attachments: liveRefs.isEmpty ? nil : liveRefs,
-              includeThreadComments: includeThreadComments,
+              sendingThreadComments: sendingCommentsToken,
               compactFirst: compactFirst,
               clientSendId: echoId
             )
@@ -311,7 +344,7 @@ extension WorkSessionDestinationContent {
               text: text,
               attachments: liveRefs.isEmpty ? nil : liveRefs,
               dispatchMode: atomicDispatchMode,
-              includeThreadComments: includeThreadComments
+              sendingThreadComments: sendingCommentsToken
             )
           }
         } catch where workChatErrorIndicatesActiveTurn(error) {
@@ -333,7 +366,7 @@ extension WorkSessionDestinationContent {
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
             dispatchMode: atomicDispatchMode,
-            includeThreadComments: includeThreadComments
+            sendingThreadComments: sendingCommentsToken
           )
         }
       }
@@ -359,7 +392,7 @@ extension WorkSessionDestinationContent {
               updateLocalEchoDeliveryState(echoId: echoId, deliveryState: "queued")
               upsertOptimisticPendingSteer(
                 id: steerId,
-                text: pendingSteerText,
+                text: echoText,
                 timestamp: echo.timestamp,
                 attachments: attachmentRefs.isEmpty ? nil : attachmentRefs
               )
@@ -369,6 +402,10 @@ extension WorkSessionDestinationContent {
               // leaves a stale error banner over a send that worked.
               openingDeliveryWarning = nil
               errorMessage = nil
+              if let token = sendingCommentsToken {
+                sendingCommentsCommitted = true
+                syncService.commitSendingThreadComments(token)
+              }
               noteAdProofSent(echoId)
               return true
             }
@@ -380,12 +417,16 @@ extension WorkSessionDestinationContent {
             updateLocalEchoDeliveryState(echoId: echoId, deliveryState: "queued")
             upsertOptimisticPendingSteer(
               id: steerId,
-              text: pendingSteerText,
+              text: echoText,
               timestamp: echo.timestamp,
               attachments: attachmentRefs.isEmpty ? nil : attachmentRefs
             )
             schedulePostSendReconciliation(reconcileLocalEchoes: false)
             errorMessage = "Couldn’t send immediately. The message is still queued."
+            if let token = sendingCommentsToken {
+              sendingCommentsCommitted = true
+              syncService.commitSendingThreadComments(token)
+            }
             noteAdProofSent(echoId)
             return true
           }
@@ -397,7 +438,7 @@ extension WorkSessionDestinationContent {
         if let steerId {
           upsertOptimisticPendingSteer(
             id: steerId,
-            text: pendingSteerText,
+            text: echoText,
             timestamp: echo.timestamp,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs
           )
@@ -419,6 +460,12 @@ extension WorkSessionDestinationContent {
         // draws the held message itself (`cloudHeldThread`), as a normal
         // sent message with the working line: one copy, so no echo as well.
         localEchoMessages.removeAll { $0.id == echoId }
+      }
+      if case .heldByServer = delivery {
+        // Server queue holds text only; leave any hidden comments to restore.
+      } else if let token = sendingCommentsToken {
+        sendingCommentsCommitted = true
+        syncService.commitSendingThreadComments(token)
       }
       openingDeliveryWarning = nil
       errorMessage = nil

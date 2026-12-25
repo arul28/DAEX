@@ -19,11 +19,66 @@
 import { botSkinById, type BotSkinId } from "../../../../shared/types/bots";
 
 /** Sheets kept recoloured at once; an older one is made again if it plays again. */
-const SHEET_CACHE_MAX = 8;
+const SHEET_CACHE_MAX = 24;
 
 const stillCache = new Map<string, string>();
 const sheetCache = new Map<string, string>();
 const pending = new Map<string, Promise<string>>();
+/** Live consumers currently holding or decoding a recoloured sheet `blob:` URL. */
+const activeSheetRefs = new Map<string, number>();
+/** Evicted `blob:` URLs waiting for their last active consumer to release before revocation. */
+const deferredSheetRevokes = new Set<string>();
+
+function revokeOrDeferSheetUrl(blobUrl: string): void {
+  if (!blobUrl.startsWith("blob:")) return;
+  if ((activeSheetRefs.get(blobUrl) ?? 0) > 0) {
+    deferredSheetRevokes.add(blobUrl);
+    return;
+  }
+  deferredSheetRevokes.delete(blobUrl);
+  URL.revokeObjectURL(blobUrl);
+}
+
+/**
+ * Keeps a recoloured sheet `blob:` URL alive while an `<img>` is decoding or
+ * playing it so LRU eviction never revokes it out from under `image.decode()`.
+ */
+export function retainSkinnedSheetUrl(url: string | null | undefined): () => void {
+  if (!url || !url.startsWith("blob:")) return () => {};
+  activeSheetRefs.set(url, (activeSheetRefs.get(url) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (activeSheetRefs.get(url) ?? 1) - 1;
+    if (next > 0) {
+      activeSheetRefs.set(url, next);
+      return;
+    }
+    activeSheetRefs.delete(url);
+    if (deferredSheetRevokes.delete(url)) {
+      URL.revokeObjectURL(url);
+    }
+  };
+}
+
+/**
+ * Drops a cached recoloured sheet entry after a `blob:` decode failure so a
+ * single clean retry re-generates a fresh `blob:` URL.
+ */
+export function invalidateSkinnedSheetUrl(
+  sourceUrl: string,
+  hue: number,
+  failedBlobUrl?: string | null,
+): void {
+  if (!sourceUrl || hue % 360 === 0) return;
+  const key = cacheKey(sourceUrl, hue);
+  const existing = sheetCache.get(key);
+  if (!existing) return;
+  if (failedBlobUrl && existing !== failedBlobUrl) return;
+  sheetCache.delete(key);
+  revokeOrDeferSheetUrl(existing);
+}
 
 /** The skin's hue turn in degrees; 0 for natural or an unknown skin. */
 export function botSkinHue(skin: BotSkinId | null | undefined): number {
@@ -67,8 +122,7 @@ export function loadSkinnedUrl(url: string, hue: number, kind: "still" | "sheet"
         while (sheetCache.size > SHEET_CACHE_MAX) {
           const [oldestKey, oldestUrl] = sheetCache.entries().next().value as [string, string];
           sheetCache.delete(oldestKey);
-          // An <img> that already shows it keeps its decoded copy; only a new load would miss.
-          URL.revokeObjectURL(oldestUrl);
+          revokeOrDeferSheetUrl(oldestUrl);
         }
       }
       return skinned;

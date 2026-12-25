@@ -23,6 +23,24 @@ import type { BrowserTabState } from "./builtInBrowserService";
  * the page as drawn.
  */
 
+/** What a person did on a tab: typed or clicked in the page, scrolled it, or pressed Keep. */
+export type PersonUse = "typed" | "input" | "scroll" | "keep";
+
+/** What a person's key did to the page, wherever they pressed it: here, on the phone, or on a live picture. */
+export function personKeyUse(
+  press: { key: string; code?: string; control?: boolean; meta?: boolean; alt?: boolean; shift?: boolean },
+): PersonUse {
+  const { key } = press;
+  if (/^(PageUp|PageDown|Shift|Control|Alt|AltGraph|Meta|CapsLock)$/.test(key)) return "scroll";
+  if (/^(Process|Backspace|Delete)$/.test(key) || (press.shift && key === "Insert")) return "typed";
+  // AltGr arrives as Control+Alt and types a character. Paste, cut, undo and
+  // redo change the text too: by the key's place, as its letter differs by layout.
+  const typed = press.meta || (press.control && !press.alt)
+    ? /^[vxzy]$/i.test(key) || /^Key[VXZY]$/.test(press.code ?? "")
+    : /^.$/u.test(key);
+  return typed ? "typed" : "input";
+}
+
 type Point = { x: number; y: number };
 type PointSession = { sessionId: string; point: Point };
 
@@ -36,6 +54,13 @@ export type BuiltInBrowserLiveTab = {
   layout: () => LiveVideoTabLayout;
   release: () => void;
 };
+
+function personUseOf(event: SurfaceInputEvent): PersonUse {
+  if (event.t === "text") return "typed";
+  if (event.t !== "key") return event.t === "wheel" ? "scroll" : "input";
+  const held = (modifier: SurfaceInputModifier): boolean => event.m?.includes(modifier) ?? false;
+  return personKeyUse({ key: event.k, control: held("Control"), meta: held("Meta"), alt: held("Alt"), shift: held("Shift") });
+}
 
 /** One event on its way. `over`: its time ran out, so whatever it still waits for must not reach the page. */
 type Attempt = { over: boolean };
@@ -80,7 +105,7 @@ export function createBuiltInBrowserLiveView(deps: {
   /** Types into the frame that has focus. `tab`: the page itself has it. */
   sendToFocusedFrame: (wc: WebContents, send: (sessionId: string) => Promise<void>) => Promise<"frame" | "tab" | "failed">;
   sendDebuggerCommand: (wc: WebContents, method: string, params: Record<string, unknown>, sessionId?: string) => Promise<unknown>;
-  keepTabForPerson: (tab: BrowserTabState) => void;
+  keepTabForPerson: (tab: BrowserTabState, use: PersonUse) => void;
 }) {
   const gestures = new Map<string, Gesture>();
   /** The tabs somebody drives. */
@@ -342,7 +367,7 @@ export function createBuiltInBrowserLiveView(deps: {
             deps.logger()?.debug("built_in_browser.live_input_failed", { tabId, kind: event.t, err: errorMessage(error) });
             continue;
           }
-          if (event.t !== "ptr" || event.p === "down") deps.keepTabForPerson(tab);
+          if (event.t !== "ptr" || event.p === "down") deps.keepTabForPerson(tab, personUseOf(event));
         }
         return { ok: true };
       });

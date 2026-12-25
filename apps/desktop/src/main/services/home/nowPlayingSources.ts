@@ -97,3 +97,12 @@ export function cleanTabTitle(title: string, siteName: string | null): string {
   }
   return next;
 }
+
+/** Spotify's cover: its picture server's address (Mac, Linux), or the picture itself (Windows). Nothing else is loaded. */
+export function spotifyCover(url: string | null | undefined): string | null {
+  if (!url) return null;
+  if (url.startsWith("data:image/")) return url;
+  // Older Linux versions name the web page of the picture.
+  const picture = url.replace(/^https:\/\/open\.spotify\.com\/image\//, "https://i.scdn.co/image/");
+  return picture.startsWith("https://i.scdn.co/image/") ? picture : null;
+}

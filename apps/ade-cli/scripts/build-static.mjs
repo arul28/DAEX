@@ -326,18 +326,23 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
  * is a last-resort runtime root: an old install can leave one there (with an
  * older Claude, Cursor, Droid or Codex SDK), and a root wins every bare
  * `require`, so a stale one would shadow the SDKs this build was made with.
- * Null when the lockfile does not name it (the check is then skipped).
+ * A lockfile that cannot be read or does not name it fails the build: the
+ * runtime would otherwise ship without the check.
  */
 const RUNTIME_SENTINEL_PACKAGE = "@anthropic-ai/claude-agent-sdk";
 
-async function readRuntimeSentinel() {
+export async function readRuntimeSentinel(lockPath = path.join(packageRoot, "package-lock.json")) {
+  let lock;
   try {
-    const lock = JSON.parse(await fs.readFile(path.join(packageRoot, "package-lock.json"), "utf8"));
-    const version = lock?.packages?.[`node_modules/${RUNTIME_SENTINEL_PACKAGE}`]?.version;
-    return typeof version === "string" && version ? { name: RUNTIME_SENTINEL_PACKAGE, version } : null;
-  } catch {
-    return null;
+    lock = JSON.parse(await fs.readFile(lockPath, "utf8"));
+  } catch (error) {
+    throw new Error(`Cannot read ${lockPath} for the runtime's stale-SDK check: ${error instanceof Error ? error.message : String(error)}`);
   }
+  const version = lock?.packages?.[`node_modules/${RUNTIME_SENTINEL_PACKAGE}`]?.version;
+  if (typeof version !== "string" || !version) {
+    throw new Error(`${lockPath} has no version for ${RUNTIME_SENTINEL_PACKAGE}, which the runtime's stale-SDK check needs.`);
+  }
+  return { name: RUNTIME_SENTINEL_PACKAGE, version };
 }
 
 async function writeSeaEntry(workDir, sentryDir) {
@@ -407,7 +412,6 @@ function __adeSeaCandidateRuntimeRoots() {
 function __adeSeaHomeRuntimeRoot() {
   var root = __adeSeaPath.join(__adeSeaOs.homedir(), ".ade", "runtime", __adeSeaTargetLabel());
   if (!__adeSeaDirectoryExists(__adeSeaPath.join(root, "node_modules"))) return null;
-  if (!__adeSeaRuntimeSentinel) return root;
   try {
     var manifest = JSON.parse(__adeSeaFs.readFileSync(
       __adeSeaPath.join(root, "node_modules", __adeSeaRuntimeSentinel.name, "package.json"),

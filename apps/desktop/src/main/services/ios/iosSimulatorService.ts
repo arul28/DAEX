@@ -268,7 +268,8 @@ import {
   sharedXcodeBuildGate,
   type XcodeBuildGateOwner,
 } from "./xcodeBuildGate";
-import { runStreamedCommand, StalledCommandError } from "./xcodebuildProcess";
+import { runStreamedCommand, StalledCommandError, XCODEBUILD_STALL_MS } from "./xcodebuildProcess";
+import { requestSignal } from "../runtime/callerScope";
 import {
   appleTypingPace,
   createSimRecordingService,
@@ -1108,12 +1109,6 @@ async function firstCompilerErrors(output: string, logPath: string | null, logge
   return errors;
 }
 
-/**
- * A simulator build runs as long as it keeps printing, and is stopped only
- * after this long with no output (a hang): a fixed total cut off healthy
- * cold Release builds, which take over 10 minutes (10.4 on a Mac Studio, 2026-12-08).
- */
-const XCODEBUILD_STALL_MS = 10 * 60_000;
 /** How many full build logs a project keeps, newest first (`.ade/cache/ios-simulator/build-logs`). */
 const XCODEBUILD_LOGS_KEPT = 5;
 
@@ -1137,7 +1132,7 @@ async function formatXcodeBuildFailure(error: unknown, context: { projectPath: s
   const logPath = typeof failure?.logPath === "string" ? failure.logPath : null;
   if (error instanceof StalledCommandError) {
     return new Error([
-      `Building ${context.scheme} for ${context.deviceName} printed nothing for ${Math.round(XCODEBUILD_STALL_MS / 60_000)} minutes, so ${BRAND.NAME} stopped it as stuck.`,
+      `Building ${context.scheme} for ${context.deviceName} ${error.reason}, so ${BRAND.NAME} stopped it as stuck.`,
       `Project: ${context.projectPath}`,
       `Scheme: ${context.scheme}`,
       logPath ? `Full build log: ${logPath}` : null,
@@ -3341,6 +3336,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const resolveLaneIdForPath = args.resolveLaneIdForPath ?? null;
   const deviceLeases = createDeviceLeases();
 
+  /** A symbol, so no caller outside this service can send it. */
+  const CHOSEN_RUNTIME = Symbol("chosen runtime");
+  type LaneScope = {
+    laneId?: string | null;
+    chatSessionId?: string | null;
+    projectRoot?: string | null;
+    [CHOSEN_RUNTIME]?: LaneRuntime;
+  };
+
+  /**
+   * The scope for a call this service makes to itself for `runtime`. A lane id
+   * alone is not enough: the un-laned bucket has none, and a scope that says
+   * nothing means the one busy lane, which is another lane's simulator.
+   */
+  const stayIn = (runtime: LaneRuntime): LaneScope => ({ laneId: runtime.laneId, [CHOSEN_RUNTIME]: runtime });
+
   /**
    * The lane a call is about, and a note that its device was used.
    *
@@ -3348,9 +3359,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * poll while it is on screen, so this is where "someone is using this lane's
    * device" is recorded for idle power-off.
    */
-  const resolveRuntime = (
-    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null } = {},
-  ): LaneRuntime => {
+  const resolveRuntime = (scope: LaneScope = {}): LaneRuntime => {
     const runtime = resolveRuntimeUntracked(scope);
     if (runtime.key && maintenance) {
       const device = laneDevices.get(runtime.key);
@@ -3365,16 +3374,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * An explicit lane always wins. Failing that the CALLING CHAT decides: a chat
    * that launched on lane B and then ran a bare `tap` means lane B, and the old
    * project-wide state made that accidentally true. Next the caller's PATH: a
-   * `projectRoot` inside a lane worktree names that lane. Only when none of
-   * those says anything does the one busy lane, or else the un-laned bucket,
-   * answer — the bucket is also what a fresh process with no sessions returns.
+   * `projectRoot` inside a lane worktree names that lane. Only a caller that
+   * says none of those gets the one busy lane, or else the un-laned bucket —
+   * the bucket is also what a fresh process with no sessions returns. A chat or
+   * a folder that names no lane is somebody else: driving the busy lane's
+   * simulator for it would tap, or install over, another lane's app.
    */
-  const resolveRuntimeUntracked = (
-    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null } = {},
-  ): LaneRuntime => {
+  const resolveRuntimeUntracked = (scope: LaneScope = {}): LaneRuntime => {
     const identified = identifyRuntime(scope);
     if (identified) return identified;
-    // Neither said anything, and exactly one lane is running something: that is
+    if (scope.chatSessionId?.trim() || scope.projectRoot?.trim()) return runtimeForKey("");
+    return oneBusyRuntime() ?? runtimeForKey("");
+  };
+
+  /** The one lane that is running something, or null when none or several are. */
+  const oneBusyRuntime = (): LaneRuntime | null => {
+    // Nobody was named, and exactly one lane is running something: that is
     // what the caller means. This is what keeps the cooperative ownership rule
     // intact across the move to per-lane state — an anonymous `shutdown` still
     // reaches the one running session and is still REFUSED by its owner guard,
@@ -3383,8 +3398,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const occupied = [...runtimes.values()].filter((runtime) => (
       runtime.activeSession || runtime.streamStatus.running || runtime.hub?.getDeviceSession()
     ));
-    if (occupied.length === 1) return occupied[0];
-    return runtimeForKey("");
+    return occupied.length === 1 ? occupied[0]! : null;
   };
 
   /**
@@ -3393,9 +3407,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * one-busy-lane guess above (a folder preview must not take a guessed lane's
    * simulator).
    */
-  const identifyRuntime = (
-    scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null },
-  ): LaneRuntime | null => {
+  const identifyRuntime = (scope: LaneScope): LaneRuntime | null => {
+    if (scope[CHOSEN_RUNTIME]) return scope[CHOSEN_RUNTIME];
     const explicit = laneKey(scope.laneId);
     if (explicit) return runtimeForKey(explicit);
     const chatSessionId = scope.chatSessionId?.trim();
@@ -3479,20 +3492,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         },
         resolveDevice: (deviceUdid) => resolveDevice(deviceUdid, runtime),
         resolveControlDeviceUdid: (deviceUdid) => resolveControlDeviceUdid(deviceUdid, runtime),
-        getScreenSnapshot: (snapshotArgs, query) => getScreenSnapshot({ ...snapshotArgs, laneId: snapshotArgs.laneId ?? runtime.laneId }, query),
+        getScreenSnapshot: (snapshotArgs, query) => getScreenSnapshot({ ...snapshotArgs, ...stayIn(runtime) }, query),
         tapWithEffect: async (tapArgs) => {
-          const result = await tap({ ...tapArgs, laneId: runtime.laneId }, true);
+          const result = await tap({ ...tapArgs, ...stayIn(runtime) }, true);
           return result.effect ?? notCheckedEffect("no live simulator frame was available");
         },
         // `proof: false`: this dep serves `captureProofBundle`, whose `screen.png`
         // is already the artifact. Filing it again would put two rows in the
         // drawer for one capture.
-        screenshot: (shotArgs) => screenshot({ ...shotArgs, laneId: shotArgs.laneId ?? runtime.laneId, proof: false }),
-        tap: (tapArgs) => tap({ ...tapArgs, laneId: runtime.laneId }),
-        longPress: (pressArgs) => longPress({ ...pressArgs, laneId: runtime.laneId }),
-        scroll: (scrollArgs) => scroll({ ...scrollArgs, laneId: runtime.laneId }),
+        screenshot: (shotArgs) => screenshot({ ...shotArgs, ...stayIn(runtime), proof: false }),
+        tap: (tapArgs) => tap({ ...tapArgs, ...stayIn(runtime) }),
+        longPress: (pressArgs) => longPress({ ...pressArgs, ...stayIn(runtime) }),
+        scroll: (scrollArgs) => scroll({ ...scrollArgs, ...stayIn(runtime) }),
         // `fill-element` reads its field back itself, a better check than focus.
-        typeText: ({ secure, clear, ...textArgs }) => typeText({ ...textArgs, laneId: runtime.laneId }, { checkFocus: false, secure, clear }),
+        typeText: ({ secure, clear, ...textArgs }) => typeText({ ...textArgs, ...stayIn(runtime) }, { checkFocus: false, secure, clear }),
         readElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
         bootDevice: (device) => ensureDeviceBooted(device, runtime.laneId),
         powerOffDevice: (deviceUdid) => power.powerOffDevice(deviceUdid, "hub-power"),
@@ -6272,10 +6285,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     callerChatSessionId: string | null = chatSessionId,
     options: { takeOver?: boolean; laneId?: string | null } = {},
   ): IosSimulatorSession | null => {
-    const runtime = resolveRuntime({
-      laneId: options.laneId,
-      chatSessionId: callerChatSessionId ?? chatSessionId,
-    });
+    const scope = { laneId: options.laneId, chatSessionId: callerChatSessionId ?? chatSessionId };
+    // The desktop's attach names no lane, and a chat that holds nothing yet
+    // names none either: it means the one running session. The owner guard
+    // below still refuses another chat's.
+    const runtime = resolveRuntime({ ...scope, laneId: (identifyRuntime(scope) ?? oneBusyRuntime())?.laneId });
     if (!runtime.activeSession) return null;
     // The caller's own chat id arrives as callerChatSessionId: for attach calls
     // it is the same as the new chatSessionId, for detach calls (chatSessionId
@@ -6485,7 +6499,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             error: error instanceof Error ? error.message : String(error),
           });
         }
-        await shutdownInternal({ force: true }, { preserveLaunchId: launchId }).catch((error) => {
+        await shutdownInternal({ ...stayIn(runtime), force: true }, { preserveLaunchId: launchId }).catch((error) => {
           args.logger.warn("ios_simulator.shutdown_during_force_launch_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -7316,7 +7330,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     let inspectorElements: IosScreenElement[] = [];
     if (runtime.activeSession) {
       try {
-        inspectorSnapshot = await readInspectorSnapshot({ deviceUdid, laneId: runtime.laneId });
+        inspectorSnapshot = await readInspectorSnapshot({ deviceUdid, ...stayIn(runtime) });
         inspectorElements = (inspectorSnapshot?.elements ?? []).map(inspectorElementToScreenElement);
         providers.push({
           source: "ade-inspector",
@@ -7887,7 +7901,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     shutdownArgs: IosSimulatorShutdownArgs = {},
     options: { preserveLaunchId?: string } = {},
   ): Promise<AppleShutdownResult> => {
-    const runtime = resolveRuntime(shutdownArgs);
+    // A chat or folder that names no lane reaches the one busy lane only when
+    // another chat holds it: the owner guard below then refuses, and says who
+    // does. A simulator nobody holds is still another lane's, so without
+    // `force` or `ignoreOwnership` it is left alone.
+    const busy = oneBusyRuntime();
+    const mayReachBusy = busy?.activeSession?.chatSessionId || shutdownArgs.force || shutdownArgs.ignoreOwnership;
+    const runtime = identifyRuntime(shutdownArgs) ?? (busy && mayReachBusy ? busy : resolveRuntimeUntracked(shutdownArgs));
     // Same single-owner rule as `launch` above, checked before any teardown so
     // a refused shutdown leaves the stream of the owning chat untouched.
     // Without it, `daex apple shutdown` — a step in every chat's own
@@ -7921,7 +7941,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Read before the stop, which clears it: a viewer dials again within a second.
     const watchedBeforeStop = runtime.streamStatus.running && laneIsWatched(runtime);
     try {
-      await stopStream({ laneId: runtime.laneId });
+      await stopStream(stayIn(runtime));
     } catch (error) {
       args.logger.debug("ios_simulator.stop_stream_during_shutdown_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -8029,7 +8049,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
       args.logger.info("ios_simulator.released_with_chat_session", { chatSessionId: trimmed, laneId: runtime.laneId });
       // Identify as the owner: shutdown now refuses an anonymous non-force call.
-      const released = await shutdown({ chatSessionId: trimmed, laneId: runtime.laneId, force: false });
+      const released = await shutdown({ chatSessionId: trimmed, ...stayIn(runtime), force: false });
       if (released.released) result = released;
     }
     if (options.keepRunning) await recordingsEnded;
@@ -8253,7 +8273,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // A capture already running on this lane for another device has to go
     // first: the helper keys captures by udid and would leave the old one
     // streaming to a reader nobody is holding.
-    if (runtime.streamStatus.running) await stopStream({ laneId: runtime.laneId });
+    if (runtime.streamStatus.running) await stopStream(stayIn(runtime));
     // The helper reads the framebuffer of a BOOTED device and refuses one that
     // is off. An explicit start boots it here; a viewer never gets this far
     // with a device that is off (see the check above). A device that is still
@@ -9989,7 +10009,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const agentCaller = deviceArgs.agentCaller === true;
     let laneDevice = laneDevices.get(laneId);
     // Said in the answer: an agent once reported that ADE "created" a
-    // simulator it had attached (a remote chat borrows an installed one).
+    // simulator it had attached.
     let laneDeviceAction: AppleDeviceStartDeviceAction = "reused";
     if (!laneDevice) {
       if (wantsCreate) {
@@ -10009,8 +10029,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         // An agent gets its lane's own device rather than an error it has to
         // translate into a second command: a new, empty one, the same one
         // `device-create` makes, so nobody else's device is booted or used.
-        // A chat on another machine's work copy borrows a free simulator of
-        // the user's first (`ensure`), as `launch` does.
         laneDevice = await laneDevices.ensure({ laneId });
       } else {
         throw new AdeExpectedError(
@@ -10105,7 +10123,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const sessionOnDevice = laneDevice?.udid === udid || claimedDeviceUdid(runtime) === udid;
     const released = sessionOnDevice
       ? await shutdown({
-        laneId: runtime.laneId,
+        ...stayIn(runtime),
         chatSessionId: stopArgs.chatSessionId ?? null,
         force: stopArgs.force ?? null,
         ignoreOwnership: stopArgs.ignoreOwnership ?? null,
@@ -10502,11 +10520,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const testController = new AbortController();
     const unlinkTestDispose = linkAbortSignal(disposeController.signal, testController);
+    // A stopped `daex apple test` leaves nobody to read the result, and its
+    // xcodebuild held the one test slot and this lane's device until the limit.
+    const request = requestSignal();
+    const stopForCaller = (): void => testController.abort(makeAbortError(
+      `The command that started these tests stopped waiting, so ${BRAND.NAME} stopped xcodebuild.`,
+    ));
+    if (request?.aborted) stopForCaller();
+    else request?.addEventListener("abort", stopForCaller, { once: true });
     testRunInFlight = { laneKey: runtime.key, controller: testController };
     try {
       return await runTestsClaimed(testArgs, runtime, testController.signal, testClaim.updateLabel);
     } finally {
       unlinkTestDispose();
+      request?.removeEventListener("abort", stopForCaller);
       if (testRunInFlight?.controller === testController) {
         testRunInFlight = null;
       }

@@ -1395,4 +1395,59 @@ describe("DesktopPairedMachineStore", () => {
     expect(store.remove("mk-casesensitive-42")).toBe(true);
     expect(store.list()).toEqual([]);
   });
+
+  it("batches removeMany into a single store read and skips writes when nothing matches", () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-desktop-paired-remove-many-"));
+    try {
+      process.env.ADE_HOME = adeHome;
+      const store = new DesktopPairedMachineStore();
+      const nowIso = new Date().toISOString();
+      const saveHost = (deviceId: string, machineKey: string) => {
+        store.save({
+          version: 1,
+          hostIdentity: {
+            deviceId,
+            siteId: `site-${deviceId}`,
+            name: deviceId,
+            platform: "windows",
+            deviceType: "desktop",
+          },
+          machineKey,
+          accountOwnerUserId: "user_1",
+          deviceId: "client-1",
+          siteId: "client-site-1",
+          deviceName: "Laptop",
+          secret: `secret-${deviceId}`,
+          dpopPrivateKey: "priv",
+          dpopPublicKey: "pub",
+          relayUrl: "wss://relay.example/ws",
+          endpoints: ["wss://relay.example/ws"],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      };
+      saveHost("host-1", "MK-One");
+      saveHost("host-2", "MK-Two");
+      saveHost("host-3", "MK-Three");
+
+      const readSpy = vi.spyOn(fs, "readFileSync");
+      const writeSpy = vi.spyOn(fs, "writeFileSync");
+
+      // Unmatched batch: 1 read, 0 writes.
+      expect(store.removeMany(["missing-a", "missing-b", "missing-c"])).toBe(false);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(writeSpy).toHaveBeenCalledTimes(0);
+
+      readSpy.mockClear();
+      writeSpy.mockClear();
+
+      // Matched batch removing by both machineKey (case-insensitive) and host deviceId: 1 read, 1 atomic write.
+      expect(store.removeMany(["mk-one", "host-2", "missing-d"])).toBe(true);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+      expect(store.list().map((entry) => entry.hostIdentity.deviceId)).toEqual(["host-3"]);
+    } finally {
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+  });
 });

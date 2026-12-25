@@ -4,12 +4,15 @@ import Module from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import v8 from "node:v8";
 import vm from "node:vm";
 
-import { pathIsWithinRoot } from "../../../../shared/pathContainment";
+import { pathIsWithinRoot, samePathOnPlatform } from "../../../../shared/pathContainment";
+import { errorCodeOf } from "./layerFileIo";
 import {
   createLayerStore,
   resolvedLayerVersion,
+  resolveLayersRootDir,
   writeFileAtomicDurableSync,
   type LayerStore,
 } from "./layerStore";
@@ -39,6 +42,10 @@ import {
  *   or `~/node_modules` or `NODE_PATH`.
  * - Relative `require("./...")` inside a layer resolves exclusively through the
  *   signed `VerifiedLayerReader` (eliminating TOCTOU and symlink attacks).
+ * - A `brain` layer's compiled bytecode may be reused from `<adeHome>/cache/layer-v8`
+ *   (see `openLayerCodeCache`), only after the source bytes passed SHA-256
+ *   verification and only when Node's own on-disk compile cache is already on
+ *   in that same home.
  * - Owns 2-strike pre-window JS layer health via one unified launch marker keyed
  *   by `${shellVersion}#${layerId ?? "builtin"}`. No native crash dump is
  *   required for JS layer strikes; OS reboots and `cleanQuit` are ignored.
@@ -303,17 +310,21 @@ function isModuleNotFoundError(error: unknown): boolean {
   return code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND";
 }
 
+/**
+ * Finds a package in the locked roots, for an `import` its ES module build
+ * first. Node reads a CommonJS file's named exports out of its source, and
+ * finds none in a webpack bundle (`@cursor/sdk`): that import has only `default`.
+ */
 function resolveInsideLockedRoots(
   specifier: string,
   lockedPaths: readonly string[],
   context: NodeModuleResolveContext,
   nextResolve: (specifier: string, context?: NodeModuleResolveContext) => unknown,
-  preferEsmOrder: boolean,
 ): { url: string; shortCircuit: true; [key: string]: unknown } | null {
+  const isRequire = context.conditions?.includes("require") === true;
+  const isImport = !isRequire && context.conditions?.includes("import") === true;
   const tryAnchoredNextResolve = (): { url: string; shortCircuit: true; [key: string]: unknown } | null => {
-    const anchorFile = context.conditions?.includes("require") && !preferEsmOrder
-      ? LAYER_RESOLVE_ANCHOR_CJS
-      : LAYER_RESOLVE_ANCHOR_MJS;
+    const anchorFile = isRequire ? LAYER_RESOLVE_ANCHOR_CJS : LAYER_RESOLVE_ANCHOR_MJS;
     for (const root of lockedPaths) {
       try {
         const anchorUrl = pathToFileURL(path.join(root, anchorFile)).href;
@@ -340,7 +351,7 @@ function resolveInsideLockedRoots(
     return null;
   };
 
-  return preferEsmOrder
+  return isImport
     ? (tryAnchoredNextResolve() ?? tryLockedExternal())
     : (tryLockedExternal() ?? tryAnchoredNextResolve());
 }
@@ -378,7 +389,6 @@ function ensureLockedDynamicImportHook(): void {
           return nextResolve(specifier, context);
         }
         const isRequire = Array.isArray(context?.conditions) && context.conditions.includes("require");
-        const isEsmImport = Array.isArray(context?.conditions) && context.conditions.includes("import") && !isRequire;
         let firstError: unknown = null;
         try {
           const direct = nextResolve(specifier, context) as { url?: unknown } | null | undefined;
@@ -403,7 +413,7 @@ function ensureLockedDynamicImportHook(): void {
         // Fallback: resolve strictly inside the sibling locked roots (e.g. `app.asar/node_modules`).
         inLockedFallbackResolve = true;
         try {
-          const fallback = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, isEsmImport);
+          const fallback = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve);
           if (fallback) {
             return fallback;
           }
@@ -445,7 +455,7 @@ function ensureLockedDynamicImportHook(): void {
       }
       inLockedFallbackResolve = true;
       try {
-        const resolved = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, false);
+        const resolved = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve);
         if (resolved) {
           return resolved;
         }
@@ -561,6 +571,306 @@ function resolveLockedExternalModule(
   return null;
 }
 
+const LAYER_CODE_CACHE_DIRNAME = "layer-v8";
+/** Bump when `stripShebangAndBom`, the wrapping, or the `.v8c` file layout changes. */
+const LAYER_CODE_CACHE_FORMAT = 1;
+const LAYER_CODE_CACHE_DIGEST_BYTES = 32;
+const LAYER_CODE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+/** The layer in use plus the two `previousGood` layers `LayerStore.gc()` keeps. */
+const LAYER_CODE_CACHE_KEEP_LAYERS = 3;
+/** Runtimes of one layer: Electron-as-Node, a plain Node, and one with other V8 flags. */
+const LAYER_CODE_CACHE_KEEP_RUNTIMES = 3;
+const LAYER_CODE_CACHE_STALE_TEMP_MS = 60 * 60 * 1000;
+
+type LayerCodeCache = {
+  read: (sourceSha256: string) => Buffer | null;
+  write: (sourceSha256: string, produce: () => Buffer) => void;
+};
+
+/**
+ * Node's compile cache is on, and it is this home's own `cache/node-compile`.
+ * A `NODE_COMPILE_CACHE` elsewhere, or a `layers` folder linked to another
+ * place, says nothing about who can write `<adeHome>/cache`.
+ */
+function nodeCompileCacheIsInHome(adeHome: string): boolean {
+  const dir = (Module as unknown as { getCompileCacheDir?: () => string | undefined }).getCompileCacheDir?.();
+  if (!dir) return false;
+  try {
+    // Real paths: `~/.ade` is a link to `~/.daex` on a machine that moved home.
+    // On this side only the home is resolved. Else a link planted at
+    // `cache/node-compile` beside a relocated `layers` would pass for the real one.
+    return samePathOnPlatform(
+      fs.realpathSync.native(path.dirname(dir)),
+      path.join(fs.realpathSync.native(adeHome), "cache", "node-compile"),
+      process.platform === "win32" ? "win32" : "posix",
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** On POSIX: this user's, and nobody else can write it. So `sudo daex` never runs another user's bytecode. */
+function isPrivateToThisUser(stat: fs.Stats): boolean {
+  return !process.getuid || (stat.uid === process.getuid() && (stat.mode & 0o022) === 0);
+}
+
+/** A link is refused, never followed: `lstat` reports Windows junctions as symbolic links too. */
+function inspectCacheDirectory(dir: string): "own" | "missing" | "refused" {
+  try {
+    const stat = fs.lstatSync(dir);
+    return stat.isDirectory() && isPrivateToThisUser(stat) ? "own" : "refused";
+  } catch (error) {
+    return errorCodeOf(error) === "ENOENT" ? "missing" : "refused";
+  }
+}
+
+/** Makes one level only, so a caller walking down never creates anything behind a link. */
+function ensureCacheDirectory(dir: string): boolean {
+  const found = inspectCacheDirectory(dir);
+  if (found !== "missing") return found === "own";
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch {
+    // Another `daex` command made it first, or it cannot be made: look again.
+  }
+  return inspectCacheDirectory(dir) === "own";
+}
+
+/**
+ * Removes links without entering them, and leaves a folder that is not ours
+ * alone. Never `fs.rmSync` with `recursive`: on Windows, Electron 44's follows
+ * a junction and empties the folder behind it.
+ */
+function removeCacheTree(dir: string): void {
+  if (inspectCacheDirectory(dir) !== "own") return;
+  for (const name of fs.readdirSync(dir)) {
+    const entry = path.join(dir, name);
+    try {
+      if (fs.lstatSync(entry).isDirectory()) removeCacheTree(entry);
+      else fs.unlinkSync(entry);
+    } catch {
+      // Gone, or open in another process; then `rmdir` below refuses.
+    }
+  }
+  fs.rmdirSync(dir);
+}
+
+/** Best-effort: keeps `current` and the most recently written `keep - 1` sibling directories of ours. */
+function pruneSiblingDirectories(parentDir: string, current: string, keep: number): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(parentDir);
+  } catch {
+    return;
+  }
+  const siblings: { dir: string; mtimeMs: number }[] = [];
+  for (const name of names) {
+    if (name === current) continue;
+    const dir = path.join(parentDir, name);
+    try {
+      const stat = fs.lstatSync(dir);
+      if (inspectCacheDirectory(dir) === "own") siblings.push({ dir, mtimeMs: stat.mtimeMs });
+    } catch {
+      // A racing process pruned this one; the others still count.
+    }
+  }
+  siblings.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const { dir } of siblings.slice(Math.max(0, keep - 1))) {
+    try {
+      removeCacheTree(dir);
+    } catch {
+      // Open in another process on Windows; the next new layer tries again.
+    }
+  }
+}
+
+/** Best-effort: temp files of processes that were killed between the write and the rename. */
+function removeStaleTempFiles(dir: string): void {
+  try {
+    const staleBefore = Date.now() - LAYER_CODE_CACHE_STALE_TEMP_MS;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.includes(".tmp.")) continue;
+      const filePath = path.join(dir, name);
+      try {
+        if (fs.lstatSync(filePath).mtimeMs < staleBefore) fs.unlinkSync(filePath);
+      } catch {
+        // Gone, or open in another process.
+      }
+    }
+  } catch {
+    // The next process that writes tries again.
+  }
+}
+
+/**
+ * On-disk V8 bytecode for a verified `brain` layer. `vm` scripts never use
+ * `NODE_COMPILE_CACHE`, so without this every `daex` command compiles the whole
+ * ~21 MB layer again.
+ *
+ * What V8 does NOT check, and this does:
+ * - V8 compares only the LENGTH of the source, so bytecode of another file with
+ *   the same length would run. Entries are named by, and bound to, the SHA-256
+ *   the signed manifest gives the source. Callers must have verified the source
+ *   bytes against that hash first.
+ * - V8 does not checksum the payload in release builds: one flipped byte aborts
+ *   the process natively instead of setting `cachedDataRejected`. Each file
+ *   starts with a SHA-256 over the runtime key, the source hash and the payload.
+ *
+ * That digest detects damage and mix-ups; it is not a signature. Whoever can
+ * write `<adeHome>/cache` can forge an entry, exactly as they already can for
+ * the boot stub itself in Node's own `<adeHome>/cache/node-compile`. So this
+ * runs only while Node's compile cache is on in that same folder
+ * (`NODE_DISABLE_COMPILE_CACHE` turns both off) and never adds a kind of trust
+ * the process did not already have. Every folder from `cache` down must be a
+ * real one, and on POSIX folders and files another user owns or can write are
+ * refused, before anything is read, created or pruned in them.
+ *
+ * Every failure (read-only disk, full disk, Windows locks) means "compile
+ * normally". Returns null when the cache does not apply.
+ */
+function openLayerCodeCache(reader: VerifiedLayerReader): LayerCodeCache | null {
+  if (reader.manifest.component !== "brain") return null;
+
+  // `reader.dir` is the canonical `<adeHome>/layers/brain/<layerId>`.
+  const layerId = path.basename(reader.dir);
+  const componentDir = path.dirname(reader.dir);
+  const layersRootDir = path.dirname(componentDir);
+  const adeHome = path.dirname(layersRootDir);
+  if (path.basename(componentDir) !== "brain" || resolveLayersRootDir(adeHome) !== layersRootDir) return null;
+  if (!nodeCompileCacheIsInHome(adeHome)) return null;
+
+  const versionTag = v8.cachedDataVersionTag();
+  const runtimeKey = crypto.createHash("sha256").update(JSON.stringify([
+    LAYER_CODE_CACHE_FORMAT,
+    Module.wrap(""),
+    process.versions.node,
+    process.versions.v8,
+    process.versions.electron ?? "",
+    process.versions.modules ?? "",
+    process.platform,
+    process.arch,
+    // V8's own version + flags + CPU features tag: a run with other flags gets
+    // its own directory instead of rejecting and rewriting this one each time.
+    versionTag,
+  ])).digest("hex").slice(0, 16);
+  // The brain changes V8 flags while it runs (`brainCodeAging`, `brainHeapGrowth`).
+  // From then on V8 would refuse these entries, and entries made then would be
+  // refused by every `daex` command, so this process stops using the cache.
+  const flagsUnchanged = (): boolean => v8.cachedDataVersionTag() === versionTag;
+
+  const cacheDir = path.join(adeHome, "cache");
+  const cacheRoot = path.join(cacheDir, LAYER_CODE_CACHE_DIRNAME);
+  const layerCacheDir = path.join(cacheRoot, layerId);
+  const runtimeDirName = `${process.versions.v8}-${process.arch}-${runtimeKey}`;
+  const runtimeDir = path.join(layerCacheDir, runtimeDirName);
+  const directories = [cacheDir, cacheRoot, layerCacheDir, runtimeDir];
+  const digestOf = (sourceSha256: string, payload: Buffer): Buffer => (
+    crypto.createHash("sha256").update(`${runtimeKey}\0${sourceSha256}\0`).update(payload).digest()
+  );
+
+  // Each settled once per process, by the first read and the first write.
+  let readable: boolean | null = null;
+  let writable: boolean | null = null;
+  const prepareForWrite = (): boolean => {
+    if (process.getuid) {
+      // `sudo daex` in another user's home: Node may just have made `cache` there
+      // as root, so the folders below cannot tell. Leave no more of root's files.
+      if (fs.statSync(adeHome).uid !== process.getuid()) return false;
+      // Node makes `cache` with the umask's bits: 0775 on a default Ubuntu
+      // desktop. Take the write bits away from others, as for the folders below.
+      const stat = fs.lstatSync(cacheDir);
+      if (stat.isDirectory() && stat.uid === process.getuid() && (stat.mode & 0o022) !== 0) {
+        fs.chmodSync(cacheDir, stat.mode & 0o7755);
+      }
+    }
+    const isNewLayer = !fs.existsSync(layerCacheDir);
+    const isNewRuntime = !fs.existsSync(runtimeDir);
+    if (!directories.every(ensureCacheDirectory)) return false;
+    if (isNewLayer) pruneSiblingDirectories(cacheRoot, layerId, LAYER_CODE_CACHE_KEEP_LAYERS);
+    if (isNewRuntime) pruneSiblingDirectories(layerCacheDir, runtimeDirName, LAYER_CODE_CACHE_KEEP_RUNTIMES);
+    removeStaleTempFiles(runtimeDir);
+    return true;
+  };
+
+  return {
+    read(sourceSha256) {
+      let fd: number | null = null;
+      try {
+        readable ??= directories.every((dir) => inspectCacheDirectory(dir) === "own");
+        if (!readable || !flagsUnchanged()) return null;
+        const filePath = path.join(runtimeDir, `${sourceSha256}.v8c`);
+        // Windows has no `O_NOFOLLOW`, so a link is refused here and a swap
+        // before the open is caught by comparing the two stats.
+        const named = fs.lstatSync(filePath);
+        if (!named.isFile()) return null;
+        fd = fs.openSync(
+          filePath,
+          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+        );
+        const opened = fs.fstatSync(fd);
+        if (
+          !opened.isFile()
+          || opened.ino !== named.ino
+          // Windows can report 0 for "unknown" on either side.
+          || (opened.dev !== 0 && named.dev !== 0 && opened.dev !== named.dev)
+          || !isPrivateToThisUser(opened)
+          || opened.size <= LAYER_CODE_CACHE_DIGEST_BYTES
+          || opened.size > LAYER_CODE_CACHE_MAX_BYTES
+        ) {
+          return null;
+        }
+        const bytes = fs.readFileSync(fd);
+        const payload = bytes.subarray(LAYER_CODE_CACHE_DIGEST_BYTES);
+        return digestOf(sourceSha256, payload).equals(bytes.subarray(0, LAYER_CODE_CACHE_DIGEST_BYTES))
+          ? payload
+          : null;
+      } catch {
+        return null;
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Best-effort close.
+          }
+        }
+      }
+    },
+    write(sourceSha256, produce) {
+      const filePath = path.join(runtimeDir, `${sourceSha256}.v8c`);
+      const tempPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+      try {
+        writable ??= prepareForWrite();
+        if (!writable || !flagsUnchanged()) return;
+        const payload = produce();
+        // A file `read` would refuse is only rewritten by every command.
+        if (payload.length === 0 || payload.length + LAYER_CODE_CACHE_DIGEST_BYTES > LAYER_CODE_CACHE_MAX_BYTES) return;
+        fs.writeFileSync(tempPath, Buffer.concat([digestOf(sourceSha256, payload), payload]), { flag: "wx", mode: 0o600 });
+      } catch {
+        // Read-only or full disk: do not try again for each of the ~120 chunks.
+        writable = false;
+        try {
+          fs.unlinkSync(tempPath);
+        } catch {
+          // Usually never created.
+        }
+        return;
+      }
+      try {
+        fs.renameSync(tempPath, filePath);
+      } catch {
+        // Windows EBUSY/EPERM: another `daex` command is reading or writing the
+        // same entry, whose content is equivalent.
+        try {
+          fs.unlinkSync(tempPath);
+        } catch {
+          // Pruned with its layer.
+        }
+      }
+    },
+  };
+}
+
 export type LoadVerifiedModuleOptions = {
   reader: VerifiedLayerReader;
   entryRelPath: string;
@@ -594,6 +904,10 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
   dynamicImportLockedPathsByToken.set(layerToken, lockedPaths);
   registerLockedPathsSet(lockedPaths);
   ensureLockedDynamicImportHook();
+  const codeCache = openLayerCodeCache(options.reader);
+  const sourceSha256ByPath = codeCache
+    ? new Map(options.reader.manifest.files.map((entry) => [normalizeSafeLayerRelativePath(entry.path), entry.sha256]))
+    : null;
 
   const loadRel = (relPath: string, parentModule: NodeModule | undefined): NodeModule => {
     const safeRel = normalizeSafeLayerRelativePath(relPath);
@@ -703,7 +1017,7 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
     mod.require = lockedRequire;
     moduleCache.set(safeRel, mod);
 
-    // Compile strictly via `vm.runInThisContext(Module.wrap(...))` and pass our
+    // Compile strictly via `vm.Script(Module.wrap(...))` and pass our
     // exact `lockedRequire` directly — `Module.prototype._compile` constructs a
     // fresh `makeRequireFunction(mod)` whose `require.resolve` bypasses
     // `mod.require.resolve` and hits the filesystem directly.
@@ -726,10 +1040,13 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
       if (defaultLoader !== undefined) {
         vmOptions.importModuleDynamically = defaultLoader;
       }
-      const compiledWrapper = vm.runInThisContext(
-        wrappedSource,
-        vmOptions as vm.RunningScriptOptions,
-      ) as (
+      // `verifiedBuf` above already matched this exact hash in the signed
+      // manifest; only then may bytecode filed under it be read.
+      const sourceSha256 = sourceSha256ByPath?.get(safeRel);
+      const cachedData = sourceSha256 ? codeCache?.read(sourceSha256) : null;
+      if (cachedData) vmOptions.cachedData = cachedData;
+      const script = new vm.Script(wrappedSource, vmOptions as vm.ScriptOptions);
+      const compiledWrapper = script.runInThisContext(vmOptions as vm.RunningScriptOptions) as (
         exports: unknown,
         require: NodeRequire,
         module: NodeModule,
@@ -745,6 +1062,11 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
         path.dirname(virtualFilename),
       );
       mod.loaded = true;
+      // Written after the module body ran, so the functions it called at
+      // start-up are in the cache too. A rejected entry is replaced.
+      if (sourceSha256 && (!cachedData || script.cachedDataRejected)) {
+        codeCache?.write(sourceSha256, () => script.createCachedData());
+      }
     } catch (error) {
       moduleCache.delete(safeRel);
       throw error;

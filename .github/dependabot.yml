@@ -122,6 +122,14 @@ updates:
           - "*"
         update-types:
           - "major"
+      # An icon update needs `npm run types:phosphor` before it typechecks, so it
+      # must not hold up the rest of the weekly update.
+      phosphor-icons:
+        patterns:
+          - "@phosphor-icons/*"
+        update-types:
+          - "minor"
+          - "patch"
       minor-and-patch:
         patterns:
           - "*"

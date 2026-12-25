@@ -46,7 +46,8 @@ import type { AcpSessionUpdate, AcpToolCallContent } from "../acpProtocolTypes";
 /** A file this size or smaller is read to place an edit's hunk. */
 const EDIT_LOCATE_MAX_BYTES = 512 * 1024;
 
-const WINDOWS_URL_PATH = /^\/([A-Za-z]:[\\/])/;
+/** agy writes a Windows path as `/C:/Users/…`. */
+export const WINDOWS_URL_PATH = /^\/([A-Za-z]:[\\/])/;
 const COMMAND_HEADER = /^(?:Created At: [^\n]*\nCompleted At: [^\n]*\n)?Command exited with code -?\d+\.\n\n/;
 const COMMAND_OUTPUT = "Command output:\n";
 const NO_OUTPUT = "No output from the command.";

@@ -511,3 +511,86 @@ public enum FrameSettler {
         }
     }
 }
+
+/// A wheel-like scroll as finger drags, for a digitizer that has no wheel (a
+/// foldable's CoreDevice input).
+public enum ScrollDrag {
+    static let steps = 14
+    static let maxStrokes = 8
+    /// iOS reads a finger that moved less than 10 points as a tap.
+    static let minTravel = 12.0
+
+    /// The finger's positions for each stroke, one move apart: touch down on the
+    /// first, lift on the last.
+    ///
+    /// The deltas are framebuffer pixels, as on the wheel path, and the
+    /// positions are device points. A scroll longer than the room takes several
+    /// strokes. Every stroke starts slowly, because iOS drops what the finger
+    /// moved before it saw a drag, and slows down to a stop, so the list does
+    /// not glide on after the lift and swallow the next tap.
+    ///
+    /// With an `anchor`, the finger lands there: iOS scrolls the view under the
+    /// touch, so another start would move the map behind a bottom sheet. It
+    /// starts elsewhere only when the anchor leaves too little room.
+    public static func plan(
+        deltaX: Double,
+        deltaY: Double,
+        anchor: DevicePoint?,
+        metrics: DeviceMetrics
+    ) -> [[DevicePoint]] {
+        let scale = metrics.scale > 0 ? metrics.scale : 1
+        // The finger moves opposite to the content.
+        var travelX = -deltaX / scale
+        var travelY = -deltaY / scale
+        guard travelX.isFinite, travelY.isFinite, travelX != 0 || travelY != 0 else { return [] }
+        if max(abs(travelX), abs(travelY)) < minTravel {
+            if abs(travelX) > abs(travelY) {
+                travelX = travelX < 0 ? -minTravel : minTravel
+            } else {
+                travelY = travelY < 0 ? -minTravel : minTravel
+            }
+        }
+        // Inside the content area: a drag that starts or ends in the status bar,
+        // the Dynamic Island or the Home Indicator opens a system surface.
+        let minX = min(24.0, metrics.pointWidth * 0.1)
+        let maxX = max(minX + 1, metrics.pointWidth - 24.0)
+        let minY = min(96.0, metrics.pointHeight * 0.2)
+        let maxY = max(minY + 1, metrics.pointHeight - 64.0)
+        let spans = max(
+            abs(travelX) / room(for: travelX, from: anchor?.x, low: minX, high: maxX),
+            abs(travelY) / room(for: travelY, from: anchor?.y, low: minY, high: maxY)
+        )
+        let strokes = max(1, Int(min(spans, Double(maxStrokes)).rounded(.up)))
+        let x = axis(travelX / Double(strokes), anchor: anchor?.x, center: metrics.pointWidth / 2, low: minX, high: maxX)
+        let y = axis(travelY / Double(strokes), anchor: anchor?.y, center: metrics.pointHeight / 2, low: minY, high: maxY)
+        let stroke = (0...steps).map { step -> DevicePoint in
+            let at = Double(step) / Double(steps)
+            let t = at * at * (3 - 2 * at)
+            return DevicePoint(x: x.start + x.travel * t, y: y.start + y.travel * t)
+        }
+        return Array(repeating: stroke, count: strokes)
+    }
+
+    /// How far one stroke can go on this axis: from the anchor to the edge it
+    /// moves to, but never less than a quarter of the area.
+    private static func room(for travel: Double, from anchor: Double?, low: Double, high: Double) -> Double {
+        let whole = (high - low) * 0.85
+        guard let anchor else { return whole }
+        let start = min(max(anchor, low), high)
+        return min(whole, max(travel > 0 ? high - start : start - low, (high - low) / 4))
+    }
+
+    /// One axis of a stroke: from the anchor, or centered without one, moved
+    /// only as far as the whole travel needs.
+    private static func axis(
+        _ travel: Double,
+        anchor: Double?,
+        center: Double,
+        low: Double,
+        high: Double
+    ) -> (start: Double, travel: Double) {
+        let travel = min(max(travel, low - high), high - low)
+        let start = min(max(anchor ?? center - travel / 2, low - min(travel, 0)), high - max(travel, 0))
+        return (start, travel)
+    }
+}
