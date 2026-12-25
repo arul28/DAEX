@@ -300,7 +300,7 @@ async function describeAccount(env: CloudEnv, account: AccountRow, email: string
       callsSinceCard: meter?.calls ?? 0,
       inputTokensSinceCard: meter?.input_tokens ?? 0,
       ownKeyMicrosNoCard: meter?.own_key_micros ?? 0,
-      noAdTurns: meter?.no_fill_streak ?? 0,
+      noAdRequests: meter?.no_fill_streak ?? 0,
     },
     log: (log.results ?? []).map((row) => ({ at: row.at, action: row.action, detail: safeJson(row.detail) })),
   };

@@ -609,6 +609,8 @@ struct ChatLaunchChatConfig: Equatable {
   /// The provider account the host should launch on (Claude/Codex). The id is
   /// resolved against the host's own account store, like `chat.create`.
   var instanceId: String? = nil
+  /// Set when the chat starts as a Lead.
+  var lead: SessionLeadConfig? = nil
 }
 
 /// Everything a client needs to start a chat launch. `ChatLaunchArgs` on the
@@ -667,7 +669,8 @@ extension ChatLaunchRequest {
     isChatSession: Bool,
     cursorCloudMode: Bool,
     hostCanStartLaunch: Bool,
-    instanceId: String? = nil
+    instanceId: String? = nil,
+    lead: SessionLeadConfig? = nil
   ) {
     guard chatLaunchComposerShouldUseLaunch(
       isAutoCreateLane: isAutoCreateLane,
@@ -706,7 +709,8 @@ extension ChatLaunchRequest {
         copilotAutoTier: wire.copilotAutoTier,
         devinPermissionMode: wire.devinPermissionMode,
         cursorModeId: wire.cursorModeId,
-        instanceId: instanceId
+        instanceId: instanceId,
+        lead: lead
       ),
       projectId: projectId,
       projectRootPath: projectRootPath,

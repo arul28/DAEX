@@ -637,8 +637,8 @@ is `cloudChatFreeDefaultModelId` in `apps/desktop/src/shared/freeModels.ts`
   server without it reads every carried sign-in as on. Not known (a read
   missing or failed, DAEX Cloud sign-ins switched off) keeps today's default.
 - **The model** is the first DAEX Free Model DAEX Cloud lists while the account
-  state's `freeModels` are available, not locked, not paused and not answered
-  `declined` (a yes, or no answer yet); otherwise OpenCode Zen's free model
+  state's `freeModels` are available, not locked, not paused, with room left in
+  the day (`usage`) and not answered `declined` (a yes, or no answer yet); otherwise OpenCode Zen's free model
   (`zenFreeDefaultModelId`: the manifest's `defaults.free`, else Big Pickle;
   the phone has no manifest list and prefers Big Pickle).
 - **The yes is asked at the first message.** When a person sends the first
@@ -1664,8 +1664,11 @@ the only caller of `inference.trygravity.ai`.
   paused (`fm_slowed`, `fm_paused`, once a stretch).
 - **No ad to show, no own-key model** (`no_fill_streak`, `noAdsHere`). Terra
   and Sol, and every model for a UK or Australian viewer, cost DAEX money on
-  every call, so they need ads that really come. Each turn whose card request
-  Gravity answered with no ad counts one; one real ad, for any request of the
+  every call, so they need ads that really come. Each card request Gravity
+  answered with no ad counts one, a turn's own and a long turn's timed ones,
+  but not the server's own for a call no app asked a card for (`askFreeModelCoverage`):
+  it says little of the person's network, and only Gravity's models make one.
+  One real ad, for any request of the
   account, sets the count back to 0, so a person who gets ads now and then, on
   a VPN or not, never comes near the line. Gravity failing to answer, or a
   limit or rule of DAEX's, counts nothing. At 10 (`NO_FILL_PAUSE_STREAK`)
@@ -2128,7 +2131,8 @@ computers without taking hours from already admitted accounts.
 `cloud/unverifiedBackstop.ts` covers Free accounts without a GitHub claim,
 card or exemption. Defaults are a $25 warning and a $50/day backstop across
 all such accounts, measured in hourly buckets over a rolling 24 hours.
-Costs include compute, Free Models, Artifacts and Revyl. Hitting the cap
+Costs include compute, Free Models, Artifacts and Revyl, and a Free Models call
+that ends after its account was deleted. Hitting the cap
 alerts the owner and switches `open` to `on`. Reopening is manual.
 
 The limiter groups requests by keyed hash of IPv4 address or IPv6 /64.
@@ -2154,9 +2158,11 @@ Connecting GitHub, a card or a paid plan gives the full daily bar.
 With more than three Free accounts on one network in seven days, GitHub or
 card included, each has a $0.50 daily bar on DAEX Free Models. It is written
 from the person's own devices only (a chat reported open; a new computer,
-hosted project, iPhone or automation), never from DAEX Cloud's network, and an
-owner's block with `blockIp` reads it: `networkBlocked` in its answer says
-whether one was known. The migration fills it with the unverified accounts'
+hosted project, iPhone or automation), never from the network of one of the
+account's own cloud computers. A request of any other account from DAEX Cloud's
+network, such as a VPN there, counts too (`counts = 2`). An owner's block with `blockIp` reads the table, but
+never a DAEX Cloud address, which other people's computers share:
+`networkBlocked` in its answer says whether one was known. The migration fills it with the unverified accounts'
 week before it, except addresses noted once the account had a cloud computer:
 those can be DAEX Cloud's own. Such a copied row only names a network for a
 block (`counts = 0`): it makes none crowded, as requests with no address shared
@@ -2516,9 +2522,9 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
 - **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **UI:** The chat header shows the chat's own cloud computer first, then one pill + `CloudMachineCard` per borrowed one ("Mac · borrowed · On"; `CloudLaneHeaderButton`, `useCloudRunnersForChat`), and its tools stream inside the Work tools pane (`workToolCatalog.ts`). The iPhone app shows the same pair (`CloudLaneHeaderStateButton.swift`) and names a borrowed computer on its Cloud page.
 - **Pricing v3 ads: one ad covers one computer.** In a chat on the person's own machine, a message counts for the computer it borrowed (`adProof.ts`, `useActiveCloudRunnerForChat`). In a chat on a DAEX Cloud computer it counts for that computer only, so the borrowed one is full price: the approval card, the header card and `cloudAdPriceWords.ts` (`cloudChatRunner`) say so. The bottom-left sidebar card (`sponsoredCards.ts`) is a separate ad for one other awake computer, a borrowed one included.
-- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; archiving puts it to sleep; reopening a chat cancels a delete that is still waiting. A chat that goes on under a new id (moved to another machine, made into a scout, or reopened from Recently deleted) takes its computer along (`chatMoved`, `POST /cloud/runner-chat`). The delete questions on desktop, web and iPhone, and the approval cards an agent's delete shows, name the borrowed computer first (`cloudRunnerDeleteWords.ts`, `cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`).
+- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; a Lead deleted without its threads takes only what it borrowed itself (`DeleteLeadDialog`, `WorkLeadActions.swift`); archiving puts it to sleep; reopening a chat cancels a delete that is still waiting. A chat that goes on under a new id (moved to another machine, made into a scout, or reopened from Recently deleted) takes its computer along (`chatMoved`, `POST /cloud/runner-chat`). The delete questions on desktop, web and iPhone, and the approval cards an agent's delete shows, name the borrowed computer first (`cloudRunnerDeleteWords.ts`, `cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`).
   - The machine the chat lives on does it: `cloudRunnerRelease.ts` (one per brain) writes the delete to `cloud/runner-releases.json` in the brain's home first, so it survives a restart or a lost connection, and keeps watching until a launch still in flight could no longer add one. Signed out, it waits for the next sign-in; an account with no DAEX Cloud access keeps its waiting deletes and is asked again hours later. Only a delete DAEX Cloud itself keeps refusing for a week is given up.
-  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) marks the computer owed, which stops its meter, then deletes it; the sweep retries a refusal (`owedDeletes.ts`, `deleteOwedComputers`). It skips a chat that also lives on another computer, one its lane moved to included (a size change: the new computer saves a chat only after new work). Deleting saved chats or CLI copies whose computer is already gone releases too, only when the request says they end there (`?ended=1`, `CLOUD_CHATS_ENDED_QUERY`, `releaseComputersOfEndedCopies`); a move clears the same copies without it, and a chat that moved to the person's own machine keeps what it borrowed whatever copy is deleted. A borrowed computer deleted by itself is marked owed first too, so a refusal never keeps charging.
+  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) marks the computer owed, which stops its meter, then deletes it; the sweep retries a refusal (`owedDeletes.ts`, `deleteOwedComputers`). It skips a chat that also lives on another computer, one a size change moved it to included (the new computer saves a chat only after new work; the old one's `moved` delete says so). A freed lane that comes back on a new computer isn't that: a CLI copy the old one left behind ends there. Deleting saved chats or CLI copies whose computer is already gone releases too, only when the request says they end there (`?ended=1`, `CLOUD_CHATS_ENDED_QUERY`, `releaseComputersOfEndedCopies`); a move clears the same copies without it, and a chat that moved to the person's own machine keeps what it borrowed whatever copy is deleted. A borrowed computer deleted by itself is marked owed first too, so a refusal never keeps charging.
   - A move, a size change, freeing a lane's computer and the idle cleanup leave the borrowed computer alone.
 
 ### A new lane

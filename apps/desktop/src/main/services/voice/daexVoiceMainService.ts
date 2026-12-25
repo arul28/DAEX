@@ -89,12 +89,16 @@ function sampleRefusalText(status: number): string {
     : "Voice sample unavailable. Try again in a moment.";
 }
 
-/** A call on the DAEX plan that has not reported its usage yet. */
+/** A call on the DAEX plan whose revoke and usage reports have not both finished yet. */
 type IncludedCall = {
   userId: string | null;
   headers: Record<string, string>;
   settled: Promise<void>;
   markSettled: () => void;
+  revoked: Promise<void>;
+  markRevoked: () => void;
+  settledDone: boolean;
+  revokedDone: boolean;
   startedAt: number;
 };
 
@@ -204,7 +208,34 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     if (includedCalls.size >= MAX_REMEMBERED_CALLS) includedCalls.delete(includedCalls.keys().next().value!);
     let markSettled = (): void => {};
     const settled = new Promise<void>((resolve) => { markSettled = resolve; });
-    includedCalls.set(interactionId, { userId, headers, settled, markSettled, startedAt: Date.now() });
+    let markRevoked = (): void => {};
+    const revoked = new Promise<void>((resolve) => { markRevoked = resolve; });
+    includedCalls.set(interactionId, {
+      userId,
+      headers,
+      settled,
+      markSettled,
+      revoked,
+      markRevoked,
+      settledDone: false,
+      revokedDone: false,
+      startedAt: Date.now(),
+    });
+  };
+
+  const finishIncludedCallStep = (interactionId: string, step: "settled" | "revoked"): void => {
+    const call = includedCalls.get(interactionId);
+    if (!call) return;
+    if (step === "settled") {
+      call.settledDone = true;
+      call.markSettled();
+    } else {
+      call.revokedDone = true;
+      call.markRevoked();
+    }
+    if (call.settledDone && call.revokedDone) {
+      includedCalls.delete(interactionId);
+    }
   };
 
   /**
@@ -230,7 +261,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     if (calls.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
-      Promise.all(calls.map((call) => call.settled)),
+      Promise.all(calls.map((call) => Promise.all([call.settled, call.revoked]))),
       new Promise<void>((resolve) => { timer = setTimeout(resolve, SIGN_OUT_SETTLE_MS); }),
     ]);
     clearTimeout(timer);
@@ -708,6 +739,50 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     return { status: res.status, body };
   };
 
+  type ManagedVoicePostResult =
+    | { ok: true }
+    | { ok: false; kind: "skipped" }
+    | { ok: false; kind: "http"; status: number; attempt: number }
+    | { ok: false; kind: "network"; error: string; attempt: number };
+
+  const postManagedVoiceWithRetry = async (
+    route: "revoke" | "usage",
+    interactionId: string,
+    body: Record<string, unknown>,
+    opts: { timeoutMs: number; acceptNotFound?: boolean },
+  ): Promise<ManagedVoicePostResult> => {
+    const base = directoryBase();
+    const headers = await callAuthHeaders(interactionId);
+    if (!base || !headers) return { ok: false, kind: "skipped" };
+    const payload = JSON.stringify(body);
+    for (let attempt = 0; ; attempt += 1) {
+      const delay = USAGE_REPORT_RETRY_DELAYS_MS[attempt];
+      try {
+        const res = await fetchFn(`${base}/voice/${route}`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: payload,
+          signal: AbortSignal.timeout(opts.timeoutMs),
+        });
+        if (res.ok || (opts.acceptNotFound && res.status === 404)) return { ok: true };
+        const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+        if (!retryable || delay === undefined) {
+          return { ok: false, kind: "http", status: res.status, attempt: attempt + 1 };
+        }
+      } catch (error) {
+        if (delay === undefined) {
+          return {
+            ok: false,
+            kind: "network",
+            error: error instanceof Error ? error.message : String(error),
+            attempt: attempt + 1,
+          };
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  };
+
   const revokeToken = async (args: { interactionId: string; authToken: string; source: "daex" | "byo" }): Promise<void> => {
     const interactionId = typeof args?.interactionId === "string" ? args.interactionId.trim() : "";
     const suffix = stripVoiceAuthTokenPrefix(args?.authToken);
@@ -732,27 +807,19 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       }
       return;
     }
-    const base = directoryBase();
-    const headers = await callAuthHeaders(interactionId);
-    if (!base || !headers) {
-      deps.logger.warn("daex_voice.revoke_skipped");
-      return;
-    }
     try {
-      const res = await fetchFn(`${base}/voice/revoke`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ interactionId, authToken: args.authToken }),
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (!res.ok && res.status !== 404) {
-        deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: res.status });
-      }
-    } catch (error) {
-      deps.logger.warn("daex_voice.revoke_failed", {
-        source: "daex",
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const result = await postManagedVoiceWithRetry(
+        "revoke",
+        interactionId,
+        { interactionId, authToken: args.authToken },
+        { timeoutMs: 5_000, acceptNotFound: true },
+      );
+      if (result.ok) return;
+      if (result.kind === "skipped") deps.logger.warn("daex_voice.revoke_skipped");
+      else if (result.kind === "http") deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: result.status, attempt: result.attempt });
+      else deps.logger.warn("daex_voice.revoke_failed", { source: "daex", error: result.error, attempt: result.attempt });
+    } finally {
+      finishIncludedCallStep(interactionId, "revoked");
     }
   };
 
@@ -781,65 +848,37 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       });
     }
 
-    if (args.source !== "daex" || !args.interactionId || !SAFE_VOICE_INTERACTION_ID.test(args.interactionId)) return;
-    const call = includedCalls.get(args.interactionId);
+    const interactionId = args.interactionId;
+    if (args.source !== "daex" || !interactionId || !SAFE_VOICE_INTERACTION_ID.test(interactionId)) return;
     try {
-      await sendUsageReport(args);
+      await sendUsageReport(interactionId, args);
     } finally {
-      includedCalls.delete(args.interactionId);
-      call?.markSettled();
+      finishIncludedCallStep(interactionId, "settled");
     }
   };
 
-  const sendUsageReport = async (args: DaexVoiceUsageReportArgs): Promise<void> => {
-    const base = directoryBase();
-    const headers = await callAuthHeaders(args.interactionId!);
-    if (!base || !headers) {
-      deps.logger.warn("daex_voice.usage_report_skipped");
-      return;
-    }
-    const payload = JSON.stringify({
-      interactionId: args.interactionId,
-      durationSeconds: args.durationSeconds,
-      inputAudioTokens: args.inputAudioTokens,
-      inputVideoTokens: args.inputVideoTokens,
-      inputTextTokens: args.inputTextTokens,
-      cachedInputTokens: args.cachedInputTokens,
-      outputAudioTokens: args.outputAudioTokens,
-      outputTextTokens: args.outputTextTokens,
-      ...(args.groundedSearches ? { groundedSearches: args.groundedSearches } : {}),
-      ...(args.skipAnalytics ? { skipAnalytics: true } : {}),
-    });
-    const maxAttempts = USAGE_REPORT_RETRY_DELAYS_MS.length + 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      let retryable = false;
-      try {
-        const response = await fetchFn(`${base}/voice/usage`, {
-          method: "POST",
-          headers: { ...headers, "content-type": "application/json" },
-          body: payload,
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (response.ok) return;
-        retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-        if (!retryable || attempt === maxAttempts - 1) {
-          deps.logger.warn("daex_voice.usage_report_http_failed", { status: response.status, attempt: attempt + 1 });
-          return;
-        }
-      } catch (error) {
-        retryable = true;
-        if (attempt === maxAttempts - 1) {
-          deps.logger.warn("daex_voice.usage_report_failed", {
-            error: error instanceof Error ? error.message : String(error),
-            attempt: attempt + 1,
-          });
-          return;
-        }
-      }
-      if (retryable && attempt < USAGE_REPORT_RETRY_DELAYS_MS.length) {
-        await new Promise((resolve) => setTimeout(resolve, USAGE_REPORT_RETRY_DELAYS_MS[attempt]));
-      }
-    }
+  const sendUsageReport = async (interactionId: string, args: DaexVoiceUsageReportArgs): Promise<void> => {
+    const result = await postManagedVoiceWithRetry(
+      "usage",
+      interactionId,
+      {
+        interactionId,
+        durationSeconds: args.durationSeconds,
+        inputAudioTokens: args.inputAudioTokens,
+        inputVideoTokens: args.inputVideoTokens,
+        inputTextTokens: args.inputTextTokens,
+        cachedInputTokens: args.cachedInputTokens,
+        outputAudioTokens: args.outputAudioTokens,
+        outputTextTokens: args.outputTextTokens,
+        ...(args.groundedSearches ? { groundedSearches: args.groundedSearches } : {}),
+        ...(args.skipAnalytics ? { skipAnalytics: true } : {}),
+      },
+      { timeoutMs: 10_000 },
+    );
+    if (result.ok) return;
+    if (result.kind === "skipped") deps.logger.warn("daex_voice.usage_report_skipped");
+    else if (result.kind === "http") deps.logger.warn("daex_voice.usage_report_http_failed", { status: result.status, attempt: result.attempt });
+    else deps.logger.warn("daex_voice.usage_report_failed", { error: result.error, attempt: result.attempt });
   };
 
   /** Synthesizes (and caches in memory + disk) a crisp sample clip for a Gemini voice. */

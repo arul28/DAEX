@@ -277,8 +277,6 @@ export async function runCloudWakes(
         failed += 1;
         return;
       }
-      // Again: the check can have found it asleep where the row still said running.
-      await noteTimerWake(env, row, now);
     }
     let reached = false;
     let outcome: TimedWakeOutcome | null = null;

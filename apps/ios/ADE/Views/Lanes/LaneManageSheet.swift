@@ -69,7 +69,7 @@ struct LaneManageSheet: View {
 
   /// Live borrowed DAEX Cloud computers owned by chats in this lane.
   private var borrowedComputers: [CloudServerInstance] {
-    syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id)
+    syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id, accountMachineKey: cloudDelete?.accountMachineKey)
   }
 
   private var availableTabs: [ManageLaneTab] {

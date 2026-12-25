@@ -795,3 +795,80 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     home.handler.dispose();
   });
 });
+
+describe("daex new chat --machine cloud", () => {
+  const LAUNCH = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+  const savedChat = process.env.ADE_CHAT_SESSION_ID;
+  afterEach(() => {
+    if (savedChat === undefined) delete process.env.ADE_CHAT_SESSION_ID;
+    else process.env.ADE_CHAT_SESSION_ID = savedChat;
+  });
+
+  /** A brain that takes a launch and never finishes it: only a command that doesn't wait returns. */
+  async function startCloudBrain(): Promise<{ socketPath: string; repo: string; sent: Array<{ action: string; args: Record<string, any> }> }> {
+    const sent: Array<{ action: string; args: Record<string, any> }> = [];
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}-cloud` : path.join(dir, "cloud.sock");
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string; params?: Record<string, any> };
+          if (message.id === undefined) continue;
+          let result: unknown = {};
+          if (message.method === "ade/initialize") result = { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
+          else if (message.method === "projects.add") result = { projectId: "project-1" };
+          else if (message.params?.arguments?.domain === "cloud") {
+            const { action, args } = message.params.arguments;
+            sent.push({ action, args });
+            const launch = { launchId: args.launch?.launchId, kind: "chat", phase: "running", stages: [], laneId: "lane-1", laneName: "Fix it", sessionId: args.launch?.launchId, queuedMessages: [], agentStarted: false };
+            result = { structuredContent: { domain: "cloud", action, result: action === "lane_launch" ? { launch, machine: { name: "Fix it" }, approvalUrl: null, madeByChat: "lead-1" } : null } };
+          }
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+    git("init", "-b", "main");
+    git("remote", "add", "origin", "https://github.com/example/app.git");
+    fs.writeFileSync(path.join(repo, "draft.txt"), "only here");
+    return { socketPath, repo, sent };
+  }
+  const chat = ["--provider", "codex", "--model", "openai/gpt-5.6-sol", "--prompt", "Fix it"];
+
+  it.each([
+    ["new chat", ["new", "chat", "--mode", "chat", "--size", "medium"], { sizeId: "medium" }],
+    ["new chat, on a Mac", ["new", "chat", "--os", "mac"], { os: "mac" }],
+    ["chat create", ["chat", "create", "--size", "medium"], { sizeId: "medium" }],
+  ])("%s keeps the chat that ran it as the parent, and --no-wait returns once the launch started", async (_label, command, cloud) => {
+    const { socketPath, repo, sent } = await startCloudBrain();
+    process.env.ADE_CHAT_SESSION_ID = "lead-1";
+    const run = await runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, "--machine", "cloud", "--no-wait", "--launch-id", LAUNCH, ...chat]);
+
+    expect(sent.map((call) => call.action)).toEqual(["lane_launch_status", "lane_launch"]);
+    const { launch } = sent[1]!.args;
+    expect(launch).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it" });
+    expect(launch.chat.create).toMatchObject({ orchestrationParentSessionId: "lead-1", spawnKind: "subagent" });
+    // Started, not finished; and the file no push carried there is named.
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.output)).toMatchObject({ ok: true, launchId: LAUNCH, sessionId: LAUNCH, phase: "running", warning: expect.stringMatching(/1 uncommitted file/) });
+  });
+
+  it("makes its own launch id, and refuses a CLI session, a lane here and another chat's child before anything starts", async () => {
+    const { socketPath, repo, sent } = await startCloudBrain();
+    process.env.ADE_CHAT_SESSION_ID = "lead-1";
+    const run = (...args: string[]) => runCli(["--socket", socketPath, "--project-root", repo, "--json", "new", "chat", "--machine", "cloud", "--no-wait", ...args, ...chat]);
+    await expect(run("--mode", "cli")).rejects.toThrow(/starts from the DAEX app/);
+    await expect(run("--lane", "lane-here")).rejects.toThrow(/leave out --lane/);
+    await expect(run("--parent", "someone-else")).rejects.toThrow(/only to the chat that starts it/);
+    expect(sent).toEqual([]);
+    await run();
+    expect(sent[1]!.args.launch.launchId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+});

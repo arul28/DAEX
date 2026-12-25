@@ -14,7 +14,7 @@
  * 3. The holdout: a fixed ~10% of accounts per campaign (a hash of campaign and
  *    account) get no email and a `held_out` row, so PostHog can compare who
  *    came back (`ade_lifecycle_email_sent`, `variant` sent or held_out). A
- *    campaign with `holdout: false` (the one-time launch letter) has none.
+ *    campaign with `holdout: false` (the one-time letters) has none.
  * 4. The claim, which is also the frequency cap: one statement inserts the
  *    row only while the account had no lifecycle or welcome email in 3 days
  *    and fewer than 2 in 7 days, so two campaigns or two ticks never both send.
@@ -24,9 +24,10 @@
  * Every campaign is off until the owner turns it on (`lifecycle_email_switches`,
  * `POST /cloud/owner/lifecycle`); `LIFECYCLE_EMAILS=0` (a Worker var) stops
  * every send. The cron (minute 7 of every ten) runs the enabled `cron`
- * campaigns; `owner_list` campaigns (the win-back) and `owner_all` campaigns
- * (the launch letter, every Clerk account a page at a time) run only from the
- * owner's route, as a dry run unless the request says `confirm: true`.
+ * campaigns; `owner_list` campaigns (the win-back), `owner_all` campaigns
+ * (the launch letter, every Clerk account a page at a time) and `owner_cohort`
+ * campaigns (their own SQL, a page at a time) run only from the owner's route,
+ * as a dry run unless the request says `confirm: true`.
  *
  * Log lines name the campaign and the outcome, never the address, the name or
  * the account id.
@@ -49,6 +50,7 @@ import {
   retryAfterOf,
   type LifecycleCampaign,
   type LifecycleCandidate,
+  type PreparedSend,
 } from "./campaigns";
 import { renderLifecycleEmail } from "./render";
 import { EMAIL_CAP_LONG_MAX, EMAIL_CAP_LONG_MS, EMAIL_CAP_SHORT_MS } from "./categories";
@@ -57,7 +59,11 @@ export type LifecycleEmailEnv = WelcomeEmailEnv & {
   /** `0` stops every lifecycle send (the owner's switches stay as they are). */
   LIFECYCLE_EMAILS?: string;
   CLOUD_OWNER_TOKEN?: string;
+  /** `1` pauses new cloud computers (`cloud/blocks.ts`). */
+  CLOUD_CREATES_PAUSED?: string;
 };
+
+const createsPaused = (env: LifecycleEmailEnv): boolean => env.CLOUD_CREATES_PAUSED?.trim() === "1";
 
 /** The share of each campaign's eligible accounts held out. */
 export const HOLDOUT_SHARE = 0.1;
@@ -106,10 +112,13 @@ async function readSwitches(db: D1Database): Promise<Set<string>> {
   return new Set(results.map((row) => row.campaign_id));
 }
 
-/** SQL over the existing row in an upsert: a row a new try may take over (the cron's `openRowSql`, same rule). Binds ?8 and ?9. */
-// A cap wait is not a send attempt: only failed sends count toward the 3 tries.
-const OPEN_ROW_UPDATE = `((lifecycle_email_log.outcome = 'failed' and lifecycle_email_log.attempts < 3) or lifecycle_email_log.outcome = 'skipped_cap') and lifecycle_email_log.claimed_at < ?8
-  or (lifecycle_email_log.outcome = 'sending' and lifecycle_email_log.claimed_at < ?9)`;
+/** SQL over the existing row in an upsert: a row a new try may take over (the cron's `openRowSql`, same rule; `retryForMs` is for the owner's campaigns only). Binds ?8 to ?10. */
+// A cap wait is not a send attempt: only failed and dead sends count toward the 3 tries.
+const OPEN_ROW_UPDATE = `((lifecycle_email_log.outcome in ('failed', 'sending') and lifecycle_email_log.attempts < 3) or lifecycle_email_log.outcome = 'skipped_cap')
+  and lifecycle_email_log.claimed_at < case when lifecycle_email_log.outcome <> 'sending' then ?8 else ?9 end
+  and (lifecycle_email_log.outcome = 'skipped_cap' or lifecycle_email_log.claimed_at > ?10)`;
+/** A failed or dead try from before this is not tried again. */
+const oldestRetry = (campaign: LifecycleCampaign, now: number): number => (campaign.retryForMs ? now - campaign.retryForMs : 0);
 
 /** SQL: emails (lifecycle claims and sends, the welcome email sent or being sent) to account ?1 since ?N, other than this campaign occurrence (?2, ?3). */
 const sentSince = (param: string) => `(
@@ -119,9 +128,10 @@ const sentSince = (param: string) => `(
     and ((w.outcome = 'sent' and w.finished_at > ${param}) or (w.finished_at is null and w.claimed_at > ${param}))))`;
 const CAP_OK = `${sentSince("?6")} = 0 and ${sentSince("?7")} < ${CAP_LONG_MAX}`;
 
-type Binds = [string, string, string, string, number, number, number, number, number];
+type Binds = [string, string, string, string, number, number, number, number, number, number];
 const binds = (campaign: LifecycleCampaign, candidate: LifecycleCandidate, outcome: string, now: number): Binds => [
   candidate.userId, campaign.id, candidate.occurrence, outcome, now, now - CAP_SHORT_MS, now - CAP_LONG_MS, now - retryAfterOf(campaign), now - CLAIM_TIMEOUT_MS,
+  oldestRetry(campaign, now),
 ];
 
 /**
@@ -140,7 +150,12 @@ async function claim(db: D1Database, campaign: LifecycleCampaign, candidate: Lif
   return (result.meta?.changes ?? 0) === 1;
 }
 
-/** A skip that settles the occurrence (or, for `skipped_cap`, holds it for the campaign's retry wait). Never overwrites a settled row. */
+/**
+ * A skip that settles the occurrence (or, for `skipped_cap`, holds it for the
+ * campaign's retry wait). Never overwrites a settled row, and with a
+ * `retryForMs` (?10) a cap never overwrites a try: its time says until when
+ * the next may start.
+ */
 async function recordSkip(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, reason: string, now: number): Promise<void> {
   await db.prepare(`
     insert into lifecycle_email_log (user_id, campaign_id, occurrence, outcome, claimed_at, attempts)
@@ -149,6 +164,7 @@ async function recordSkip(db: D1Database, campaign: LifecycleCampaign, candidate
       outcome = excluded.outcome, claimed_at = excluded.claimed_at,
       attempts = lifecycle_email_log.attempts + case when excluded.outcome = 'skipped_cap' then 0 else 1 end
     where ${OPEN_ROW_UPDATE}
+      and not (excluded.outcome = 'skipped_cap' and lifecycle_email_log.attempts > 0 and ?10 > 0)
   `).bind(...binds(campaign, candidate, `skipped_${reason}`, now)).run();
 }
 
@@ -159,20 +175,21 @@ async function finishRow(db: D1Database, campaign: LifecycleCampaign, candidate:
   `).bind(outcome, outcome === "sent" ? now : null, candidate.userId, campaign.id, candidate.occurrence).run();
 }
 
-/** The row's outcome when it settles this occurrence (anything but a try that may run again). */
+/** The row's outcome when it settles this occurrence (anything but a try that may run again); `gave_up`: tried, and never again. */
 async function settledOutcome(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, now: number): Promise<string | null> {
   const row = await db.prepare(`
     select outcome, claimed_at, attempts from lifecycle_email_log where user_id = ? and campaign_id = ? and occurrence = ?
   `).bind(candidate.userId, campaign.id, candidate.occurrence).first<{ outcome: string; claimed_at: number; attempts: number }>();
   if (!row) return null;
-  const retryable = (((row.outcome === "failed" && row.attempts < 3) || row.outcome === "skipped_cap") && row.claimed_at < now - retryAfterOf(campaign))
-    || (row.outcome === "sending" && row.claimed_at < now - CLAIM_TIMEOUT_MS);
+  const dead = row.outcome === "sending" && row.claimed_at < now - CLAIM_TIMEOUT_MS;
+  if ((row.outcome === "failed" || dead) && (row.attempts >= 3 || row.claimed_at <= oldestRetry(campaign, now))) return "gave_up";
+  const retryable = dead || ((row.outcome === "failed" || row.outcome === "skipped_cap") && row.claimed_at < now - retryAfterOf(campaign));
   return retryable ? null : row.outcome;
 }
 
 /** The dry run's read of the cap. */
 async function capAllows(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, now: number): Promise<boolean> {
-  const row = await db.prepare(`select case when ${CAP_OK} then 1 else 0 end as ok where ?4 = ?4 and ?5 = ?5 and ?8 = ?8 and ?9 = ?9`)
+  const row = await db.prepare(`select case when ${CAP_OK} then 1 else 0 end as ok where ?4 = ?4 and ?5 = ?5 and ?8 = ?8 and ?9 = ?9 and ?10 = ?10`)
     .bind(...binds(campaign, candidate, "sending", now)).first<{ ok: number }>();
   return row?.ok === 1;
 }
@@ -260,8 +277,12 @@ export async function processRecipient(
   if (!user.email || isExampleAddress(user.email)) return skip("no_address");
 
   const phLink = options.phLink ?? null;
-  const prepared = await campaign.prepare({ db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, githubLinked: user.githubAccount != null, now, phLink });
+  const prepared = await campaign.prepare({
+    db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, githubLinked: user.githubAccount != null, now, phLink,
+    createsPaused: createsPaused(env),
+  });
   if (prepared.kind === "skip") return skip(prepared.reason);
+  if (prepared.kind === "wait") return { userId, result: "retry_later", reason: prepared.reason };
   const heldOut = campaign.holdout !== false && await isHeldOut(campaign.id, userId);
 
   if (dryRun) {
@@ -457,6 +478,9 @@ async function ownerLog(db: D1Database, action: string, detail: unknown): Promis
  *   rule; a real send of a `needsPhLink` campaign also needs `phLink`. The
  *   first page's answer carries a `preview` of the email. The answer lists
  *   account ids only, never an address.
+ * - `{ action: "send", campaign, after?, confirm? }`: an `owner_cohort`
+ *   campaign for the next 50 accounts of its cohort past the id `after`; the
+ *   answer's `nextAfter` is the next page (null at the end). Otherwise as above.
  */
 export async function handleOwnerLifecycleRequest(request: Request, env: LifecycleEmailEnv): Promise<Response> {
   if (request.method !== "POST") return refuse("not_found", "No such route.", 404);
@@ -510,6 +534,8 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   if (!dryRun && campaign.needsPhLink && !phLink) return refuse("needs_ph_link", `${campaign.id} needs phLink, the Product Hunt link, to send.`, 400);
   const offset = body.offset === undefined ? 0 : typeof body.offset === "number" ? body.offset : Number.NaN;
   if (campaign.trigger === "owner_all" && !(Number.isInteger(offset) && offset >= 0)) return refuse("bad_request", "offset is a whole number, 0 or more.", 400);
+  const after = body.after === undefined ? "" : body.after;
+  if (campaign.trigger === "owner_cohort" && !(typeof after === "string" && (after === "" || USER_ID.test(after)))) return refuse("bad_request", "after is a Clerk user id (user_...).", 400);
   const enabled = (await readSwitches(db)).has(campaign.id);
   const settings = readSender(env);
   if (!dryRun) {
@@ -517,12 +543,16 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
     if (settings.kind === "blocked") return refuse("unavailable", `No email can go out yet: ${settings.reason}.`, 503);
   }
   let ids: string[];
-  let nextOffset: number | null = null;
-  if (campaign.trigger === "owner_all") {
+  /** Where the next page starts, for a campaign that pages. */
+  let next: { nextOffset: number | null } | { nextAfter: string | null } | null = null;
+  if (campaign.trigger === "owner_cohort") {
+    ids = await campaign.cohort!(db, after as string, OWNER_MAX_USERS);
+    next = { nextAfter: ids.length === OWNER_MAX_USERS ? ids.at(-1)! : null };
+  } else if (campaign.trigger === "owner_all") {
     const page = await listClerkUserIds(env, offset, OWNER_ALL_PAGE);
     if (!page) return refuse("unavailable", "Clerk's account list couldn't be read. Try again.", 503);
     ids = [...new Set(page)];
-    nextOffset = page.length === OWNER_ALL_PAGE ? offset + OWNER_ALL_PAGE : null;
+    next = { nextOffset: page.length === OWNER_ALL_PAGE ? offset + OWNER_ALL_PAGE : null };
   } else {
     const listed = Array.isArray(body.userIds) ? [...new Set(body.userIds)] : [];
     if (!listed.length || listed.length > OWNER_MAX_USERS) return refuse("bad_request", `userIds is a list of 1 to ${OWNER_MAX_USERS} Clerk user ids.`, 400);
@@ -541,16 +571,16 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
     const key = recipient.reason ? `${recipient.result}:${recipient.reason}` : recipient.result;
     summary[key] = (summary[key] ?? 0) + 1;
   }
-  if (!dryRun) await ownerLog(db, "lifecycle_send", { campaign: campaign.id, summary, ...(campaign.trigger === "owner_all" ? { offset } : {}) });
+  if (!dryRun) await ownerLog(db, "lifecycle_send", { campaign: campaign.id, summary, ...(campaign.trigger === "owner_all" ? { offset } : {}), ...(campaign.trigger === "owner_cohort" ? { after } : {}) });
   const answer = { ok: true, campaign: campaign.id, dryRun, enabled, sender: settings.kind === "ready" ? "ready" : settings.reason, summary, recipients };
-  if (campaign.trigger !== "owner_all") return json(answer);
+  if (!next) return json(answer);
   return json({
     ...answer,
     from: campaign.from,
     holdout: campaign.holdout !== false,
     listed: ids.length,
-    nextOffset,
-    ...(offset === 0 ? { preview: await previewOf(env, campaign, phLink) } : {}),
+    ...next,
+    ...(offset === 0 && after === "" ? { preview: await previewOf(env, campaign, phLink) } : {}),
   });
 }
 
@@ -558,15 +588,15 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
  * The email as an account would get it, with the unsubscribe link's shape in
  * place of one account's signed link. Nothing is sent or written.
  */
-async function previewOf(env: LifecycleEmailEnv, campaign: LifecycleCampaign, phLink: string | null): Promise<{ subject: string; text: string } | null> {
+async function previewOf(env: LifecycleEmailEnv, campaign: LifecycleCampaign, phLink: string | null): Promise<{ subject: string; text: string; html: string } | null> {
   if (!env.DB) return null;
-  const prepared = await campaign.prepare({ db: env.DB, userId: "user_preview", occurrence: "", firstName: null, githubLinked: false, now: Date.now(), phLink });
-  if (prepared.kind === "skip") return null;
+  const prepared: PreparedSend = campaign.preview ? { kind: "send", content: campaign.preview() } : await campaign.prepare({ db: env.DB, userId: "user_preview", occurrence: "", firstName: null, githubLinked: false, now: Date.now(), createsPaused: createsPaused(env), phLink });
+  if (prepared.kind !== "send") return null;
   const origin = publicOrigin(env) ?? "https://<public origin>";
   const email = renderLifecycleEmail({
     ...prepared.content,
     unsubscribeUrl: `${origin}${UNSUBSCRIBE_PATH}?u=<account id>&t=<signature>&c=${campaign.category}`,
     homeUrl: campaignUrl(`${SITE_URL}/`, campaign.utmCampaign),
   });
-  return { subject: email.subject, text: email.text };
+  return { subject: email.subject, text: email.text, html: email.html };
 }

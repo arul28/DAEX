@@ -494,15 +494,15 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
   };
 
   /**
-   * Whether no cloud computer runs this copy's chat or session any more: the one that saved it is gone, and its lane
-   * didn't move to another (a size change). The copy is then all that is left. False when that can't be read.
+   * Whether no cloud computer runs this copy's chat or session any more: the one that saved it is gone, and no size
+   * change moved it to another. The copy is then all that is left. False when that can't be read.
    */
-  const isComputerGone = async (row: Pick<CloudSessionRow, "instanceId" | "machineKey" | "laneId">): Promise<boolean> => {
+  const isComputerGone = async (row: Pick<CloudSessionRow, "instanceId" | "machineKey">): Promise<boolean> => {
     if (!row.instanceId) return false;
     try {
       const { machines } = await deps.readMachines();
       return !(machines as CloudLaneMachine[]).some((box) =>
-        (box.instanceId === row.instanceId || sameMachineKey(box.machineKey, row.machineKey) || (row.laneId != null && box.lane?.laneId === row.laneId))
+        (box.instanceId === row.instanceId || [box.machineKey, ...(box.formerMachineKeys ?? [])].some((key) => sameMachineKey(key, row.machineKey)))
         && box.status !== "deleted" && box.state !== "deleting");
     } catch (error) {
       logger.warn?.("cloud.session_computer_read_failed", { error: getErrorMessage(error) });

@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { LeadCustomizePopover } from "../leads/LeadCustomizePopover";
+import { DeleteLeadDialog } from "../leads/DeleteLeadDialog";
+import { setLeadDraftMode, useLeadDraftMode } from "../leads/leadDraft";
+import { useLeadActions } from "../leads/useLeadActions";
+import { botPath } from "../bots/BotsPage";
 import { getChatLaunchEntry } from "../../state/chatLaunchStore";
 import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { cancelChatLaunch } from "../chat/launch/chatLaunchActions";
@@ -125,7 +131,7 @@ import {
   type HandoffLaunchJob,
 } from "../../lib/handoffLaunchJobs";
 import { getLaneDeleteStatusLabel } from "../../lib/laneDeleteProgress";
-import { clearSessionWokeMarker, deleteAtRest, renameSession, type AtRestDelete } from "./sessionLifecycleActions";
+import { clearSessionWokeMarker, deleteAtRest, deleteChatOrThrow, renameSession, type AtRestDelete } from "./sessionLifecycleActions";
 import { useWorkLaneDeleteProgress } from "./useWorkLaneDeleteProgress";
 import { buildForeignSessionLanes, foreignLaneKey } from "../../state/laneMachineRouting";
 import { buildPtyContinuationLaunchFields } from "./cliLaunch";
@@ -138,13 +144,16 @@ import {
 import { useLifecycleDecoratedSlices } from "../../state/sessionLifecycleOptimism";
 import { writeClientLayout } from "../ui/clientLayoutStore";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
-import { plainErrorText } from "../../lib/plainError";
 import { PENDING_SELECTION_TTL_MS, takePendingWorkSessionSelection } from "../../lib/workSessionRequests";
 import { BRAND } from "../../../shared/brand";
 import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
 import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { noteTipMoment } from "../../onboarding/tipMoments";
+
+const LazyNewBotSheet = React.lazy(() =>
+  import("../bots/NewBotSheet").then((m) => ({ default: m.NewBotSheet })),
+);
 
 const BULK_SESSION_DELETE_CONCURRENCY = 4;
 
@@ -282,6 +291,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     session: TerminalSessionSummary;
     binding?: OpenProjectBinding | null;
   } | null>(null);
+  // Only a chat draft can start a Lead; a CLI draft opened over one hides it.
+  const draftIsLead = useLeadDraftMode(projectStateKey) && work.draftKind === "chat";
+  const navigate = useNavigate();
   const [bulkMenu, setBulkMenu] = useState<ContextMenuState>(null);
   const [infoPopover, setInfoPopover] = useState<InfoPopoverState>(null);
   const [sessionActionError, setSessionActionError] = useAutoDismiss<string | null>(null, 6000);
@@ -987,6 +999,68 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     },
   );
 
+  /** Deletes a chat the person already agreed to delete. Throws when it could not: the caller says so. */
+  const executeDeleteChatConfirmed = useCallback(
+    async (
+      session: TerminalSessionSummary,
+      runtimePin?: OpenProjectBinding | null,
+      options: { keepSubagents?: boolean } = {},
+    ) => {
+      const label = (session.goal ?? session.title).trim() || "this chat";
+      // A caller supplies a binding only when the row was rendered under a
+      // foreign machine group. Ownership is not a property of where the row was
+      // drawn: the info popover has no binding to pass, and a stale row can sit
+      // in the active roster while its session lives elsewhere. Delete now
+      // resolves the owning machine the same way resume/continue/stop already
+      // do, instead of defaulting to whichever machine the tab is bound to.
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+
+      setSessionActionError(null);
+      setDeletingSessionId(session.id);
+      const closeMenus = () => {
+        setContextMenu((current) => (current?.session.id === session.id ? null : current));
+        setInfoPopover((current) => (current?.session.id === session.id ? null : current));
+      };
+      try {
+        if (hasPendingChatLaunch(session.id)) {
+          await cancelChatLaunch(session.id, { restorePrompt: false });
+          work.closeTab(session.id);
+          closeMenus();
+          showDeletedChatToast(session, label, null, false);
+          return;
+        }
+        const result = await deleteChatOrThrow(session.id, pin, {
+          permanent: cloudComputerGone(pin),
+          keepSubagents: options.keepSubagents,
+        });
+        invalidateSessionListCache();
+        if (pin) {
+          cancelCrossMachineOptimisticChatSession(pin, session.id);
+        }
+        clearAgentChatSessionViewCacheForSessions([session.id]);
+        releaseRetainedChatSession(session.id);
+        work.removeSessionFromList(session.id);
+        work.closeTab(session.id);
+        closeMenus();
+        // An older machine returns nothing: keep its Undo.
+        const recoverable = result?.recoverable !== false;
+        showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
+        if (recoverable) noteTipMoment("deleted-chat");
+        // Refresh is post-delete housekeeping; a failure here must not be
+        // reported as "Delete failed" because the delete itself succeeded.
+        await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
+          console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
+        });
+      } catch (err: unknown) {
+        console.error("[TerminalsPage] delete chat failed", { sessionId: session.id, err });
+        throw err;
+      } finally {
+        setDeletingSessionId((current) => (current === session.id ? null : current));
+      }
+    },
+    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+  );
+
   const handleDeleteChat = useCallback(
     async (
       session: TerminalSessionSummary,
@@ -1018,66 +1092,20 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       });
       if (!confirmed) return;
 
-      setSessionActionError(null);
-      if (hasPendingChatLaunch(session.id)) {
-        setDeletingSessionId(session.id);
-        try {
-          await cancelChatLaunch(session.id, { restorePrompt: false });
-          work.closeTab(session.id);
-          setContextMenu((current) => (current?.session.id === session.id ? null : current));
-          setInfoPopover((current) => (current?.session.id === session.id ? null : current));
-          showDeletedChatToast(session, label, null, false);
-        } catch (err) {
-          console.error("[TerminalsPage] cancel launch for delete failed", { sessionId: session.id, err });
-          setSessionActionError(`Delete failed: ${plainErrorText(err, "the session did not answer.")}`);
-        } finally {
-          setDeletingSessionId((current) => (current === session.id ? null : current));
-        }
-        return;
-      }
-
-      setDeletingSessionId(session.id);
-      // A caller supplies a binding only when the row was rendered under a
-      // foreign machine group. Ownership is not a property of where the row was
-      // drawn: the info popover has no binding to pass, and a stale row can sit
-      // in the active roster while its session lives elsewhere. Delete now
-      // resolves the owning machine the same way resume/continue/stop already
-      // do, instead of defaulting to whichever machine the tab is bound to.
-      const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null | void> => (
-        await deleteAtRest(session.id, chatPin, permanent) ?? await window.ade.agentChat.delete({ sessionId: session.id }, chatPin)
-      ));
-      void deletion
-        .then(async (result) => {
-          invalidateSessionListCache();
-          if (pin) {
-            cancelCrossMachineOptimisticChatSession(pin, session.id);
-          }
-          clearAgentChatSessionViewCacheForSessions([session.id]);
-          releaseRetainedChatSession(session.id);
-          work.removeSessionFromList(session.id);
-          work.closeTab(session.id);
-          setContextMenu((current) => (current?.session.id === session.id ? null : current));
-          setInfoPopover((current) => (current?.session.id === session.id ? null : current));
-          // An older machine returns nothing: keep its Undo.
-          const recoverable = result?.recoverable !== false;
-          showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
-          if (recoverable) noteTipMoment("deleted-chat");
-          // Refresh is post-delete housekeeping; a failure here must not be
-          // reported as "Delete failed" because the delete itself succeeded.
-          await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
-            console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
-          });
-        })
-        .catch((err: unknown) => {
-          console.error("[TerminalsPage] delete chat failed", { sessionId: session.id, err });
-          setSessionActionError(formatMachineActionError(err, "Delete"));
-        })
-        .finally(() => {
-          setDeletingSessionId((current) => (current === session.id ? null : current));
-        });
+      void executeDeleteChatConfirmed(session, runtimePin).catch((err: unknown) => {
+        setSessionActionError(formatMachineActionError(err, "Delete"));
+      });
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+    [executeDeleteChatConfirmed, resolveSessionRuntimePin, setSessionActionError],
   );
+
+  const leadActions = useLeadActions({
+    listSessions: work.listSessions,
+    lanes: sortedLanes,
+    projectBinding: projectBinding ?? null,
+    resolvePin: resolveSessionRuntimePin,
+    onDeletePlainChat: (session, pin) => void handleDeleteChat(session, pin),
+  });
 
   const handleDeleteSession = useCallback(
     async (
@@ -1799,6 +1827,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         visibleSessions={work.visibleSessions}
         activeItemId={work.activeItemId}
         draftKind={work.draftKind}
+        draftIsLead={draftIsLead}
         draftLaneId={work.draftLaneId}
         draftMachineId={work.draftMachineId}
         draftContextTargetId={draftContextTargetId}
@@ -1842,6 +1871,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       work.visibleSessions,
       work.activeItemId,
       work.draftKind,
+      draftIsLead,
       work.draftLaneId,
       work.draftMachineId,
       draftContextTargetId,
@@ -1986,9 +2016,16 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   });
   // A new draft draws in the normal view, so starting one leaves the grid.
   const listShowDraftKind = useLatestCallback((...args: Parameters<typeof work.showDraftKind>) => {
+    setLeadDraftMode(projectStateKey, false);
     clearLaneShareWorkSelection();
     if (work.workFocusGrid) work.setWorkFocusGrid(false);
     return work.showDraftKind(...args);
+  });
+  const listNewLead = useLatestCallback(() => {
+    clearLaneShareWorkSelection();
+    if (work.workFocusGrid) work.setWorkFocusGrid(false);
+    setLeadDraftMode(projectStateKey, true);
+    work.showDraftKind("chat");
   });
   const listSelectForeignRuntimeSession = useLatestCallback((...args: Parameters<typeof handleSelectForeignRuntimeSession>) => {
     clearLaneShareWorkSelection();
@@ -2095,6 +2132,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             draftKind={work.draftKind}
             showingDraft={!scoutOpen && work.activeItemId == null}
             onShowDraftKind={listShowDraftKind}
+            onNewLead={listNewLead}
             onSelectSession={listSelectSession}
             // Wait for a click when opening a row would leave the current view.
             // A press that becomes a drag should leave it in place.
@@ -2150,6 +2188,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     ),
     [
       listShowDraftKind,
+      listNewLead,
       work,
       active,
       sortedLanes,
@@ -2290,6 +2329,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onStopAndDelete={handleStopAndDeleteSession}
         onDeleteChat={handleDeleteChat}
         onDeleteSession={handleDeleteSession}
+        onPromoteToLead={leadActions.promote}
+        onCustomizeLead={leadActions.customize}
+        onDemoteFromLead={leadActions.demote}
+        onSaveLeadAsScout={leadActions.saveAsScout}
+        onDeleteLead={leadActions.deleteLead}
         deletingSessionId={deletingSessionId}
         onGoToLane={handleGoToLane}
         onCopySessionId={(id) => copyToClipboard(id, "session ID")}
@@ -2464,6 +2508,39 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         closingPtyIds={work.closingPtyIds}
         deletingSessionId={deletingSessionId}
       />
+
+      {leadActions.customizeTarget ? (
+        <LeadCustomizePopover
+          session={work.sessionsById.get(leadActions.customizeTarget.session.id) ?? leadActions.customizeTarget.session}
+          anchor={leadActions.customizeTarget.anchor}
+          binding={leadActions.customizeTarget.binding}
+          onClose={leadActions.closeCustomize}
+        />
+      ) : null}
+
+      {leadActions.deleteTarget ? (
+        <DeleteLeadDialog
+          session={work.sessionsById.get(leadActions.deleteTarget.session.id) ?? leadActions.deleteTarget.session}
+          binding={leadActions.deleteTarget.binding}
+          localSessions={work.listSessions}
+          localLanes={sortedLanes}
+          onClose={leadActions.closeDelete}
+          onDeleteLeadChat={executeDeleteChatConfirmed}
+        />
+      ) : null}
+
+      {leadActions.adoptAsScout ? (
+        <Suspense fallback={null}>
+          <LazyNewBotSheet
+            adopt={leadActions.adoptAsScout}
+            onClose={leadActions.closeAdoptAsScout}
+            onMade={(botId) => {
+              leadActions.closeAdoptAsScout();
+              navigate(botPath(botId));
+            }}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

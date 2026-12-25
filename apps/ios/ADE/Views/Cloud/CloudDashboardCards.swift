@@ -616,10 +616,10 @@ struct CloudIdleDeletingCard: View {
   let words: CloudIdleDeletingWords
   /// The list open from the start.
   var factsOpen = false
-  @State private var showsFacts: Bool?
+  @State private var showsFacts = false
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-  private var factsShown: Bool { showsFacts ?? factsOpen }
+  private var factsShown: Bool { factsOpen || showsFacts }
 
   var body: some View {
     let machine = store.canManage ? store.machine(instanceId) : nil
@@ -632,7 +632,7 @@ struct CloudIdleDeletingCard: View {
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .fixedSize(horizontal: false, vertical: true)
-        Text(machine == nil ? "\(words.why) Send a message in the lane to keep it." : words.why)
+        Text(machine == nil ? "\(words.why) \(words.keepHint)" : words.why)
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -654,7 +654,7 @@ struct CloudIdleDeletingCard: View {
             }
             if !factsOpen {
               Button {
-                withAnimation(.easeOut(duration: 0.18)) { showsFacts = !factsShown }
+                withAnimation(.easeOut(duration: 0.18)) { showsFacts.toggle() }
               } label: {
                 HStack(spacing: 4) {
                   Text("What's kept?")

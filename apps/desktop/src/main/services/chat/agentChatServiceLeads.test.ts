@@ -1,0 +1,519 @@
+import {
+  type AgentChatEventEnvelope,
+  claudeSdkCreateSessionCompat,
+  claudeSdkResumeSessionCompat,
+  createService,
+  detectAllAuth,
+  waitForEvent,
+} from "./agentChatService.testHarness";
+import { createDefaultLeadConfig, LEAD_AVATAR_CATALOG } from "../../../shared/lead";
+import { HELPER_PROMPT_OPENINGS } from "../shared/helperPrompts";
+import { describe, expect, it, vi } from "vitest";
+import type * as ParentWakeBatcher from "./parentWakeBatcher";
+
+/** Children whose report reached the real wake batcher, in order. */
+const reportedChildren = vi.hoisted(() => [] as string[]);
+vi.mock("./parentWakeBatcher", async (importOriginal) => {
+  const original = await importOriginal<typeof ParentWakeBatcher>();
+  return {
+    ...original,
+    createParentWakeBatcher: (deps: Parameters<typeof original.createParentWakeBatcher>[0]) => {
+      const batcher = original.createParentWakeBatcher(deps);
+      return {
+        ...batcher,
+        wake: (...args: Parameters<typeof batcher.wake>) => {
+          const delivered = batcher.wake(...args);
+          reportedChildren.push(args[1]);
+          return delivered;
+        },
+      };
+    },
+  };
+});
+
+describe("DAEX Leads runtime contracts", () => {
+  /** One entry per provider turn, in the order turns start: its text, or its messages as they are written. */
+  type Reply = string | (() => AsyncGenerator<string>);
+  function mockClaudeReplies(replies: Reply[]): ReturnType<typeof vi.fn> {
+    let replyIdx = 0;
+    let sessionIdx = 0;
+    const send = vi.fn().mockResolvedValue(undefined);
+    const makeHandle = (needsWarmup: boolean) => {
+      const sid = `sdk-lead-${sessionIdx++}`;
+      let streamCall = 0;
+      const stream = vi.fn(() => (async function* () {
+        streamCall += 1;
+        if (needsWarmup && streamCall === 1) {
+          yield { type: "system", subtype: "init", session_id: sid, slash_commands: [] };
+          yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+          return;
+        }
+        const idx = replyIdx++;
+        const reply = replies[idx] ?? "Done.";
+        let part = 0;
+        for await (const text of typeof reply === "string" ? [reply] : reply()) {
+          const id = `msg-${sid}-${idx}-${part++}`;
+          yield { type: "stream_event", event: { type: "message_start", message: { id } } };
+          yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } };
+          yield { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } };
+        }
+        yield { type: "result", usage: { input_tokens: 10, output_tokens: 5 } };
+      })());
+      return {
+        send,
+        stream,
+        close: vi.fn(),
+        sessionId: sid,
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any;
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(() => makeHandle(true));
+    vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(() => makeHandle(false));
+    return send;
+  }
+
+  it("persists Lead metadata via setSessionLead and skips auto Workstream Group creation for Lead children", async () => {
+    mockClaudeReplies(["Ready."]);
+    const { service, sessionService } = createService();
+    const lead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Cloud reliability lead" });
+    const config = createDefaultLeadConfig({ seed: lead.id, color: "#38bdf8", material: "glass" });
+
+    const updated = await service.setSessionLead({ sessionId: lead.id, lead: config });
+    expect(updated?.lead?.avatar.color).toBe("#38bdf8");
+    expect(updated?.lead?.avatar.material).toBe("glass");
+    expect(updated?.lead?.quietBackgroundWakes).toBe(true);
+    expect(updated?.lead?.childReportMode).toBe("on_milestone");
+    expect(sessionService.get(lead.id)?.lead?.avatar.color).toBe("#38bdf8");
+
+    // Spawning a cross-lane child under a Lead must not auto-mint a Workstream Group.
+    const child = await service.createSession({
+      laneId: "lane-2",
+      provider: "claude",
+      model: "sonnet",
+      title: "Fix PR #3750",
+      orchestrationParentSessionId: lead.id,
+      spawnKind: "subagent",
+    });
+    expect(sessionService.get(lead.id)?.workGroup ?? null).toBeNull();
+    expect(sessionService.get(child.id)?.workGroup ?? null).toBeNull();
+
+    // A Lead that is in a group keeps its new children in it.
+    const setWorkGroup = vi.fn();
+    Object.assign(sessionService, { setWorkGroup });
+    sessionService.get(lead.id)!.workGroup = { id: "group-1", name: "Reliability" };
+    const grouped = await service.createSession({
+      laneId: "lane-2", provider: "claude", model: "sonnet", orchestrationParentSessionId: lead.id, spawnKind: "subagent",
+    });
+    expect(setWorkGroup.mock.calls).toEqual([[grouped.id, expect.objectContaining({ id: "group-1" })]]);
+
+    // Demoting clears lead metadata cleanly.
+    const demoted = await service.setSessionLead({ sessionId: lead.id, lead: null });
+    expect(demoted?.lead).toBeNull();
+  });
+
+  it("auto-quiets intermediate child turns for a Lead in on_milestone mode and wakes on --alert-parent", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies([
+      "PR checks started, watching #3750.",
+      "Lead acknowledged alert.",
+    ]);
+    const activePrWatches = new Map<string, { count: number; githubPrNumber: number; startedAt: string; fingerprint: string }>();
+    const { service } = createService({
+      onEvent: (env: AgentChatEventEnvelope) => events.push(env),
+      listActivePrWatches: () => activePrWatches as any,
+    });
+
+    const lead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Release lead" });
+    await service.setSessionLead({
+      sessionId: lead.id,
+      lead: createDefaultLeadConfig({ seed: lead.id, childReportMode: "on_milestone" }),
+    });
+
+    const child = await service.createSession({
+      laneId: "lane-2",
+      provider: "claude",
+      model: "sonnet",
+      title: "Watch PR #3750",
+      orchestrationParentSessionId: lead.id,
+      spawnKind: "subagent",
+    });
+    activePrWatches.set(child.id, {
+      count: 1,
+      githubPrNumber: 3750,
+      startedAt: "2026-12-24T00:00:00.000Z",
+      fingerprint: "pr-3750-v1",
+    });
+
+    // Intermediate turn with active PR watch: stays quiet automatically, does NOT wake Lead.
+    await service.sendMessage({ sessionId: child.id, text: "Check PR #3750" });
+    await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === child.id && e.event.type === "done");
+    const quietNotice = await waitForEvent(
+      events,
+      (e): e is AgentChatEventEnvelope => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).status === "spawn_completed",
+    );
+    expect((quietNotice.event as any).detail?.spawnCompletion?.quietProgress).toBe(true);
+    expect(events.some((e) => e.sessionId === lead.id && e.event.type === "done")).toBe(false);
+
+    // Next intermediate turn WITH --alert-parent armed: overrides milestone quiet mode and wakes Lead immediately.
+    let resolveTurn!: () => void;
+    const hold = new Promise<void>((r) => { resolveTurn = r; });
+    let alertSessionIdx = 0;
+    const makeAlertHandle = () => {
+      const mySession = alertSessionIdx++;
+      let streamCall = 0;
+      return {
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: vi.fn(() => (async function* () {
+          streamCall += 1;
+          if (streamCall === 1) {
+            yield { type: "system", subtype: "init", session_id: `sdk-alert-${mySession}`, slash_commands: [] };
+            yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+            return;
+          }
+          if (mySession === 0) await hold;
+          yield {
+            type: "assistant",
+            message: {
+              id: `alert-msg-${mySession}-${streamCall}`,
+              role: "assistant",
+              content: [{ type: "text", text: mySession === 0 ? "Shared auth failed on CI." : "Coordinating fix." }],
+            },
+          };
+          yield { type: "result", usage: { input_tokens: 10, output_tokens: 5 } };
+        })()),
+        close: vi.fn(),
+        sessionId: `sdk-alert-${mySession}`,
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any;
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(makeAlertHandle);
+    vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(makeAlertHandle);
+
+    const child2 = await service.createSession({
+      laneId: "lane-2",
+      provider: "claude",
+      model: "sonnet",
+      title: "Auth lane",
+      orchestrationParentSessionId: lead.id,
+      spawnKind: "subagent",
+    });
+    activePrWatches.set(child2.id, {
+      count: 1,
+      githubPrNumber: 3751,
+      startedAt: "2026-12-24T00:00:00.000Z",
+      fingerprint: "pr-3751-v1",
+    });
+
+    await service.sendMessage({ sessionId: child2.id, text: "Run CI" });
+    await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === child2.id && e.event.type === "status" && (e.event as any).turnStatus === "started");
+    const armed = service.requestAlertParent(child2.id, "Shared auth broken");
+    expect(armed).toEqual({ armed: true });
+    resolveTurn();
+
+    await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === lead.id && e.event.type === "done");
+    const alertWake = events.find(
+      (e) => e.sessionId === lead.id
+        && e.event.type === "user_message"
+        && (e.event as any).metadata?.spawnCompletion?.childSessionId === child2.id,
+    );
+    expect(alertWake).toBeTruthy();
+    expect((alertWake?.event as any)?.metadata?.spawnCompletion?.summary).toContain("Shared auth broken");
+  });
+
+  function deferred(): { promise: Promise<void>; resolve: () => void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    return { promise, resolve };
+  }
+
+  async function createLead(service: ReturnType<typeof createService>["service"]): Promise<string> {
+    const lead = await service.createSession({
+      laneId: "lane-1",
+      provider: "claude",
+      model: "opus",
+      title: "Cloud lead",
+      lead: createDefaultLeadConfig({ seed: "cloud-lead" }),
+    });
+    return lead.id;
+  }
+
+  async function createChild(service: ReturnType<typeof createService>["service"], leadId: string, title: string): Promise<string> {
+    const child = await service.createSession({
+      laneId: "lane-2",
+      provider: "claude",
+      model: "sonnet",
+      title,
+      orchestrationParentSessionId: leadId,
+      spawnKind: "subagent",
+    });
+    return child.id;
+  }
+
+  const eventsOf = (events: AgentChatEventEnvelope[], sessionId: string, type: string): any[] =>
+    events.filter((e) => e.sessionId === sessionId && e.event.type === type).map((e) => e.event);
+
+  it("never cuts a Lead's running reply with child reports, and delivers them as one visible wake after it", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const halfWritten = deferred();
+    const finishReply = deferred();
+    const finalAnswer = "Both fixes are in. The pump retry landed and the restore test passes.";
+    const send = mockClaudeReplies([
+      async function* () {
+        yield "- First half of the bullet";
+        halfWritten.resolve();
+        await finishReply.promise;
+        yield " and its second half.";
+      },
+      "Pump fixed.",
+      "Restore fixed.",
+      finalAnswer,
+    ]);
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const leadId = await createLead(service);
+    const childA = await createChild(service, leadId, "Pump");
+    const childB = await createChild(service, leadId, "Restore");
+
+    await service.sendMessage({ sessionId: leadId, text: "Fix the pump and the restore." });
+    await halfWritten.promise;
+    for (const child of [childA, childB]) {
+      await service.sendMessage({ sessionId: child, text: "Go" });
+      await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === child && e.event.type === "done");
+    }
+    // Both reports are in while the Lead is still writing.
+    await vi.waitFor(() => expect(reportedChildren).toEqual(expect.arrayContaining([childA, childB])), { timeout: 5_000 });
+    const relays = () => eventsOf(events, leadId, "user_message").filter((event) => event.metadata?.spawnCompletion);
+    expect(relays()).toEqual([]);
+    // A report from another machine is held too. Its sender is answered now
+    // ("not yet"), and keeps its copy until the Lead has the report.
+    const remoteReport = {
+      parentSessionId: leadId,
+      childSessionId: "cloud-child",
+      childTitle: "Cloud",
+      childProvider: "claude",
+      spawnKind: "subagent" as const,
+      resultStatus: "completed" as const,
+      summary: "Cloud part done.",
+      spawnCompletion: { childSessionId: "cloud-child", childTitle: "Cloud", spawnKind: "subagent" as const, status: "completed" as const, childTurnId: "turn-1" },
+      wakeText: "Cloud part done.",
+    };
+    await expect(service.deliverExternalChildCompletion(remoteReport)).resolves.toBe("pending");
+    await expect(service.deliverExternalChildCompletion(remoteReport)).resolves.toBe("pending");
+    expect(relays()).toEqual([]);
+
+    finishReply.resolve();
+    await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(2), { timeout: 5_000 });
+
+    const [firstDone, wakeDone] = eventsOf(events, leadId, "done");
+    expect(relays()).toHaveLength(1);
+    expect(relays()[0].metadata.leadRelay).toBe(true);
+    expect(relays()[0].text).toContain("Pump fixed.");
+    expect(relays()[0].text).toContain("Restore fixed.");
+    expect(relays()[0].text.split("Cloud part done.")).toHaveLength(2);
+    await expect(service.deliverExternalChildCompletion(remoteReport)).resolves.toBe("delivered");
+    expect(relays()).toHaveLength(1);
+    const leadOrder = events.filter((e) => e.sessionId === leadId).map((e) => e.event as any);
+    const reply = leadOrder.filter((event) => event.type === "text" && event.turnId === firstDone.turnId);
+    expect(reply.map((event) => event.text).join("")).toBe("- First half of the bullet and its second half.");
+    expect(leadOrder.findIndex((event) => event.metadata?.spawnCompletion)).toBeGreaterThan(leadOrder.indexOf(firstDone));
+
+    // The answer needs no command to reach the person.
+    const answer = eventsOf(events, leadId, "text").filter((event) => event.turnId === wakeDone.turnId);
+    expect(answer.map((event) => event.text).join("")).toBe(finalAnswer);
+    expect(answer.every((event) => event.metadata?.leadInternal !== true)).toBe(true);
+    expect(wakeDone.quiet).not.toBe(true);
+
+    // Its job is told once; a wake adds only what is true now.
+    const prompts = send.mock.calls.map(([message]) => JSON.stringify(message));
+    expect(prompts.filter((prompt) => prompt.includes("You are a DAEX Lead"))).toHaveLength(1);
+    expect(prompts.filter((prompt) => prompt.includes("None of your crew is running now"))).toHaveLength(1);
+  });
+
+  it("hides a background wake the Lead ends with no-reply, and refuses that on the user's own turn", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    let leadId = "";
+    const outcomes: Array<{ silent: boolean; note?: string }> = [];
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const endSilently = () => outcomes.push(service.markLeadTurnSilent({ sessionId: leadId }));
+    mockClaudeReplies([
+      async function* () { yield "Working on it."; endSilently(); },
+      "Step one is through.",
+      async function* () { yield "Queued step two."; service.postLeadUserUpdate({ sessionId: leadId, text: "Step one shipped." }); endSilently(); yield "Noted."; },
+      "Everything passes.",
+      async function* () { yield `The mission is done. ${"Every check passes on the final build. ".repeat(6)}`; endSilently(); },
+    ]);
+    leadId = await createLead(service);
+
+    await service.sendMessage({ sessionId: leadId, text: "How is it going?" });
+    await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(1));
+    expect(outcomes[0].silent).toBe(false);
+    expect(outcomes[0].note).toContain("the user wrote in this turn");
+    expect(eventsOf(events, leadId, "done")[0].quiet).not.toBe(true);
+    expect(eventsOf(events, leadId, "text").some((event) => event.metadata?.leadInternal)).toBe(false);
+
+    const child = await createChild(service, leadId, "Steps");
+    await service.sendMessage({ sessionId: child, text: "Step one" });
+    await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(2), { timeout: 5_000 });
+    expect(outcomes[1]).toEqual({ silent: true });
+    const quietDone = eventsOf(events, leadId, "done")[1];
+    // An update shows and is news; it does not bring back the routine text around it.
+    expect(quietDone).toMatchObject({ quiet: true, leadUpdated: true });
+    const wakeTexts = eventsOf(events, leadId, "text").filter((event) => event.turnId === quietDone.turnId);
+    expect(wakeTexts.find((event) => event.text.includes("Noted."))?.metadata?.leadInternal).toBe(true);
+    // History merges the live ring with the file by payload: nothing may show twice.
+    const history = (await service.getChatEventHistory(leadId)).events.map((entry) => entry.event as any);
+    expect(history.filter((event) => event.type === "text" && event.turnId === quietDone.turnId)).toHaveLength(wakeTexts.length);
+
+    // The crew is done and the answer is written: a stray no-reply cannot swallow it.
+    await service.sendMessage({ sessionId: child, text: "Step two" });
+    await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(3), { timeout: 5_000 });
+    expect(outcomes[2].silent).toBe(false);
+    expect(eventsOf(events, leadId, "done")[2].quiet).not.toBe(true);
+  });
+
+  it("upgrades a Lead's avatar once from the conversation, and never over a look the person chose", async () => {
+    vi.mocked(detectAllAuth).mockResolvedValue([{ type: "cli-subscription", cli: "claude", path: "/usr/local/bin/claude", authenticated: true, verified: true }] as any);
+    const drawn = { ...LEAD_AVATAR_CATALOG[0].spec, id: "drawn-for-you", name: "Drawn" };
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies([]);
+    const { service, sessionService, aiIntegrationService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const avatarRequests: string[] = [];
+    let answer = deferred();
+    aiIntegrationService.summarizeTerminal.mockImplementation((async (request: { prompt: string }) => {
+      const base = { structuredOutput: null, provider: "claude", model: "anthropic/claude-haiku-4-5", sessionId: null, inputTokens: null, outputTokens: null, durationMs: 1 };
+      if (!request.prompt.startsWith(HELPER_PROMPT_OPENINGS.leadAvatar)) return { ...base, text: "" };
+      avatarRequests.push(request.prompt);
+      await answer.promise;
+      return { ...base, text: JSON.stringify({ ...drawn, color: "#22d3a6" }) };
+    }) as any);
+    const talk = async (sessionId: string, texts: string[]) => {
+      for (const text of texts) {
+        const before = eventsOf(events, sessionId, "done").length;
+        await service.sendMessage({ sessionId, text });
+        await vi.waitFor(() => expect(eventsOf(events, sessionId, "done")).toHaveLength(before + 1));
+      }
+    };
+    const avatarOf = (sessionId: string) => sessionService.get(sessionId)!.lead!.avatar;
+    const messages = ["Make cloud restores survive a reboot.", "Also cover the snapshot pump retries."];
+
+    const leadId = await createLead(service);
+    answer.resolve();
+    await talk(leadId, messages.slice(0, 1));
+    expect(avatarRequests).toHaveLength(0);
+    await talk(leadId, messages.slice(1));
+    await vi.waitFor(() => expect(avatarOf(leadId).definition?.id).toBe("drawn-for-you"));
+    // No color was locked, so the model's own is used.
+    expect(avatarOf(leadId).color).toBe("#22d3a6");
+    expect(avatarOf(leadId).autoUpgradedAt).toBeTruthy();
+    expect(avatarRequests[0]).toContain("snapshot pump");
+    await talk(leadId, ["And write the runbook for it."]);
+    expect(avatarRequests).toHaveLength(1);
+
+    // Recolored while the model was still drawing: the new shape, in the person's color.
+    answer = deferred();
+    const pickedId = await createLead(service);
+    await talk(pickedId, messages);
+    await vi.waitFor(() => expect(avatarRequests).toHaveLength(2));
+    const current = sessionService.get(pickedId)!.lead!;
+    await service.setSessionLead({ sessionId: pickedId, lead: { ...current, avatar: { ...current.avatar, color: "#ff5470" } } });
+    answer.resolve();
+    await vi.waitFor(() => expect(avatarOf(pickedId).generating).toBeFalsy());
+    expect(avatarOf(pickedId)).toMatchObject({ color: "#ff5470", manuallyCustomized: true });
+    expect(avatarOf(pickedId).definition?.id).toBe("drawn-for-you");
+    await talk(pickedId, ["One more thing about the restores."]);
+    expect(avatarRequests).toHaveLength(2);
+
+    // Another shape picked, or the chat demoted, while the model drew: the drawing is dropped.
+    const drawDuring = async (change: () => Promise<unknown>) => {
+      answer = deferred();
+      const drawing = service.generateLeadAvatar({ sessionId: pickedId, prompt: "a cloud" });
+      const requested = avatarRequests.length;
+      await vi.waitFor(() => expect(avatarRequests.length).toBeGreaterThan(requested));
+      await change();
+      answer.resolve();
+      await drawing;
+    };
+    const chosen = LEAD_AVATAR_CATALOG[1].spec;
+    await drawDuring(() => {
+      const lead = sessionService.get(pickedId)!.lead!;
+      return service.setSessionLead({ sessionId: pickedId, lead: { ...lead, avatar: { ...lead.avatar, definition: chosen } } });
+    });
+    expect(avatarOf(pickedId).definition?.id).toBe(chosen.id);
+    expect(avatarOf(pickedId).generating).toBeFalsy();
+    await drawDuring(() => service.setSessionLead({ sessionId: pickedId, lead: null }));
+    expect(sessionService.get(pickedId)!.lead).toBeNull();
+    await service.generateLeadAvatar({ sessionId: pickedId, prompt: "a cloud" });
+    expect(sessionService.get(pickedId)!.lead).toBeNull();
+  });
+
+  it("tries a failed automatic avatar once more on a later turn, then stops", async () => {
+    vi.mocked(detectAllAuth).mockResolvedValue([{ type: "cli-subscription", cli: "claude", path: "/usr/local/bin/claude", authenticated: true, verified: true }] as any);
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies([]);
+    const { service, sessionService, aiIntegrationService, logger } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    let avatarRequests = 0;
+    aiIntegrationService.summarizeTerminal.mockImplementation((async (request: { prompt: string }) => {
+      if (request.prompt.startsWith(HELPER_PROMPT_OPENINGS.leadAvatar)) avatarRequests += 1;
+      return { structuredOutput: null, provider: "claude", model: "anthropic/claude-haiku-4-5", sessionId: null, inputTokens: null, outputTokens: null, durationMs: 1, text: "Sorry, no drawing." };
+    }) as any);
+    const fallbacks = () => vi.mocked(logger.warn).mock.calls
+      .filter(([event]) => event === "agent_chat.lead_avatar_fallback")
+      .map(([, fields]) => fields as unknown as Record<string, unknown>);
+    const leadId = await createLead(service);
+    const talk = async (text: string) => {
+      const before = eventsOf(events, leadId, "done").length;
+      await service.sendMessage({ sessionId: leadId, text });
+      await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(before + 1));
+    };
+
+    await talk("Make cloud restores survive a reboot.");
+    await talk("Also cover the snapshot pump retries.");
+    await vi.waitFor(() => expect(fallbacks()).toHaveLength(1));
+    await vi.waitFor(() => expect(sessionService.get(leadId)!.lead!.avatar.generating).toBeFalsy());
+    await talk("And write the runbook for it.");
+    await vi.waitFor(() => expect(fallbacks()).toHaveLength(2));
+    await vi.waitFor(() => expect(sessionService.get(leadId)!.lead!.avatar.generating).toBeFalsy());
+    await talk("Then open the pull request.");
+    await talk("Then tell me when it lands.");
+    expect(avatarRequests).toBe(2);
+    expect(fallbacks()).toMatchObject([{ attempt: 1, reason: "invalid_spec" }, { attempt: 2, reason: "invalid_spec" }]);
+    expect(sessionService.get(leadId)!.lead!.avatar.autoUpgradedAt).toBeFalsy();
+  });
+
+  it("drops a Lead's old status line when the person opens a new turn, not when a child reports", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    mockClaudeReplies([]);
+    const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const leadId = await createLead(service);
+    const child = await createChild(service, leadId, "Map");
+    sessionService.setStatusNote(leadId, "architecture map done");
+
+    await service.sendMessage({ sessionId: child, text: "Go" });
+    await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(1), { timeout: 5_000 });
+    expect(sessionService.get(leadId)?.statusNote).toBe("architecture map done");
+
+    await service.sendMessage({ sessionId: leadId, text: "Now do the same for the mobile app." });
+    await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(2));
+    expect(sessionService.get(leadId)?.statusNote).toBeNull();
+  });
+
+  it("clears generating flag and falls back cleanly when generateLeadAvatar runs without an online helper", async () => {
+    const { service, sessionService } = createService();
+    const lead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Storage lead" });
+    await service.setSessionLead({
+      sessionId: lead.id,
+      lead: createDefaultLeadConfig({ seed: lead.id }),
+    });
+
+    const result = await service.generateLeadAvatar({
+      sessionId: lead.id,
+      prompt: "stormy cloud",
+      color: "#8b5cf6",
+      material: "fluffy",
+    });
+    expect(result?.lead?.avatar.generating).toBeFalsy();
+    expect(result?.lead?.avatar.color).toBe("#8b5cf6");
+    expect(result?.lead?.avatar.material).toBe("fluffy");
+    expect(result?.lead?.avatar.definition?.version).toBe(1);
+    expect(sessionService.get(lead.id)?.lead?.avatar.generating).toBeFalsy();
+  });
+});

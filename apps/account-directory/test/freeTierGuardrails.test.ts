@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CLOUD_FREE_MODELS_TERMS_VERSION } from "../src/cloud/contract";
+import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../src/cloud/contract";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { repeatOfCountedMessage } from "../src/cloud/adPrice";
 import { refreshCostEstimate, runDailyCostReport } from "../src/cloud/costReport";
@@ -50,9 +50,10 @@ describe("free computers", () => {
     }
     const run = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock);
     const emails = () => providerCalls(harness, /POST https:\/\/api\.resend\.com/).map((call) => ({ subject: String(call.body?.subject), text: String(call.body?.text) }));
-    const wokenByTimer = async (whileAwake?: () => Promise<void>) => {
+    const wokenByTimer = async (whileAwake?: () => Promise<void>, seenAfter = 0) => {
       harness.exec("insert or replace into cloud_wakes (user_id, instance_id, wake_url, wake_at, updated_at) values (?, ?, 'https://box.agent37.app', ?, ?)", OWNER, INSTANCE, clock, clock);
       await runCloudWakes(harness.env as never, { now: clock, checkLinuxWake: linuxTimedWakeCheck(harness.env), fetchImpl: async () => new Response("ok") });
+      clock += seenAfter;
       // The tick sees it running, and asleep again ten minutes later.
       for (const status of ["running", "sleeping"]) {
         const [row] = harness.rows("select * from cloud_computers where instance_id = ?", INSTANCE) as unknown as ComputerRow[];
@@ -88,6 +89,17 @@ describe("free computers", () => {
     harness.exec("update cloud_computers set ade_features = 'chat_queue' where instance_id = ?", INSTANCE);
     expect(await warned()).toBe(0);
     harness.exec("update cloud_computers set ade_features = 'chat_queue,person_use' where instance_id = ?", INSTANCE);
+    // A Mac may wait an hour for its turn before it boots, and the row can still say awake when the timer finds the
+    // computer asleep and boots it out of a failed update: both wakes are the timer's own.
+    const kept = () => harness.rows("select idle_since from cloud_timer_idle").map((row) => row.idle_since);
+    const [idleSince] = kept();
+    await wokenByTimer(undefined, 70 * MINUTE);
+    expect(kept()).toEqual([idleSince]);
+    harness.exec("delete from cloud_timer_idle");
+    harness.exec("update cloud_computers set status = 'running', awake_since = ?, update_state = 'failed' where instance_id = ?", clock, INSTANCE);
+    await wokenByTimer();
+    expect(kept()).toHaveLength(1);
+    harness.exec("update cloud_computers set update_state = null where instance_id = ?", INSTANCE);
     // Its own disk grow leaves the clock, at rest (it wakes for it) or awake by a timer; a person's resize starts it over.
     const resize = async (origin: string, disk: number) => {
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { disk, computerIdle: true, origin })).status).toBe(200);
@@ -300,6 +312,20 @@ describe("DAEX Free Models on DAEX's own key", () => {
 
   it("DAEX's own money spent with no card asked for slows the account at 50 cents and pauses it at a dollar, long before the calls would; a card request covers the half hour after it", async () => {
     setting("free_models_fallback_account_daily_usd", "10");
+    // Two calls at once, and the first to start is the last to answer: both are this stretch's money.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    ownKeyAnswer = async () => { await held; return answer(0.2)(); };
+    const slow = chat(SOL);
+    await vi.waitFor(() => expect(ownKeyCalls).toBe(1));
+    clock += 1_000;
+    ownKeyAnswer = answer(0.1);
+    await (await chat(SOL)).text();
+    release();
+    await (await slow).text();
+    await vi.waitFor(() => expect(harness.rows("select * from cloud_free_model_holds")).toEqual([]));
+    expect(harness.row("select own_key_micros from cloud_free_model_meters where user_id = ?", OWNER).own_key_micros).toBe(300_000);
+    harness.exec("delete from cloud_free_model_meters");
     ownKeyAnswer = answer(0.3);
     const statuses: Array<[number, string | null]> = [];
     for (let call = 0; call < 6; call += 1) {
@@ -342,7 +368,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
 
   it("ten turns in a row with no ad to serve stop only the models DAEX pays for, until a real ad; one ad in between starts the count over", async () => {
     let turn = 0;
-    const askAd = (turnId: string, phase: Row = { phase: "send" }) => fromPerson("POST", "/cloud/sponsored/ad", { instanceId: null, chatId: "chat-1", turnId, ...phase, device: DEVICE, messages: [{ role: "user", content: "hi" }] });
+    const askAd = (turnId: string, phase: Row = { phase: "send" }) => fromPerson("POST", "/cloud/sponsored/ad", { instanceId: null, chatId: "chat-1", turnId, ...phase, device: DEVICE, messages: [{ role: "user", content: "hi" }] }, undefined, { [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION });
     const sendTurn = async () => {
       turn += 1;
       clock += 60_000;
@@ -387,6 +413,18 @@ describe("DAEX Free Models on DAEX's own key", () => {
     answerLate();
     await first;
     expect(streak()).toBe(1);
+    // An agent that works on for hours asks between, with a timed card: each with no ad is one more in a row.
+    Object.assign(harness.env, { PRICING_V3: "all", GRAVITY_CARDS: "all" });
+    for (const key of ["pricing_v3", "gravity_timed_cards"]) setting(key, "all");
+    const timedAd = async () => {
+      clock += 20 * MINUTE;
+      harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
+      return (await (await askAd("msg-long", { phase: "timed", format: "above_prompt" })).json()) as { ad: Row | null; reason?: string };
+    };
+    await askAd("msg-long");
+    expect([(await timedAd()).reason, (await timedAd()).reason, streak()]).toEqual(["no_fill", "no_fill", 4]);
+    ads = "fill";
+    expect([(await timedAd()).ad != null, streak()]).toEqual([true, 0]);
   });
 
   it("an account with neither GitHub nor a card stops at 50 cents a day on DAEX's own key; DeepSeek and GLM go on, and GitHub opens the whole day", async () => {
@@ -448,5 +486,8 @@ describe("DAEX Free Models on DAEX's own key", () => {
     await (await running).text();
     await vi.waitFor(() => expect(harness.rows("select * from cloud_free_model_holds")).toEqual([]));
     expect(harness.rows("select user_id, micros from cloud_free_model_spend order by user_id")).toEqual([{ user_id: "*", micros: 250_000 }, { user_id: gone, micros: 250_000 }]);
+    // Deleting the account doesn't hide that money from the spending backstop, which keeps the total and no account.
+    expect(harness.rows("select kind, micros from cloud_unverified_spend_buckets")).toEqual([{ kind: "free_models", micros: 250_000 }]);
+    expect(harness.rows("select * from cloud_unverified_account_spend")).toEqual([]);
   });
 });

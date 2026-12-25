@@ -11,7 +11,11 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { SESSIONS_INVALIDATED_SESSION_ID } from "../../../shared/types/sessions";
-import type { WorkBoardMoveTarget } from "../../../shared/types/chat";
+import type {
+  GenerateLeadAvatarArgs,
+  SetSessionLeadArgs,
+  WorkBoardMoveTarget,
+} from "../../../shared/types/chat";
 import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
 import type {
   SyncTerminalHistoryResponsePayload,
@@ -557,6 +561,34 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         {},
         { fallback: [], idempotent: true },
       );
+    },
+    setLead: async (
+      args: SetSessionLeadArgs,
+      pin?: RuntimePinArg,
+    ): Promise<TerminalSessionSummary | null> => {
+      assertWebRuntimePinRoutable("sessions.setLead", pin, infra);
+      const result = await commands.call<TerminalSessionSummary | null>(
+        "work.setLead",
+        args,
+        mutation,
+      );
+      invalidateSessionLists();
+      notifySessionsChanged([args.sessionId]);
+      return result ?? null;
+    },
+    generateLeadAvatar: async (
+      args: GenerateLeadAvatarArgs,
+      pin?: RuntimePinArg,
+    ): Promise<TerminalSessionSummary | null> => {
+      assertWebRuntimePinRoutable("sessions.generateLeadAvatar", pin, infra);
+      const result = await commands.call<TerminalSessionSummary | null>(
+        "work.generateLeadAvatar",
+        args,
+        mutation,
+      );
+      invalidateSessionLists();
+      notifySessionsChanged([args.sessionId]);
+      return result ?? null;
     },
     /**
      * Work-board drag. No optimistic patch: a move writes several lifecycle

@@ -123,6 +123,11 @@ export type RemoteCallerClaim = {
    */
   permissionLevel?: string | null;
   /**
+   * How the calling chat wants its children's reports (`leadReportModeOf`):
+   * this machine can't read whether it is a DAEX Lead. Absent from older callers.
+   */
+  childReportMode?: string | null;
+  /**
    * The calling chat's current turn. The target keeps the latest one per
    * calling chat, so an end-of-turn release that arrives after the chat's next
    * turn already called there lets go of nothing. Absent from older callers.

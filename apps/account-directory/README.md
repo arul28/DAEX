@@ -1381,9 +1381,10 @@ owner email when it stops a call; until its real cost is in, a call counts at
 what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
 (default $20) the owner gets one email and nothing stops. It is part of the
 month's cost estimate, and the daily report has its own line. An account with
-neither GitHub nor a card may use $0.50 a day of it, and ten turns in a row
-with no ad to show pause these calls for the account until one comes
-(migration `0156`). Before a rollback to a Worker from before 0156, set
+neither GitHub nor a card may use $0.50 a day of it (a call goes only when a
+usual answer still fits, so one very long answer can end past it), and ten ad
+requests in a row with no ad to show, a long turn's timed ones too, pause these
+calls for the account until one comes (migration `0156`). Before a rollback to a Worker from before 0156, set
 `free_models_fallback` to `off`, and check that Terra and Sol answer nobody:
 that Worker has no cap for every account together. Its minute cron also settles
 a stopped answer whose cost it can't read at a guess, which gives that call's

@@ -13,6 +13,7 @@
  *  - `blocked`: Free plan refused on this computer (another account used it).
  *  - `idle`: Free plan, one lane unused 2 days (deleted in 1 day, ignored files listed) and one whose computer the idle cleanup removed,
  *    with its saved work; Settings › ADE Cloud also lists saved work from a deleted project's lane.
+ *    `&mockScoutIdle=1` adds a scout's own computer to the ones deleted soon.
  *  - `idlepaid`: Plus, one lane unused 7 days (deleted in 3 days, no ignored-files summary yet).
  *  - `idleheld`: Free plan, one lane ADE didn't delete because it couldn't save its work (over 50 MB).
  *    `&mockCloudHeld=<kind>` stores the reason of that kind instead (`CloudIdleHeldKind`), or `old`:
@@ -318,7 +319,7 @@ type Fixture = {
   lanes: LaneSpec[];
   without: Array<{ name: string; reason: "freed" | "inactive" | "idle_cleanup" | "plan_limit" }>;
   /** The idle cleanup's warnings, by lane id in `lanes` (`ignored: null` before the computer reported them). */
-  idle?: Array<{ id: string; inMs: number; days: number; ignored: CloudIgnoredFiles | null; held?: string }>;
+  idle?: Array<{ id: string; inMs: number; days: number; ignored: CloudIgnoredFiles | null; held?: string; scout?: string }>;
   extraHours?: boolean;
   earnedMilli?: number;
   blocked?: boolean;
@@ -524,7 +525,7 @@ function fixture(scenario: Scenario): Fixture {
           days: 3,
           ignored: { checkedAt: Date.now() - 2 * DAY, paths: [".env", ".env.local", "prisma/dev.db"], more: 2, rebuildable: 3 },
           ...(scenario === "idleheld" ? { held: heldReasonPreview(param("mockCloudHeld")) } : {}),
-        }],
+        }, ...(param("mockScoutIdle") === "1" ? [{ id: "s8c0u7t6", inMs: 5 * HOUR, days: 3, ignored: null, scout: "Nova" }] : [])],
       };
     case "idlepaid":
       return {
@@ -661,7 +662,8 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
       const box = machines.find((candidate) => candidate.instanceId === entry.id);
       return {
         instanceId: entry.id,
-        name: box?.name ?? null,
+        name: entry.scout ? `${entry.scout} · ${BRAND.NAME} Scouts` : box?.name ?? null,
+        ...(entry.scout ? { scout: { name: entry.scout } } : {}),
         deletesAt: entry.held ? now + DAY - 2 * HOUR : now + entry.inMs,
         laneName: box?.lane?.laneName ?? null,
         branch: box?.lane ? `ade/${box.lane.laneName}` : null,

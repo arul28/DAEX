@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
 import type { SessionWorkGroup } from "../../shared/workGroups";
-import { useAppStore } from "./appStore";
+import { withSessionWorkGroups } from "../lib/sessionListCache";
+import {
+  createProjectAppStore,
+  registerProjectSurfaceStore,
+  releaseProjectAppStore,
+  retainProjectAppStoreState,
+  useAppStore,
+} from "./appStore";
 import {
   patchCrossMachineSessionsWorkGroup,
   reconcileCrossMachineOptimisticSessions,
@@ -11,6 +18,7 @@ import {
   applyHeldWorkGroup,
   createWorkGroupWriter,
   holdWorkGroups,
+  keepWorkGroups,
   WORK_GROUP_WRITE_MAX_MS,
   workGroupWriteOrigin,
   type HeldWorkGroup,
@@ -42,6 +50,9 @@ const chat = (id: string, workGroup: SessionWorkGroup | null) => ({
 const keptLists = new Map<string, SessionWorkGroup | null>();
 const keptOf = (project: OpenProjectBinding, sessionId: string) => keptLists.get(`${project.key} ${sessionId}`);
 
+/** Closes the Work pages a test opened. */
+const openPages: Array<() => void> = [];
+
 /**
  * A Work tab on the studio, with one chat of its own and one on the laptop.
  * The studio is offline: only the tab's binding still names it.
@@ -64,6 +75,7 @@ function openTab(on: OpenProjectBinding = studio) {
     },
     showForeignRows: patchCrossMachineSessionsWorkGroup,
   });
+  openPages.push(writer.attach());
   const move = (next: SessionWorkGroup | null, send: WorkGroupSend) => writer.write(
     origin,
     [
@@ -106,6 +118,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const close of openPages.splice(0)) close();
   resetCrossMachineLaneSyncForTest();
   useAppStore.setState({ projectBinding: null });
   vi.useRealTimers();
@@ -189,6 +202,67 @@ describe("createWorkGroupWriter", () => {
     kept.push(keptOf(studio, "own"));
     expect(kept).toEqual([group("second"), group("second"), group("second")]);
     expect(keptOf(laptop, "own")).toBeUndefined();
+  });
+
+  it("shows a newer change from another tab in the chat's own tab, and keeps it when that tab leaves memory", async () => {
+    const rows = { [studio.key]: [chat("own", group("start"))] };
+    useAppStore.setState({ sessionsCacheByProject: rows });
+    /** A Work page with its project's own store, where it mirrors the rows on screen. */
+    const openPage = (on: OpenProjectBinding) => {
+      const store = createProjectAppStore({ rootPath: on.rootPath, displayName: "repo", baseRef: "main" }, on);
+      registerProjectSurfaceStore(on.key, store);
+      const origin = workGroupWriteOrigin({ project: null, projectBinding: on });
+      const writer = createWorkGroupWriter({
+        tab: () => origin,
+        keepTabRows: (changes, owner) => keepWorkGroups(store, changes, owner),
+        showTabRows: (changes) => store.setState((prev) => ({
+          sessionsCacheByProject: {
+            ...prev.sessionsCacheByProject,
+            [on.key]: withSessionWorkGroups(prev.sessionsCacheByProject[on.key] ?? [], changes),
+          },
+        })),
+        showForeignRows: patchCrossMachineSessionsWorkGroup,
+      });
+      openPages.push(writer.attach());
+      const move = (next: SessionWorkGroup, send: WorkGroupSend) =>
+        writer.write(origin, [{ sessionId: "own", binding: studio, current: group("start"), next }], send);
+      return { store, move };
+    };
+    const own = openPage(studio);
+    const other = openPage(laptop);
+    own.store.setState({ sessionsCacheByProject: rows });
+    const shown = () => own.store.getState().sessionsCacheByProject[studio.key]?.[0]?.workGroup;
+
+    const slow = { first: deferred(), second: deferred() };
+    const first = own.move(group("first"), () => slow.first.promise);
+    const second = other.move(group("second"), async ({ landed }) => {
+      await slow.second.promise;
+      landed.set("own", group("second"));
+    });
+    expect(shown()).toEqual(group("second"));
+    // The overtaken change fails, which says nothing about the newer one.
+    slow.first.resolve();
+    await first;
+    expect(shown()).toEqual(group("second"));
+    slow.second.resolve();
+    await second;
+    expect(shown()).toEqual(group("second"));
+
+    retainProjectAppStoreState(own.store, studio);
+    releaseProjectAppStore(own.store, studio);
+    releaseProjectAppStore(other.store, laptop);
+    expect(useAppStore.getState().sessionsCacheByProject[studio.key]?.[0]?.workGroup).toEqual(group("second"));
+  });
+
+  it("shows a change on its way in a page that opens meanwhile, over what its first read says", async () => {
+    const slow = deferred();
+    const moved = openTab().move(group("next"), async () => { await slow.promise; throw new Error("offline"); });
+    const { tab } = openTab();
+    const reads = () => applyHeldWorkGroup(tab.held, chat("own", group("start")), Date.now()).workGroup;
+    expect([tab.group, reads()]).toEqual([group("next"), group("next")]);
+    slow.resolve();
+    await moved.catch(() => undefined);
+    expect([tab.group, reads()]).toEqual([group("start"), group("start")]);
   });
 
   it("undoes a change whose sending throws, and does not block the next one", async () => {

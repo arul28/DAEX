@@ -66,7 +66,13 @@ export function classifyFreeModelFailure(
   const detail = event.detail ?? "";
   const lower = `${event.message} ${detail}`.toLowerCase();
 
-  if (detail === OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL || lower.includes("free allowance") || lower.includes("used up")) {
+  if (
+    detail === OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL
+    || lower.includes("free allowance")
+    || lower.includes("used up")
+    // Everyone's day on one DAEX Free Model, when only the server's sentence came through, without its code.
+    || lower.includes("all of today's free use")
+  ) {
     return {
       kind: "allowance",
       headline: resolvedName

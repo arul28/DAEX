@@ -329,7 +329,8 @@ struct ChatThreadTimelineFold {
     transcript: [WorkChatEnvelope],
     artifacts: [ComputerUseArtifactSummary],
     localEchoMessages: [WorkLocalEchoMessage],
-    usageLimitTurnId: String?
+    usageLimitTurnId: String?,
+    isLead: Bool = false
   ) -> WorkChatTimelineSnapshot {
     let count = transcript.count
     var resume = checkpoint
@@ -356,7 +357,8 @@ struct ChatThreadTimelineFold {
         fallbackEntries: [],
         artifacts: artifacts,
         localEchoMessages: localEchoMessages,
-        usageLimitTurnId: usageLimitTurnId
+        usageLimitTurnId: usageLimitTurnId,
+        isLead: isLead
       )
     }
 
@@ -551,7 +553,8 @@ struct ChatThreadTimelineFold {
       adeCards: buildWorkAdeCards(from: sparse),
       turnEndMarkers: turnEnds.markers(sourceCountsByTurn: sourceList.countsByTurn),
       artifacts: artifacts,
-      localEchoMessages: localEchoMessages
+      localEchoMessages: localEchoMessages,
+      leadInternalTurnIds: isLead ? workLeadInternalTurnIds(transcript) : nil
     )
 
     return makeWorkChatTimelineSnapshot(
@@ -559,7 +562,8 @@ struct ChatThreadTimelineFold {
         fallbackEntries: [],
         artifacts: artifacts,
         localEchoMessages: localEchoMessages,
-        usageLimitTurnId: usageLimitTurnId
+        usageLimitTurnId: usageLimitTurnId,
+        isLead: isLead
       ),
       pendingInputQueue: pendingInputQueue,
       pendingSteers: pendingSteers,
@@ -573,7 +577,8 @@ struct ChatThreadTimelineFold {
       latestTranscriptTimestamp: latestTimestamp,
       sourceList: sourceList,
       taskList: taskList,
-      timeline: timeline
+      timeline: timeline,
+      isLead: isLead
     )
   }
 

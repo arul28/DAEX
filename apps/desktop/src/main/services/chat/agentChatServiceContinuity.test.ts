@@ -251,7 +251,12 @@ describe("DAEX Cloud computers a chat borrowed", () => {
     const moved = await create();
     moveAway(moved, "continued");
     await service.deleteSession({ sessionId: moved });
-    expect(ended).toEqual([{ sessionId: normal, ended: "deleted" }]);
+    // A Lead deleted without its threads still gives back its own; a chat a scout takes over hands it on.
+    const lead = await create();
+    await service.deleteSession({ sessionId: lead, keepSubagents: true });
+    const adopted = await create();
+    await service.deleteSession({ sessionId: adopted, keepSubagents: true, keepCloudRunners: true });
+    expect(ended).toEqual([normal, lead].map((sessionId) => ({ sessionId, ended: "deleted" })));
 
     const parent = await create();
     const side = await create();

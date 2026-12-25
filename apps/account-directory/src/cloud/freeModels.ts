@@ -74,6 +74,7 @@ import {
   BUSY_MESSAGE,
   CONNECT_GITHUB_ALL_MODELS_MESSAGE,
   DAY_USED_MESSAGE,
+  FLEET_DAY_USED_ALL_MODELS_MESSAGE,
   FLEET_DAY_USED_MESSAGE,
   GRAVITY_DAY_USED_MESSAGE,
   NETWORK_LIMIT_MESSAGE,
@@ -124,8 +125,8 @@ import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportClo
  *   (`free_models_no_cards`) until its next card request;
  * - the account's minute;
  * - for a call that only DAEX's own key can take: ads (`noAdsHere`: Gravity had
- *   none for this account ten turns in a row, `free_models_no_ads` until a real
- *   one), and the network's limits for accounts with neither GitHub nor a card
+ *   none for ten of this account's card requests in a row, `free_models_no_ads`
+ *   until a real one), and the network's limits for accounts with neither GitHub nor a card
  *   (`unverifiedLimit`, `free_models_connect_github`). Gravity's models go on;
  * - the account's daily bar (`freeModelsBar.ts`), one for every model: a
  *   refusal once it is used up. DAEX's own key has two smaller limits: an
@@ -553,7 +554,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   // A call that never uses Gravity: a model only DAEX's own key runs, or a viewer outside Gravity's countries.
   const fallbackOnly = !gravityModel || fallbackOnlyCountry;
-  // DAEX pays for it, and no ad has shown up for this account in ten turns: it waits for a real one.
+  // DAEX pays for it, and no ad has come for ten of this account's card requests in a row: it waits for a real one.
   if (fallbackOnly && noAdsHere(meter)) {
     // The turn's own ad request may be the one that ends it: the call comes again in a moment.
     if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
@@ -583,7 +584,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const noRoom = ({ limit, spent }: HoldRefusal): Response => {
     if (limit === "fleet") {
       return spent
-        ? refuse("free_models_limit", FLEET_DAY_USED_MESSAGE, undefined, { scope: "fleet_daily" })
+        ? refuse("free_models_limit", fallbackOnlyCountry ? FLEET_DAY_USED_ALL_MODELS_MESSAGE : FLEET_DAY_USED_MESSAGE, undefined, { scope: "fleet_daily" })
         : untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429, { scope: "fleet_daily" }), now);
     }
     if (!spent) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);

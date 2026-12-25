@@ -352,16 +352,18 @@ struct ArchiveEverywhereSections: View {
     let isLane = entry.item.kind == "lane"
     let archived = store.entries.filter { $0.machine.id == entry.machine.id && $0.item.kind != "lane" }.map(\.item)
     var chats = isLane ? Set(archived.filter { $0.laneId == entry.item.id }.map(\.id)) : [entry.item.id]
-    // Subagents of subagents go too.
+    // Subagents of subagents go too; a lane's delete leaves those in another lane.
     var grew = true
     while grew {
-      let below = archived.filter { $0.parentChatId.map(chats.contains) == true && !chats.contains($0.id) }.map(\.id)
+      let below = archived.filter { $0.parentChatId.map(chats.contains) == true && !chats.contains($0.id)
+        && (!isLane || $0.laneId == nil || $0.laneId == entry.item.id) }.map(\.id)
       chats.formUnion(below)
       grew = !below.isEmpty
     }
     let live = isLane ? syncService.cloudBorrowedInstances(forLaneId: entry.item.id) : []
     let seen = Set(live.map(\.id))
-    return live + syncService.cloudBorrowedInstances(deletingChats: chats).filter { !seen.contains($0.id) }
+    return live + syncService.cloudBorrowedInstances(deletingChats: chats, inLanes: isLane ? [entry.item.id] : nil)
+      .filter { !seen.contains($0.id) }
   }
 
   private func row(_ entry: ArchiveEntry) -> some View {

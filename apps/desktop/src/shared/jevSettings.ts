@@ -19,6 +19,7 @@ export const JEV_FEATURE_GROUP: Record<JevFeature, JevSettingsGroup> = {
   model_hint: "modelHint",
   palette: "palette",
   lane_emoji: "laneEmoji",
+  lead_avatar: "laneEmoji",
 };
 
 /** The `ai.chat` switch of each group; the model hint's is `modelHintMode`. */

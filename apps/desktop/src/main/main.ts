@@ -196,7 +196,7 @@ import {
 } from "./services/analytics/agentTurnProductAnalytics";
 import { createFirstAgentRunReporter } from "./services/account/firstAgentRunReport";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
-import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
+import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureLeadModeAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
 import { startMetricsSampler } from "./services/perf/metricsSampler";
 import { registerPerfIpcHandlers } from "./services/perf/perfIpc";
@@ -7507,6 +7507,12 @@ app.whenReady().then(async () => {
         analytics: productAnalyticsService,
         surface: "api",
         action: action === "set" ? "fallback_chain_set" : "fallback_chain_moved",
+        outcome,
+        provider,
+      }),
+      onLeadModeSet: ({ provider, outcome }) => captureLeadModeAnalytics({
+        analytics: productAnalyticsService,
+        surface: "api",
         outcome,
         provider,
       }),

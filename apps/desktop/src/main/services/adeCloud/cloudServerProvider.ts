@@ -123,6 +123,9 @@ export type CloudDeleteContext = {
 
 const BAD_RESPONSE = `${BRAND.CLOUD_NAME} answered with something ${BRAND.NAME} could not read.`;
 
+/** An answer with when its own HTTP request went out, the same for everyone who shared it. */
+type CloudReply = { body: unknown; startedAt: number; readSeq: number };
+
 function instancePath(id: string, action?: string): string {
   const base = `${INSTANCES}/${encodeURIComponent(id)}`;
   return action ? `${base}/${action}` : base;
@@ -189,7 +192,8 @@ function statusOf(body: unknown, fallback: string): string {
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
   const coalescer = new InFlightGetCoalescer();
-  let instancesCache: { instances: CloudInstance[]; fetchedAt: number; writeEpoch: number } | null = null;
+  let instancesCache: { instances: CloudInstance[]; fetchedAt: number; readSeq: number; writeEpoch: number } | null = null;
+  let lastReadSeq = 0;
   const combinedWriteEpoch = (): number => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
   const invalidateWriteCaches = (clearEtag = false): void => {
     instancesCache = null;
@@ -216,20 +220,21 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     return token;
   }
 
-  async function request(
-    method: string,
-    path: string,
-    init: {
-      body?: unknown;
-      timeoutMs?: number;
-      signal?: AbortSignal;
-      conditional?: boolean;
-      coalesce?: boolean;
-      /** Aborts when the caller stops counting on a shared read: nobody joins it after that. */
-      overdue?: AbortSignal;
-      validate?: (body: unknown) => boolean;
-    } = {},
-  ): Promise<unknown> {
+  type RequestInitOptions = {
+    body?: unknown;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    conditional?: boolean;
+    coalesce?: boolean;
+    /** Aborts when the caller stops counting on a shared read: nobody joins it after that. */
+    overdue?: AbortSignal;
+    validate?: (body: unknown) => boolean;
+  };
+
+  const request = async (method: string, path: string, init?: RequestInitOptions): Promise<unknown> =>
+    (await send(method, path, init)).body;
+
+  async function send(method: string, path: string, init: RequestInitOptions = {}): Promise<CloudReply> {
     if (method !== "GET") {
       invalidateWriteCaches();
     }
@@ -245,7 +250,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
       ? etagCache.lookup(conditionalSubject, url)
       : null;
-    const execute = async (): Promise<unknown> => {
+    const execute = async (): Promise<CloudReply> => {
       // Cached after the first read: one OS probe per process. Not on the access
       // check, which every signed-in account polls: the id goes only to an
       // account ADE Cloud lets in.
@@ -261,6 +266,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // The timer covers the body too: a server that sends headers and then
       // stalls would otherwise hang the read with no timeout at all.
       const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? REQUEST_TIMEOUT_MS);
+      const sent = { startedAt: Date.now(), readSeq: ++lastReadSeq };
       let response: Response;
       let body: unknown;
       try {
@@ -293,7 +299,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         // account's data, while never discarding a committed POST/DELETE reply.
         if (method === "GET") assertSameAccount();
         if (response.status === 304 && conditionalLookup && etagCache) {
-          return etagCache.touch(conditionalLookup);
+          return { ...sent, body: etagCache.touch(conditionalLookup) };
         }
         body = response.status === 204
           ? null
@@ -334,7 +340,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === combinedWriteEpoch() && (!init.validate || init.validate(body))) {
         etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
       }
-      return body;
+      return { ...sent, body };
     };
     const coalesceKey = method === "GET" && init.coalesce && !init.signal
       ? `${deps.account}\0${url}`
@@ -397,23 +403,24 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       ) {
         return cloneConditionalCacheValue(instancesCache.instances);
       }
-      const askedAt = Date.now();
-      const data = record(await request("GET", INSTANCES, {
+      const { body, startedAt, readSeq } = await send("GET", INSTANCES, {
         conditional: true,
         coalesce: true,
         overdue: options?.overdue,
         validate: (candidate) => Array.isArray(record(candidate)?.data),
-      }))?.data;
+      });
+      const data = record(body)?.data;
       // An unreadable reply is a failed read, never "no computers": a caller
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);
       const instances = data.map(readInstance);
       // A slow read can answer after a later one: its older list never replaces the newer.
-      const newerKept = instancesCache?.writeEpoch === readWriteEpoch && instancesCache.fetchedAt > askedAt;
+      const newerKept = instancesCache?.writeEpoch === readWriteEpoch && instancesCache.readSeq > readSeq;
       if (combinedWriteEpoch() === readWriteEpoch && !newerKept) {
         instancesCache = {
           instances: cloneConditionalCacheValue(instances),
-          fetchedAt: askedAt,
+          fetchedAt: startedAt,
+          readSeq,
           writeEpoch: readWriteEpoch,
         };
       }

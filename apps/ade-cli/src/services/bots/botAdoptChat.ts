@@ -21,22 +21,28 @@
  *   over the DAEX Cloud computers the plain chat borrowed). A failed
  *   registry write deletes the scout's rows already written and takes the new
  *   chat away again; a failed hosting keeps the plain chat.
- * - What stays behind: the chats the plain chat started stay plain chats where
- *   they are, and its proof stays with it in Recently deleted. The scout's
+ * - What stays behind: the chats a plain chat started stay plain chats where
+ *   they are (a project Lead's report to the scout from now on, those on other
+ *   machines and DAEX Cloud included), and its proof stays with it in Recently deleted. The scout's
  *   Activity starts with what it does from now on.
  */
 import { randomUUID } from "node:crypto";
 import os from "node:os";
+import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { cloudRunnerReleaser } from "../../../../desktop/src/main/services/adeCloud/cloudRunnerRelease";
+import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { botBrainRefusal } from "../../../../desktop/src/shared/botBrain";
 import { defaultBotLookFor, newBotId, normalizeBotLook, normalizeBotName } from "../../../../desktop/src/shared/botRegistry";
 import {
   BOTS_MAX_PER_ACCOUNT,
   type BotId,
   type BotLook,
+  type BotProjectNote,
   type BotRegistryWrite,
 } from "../../../../desktop/src/shared/types/bots";
+import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
+import { rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import type { AdeRuntime } from "../../bootstrap";
 import type { BotRegistryStore } from "./botRegistryStore";
 
@@ -64,6 +70,8 @@ export type BotAdoptDeps = {
     laneId(runtime: AdeRuntime): Promise<string>;
     hostScout(botId: BotId): Promise<{ runtime: AdeRuntime }>;
   } | null;
+  /** The chat's children on other machines and DAEX Cloud, from now on the scout's (`rebindRemoteChildrenParent`). */
+  rebindRemoteChildren?: (fromSessionId: string, toSessionId: string) => number;
   logger: { info(event: string, meta?: Record<string, unknown>): void; warn(event: string, meta?: Record<string, unknown>): void };
   now?: () => Date;
 };
@@ -101,10 +109,13 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
   const located = await deps.locateChat(args.sessionId);
   if (!located) refuse("That chat isn't on this computer.", "chat_not_found");
   if (located!.scope.kind === "bots") refuse(`That chat is already a ${BRAND.BOT_NOUN}'s.`, "already_bot");
-  if (located!.scope.kind === "project") {
-    refuse(`Only a chat outside a project can become a ${BRAND.BOT_NOUN}. This one belongs to a project.`, "project_chat");
+  const sourceRuntime = located!.runtime ?? null;
+  const sourceSessionRow = sourceRuntime?.sessionService?.get?.(args.sessionId) ?? null;
+  const isProjectLead = located!.scope.kind === "project" && Boolean(sourceSessionRow?.lead);
+  if (located!.scope.kind === "project" && !isProjectLead) {
+    refuse(`Only a chat outside a project (or a ${BRAND.NAME} Lead) can become a ${BRAND.BOT_NOUN}. This one belongs to a project.`, "project_chat");
   }
-  const source = located!.runtime?.agentChatService ?? null;
+  const source = sourceRuntime?.agentChatService ?? null;
   if (!source) refuse("That chat isn't on this computer.", "chat_not_found");
   const summary = await source!.getSessionSummary(args.sessionId);
   if (!summary) refuse("That chat isn't on this computer.", "chat_not_found");
@@ -156,7 +167,27 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     identity: { identityKey: "cto", botId },
   });
 
-  // 3. The registry rows: the scout, no project, home = this computer.
+  // 3. The registry rows: the scout, project note (when graduating a project Lead), home = this computer.
+  let projectNote: BotProjectNote = null;
+  if (isProjectLead && sourceRuntime) {
+    let origin: string | null = null;
+    try {
+      origin = readGitOriginUrl(sourceRuntime.projectRoot);
+    } catch (error) {
+      // The note then names this computer's folder instead of the repository.
+      deps.logger.warn("bots.adopt_origin_unread", { botId, sessionId: args.sessionId, error: errorText(error) });
+    }
+    const repoScope = accountRepoScopeKey(origin);
+    const projectName = sourceRuntime.project?.displayName?.trim()
+      || path.basename(sourceRuntime.projectRoot)
+      || "Project";
+    projectNote = {
+      origin,
+      name: projectName,
+      localDeviceId: origin ? null : deviceId!,
+      ...(repoScope ? { addresses: [repoScope] } : {}),
+    };
+  }
   const at = (deps.now?.() ?? new Date()).toISOString();
   const machineName = (await Promise.resolve(deps.localMachineName?.()).catch(() => null))?.trim()
     || os.hostname().trim()
@@ -171,7 +202,7 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
       botId,
       value: { v: 1, id: botId, kind: "bot", name: args.name, look, createdAt: at, createdBy: { kind: "person" } },
     } as BotRegistryWrite,
-    { part: "project", botId, value: null } as BotRegistryWrite,
+    { part: "project", botId, value: projectNote } as BotRegistryWrite,
     {
       part: "home",
       botId,
@@ -195,14 +226,78 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     throw error;
   }
 
-  // 4. Hosted on that chat, then the plain chat goes to Recently deleted.
+  // 4. Hosted on that chat, re-parent live managed children of a graduated Lead
+  //    BEFORE deleting the old session so they report to the new Scout instead
+  //    of relinking to the project CTO, then send the old chat to Recently deleted.
   try {
     await scope!.hostScout(botId);
     const hostedOn = (await target!.listBotSessions(botId))[0]?.sessionId ?? null;
     if (hostedOn !== newSessionId) throw new Error(`the ${BRAND.BOT_NOUN} is hosted on ${hostedOn ?? "no chat"}`);
     // The cloud computers it borrowed go on with the scout's chat; one that couldn't be handed over is kept too.
     await cloudRunnerReleaser()?.chatMoved(args.sessionId, newSessionId);
-    await source!.deleteSession({ sessionId: args.sessionId, keepSubagents: true });
+    if (isProjectLead && typeof source!.listSessions === "function" && typeof source!.setParent === "function") {
+      try {
+        const allChats = await source!.listSessions(undefined, { includeArchived: false, uncapped: true });
+        const childrenToReparent = allChats.filter((child) => (
+          child.sessionId !== args.sessionId
+          && child.orchestrationParentSessionId?.trim() === args.sessionId
+          && !child.archivedAt
+          // No kind: it never reported to the Lead, so it is not made to report to the scout.
+          && Boolean(child.spawnKind)
+        ));
+        if (childrenToReparent.length > 0) {
+          // Record the new Scout's bots scope and permission ceiling before
+          // re-parenting project children so the project scope keeps treating
+          // the Scout as a reachable external parent instead of orphaning them.
+          const permissionLevel = target!.permissionLevelOf?.(newSessionId)
+            ?? source!.permissionLevelOf?.(args.sessionId)
+            ?? null;
+          rememberExternalChat(newSessionId, {
+            scope: { kind: "bots" },
+            machineKey: null,
+            machineName: null,
+            permissionLevel,
+          });
+        }
+        for (const child of childrenToReparent) {
+          try {
+            source!.setParent({
+              sessionId: child.sessionId,
+              parentSessionId: newSessionId,
+              spawnKind: child.spawnKind,
+              allowExternalParent: true,
+            });
+          } catch (reparentError) {
+            deps.logger.warn("bots.adopt_child_reparent_failed", {
+              botId,
+              from: args.sessionId,
+              childSessionId: child.sessionId,
+              newSessionId,
+              error: errorText(reparentError),
+            });
+          }
+        }
+      } catch (listError) {
+        deps.logger.warn("bots.adopt_children_list_failed", {
+          botId,
+          from: args.sessionId,
+          error: errorText(listError),
+        });
+      }
+    }
+    if (isProjectLead && deps.rebindRemoteChildren) {
+      try {
+        deps.rebindRemoteChildren(args.sessionId, newSessionId);
+      } catch (rebindError) {
+        deps.logger.warn("bots.adopt_remote_children_rebind_failed", {
+          botId,
+          from: args.sessionId,
+          newSessionId,
+          error: errorText(rebindError),
+        });
+      }
+    }
+    await source!.deleteSession({ sessionId: args.sessionId, keepSubagents: true, keepCloudRunners: true });
   } catch (error) {
     // The scout and its chat are made; the plain chat stays so nothing is lost.
     deps.logger.warn("bots.adopt_source_kept", { botId, sessionId: args.sessionId, error: errorText(error) });

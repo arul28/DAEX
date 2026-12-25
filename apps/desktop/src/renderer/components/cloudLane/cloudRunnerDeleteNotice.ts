@@ -1,4 +1,5 @@
 import { cloudRunnerDeleteSentence, type CloudRunnerDeleteSubject } from "../../../shared/cloudRunnerDeleteWords";
+import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { TerminalSessionSummary } from "../../../shared/types";
 import {
   adeCloudLaneComputersNow,
@@ -114,14 +115,42 @@ export function borrowedRunnersWarningForLanes(
   if (!runners.length) return null;
   const lanes = normalizedLaneIdSet(laneIds);
   if (lanes.size === 0) return null;
-  const sessions = allKnownSessions(extraSessions);
+  return cloudRunnerDeleteSentence(cloudRunnersForChats(chatIdsOfLanes(lanes, machineKeys, allKnownSessions(extraSessions)), runners), subject);
+}
+
+/** The chats that go with these lanes, and with all that these cloud computers saved. */
+function chatIdsOfLanes(lanes: ReadonlySet<string>, machineKeys: readonly string[], sessions: readonly SessionLike[]): Set<string> {
   const rootIds: string[] = savedChatIdsForLanes(lanes, machineKeys);
   for (const session of sessions) {
     if (session.laneId && lanes.has(session.laneId)) rootIds.push(session.id);
   }
-  if (rootIds.length === 0) return null;
-  const expanded = expandWithDescendants(rootIds, sessions, lanes);
-  return cloudRunnerDeleteSentence(cloudRunnersForChats(expanded, runners), subject);
+  return expandWithDescendants(rootIds, sessions, lanes);
+}
+
+/**
+ * First-line warning for deleting a Lead. What it borrowed itself goes; what
+ * its threads borrowed goes only with the threads (`chatIds`), lanes and cloud
+ * computers (`laneIds`, `machineKeys`) the person chose to delete.
+ */
+export function borrowedRunnersWarningForLead(
+  leadId: string,
+  going: { chatIds: readonly string[]; laneIds: readonly string[]; machineKeys: readonly string[]; /** Its other threads stay. */ keepsThreads: boolean },
+  extraSessions?: Iterable<SessionLike> | null,
+): string | null {
+  const runners = adeCloudRunnersNow();
+  if (!runners.length) return null;
+  const sessions = allKnownSessions(extraSessions);
+  const ofLead = expandWithDescendants(
+    [leadId],
+    going.keepsThreads ? sessions.filter((session) => unwrapParentSessionId(session.orchestrationParentSessionId) !== leadId) : sessions,
+  );
+  const all = new Set([
+    ...ofLead,
+    ...expandWithDescendants(going.chatIds, sessions),
+    ...chatIdsOfLanes(normalizedLaneIdSet(going.laneIds), going.machineKeys, sessions),
+  ]);
+  const borrowed = cloudRunnersForChats(all, runners);
+  return cloudRunnerDeleteSentence(borrowed, borrowed.length === cloudRunnersForChats([leadId], runners).length ? "chat" : "chats");
 }
 
 /**

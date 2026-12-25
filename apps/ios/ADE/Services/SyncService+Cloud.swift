@@ -612,11 +612,16 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let bigDiskGb: Double?
     /// A timer woke it or will, and on the plan that isn't use. An older server leaves it out.
     let timersDontCount: Bool?
+    /// A scout's own computer: what the scout is lives in the account. An older server leaves it out.
+    struct Scout: Decodable, Equatable {
+      let name: String?
+    }
+    let scout: Scout?
     let ignoredFiles: IgnoredFiles?
     let held: Held?
 
     private enum CodingKeys: String, CodingKey {
-      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, ignoredFiles, held
+      case instanceId, name, deletesAt, laneName, branch, idleDays, usualDays, bigDiskGb, timersDontCount, scout, ignoredFiles, held
     }
 
     init(from decoder: Decoder) throws {
@@ -630,6 +635,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       usualDays = c.lenient(Int.self, forKey: .usualDays)
       bigDiskGb = c.lenient(Double.self, forKey: .bigDiskGb)
       timersDontCount = c.lenient(Bool.self, forKey: .timersDontCount)
+      scout = c.lenient(Scout.self, forKey: .scout)
       ignoredFiles = c.lenient(IgnoredFiles.self, forKey: .ignoredFiles)
       held = c.lenient(Held.self, forKey: .held)
     }
@@ -2884,27 +2890,36 @@ extension SyncService {
   /// The live DAEX Cloud computers that go when `chatIds` are deleted: a delete
   /// takes their side chats and subagents too, and what those borrowed.
   /// `lanes`: the lanes that go; a subagent in another lane stays.
-  func cloudBorrowedInstances(deletingChats chatIds: Set<String>, inLanes lanes: Set<String>? = nil) -> [CloudServerInstance] {
+  /// `keepsSubagents`: a Lead whose threads stay takes only its side chat.
+  func cloudBorrowedInstances(
+    deletingChats chatIds: Set<String>,
+    inLanes lanes: Set<String>? = nil,
+    keepsSubagents: Bool = false
+  ) -> [CloudServerInstance] {
     let borrowed = liveBorrowedInstances
     guard !borrowed.isEmpty, !chatIds.isEmpty else { return [] }
-    let family = chatIdsDeletedWith(chatIds, inLanes: lanes)
+    let family = chatIdsDeletedWith(chatIds, inLanes: lanes, keepsSubagents: keepsSubagents)
     return borrowed.filter { $0.runnerChatId.map(family.contains) == true }
   }
 
   /// `chatIds` with every side chat and subagent under them that this phone knows, those in another lane left out when `lanes` go.
-  private func chatIdsDeletedWith(_ chatIds: Set<String>, inLanes lanes: Set<String>?) -> Set<String> {
+  private func chatIdsDeletedWith(_ chatIds: Set<String>, inLanes lanes: Set<String>?, keepsSubagents: Bool) -> Set<String> {
     var children: [String: Set<String>] = [:]
-    func link(_ parent: String?, _ child: String?, lane: String? = nil) {
+    func link(_ parent: String?, _ child: String?) {
       guard let parent = nonEmptyTrimmed(parent), let child = nonEmptyTrimmed(child) else { return }
-      if let lanes, let lane = nonEmptyTrimmed(lane), !lanes.contains(lane) { return }
       children[parent, default: []].insert(child)
     }
+    func linkSubagent(_ parent: String?, _ child: String?, lane: String?) {
+      if keepsSubagents { return }
+      if let lanes, let lane = nonEmptyTrimmed(lane), !lanes.contains(lane) { return }
+      link(parent, child)
+    }
     func linkRow(_ chat: RemoteRosterChat) {
-      link(chat.orchestrationParentSessionId, chat.id, lane: chat.laneId)
+      linkSubagent(chat.orchestrationParentSessionId, chat.id, lane: chat.laneId)
       link(chat.id, chat.sideChatSessionId)
     }
     func linkSummary(_ chat: AgentChatSessionSummary) {
-      link(chat.orchestrationParentSessionId, chat.sessionId, lane: chat.laneId)
+      linkSubagent(chat.orchestrationParentSessionId, chat.sessionId, lane: chat.laneId)
       link(chat.sideChatParentSessionId, chat.sessionId)
       link(chat.sessionId, chat.sideChatSessionId)
     }
@@ -2914,7 +2929,7 @@ extension SyncService {
     }
     chatSummaryCache.values.forEach(linkSummary)
     personalChatSessions.forEach(linkSummary)
-    for row in cloudSavedChats { link(row.parentChatId, row.chatId, lane: row.laneId) }
+    for row in cloudSavedChats { linkSubagent(row.parentChatId, row.chatId, lane: row.laneId) }
 
     var family = chatIds
     var next = Array(chatIds)
@@ -2937,13 +2952,15 @@ extension SyncService {
 
   /// Live borrowed DAEX Cloud computers owned by any chat in `laneId`
   /// (accepts either a plain lane id or a remote `machineKey::laneId`).
+  /// `accountMachineKey`: the lane's own cloud computer, which goes with it:
+  /// every chat it saved goes too, whatever lane that chat is in.
   func cloudBorrowedInstances(forLaneId laneId: String, accountMachineKey: String? = nil) -> [CloudServerInstance] {
     let parsed = workParseRemoteLaneId(laneId)
     let plainLaneId = parsed?.laneId ?? laneId
     let fleetKey = parsed?.machineKey
     let lowerAccountKey = (accountMachineKey ?? fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) })?.lowercased()
     var chatIds = Set<String>()
-    for row in cloudSavedChats where row.laneId == plainLaneId {
+    for row in cloudSavedChats where row.laneId == plainLaneId || accountMachineKey != nil {
       if let lowerAccountKey, row.machineKey.lowercased() != lowerAccountKey { continue }
       chatIds.insert(row.chatId)
     }

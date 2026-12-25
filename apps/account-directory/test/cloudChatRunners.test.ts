@@ -502,6 +502,11 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
         values (?, 'mk-cli', 'chat-cli', ?, 'lane-cli', 'cli', 'sessions/u/cli', ?)
       `).bind(OWNER, cli.laneId, NOW),
     ]);
+    // The first lane's row stands in for a lane's next computer.
+    const nextComputer = (laneId: string, deletedAt: number | null) => db.DB.prepare("update cloud_computers set lane_id = ?, machine_key = ?, deleted_at = ? where instance_id = ?")
+      .bind(laneId, `mk-next-${laneId}`, deletedAt, a.laneId).run();
+    // The CLI's lane came back on a new computer, which has its chats only: the CLI ended with the old one.
+    await nextComputer("lane-cli", null);
     for (const path of ["chats/mk-own-laptop/chat-keep-lane", "chats/mk-restored/chat-restored", "sessions/mk-cli/chat-cli"]) {
       expect((await send("DELETE", `/cloud/${path}?ended=1`)).status).toBe(200);
     }
@@ -509,18 +514,16 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(await isGone(a.macId)).toBe(false);
     expect(await isGone(restored.macId)).toBe(true);
     expect(await isGone(cli.macId)).toBe(true);
-    // A size change put the lane on a new computer (the first lane's row stands in), which has saved nothing yet: a CLI
-    // whose old copy is deleted meanwhile still runs there.
-    const newComputer = (deletedAt: number | null) => db.DB.prepare("update cloud_computers set lane_id = 'lane-moved', machine_key = 'mk-moved-new', deleted_at = ? where instance_id = ?")
-      .bind(deletedAt, a.laneId).run();
-    await newComputer(null);
+    // A size change put the lane on a new computer, which has saved nothing yet: a CLI whose old copy is deleted
+    // meanwhile still runs there.
+    await nextComputer("lane-moved", null);
     await db.DB.prepare(`
       insert into cloud_session_copies (user_id, machine_key, session_id, instance_id, lane_id, kind, r2_key, updated_at)
       values (?, 'mk-moved', 'chat-moved', ?, 'lane-moved', 'cli', 'sessions/u/moved', ?)
     `).bind(OWNER, b.laneId, NOW).run();
     expect((await send("DELETE", "/cloud/sessions/mk-moved/chat-moved?ended=1")).status).toBe(200);
     expect(await isGone(b.macId)).toBe(false);
-    await newComputer(NOW);
+    await nextComputer("lane-moved", NOW);
     // A move clears the old computer's copies: its chats go on elsewhere. "Delete lane" on what is left ends them.
     expect((await send("DELETE", "/cloud/chats/mk-moved/chat-moved")).status).toBe(200);
     expect((await send("DELETE", "/cloud/chats/mk-keep-chats/lanes/lane-keep-chats?ended=1")).status).toBe(200);
