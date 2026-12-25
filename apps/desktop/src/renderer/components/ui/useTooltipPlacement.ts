@@ -16,7 +16,7 @@ export function useTooltipPlacement({
   side,
   gap,
   pad,
-  remeasureKey = null,
+  remeasureKey,
 }: {
   open: boolean;
   triggerRef: RefObject<HTMLElement | null>;

@@ -504,8 +504,10 @@ The picture, a 40 px strip (state dot plus icon controls: Record, Save
 screenshot, Present, Take over / Return to agent, Full screen) and an **Apps**
 section listing parked windows with Release and an inline Add app picker. No lane
 name, status sentence or the word "lease" in the pane. One status strip
-(`MacDesktopStatusStrip.tsx`) shows the most pressing problem (capture failure,
-refused input, missing grant, "Video stopped." with Reconnect). Recording shows a
+(`MacDesktopStatusStrip.tsx`) shows the most pressing problem (not answering,
+status, take-over or capture failure); a refused input draws the same strip over
+the picture. A missing grant is `MacDesktopPermissionCard.tsx`, and "Video
+stopped" with Reconnect is a card on the picture. Recording shows a
 pill and then a "Saved to proof" receipt (`shared/RecordingReceipt.tsx`).
 
 On a running DAEX Cloud Mac (the chat's pin names a lane computer with `os:

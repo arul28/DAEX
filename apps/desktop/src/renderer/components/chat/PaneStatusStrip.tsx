@@ -4,7 +4,7 @@ import { Banner, type NoticeAction } from "../ui/notice";
 
 /**
  * What a pane's one status strip says right now: one thing at a time, most
- * pressing first, and each line carries the button that answers it.
+ * pressing first, and a line can carry the button that answers it.
  */
 export type PaneStripMessage = {
   /** Changes when the message does, so a Details disclosure closes with it. */
@@ -66,7 +66,7 @@ export function PaneStatusStrip({
       testId={`${message.testId}${testIdSuffix}`}
       model={{
         id: message.testId,
-        tone: notice ? "neutral" : message.tone,
+        tone: message.tone === "notice" ? "neutral" : message.tone,
         icon: notice ? message.icon ?? <Desktop size={13} /> : undefined,
         title: message.sentence,
         busy: message.busy,
