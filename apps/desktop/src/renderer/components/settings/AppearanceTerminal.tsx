@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import { DEFAULT_TERMINAL_FONT_FAMILY, selectEffectiveThemeId, useAppStore } from "../../state/appStore";
 import { resolveTheme, resolveThemeById, type AdeTerminalPalette } from "../../../shared/theme";
 import { SettingsSelect, SettingsTextField } from "./primitives";
@@ -15,7 +15,9 @@ import {
 export function TerminalSettings() {
   const terminalPreferences = useAppStore((s) => s.terminalPreferences);
   const setTerminalPreferences = useAppStore((s) => s.setTerminalPreferences);
+  const [customMode, setCustomMode] = useState(false);
   const usingCustomTerminalFont = !TERMINAL_FONT_FAMILY_OPTIONS.some((option) => option.value === terminalPreferences.fontFamily);
+  const showCustomFont = usingCustomTerminalFont || customMode;
   return (
     <div className="ade-ap-terminal">
       <TerminalPreview
@@ -28,9 +30,13 @@ export function TerminalSettings() {
           <span className="ade-ap-field-label">Font</span>
           <SettingsSelect
             ariaLabel="Terminal font family"
-            value={usingCustomTerminalFont ? "__custom__" : terminalPreferences.fontFamily}
+            value={showCustomFont ? "__custom__" : terminalPreferences.fontFamily}
             onChange={(next) => {
-              if (next === "__custom__") return;
+              if (next === "__custom__") {
+                setCustomMode(true);
+                return;
+              }
+              setCustomMode(false);
               setTerminalPreferences({ fontFamily: next });
             }}
             options={[
@@ -76,7 +82,7 @@ export function TerminalSettings() {
           />
         </label>
       </div>
-      {usingCustomTerminalFont ? (
+      {showCustomFont ? (
         <SettingsTextField
           id="terminal-custom-font"
           ariaLabel="Custom font stack"

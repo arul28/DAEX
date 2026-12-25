@@ -142,11 +142,20 @@ export function QuickPromptSection({
       return undefined;
     }
     if (!recording) return undefined;
-    const endCapture = beginKeyCapture();
-    const menu = window.ade?.app?.setIgnoreMenuShortcuts;
-    void menu?.(true)?.catch?.(() => {});
-    const stop = () => setRecording(null);
+    let cancelled = false;
+    const stop = () => {
+      cancelled = true;
+      setRecording(null);
+    };
+    const endCapture = beginKeyCapture({
+      onCancel: () => {
+        stop();
+        setRowError(null);
+      },
+      ignoreMenuShortcuts: true,
+    });
     const onKeyDown = (event: KeyboardEvent) => {
+      if (cancelled) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
@@ -168,10 +177,10 @@ export function QuickPromptSection({
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("blur", stop);
     return () => {
+      cancelled = true;
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", stop);
       endCapture();
-      void menu?.(false)?.catch?.(() => {});
     };
   }, [pageShown, platform, recording, saveKey, unavailable]);
 

@@ -691,9 +691,10 @@ function cloudIphoneNeeds(cloud: MobilePlanFacts["cloudIphone"], eligibility?: C
   // A running phone reports its own idle time; the next one's depends on where it starts.
   const idleMinutes = eligibility?.activeSession ? Math.max(1, Math.round(eligibility.activeSession.idleSeconds / 60)) : null;
   const perMin = cloudRate(cloud);
+  const tenMinMax = perMin != null ? Math.ceil(Number((perMin * 10).toFixed(6))) : null;
   return [
-    ...(perMin != null
-      ? [`${perMin} credits a minute, only while it runs.`, `10 minutes is about ${Math.round(perMin * 10)} credits.`]
+    ...(perMin != null && tenMinMax != null
+      ? [`Up to ${perMin} credits a minute, only while it runs.`, `10 minutes is at most ${tenMinMax} credits.`]
       : ["Charged by the minute, only while it runs."]),
     idleMinutes ? `Stops after ${idleMinutes} idle minutes.` : "Stops by itself when idle.",
     "Your agent stops it when it’s done.",
@@ -1432,12 +1433,18 @@ export function resolveMobilePlan(input: {
     if (cloudMac) {
       const name = `${BRAND.CLOUD_NAME} Mac`;
       const off = borrowedCloudOff(cloudMac);
+      const preferCloudPhone = !cloudMac.ownRunning && options.some((option) => option.id === "cloud-iphone" && !option.unavailable);
       options.push({
         id: DEVICE_PLACE_CLOUD_MAC,
         label: name,
-        subtitle: intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
+        subtitle: preferCloudPhone
+          ? "Only if you can’t use Cloud iPhone."
+          : intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
         eta: cloudMac.ownRunning ? "About 1 min" : "5–10 min",
-        needs: borrowedCloudNeeds(facts.host.isCloudHost),
+        needs: [
+          ...(preferCloudPhone ? ["Cloud iPhone starts faster and uses fewer credits."] : []),
+          ...borrowedCloudNeeds(facts.host.isCloudHost),
+        ],
         recommended: !off && lead(),
         cost: {
           kind: "credits",

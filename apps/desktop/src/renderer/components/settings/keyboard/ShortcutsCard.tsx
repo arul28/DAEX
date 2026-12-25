@@ -192,13 +192,21 @@ export function ShortcutsCard({
       return undefined;
     }
     if (!recording) return undefined;
-    const endCapture = beginKeyCapture();
+    let cancelled = false;
     // The native menu would otherwise take ⌘W or ⌘N before this page sees
     // them, closing the window instead of saying the chord is taken.
-    const menu = !web ? window.ade?.app?.setIgnoreMenuShortcuts : undefined;
-    void menu?.(true)?.catch?.(() => {});
+    const endCapture = beginKeyCapture({
+      onCancel: () => {
+        cancelled = true;
+        setRecording(null);
+        setRowError(null);
+        setHeld([]);
+      },
+      ignoreMenuShortcuts: !web,
+    });
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (cancelled) return;
       // Every key belongs to the recorder: no page shortcut, no Settings close.
       event.preventDefault();
       event.stopPropagation();
@@ -225,6 +233,7 @@ export function ShortcutsCard({
       validateRef.current(active.id, active.mode, result.binding, result.chord);
     };
     const onKeyUp = (event: KeyboardEvent) => {
+      if (cancelled) return;
       event.stopPropagation();
       // A key-up reports the modifiers as they were before the release; the
       // released modifier itself is no longer held.
@@ -236,6 +245,7 @@ export function ShortcutsCard({
       }, platform));
     };
     const onBlur = () => {
+      cancelled = true;
       setRecording(null);
       setHeld([]);
     };
@@ -243,11 +253,11 @@ export function ShortcutsCard({
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
     return () => {
+      cancelled = true;
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
       endCapture();
-      void menu?.(false)?.catch?.(() => {});
     };
     // One capture session per recording target; platform and web never change.
   }, [pageShown, recording, platform, web]);

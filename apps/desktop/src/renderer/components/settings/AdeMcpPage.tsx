@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { BellRinging, CaretRight, Desktop, DotsThree, Key, LinkBreak, UserCircle } from "@phosphor-icons/react";
 import type {
@@ -6,6 +6,7 @@ import type {
   RemoteMcpActivityEntry,
   RemoteMcpConnectionSummary,
   RemoteMcpCreatedToken,
+  RemoteMcpMachine,
   RemoteMcpScope,
   RemoteMcpStatus,
   RemoteMcpWebhookAuthMode,
@@ -92,10 +93,29 @@ function errorText(error: unknown, fallback: string): string {
 
 type TokenRequest = { label?: string; snippet?: TokenSnippetId };
 
+function isOfflineMachine(machine: RemoteMcpMachine): boolean {
+  return machine.online === false || machine.notServingReason === "offline";
+}
+
 /** The one thing to know about the server now, and the next step. */
-function leadWords(status: RemoteMcpStatus | null, loading: boolean): { fact: string; sub: string } {
+function leadWords(
+  status: RemoteMcpStatus | null,
+  loading: boolean,
+  onOpenComputers: () => void,
+): { fact: string; sub: ReactNode } {
   const can = `AI apps can use ${BRAND.NAME}`;
   const cannot = `AI apps can't use ${BRAND.NAME}`;
+  const computersLink = (
+    <button
+      type="button"
+      className="ade-modern-btn"
+      data-variant="link"
+      style={{ fontSize: "inherit", lineHeight: "inherit", verticalAlign: "baseline" }}
+      onClick={onOpenComputers}
+    >
+      Computers
+    </button>
+  );
   if (!status) {
     return loading
       ? { fact: "Checking…", sub: `Reading your account's ${BRAND.NAME} MCP settings.` }
@@ -113,15 +133,33 @@ function leadWords(status: RemoteMcpStatus | null, loading: boolean): { fact: st
   }
   if (!status.serverUrl) return { fact: "Setting up your address…", sub: "You can connect apps when it's ready." };
   const included = status.machines.filter((machine) => machine.included);
-  const silent = included.filter((machine) => !isAnswering(machine)).length;
+  const silent = included.filter((machine) => !isAnswering(machine));
+  const onlyOffline = silent.length > 0 && silent.every(isOfflineMachine);
   if (!included.length) return { fact: "No computer is included", sub: "Choose which of your computers AI apps can use." };
-  if (silent === included.length) {
+  if (silent.length === included.length) {
+    if (onlyOffline) {
+      return {
+        fact: silent.length === 1 ? "1 computer is offline" : `${silent.length} computers are offline`,
+        sub: <>Apps reach {silent.length === 1 ? "it" : "them"} again when back online. See {computersLink}.</>,
+      };
+    }
     return {
-      fact: silent === 1 ? "Your computer doesn't answer" : `None of your ${silent} computers answers`,
-      sub: "See why under Computers.",
+      fact: silent.length === 1 ? "Your computer doesn't answer" : `None of your ${silent.length} computers answers`,
+      sub: <>See why under {computersLink}.</>,
     };
   }
-  if (silent) return { fact: can, sub: `${silent === 1 ? "One computer doesn't" : `${silent} computers don't`} answer. See why under Computers.` };
+  if (silent.length) {
+    if (onlyOffline) {
+      return {
+        fact: can,
+        sub: <>{silent.length === 1 ? "1 computer is offline." : `${silent.length} computers are offline.`} See {computersLink}.</>,
+      };
+    }
+    return {
+      fact: can,
+      sub: <>{silent.length === 1 ? "One computer doesn't" : `${silent.length} computers don't`} answer. See why under {computersLink}.</>,
+    };
+  }
   return { fact: can, sub: "Pick an app below, or give it this address." };
 }
 
@@ -188,6 +226,14 @@ export function AdeMcpPage() {
   const [tokenRequest, setTokenRequest] = useState<TokenRequest | null>(null);
   const [webhookConnection, setWebhookConnection] = useState<RemoteMcpConnectionSummary | null>(null);
   const [showAllActivity, setShowAllActivity] = useState(false);
+  const [computersOpenNonce, setComputersOpenNonce] = useState(0);
+
+  const openComputersRow = useCallback(() => {
+    setComputersOpenNonce((current) => current + 1);
+    requestAnimationFrame(() => {
+      document.getElementById("ade-mcp-computers-list")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
@@ -310,8 +356,14 @@ export function AdeMcpPage() {
   }, [activityClock, connections]);
   const now = Math.max(Date.now(), activityClock);
   const machines = status?.machines ?? [];
+  const included = machines.filter((machine) => machine.included);
+  const answering = included.filter(isAnswering).length;
+  // Only the ones apps can't reach now, with the reason.
+  const silent = included.filter((machine) => !isAnswering(machine));
+  const onlyOffline = silent.length > 0 && silent.every(isOfflineMachine);
   const overall = overallState(status, loading);
-  const lead = leadWords(status, loading);
+  const artTone = onlyOffline ? (answering > 0 ? "ok" : "neutral") : overall.tone;
+  const lead = leadWords(status, loading, openComputersRow);
   // One mark for each app, the last used first.
   const artApps: McpArtApp[] = [];
   for (const connection of [...connections].sort((left, right) => (right.lastUsedAt ?? "").localeCompare(left.lastUsedAt ?? ""))) {
@@ -333,10 +385,6 @@ export function AdeMcpPage() {
   const goSignIn = () => navigate(settingsRouteFor("account.profile"));
   const goComputers = () => navigate(settingsRouteFor("machines.list"));
 
-  const included = machines.filter((machine) => machine.included);
-  const answering = included.filter(isAnswering).length;
-  // Only the ones apps can't reach now, with the reason.
-  const silent = included.filter((machine) => !isAnswering(machine));
   const sheetApp = setupApp ? galleryApp(setupApp) : null;
   // The Computers line opens by itself when a computer needs the person. A line
   // reads `startOpen` only when it mounts, so its key changes the first time.
@@ -360,7 +408,7 @@ export function AdeMcpPage() {
       {/* ── The account's server: whether apps can use it, the switch, the address ── */}
       <div id="ade-mcp" data-settings-anchor="ade-mcp">
         <SettingsLead
-          window={<SkyWindow at="58% 44%"><McpArt on={enabled || !status} tone={overall.tone} apps={artApps} /></SkyWindow>}
+          window={<SkyWindow at="58% 44%"><McpArt on={enabled || !status} tone={artTone} apps={artApps} /></SkyWindow>}
           fact={lead.fact}
           sub={lead.sub}
           action={status && !signedIn ? (
@@ -585,10 +633,11 @@ export function AdeMcpPage() {
         {/* Which computers take part is set on each computer's own page. */}
         {enabled && status ? (
           <SettingsMoreRow
-            key={attentionSeen ? "computers-attention" : "computers"}
+            key={`computers-${attentionSeen ? "attention" : "idle"}-${computersOpenNonce}`}
+            anchor="ade-mcp-computers-list"
             title="Computers"
             value={included.length ? `${answering} of ${included.length} answer` : "None included"}
-            startOpen={needsAttention}
+            startOpen={needsAttention || computersOpenNonce > 0}
           >
             <div className="ade-modern-stack">
               <div className="ade-amcp-wait">

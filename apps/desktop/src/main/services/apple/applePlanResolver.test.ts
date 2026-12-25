@@ -175,33 +175,31 @@ describe("applePlanResolver topologies & safety contracts", () => {
         state: "ok",
         machines: ["live", "sleeping"].map((id) => ({ instanceId: id, machineKey: id, name: id, os: "mac", state: id === "live" ? "running" : "stopped" })),
         account: {
-          plan: "free", rules: "free",
-          catalog: { ...cloudCatalog({ pro: false, max: false }), mac: { creditMilliPerMinute: 500, adCreditMilliPerMinute: 400 } },
-          pricing: {
-            creditScale: 10, ads: { available: true, on: false, discountPct: 20 },
-            computers: [{ instanceId: "live", now: "ad", rateMilli: 24_000, otherRateMilli: 30_000 }],
-          },
+          plan: "free", rules: "free", credits: { phoneMilliPerMinute: 500 }, phone: { access: "on", creditsUsedMilli: 0 },
+          catalog: { ...cloudCatalog({ pro: false, max: false }), mac: { creditMilliPerMinute: 500, adCreditMilliPerMinute: 400 }, phone: { milliPerMinute: 500, adMilliPerMinute: 400 } },
+          pricing: { creditScale: 10, ads: { available: true, on: false, discountPct: 20 }, computers: [{ instanceId: "live", now: "ad", rateMilli: 24_000, otherRateMilli: 30_000 }] },
         },
       } as unknown as Parameters<typeof buildCloudAccountStatus>[0]["result"],
       defaultSize: null,
     });
     expect(status.mac).toMatchObject({ ratePerMinute: 0.5, creditsPerMinute: 5 });
+    expect(status.iphone?.rate).toBe("5 credits a minute · 4 with ads");
     expect(status.lanes.map((lane) => lane.ratePerMinute)).toEqual([0.5, 0.5]);
     const platform = process.platform === "darwin" ? vi.spyOn(process, "platform", "get").mockReturnValue("linux") : null;
     try {
       const { methods: runtime } = buildApplePlanRuntime({
         projectId: "billing", projectRoot: root, db: null, getCloudAccountStatus: async () => status,
+        getCloudPhoneStatus: async () => ({ access: "on", supported: true, reason: null, minutes: { included: 60, used: 0, left: 60 }, phone: null, abilities: ["tests"], lacks: [], capabilities: [], toolchains: [], recent: [] }),
         where: { resolve: () => null, ask: async () => { throw new Error("No card here."); }, noteUse: () => {}, isAutomationRun: async () => false },
       });
       const plan = await runtime.plan({ intent: "preview" });
       if (!("options" in plan)) throw new Error("Missing plan");
-      // One fresh Mac for this chat, at the full rate. Other lanes' Macs are not on offer.
+      expect(plan.options.find((opt) => opt.id === "cloud-iphone")?.cost).toMatchObject({ label: "5 credits a minute · 4 with ads", ratePerMin: 5, requiresSpendConsent: true });
       const offered = plan.options.filter((opt) => opt.id.startsWith("cloud-mac"));
       expect(offered.map((opt) => opt.id)).toEqual(["cloud-mac"]);
-      expect(offered[0]?.cost).toMatchObject({ ratePerMin: 5, requiresSpendConsent: true });
-    } finally {
-      platform?.mockRestore();
-    }
+      expect(offered[0]).toMatchObject({ subtitle: "Only if you can’t use Cloud iPhone.", cost: { ratePerMin: 5, requiresSpendConsent: true } });
+      expect(offered[0]?.needs?.[0]).toBe("Cloud iPhone starts faster and uses fewer credits.");
+    } finally { platform?.mockRestore(); }
   });
 
   it("publishes only after a choice, pins the issuer on each Mac, and keeps cloud on the account default", () => {

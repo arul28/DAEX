@@ -215,7 +215,9 @@ function RiskDot({ level }: { level: "low" | "medium" | "high" | null | undefine
 
 type GivenSummary = {
   status: "loading" | "ready" | "error";
-  count: number;
+  laneCount: number;
+  peopleCount: number;
+  expiredCount: number;
   liveGuests: number;
   signedOut: boolean;
 };
@@ -230,7 +232,7 @@ type ReceivedSummary = {
 
 // ── Lanes you shared ─────────────────────────────────────────────────────
 
-function LanesYouShared({ onSummary }: { onSummary?: (summary: GivenSummary) => void }) {
+function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: GivenSummary) => void; reloadNonce?: number }) {
   const { boundKey, active, pin } = useBoundRuntimeReady();
   const pinKey = pin?.key ?? null;
   const pinRef = React.useRef(pin);
@@ -300,9 +302,13 @@ function LanesYouShared({ onSummary }: { onSummary?: (summary: GivenSummary) => 
       off();
       if (timer) clearTimeout(timer);
     };
-  }, [active, boundKey, load]);
+  }, [active, boundKey, load, reloadNonce]);
 
   const rows = (state.data ?? []).filter((entry) => isLiveLaneShare(entry) || entry.state === "expired");
+  const liveRows = rows.filter((entry) => isLiveLaneShare(entry) && !laneShareInviteExpired(entry));
+  const laneCount = new Set(liveRows.map((entry) => `${entry.machineKey ?? ""}\0${entry.repoKey ?? ""}\0${entry.laneId}`)).size;
+  const sharedPeopleCount = peopleCount(liveRows);
+  const expiredCount = rows.length - liveRows.length;
   const groups = groupBy(rows);
   const listKey = laneShareListKey(pin, boundKey);
   const liveGuests = rows.filter((entry) => entry.state === "active" && entry.connectedDevices > 0).length;
@@ -311,11 +317,13 @@ function LanesYouShared({ onSummary }: { onSummary?: (summary: GivenSummary) => 
   React.useEffect(() => {
     onSummary?.({
       status: state.status,
-      count: rows.length,
+      laneCount,
+      peopleCount: sharedPeopleCount,
+      expiredCount,
       liveGuests,
       signedOut,
     });
-  }, [liveGuests, onSummary, rows.length, signedOut, state.status]);
+  }, [expiredCount, laneCount, liveGuests, onSummary, sharedPeopleCount, signedOut, state.status]);
 
   const edit = (entry: LaneShareGivenEntry) => {
     openLaneShareSheet({
@@ -583,6 +591,7 @@ function LanesSharedWithYou({ onSummary }: { onSummary?: (summary: ReceivedSumma
   }, []);
 
   const accept = async (entry: LaneShareReceivedEntry) => {
+    if (busy) return;
     setBusy(entry.grantId);
     try {
       await acceptLaneShare(entry.grantId);
@@ -595,6 +604,7 @@ function LanesSharedWithYou({ onSummary }: { onSummary?: (summary: ReceivedSumma
   };
 
   const leave = async (entry: LaneShareReceivedEntry) => {
+    if (busy) return;
     const declining = entry.state === "pending";
     const ok = await confirmDialog({
       title: declining ? "Decline this invite?" : "Leave this lane?",
@@ -603,15 +613,19 @@ function LanesSharedWithYou({ onSummary }: { onSummary?: (summary: ReceivedSumma
       destructive: true,
     });
     if (!ok) return;
+    setBusy(entry.grantId);
     try {
       await leaveLaneShare(entry.grantId);
       showToast({ tone: "success", title: declining ? "Invite declined" : "You left the lane" });
     } catch (error) {
-      showToast({ tone: "error", title: "Couldn't leave the lane", message: laneShareGuestProblem(error).message });
+      showToast({ tone: "error", title: declining ? "Couldn't decline the invite" : "Couldn't leave the lane", message: laneShareGuestProblem(error).message });
+    } finally {
+      setBusy(null);
     }
   };
 
   const withdraw = async (request: LaneShareRequestView) => {
+    if (busy) return;
     setBusy(request.id);
     try {
       await withdrawOutgoingRequestWithToast(request.id);
@@ -754,7 +768,7 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
           </button>
         ) : null}
         {entry.state === "active" ? (
-          <button type="button" className="ade-modern-btn" data-tone="primary" data-size="sm" onClick={() => { void openLaneShare(entry, navigate); }}>
+          <button type="button" className="ade-modern-btn" data-tone="primary" data-size="sm" disabled={busy} onClick={() => { void openLaneShare(entry, navigate); }}>
             <ArrowSquareOut size={12} aria-hidden />
             Open
           </button>
@@ -765,6 +779,7 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
             className="ade-modern-btn ade-shr-quiet"
             data-variant="ghost"
             data-size="sm"
+            disabled={busy}
             onClick={onLeave}
             title={entry.state === "pending" ? "Decline the invite" : "Leave this lane"}
           >
@@ -905,13 +920,22 @@ function DefaultAccess() {
 }
 
 export function SharingSettingsPage() {
-  const [requests, setRequests] = React.useState<RequestsSummary>({ ready: false, count: 0, failed: false });
-  const [given, setGiven] = React.useState<GivenSummary>({ status: "loading", count: 0, liveGuests: 0, signedOut: false });
+  const [reloadNonce, setReloadNonce] = React.useState(0);
+  const [requests, setRequests] = React.useState<RequestsSummary>({ ready: false, count: 0, failed: false, signedOut: false });
+  const [given, setGiven] = React.useState<GivenSummary>({ status: "loading", laneCount: 0, peopleCount: 0, expiredCount: 0, liveGuests: 0, signedOut: false });
   const [received, setReceived] = React.useState<ReceivedSummary>({ status: "loading", count: 0, pendingInvites: 0, waiting: 0, signedOut: false });
 
-  const signedOut = given.signedOut || received.signedOut;
+  const reloadAll = React.useCallback(() => {
+    setReloadNonce((current) => current + 1);
+    void loadLaneShareReceived({ force: true, retry: true });
+  }, []);
+
+  const signedOut = given.signedOut || received.signedOut || requests.signedOut;
   const anyLoading = given.status === "loading" || received.status === "loading" || received.status === "idle" || !requests.ready;
   const anyError = given.status === "error" || received.status === "error" || requests.failed;
+  const sharingSummary = given.laneCount > 0
+    ? `Sharing ${countText(given.laneCount, "lane", "lanes")} with ${countText(given.peopleCount, "person", "people")}`
+    : null;
 
   let leadFact: string;
   let leadSub: string;
@@ -923,32 +947,23 @@ export function SharingSettingsPage() {
   } else if (requests.count > 0) {
     leadFact = `${countText(requests.count, "access request", "access requests")} waiting`;
     const extras = [
-      given.count > 0 ? `Sharing ${countText(given.count, "lane", "lanes")}` : null,
+      sharingSummary,
       given.liveGuests > 0 ? `${given.liveGuests} live now` : null,
       received.count > 0 ? `${received.count} shared with you` : null,
     ].filter(Boolean);
     leadSub = extras.length > 0 ? extras.join(" · ") : "Approve or deny requests below.";
-    leadAction = (
-      <button
-        type="button"
-        className="ade-modern-btn"
-        data-variant="ghost"
-        onClick={() => document.getElementById("sharing-requests")?.scrollIntoView({ behavior: "smooth", block: "start" })}
-      >
-        Jump to requests
-      </button>
-    );
-  } else if (given.count > 0 || received.count > 0 || received.waiting > 0) {
-    leadFact = given.count > 0
-      ? `Sharing ${countText(given.count, "lane", "lanes")}`
-      : received.count > 0
+  } else if (given.laneCount > 0 || received.count > 0 || received.waiting > 0 || given.expiredCount > 0) {
+    leadFact = sharingSummary
+      ?? (received.count > 0
         ? `${countText(received.count, "lane", "lanes")} shared with you`
-        : `${countText(received.waiting, "request", "requests")} waiting for approval`;
+        : received.waiting > 0
+          ? `${countText(received.waiting, "request", "requests")} waiting for approval`
+          : countText(given.expiredCount, "expired invite", "expired invites"));
     const details = [
       given.liveGuests > 0 ? `${given.liveGuests} live now` : null,
-      given.count > 0 && received.count > 0 ? `${received.count} shared with you` : null,
+      given.laneCount > 0 && received.count > 0 ? `${received.count} shared with you` : null,
       received.pendingInvites > 0 ? `${countText(received.pendingInvites, "invite", "invites")} to accept` : null,
-      received.waiting > 0 && (given.count > 0 || received.count > 0) ? `${received.waiting} waiting` : null,
+      received.waiting > 0 && (given.laneCount > 0 || received.count > 0) ? `${received.waiting} waiting` : null,
     ].filter(Boolean);
     leadSub = details.length > 0 ? details.join(" · ") : "Manage access and shared lanes across your computers.";
     if (received.pendingInvites > 0) {
@@ -956,7 +971,6 @@ export function SharingSettingsPage() {
         <button
           type="button"
           className="ade-modern-btn"
-          data-variant="ghost"
           onClick={() => document.getElementById("sharing-with-me")?.scrollIntoView({ behavior: "smooth", block: "start" })}
         >
           Review invites
@@ -968,7 +982,12 @@ export function SharingSettingsPage() {
     leadSub = "Reading shares, invites and access requests on your account.";
   } else if (anyError) {
     leadFact = "Couldn't check shared lanes";
-    leadSub = "Try again below to reload your shared lanes.";
+    leadSub = "Try again to reload your shared lanes.";
+    leadAction = (
+      <button type="button" className="ade-modern-btn" onClick={reloadAll}>
+        Try again
+      </button>
+    );
   } else {
     leadFact = "No shared lanes yet";
     leadSub = "Click Share in any lane or chat header to invite someone with a live pass.";
@@ -980,8 +999,8 @@ export function SharingSettingsPage() {
       <div className="ade-shr-lead">
         <SettingsLead tone="teal" fact={leadFact} sub={leadSub} action={leadAction} />
       </div>
-      <RequestsForYou onSummary={setRequests} />
-      <LanesYouShared onSummary={setGiven} />
+      <RequestsForYou onSummary={setRequests} reloadNonce={reloadNonce} />
+      <LanesYouShared onSummary={setGiven} reloadNonce={reloadNonce} />
       <LanesSharedWithYou onSummary={setReceived} />
       <SettingsMore>
         <DefaultAccess />

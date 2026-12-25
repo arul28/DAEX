@@ -26,6 +26,7 @@ import {
   cloudAdsSentence,
   cloudAdsViewOf,
   cloudFullPriceReasonLine,
+  cloudPhonePriceWords,
   cloudPricingOf,
   cloudPriceNowText,
   cloudRateText,
@@ -180,6 +181,8 @@ export type CloudAccountStatus = {
     /** The credits the iPhone used this period. */
     creditsUsed: number;
     resetsAt: string | null;
+    /** Both rates in the account's words when ads are available: "4 credits a minute with ads · 5 with no ads". */
+    rate?: string;
   } | null;
   /** Every plan ADE Cloud sells, cheapest first, with what each includes and costs; `current` is the account's. */
   plans: Array<{
@@ -452,13 +455,16 @@ export function buildCloudAccountStatus(input: {
           unit: cloudSmallUsesHours(catalog) ? `${CLOUD_CREDIT_DEFINITION} ${cloudSmallHoursSentence(catalog, words)}` : CLOUD_CREDIT_UNIT_SENTENCE,
         }
       : null,
-    iphone: phone
-      ? {
-          access: "on",
-          creditsUsed: milliToHours(phone.creditsUsedMilli ?? 0),
-          resetsAt: part.billing ? new Date(part.billing.periodEnd).toISOString() : null,
-        }
-      : null,
+    iphone: (() => {
+      if (!phone) return null;
+      const rate = cloudPhonePriceWords(account, words, false)?.text;
+      return {
+        access: "on" as const,
+        creditsUsed: milliToHours(phone.creditsUsedMilli ?? 0),
+        resetsAt: part.billing ? new Date(part.billing.periodEnd).toISOString() : null,
+        ...(rate ? { rate } : {}),
+      };
+    })(),
     plans: plansOf(catalog, account ? cloudPlanIdOf(account) : null, macOffer, cloudAdsViewOf(account)),
     // Free with sponsored cards off (the server's `smallNeedsCards` rule): Small uses credits, as the catalog rates it.
     smallComputers: cloudSmallHoursSentence(catalog, words),
