@@ -250,6 +250,7 @@ describe("a wake update whose computer went to rest", () => {
     await setStatus("running", NOW - HOUR, "user");
     await startCloudUpdate(env, provider, await computer(), { reason: "idle", target: "ade@70", expectsReport: true, now: NOW });
     await recordBootReport(env, await computer(), "1.2.3", NOW + 10 * MINUTE, { health: { dbHealthy: true } });
+    const read = await computer();
     // It ran from 11:00 to the end of the day: 13 hours at the provider, 10 minutes of them for the update.
     await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
       now: NOW + 14 * HOUR + 5 * MINUTE,
@@ -261,8 +262,13 @@ describe("a wake update whose computer went to rest", () => {
         usage: async ({ from }: { from: string }) => ({ instances: from === "2026-12-22" ? [{ id: ID, awakeMinutes: 13 * 60, costMicros: 10_000 }] : [] }),
       } as unknown as CloudProvider,
     });
-    expect(await env.DB.prepare("select metered_ms, free_ms, provider_minutes, corrected_milli from cloud_computer_days where day = '2026-12-22'").first())
-      .toEqual({ metered_ms: 13 * HOUR - 10 * MINUTE, free_ms: 10 * MINUTE, provider_minutes: 13 * 60, corrected_milli: 0 });
+    const day = () => env.DB.prepare("select metered_ms, free_ms, provider_minutes, corrected_milli from cloud_computer_days where day = '2026-12-22'").first();
+    const settled = { metered_ms: 13 * HOUR - 10 * MINUTE, free_ms: 10 * MINUTE, provider_minutes: 13 * 60, corrected_milli: 0 };
+    expect(await day()).toEqual(settled);
+    // A sleep that read the free window before the day was settled doesn't write it again.
+    await env.DB.batch(statusChangeStatements(env, { ...read, awake_since: (await computer()).awake_since }, "sleeping", NOW + 15 * HOUR, "user"));
+    expect(await day()).toEqual(settled);
+    expect(await computer()).toMatchObject({ status: "sleeping", awake_since: null });
   });
 
   it("the sign-in it is handed goes through on an old DAEX that a dead brain's lock blocks, and a lock in use stays", () => {

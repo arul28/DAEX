@@ -1252,17 +1252,26 @@ export function restartStretchAtStatements(env: CloudEnv, computer: ComputerRow,
   return statements;
 }
 
+/** Holds while the free window is still the one this row reads: whoever writes its time clears it in the same batch, so nobody writes it twice. */
+export function freeWindowGuard(computer: Pick<ComputerRow, "instance_id" | "free_wake_started_at" | "free_wake_until">): StatusGuard {
+  return {
+    sql: "exists (select 1 from cloud_computers where instance_id = ? and free_wake_started_at = ? and free_wake_until = ?)",
+    binds: [computer.instance_id, computer.free_wake_started_at, computer.free_wake_until],
+  };
+}
+
 /** The free time of a closing stretch (an automatic update's window), so the daily reconcile doesn't charge it. */
 export function freeWakeStatements(env: CloudDb, computer: ComputerRow, closedAt: number, guard: StatusGuard): D1PreparedStatement[] {
   if (computer.free_wake_started_at == null || computer.free_wake_until == null) return [];
   const freeEnd = Math.min(closedAt, computer.free_wake_until);
+  const window = freeWindowGuard(computer);
   return splitByUtcDay(computer.free_wake_started_at, freeEnd).map(({ day, ms }) =>
     env.DB.prepare(`
       insert into cloud_computer_days (instance_id, day, user_id, free_ms, multiplier_milli)
       select ?, ?, ?, ?, ?
-      where ${guard.sql}
+      where ${guard.sql} and ${window.sql}
       on conflict (instance_id, day) do update set free_ms = free_ms + excluded.free_ms
-    `).bind(computer.instance_id, day, computer.user_id, ms, computer.multiplier_milli, ...guard.binds));
+    `).bind(computer.instance_id, day, computer.user_id, ms, computer.multiplier_milli, ...guard.binds, ...window.binds));
 }
 
 /**

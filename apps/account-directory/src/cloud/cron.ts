@@ -43,6 +43,7 @@ import {
   hasNoFreePlan,
   freeShareSql,
   freeWakeStatements,
+  freeWindowGuard,
   goneFromProviderStatements,
   groupByUser,
   hoursState,
@@ -899,11 +900,8 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
 function recordEndedFreeWindow(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
   const start = computer.free_wake_started_at;
   if (start == null || computer.free_wake_until == null || computer.free_wake_until > now || utcDay(start) === utcDay(now)) return [];
-  // The window itself: a rate change moves `awake_since` and keeps it, and whoever closes it writes its time too.
-  const guard = {
-    sql: "exists (select 1 from cloud_computers where instance_id = ? and free_wake_started_at = ? and free_wake_until = ?)",
-    binds: [computer.instance_id, start, computer.free_wake_until],
-  };
+  // The window alone: a rate change since this tick read the row moves `awake_since` and keeps the window.
+  const guard = freeWindowGuard(computer);
   const statements = [
     ...freeWakeStatements(env, computer, now, guard),
     env.DB.prepare(`update cloud_computers set free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
