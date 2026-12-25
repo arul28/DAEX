@@ -52,9 +52,10 @@ extension DriverRuntime {
     func current(
         _ target: (element: AXUIElement, record: ObservedElement), laneId: String
     ) throws -> (element: AXUIElement, record: ObservedElement) {
-        guard let windowId = target.record.windowId, windows.ownership.owner(ofWindow: Int(windowId)) != laneId,
-              windows.listWindows(laneId: laneId, windowIds: [windowId]).isEmpty else { return target }
-        guard !windows.stalls.isStalled(pid: target.record.pid) else {
+        guard let windowId = target.record.windowId else { return target }
+        let owner = windows.ownership.owner(ofWindow: Int(windowId))
+        guard owner != laneId, windows.listWindows(laneId: laneId, windowIds: [windowId]).isEmpty else { return target }
+        guard owner != nil || !windows.stalls.isStalled(pid: target.record.pid) else {
             throw DriverError(
                 code: DriverErrorCode.windowNotReady,
                 message: "The app of this \(target.record.role) does not answer now, so DAEX cannot tell if its window is still on the lane. Try again."
@@ -68,7 +69,6 @@ extension DriverRuntime {
 
     /// The element's window becomes its app's key window, unless another window
     /// must keep the keyboard. False when nothing was asked of the app.
-    @discardableResult
     func makeKeyWindow(of record: ObservedElement, laneId: String) -> Bool {
         // One read: the window that loses the keyboard is the one that was asked about.
         let key = keyWindowIds(of: record.pid)

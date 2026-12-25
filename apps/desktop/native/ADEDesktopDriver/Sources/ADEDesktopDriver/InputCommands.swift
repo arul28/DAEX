@@ -591,9 +591,9 @@ extension DriverRuntime {
                     message: "Lane \(laneId) has no visible window to send a key to."
                 )
             }
-            if !isHumanTakeover, !isOpenSavePanelTarget, let pid = targetPid, !windows.stalls.isStalled(pid: pid) {
-                let keyWindow = keyWindowIds(of: pid)
-                guard keyWindow.isEmpty || isKeyboard(of: pid, in: keyWindow, ofLane: laneId) else {
+            if !isHumanTakeover, !isOpenSavePanelTarget, let pid = targetPid {
+                let keyWindow = windows.stalls.isStalled(pid: pid) ? [] : keyWindowIds(of: pid)
+                guard isKeyboard(of: pid, in: keyWindow, ofLane: laneId) else {
                     throw DriverError(code: DriverErrorCode.focusRequired, message: "Keyboard focus is outside the lane. Click the lane window first.")
                 }
             }

@@ -86,6 +86,15 @@ final class LaneKeyboardTests: XCTestCase {
             // Its own window has the keys, and only the lease is missing.
             assertFails(laneA, DriverErrorCode.inputLeaseRequired)
         }
+        // The app does not tell which window has the keys: it names none, or it hangs.
+        [laneA, laneB].forEach { place($0, isPrimary: true) }
+        runtime.windows.stalls.noteStall(pid: getpid())
+        assertFails(laneA, DriverErrorCode.focusRequired)
+        runtime.windows.stalls.clear(pid: getpid())
+        NSApplication.shared.setAccessibilityFocusedWindow(nil)
+        assertFails(laneA, DriverErrorCode.focusRequired)
+        entries.removeLast()
+        assertFails(laneA, DriverErrorCode.inputLeaseRequired)
         entries.removeAll()
         assertFails(laneA, DriverErrorCode.noWindow)
     }
@@ -104,6 +113,14 @@ final class LaneKeyboardTests: XCTestCase {
         }
         XCTAssertEqual(try hit(only: nil), id(front))
         XCTAssertEqual(try hit(only: id(ofB)), id(ofB))
+
+        isInFront = false
+        let reply = try runtime.input(DriverRequest(id: "1", op: "input", fields: [
+            "laneId": .string(laneB), "mode": .string("accessibility"), "command": .string("scroll"),
+            "payload": .object(["direction": .string("down")]),
+        ]))
+        guard case .object(let report)? = reply["background"] else { return XCTFail("no wheel: \(reply)") }
+        XCTAssertEqual(report["windowId"]?.intValue, ofB.windowNumber)
     }
 
     func testALaneClicksWithoutALeaseWhenNobodyLosesTheKeyboard() {
@@ -577,7 +594,7 @@ final class LaneKeyboardTests: XCTestCase {
 
     /// A palette that its app hides, or a window on another Space, is still there.
     func testAHiddenWindowComesBackToItsLane() throws {
-        let windows = runtime.windows, palette = Self.window(), alert = Self.window()
+        let windows = runtime.windows, palette = Self.window(), alert = Self.window(), next = Self.window()
         [laneA, laneB].forEach { place($0, isPrimary: true) }
         NSApplication.shared.setAccessibilityWindows([ofA, palette])
         windows.ownership.unpark(windowId: ofB.windowNumber)
@@ -588,18 +605,45 @@ final class LaneKeyboardTests: XCTestCase {
             NSApplication.shared.setAccessibilityWindows(isListed ? [ofA, palette] : [ofA])
             windows.sweep()
             XCTAssertEqual(windows.ownership.owner(ofWindow: palette.windowNumber), isListed ? laneB : nil)
-            XCTAssertEqual(windows.newWindows.laneId(forPid: getpid()), laneB)
+            XCTAssertEqual(windows.newWindows.laneId(forPid: getpid()), isListed ? laneB : laneA)
             // The lane has no window of the app then, so an alert of it is not of the lane.
             entries.append(entry(alert, at: CGPoint(x: 0, y: 500), layer: WindowLayerPolicy.modalPanel))
             NSApplication.shared.setAccessibilityWindows([ofA, palette, alert])
             XCTAssertEqual(windows.listWindows(laneId: laneB).map(\.id).contains(id(alert)), isListed)
             entries.removeLast()
         }
+        // The next window of the app is not of the lane while its own one is hidden.
+        entries[0] = entry(palette, at: .zero, isOnScreen: false)
+        NSApplication.shared.setAccessibilityWindows([ofA])
+        windows.sweep()
+        entries.append(entry(next, at: CGPoint(x: -2000, y: 100)))
+        NSApplication.shared.setAccessibilityWindows([ofA, next])
+        windows.sweep()
+        XCTAssertNotEqual(windows.ownership.owner(ofWindow: next.windowNumber), laneB)
+        entries[0] = entry(palette, at: .zero)
+        NSApplication.shared.setAccessibilityWindows([ofA, next, palette])
+        windows.sweep()
+        XCTAssertEqual(windows.ownership.owner(ofWindow: palette.windowNumber), laneB)
         // One that the person gives back stays with them.
         entries[0] = entry(palette, at: .zero, isOnScreen: false)
         NSApplication.shared.setAccessibilityWindows([ofA])
         windows.release(windowId: id(palette))
         XCTAssertEqual(windows.newWindows.laneId(forPid: getpid()), laneA)
+        // So does a hidden one, when they take another window of the app back.
+        func show(_ isListed: Bool) {
+            entries[0] = entry(palette, at: .zero, isOnScreen: isListed)
+            NSApplication.shared.setAccessibilityWindows([ofA, next] + (isListed ? [palette] : []))
+        }
+        show(true)
+        _ = try windows.park(laneId: laneB, windowId: id(palette))
+        show(false)
+        windows.sweep()
+        windows.ownership.unpark(windowId: next.windowNumber)
+        _ = try windows.park(laneId: laneB, windowId: id(next))
+        windows.release(windowId: id(next))
+        show(true)
+        windows.sweep()
+        XCTAssertNotEqual(windows.ownership.owner(ofWindow: palette.windowNumber), laneB)
     }
 
     /// A new window has no element for a moment. A park of it then moved the window of the
@@ -635,12 +679,12 @@ final class LaneKeyboardTests: XCTestCase {
             override var bundleIdentifier: String? { "com.apple.appkit.xpc.openAndSavePanelService" }
         }
         let panel = Self.window(), service = getppid(), laneC = "lane-c"
-        var host: pid_t? = getpid(), parent: pid_t?
+        var host: pid_t? = getpid(), parent: pid_t?, otherParent: pid_t?
         runtime.windows = WindowControl(
             ownership: runtime.windows.ownership, log: { _ in }, emit: { _ in }, windowInfo: { [unowned self] _ in entries },
             activeDisplays: { [unowned self] in [display, users] },
             runningApplication: { $0 == service ? PanelService() : NSRunningApplication(processIdentifier: $0) },
-            responsibleProcess: { $0 == service ? host : $0 == getpid() ? parent : nil }
+            responsibleProcess: { $0 == service ? host : $0 == getpid() ? parent : $0 == 9 ? otherParent : nil }
         )
         runtime.windows.stalls.noteStall(pid: service)
         entries.insert(entry(panel, at: CGPoint(x: 100, y: 150), pid: service), at: 0)
@@ -652,6 +696,16 @@ final class LaneKeyboardTests: XCTestCase {
         // A shell started the app, and is responsible for the app and for its panel.
         (host, parent) = (7, 7)
         XCTAssertTrue(sees(laneA))
+        XCTAssertFalse(sees(laneC))
+        // It started an app of the other lane too.
+        let other = Self.window()
+        entries.append(entry(other, at: CGPoint(x: 600, y: 500), pid: 9))
+        _ = try runtime.windows.ownership.park(
+            laneId: laneC, windowId: other.windowNumber, bundleId: nil, singleInstance: false
+        )
+        XCTAssertTrue(sees(laneA))
+        otherParent = 7
+        XCTAssertFalse(sees(laneA))
         XCTAssertFalse(sees(laneC))
         (host, parent) = (nil, nil)
         XCTAssertFalse(sees(laneA), "nothing tells whose it is")
@@ -694,6 +748,9 @@ final class LaneKeyboardTests: XCTestCase {
             entries.insert(entry(next, at: CGPoint(x: 0, y: 130), layer: layer), at: 0)
             XCTAssertEqual(runtime.windows.window(withId: id(sheet))?.sheetOf, id(ofA))
             XCTAssertEqual(runtime.windows.listWindows(laneId: laneB).map(\.id), [id(ofB)])
+            // One that the app shows again over the other window.
+            entries[2] = entry(sheet, at: CGPoint(x: 400, y: 130), layer: layer)
+            XCTAssertNil(runtime.windows.window(withId: id(sheet))?.sheetOf)
             runtime.windows.stalls.clear(pid: getpid())
         }
     }
@@ -743,11 +800,20 @@ final class LaneKeyboardTests: XCTestCase {
         for target in [["handle": JSONValue.string(handle)], ["text": .string("Send")]] {
             for command in ["click", "press", "scroll"] { assertExpired(command, target) }
         }
-        // An app that hangs does not tell.
+        // An app that hangs does not tell whose a window is that no lane holds.
+        delete.setAccessibilityLabel("Delete")
+        alert.setAccessibilityChildren([delete])
+        entries[0] = entry(alert, at: CGPoint(x: 0, y: 130))
+        let unowned = runtime.accessibility.observe(
+            laneId: laneA, windows: runtime.windows.listWindows(laneId: laneA).filter { $0.id == id(alert) }, limit: 9,
+            windowControl: runtime.windows, timeBudget: 5
+        )
+        let ofAlert = try XCTUnwrap(unowned.elements.first { $0.label == "Delete" }?.handle)
         runtime.windows.stalls.noteStall(pid: getpid())
-        XCTAssertThrowsError(try send("click", ["handle": .string(handle)])) {
+        XCTAssertThrowsError(try send("click", ["handle": .string(ofAlert)])) {
             XCTAssertEqual(($0 as? DriverError)?.code, DriverErrorCode.windowNotReady)
         }
+        assertExpired("click", ["handle": .string(handle)])
         XCTAssertEqual([button.presses, delete.presses], [1, 0])
     }
 
