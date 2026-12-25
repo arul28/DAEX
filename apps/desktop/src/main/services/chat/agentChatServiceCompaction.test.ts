@@ -993,8 +993,7 @@ describe("createAgentChatService", () => {
         expect(result).toEqual({ ok: true, sessionId: session.id });
         expect((await service.getSessionSummary(session.id))?.instanceId).toBe("other");
         expect(fs.existsSync(path.join(otherConfig, "projects", "-test-lane", `${threadId}.jsonl`))).toBe(true);
-        // The chat goes on by itself on the other login. End it here, so it neither
-        // writes to this test's folder nor takes the next test's session.
+        // The chat goes on by itself on the other login: end it before its folder and the mocks go.
         await service.disposeAll();
       });
 

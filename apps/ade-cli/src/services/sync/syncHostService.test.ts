@@ -7319,10 +7319,7 @@ describe("outbound changeset ack retries", () => {
     // The host's cursor first crosses a whole window that holds nothing for the phone, and no batch says so.
     // Every batch below still starts at 0: a phone refuses one that starts after its own position.
     const crossed = 300_000;
-    const state = {
-      dbVersion: 0,
-      changes: Array.from({ length: 600 }, (_, index) => makeChange(crossed + index + 1, index)),
-    };
+    const state = { dbVersion: 0, changes: Array.from({ length: 600 }, (_, index) => makeChange(crossed + index + 1, index)) };
     const { host, logger } = createControlledChangesetHost(projectRoot, state);
     let peer: Awaited<ReturnType<typeof connectPeer>> | null = null;
     let dateNowSpy: { mockRestore(): void } | null = null;
