@@ -44,18 +44,81 @@ type ReloadGuardRecord = {
 let reloading = false;
 let resetTimer: ReturnType<typeof setTimeout> | null = null;
 let delayedReloadTimer: ReturnType<typeof setTimeout> | null = null;
+let offlineWatcher: (() => void) | null = null;
+let onlineReloadWatcher: (() => void) | null = null;
 let optionalImportSuppressDepth = 0;
+const reloadingListeners = new Set<(reloading: boolean) => void>();
+
+function setReloading(next: boolean): void {
+  if (reloading === next) return;
+  reloading = next;
+  for (const listener of reloadingListeners) {
+    try {
+      listener(next);
+    } catch {
+      // Never let a boundary listener break reload state transitions.
+    }
+  }
+}
 
 /** True once `reloadForStaleChunk` has started (or scheduled) reloading the page for a stale chunk. */
 export function isStaleChunkReloading(): boolean {
   return reloading;
 }
 
+/** Subscribe to automatic stale-chunk reload state changes (e.g. cancelled reload or offline abort). */
+export function subscribeStaleChunkReloading(listener: (active: boolean) => void): () => void {
+  reloadingListeners.add(listener);
+  return () => {
+    reloadingListeners.delete(listener);
+  };
+}
+
+function clearPendingDelayedTimers(): void {
+  if (delayedReloadTimer !== null) {
+    clearTimeout(delayedReloadTimer);
+    delayedReloadTimer = null;
+  }
+  if (offlineWatcher) {
+    offlineWatcher();
+    offlineWatcher = null;
+  }
+  if (onlineReloadWatcher) {
+    onlineReloadWatcher();
+    onlineReloadWatcher = null;
+  }
+}
+
+/**
+ * Cancel any pending delayed stale-chunk retry or offline-recovery reload
+ * (for example when the boundary unmounts or the user leaves the broken screen).
+ */
+export function cancelPendingStaleChunkReload(): void {
+  clearPendingDelayedTimers();
+  if (resetTimer !== null) {
+    clearTimeout(resetTimer);
+    resetTimer = null;
+  }
+  setReloading(false);
+}
+
+/**
+ * Manual reload initiated by the user ("Reload now" / "Reload"). Clears any
+ * pending delayed timer first so cancelling navigation via `beforeunload`
+ * ("Stay") never triggers a surprise delayed reload afterwards.
+ */
+export function triggerManualChunkReload(): void {
+  clearPendingDelayedTimers();
+  armReloadLatchReset();
+  setReloading(true);
+  window.location.reload();
+}
+
 /**
  * Suppress `vite:preloadError` automatic reloads while an optional background
- * chunk (such as PostHog session replay) is being dynamically imported.
- * Uses a ref-counted flag rather than URL matching because Safari omits the
- * failing module URL from its error message.
+ * chunk (such as PostHog session replay or silent shell helpers) is being
+ * dynamically imported. Uses a ref-counted flag rather than URL matching
+ * because Safari omits the failing module URL from its error message.
  */
 export async function withOptionalChunkImport<T>(load: () => Promise<T>): Promise<T> {
   optionalImportSuppressDepth += 1;
@@ -204,22 +267,44 @@ function readGuardRecord(now: number): { record: ReloadGuardRecord; write: (next
 function armReloadLatchReset(): void {
   if (resetTimer !== null) clearTimeout(resetTimer);
   // If the user cancels navigation via `beforeunload` ("Stay"), clear the latch
-  // after a short window so error boundaries don't stay stuck on "Updating…".
+  // after a short window and notify boundaries so they leave "Updating…".
   resetTimer = setTimeout(() => {
     resetTimer = null;
-    reloading = false;
+    setReloading(false);
   }, 5_000);
   (resetTimer as { unref?: () => void }).unref?.();
+}
+
+function waitForOnlineThenReload(): void {
+  if (onlineReloadWatcher) return;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  const onOnline = () => {
+    clearPendingDelayedTimers();
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    setReloading(true);
+    armReloadLatchReset();
+    window.location.reload();
+  };
+  window.addEventListener("online", onOnline);
+  onlineReloadWatcher = () => {
+    window.removeEventListener?.("online", onOnline);
+  };
 }
 
 /**
  * Reload for a failed chunk when the guard allows (web client only). True when
  * an immediate or single delayed retry reload is under way for this kind of
  * failure, so the caller can keep "Updating DAEX…" up and skip its crash report.
- * A reload the user cancelled ("Stay" on beforeunload) leaves the latch set
- * briefly, so only chunk failures are excused by it, never other crashes.
+ *
+ * Delayed retries (`allowDelayed: true`) are opt-in for callers that show an
+ * explicit "Updating DAEX…" screen (`RendererErrorBoundary`, `PageErrorBoundary`,
+ * `WebClientBoot`) so background imports (`vite:preloadError`) never reload a
+ * working tab 25 s later without warning.
  */
-export function reloadForStaleChunk(error: unknown): boolean {
+export function reloadForStaleChunk(
+  error: unknown,
+  options: { allowDelayed?: boolean } = {},
+): boolean {
   if (!isWebClientMode()) return false;
   if (reloading) return isChunkLoadFailure(error);
   if (!isChunkLoadFailure(error)) return false;
@@ -240,7 +325,8 @@ export function reloadForStaleChunk(error: unknown): boolean {
   if (existing === undefined && existingDelayed === undefined && recentCount < MAX_RELOADS_PER_WINDOW) {
     const nextChunks = trimStamps({ ...guard.record.chunks, [key]: now });
     if (!guard.write({ chunks: nextChunks, delayed: guard.record.delayed })) return false;
-    reloading = true;
+    clearPendingDelayedTimers();
+    setReloading(true);
     armReloadLatchReset();
     window.location.reload();
     return true;
@@ -249,15 +335,37 @@ export function reloadForStaleChunk(error: unknown): boolean {
   // Guarded reload failure (e.g. tab reloaded a few seconds after Pages upload
   // before the edge served the new index.html): keep "Updating DAEX…" up and
   // retry once after ~25 s, strictly capped so a broken asset never loops.
-  if (existingDelayed === undefined && recentDelayedCount < MAX_DELAYED_RETRIES_PER_WINDOW) {
+  if (
+    options.allowDelayed === true
+    && existingDelayed === undefined
+    && recentDelayedCount < MAX_DELAYED_RETRIES_PER_WINDOW
+  ) {
     const nextDelayed = trimStamps({ ...guard.record.delayed, [key]: now });
     if (!guard.write({ chunks: guard.record.chunks, delayed: nextDelayed })) return false;
-    reloading = true;
-    if (delayedReloadTimer !== null) clearTimeout(delayedReloadTimer);
+    clearPendingDelayedTimers();
+    setReloading(true);
+
+    const handleOfflineBeforeRetry = () => {
+      clearPendingDelayedTimers();
+      setReloading(false);
+      waitForOnlineThenReload();
+    };
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("offline", handleOfflineBeforeRetry);
+      offlineWatcher = () => {
+        window.removeEventListener?.("offline", handleOfflineBeforeRetry);
+      };
+    }
+
     delayedReloadTimer = setTimeout(() => {
       delayedReloadTimer = null;
+      if (offlineWatcher) {
+        offlineWatcher();
+        offlineWatcher = null;
+      }
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        reloading = false;
+        setReloading(false);
+        waitForOnlineThenReload();
         return;
       }
       armReloadLatchReset();
@@ -272,15 +380,13 @@ export function reloadForStaleChunk(error: unknown): boolean {
 
 /** Test-only reset for unit tests. */
 export function resetStaleChunkReloadForTest(): void {
+  clearPendingDelayedTimers();
   reloading = false;
   optionalImportSuppressDepth = 0;
+  reloadingListeners.clear();
   if (resetTimer !== null) {
     clearTimeout(resetTimer);
     resetTimer = null;
-  }
-  if (delayedReloadTimer !== null) {
-    clearTimeout(delayedReloadTimer);
-    delayedReloadTimer = null;
   }
 }
 

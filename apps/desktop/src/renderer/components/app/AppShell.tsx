@@ -105,16 +105,18 @@ import { CloudPlanMomentWatcher } from "../settings/cloudDashboard/CloudPlanMome
 const CommandPalette = React.lazy(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const ActivityPane = React.lazy(() => import("../activity/ActivityPane").then((m) => ({ default: m.ActivityPane })));
 const LaneShareLinkDialog = React.lazy(() => import("../laneShare/guest/LaneShareLinkLanding").then((m) => ({ default: m.LaneShareLinkDialog })));
-const ChatLaunchesSlideOut = React.lazy(() => import("./ChatLaunchesSlideOut").then((m) => ({ default: m.ChatLaunchesSlideOut })));
-const CloudLaneJobsSlideOut = React.lazy(() => import("../cloudLane/CloudLaneJobsSlideOut").then((m) => ({ default: m.CloudLaneJobsSlideOut })));
+function lazyOptionalShellHelper<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>,
+): React.LazyExoticComponent<T> {
+  return React.lazy(() => withOptionalChunkImport(loader));
+}
+
+const ChatLaunchesSlideOut = lazyOptionalShellHelper(() => import("./ChatLaunchesSlideOut").then((m) => ({ default: m.ChatLaunchesSlideOut })));
+const CloudLaneJobsSlideOut = lazyOptionalShellHelper(() => import("../cloudLane/CloudLaneJobsSlideOut").then((m) => ({ default: m.CloudLaneJobsSlideOut })));
 const ProjectMoveHost = React.lazy(() => import("../projectMove/ProjectMoveHost").then((m) => ({ default: m.ProjectMoveHost })));
 const ProjectNameDialogHost = React.lazy(() => import("../projects/ProjectNameDialog").then((m) => ({ default: m.ProjectNameDialogHost })));
-const SituationalSuggestions = React.lazy(() =>
-  withOptionalChunkImport(() => import("./suggestions/SituationalSuggestions")).then((m) => ({ default: m.SituationalSuggestions })),
-);
-const SurveyHost = React.lazy(() =>
-  withOptionalChunkImport(() => import("./surveys/SurveyHost")).then((m) => ({ default: m.SurveyHost })),
-);
+const SituationalSuggestions = lazyOptionalShellHelper(() => import("./suggestions/SituationalSuggestions").then((m) => ({ default: m.SituationalSuggestions })));
+const SurveyHost = lazyOptionalShellHelper(() => import("./surveys/SurveyHost").then((m) => ({ default: m.SurveyHost })));
 const AutoUpdateBanner = React.lazy(() => import("./AutoUpdateBanner").then((m) => ({ default: m.AutoUpdateBanner })));
 const AppBundleOwnershipBanner = React.lazy(() => import("./AppBundleOwnershipBanner").then((m) => ({ default: m.AppBundleOwnershipBanner })));
 const BrainRecoveryNotice = React.lazy(() => import("./BrainRecoveryNotice").then((m) => ({ default: m.BrainRecoveryNotice })));
@@ -455,7 +457,13 @@ class SilentErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    if (isWebClientMode() && isChunkLoadFailure(error)) return;
+    if (isWebClientMode() && isChunkLoadFailure(error)) {
+      logRendererDebugEvent("renderer.silent_shell_chunk_skipped", {
+        component: this.props.name,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
     if (this.reported) return;
     this.reported = true;
     captureError(error, {

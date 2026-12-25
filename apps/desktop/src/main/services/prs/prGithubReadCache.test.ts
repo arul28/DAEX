@@ -324,6 +324,8 @@ describe("PR security & resilience contracts", () => {
 
       await vi.advanceTimersByTimeAsync(20_000);
       expect(refresh).toHaveBeenCalledTimes(refreshesAfterStart + 2);
+      // Warning is throttled to once per 5 minutes even when config keeps throwing.
+      expect(warn).toHaveBeenCalledTimes(1);
     } finally {
       service.dispose();
       vi.useRealTimers();

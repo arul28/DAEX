@@ -9,6 +9,7 @@ import PierreDiffWorker from "@pierre/diffs/worker/worker.js?worker";
 import { captureError } from "../../../shared/sentry/capture";
 import { attachWorkerErrorHandlers, isOpaqueWorkerLoadError } from "../../lib/workerErrors";
 import { isExpectedChunkReloadError } from "../../lib/staleChunkReload";
+import { isWebClientMode } from "../../lib/webClientMode";
 
 export const DIFF_THEMES = {
   dark: "pierre-dark",
@@ -52,7 +53,13 @@ function scheduleIdleTeardown(): void {
 }
 
 function reportWorkerInitFailure(error: unknown): void {
-  if (reportedWorkerInitFailure || isOpaqueWorkerLoadError(error) || isExpectedChunkReloadError(error)) return;
+  if (
+    reportedWorkerInitFailure
+    || (isWebClientMode() && isOpaqueWorkerLoadError(error))
+    || isExpectedChunkReloadError(error)
+  ) {
+    return;
+  }
   reportedWorkerInitFailure = true;
   captureError(error, {
     fingerprint: ["diff_viewer", "worker_pool", "init"],

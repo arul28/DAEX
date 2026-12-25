@@ -1,31 +1,33 @@
 import React from "react";
-import { ArrowsClockwise, WarningCircle, WifiSlash } from "@phosphor-icons/react";
+import { ArrowsClockwise, WarningCircle } from "@phosphor-icons/react";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { captureError, confirmSentryDelivery } from "../../../shared/sentry/capture";
 import {
   ERROR_PRIMARY_BUTTON,
-  ERROR_SECONDARY_BUTTON,
   ErrorSurfaceCard,
   ErrorSurfaceScreen,
   TechnicalDetailsFold,
 } from "./errorSurfaceKit";
+import {
+  CLEAR_CHUNK_ERROR_STATE,
+  deriveChunkErrorState,
+  handleChunkBoundaryCatch,
+  renderChunkErrorFallback,
+  type ChunkErrorState,
+} from "./chunkErrorSurface";
 import { ReportIssueFooter } from "./ReportIssueFooter";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { isChunkLoadFailure, isStaleChunkReloading, reloadForStaleChunk } from "../../lib/staleChunkReload";
-import { isWebClientMode } from "../../lib/webClientMode";
+import {
+  cancelPendingStaleChunkReload,
+  subscribeStaleChunkReloading,
+} from "../../lib/staleChunkReload";
 import { BRAND } from "../../../shared/brand";
 
 const RENDERER_CRASH_HEADLINE = `${BRAND.NAME} needs to reload this window`;
 
-type RendererErrorBoundaryState = {
+type RendererErrorBoundaryState = ChunkErrorState & {
   hasError: boolean;
   message: string;
-  /** A lazy chunk failed to load: only a page reload fetches it again. */
-  chunkFailure: boolean;
-  /** True while an automatic stale-chunk reload (immediate or delayed) is underway. */
-  chunkReloading: boolean;
-  /** True when the chunk failed because the browser is offline. */
-  chunkOffline: boolean;
   /** This crash's Sentry event, once captured. */
   crashEventId: string | null;
   /** Sentry confirmed it has this crash. */
@@ -33,11 +35,9 @@ type RendererErrorBoundaryState = {
 };
 
 const CLEAR_STATE: RendererErrorBoundaryState = {
+  ...CLEAR_CHUNK_ERROR_STATE,
   hasError: false,
   message: "",
-  chunkFailure: false,
-  chunkReloading: false,
-  chunkOffline: false,
   crashEventId: null,
   errorReportReceived: false,
 };
@@ -45,14 +45,13 @@ const CLEAR_STATE: RendererErrorBoundaryState = {
 export class RendererErrorBoundary extends React.Component<{ children: React.ReactNode }, RendererErrorBoundaryState> {
   state: RendererErrorBoundaryState = CLEAR_STATE;
 
+  private unsubscribeReloading: (() => void) | null = null;
+
   static getDerivedStateFromError(error: unknown): Partial<RendererErrorBoundaryState> {
-    const chunkFailure = isChunkLoadFailure(error);
     return {
       hasError: true,
       message: error instanceof Error ? error.message : String(error),
-      chunkFailure,
-      chunkReloading: chunkFailure && isStaleChunkReloading(),
-      chunkOffline: chunkFailure && isWebClientMode() && typeof navigator !== "undefined" && navigator.onLine === false,
+      ...deriveChunkErrorState(error),
     };
   }
 
@@ -63,35 +62,38 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
    * covers a boundary that catches again after a failed recovery.
    */
   private crashHandled = false;
+  /** True once this boundary armed a stale-chunk reload (including its offline-recovery listener). */
+  private ownsChunkReload = false;
+
+  componentDidMount(): void {
+    this.unsubscribeReloading = subscribeStaleChunkReloading((active) => {
+      if (!this.state.hasError || !this.state.chunkFailure) return;
+      this.setState({
+        chunkReloading: active,
+        chunkOffline: !active && typeof navigator !== "undefined" && navigator.onLine === false,
+      });
+    });
+  }
+
+  componentWillUnmount(): void {
+    this.unsubscribeReloading?.();
+    this.unsubscribeReloading = null;
+    if (this.ownsChunkReload) {
+      this.ownsChunkReload = false;
+      cancelPendingStaleChunkReload();
+    }
+  }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    // Web client after a deploy: a lazy screen's old chunk is gone. The page
-    // reloads (immediately or after a short edge-propagation retry); nothing
-    // here is broken.
-    if (reloadForStaleChunk(error)) {
-      this.setState({ chunkReloading: true });
-      return;
-    }
-    if (isWebClientMode() && isChunkLoadFailure(error)) {
-      // Offline dynamic imports and guarded post-deploy chunk mismatches are
-      // expected browser churn, not fatal application crashes (ADE-WEB-5 / 1T).
-      if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        this.setState({ chunkOffline: true, chunkReloading: false });
-        return;
-      }
-      if (!this.crashHandled) {
-        this.crashHandled = true;
-        captureError(error, {
-          handled: true,
-          level: "warning",
-          fingerprint: ["web", "stale_chunk_after_reload"],
-          tags: {
-            boundary: "root",
-            route: window.location.hash || window.location.pathname,
-            chunk_reload_guarded: "true",
-          },
-        });
-      }
+    const chunkOutcome = handleChunkBoundaryCatch({
+      error,
+      boundary: "root",
+      alreadyCaptured: this.crashHandled,
+    });
+    if (chunkOutcome.handled) {
+      if (chunkOutcome.captured) this.crashHandled = true;
+      if (chunkOutcome.nextState.chunkReloading) this.ownsChunkReload = true;
+      this.setState(chunkOutcome.nextState);
       return;
     }
     if (!this.crashHandled) {
@@ -135,91 +137,14 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
 
   render() {
     if (this.state.hasError) {
-      const { chunkFailure, chunkOffline, chunkReloading, crashEventId, errorReportReceived, message } = this.state;
-      if (chunkFailure && (chunkReloading || isStaleChunkReloading())) {
-        return (
-          <ErrorSurfaceScreen fill="window">
-            <ErrorSurfaceCard
-              tone="neutral"
-              icon={<ArrowsClockwise size={14} weight="bold" aria-hidden="true" />}
-              headline={`Updating ${BRAND.NAME}…`}
-              body="Loading the latest version now."
-            >
-              <div className="mt-4">
-                <button
-                  type="button"
-                  className={ERROR_SECONDARY_BUTTON}
-                  onClick={() => window.location.reload()}
-                >
-                  Reload now
-                </button>
-              </div>
-            </ErrorSurfaceCard>
-          </ErrorSurfaceScreen>
-        );
-      }
-      if (chunkFailure && chunkOffline) {
-        return (
-          <ErrorSurfaceScreen fill="window">
-            <ErrorSurfaceCard
-              tone="neutral"
-              icon={<WifiSlash size={14} weight="bold" aria-hidden="true" />}
-              headline="You're offline"
-              body={`Reconnect to the internet to load ${BRAND.NAME}. Your project, chats and files are safe.`}
-            >
-              <div className="mt-5 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className={ERROR_PRIMARY_BUTTON}
-                  onClick={() => window.location.reload()}
-                >
-                  <ArrowsClockwise size={13} weight="bold" aria-hidden="true" />
-                  Reload
-                </button>
-                <button
-                  type="button"
-                  className={ERROR_SECONDARY_BUTTON}
-                  onClick={() => {
-                    this.crashHandled = false;
-                    this.setState(CLEAR_STATE);
-                  }}
-                >
-                  Try again
-                </button>
-              </div>
-            </ErrorSurfaceCard>
-          </ErrorSurfaceScreen>
-        );
-      }
-      const isWebChunk = chunkFailure && isWebClientMode();
-      if (isWebChunk) {
-        return (
-          <ErrorSurfaceScreen fill="window">
-            <ErrorSurfaceCard
-              tone="neutral"
-              icon={<ArrowsClockwise size={14} weight="bold" aria-hidden="true" />}
-              headline={`A new version of ${BRAND.NAME} is available`}
-              body="Reload this tab to load the latest update. Your project, chats and files are safe."
-            >
-              <div className="mt-5 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className={ERROR_PRIMARY_BUTTON}
-                  onClick={() => window.location.reload()}
-                >
-                  <ArrowsClockwise size={13} weight="bold" aria-hidden="true" />
-                  Reload
-                </button>
-              </div>
-            </ErrorSurfaceCard>
-
-            <TechnicalDetailsFold
-              text={message || "No error message was recorded."}
-              className="mt-4"
-            />
-          </ErrorSurfaceScreen>
-        );
-      }
+      const chunkFallback = renderChunkErrorFallback({
+        fill: "window",
+        state: this.state,
+        message: this.state.message,
+        offlineTarget: BRAND.NAME,
+      });
+      if (chunkFallback) return chunkFallback;
+      const { crashEventId, errorReportReceived, message } = this.state;
       return (
         <ErrorSurfaceScreen fill="window">
             <ErrorSurfaceCard

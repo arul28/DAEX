@@ -85,7 +85,7 @@ describe("accountReader hosted workspace listing", () => {
     await expect(transientReader.answer(scope, { domain: "file", action: "listWorkspaces" })).rejects.toThrow();
     expect(captured).toHaveLength(0);
 
-    // Unexpected server error: rejects AND reports to Sentry with the original cause attached.
+    // Unexpected server error: rejects with its message, reports once per origin with cause attached.
     const rootCause = Object.assign(new Error("HTTP 500 Internal Server Error"), { status: 500 });
     const serverErrReader = createAdeCloudAccountReader({
       hosted: async () => ({}),
@@ -95,6 +95,9 @@ describe("accountReader hosted workspace listing", () => {
       }),
       github: () => null,
     });
+    await expect(serverErrReader.answer(scope, { domain: "file", action: "listWorkspaces" }))
+      .rejects.toThrow("HTTP 500 Internal Server Error");
+    // A second retry for the same origin does not flood Sentry.
     await expect(serverErrReader.answer(scope, { domain: "file", action: "listWorkspaces" })).rejects.toThrow();
     expect(captured).toHaveLength(1);
     expect(captured[0]).toBeInstanceOf(Error);

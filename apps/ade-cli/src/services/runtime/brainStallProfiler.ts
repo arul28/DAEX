@@ -78,12 +78,16 @@ type BrainCpuProfile = {
 };
 
 type BrainStallProfileSummary = {
-  /** Time covered by long busy runs: the freezes the profile caught. */
+  /** Time covered by active (non-OS-pause) busy runs: the freezes the profile caught. */
   frozenMs: number;
+  /** Filtered >1 s JS-leaf OS/VM preemption gap time excluded from freeze attribution. */
+  osPauseMs: number;
   runs: number;
   longestRunMs: number;
   /** Largest single sample-to-sample wall-clock gap inside blamed runs (ms). */
   maxSampleDeltaMs: number;
+  /** True when a non-OS-pause stall contained a single sample gap >1 s (e.g. blocking native call or native preemption). */
+  singleGap: boolean;
   /** The deepest ADE frame of the heaviest stack: the code to fix. */
   culprit: string | null;
   /** The frame the culprit was inside: `all` (SQLite), `readFileSync`, `spawnSync`, or ADE code itself. */
@@ -275,13 +279,25 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   for (const node of profile.nodes) for (const child of node.children ?? []) parentOf.set(child, node.id);
 
   // Long runs of busy samples, as [start, end) sample indexes.
-  const runs: Array<{ start: number; end: number; ms: number }> = [];
+  const runs: Array<{ start: number; end: number; ms: number; nonPauseMs: number; osPauseMs: number }> = [];
   let start = -1;
   let runUs = 0;
+  let runNonPauseUs = 0;
+  let runOsPauseUs = 0;
   const closeRun = (end: number) => {
-    if (start >= 0 && runUs / 1_000 >= MIN_RUN_MS) runs.push({ start, end, ms: runUs / 1_000 });
+    if (start >= 0 && runUs / 1_000 >= MIN_RUN_MS) {
+      runs.push({
+        start,
+        end,
+        ms: runUs / 1_000,
+        nonPauseMs: runNonPauseUs / 1_000,
+        osPauseMs: runOsPauseUs / 1_000,
+      });
+    }
     start = -1;
     runUs = 0;
+    runNonPauseUs = 0;
+    runOsPauseUs = 0;
   };
   for (let index = 0; index < samples.length; index += 1) {
     const node = byId.get(samples[index]!);
@@ -292,6 +308,12 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
     }
     if (start < 0) start = index;
     else runUs += Math.max(0, deltas[index] ?? 0);
+    const sampleUs = Math.max(0, deltas[index + 1] ?? deltas[index] ?? 0);
+    if (isAdeFrame(node.callFrame) && sampleUs > OS_PAUSE_SINGLE_DELTA_US) {
+      runOsPauseUs += sampleUs;
+    } else {
+      runNonPauseUs += sampleUs;
+    }
   }
   closeRun(samples.length);
   if (runs.length === 0) return null;
@@ -309,9 +331,11 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   const selfUs = new Map<string, number>();
   let maxSampleDeltaUs = 0;
   let osPauseUs = 0;
-  let longestActiveBlamedRunUs = 0;
+  let longestNonPauseBlamedRunUs = 0;
+  let blamedActiveUs = 0;
+  let blamedNonPauseUs = 0;
   for (const run of blamed) {
-    let runActiveUs = 0;
+    let runNonPauseTotalUs = 0;
     for (let index = run.start; index < run.end; index += 1) {
       const id = samples[index]!;
       const us = Math.max(0, deltas[index + 1] ?? deltas[index] ?? 0);
@@ -321,14 +345,16 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
         osPauseUs += us;
         continue;
       }
+      runNonPauseTotalUs += us;
+      blamedNonPauseUs += us;
       leafUs.set(id, (leafUs.get(id) ?? 0) + us);
       if (node && !NOT_A_CAUSE.has(node.callFrame.functionName)) {
-        runActiveUs += us;
+        blamedActiveUs += us;
         const label = frameLabel(node.callFrame);
         selfUs.set(label, (selfUs.get(label) ?? 0) + us);
       }
     }
-    if (runActiveUs > longestActiveBlamedRunUs) longestActiveBlamedRunUs = runActiveUs;
+    if (runNonPauseTotalUs > longestNonPauseBlamedRunUs) longestNonPauseBlamedRunUs = runNonPauseTotalUs;
   }
   // The heaviest stack: the leaf node with the most non-pause time, then its callers.
   let heaviest: number | null = null;
@@ -337,10 +363,18 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
     if (!node || NOT_A_CAUSE.has(node.callFrame.functionName)) continue;
     if (heaviest == null || us > (leafUs.get(heaviest) ?? 0)) heaviest = id;
   }
-  const minActiveBlamedMs = nearMisses.length > 0 ? BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS : MIN_RUN_MS;
-  const osPaused = osPauseUs > 0 && (heaviest == null || longestActiveBlamedRunUs / 1_000 < minActiveBlamedMs);
+  const minBlamedNonPauseMs = nearMisses.length > 0 ? BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS : MIN_RUN_MS;
+  const osPaused = osPauseUs > 0 && longestNonPauseBlamedRunUs / 1_000 < minBlamedNonPauseMs;
+  // Only classify as `unknown` when non-cause samples (`(program)` / `(root)`)
+  // dominate the non-pause blamed time (>50%), so a few `(program)` ticks inside
+  // a real JS stall still preserve its culprit while a 3 s `(program)` gap with
+  // 10 ms of JS does not blame an unrelated helper.
+  const unattributedGap = !osPaused && (
+    heaviest == null
+    || (blamedNonPauseUs > 0 && blamedActiveUs / blamedNonPauseUs < 0.5)
+  );
   const frames: CallFrame[] = [];
-  if (!osPaused) {
+  if (!osPaused && !unattributedGap) {
     for (let id: number | undefined = heaviest ?? undefined; id != null; id = parentOf.get(id)) {
       const node = byId.get(id);
       if (!node || node.callFrame.functionName === "(root)") break;
@@ -349,7 +383,7 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   }
   const culpritFrame = frames.find(isAdeFrame) ?? null;
   const leafFrame = frames[0] ?? null;
-  const cause: BrainStallCause = osPaused ? "os-pause" : stallCause(frames);
+  const cause: BrainStallCause = osPaused ? "os-pause" : unattributedGap ? "unknown" : stallCause(frames);
   const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && stableName(frame.functionName))?.functionName ?? null;
   // The cause alone for Node's and SQLite's work: the stack trace says which
   // ADE code asked. ADE's own code, a package's code, and Node module-loader
@@ -362,11 +396,23 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
       ? anchor
       : null;
   const fingerprint = ["brain-stall", cause, ...(attributionKey ? [attributionKey] : [])];
+  const totalOsPauseMs = Math.round(runs.reduce((sum, run) => sum + run.osPauseMs, 0));
+  const rawFrozenMs = Math.round(runs.reduce((sum, run) => sum + run.ms, 0));
+  const rawLongestRunMs = Math.round(Math.max(...runs.map((run) => run.ms)));
+  const nonPauseFrozenMs = Math.round(runs.reduce((sum, run) => sum + run.nonPauseMs, 0));
+  const nonPauseLongestRunMs = Math.round(Math.max(...runs.map((run) => run.nonPauseMs)));
+  // When OS pauses were filtered out and a real stall remains, report non-pause
+  // freeze durations so machinePressure & Sentry reflect real work rather than
+  // filtered VM pauses.
+  const useNonPauseDurations = totalOsPauseMs > 0 && !osPaused;
+  const maxSampleDeltaMs = Math.round(maxSampleDeltaUs / 1_000);
   return {
-    frozenMs: Math.round(runs.reduce((sum, run) => sum + run.ms, 0)),
+    frozenMs: useNonPauseDurations ? nonPauseFrozenMs : rawFrozenMs,
+    osPauseMs: totalOsPauseMs,
     runs: runs.length,
-    longestRunMs: Math.round(Math.max(...runs.map((run) => run.ms))),
-    maxSampleDeltaMs: Math.round(maxSampleDeltaUs / 1_000),
+    longestRunMs: useNonPauseDurations ? nonPauseLongestRunMs : rawLongestRunMs,
+    maxSampleDeltaMs,
+    singleGap: cause !== "os-pause" && maxSampleDeltaMs > OS_PAUSE_SINGLE_DELTA_MS,
     culprit: culpritFrame ? frameLabel(culpritFrame) : null,
     leaf: leafFrame ? frameLabel(leafFrame) : null,
     leafName: leafFrame ? leafFrame.functionName || "(anonymous)" : null,
@@ -515,12 +561,18 @@ export function createBrainStallProfiler(deps: {
       level: "warning",
       stack: stallStackTrace(title, summary.frames),
       fingerprint: summary.fingerprint,
-      tags: { stall_cause: summary.cause, stall_leaf: summary.leafName, stall_anchor: summary.anchor },
+      tags: {
+        stall_cause: summary.cause,
+        stall_leaf: summary.leafName,
+        stall_anchor: summary.anchor,
+        stall_single_gap: summary.singleGap ? "true" : "false",
+      },
       extra: {
         // The minified names, for a build whose source map Sentry lacks.
         culprit: summary.culprit,
         leaf: summary.leaf,
         frozenMs: summary.frozenMs,
+        osPauseMs: summary.osPauseMs,
         runs: summary.runs,
         longestRunMs: summary.longestRunMs,
         maxSampleDeltaMs: summary.maxSampleDeltaMs,
@@ -555,9 +607,11 @@ export function createBrainStallProfiler(deps: {
         stallsInProfile,
         ...pressure,
         frozenMs: summary.frozenMs,
+        osPauseMs: summary.osPauseMs,
         runs: summary.runs,
         longestRunMs: summary.longestRunMs,
         maxSampleDeltaMs: summary.maxSampleDeltaMs,
+        singleGap: summary.singleGap,
         cause: summary.cause,
         culprit: summary.culprit,
         leaf: summary.leaf,

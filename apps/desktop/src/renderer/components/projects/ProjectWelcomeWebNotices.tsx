@@ -71,15 +71,15 @@ export function webZeroMachinesNotice(args: {
         action: null,
       };
     case "auth_expired": {
-      const defaultExpiredMessage = `Your ${BRAND.NAME} account session expired. Sign in again.`;
-      const specificDetail = account.message && account.message.trim() !== defaultExpiredMessage
-        ? account.message
-        : `Your ${BRAND.NAME} session expired.`;
+      const trimmed = account.message?.trim() ?? "";
+      const isGenericExpired = !trimmed || /session expired\.?(?:\s+sign in again\.?)?$/i.test(trimmed);
       return {
         kind: "auth_expired",
         headline: "Sign in again to see your projects.",
-        detail: specificDetail,
-        reassurance: "Your projects are untouched.",
+        detail: isGenericExpired ? null : trimmed,
+        reassurance: isGenericExpired
+          ? `Your ${BRAND.NAME} session expired. Your projects are untouched.`
+          : "Your projects are untouched.",
         action: { label: "Sign in again", onSelect: args.onSignIn, busy: false },
       };
     }
@@ -89,7 +89,7 @@ export function webZeroMachinesNotice(args: {
       // happened, and offered a Retry for a request already running.
       return {
         kind: "loading",
-        headline: "Loading your projects\u2026",
+        headline: "Loading your projects…",
         detail: null,
         action: null,
       };
@@ -97,9 +97,7 @@ export function webZeroMachinesNotice(args: {
       return {
         kind: "directory_unavailable",
         headline: `Couldn't reach ${BRAND.NAME}.`,
-        detail: args.retryError
-          ?? account.message
-          ?? `${BRAND.NAME} didn't answer.`,
+        detail: args.retryError ?? account.message ?? null,
         reassurance: "Only the list failed to load. Your projects are still there, and running work continues.",
         action: {
           label: directoryLoading ? "Retrying…" : "Retry",
@@ -123,6 +121,7 @@ export function useDirectoryUnavailableAutoRetry(args: {
   const { active, busy, onRetry } = args;
   const attemptRef = useRef(0);
   const deferredRef = useRef(false);
+  const pendingOnlineRetryRef = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
   const onRetryRef = useRef(onRetry);
@@ -132,6 +131,7 @@ export function useDirectoryUnavailableAutoRetry(args: {
     if (!active) {
       attemptRef.current = 0;
       deferredRef.current = false;
+      pendingOnlineRetryRef.current = false;
       return;
     }
 
@@ -158,7 +158,17 @@ export function useDirectoryUnavailableAutoRetry(args: {
       onRetryRef.current();
     };
 
-    if (!busy && attemptRef.current < DIRECTORY_UNAVAILABLE_RETRY_DELAYS_MS.length) {
+    if (!busy && pendingOnlineRetryRef.current) {
+      pendingOnlineRetryRef.current = false;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        attemptRef.current = 0;
+        deferredRef.current = true;
+      } else {
+        attemptRef.current = 0;
+        deferredRef.current = false;
+        onRetryRef.current();
+      }
+    } else if (!busy && attemptRef.current < DIRECTORY_UNAVAILABLE_RETRY_DELAYS_MS.length) {
       const delay = DIRECTORY_UNAVAILABLE_RETRY_DELAYS_MS[attemptRef.current]!;
       timer = setTimeout(() => {
         timer = null;
@@ -167,8 +177,16 @@ export function useDirectoryUnavailableAutoRetry(args: {
     }
 
     const handleOnline = () => {
-      if (busyRef.current) return;
       clearTimer();
+      if (busyRef.current) {
+        pendingOnlineRetryRef.current = true;
+        return;
+      }
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        attemptRef.current = 0;
+        deferredRef.current = true;
+        return;
+      }
       deferredRef.current = false;
       attemptRef.current = 0;
       onRetryRef.current();
@@ -193,6 +211,7 @@ export function useDirectoryUnavailableAutoRetry(args: {
   const resetAttempts = useCallback(() => {
     attemptRef.current = 0;
     deferredRef.current = false;
+    pendingOnlineRetryRef.current = false;
   }, []);
 
   return { resetAttempts };
@@ -242,7 +261,7 @@ export function WebZeroMachines({
         detail: lines.length > 0
           ? (
               <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                {lines.map((line) => <span key={line}>{line}</span>)}
+                {lines.map((line, index) => <span key={index}>{line}</span>)}
               </span>
             )
           : undefined,

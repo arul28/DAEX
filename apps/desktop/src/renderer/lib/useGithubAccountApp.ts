@@ -341,9 +341,15 @@ export async function startGithubAccountAppSignIn(
   if (startCancelled(generation)) return "failed";
   grantBefore = before?.connected ? before.connectedAt : null;
   // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
+  let startThrew = false;
   const result = await api.start({ mode: options.mode ?? "auto" }).catch((error: unknown) => {
+    startThrew = true;
     reportGithubConnectError("start_threw", error);
-    return { ok: false as const, error: "unavailable", message: null };
+    return {
+      ok: false as const,
+      error: isTransientNetworkError(error) ? "network" : "unavailable",
+      message: null,
+    };
   });
   // Cancelled while GitHub was opening: nothing waits on it.
   if (startCancelled(generation)) return "failed";
@@ -352,8 +358,10 @@ export async function startGithubAccountAppSignIn(
       ? result.error
       : "error";
     settleGithubConnect({ failure: reason === "error" ? "start_failed" : reason });
-    // Signed out and an older server are states, not faults; anything else the person can't act on is reported.
-    if (reason === "error") reportGithubConnectError(`start_${safeCode(result.error)}`, null, result.error);
+    // Signed out, an older server, and transient network drops are states, not faults; anything else is reported once.
+    if (reason === "error" && !startThrew && !isTransientGithubConnectNetworkError(null, result.error)) {
+      reportGithubConnectError(`start_${safeCode(result.error)}`, null);
+    }
     setPhase({ kind: "failed", reason, message: result.message });
     return "failed";
   }

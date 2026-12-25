@@ -99,7 +99,14 @@ final class MediaSource {
         guard let track = tracks.first else {
             throw MediaError("The input has no video track: \(url.lastPathComponent)")
         }
-        let (naturalSize, transform, timeRange) = try await track.load(.naturalSize, .preferredTransform, .timeRange)
+        let naturalSize: CGSize
+        let transform: CGAffineTransform
+        let timeRange: CMTimeRange
+        do {
+            (naturalSize, transform, timeRange) = try await track.load(.naturalSize, .preferredTransform, .timeRange)
+        } catch {
+            throw MediaError.describing(error, context: "Could not read video track properties (\(url.lastPathComponent))")
+        }
         let duration = (try? await asset.load(.duration)) ?? .invalid
         guard naturalSize.width >= 1, naturalSize.height >= 1 else {
             throw MediaError("The input's video track has no picture size: \(url.lastPathComponent)")
