@@ -8,6 +8,7 @@ import {
   adeCloudInstanceIdForBinding,
   adeCloudInstanceIdForMachine,
   adeCloudLaneComputersNow,
+  adeCloudLaneIndexRead,
   adeCloudRunnersNow,
   cloudRunnersForChats,
   subscribeAdeCloudLaneComputers,
@@ -15,7 +16,8 @@ import {
 } from "../../state/adeCloudLaneIndex";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { rootAppStoreApi } from "../../state/appStore";
-import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
+import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession, savedChatSession, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
+import { savedTerminalAddress, savedTerminalSession } from "../../state/cloudSavedTerminals";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 import { personalCallResult } from "../personalChats/personalAgentChatApi";
 
@@ -27,6 +29,7 @@ type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessi
 const readRows = new Map<string, SessionLike>();
 const readListeners = new Set<() => void>();
 const BORROWER_READ_MS = 2_000;
+const LANE_READ_MS = 5_000;
 const MAX_PARENT_STEPS = 4;
 /** Grows with each account change: a read that began before it keeps nothing. */
 let accountReads = 0;
@@ -48,11 +51,15 @@ function cloudInstanceIdOf(machine: ReturnType<typeof otherMachines>[number]): s
   return adeCloudInstanceIdForMachine({ machineKey: machine.accountMachineKey ?? machine.machineId, targetId: machine.targetId, hostname });
 }
 
-/** Each chat once: a listed row first, then one read for a question, then what the caller knows. */
+/** The id a computer is borrowed under: the row of a saved CLI session has an id of its own in the lists. */
+const borrowerIdOf = (id: string): string => savedTerminalAddress(id)?.sessionId ?? id;
+
+/** Each chat once, under the id it borrows with: a listed row first, then one read for a question, then what the caller knows. */
 function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): SessionLike[] {
   const byId = new Map<string, SessionLike>();
   for (const session of [...listedSessions(), ...readRows.values(), ...(extraSessions ?? [])]) {
-    if (session.id && !byId.has(session.id)) byId.set(session.id, session);
+    const id = borrowerIdOf(session.id);
+    if (id && !byId.has(id)) byId.set(id, id === session.id ? session : { ...session, id });
   }
   return [...byId.values()];
 }
@@ -147,6 +154,44 @@ export async function readBorrowers(bindings: Bindings = [], personalMachineIds:
   window.clearTimeout(timer);
 }
 
+/**
+ * The saved chats and CLI sessions of a lane whose computer is gone, from the account: this window's lists hold only the
+ * open project's, and Settings lists the lanes of every project. It reads nothing when no computer is borrowed, wakes no
+ * computer and gives up after 5 seconds.
+ */
+export async function readSavedSessionsOfLane(laneId: string): Promise<SessionLike[]> {
+  if (!adeCloudRunnersNow().length) return [];
+  const sessions: SessionLike[] = [];
+  const failed = (error: unknown) => console.warn("[cloud] reading the saved chats of a lane failed", error instanceof Error ? error.message : String(error));
+  let inTime = true;
+  const readPages = async (readPage: (cursor: string | null) => Promise<string | null>): Promise<void> => {
+    try {
+      for (let cursor = await readPage(null); cursor && inTime;) cursor = await readPage(cursor);
+    } catch (error) {
+      failed(error);
+    }
+  };
+  let timer: number | undefined;
+  await Promise.race([
+    Promise.all([
+      readPages(async (cursor) => {
+        const list = await window.ade.cloud?.savedChats?.list({ laneId, limit: 500, cursor });
+        for (const row of list?.chats ?? []) if (row.laneId === laneId) sessions.push(savedChatSession(row));
+        return list?.nextCursor ?? null;
+      }),
+      readPages(async (cursor) => {
+        const list = await window.ade.adeCloud?.savedSessions({ laneId, cursor });
+        for (const row of list?.sessions ?? []) if (row.laneId === laneId) sessions.push(savedTerminalSession(row));
+        return list?.nextCursor ?? null;
+      }),
+    ]),
+    new Promise<void>((resolve) => { timer = window.setTimeout(resolve, LANE_READ_MS); }),
+  ]);
+  inTime = false;
+  window.clearTimeout(timer);
+  return sessions;
+}
+
 let reading = false;
 
 async function readOnce(read: () => Promise<void>): Promise<boolean> {
@@ -211,7 +256,7 @@ function expandWithDescendants(
   const ids = new Set<string>();
   for (const raw of rootIds) {
     const id = raw?.trim();
-    if (id) ids.add(id);
+    if (id) ids.add(borrowerIdOf(id));
   }
   if (ids.size === 0) return ids;
   let grew = true;
@@ -332,6 +377,8 @@ function chatIdsOfLanes(lanes: ReadonlySet<string>, sessions: readonly SessionLi
  */
 function chatIdsOfComputers(instanceIds: ReadonlySet<string>, lanes: ReadonlySet<string>, sessions: readonly SessionLike[]): Set<string> {
   const chats = chatIdsOfLanes(lanes, sessions, chatIdsOnComputers(instanceIds));
+  // The copy from before this window opened can name a home that is gone by now: then one name too many is better.
+  if (!adeCloudLaneIndexRead()) return chats;
   for (const { chatId, chatInstanceIds } of adeCloudRunnersNow()) {
     if (chatInstanceIds?.some((id) => !instanceIds.has(id))) chats.delete(chatId);
   }

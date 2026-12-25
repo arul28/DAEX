@@ -69,7 +69,7 @@ export type AdeCloudRunnerComputer = AdeCloudComputerFacts & {
   name: string;
   projectOrigin: string | null;
   machineKey: string | null;
-  /** The cloud computers its chat lives on, as the server said: not in the saved copy, a chat moves. */
+  /** The cloud computers its chat lives on, as the server said. */
   chatInstanceIds?: readonly string[];
 };
 
@@ -262,8 +262,9 @@ function noteCloudLaneComputers(
   computers: readonly AdeCloudLaneComputer[],
   cloudComputers: readonly AdeCloudComputerId[] = state.cloudComputers,
   runners: readonly AdeCloudRunnerComputer[] = state.runners,
+  /** When the account's computers were read; a change this window makes itself is no read. */
+  readAtMs: number | null = Date.now(),
 ): void {
-  const readAtMs = Date.now();
   if (state.known && state.readAtMs !== null && signature(computers, cloudComputers, runners) === signature(state.computers, state.cloudComputers, state.runners)) {
     // Same list: fresher, but nothing for a listener to redraw.
     state = { ...state, readAtMs };
@@ -281,6 +282,7 @@ function noteCloudLaneComputers(
       machineKey: r.machineKey,
       state: r.state,
       ...(r.os ? { os: r.os } : {}),
+      ...(r.chatInstanceIds ? { chatInstanceIds: r.chatInstanceIds } : {}),
     })),
   });
   emit();
@@ -325,9 +327,17 @@ export function forgetCloudLaneComputer(instanceId: string, machineKey: string |
   for (const key of [gone?.machineKey, machineKey]) if (key?.trim()) forgotten.add(key.trim());
   const computers = state.computers.filter((computer) => computer.instanceId !== instanceId);
   const cloudComputers = state.cloudComputers.filter((computer) => computer.instanceId !== instanceId);
-  const runners = state.runners.filter((runner) => runner.instanceId !== instanceId);
-  if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length && runners.length === state.runners.length) return;
-  noteCloudLaneComputers(computers, cloudComputers, runners);
+  // A chat that borrowed lives there no longer: a delete question counts only the computers that stay.
+  const runners = state.runners.filter((runner) => runner.instanceId !== instanceId)
+    .map((runner) => (runner.chatInstanceIds?.includes(instanceId) ? { ...runner, chatInstanceIds: runner.chatInstanceIds.filter((id) => id !== instanceId) } : runner));
+  if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length
+    && runners.length === state.runners.length && runners.every((runner, index) => runner === state.runners[index])) return;
+  noteCloudLaneComputers(computers, cloudComputers, runners, state.readAtMs);
+}
+
+/** Whether this window read the account's computers itself: until then the index is the copy it kept. */
+export function adeCloudLaneIndexRead(): boolean {
+  return state.readAtMs !== null;
 }
 
 /**
