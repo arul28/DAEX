@@ -4385,7 +4385,7 @@ function probeRestingCloudComputers(): void {
       let fellAsleep = false;
       for (const connection of droppedCloudConnections(Date.now())) {
         const targetId = connection.target.id;
-        if (askedDrops.has(targetId) && askedDrops.get(targetId) !== runtime.dropsByMachineId.get(targetId)) continue;
+        if (askedDrops.get(targetId) !== runtime.dropsByMachineId.get(targetId)) continue;
         const box = cloudBoxForMachine(result.machines, {
           machineKey: cloudKeyOfConnection(connection),
           hostname: connection.target.hostname,
@@ -4774,6 +4774,8 @@ function attach(): void {
       probeRestingCloudComputers();
       connectUnpairedRunningCloudLanes();
       scheduleRefresh("status");
+      // The open tab's own computer can have gone to sleep while nobody asked.
+      scheduleCloudSavedChatsRefresh(savedChatsContext);
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     runtime.disposers.push(() => {

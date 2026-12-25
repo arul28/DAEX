@@ -1430,6 +1430,7 @@ export function shouldHoldThreadCommentOnDevice(
   if (machineRests) return true;
   if (isSavedChatsPin(pin)) return true;
   if (!isCloudPin(pin)) return false;
-  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId];
-  return slice != null ? !slice.online : asleepCloudTargetIds.has(pin.targetId);
+  // A read that fails as the computer falls asleep can leave its rows "online" for a moment.
+  if (asleepCloudTargetIds.has(pin.targetId)) return true;
+  return rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId]?.online === false;
 }
