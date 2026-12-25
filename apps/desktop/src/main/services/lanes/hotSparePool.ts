@@ -1420,19 +1420,19 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         cleanUp(slotId, () => cleanupLaneRecycleArtifacts(args.laneId));
 
         let occupiedTargetError: Error | null = null;
+        const inspectMovedTarget = (): "ours" | "absent" | "other" | "unknown" => {
+          const st = lstatSafe(args.targetWorktreePath);
+          if (st === undefined) return "absent";
+          if (st === "error") return "unknown";
+          if (st.isSymbolicLink()) return "other";
+          try {
+            const live = fs.realpathSync.native(args.targetWorktreePath);
+            return !movedTargetRealPath || pathsEqual(live, movedTargetRealPath) ? "ours" : "other";
+          } catch (inspectErr) {
+            return (inspectErr as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "absent" : "unknown";
+          }
+        };
         if (movedFolder) {
-          const inspectMovedTarget = (): "ours" | "absent" | "other" | "unknown" => {
-            const st = lstatSafe(args.targetWorktreePath);
-            if (st === undefined) return "absent";
-            if (st === "error") return "unknown";
-            if (st.isSymbolicLink()) return "other";
-            try {
-              const live = fs.realpathSync.native(args.targetWorktreePath);
-              return !movedTargetRealPath || live === movedTargetRealPath ? "ours" : "other";
-            } catch (inspectErr) {
-              return (inspectErr as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "absent" : "unknown";
-            }
-          };
           let renameCleanupErr: unknown = null;
           try {
             const quarantined =
@@ -1567,7 +1567,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         }
 
         if (args.signal?.aborted) throw error;
-        if (isAlreadyExistsBranchError(error)) throw error;
 
         lastFailureReason = error instanceof Error ? error.message : String(error);
         lastSignalReason = claimRollbackSignalReason(error);
@@ -1582,6 +1581,20 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           logger.warn("lane.hot_spare.claim_rollback", rollbackMeta);
         } else {
           logger.error("lane.hot_spare.claim_rollback", rollbackMeta);
+        }
+        if (isAlreadyExistsBranchError(error)) {
+          // Keep throwing the branch-conflict error so `laneService` recognizes it as a
+          // conflict and never deletes the other process's existing branch. Because
+          // `laneService` skips failure cleanup on conflicts, schedule pinned off-process
+          // background removal for our moved spare folder if both renames failed.
+          if (movedFolder && inspectMovedTarget() === "ours") {
+            removeLaneTrashInBackground(
+              args.targetWorktreePath,
+              logger,
+              movedTargetRealPath ? { expectedRealPath: movedTargetRealPath } : undefined,
+            );
+          }
+          throw error;
         }
         if (occupiedTargetError) throw occupiedTargetError;
         return null;

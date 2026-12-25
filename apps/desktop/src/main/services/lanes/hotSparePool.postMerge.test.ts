@@ -921,11 +921,12 @@ describe("the record of a lane whose setup copies packages itself", () => {
     } catch (err) {
       caught10 = err;
     }
+    const rmCalls10 = rmSpy10.mock.calls.length;
     vi.restoreAllMocks();
     expect(caught10).toBeInstanceOf(Error);
     expect((caught10 as Error).message).toMatch(/EBUSY|vacate/i);
     expect(((caught10 as Error & { cause?: unknown }).cause as Error | undefined)?.message).toBe("forced claim failure");
-    expect(rmSpy10).not.toHaveBeenCalled();
+    expect(rmCalls10).toBe(0);
     expect(loggedEvents10.some((e) => e.event === "lane.hot_spare.claim_rollback" && e.meta?.error === "forced claim failure")).toBe(true);
     // Second healthy spare must still survive untouched!
     const remainingSlots10 = fs.readdirSync(path.join(sub8.pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"));
@@ -946,6 +947,56 @@ describe("the record of a lane whose setup copies packages itself", () => {
     expect(res11.hit).toBe(false);
     expect(fs.readdirSync(path.join(sub8.pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"))).toHaveLength(2);
     fs.rmSync(target11, { recursive: true, force: true });
+
+    // 12. Branch-conflict rollback with held target logs claim_rollback, preserves the existing branch
+    //     by rethrowing the branch-conflict error, and keeps the second spare intact.
+    const target12 = path.join(sub9WorktreesDir, "lane-12-branch-conflict");
+    const loggedEvents12: Array<{ event: string; meta?: Record<string, unknown> }> = [];
+    const sub12Pool = createLaneHotSparePool({
+      projectRoot: sub8.root,
+      worktreesDir: sub9WorktreesDir,
+      defaultBaseRef: "main",
+      getConfig: () => ({ targetCount: 2 }),
+      logger: {
+        debug: () => {},
+        info: () => {},
+        warn: (event: string, meta?: Record<string, unknown>) => { loggedEvents12.push({ event, meta }); },
+        error: (event: string, meta?: Record<string, unknown>) => { loggedEvents12.push({ event, meta }); },
+      } as never,
+      getFreeDiskBytesFn: async () => null,
+      renameSyncFn: (src, dst) => {
+        if (src === target12) {
+          throw Object.assign(new Error("EBUSY held"), { code: "EBUSY" });
+        }
+        fs.renameSync(src, dst);
+      },
+      sleepFn: async () => {},
+      defaultRacyWaitMs: 0,
+    });
+    const trashSpy12 = vi.spyOn(laneFolderRemoval, "removeLaneTrashInBackground").mockImplementation(() => {});
+    await expect(sub12Pool.claimSpare({
+      laneId: "00000012-2222-4222-8222-222222222222",
+      branchRef: "daex/lane-12-branch-conflict",
+      startPoint: "main",
+      targetWorktreePath: target12,
+      branchPreexisted: false,
+      onClaimStep: async (step) => {
+        if (step === "advance_branch") {
+          await gitModule.runGit(["branch", "daex/lane-12-branch-conflict", "main"], { cwd: sub8.root });
+        }
+      },
+    })).rejects.toThrow(/already exists/i);
+    const trashCalls12 = [...trashSpy12.mock.calls];
+    vi.restoreAllMocks();
+    expect(loggedEvents12.some((e) => e.event === "lane.hot_spare.claim_rollback")).toBe(true);
+    expect(trashCalls12).toHaveLength(1);
+    expect(trashCalls12[0]![0]).toBe(target12);
+    expect(trashCalls12[0]![2]).toEqual({ expectedRealPath: fs.realpathSync.native(target12) });
+    // Existing branch created by another process must still exist!
+    expect((await gitModule.runGit(["show-ref", "--verify", "--quiet", "refs/heads/daex/lane-12-branch-conflict"], { cwd: sub8.root })).exitCode).toBe(0);
+    // Second spare must still survive!
+    expect(fs.readdirSync(path.join(sub8.pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"))).toHaveLength(1);
+    fs.rmSync(target12, { recursive: true, force: true });
   });
 
   it("keeps surviving spare during an in-flight claimSpare and protects active cross-process claim in Step 2b", async () => {

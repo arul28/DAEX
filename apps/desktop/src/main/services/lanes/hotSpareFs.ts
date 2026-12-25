@@ -726,11 +726,6 @@ async function drainBounded<T>(
   });
 }
 
-/**
- * Copy one file, copy-on-write where the disk can. Never a hard link: an edit
- * in one lane's `node_modules` would reach every other lane. A file another
- * program holds for a moment (a virus scan, on Windows) is tried again.
- */
 function realpathNativeAsync(target: string): Promise<string> {
   return new Promise((resolve, reject) => {
     nonAsarFs.realpath.native(target, (err, resolved) => {
@@ -740,6 +735,11 @@ function realpathNativeAsync(target: string): Promise<string> {
   });
 }
 
+/**
+ * Copy one file, copy-on-write where the disk can. Never a hard link: an edit
+ * in one lane's `node_modules` would reach every other lane. A file another
+ * program holds for a moment (a virus scan, on Windows) is tried again.
+ */
 async function cloneFile(
   srcFile: string,
   dstFile: string,
