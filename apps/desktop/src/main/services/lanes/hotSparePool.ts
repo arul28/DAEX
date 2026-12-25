@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
@@ -49,6 +49,7 @@ import {
   lockfileHashesMatch,
   lockfilesDifferOnlyInLineEndings,
   MANIFEST_WRITING_SUFFIX,
+  manifestWritersInUse,
   NODE_MODULES_CACHE_NAMES,
   npmInstallTime,
   npmSettingsChangeInstall,
@@ -56,6 +57,7 @@ import {
   readJsonFileSafe,
   readSpareSlotMeta,
   readVerifiedInstalls,
+  removeFileWithRetry,
   removeGitAdminDirSafe,
   removeStaleLockFile,
   renameWithWindowsRetry,
@@ -1160,6 +1162,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
               fs.copyFileSync(srcManifest, laneManifestPath(args.laneId));
               fs.rmSync(srcManifest, { force: true });
             }
+            try {
+              // For maintenance it is as new as the lane. A rename doesn't say so on every disk, such as exFAT.
+              const now = new Date();
+              fs.utimesSync(laneManifestPath(args.laneId), now, now);
+            } catch {
+              // Its `ctime` says so on the others.
+            }
           }
         }
 
@@ -1568,11 +1577,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           return false;
         }
       });
-    if (validRoots.length === 0) return;
+    // Nor through a link: what is written there is never removed again.
+    if (validRoots.length === 0 || !isHotSparePoolInPlace(projectRoot, poolRoot)) return;
 
     ensurePoolDirs();
     const before = readProvenanceForCleanup(laneId);
     const copied = await buildDepTreeManifest(worktreePath, validRoots, before?.depRoots);
+    // Again: a link can have taken its place meanwhile.
+    if (!isHotSparePoolInPlace(projectRoot, poolRoot)) return;
     const isCopiedOver = (root: string): boolean =>
       copied.roots.some((other) => isPathInside(root, other) || isPathInside(other, root));
     const hashesNow = (root: string): Record<string, string> => lockfileHashesOf(copied.lockfileHashes, root);
@@ -1583,8 +1595,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (before && !existing) return;
     const unusedInstalls = existing?.unusedInstalls?.filter((root) => !isCopiedOver(root)) ?? [];
     const saved = existing ? readSavedManifest(existing) : "missing";
-    if (saved === "unreadable" && unusedInstalls.length > 0) {
-      // Without it nobody could tell any more whether these are still the spare's copies.
+    if (saved === "unreadable" && (unusedInstalls.length > 0 || existing?.depRoots.some((root) => !isCopiedOver(root)))) {
+      // Without it nobody could tell any more whether these are still the spare's copies. It may only be held for a
+      // moment, so the record keeps what it says of them.
       throw new Error("The lane's manifest of its packages can't be read.");
     }
     // The record has one hash for a lockfile. So another copy only stays in use when the record and the manifest
@@ -1620,12 +1633,16 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       depManifestFile: manifestFile,
     };
     let isSaved = false;
+    const token = randomUUID();
+    manifestWritersInUse.add(token);
     try {
-      writeFileAtomic(markerPath, JSON.stringify({ pid: process.pid }));
+      writeFileAtomic(markerPath, JSON.stringify({ pid: process.pid, token }));
       writeFileAtomic(manifestPath, JSON.stringify(manifest));
       saveLaneProvenance(provenance);
       isSaved = true;
     } finally {
+      // From here on maintenance may remove the marker, should a program hold it now.
+      manifestWritersInUse.delete(token);
       if (!isSaved) removeLaneFile(laneId, manifestPath);
       removeLaneFile(laneId, markerPath);
     }
@@ -1635,10 +1652,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (old && old !== manifestFile && laneIdOfManifest(old) === laneId) removeLaneFile(laneId, path.join(laneManifestsDir, old));
   };
 
-  /** Never throws: a file that a program holds is left for maintenance, and nothing after it is held up. */
+  /**
+   * Never throws: a file that a program holds is left for maintenance, and nothing after it is held up. Nor does it
+   * remove one through a link that took the place of a pool folder: a lane's files also go when the pool is off for that.
+   */
   const removeLaneFile = (laneId: string, file: string): void => {
     try {
-      fs.rmSync(file, { force: true });
+      removeFileWithRetry(file, () => isAtOwnPlace(projectRoot, path.dirname(file)));
     } catch (error) {
       logger.warn("lane.hot_spare.lane_file_cleanup_failed", { laneId, file: path.basename(file), error: errorMessageOf(error) });
     }
@@ -1646,6 +1666,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   /** Remove all the lane's manifests and their markers, also those a crash left. */
   const removeLaneManifests = (laneId: string): void => {
+    if (!isAtOwnPlace(projectRoot, laneManifestsDir)) return;
     let names: string[] = [];
     try {
       names = fs.readdirSync(laneManifestsDir);
