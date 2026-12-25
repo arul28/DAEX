@@ -263,15 +263,18 @@ function isMarkerAbandoned(marker: string, content: string): boolean {
 }
 
 /** Make the marker, or return false when there is one. Nobody sees it without its owner in it. */
-function makeMarker(marker: string, token: string): boolean {
+function makeMarker(marker: string, token: string, stillInPlace: () => boolean = () => true): boolean {
+  if (!stillInPlace()) return false;
   const owner = JSON.stringify({ pid: process.pid, token });
   const draft = `${marker}.${token}`;
   try {
     fs.writeFileSync(draft, owner, { flag: "wx" });
     try {
+      if (!stillInPlace()) return false;
       fs.linkSync(draft, marker);
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code === "EEXIST") return false;
+      if (!stillInPlace()) return false;
       // A disk without hard links, such as exFAT.
       fs.writeFileSync(marker, owner, { flag: "wx" });
     }
@@ -279,7 +282,7 @@ function makeMarker(marker: string, token: string): boolean {
   } catch {
     return false;
   } finally {
-    deleteLockFile(draft);
+    deleteLockFile(draft, stillInPlace);
   }
 }
 
@@ -291,27 +294,33 @@ function makeMarker(marker: string, token: string): boolean {
  * nobody can put another in its place. A marker that a crash left is removed in
  * the same way, and the lock itself at the next try.
  */
-function removeLockFile(lockPath: string, content: string, stillGoes: () => boolean = () => true): boolean {
-  if (!stillGoes() || readLockFile(lockPath) !== content) return false;
+function removeLockFile(
+  lockPath: string,
+  content: string,
+  stillGoes: () => boolean = () => true,
+  stillInPlace: () => boolean = () => true,
+): boolean {
+  if (!stillInPlace() || !stillGoes() || readLockFile(lockPath) !== content) return false;
   const marker = `${lockPath}.${createHash("sha256").update(content).digest("hex").slice(0, 16)}`;
   const token = randomUUID();
   markersInUse.add(token);
   try {
-    if (!makeMarker(marker, token)) {
+    if (!makeMarker(marker, token, stillInPlace)) {
+      if (!stillInPlace()) return false;
       const left = readLockFile(marker);
       if (left === null) return false;
-      const isAbandoned = (): boolean => isMarkerAbandoned(marker, left);
-      if (isAbandoned()) removeLockFile(marker, left, isAbandoned);
+      const isAbandoned = (): boolean => stillInPlace() && isMarkerAbandoned(marker, left);
+      if (isAbandoned()) removeLockFile(marker, left, isAbandoned, stillInPlace);
       return false;
     }
     try {
-      const goes = (): boolean => readLockFile(lockPath) === content && stillGoes();
+      const goes = (): boolean => stillInPlace() && stillGoes() && readLockFile(lockPath) === content;
       if (!goes()) return false;
       // Asked again before each try: its worker can renew the lock while a program holds the file.
       deleteLockFile(lockPath, goes);
-      return !fs.existsSync(lockPath);
+      return stillInPlace() && !fs.existsSync(lockPath);
     } finally {
-      deleteLockFile(marker);
+      deleteLockFile(marker, stillInPlace);
     }
   } finally {
     markersInUse.delete(token);
@@ -323,7 +332,7 @@ export function removeStaleLockFile(lockPath: string, stillInPlace: () => boolea
   const isStale = (): boolean => stillInPlace() && isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS);
   if (!stillInPlace()) return false;
   const content = readLockFile(lockPath);
-  return content !== null && isStale() && removeLockFile(lockPath, content, isStale);
+  return content !== null && isStale() && removeLockFile(lockPath, content, isStale, stillInPlace);
 }
 
 /**
@@ -341,7 +350,9 @@ export function holdLockFile(
   payload: { laneId?: string; targetWorktreePath?: string },
   platform: NodeJS.Platform = process.platform,
   onLost?: () => void,
+  stillInPlace: () => boolean = () => true,
 ): HeldLock | null {
+  if (!stillInPlace()) return null;
   const token = randomUUID();
   const content = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token, ...payload });
   let fd: number;
@@ -420,7 +431,7 @@ export function holdLockFile(
       ended = true;
       clearInterval(renewal);
       closeAsOld(fd);
-      removeLockFile(lockPath, content);
+      removeLockFile(lockPath, content, () => true, stillInPlace);
     },
   };
 }
@@ -1331,14 +1342,36 @@ export function quarantineAndRemoveDir(
   label: string,
   renameSyncFn: (src: string, dst: string) => void,
   logger: Logger,
+  guards?: { isSourceInPlace?: () => boolean; isQuarantineInPlace?: () => boolean },
 ): void {
-  if (!fs.existsSync(dirToRemove)) return;
+  let sourceRealPath: string;
   try {
-    fs.mkdirSync(quarantineDir, { recursive: true });
-    const target = path.join(quarantineDir, `${label}-${randomBytes(4).toString("hex")}`);
-    renameSyncFn(dirToRemove, target);
-    removeLaneTrashInBackground(target, logger);
+    const st = fs.lstatSync(dirToRemove, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink()) return;
+    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return;
+    sourceRealPath = fs.realpathSync.native(dirToRemove);
   } catch {
-    removeLaneTrashInBackground(dirToRemove, logger);
+    return;
+  }
+  try {
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return;
+    fs.mkdirSync(quarantineDir, { recursive: true });
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return;
+    const quarantineRealPath = fs.realpathSync.native(quarantineDir);
+    const targetName = `${label}-${randomBytes(4).toString("hex")}`;
+    const target = path.join(quarantineDir, targetName);
+    const expectedTargetRealPath = path.join(quarantineRealPath, targetName);
+    renameSyncFn(dirToRemove, target);
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return;
+    removeLaneTrashInBackground(target, logger, { expectedRealPath: expectedTargetRealPath });
+  } catch {
+    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return;
+    try {
+      const st = fs.lstatSync(dirToRemove, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || fs.realpathSync.native(dirToRemove) !== sourceRealPath) return;
+    } catch {
+      return;
+    }
+    removeLaneTrashInBackground(dirToRemove, logger, { expectedRealPath: sourceRealPath });
   }
 }

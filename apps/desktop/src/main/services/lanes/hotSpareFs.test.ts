@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
+import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import {
   classifyPureLockfileNodeInstallCommand,
   cloneEntryPreservingSymlinks,
@@ -599,6 +600,59 @@ describe("a lock that another worker takes over", () => {
     expect(refused).toBe(1);
     // Only the lock is left, not the marker beside it.
     expect(fs.readdirSync(path.dirname(lockPath))).toEqual(["warm.lock"]);
+  });
+
+  it("stops removing locks, markers, and trees when stillInPlace flips false or target realpath changes", async () => {
+    // 1. removeStaleLockFile returns false (and preserves marker/lock) if stillInPlace flips false mid-retry,
+    //    even if the lock path looks missing in a redirected directory.
+    const dir = tempDir();
+    const lockPath = path.join(dir, "warm.lock");
+    fs.utimesSync(write(dir, "warm.lock", { pid: 99_999_999, token: "stale" }), OLD, OLD);
+    let inPlace = true;
+    const rmSync = fs.rmSync;
+    let firstBusy = true;
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (target === lockPath && firstBusy) {
+        firstBusy = false;
+        inPlace = false;
+        rmSync(lockPath, { force: true });
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+      rmSync(target, options);
+    });
+    expect(removeStaleLockFile(lockPath, () => inPlace)).toBe(false);
+    // Marker wasn't deleted through the redirected folder once inPlace flipped false.
+    expect(fs.readdirSync(dir).some((name) => name.startsWith("warm.lock."))).toBe(true);
+    vi.restoreAllMocks();
+
+    // 2. holdLockFile release() does not read/create markers in a redirected directory once stillInPlace is false.
+    const dir2 = tempDir();
+    const lock2Path = path.join(dir2, "slot.claim.lock");
+    let lock2InPlace = true;
+    const lock2 = holdLockFile(lock2Path, { laneId: "evict" }, process.platform, undefined, () => lock2InPlace);
+    expect(lock2).not.toBeNull();
+    lock2InPlace = false;
+    const readSpy = vi.spyOn(fs, "readFileSync");
+    lock2!.release();
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(fs.existsSync(lock2Path)).toBe(true);
+    vi.restoreAllMocks();
+
+    // 3. removeTreeOffProcess refuses with ECHANGED when a parent folder was swapped for a link to elsewhere.
+    const root = tempDir();
+    const elsewhere = tempDir();
+    const quarantine = path.join(root, "quarantine");
+    const entry = path.join(quarantine, "trash-1");
+    fs.mkdirSync(entry, { recursive: true });
+    fs.writeFileSync(path.join(entry, "a.txt"), "pool");
+    const expectedRealPath = fs.realpathSync.native(entry);
+    const outsideEntry = path.join(elsewhere, "quarantine", "trash-1");
+    fs.mkdirSync(outsideEntry, { recursive: true });
+    fs.writeFileSync(path.join(outsideEntry, "keep.txt"), "keep");
+    fs.renameSync(quarantine, path.join(root, "old-quarantine"));
+    createTestDirectoryLink(path.join(elsewhere, "quarantine"), quarantine);
+    await expect(removeTreeOffProcess(entry, { expectedRealPath })).rejects.toMatchObject({ code: "ECHANGED" });
+    expect(fs.readFileSync(path.join(outsideEntry, "keep.txt"), "utf8")).toBe("keep");
   });
 
   it("is not renewed by the first worker, which closes its own file", () => {

@@ -84,7 +84,6 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     evictedSpares: 0,
   };
 
-  const isPoolInPlace = (): boolean => fs.existsSync(poolRoot) && isHotSparePoolInPlace(projectRoot, poolRoot);
   const lstatSafe = (target: string): fs.Stats | undefined | "error" => {
     try {
       return fs.lstatSync(target, { throwIfNoEntry: false });
@@ -92,15 +91,22 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
       return "error";
     }
   };
+  const isPoolInPlace = (): boolean => {
+    const st = lstatSafe(poolRoot);
+    return Boolean(st && st !== "error" && st.isDirectory() && !st.isSymbolicLink() && isHotSparePoolInPlace(projectRoot, poolRoot));
+  };
   /**
    * True when `dir` (a direct child of `poolRoot`) is a real folder at its own place under
-   * `projectRoot`, or does not exist yet while its parent (`poolRoot`) is at its own place.
-   * Fails closed on symlinks/junctions, non-directories, or stat errors.
+   * `projectRoot`, or does not exist yet while its parent (`poolRoot`) is a real directory
+   * at its own place. Fails closed on symlinks/junctions, non-directories, or stat errors.
    */
   const isPoolChildInPlace = (dir: string): boolean => {
     const st = lstatSafe(dir);
     if (st === "error") return false;
-    return st ? st.isDirectory() && !st.isSymbolicLink() && isAtOwnPlace(projectRoot, dir) : isAtOwnPlace(projectRoot, path.dirname(dir));
+    if (st) return st.isDirectory() && !st.isSymbolicLink() && isAtOwnPlace(projectRoot, dir);
+    const parent = path.dirname(dir);
+    const parentStat = lstatSafe(parent);
+    return Boolean(parentStat && parentStat !== "error" && parentStat.isDirectory() && !parentStat.isSymbolicLink() && isAtOwnPlace(projectRoot, parent));
   };
 
   if (!isPoolInPlace()) return result;
@@ -172,11 +178,29 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
       const meta = readSpareSlotMeta(slotsDir, slotId);
       const dir = slotDirPath(slotId);
       const dirStat = lstatSafe(dir);
-      if (dirStat === "error" || dirStat?.isSymbolicLink() || (dirStat && !isAtOwnPlace(projectRoot, dir))) {
+      if (dirStat === "error") {
         knownSlotDirs.add(slotId);
         if (meta) validAdminIds.add(meta.gitWorktreeId);
         continue;
       }
+      if (dirStat?.isSymbolicLink()) {
+        // A symlink/junction inside a real `slotsDir`: unlink only the link itself (never its target)
+        // and drop the broken slot metadata so it cannot occupy a pool slot or get claimed.
+        if (!isAtOwnPlace(projectRoot, slotsDir)) break;
+        if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
+        if (!isAtOwnPlace(projectRoot, slotsDir)) break;
+        try {
+          fs.rmSync(dir, { force: true });
+        } catch {
+          knownSlotDirs.add(slotId);
+          continue;
+        }
+        if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaPath, { force: true });
+        if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
+        result.cleanedOrphanSlots += 1;
+        continue;
+      }
+      if (dirStat && !isAtOwnPlace(projectRoot, dir)) break;
       const adminExists = Boolean(
         meta && commonGitDir && fs.existsSync(path.join(commonGitDir, "worktrees", meta.gitWorktreeId)),
       );
@@ -184,7 +208,13 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         if (!isAtOwnPlace(projectRoot, slotsDir)) break;
         if (dirStat && !isPoolChildInPlace(quarantineDir)) break;
         if (meta && commonGitDir) removeGitAdminDirSafe(commonGitDir, meta.gitWorktreeId);
-        if (dirStat) quarantineAndRemoveDir(dir, quarantineDir, `${slotId}-orphan`, renameSyncFn, logger);
+        if (dirStat) {
+          if (!isAtOwnPlace(projectRoot, dir) || !isPoolChildInPlace(quarantineDir)) break;
+          quarantineAndRemoveDir(dir, quarantineDir, `${slotId}-orphan`, renameSyncFn, logger, {
+            isSourceInPlace: () => isAtOwnPlace(projectRoot, dir),
+            isQuarantineInPlace: () => isPoolChildInPlace(quarantineDir),
+          });
+        }
         if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaPath, { force: true });
         if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
         result.cleanedOrphanSlots += 1;
@@ -211,7 +241,10 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         if (ownRecord) fs.rmSync(ownRecord, { recursive: true, force: true });
       }
       if (!isAtOwnPlace(projectRoot, orphanDir) || !isPoolChildInPlace(quarantineDir)) break;
-      quarantineAndRemoveDir(orphanDir, quarantineDir, `${entry.name}-orphan-dir`, renameSyncFn, logger);
+      quarantineAndRemoveDir(orphanDir, quarantineDir, `${entry.name}-orphan-dir`, renameSyncFn, logger, {
+        isSourceInPlace: () => isAtOwnPlace(projectRoot, orphanDir),
+        isQuarantineInPlace: () => isPoolChildInPlace(quarantineDir),
+      });
       result.cleanedOrphanSlots += 1;
     }
   }
@@ -263,16 +296,47 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     if (!isIdleExpired && !lowDisk && !isExcess) continue;
     if (!isPoolInPlace()) break;
 
-    const lock = holdLockFile(slotClaimLockPath(slot.slotId), { laneId: "evict" }, platform);
+    const lock = holdLockFile(
+      slotClaimLockPath(slot.slotId),
+      { laneId: "evict" },
+      platform,
+      undefined,
+      () => isAtOwnPlace(projectRoot, slotsDir),
+    );
     if (!lock) continue;
     try {
       if (!isAtOwnPlace(projectRoot, slotsDir)) break;
+      // Re-read metadata under the eviction lock: a concurrent claim during `getFreeDiskBytesFn`
+      // may have already consumed or replaced this slot.
+      const currentMeta = readSpareSlotMeta(slotsDir, slot.slotId);
+      if (!currentMeta || currentMeta.state !== "ready" || currentMeta.gitWorktreeId !== slot.gitWorktreeId) continue;
       const dir = slotDirPath(slot.slotId);
       const dirStat = lstatSafe(dir);
-      if (dirStat === "error" || (dirStat && (dirStat.isSymbolicLink() || !isAtOwnPlace(projectRoot, dir)))) continue;
+      if (dirStat === "error") continue;
+      if (dirStat?.isSymbolicLink()) {
+        if (!isAtOwnPlace(projectRoot, slotsDir)) break;
+        try {
+          fs.rmSync(dir, { force: true });
+        } catch {
+          continue;
+        }
+        if (commonGitDir) removeGitAdminDirSafe(commonGitDir, slot.gitWorktreeId);
+        if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(slotMetaPath(slot.slotId), { force: true });
+        if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slot.slotId), { force: true });
+        remainingReady -= 1;
+        result.evictedSpares += 1;
+        continue;
+      }
+      if (dirStat && !isAtOwnPlace(projectRoot, dir)) break;
       if (dirStat && !isPoolChildInPlace(quarantineDir)) break;
       if (commonGitDir) removeGitAdminDirSafe(commonGitDir, slot.gitWorktreeId);
-      if (dirStat) quarantineAndRemoveDir(dir, quarantineDir, `${slot.slotId}-evict`, renameSyncFn, logger);
+      if (dirStat) {
+        if (!isAtOwnPlace(projectRoot, dir) || !isPoolChildInPlace(quarantineDir)) break;
+        quarantineAndRemoveDir(dir, quarantineDir, `${slot.slotId}-evict`, renameSyncFn, logger, {
+          isSourceInPlace: () => isAtOwnPlace(projectRoot, dir),
+          isQuarantineInPlace: () => isPoolChildInPlace(quarantineDir),
+        });
+      }
       if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(slotMetaPath(slot.slotId), { force: true });
       if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slot.slotId), { force: true });
       remainingReady -= 1;
@@ -291,8 +355,17 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     try {
       for (const entry of fs.readdirSync(quarantineDir, { withFileTypes: true })) {
         if (!isAtOwnPlace(projectRoot, quarantineDir)) break;
-        if (entry.isSymbolicLink()) continue;
-        removeLaneTrashInBackground(path.join(quarantineDir, entry.name), logger);
+        const entryPath = path.join(quarantineDir, entry.name);
+        const entryStat = lstatSafe(entryPath);
+        if (!entryStat || entryStat === "error" || entryStat.isSymbolicLink() || !isAtOwnPlace(projectRoot, entryPath)) continue;
+        let expectedRealPath: string;
+        try {
+          expectedRealPath = fs.realpathSync.native(entryPath);
+        } catch {
+          continue;
+        }
+        if (!isAtOwnPlace(projectRoot, entryPath)) break;
+        removeLaneTrashInBackground(entryPath, logger, { expectedRealPath });
       }
     } catch {
       // Ignore sweep error.
@@ -317,18 +390,26 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
    * are no lane's id. Throws when a lock can't be read.
    */
   const lanesInUse = (): Set<string> => {
-    if (!fs.existsSync(slotsDir)) return new Set();
-    if (!isAtOwnPlace(projectRoot, slotsDir)) throw new Error("slotsDir is not at its own place");
+    const slotsStat = lstatSafe(slotsDir);
+    if (!slotsStat) {
+      if (!isPoolChildInPlace(slotsDir)) throw new Error("slotsDir is not at its own place");
+      return new Set();
+    }
+    if (slotsStat === "error" || !slotsStat.isDirectory() || slotsStat.isSymbolicLink() || !isAtOwnPlace(projectRoot, slotsDir)) {
+      throw new Error("slotsDir is not at its own place");
+    }
     const locks = fs.readdirSync(slotsDir).filter((name) => name.endsWith(".claim.lock"));
-    return new Set(locks.flatMap((name) => {
+    const inUse = new Set(locks.flatMap((name) => {
       try {
         const { laneId } = JSON.parse(fs.readFileSync(path.join(slotsDir, name), "utf8")) as { laneId?: unknown };
         return typeof laneId === "string" && laneId ? [laneId.replace(/^recycle:/, "")] : [];
       } catch (error) {
-        if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
+        if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" && isAtOwnPlace(projectRoot, slotsDir)) return [];
         throw error;
       }
     }));
+    if (!isAtOwnPlace(projectRoot, slotsDir)) throw new Error("slotsDir is not at its own place");
+    return inUse;
   };
   /**
    * Whether the file can be of a new lane that got its spare, but is not in the database yet. A manifest that came
@@ -340,7 +421,9 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     return sweepStartMs - Math.max(mtimeMs, ctimeMs) <= STALE_CLAIM_LOCK_MS;
   };
   // Each folder is looked at again before its files go: since the check at the start, a link can have taken its place.
-  for (const dir of [slotsDir, manifestsDir, laneManifestsDir]) if (isAtOwnPlace(projectRoot, dir)) cleanupAbandonedTempFiles(dir);
+  for (const dir of [slotsDir, manifestsDir, laneManifestsDir]) {
+    if (isAtOwnPlace(projectRoot, dir)) cleanupAbandonedTempFiles(dir, { stillInPlace: () => isAtOwnPlace(projectRoot, dir) });
+  }
   const laneOfRecord = (name: string): string | null => /^(.+)\.meta\.json$/.exec(name)?.[1] ?? laneIdOfManifest(name);
   const laneOfIndex = (name: string): string | null => /^(.+)\.index$/.exec(name)?.[1] ?? null;
   for (const [dir, laneOf] of [[laneManifestsDir, laneOfRecord], [recycleIndexDir, laneOfIndex]] as const) {
