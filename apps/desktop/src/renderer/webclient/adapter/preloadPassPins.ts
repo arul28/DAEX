@@ -251,6 +251,8 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     rebuildIndex: 0,
   },
   sessions: {
+    generateLeadAvatar: 1,
+    setLead: 1,
     snoozeSessions: 2,
     wakeSessions: 2,
   },

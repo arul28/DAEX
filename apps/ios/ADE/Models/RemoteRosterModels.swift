@@ -115,6 +115,9 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// Nil on older hosts and on chats nobody grouped. Optional so every existing
   /// decode keeps working.
   var workGroup: SessionWorkGroup? = nil
+  /// Lead configuration (`SyncRosterChat.lead`). Nil on older hosts and
+  /// non-Lead chats.
+  var lead: SessionLeadConfig? = nil
   /// Phone-only: an ADE Cloud saved chat whose running turn ADE stopped when
   /// its computer slept, stopped or was deleted (saved status `interrupted`).
   /// Its Work row reads Stopped, as on desktop. Hosts never send it.
@@ -211,6 +214,7 @@ extension RemoteRosterChat {
       // computer would vanish until its row syncs here.
       let localStrictlyNewer = remoteLifecycle.map { localLifecycle.date > $0.date } ?? true
       merged.workGroup = local.workGroup ?? (localStrictlyNewer ? nil : workGroup)
+      merged.lead = local.lead ?? (localStrictlyNewer ? nil : lead)
       merged.exitCode = local.exitCode
       merged.lifecycleUpdatedAt = local.lifecycleUpdatedAt ?? localLifecycle.timestamp
     }
@@ -1327,6 +1331,7 @@ extension RemoteRosterChat {
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
     session.workGroup = workGroup
+    session.lead = lead
     session.isRosterProjected = true
     if session.sideChatSessionId != nil {
       session.sideChatTurnsBehind = sideChatTurnsBehind

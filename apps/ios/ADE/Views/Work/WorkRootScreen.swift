@@ -1126,6 +1126,12 @@ struct WorkRootListScreen: View, Equatable {
   /// A group waiting on the dissolve confirmation, with its chats.
   @WorkBoxedState var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
   @State var workGroupErrorMessage: String?
+  /// Lead customization sheet target and error state.
+  @WorkBoxedState var customizeLeadTarget: TerminalSessionSummary?
+  @WorkBoxedState var scoutLeadTarget: TerminalSessionSummary?
+  /// A Lead waiting on what its delete does with its threads.
+  @WorkBoxedState var leadDeletePlan: WorkLeadDeletePlan?
+  @State var leadErrorMessage: String?
 
   /// The one open chat, terminal or cloud launch page: pushed over the list on
   /// a phone, in the detail column on a wide display, nil when only the list
@@ -1571,6 +1577,10 @@ struct WorkRootListScreen: View, Equatable {
 
   var workStreamGroups: [WorkStreamGroupBucket] {
     sessionPresentation.workStreamGroups
+  }
+
+  var activeLeadSessions: [TerminalSessionSummary] {
+    sessionPresentation.leadSessions.map { sessionPresentation.rowById[$0.id] ?? $0 }
   }
 
   /// The row menu's group callbacks, typed once here so the row initializer
@@ -2440,8 +2450,9 @@ struct WorkRootListScreen: View, Equatable {
 
   private var duoBoardCards: some View {
     let _ = bookkeeping.rowCapabilities.startPass()
+    let leadIds = Set(activeLeadSessions.map(\.id))
     let topLevel = displaySessions
-      .filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) }
+      .filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) && !leadIds.contains($0.id) }
       .map { sessionPresentation.rowById[$0.id] ?? $0 }
     let board = duoWorkBoardColumns(
       sessions: topLevel,
@@ -2456,6 +2467,17 @@ struct WorkRootListScreen: View, Equatable {
       waitingReasons: board.waitingReasons,
       laneColor: { session in
         laneById[session.laneId].map { LaneColorPalette.displayColor(forHex: $0.color) }
+      },
+      leadsHeader: {
+        WorkLeadsShelf(
+          leads: activeLeadSessions,
+          chatSummaries: chatSummaries,
+          subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
+          selectedSessionId: openRoute?.sessionId,
+          duoCompact: false,
+          onOpen: { openSession($0) },
+          menuRow: leadMenuRow
+        )
       },
       card: { session in
         steadySessionRow(sessionListRow(
@@ -3283,6 +3305,20 @@ struct WorkRootListScreen: View, Equatable {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           } else if !listEmpty {
+            if !activeLeadSessions.isEmpty {
+              WorkLeadsShelf(
+                leads: activeLeadSessions,
+                chatSummaries: chatSummaries,
+                subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
+                selectedSessionId: duoLayout.isWide ? openRoute?.sessionId : nil,
+                duoCompact: duoColumn,
+                onOpen: { openSession($0) },
+                menuRow: leadMenuRow
+              )
+              .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+              .listRowBackground(Color.clear)
+              .listRowSeparator(.hidden)
+            }
             ForEach(workStreamGroups) { bucket in
               workStreamGroupSection(bucket, notePlaces: notePlaces)
             }
@@ -3548,7 +3584,7 @@ struct WorkRootListScreen: View, Equatable {
           Task { await performBulkDelete() }
         }
       } message: {
-        Text("This permanently removes the saved chat history from \(Brand.name).")
+        Text(bulkDeleteMessage)
       }
       .alert("Action failed",
              isPresented: Binding(
@@ -3812,6 +3848,7 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text(workGroupErrorMessage ?? "")
       }
+      .modifier(leadPresentations)
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.
       .workTabTask(id: "\(inputs.autoHandoffAvailable)|\(inputs.activeProjectId ?? "")|\(sessions.count)") { key in
@@ -4426,6 +4463,11 @@ struct WorkRootListScreen: View, Equatable {
     )
   }
 
+  /// A shelf tile's menu is the row's own, so the two never offer different things.
+  private func leadMenuRow(_ session: TerminalSessionSummary) -> WorkSessionListRow {
+    sessionListRow(session, compact: false, showsLaneIdentity: true, asksCapabilities: true)
+  }
+
   /// One argument list, two callers (the top-level session row and the nested
   /// child loop). `WorkSessionListRow` takes ~35 arguments, nearly all of them
   /// threaded straight off `self`; when they were spelled out at both call
@@ -4453,6 +4495,19 @@ struct WorkRootListScreen: View, Equatable {
       : bookkeeping.rowCapabilities.capabilities(syncService, sessionId: session.id, rest: rest)
     // Typed locals keep the row initializer (at the type-checker's limit)
     // free of conditional closure expressions.
+    let live = rest == nil
+    let leadActionsAvailable = live && syncService.supportsLeadActions(sessionId: session.id)
+    let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
+      ? WorkSessionLeadMenuActions(
+        onPromote: promoteSessionToLead,
+        onCustomize: { customizeLeadTarget = $0 },
+        onDemote: demoteSessionFromLead,
+        onToggleArchive: toggleArchive,
+        onSaveAsScout: session.isLead && syncService.canSaveLeadAsScout(sessionId: session.id)
+          ? { scoutLeadTarget = $0 }
+          : nil
+      )
+      : nil
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
     // A chat that waits to be sent is the phone's own: it opens and is discarded here.
@@ -4532,6 +4587,7 @@ struct WorkRootListScreen: View, Equatable {
       onCreateWorkGroup: rowCreateWorkGroup,
       restartAvailable: offers.restart,
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
+      leadMenu: rowLeadMenu,
       localHandoffAvailable: offers.localHandoff,
       crossMachineHandoffAvailable: offers.crossMachineHandoff
         || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil,

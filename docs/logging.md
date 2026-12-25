@@ -509,6 +509,13 @@ provider family only, never the models, accounts, steps or chat. A one-hour
 dedupe key per action, outcome and provider allows at most one of each an
 hour, under the existing `ade_feature_used` daily budget.
 
+**DAEX Leads.** A chat promoted to a Lead, or started as one, is
+`ade_feature_used` with `feature: "chat"`, `action: "lead_mode_set"` and
+`outcome: "enabled"`; a demote is `disabled`. Captured in the chat service
+(`agentChatService.ts`, through `onLeadModeSet`) with the coarse provider family
+only, never the avatar, its prompt, the title or the crew. A one-hour dedupe key
+per outcome and provider bounds it, under the existing `ade_feature_used` budget.
+
 **Model fallback.** Claude Code answering on a chat's fallback model because
 the one asked for failed (Opus 5.6 for an organization with data retention off)
 is `ade_feature_used` with `feature: "chat"`, `action: "model_fallback"`,

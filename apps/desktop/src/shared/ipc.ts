@@ -536,6 +536,8 @@ export const IPC = {
   sessionsUpdateWorkGroup: "ade.sessions.updateWorkGroup",
   sessionsDissolveWorkGroup: "ade.sessions.dissolveWorkGroup",
   sessionsListWorkGroups: "ade.sessions.listWorkGroups",
+  sessionsSetLead: "ade.sessions.setLead",
+  sessionsGenerateLeadAvatar: "ade.sessions.generateLeadAvatar",
   // A Work-board drag: the lifecycle write plus the host-authored message the
   // agent reacts to, and the 5s reversal for both.
   sessionsMoveOnBoard: "ade.sessions.moveOnBoard",

@@ -1773,7 +1773,7 @@ describe("calls from another machine's agents", () => {
           chatSessionId: "chat-1",
           machineKey: "machine-a",
           machineName: "MacBook Pro",
-          permissionLevel: "auto-edit",
+          permissionLevel: "auto-edit", childReportMode: "on_milestone",
           wakeToken: "token-for-child-1",
         },
         name: "run_ade_action",
@@ -1796,7 +1796,7 @@ describe("calls from another machine's agents", () => {
     expect(externalChatContext("remote:device-a:chat-1")).toMatchObject({
       machineKey: "machine-a",
       machineName: "MacBook Pro",
-      permissionLevel: "auto-edit",
+      permissionLevel: "auto-edit", childReportMode: "on_milestone",
     });
     expect(childWakeToken("child-1")).toBe("token-for-child-1");
     remote.handler.dispose();

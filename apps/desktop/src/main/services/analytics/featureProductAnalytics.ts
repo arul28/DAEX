@@ -60,6 +60,7 @@ export type FeatureAnalyticsAction =
   | "account_switched"
   | "fallback_chain_set"
   | "fallback_chain_moved"
+  | "lead_mode_set"
   | "model_fallback"
   | "turn_resumed"
   | "turn_restarted"
@@ -546,6 +547,19 @@ export function captureFallbackChainAnalytics(args: {
     feature: "chat",
     ...(args.action === "fallback_chain_moved" ? { automatic: true } : {}),
   });
+}
+
+/**
+ * A chat became a DAEX Lead (`enabled`: promoted, or started as one) or went
+ * back to a normal chat (`disabled`). Never its avatar, prompt, title or crew.
+ */
+export function captureLeadModeAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: Extract<FeatureAnalyticsOutcome, "enabled" | "disabled">;
+  provider: unknown;
+}): void {
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "lead_mode_set" });
 }
 
 /**
