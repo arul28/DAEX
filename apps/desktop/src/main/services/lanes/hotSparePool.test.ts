@@ -1192,30 +1192,39 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       expect(logger.events.some((e: { event: string }) => e.event === "lane_env_init.command_done")).toBe(false);
     }
     packagesInUse = false;
-    // Whether the folder is there can't be told: that is not the same as gone.
-    const native = fs.realpathSync.native;
-    const unreadable = vi.spyOn(fs.realpathSync, "native").mockImplementation(((target: string, ...rest: []) => {
-      if (path.basename(target) === "node_modules") throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
-      return native(target, ...rest);
-    }) as never);
-    expect(await setUp(held.lane, installsOnTop(held.web))).toEqual({ status: "failed", reused: false });
-    unreadable.mockRestore();
-    const unused = (lane: never) => pool.getLaneProvenance((lane as { id: string }).id)?.unusedInstalls;
-    expect(unused(held.lane)).toEqual(["apps/web/node_modules"]);
+    /** Setup, or `attempt`, fails while what ends in `name` can't be read, or says `text`. */
+    const failsWithout = async ({ lane, web }: typeof held, name: string, text?: string, attempt = async () => (await setUp(lane, installsOnTop(web))).status) => {
+      const unlessNamed = (read: (...args: never[]) => unknown) => ((...args: never[]) => {
+        if (!String(args[0]).endsWith(name)) return read(...args);
+        if (text === undefined) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        return text;
+      }) as never;
+      const [realpath, readFile] = [unlessNamed(fs.realpathSync.native), unlessNamed(fs.readFileSync as never)];
+      const spies = [vi.spyOn(fs.realpathSync, "native").mockImplementation(realpath), vi.spyOn(fs, "readFileSync").mockImplementation(readFile)];
+      logger.events.length = 0;
+      expect(await attempt()).toBe("failed");
+      for (const spy of spies) spy.mockRestore();
+      expect(logger.events.some((e: { event: string }) => e.event === "lane_env_init.command_done")).toBe(false);
+      expect(pool.getLaneProvenance((lane as { id: string }).id)?.unusedInstalls).toEqual(["apps/web/node_modules"]);
+    };
+    // Whether the copy is there, or still is the copy, can't be told: that is not the same as gone or changed.
+    for (const [name, text] of [["node_modules"], [".dep-manifest.json"], [".dep-manifest.json", "{"], [".dep-manifest.json", "{}"], ["111111111111.meta.json"]] as const) await failsWithout(held, name, text);
     expect(await setUp(held.lane, installsOnTop(held.web))).toEqual({ status: "completed", reused: false });
 
-    // Someone installed by hand in the meantime: those packages are theirs, and stay.
-    expect(await pool.warmSpare()).toMatchObject({ warmed: true });
-    const byHand = await claim(13);
-    packagesInUse = true;
-    expect(await setUp(byHand.lane, installsOnTop(byHand.web))).toEqual({ status: "failed", reused: false });
-    packagesInUse = false;
-    fs.rmSync(path.join(byHand.web, "node_modules"), { recursive: true });
-    fs.mkdirSync(path.join(byHand.web, "node_modules", "a"), { recursive: true });
-    fs.writeFileSync(path.join(byHand.web, "node_modules", "a", "index.js"), "1.0.0");
-    expect(await setUp(byHand.lane, { setupScript: { commands: ["node --version"] } })).toEqual({ status: "completed", reused: false });
-    expect(fs.readdirSync(path.join(byHand.web, "node_modules"))).toEqual(["a"]);
-    expect(unused(byHand.lane)).toEqual([]);
+    // Someone installed by hand after a first try, whatever stopped that: those packages are theirs, and stay.
+    for (const [n, firstTry] of [
+      [13, (lane: typeof held) => failsWithout(lane, "node_modules")],
+      [14, (lane: typeof held) => failsWithout(lane, "deps-14", undefined, () => pool.dropUnusedInstallCopies((lane.lane as { id: string }).id, path.join(worktreesDir, "deps-14")).then(() => "completed", () => "failed"))],
+      [15, async ({ lane }: typeof held) => expect(await setUp(lane, { dependencies: [{ command, cwd: "../outside" }, ...installWith(command).dependencies] })).toEqual({ status: "failed", reused: false })],
+    ] as const) {
+      expect(await pool.warmSpare()).toMatchObject({ warmed: true });
+      const byHand = await claim(n);
+      await firstTry(byHand);
+      fs.writeFileSync(path.join(byHand.web, "node_modules", "a", "index.js"), "mine");
+      expect(await setUp(byHand.lane, { setupScript: { commands: ["node --version"] } })).toEqual({ status: "completed", reused: false });
+      expect(fs.readFileSync(path.join(byHand.web, "node_modules", "a", "index.js"), "utf8")).toBe("mine");
+      expect(pool.getLaneProvenance((byHand.lane as { id: string }).id)?.unusedInstalls).toEqual([]);
+    }
 
     // One that changed nothing leaves the packages good for the install.
     expect(await pool.warmSpare()).toMatchObject({ warmed: true });

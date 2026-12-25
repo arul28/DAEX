@@ -248,6 +248,19 @@ function resolveShellInvocation(commandLine: string, env: NodeJS.ProcessEnv): Sp
   return { command: "/bin/sh", args: ["-c", commandLine], windowsVerbatimArguments: false };
 }
 
+/** A plain command name that is not one of cmd.exe's own commands. */
+const NAME_IN_PATH_RE = /^(?!(?:assoc|break|call|cd|chdir|cls|color|copy|date|del|dir|echo|endlocal|erase|exit|for|ftype|goto|if|md|mkdir|mklink|move|path|pause|popd|prompt|pushd|rd|rem|ren|rename|rmdir|set|setlocal|shift|start|time|title|type|ver|verify|vol)$)[\w-]+(\.cmd|\.bat)?$/i;
+
+/**
+ * `npm.cmd` looks for npm beside itself. When cmd.exe finds it in PATH by a quoted
+ * name, it takes the current folder for its own, and npm doesn't start. So no quotes,
+ * except where cmd.exe would then run its own command, such as its `mkdir`.
+ */
+export function resolveSetupCommandInvocation(cmd: string, args: string[], env: NodeJS.ProcessEnv, platform = process.platform): SpawnInvocation {
+  if (platform !== "win32" || !NAME_IN_PATH_RE.test(cmd)) return resolveCliSpawnInvocation(cmd, args, env, platform);
+  return resolveWindowsCmdLineInvocation([cmd, ...args.map(quoteWindowsCmdArg)].join(" "), env);
+}
+
 /**
  * The env lane setup spawns into: the brain's own env with the user's login
  * shell PATH (and the known CLI dirs) merged in, the same PATH ADE's terminals
@@ -714,13 +727,7 @@ export function createLaneEnvironmentService({
     if (options.laneId && processes.isCleanupRequested(options.laneId)) {
       return { exitCode: 1, stdout: "", stderr: CANCELLED_FOR_CLEANUP_MESSAGE, tail: CANCELLED_FOR_CLEANUP_MESSAGE };
     }
-    // `npm.cmd` looks for npm beside itself. When cmd.exe finds it in PATH by a quoted
-    // name, it takes the current folder for its own, and npm doesn't start. So no quotes.
-    const isNameInPath = process.platform === "win32" && /^[\w-]+(\.cmd|\.bat)?$/i.test(cmd);
-    const invocation = isNameInPath
-      ? resolveWindowsCmdLineInvocation([cmd, ...args.map(quoteWindowsCmdArg)].join(" "), env)
-      : resolveCliSpawnInvocation(cmd, args, env);
-    return runSpawn(invocation, cwd, env, timeoutMs, options);
+    return runSpawn(resolveSetupCommandInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
   /** Returns the sources the project folder doesn't have: skipped, never a reason to stop the setup. */

@@ -95,6 +95,28 @@ const NO_SPACE_ERROR_RE = /\b(?:no space left on device|disk full|not enough spa
 const PERMISSION_OR_BUSY_ERROR_RE = /\b(?:permission denied|access is denied|operation not permitted|device or resource busy|resource temporarily unavailable|being used by another process|eperm|ebusy|eacces)\b/i;
 const BRANCH_NOT_FOUND_ERROR_RE = /\bbranch\s+['"`]?[^'"`\n]+['"`]?\s+not found\b/i;
 
+/** Whether `error` says that nothing is at the path. Any other one leaves that open. */
+function isMissingError(error: unknown): boolean {
+  const code = errnoCodeOf(error);
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** The JSON in `file`: undefined when there is no such file, null when it isn't JSON. Throws when it can't be read. */
+function readJsonFile<T>(file: string): T | null | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (isMissingError(error)) return undefined;
+    throw error;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
 function errnoCodeOf(error: unknown): string | null {
   const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
   return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : null;
@@ -1209,8 +1231,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     return { hit: false, fallbackReason: lastFailureReason };
   };
 
-  const getLaneProvenance = (laneId: string): LaneSpareProvenance | null => {
-    const meta = readJsonFileSafe<LaneSpareProvenance>(laneMetaPath(laneId));
+  const getLaneProvenance = (laneId: string, read: typeof readJsonFile = readJsonFileSafe): LaneSpareProvenance | null => {
+    const meta = read<LaneSpareProvenance>(laneMetaPath(laneId));
     if (!meta || meta.version !== 1 || meta.laneId !== laneId) return null;
     const unused: unknown[] = Array.isArray(meta.unusedInstalls) ? meta.unusedInstalls : [];
     // The pool moves these folders: each must be a path below the lane.
@@ -1223,7 +1245,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   /**
    * Whether `norm` in the lane is still as the saved manifest says. "unreadable"
-   * when that can't be told, as when a program holds the folder or is changing it.
+   * when that can't be told, as when a program holds the folder or the manifest.
    */
   const compareWithSavedManifest = async (
     worktreePath: string,
@@ -1232,10 +1254,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     lockfileHashes: Record<string, string>,
   ): Promise<"same" | "changed" | "unreadable"> => {
     if (!provenance.depManifestFile) return "changed";
-    const savedManifest = readJsonFileSafe<DepTreeManifest>(
-      path.join(laneManifestsDir, provenance.depManifestFile),
-    );
-    if (!savedManifest || !savedManifest.roots.includes(norm)) return "changed";
+    let savedManifest: DepTreeManifest | null | undefined;
+    try {
+      savedManifest = readJsonFile<DepTreeManifest>(path.join(laneManifestsDir, provenance.depManifestFile));
+    } catch {
+      return "unreadable";
+    }
+    if (savedManifest === undefined) return "changed";
+    if (!Array.isArray(savedManifest?.roots) || !Array.isArray(savedManifest.entries)) return "unreadable";
+    if (!savedManifest.roots.includes(norm)) return "changed";
     const prefix = `${norm}/`;
     const singleRootManifest: DepTreeManifest = {
       version: 1,
@@ -1339,8 +1366,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       // The lane's path is a real one: with another real path, a link leads somewhere else.
       if (!pathsEqual(fs.realpathSync.native(folder), folder)) return "not-the-copy";
     } catch (error) {
-      const code = errnoCodeOf(error);
-      return code === "ENOENT" || code === "ENOTDIR" ? "not-the-copy" : "stuck";
+      return isMissingError(error) ? "not-the-copy" : "stuck";
     }
     if (!isFresh) {
       const state = await compareWithSavedManifest(worktreePath, provenance, root, await computeLockfileHashes(worktreePath, [root]));
@@ -1350,16 +1376,21 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   };
 
   const takeUnusedCopiesAway = async (laneId: string, worktreePath: string, goes: (depRoot: string) => boolean): Promise<void> => {
-    const provenance = getLaneProvenance(laneId);
+    // Right after the claim nobody has worked in the lane. That holds for this try only: whatever
+    // fails from here on, someone may replace the packages before the next one.
+    const handoff = freshClaimDepHandoffs.get(laneId);
+    freshClaimDepHandoffs.delete(laneId);
+    const isNewLane = handoff !== undefined && Date.now() - handoff.claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS;
+
+    // This throws when it can't be read: a copy may be there.
+    const provenance = getLaneProvenance(laneId, readJsonFile);
     const going = provenance?.unusedInstalls?.filter(goes) ?? [];
-    if (!provenance || going.length === 0) return;
+    if (!provenance || going.length === 0) {
+      if (handoff) freshClaimDepHandoffs.set(laneId, handoff);
+      return;
+    }
     // Another folder can be at the lane's path now. When that can't be told, this throws.
     if (!pathsEqual(fs.realpathSync.native(worktreePath), provenance.worktreePath)) return;
-
-    // Right after the claim nobody has worked in the lane. Not so at a second try, or once a command has run.
-    const handoff = freshClaimDepHandoffs.get(laneId);
-    const isNewLane = handoff !== undefined && Date.now() - handoff.claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS;
-    const fresh = new Set(going.filter((root) => isNewLane && handoff.depRoots.has(root)));
 
     // First, so whatever happens to the folder, no step is skipped for it.
     const isStaying = (root: string): boolean => !going.includes(root);
@@ -1368,16 +1399,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       depRoots: provenance.depRoots.filter(isStaying),
       verifiedInstalls: provenance.verifiedInstalls?.filter((entry) => isStaying(entry.path)),
     });
-    for (const root of going) handoff?.depRoots.delete(root);
 
     const outcomes: Record<string, "cleared" | "not-the-copy" | "stuck"> = {};
-    for (const root of going) outcomes[root] = await clearUnusedCopy(provenance, root, fresh.has(root));
+    for (const root of going) outcomes[root] = await clearUnusedCopy(provenance, root, isNewLane && handoff.depRoots.has(root));
     const stuck = going.filter((root) => outcomes[root] === "stuck");
     const now = getLaneProvenance(laneId);
     if (now) saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls?.filter((root) => isStaying(root) || stuck.includes(root)) });
     logger.info("lane.hot_spare.dep_copy_declined", { laneId, outcomes });
     if (stuck.length > 0) {
-      throw new Error(`The packages in ${stuck.join(", ")} could not be cleared for a fresh install. Another program may have them open: close it, then run the lane's setup again.`);
+      throw new Error(`The packages in ${stuck.join(", ")} could not be cleared for a fresh install. Another program may have them open: close it, or delete the folder, then run the lane's setup again.`);
     }
   };
 
@@ -1408,6 +1438,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    */
   const keepOnlyAskedInstallCopies = (laneId: string, worktreePath: string, asked: readonly SpareDepRoot[]): Promise<void> => {
     const keep = new Set(asked.map((root) => (typeof root === "string" ? root : root.path)));
+    // Setup ran before, and whatever stopped it, someone may have worked in the lane since.
+    const handoff = freshClaimDepHandoffs.get(laneId);
+    if (handoff?.usedKeys.has("setup")) endFreshHandoff(laneId);
+    handoff?.usedKeys.add("setup");
     return takeAwayInTurn(laneId, worktreePath, (root) => !keep.has(root));
   };
 
