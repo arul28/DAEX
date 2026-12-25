@@ -113,6 +113,7 @@ import {
   classifyPureLockfileNodeInstallCommand,
   hasInstallLifecycleScripts,
   installedDepRoot,
+  installMayFillOtherFolders,
   mayInstallNodePackages,
   npmInstallMatchesLockfile,
   npmSettingsChangeInstall,
@@ -567,6 +568,7 @@ export function createLaneEnvironmentService({
     label: string,
     run: (onLine: (line: string) => void) => Promise<SpawnResult>,
   ): Promise<SpawnResult> {
+    hotSparePool?.endFreshHandoff(progress.laneId);
     const startedAt = Date.now();
     const timing: LaneEnvInitCommandTiming = { label: commandLabel(label), status: "running", startedAt: new Date(startedAt).toISOString() };
     step.commands = [...(step.commands ?? []), timing];
@@ -780,6 +782,7 @@ export function createLaneEnvironmentService({
       args.push(...docker.services);
     }
 
+    hotSparePool?.endFreshHandoff(laneId);
     return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
@@ -833,10 +836,11 @@ export function createLaneEnvironmentService({
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
       const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
-      const nodeModulesRel = hotSparePool && mayInstallNodePackages(dep.command) ? installedDepRoot(dep.cwd) : null;
-      if (hotSparePool && nodeModulesRel) {
+      if (hotSparePool && mayInstallNodePackages(dep.command)) {
+        const nodeModulesRel = installedDepRoot(dep.cwd);
         const npmInstall = { ignoreScripts: installClass.ignoreScripts };
         if (
+          nodeModulesRel &&
           installClass.isPure &&
           // Only npm leaves a record that shows what it installed.
           installClass.manager === "npm" &&
@@ -853,7 +857,15 @@ export function createLaneEnvironmentService({
           continue;
         }
         // Whatever its flags: an install never starts on a copy it can't be skipped for.
-        await hotSparePool.dropUnusedInstallCopy(laneId, worktreePath, nodeModulesRel);
+        const onlyHere = nodeModulesRel && !installMayFillOtherFolders(dep.command, cwd, worktreePath) ? nodeModulesRel : undefined;
+        try {
+          await hotSparePool.dropUnusedInstallCopies(laneId, worktreePath, onlyHere);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.warn("lane_env_init.dependency_not_started", { laneId, command: commandLabel(dep.command.join(" ")), error: reason });
+          failures.push(`${commandLabel(dep.command.join(" "))}: not started. ${reason}`);
+          continue;
+        }
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
         execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine, laneId }));
@@ -928,6 +940,9 @@ export function createLaneEnvironmentService({
         logger.info("lane_env_init.copy_path_reused_from_spare", { laneId, source: cp.source, dest });
         continue;
       }
+      // Nor is a copy put on top of one that it can't be skipped for.
+      const depRoot = normalizeDepRootRelPath(dest);
+      if (hotSparePool && depRoot) await hotSparePool.dropUnusedInstallCopies(laneId, worktreePath, depRoot);
 
       if (!fs.existsSync(sourcePath)) {
         logger.warn("lane_env_init.copy_path_missing", { source: cp.source });
@@ -1242,7 +1257,12 @@ export function createLaneEnvironmentService({
       const laneVars = buildLaneVars(lane, overrides);
       // On a snapshot-born cloud computer, move harvested primary node_modules into the lane worktree before any setup step runs.
       seedSnapshotWorktree(lane.worktreePath);
-      await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
+      let copiesStuck: string | null = null;
+      try {
+        await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
+      } catch (error) {
+        copiesStuck = error instanceof Error ? error.message : String(error);
+      }
 
       /**
        * The steps to announce and the work each one does, planned together so
@@ -1256,6 +1276,12 @@ export function createLaneEnvironmentService({
       const planned: PlannedInitStep[] = [];
       const plan = (entry: Omit<PlannedInitStep, "phase"> & { phase?: LaneSetupStepPhase }) =>
         planned.push({ ...entry, phase: entry.phase ?? "blocking" });
+
+      if (copiesStuck) {
+        // First, and it fails: no other step may start on top of those packages.
+        const reason = copiesStuck;
+        plan({ id: "spare-packages", kind: "dependencies", label: "Clear unused packages", run: async () => reason });
+      }
 
       const unreadable = [...(options?.unreadableParts ?? [])];
       // An entry that can't be copied broke the setup only where its source exists: there it is left out and named.

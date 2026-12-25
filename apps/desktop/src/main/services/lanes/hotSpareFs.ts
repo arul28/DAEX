@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -174,16 +174,67 @@ function isPidAlive(pid: number): boolean {
 export type HeldLock = {
   /** Whether the file on disk is still the one this worker made. False too when that can't be read. */
   isOurs(): boolean;
-  /** Stop renewing, and remove the file if it is still ours. */
+  /** Stop renewing, and remove the file if it is still ours. Never throws, and may be called again. */
   release(): void;
 };
+
+/** What a lock file says, which is also what tells it from any other; null when there is none to read. */
+function readLockFile(lockPath: string): string | null {
+  try {
+    return fs.readFileSync(lockPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function deleteLockFile(file: string): void {
+  try {
+    // Node only retries a removal that is `recursive`.
+    fs.rmSync(file, { force: true, recursive: true, maxRetries: 5, retryDelay: 20 });
+  } catch {
+    // It gets old, and then the next worker removes it.
+  }
+}
+
+/**
+ * Remove the lock file that says `content`, and never another one: between a
+ * look at a lock and its removal by name, another worker could remove it too and
+ * put its own there. So only the worker that makes the marker for `content` may
+ * remove that lock. While it has the marker the lock stays where it is, and
+ * nobody can put another in its place.
+ */
+function removeLockFile(lockPath: string, content: string, stillGoes: () => boolean = () => true): boolean {
+  const marker = `${lockPath}.${createHash("sha256").update(content).digest("hex").slice(0, 16)}`;
+  try {
+    fs.closeSync(fs.openSync(marker, "wx"));
+  } catch {
+    // Another worker is at it, or crashed just then.
+    if (isLockFileStale(marker, STALE_CLAIM_LOCK_MS)) deleteLockFile(marker);
+    return false;
+  }
+  try {
+    if (readLockFile(lockPath) !== content || !stillGoes()) return false;
+    deleteLockFile(lockPath);
+    return !fs.existsSync(lockPath);
+  } finally {
+    deleteLockFile(marker);
+  }
+}
+
+/** Remove a lock file that a crash left behind. False when there is none, or someone holds it. */
+export function removeStaleLockFile(lockPath: string): boolean {
+  const isStale = (): boolean => isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS);
+  const content = readLockFile(lockPath);
+  return content !== null && isStale() && removeLockFile(lockPath, content, isStale);
+}
 
 /**
  * Make the lock file, or return null when another worker has it. A lock too old
  * is taken for one a crash left and removed, so this one is kept fresh until it
  * is released, however long the work takes. Another worker can still take it
  * over, for example after the computer slept: the token in the file shows that,
- * `onLost` hears it, and the file is then neither renewed nor removed.
+ * and `onLost` hears it. The file stays open until then, so what is renewed is
+ * always the file made here, never another worker's under the same name.
  */
 export function holdLockFile(
   lockPath: string,
@@ -192,10 +243,10 @@ export function holdLockFile(
   onLost?: () => void,
 ): HeldLock | null {
   const token = randomUUID();
-  let fd: number | null = null;
+  const content = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token, ...payload });
+  let fd: number;
   try {
     fd = fs.openSync(lockPath, "wx");
-    fs.writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token, ...payload }));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     // On Windows, a concurrent `open(lockPath, "wx")` against a delete-pending
@@ -204,14 +255,14 @@ export function holdLockFile(
       return null;
     }
     throw error;
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
+  }
+  try {
+    fs.writeSync(fd, content);
+  } catch (error) {
+    // A full disk, for example. An empty lock would keep everyone out until it is old.
+    fs.closeSync(fd);
+    deleteLockFile(lockPath);
+    throw error;
   }
 
   const holder = (): "us" | "another" | "unknown" => {
@@ -224,38 +275,44 @@ export function holdLockFile(
     }
   };
   const renewal = setInterval(() => {
-    const now = holder();
-    if (now === "another") {
+    if (holder() === "another") {
       clearInterval(renewal);
       onLost?.();
       return;
     }
-    if (now === "unknown") return;
     try {
       const at = new Date();
-      fs.utimesSync(lockPath, at, at);
+      fs.futimesSync(fd, at, at);
     } catch {
       // The next turn tries again.
     }
   }, LOCK_RENEW_MS);
   renewal.unref?.();
 
+  let released = false;
   return {
-    isOurs: () => holder() === "us",
+    isOurs: () => !released && holder() === "us",
     release: () => {
+      if (released) return;
+      released = true;
       clearInterval(renewal);
-      if (holder() !== "us") return;
       try {
-        // Node only retries a removal that is `recursive`.
-        fs.rmSync(lockPath, { force: true, recursive: true, maxRetries: 5, retryDelay: 20 });
+        // Should it not go away now, then the next worker may remove it at once.
+        fs.futimesSync(fd, 0, 0);
       } catch {
-        // No longer renewed, so it is soon taken for one left behind.
+        // It is no longer renewed, so it gets old by itself.
       }
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Closed all the same.
+      }
+      removeLockFile(lockPath, content);
     },
   };
 }
 
-export function isLockFileStale(lockPath: string, maxAgeMs: number): boolean {
+function isLockFileStale(lockPath: string, maxAgeMs: number): boolean {
   try {
     const stat = fs.statSync(lockPath);
     if (Date.now() - stat.mtimeMs > maxAgeMs) return true;
@@ -626,15 +683,20 @@ const BENIGN_INSTALL_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["bun", new Set(["--prefer-offline", "--offline", "--no-progress", "--silent"])],
 ]);
 
+/** The package manager that `command` starts directly; null for any other program, also a shell or corepack. */
+function packageManagerOf(command: readonly string[]): string | null {
+  const name = path.basename(command[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "");
+  return BENIGN_INSTALL_FLAGS.has(name) ? name : null;
+}
+
 /** Whether `command` installs exactly what the lockfile says, and nothing else. */
 export function classifyPureLockfileNodeInstallCommand(
   command: string[],
 ): { isPure: boolean; ignoreScripts: boolean; manager: string | null } {
   const impure = { isPure: false, ignoreScripts: false, manager: null };
-  if (command.length === 0) return impure;
-  const manager = path.basename(command[0]!).toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "");
-  const benign = BENIGN_INSTALL_FLAGS.get(manager);
-  if (!benign) return impure;
+  const manager = packageManagerOf(command);
+  if (!manager) return impure;
+  const benign = BENIGN_INSTALL_FLAGS.get(manager)!;
   const rawArgs = command.slice(1);
   const ignoreScripts = rawArgs.includes("--ignore-scripts");
   const args = rawArgs.filter((arg) => arg !== "--ignore-scripts" && !benign.has(arg));
@@ -659,6 +721,44 @@ export function installedDepRoot(cwd: string | undefined): string | null {
   const dir = (cwd ?? "").trim().replace(/\\/g, "/");
   if (path.posix.isAbsolute(dir) || path.win32.isAbsolute(dir)) return null;
   return normalizeDepRootRelPath(path.posix.join(dir, "node_modules"));
+}
+
+/** Whether `dir` declares workspaces: an install there, or in one of them, can fill folders of all of them. */
+function declaresWorkspaces(dir: string): boolean {
+  if (["pnpm-workspace.yaml", "pnpm-workspace.yml"].some((name) => fs.existsSync(path.join(dir, name)))) return true;
+  const file = path.join(dir, "package.json");
+  if (!fs.existsSync(file)) return false;
+  const manifest = readJsonFileSafe<unknown>(file);
+  return !isJsonObject(manifest) || manifest.workspaces !== undefined;
+}
+
+/**
+ * `dir` and the folders above it, up to `worktreePath`. By their real paths:
+ * one of the two may come through a link, as below macOS's `/var`.
+ */
+function foldersUpTo(dir: string, worktreePath: string): string[] {
+  const last = safeRealpathSync(worktreePath);
+  const folders = [safeRealpathSync(dir)];
+  for (;;) {
+    const folder = folders.at(-1)!;
+    if (pathsEqual(folder, last) || path.dirname(folder) === folder) return folders;
+    folders.push(path.dirname(folder));
+  }
+}
+
+/**
+ * Whether an install run in `dir` may also fill another `node_modules` than the
+ * one there: through any argument not known to leave the place alone, a shell,
+ * workspaces, or because npm goes up to a folder that has a package.json.
+ */
+export function installMayFillOtherFolders(command: readonly string[], dir: string, worktreePath: string): boolean {
+  const manager = packageManagerOf(command);
+  if (!manager) return true;
+  const staysHere = (arg: string): boolean =>
+    ["ci", "install", "--ignore-scripts", "--frozen-lockfile"].includes(arg) || BENIGN_INSTALL_FLAGS.get(manager)!.has(arg);
+  return !command.slice(1).every(staysHere)
+    || !fs.existsSync(path.join(dir, "package.json"))
+    || foldersUpTo(dir, worktreePath).some(declaresWorkspaces);
 }
 
 /** Every script of a project's own that npm runs on an install, and those pnpm, Yarn and Bun run. */
@@ -754,10 +854,10 @@ export function hasInstallLifecycleScripts(pkgDir: string): boolean {
   return false;
 }
 
-/** Settings that change which packages npm installs, or how it lays them out. */
+/** Settings that change which packages npm installs, how it lays them out, whether it stops, or which other settings it reads. */
 const NPM_TREE_SETTINGS: ReadonlySet<string> = new Set([
   "omit", "include", "only", "also", "production", "dev", "optional", "peer", "os", "cpu", "libc",
-  "prefix", "global", "global-style", "legacy-bundling", "install-strategy", "install-links", "bin-links", "ignore-scripts",
+  "prefix", "global", "location", "userconfig", "globalconfig", "engine-strict", "global-style", "legacy-bundling", "install-strategy", "install-links", "bin-links", "ignore-scripts",
   "legacy-peer-deps", "strict-peer-deps", "force", "dry-run", "package-lock", "package-lock-only", "shrinkwrap", "node-linker",
   "workspace", "workspaces", "include-workspace-root",
 ]);
@@ -785,28 +885,47 @@ function npmrcChangesNpmInstall(file: string): boolean {
   return text.split(/[\r\n]+/).some((line) => {
     if (/^\s*(?:[;#]|$)/.test(line)) return false;
     const name = line.split("=")[0]!.replace(/["'\s]|\[\]/g, "").toLowerCase().replace(/_/g, "-");
-    // In a file, `prefix` only moves the global packages. Many people set it.
-    return name.includes("${") || (name !== "prefix" && NPM_TREE_SETTINGS.has(name));
+    return name.includes("${") || NPM_TREE_SETTINGS.has(name);
   });
 }
 
 /**
  * Whether npm's settings make an install in `dir` give something else than the
- * lockfile alone says: `env`, the person's own `.npmrc`, or one in `dir` or in
- * a folder above it, up to `worktreePath`.
+ * lockfile alone says: `env`, a settings file, or workspaces that `dir` may be
+ * one of. The files are the person's own, the computer's, and those in `dir` and
+ * above it, up to `worktreePath`. A setting that sends npm to yet another file
+ * counts as a change, so no other file has to be found.
  */
 export function npmSettingsChangeInstall(dir: string, worktreePath: string, env: NodeJS.ProcessEnv): boolean {
   if (envChangesNpmInstall(env)) return true;
+  // Windows has `Path`, and a copy of its environment no longer finds that as `PATH`.
   const fromEnv = (name: string): string | undefined =>
     Object.entries(env).find(([key, value]) => value && key.toLowerCase() === name)?.[1];
-  const files = [fromEnv("npm_config_userconfig") ?? path.join(env.HOME || os.homedir(), ".npmrc")];
-  const globalConfig = fromEnv("npm_config_globalconfig");
-  if (globalConfig) files.push(globalConfig);
-  for (let folder = path.resolve(dir); ; folder = path.dirname(folder)) {
-    files.push(path.join(folder, ".npmrc"));
-    if (pathsEqual(folder, worktreePath) || path.dirname(folder) === folder) break;
+  const home = fromEnv("home") ?? os.homedir();
+  // npm would look for it from the folder it runs in.
+  if (!path.isAbsolute(home)) return true;
+  const [folder, ...above] = foldersUpTo(dir, worktreePath);
+  if (above.some(declaresWorkspaces)) return true;
+  return [path.join(home, ".npmrc"), ...npmGlobalConfigFiles(fromEnv), ...[folder!, ...above].map((at) => path.join(at, ".npmrc"))]
+    .some(npmrcChangesNpmInstall);
+}
+
+/** Where npm's settings for the whole computer can be: `etc/npmrc` beside the Node.js that a command finds. */
+function npmGlobalConfigFiles(fromEnv: (name: string) => string | undefined): string[] {
+  const isWin = process.platform === "win32";
+  const prefixes = new Set<string>();
+  const prefix = fromEnv("prefix");
+  if (prefix) prefixes.add(prefix);
+  // The installer for Windows comes with this one.
+  const appData = isWin ? fromEnv("appdata") : undefined;
+  if (appData) prefixes.add(path.join(appData, "npm"));
+  for (const entry of (fromEnv("path") ?? "").split(path.delimiter)) {
+    const node = path.join(entry, isWin ? "node.exe" : "node");
+    if (!entry || !fs.existsSync(node)) continue;
+    // A version manager or Homebrew puts a link there.
+    for (const bin of [entry, path.dirname(safeRealpathSync(node))]) prefixes.add(isWin ? bin : path.dirname(bin));
   }
-  return files.some(npmrcChangesNpmInstall);
+  return [...prefixes].map((dir) => path.join(dir, "etc", "npmrc"));
 }
 
 type NpmLockPackage = {
@@ -880,18 +999,20 @@ function isForAnotherPlatform(pkg: NpmLockPackage): boolean {
 }
 
 /**
- * Whether the install scripts of an installed package may have made something
- * the package needs. A lockfile only says that a package has some, and npm
- * doesn't record whether they ran, so a checkout installed with
- * `--ignore-scripts` looks the same as one with its native addons built.
+ * Whether an install may have built or made something in an installed package. A
+ * lockfile only says that a package has install scripts, and npm doesn't record
+ * whether they ran, so a checkout installed with `--ignore-scripts` looks the
+ * same as one with its native addons built.
  */
 function needsItsInstallScript(pkgDir: string, pkg: NpmLockPackage): boolean {
+  // `npm ci` builds any package with this file, also when the lockfile names no
+  // script for it, and also when its package.json says `"gypfile": false`.
+  if (fs.existsSync(path.join(pkgDir, "binding.gyp"))) return true;
   if (!pkg.hasInstallScript) return false;
   const manifest = readJsonFileSafe<{ scripts?: Record<string, unknown> }>(path.join(pkgDir, "package.json"));
   if (!manifest) return true;
   // The mark can be left from how it was published: fsevents ships its addon and has nothing to run.
-  const runs = ["preinstall", "install", "postinstall"].some((key) => manifest.scripts?.[key]);
-  if (!runs && !fs.existsSync(path.join(pkgDir, "binding.gyp"))) return false;
+  if (!["preinstall", "install", "postinstall"].some((key) => manifest.scripts?.[key])) return false;
   const name = /^https:\/\/registry\.npmjs\.org\/([^/]+)\/-\//.exec(String(pkg.resolved))?.[1];
   // core-js prints a message. esbuild puts the program from its platform package
   // in the place of a launcher that starts that same program.
@@ -999,11 +1120,14 @@ export async function npmInstallTime(dir: string, options: { ignoreScripts: bool
       }
       return found;
     });
+    // On Windows npm makes one for each shell: sh, cmd and PowerShell.
+    const commandFiles = process.platform === "win32" ? ["", ".cmd", ".ps1"] : [""];
     const isComplete = Object.entries(installed).every(([folder, pkg]) => {
       // Without its commands it was installed with `--no-bin-links`.
       const commands = `${folder.slice(0, folder.lastIndexOf("node_modules/"))}node_modules/.bin`;
       return present.has(folder)
-        && Object.keys(isJsonObject(pkg.bin) ? pkg.bin : {}).every((name) => present.has(`${commands}/${name}`));
+        && Object.keys(isJsonObject(pkg.bin) ? pkg.bin : {})
+          .every((name) => commandFiles.every((end) => present.has(`${commands}/${name}${end}`)));
     });
     return isComplete ? installedAt : null;
   } catch {

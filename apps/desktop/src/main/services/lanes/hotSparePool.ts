@@ -40,7 +40,6 @@ import {
   installedDepRoot,
   isAlreadyExistsBranchError,
   isHotSparePoolInPlace,
-  isLockFileStale,
   isPathInsideHotSparePool,
   lockfileHashesMatch,
   lockfilesDifferOnlyInLineEndings,
@@ -52,9 +51,9 @@ import {
   readSpareSlotMeta,
   readVerifiedInstalls,
   removeGitAdminDirSafe,
+  removeStaleLockFile,
   renameWithWindowsRetry,
   safeRealpathSync,
-  STALE_CLAIM_LOCK_MS,
   stopWorktreeFsmonitorBestEffort,
   writeDotGitFileSafe,
 } from "./hotSpareFs";
@@ -165,6 +164,12 @@ export type LaneSpareProvenance = {
   depRoots: string[];
   /** Those of `depRoots` that may stand in for an install. */
   verifiedInstalls?: SpareVerifiedInstall[];
+  /**
+   * Copies made for an install that no setup step has used yet. An install that
+   * runs takes them away. One that could not be taken away stays here, and is no
+   * longer in `depRoots`, so nothing uses it.
+   */
+  unusedInstalls?: string[];
   lockfileHashes: Record<string, string>;
   depManifestFile?: string;
 };
@@ -629,9 +634,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       if (!baseSha) return { warmed: false, reason: "no-base-sha" };
 
       ensurePoolDirs();
-      if (fs.existsSync(warmLockPath) && isLockFileStale(warmLockPath, STALE_CLAIM_LOCK_MS)) {
-        fs.rmSync(warmLockPath, { force: true });
-      }
+      removeStaleLockFile(warmLockPath);
       /** Ends the warm when the pool stops, or when another worker takes one of its locks over. */
       const lockLost = new AbortController();
       const signal = AbortSignal.any([copyAbort.signal, lockLost.signal]);
@@ -883,11 +886,17 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     let lastFailureReason = "all-slots-contended";
     let lastSignalReason = "all-slots-contended";
 
-    for (const candidate of readyMetas) {
-      const { slotId } = candidate;
-      const lock = holdLockFile(slotClaimLockPath(slotId), { laneId: args.laneId, targetWorktreePath: args.targetWorktreePath }, platform);
-      if (!lock) continue;
+    /** Whatever goes wrong here, the claim goes on: the next recovery removes what is left. */
+    const cleanUp = (slotId: string, remove: () => void): void => {
+      try {
+        remove();
+      } catch (error) {
+        logger.warn("lane.hot_spare.claim_cleanup_failed", { slotId, error: errorMessageOf(error) });
+      }
+    };
 
+    /** Claim the slot that `lock` is for. Null when that didn't work and the next one may. */
+    const claimSlot = async (slotId: string, lock: HeldLock): Promise<ClaimSpareResult | null> => {
       const dir = slotDirPath(slotId);
       const metaFile = slotMetaPath(slotId);
       const freshMeta = readSpareSlotMeta(slotsDir, slotId);
@@ -896,13 +905,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         : null;
 
       if (!freshMeta || freshMeta.state !== "ready" || !fs.existsSync(dir) || !oldAdminDir || !fs.existsSync(oldAdminDir)) {
-        if (freshMeta) removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
-        quarantineAndRemoveInBackground(dir, slotId);
-        fs.rmSync(metaFile, { force: true });
-        lock.release();
+        cleanUp(slotId, () => {
+          if (freshMeta) removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
+          quarantineAndRemoveInBackground(dir, slotId);
+          fs.rmSync(metaFile, { force: true });
+        });
         lastFailureReason = "slot-corrupted";
         lastSignalReason = "slot-corrupted";
-        continue;
+        return null;
       }
 
       let movedFolder = false;
@@ -1060,10 +1070,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           claimedAt: new Date().toISOString(),
           depRoots: activeDepRoots,
           verifiedInstalls: activeVerifiedInstalls,
+          unusedInstalls: activeVerifiedInstalls.map((entry) => entry.path),
           lockfileHashes: activeLockfileHashes,
           ...(laneManifestFileName ? { depManifestFile: laneManifestFileName } : {}),
         };
-        writeFileAtomic(laneMetaPath(args.laneId), JSON.stringify(provenance, null, 2));
+        saveLaneProvenance(provenance);
 
         if (activeDepRoots.length > 0) {
           freshClaimDepHandoffs.set(args.laneId, {
@@ -1074,7 +1085,6 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         }
 
         fs.rmSync(metaFile, { force: true });
-        lock.release();
 
         const totalMs = Math.round((performance.now() - totalT0) * 100) / 100;
         logger.info("lane.hot_spare.claimed", {
@@ -1100,16 +1110,20 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           lockfileHashes: activeLockfileHashes,
         };
       } catch (error) {
-        if (movedAdmin && newAdminId) removeGitAdminDirSafe(eligibility.commonGitDir, newAdminId);
         // Without the lock, a slot this claim never moved is another worker's to clean up.
         const ownsSlot = movedFolder || lock.isOurs();
-        if (ownsSlot) removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
+        cleanUp(slotId, () => {
+          if (movedAdmin && newAdminId) removeGitAdminDirSafe(eligibility.commonGitDir, newAdminId);
+          if (ownsSlot) removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
+        });
+        // The lane gets an ordinary worktree now, which has nothing from this spare.
+        cleanUp(slotId, () => cleanupLaneRecycleArtifacts(args.laneId));
 
-        if (movedFolder && fs.existsSync(args.targetWorktreePath)) {
-          quarantineAndRemoveInBackground(args.targetWorktreePath, `${slotId}-target`);
+        if (movedFolder) {
+          cleanUp(slotId, () => quarantineAndRemoveInBackground(args.targetWorktreePath, `${slotId}-target`));
         }
-        if (ownsSlot && fs.existsSync(dir)) {
-          quarantineAndRemoveInBackground(dir, `${slotId}-slot`);
+        if (ownsSlot) {
+          cleanUp(slotId, () => quarantineAndRemoveInBackground(dir, `${slotId}-slot`));
         }
 
         if (branchCreatedByThisClaim && !args.branchPreexisted) {
@@ -1146,10 +1160,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         }
 
         if (ownsSlot) {
-          fs.rmSync(metaFile, { force: true });
-          fs.rmSync(slotManifestPath(slotId), { force: true });
+          cleanUp(slotId, () => fs.rmSync(metaFile, { force: true }));
+          cleanUp(slotId, () => fs.rmSync(slotManifestPath(slotId), { force: true }));
         }
-        lock.release();
 
         if (args.signal?.aborted) throw error;
         if (isAlreadyExistsBranchError(error)) throw error;
@@ -1168,6 +1181,18 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         } else {
           logger.error("lane.hot_spare.claim_rollback", rollbackMeta);
         }
+        return null;
+      }
+    };
+
+    for (const { slotId } of readyMetas) {
+      const lock = holdLockFile(slotClaimLockPath(slotId), { laneId: args.laneId, targetWorktreePath: args.targetWorktreePath }, platform);
+      if (!lock) continue;
+      try {
+        const claimed = await claimSlot(slotId, lock);
+        if (claimed) return claimed;
+      } finally {
+        lock.release();
       }
     }
 
@@ -1187,8 +1212,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const getLaneProvenance = (laneId: string): LaneSpareProvenance | null => {
     const meta = readJsonFileSafe<LaneSpareProvenance>(laneMetaPath(laneId));
     if (!meta || meta.version !== 1 || meta.laneId !== laneId) return null;
-    return meta;
+    const unused: unknown[] = Array.isArray(meta.unusedInstalls) ? meta.unusedInstalls : [];
+    // The pool moves these folders: each must be a path below the lane.
+    const isDepRoot = (root: unknown): root is string => typeof root === "string" && normalizeDepRootRelPath(root) === root;
+    return { ...meta, unusedInstalls: unused.filter(isDepRoot) };
   };
+
+  const saveLaneProvenance = (provenance: LaneSpareProvenance): void =>
+    writeFileAtomic(laneMetaPath(provenance.laneId), JSON.stringify(provenance, null, 2));
 
   /** Whether the saved manifest of the lane shows `norm` as it was copied. */
   const matchesSavedManifest = async (
@@ -1251,8 +1282,18 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (Object.keys(currentHashes).length === 0) return false;
     if (!lockfileHashesMatch(relevantExpected, currentHashes)) return false;
 
+    /** From now on the copy is the lane's own: no later install takes it away. */
+    const markUsed = (): true => {
+      const now = getLaneProvenance(laneId);
+      if (now?.unusedInstalls?.includes(norm)) {
+        saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls.filter((root) => root !== norm) });
+      }
+      return true;
+    };
+
     // Fast one-time handoff immediately after claimSpare (during the lane's
-    // initial setup before any user/agent code has run). Any subsequent rerun
+    // initial setup before any user/agent code has run: `endFreshHandoff`
+    // tells when a setup command starts). Any subsequent rerun
     // of initEnv verifies the full saved dependency manifest so deleted or
     // corrupted packages inside `node_modules` are never silently skipped.
     const handoff = freshClaimDepHandoffs.get(laneId);
@@ -1264,55 +1305,90 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       Date.now() - handoff.claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS
     ) {
       handoff.usedKeys.add(consumeKey);
-      return true;
+      return markUsed();
     }
 
-    return matchesSavedManifest(worktreePath, provenance, norm, relevantExpected);
+    return (await matchesSavedManifest(worktreePath, provenance, norm, relevantExpected)) && markUsed();
   };
 
   /**
-   * Before an install that the spare's copy can't stand in for: take that copy
-   * away, so the install starts from no packages, as in a lane without a spare.
-   * `npm install` would build on it instead, and run no install script of a
-   * package that is already there. Only a copy made for an install, and not yet
-   * used in this lane, goes.
+   * A command of the lane's setup starts, and it may change anything. From now on
+   * a copy is only used when every file in it is still as it was copied.
    */
-  const dropUnusedInstallCopy = async (laneId: string, worktreePath: string, depRelPath: string): Promise<void> => {
-    const norm = normalizeDepRootRelPath(depRelPath);
+  const endFreshHandoff = (laneId: string): void => {
+    freshClaimDepHandoffs.delete(laneId);
+  };
+
+  const takeUnusedCopiesAway = async (
+    laneId: string,
+    worktreePath: string,
+    goes: (depRoot: string, provenance: LaneSpareProvenance) => boolean | Promise<boolean>,
+  ): Promise<void> => {
     const provenance = getLaneProvenance(laneId);
-    const handoff = freshClaimDepHandoffs.get(laneId);
-    if (!norm || !provenance || !handoff?.depRoots.has(norm)) return;
-    if (!provenance.verifiedInstalls?.some((entry) => entry.path === norm)) return;
-    if (["install", "copy-paths"].some((consumer) => handoff.usedKeys.has(`${consumer}:${norm}`))) return;
-    // Another folder is at the lane's path now.
-    if (!pathsEqual(safeRealpathSync(worktreePath), provenance.worktreePath)) return;
-    if (
-      Date.now() - handoff.claimedAtMs > FRESH_CLAIM_HANDOFF_TTL_MS &&
-      !(await matchesSavedManifest(worktreePath, provenance, norm, await computeLockfileHashes(worktreePath, [norm])))
-    ) return;
-    if (!(await moveDepRootAside(provenance.worktreePath, norm, "declined-dep"))) return;
-    handoff.depRoots.delete(norm);
-    writeFileAtomic(laneMetaPath(laneId), JSON.stringify({
+    // Another folder can be at the lane's path now.
+    if (!provenance || !pathsEqual(safeRealpathSync(worktreePath), provenance.worktreePath)) return;
+    const going: string[] = [];
+    for (const root of provenance.unusedInstalls ?? []) {
+      if (await goes(root, provenance)) going.push(root);
+    }
+    if (going.length === 0) return;
+
+    // First, so whatever happens to the folder, no step is skipped for it.
+    const isStaying = (root: string): boolean => !going.includes(root);
+    saveLaneProvenance({
       ...provenance,
-      depRoots: provenance.depRoots.filter((root) => root !== norm),
-      verifiedInstalls: provenance.verifiedInstalls.filter((entry) => entry.path !== norm),
-    } satisfies LaneSpareProvenance, null, 2));
-    logger.info("lane.hot_spare.dep_copy_declined", { laneId, depRoot: norm });
+      depRoots: provenance.depRoots.filter(isStaying),
+      verifiedInstalls: provenance.verifiedInstalls?.filter((entry) => isStaying(entry.path)),
+    });
+    for (const root of going) freshClaimDepHandoffs.get(laneId)?.depRoots.delete(root);
+
+    const stuck: string[] = [];
+    for (const root of going) {
+      const isTheCopy = isAtOwnPlace(safeRealpathSync(projectRoot), path.join(provenance.worktreePath, ...root.split("/")));
+      if (isTheCopy && !(await moveDepRootAside(provenance.worktreePath, root, "declined-dep"))) stuck.push(root);
+    }
+    const now = getLaneProvenance(laneId);
+    if (now) saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls?.filter((root) => isStaying(root) || stuck.includes(root)) });
+    logger.info("lane.hot_spare.dep_copy_declined", { laneId, depRoots: going, stuck });
+    if (stuck.length > 0) {
+      throw new Error(`The packages in ${stuck.join(", ")} could not be cleared for a fresh install. Another program may have them open: close it, then run the lane's setup again.`);
+    }
+  };
+
+  /** One at a time: a second one must not move the folder that an install after the first one is filling. */
+  let lastTakenAway: Promise<void> = Promise.resolve();
+  const takeAwayInTurn = (...args: Parameters<typeof takeUnusedCopiesAway>): Promise<void> => {
+    const run = lastTakenAway.then(() => takeUnusedCopiesAway(...args));
+    lastTakenAway = run.catch(() => {});
+    return run;
   };
 
   /**
-   * At the start of a new lane's setup: take away the copies for installs that
-   * this setup doesn't have. A spare is made for the default template, and
-   * another one may install in its setup script, on top of what is there.
+   * Before an install that the spare's copies can't stand in for: take away the
+   * one in `depRoot`, or all of them when the install may fill any folder. So it
+   * starts from no packages, as in a lane without a spare. `npm install` would
+   * build on them instead, and run no install script of a package that is already
+   * there. Only copies made for an install, and not yet used in this lane, go.
+   * Throws when one can't be moved: the install must not run on top of it.
    */
-  const keepOnlyAskedInstallCopies = async (laneId: string, worktreePath: string, asked: readonly SpareDepRoot[]): Promise<void> => {
-    const handoff = freshClaimDepHandoffs.get(laneId);
-    // Later than that, someone may already work with the packages.
-    if (!handoff || Date.now() - handoff.claimedAtMs > FRESH_CLAIM_HANDOFF_TTL_MS) return;
+  const dropUnusedInstallCopies = (laneId: string, worktreePath: string, depRoot?: string): Promise<void> =>
+    takeAwayInTurn(laneId, worktreePath, (root) => depRoot === undefined || root === depRoot);
+
+  /**
+   * At the start of a lane's setup: take away the copies for installs that this
+   * setup doesn't have. A spare is made for the default template, and another one
+   * may install in its setup script, on top of what is there. Throws like
+   * `dropUnusedInstallCopies`.
+   */
+  const keepOnlyAskedInstallCopies = (laneId: string, worktreePath: string, asked: readonly SpareDepRoot[]): Promise<void> => {
     const keep = new Set(asked.map((root) => (typeof root === "string" ? root : root.path)));
-    for (const entry of getLaneProvenance(laneId)?.verifiedInstalls ?? []) {
-      if (!keep.has(entry.path)) await dropUnusedInstallCopy(laneId, worktreePath, entry.path);
-    }
+    return takeAwayInTurn(laneId, worktreePath, async (root, provenance) => {
+      if (keep.has(root)) return false;
+      const claimedAtMs = freshClaimDepHandoffs.get(laneId)?.claimedAtMs ?? 0;
+      if (Date.now() - claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS || !provenance.depRoots.includes(root)) return true;
+      // Setup runs again, later: packages that someone changed by hand since then are theirs.
+      return matchesSavedManifest(worktreePath, provenance, root, await computeLockfileHashes(worktreePath, [root]));
+    });
   };
 
   const recordLaneDepManifest = async (
@@ -1347,10 +1423,11 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       claimedFromSpare: existing?.claimedFromSpare ?? false,
       claimedAt: existing?.claimedAt ?? new Date().toISOString(),
       depRoots: manifest.roots,
+      unusedInstalls: existing?.unusedInstalls?.filter((root) => !manifest.roots.includes(root)),
       lockfileHashes: manifest.lockfileHashes,
       depManifestFile: manifestFile,
     };
-    writeFileAtomic(laneMetaPath(laneId), JSON.stringify(provenance, null, 2));
+    saveLaneProvenance(provenance);
   };
 
   const captureIndexForRecycle = (laneId: string, adminDir: string | null): void => {
@@ -1744,7 +1821,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     claimSpare,
     getLaneProvenance,
     canReuseClaimedDepRoot,
-    dropUnusedInstallCopy,
+    dropUnusedInstallCopies,
+    endFreshHandoff,
     keepOnlyAskedInstallCopies,
     recordLaneDepManifest,
     captureIndexForRecycle,

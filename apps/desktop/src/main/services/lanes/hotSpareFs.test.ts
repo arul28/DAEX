@@ -10,12 +10,14 @@ import {
   envChangesNpmInstall,
   hasInstallLifecycleScripts,
   holdLockFile,
+  installMayFillOtherFolders,
   lockfilesDifferOnlyInLineEndings,
   mayInstallNodePackages,
   npmInstallMatchesLockfile,
   npmInstallTime,
   npmSettingsChangeInstall,
   readSpareSlotMeta,
+  removeStaleLockFile,
   STALE_CLAIM_LOCK_MS,
 } from "./hotSpareFs";
 import { configuredDepRootsFromProjectConfig, createLaneHotSparePool, type SpareDepRoot } from "./hotSparePool";
@@ -221,9 +223,27 @@ it("lockfiles of two checkouts are the same but for line endings, and only then"
   expect(lockfilesDifferOnlyInLineEndings(checkout("bin1", { "bun.lockb": "a\nb" }), checkout("bin2", { "bun.lockb": "a\r\nb" }))).toBe(false);
 });
 
+it("only a plain install in a folder with a package.json of its own leaves the other folders alone", () => {
+  const lane = tempDir();
+  write(lane, "web/package.json", {});
+  write(lane, "docs/readme.md", "");
+  const mayFill = (command: string, cwd = "web") => installMayFillOtherFolders(command.split(" "), path.join(lane, cwd), lane);
+  expect(["npm ci", "npm.cmd install --no-audit --ignore-scripts", "pnpm install --frozen-lockfile --offline"].map((command) => mayFill(command))).toEqual([false, false, false]);
+  for (const command of [
+    "npm install --prefix ../api", "npm --prefix=../api ci", "npm -C ../api ci", "npm ci --workspace api", "npm ci -w api", "npm ci --workspaces", "npm install left-pad",
+    "npm run bootstrap", "npm install --location=global", "pnpm --dir ../api install", "pnpm -r install", "yarn --cwd ../api install", "bun install --filter api",
+    "corepack pnpm install", "sh -c npm", "npx lerna bootstrap",
+  ]) expect({ command, mayFill: mayFill(command) }).toEqual({ command, mayFill: true });
+  // npm goes up to the first folder that has a package.json.
+  expect(mayFill("npm ci", "docs")).toBe(true);
+  write(lane, "package.json", { workspaces: ["web"] });
+  expect(mayFill("npm ci")).toBe(true);
+});
+
 describe("an npm install a copy may stand in for", () => {
   const LATER = new Date(Date.now() + 60_000);
   const RUNS_SCRIPTS = { ignoreScripts: false };
+  const COMMAND_FILES = process.platform === "win32" ? ["", ".cmd", ".ps1"] : [""];
   const pkg = (version: string, extra: object = {}) => ({ version, resolved: `https://r.test/${version}.tgz`, integrity: `sha512-${version}`, ...extra });
 
   /** A finished install: `a` with a command, `@s/b` with its own `a`, and an optional package for another system left out. */
@@ -233,7 +253,7 @@ describe("an npm install a copy may stand in for", () => {
     write(dir, "package.json", { name: "app", dependencies: { a: "^1.0.0", "@s/b": "2" } });
     for (const folder of Object.keys(packages)) write(dir, `${folder}/index.js`, folder);
     write(dir, "node_modules/a/test/node_modules/not-a-package/index.js", "a test file of the package");
-    write(dir, "node_modules/.bin/a", "#!/bin/sh");
+    for (const end of COMMAND_FILES) write(dir, `node_modules/.bin/a${end}`, "#!/bin/sh");
     write(dir, "package-lock.json", {
       lockfileVersion: 3,
       packages: { "": { name: "app", dependencies: { "@s/b": "2", a: "^1.0.0" } }, ...packages, "node_modules/other-os": pkg("3.0.0", { optional: true, os: ["other-os"] }) },
@@ -299,10 +319,13 @@ describe("an npm install a copy may stand in for", () => {
     const addon = installed();
     addInstalled(addon, "node_modules/addon", pkg("1.0.0", from("addon")), { scripts });
     expect(await accepts(addon)).toEqual([false, true]);
-    const gyp = installed();
-    write(gyp, "node_modules/addon/binding.gyp", "{}");
-    addInstalled(gyp, "node_modules/addon", pkg("1.0.0", from("addon")));
-    expect(await accepts(gyp)).toEqual([false, true]);
+    // npm builds it whatever the lockfile says of scripts. `npm ci` never reads `gypfile`: tried with npm 11.8.
+    for (const [entry, manifest] of [[from("addon"), {}], [{}, {}], [{}, { gypfile: false }]]) {
+      const gyp = installed();
+      write(gyp, "node_modules/addon/binding.gyp", "{}");
+      addInstalled(gyp, "node_modules/addon", pkg("1.0.0", entry), manifest);
+      expect(await accepts(gyp)).toEqual([false, true]);
+    }
 
     // esbuild works without its script when its program is a package. Older versions download it.
     const program = { optionalDependencies: { [`@esbuild/${process.platform}-${process.arch}`]: "1.0.0" } };
@@ -348,6 +371,13 @@ describe("an npm install a copy may stand in for", () => {
     ["a package was deleted", (dir) => fs.rmSync(path.join(dir, "node_modules", "@s", "b", "node_modules"), { recursive: true })],
     ["a command in it was edited since", (dir) => fs.utimesSync(path.join(dir, "node_modules", ".bin", "a"), LATER, LATER)],
     ["it has no commands, as after --no-bin-links", (dir) => fs.rmSync(path.join(dir, "node_modules", ".bin"), { recursive: true })],
+    ...COMMAND_FILES.map((end): [string, (dir: string) => void] => [`a command has no '${end}' file`, (dir) => {
+      const bin = path.join(dir, "node_modules", ".bin");
+      const { mtime } = fs.statSync(bin);
+      fs.rmSync(path.join(bin, `a${end}`));
+      // What is missing must give it away, not when it went.
+      fs.utimesSync(bin, mtime, mtime);
+    }]),
     ["it holds a package npm didn't install", (dir) => { write(dir, "node_modules/@s/by-hand/index.js", "x"); }],
     ["it holds a file beside the packages", (dir) => { write(dir, "node_modules/notes.txt", "x"); }],
     ["a package is a link now", (dir) => {
@@ -388,6 +418,7 @@ describe("an npm install a copy may stand in for", () => {
   it.each([
     ["NODE_ENV", "production"], ["npm_config_omit", "dev"], ["npm_config_include", "optional"], ["NPM_CONFIG_OS", "linux"], ["npm_config_cpu", "x64"],
     ["npm_config_prefix", "/x"], ["npm_config_bin_links", "false"], ["npm_config_install_strategy", "nested"], ["npm_config_production", "true"], ["npm_config_only", "prod"],
+    ["npm_config_location", "global"], ["npm_config_engine_strict", "true"], ["npm_config_userconfig", "/x/npmrc"], ["NPM_CONFIG_GLOBALCONFIG", "/x/npmrc"],
   ])("the install always runs with %s=%s set", (key, value) => {
     expect(envChangesNpmInstall({ NODE_ENV: "test", npm_config_cache: "/x", npm_config_loglevel: "error", [key]: "" })).toBe(false);
     expect(envChangesNpmInstall({ [key]: value })).toBe(true);
@@ -397,15 +428,38 @@ describe("an npm install a copy may stand in for", () => {
     ["web/.npmrc", "omit=dev", true], ["web/.npmrc", "# a comment\r\n  include[] = optional", true], ["web/.npmrc", "ignore-scripts", true],
     ["web/.npmrc", "\"legacy-peer-deps\"=true", true], ["web/.npmrc", "${NAME}=x", true], [".npmrc", "install-strategy=nested", true], ["home/.npmrc", "production = true", true],
     ["web/.npmrc", "; omit=dev\nregistry=https://r.test/\n//r.test/:_authToken=${TOKEN}\nsave-exact=true\n", false],
-    ["home/.npmrc", "prefix=/x/npm-global", false], ["web/.npmrc/a-folder", "", true],
+    // These send npm to yet another file.
+    ["home/.npmrc", "prefix=~/npm-global", true], ["home/.npmrc", "globalconfig = ./other", true], ["web/.npmrc", "userconfig=/x/npmrc", true],
+    ["web/.npmrc", "location=global", true], [".npmrc", "engine-strict=true", true], ["web/.npmrc/a-folder", "", true],
+    // The settings of the whole computer, beside Node.js, and with `PREFIX`.
+    [process.platform === "win32" ? "node/etc/npmrc" : "etc/npmrc", "omit=dev", true], ["prefix/etc/npmrc", "omit=dev", true],
+    // npm would install all the workspaces, in the folder above.
+    ["package.json", '{"workspaces":["web"]}', true], ["package.json", '{"name":"app"}', false],
   ])("the install always runs, or not, with %s saying '%s': %s", (rel, content, expected) => {
     const lane = tempDir();
     write(lane, "web/package.json", {});
-    const env = { HOME: path.join(lane, "home") };
+    write(lane, process.platform === "win32" ? "node/node.exe" : "node/node", "");
+    const env = { HOME: path.join(lane, "home"), Path: ["", path.join(lane, "node")].join(path.delimiter), PREFIX: path.join(lane, "prefix") };
     const changes = () => npmSettingsChangeInstall(path.join(lane, "web"), lane, env);
     expect(changes()).toBe(false);
     write(lane, rel, content);
     expect(changes()).toBe(expected);
+  });
+
+  it("looks for settings up to the lane's own folder, also when one of the two paths goes through a link", () => {
+    const outside = tempDir();
+    const lane = path.join(outside, "lane");
+    write(lane, "web/package.json", {});
+    write(outside, ".npmrc", "omit=dev");
+    const link = path.join(tempDir(), "link");
+    createTestDirectoryLink(lane, link);
+    const env = { HOME: path.join(outside, "home") };
+    expect(npmSettingsChangeInstall(path.join(link, "web"), lane, env)).toBe(false);
+    expect(npmSettingsChangeInstall(path.join(lane, "web"), link, env)).toBe(false);
+    // npm would look for this one from the folder it runs in.
+    expect(npmSettingsChangeInstall(path.join(lane, "web"), lane, { HOME: "home" })).toBe(true);
+    write(lane, ".npmrc", "omit=dev");
+    expect(npmSettingsChangeInstall(path.join(link, "web"), lane, env)).toBe(true);
   });
 });
 
@@ -429,6 +483,99 @@ it("a lock stays fresh while it is held, and one another worker took over is nei
   expect(other.isOurs()).toBe(true);
   other.release();
   expect(fs.existsSync(lockPath)).toBe(false);
+});
+
+describe("a lock that another worker takes over", () => {
+  const OLD = new Date(Date.now() - STALE_CLAIM_LOCK_MS * 2);
+  const heldBy = (lockPath: string) => (fs.existsSync(lockPath) ? JSON.parse(fs.readFileSync(lockPath, "utf8")).token : null);
+
+  /** Two workers can meet between any two file calls, so each is tried: `act` runs before call number `at` of `run`. */
+  const meetAt = (at: number, run: () => void, act: () => void): boolean => {
+    let calls = 0;
+    const spies = (["openSync", "closeSync", "readFileSync", "statSync", "futimesSync", "existsSync", "rmSync"] as const).map((name) => {
+      const real = fs[name] as (...args: unknown[]) => unknown;
+      return vi.spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
+        if (calls++ === at) act();
+        return real(...args);
+      }) as never);
+    });
+    run();
+    for (const spy of spies) spy.mockRestore();
+    return calls > at;
+  };
+
+  it.each<[string, (lockPath: string) => () => void]>([
+    ["its own, after the computer slept", (lockPath) => {
+      const lock = holdLockFile(lockPath, {})!;
+      fs.utimesSync(lockPath, OLD, OLD);
+      return () => lock.release();
+    }],
+    ["one that a crash left", (lockPath) => {
+      write(path.dirname(lockPath), "warm.lock", { pid: 99_999_999 });
+      return () => { removeStaleLockFile(lockPath); };
+    }],
+  ])("stays the other's, whenever that happens while a worker removes %s", (_what, start) => {
+    let met = 0;
+    for (let at = 0, isWithin = true; isWithin; at += 1) {
+      const lockPath = path.join(tempDir(), "warm.lock");
+      const others: Array<ReturnType<typeof holdLockFile>> = [];
+      isWithin = meetAt(at, start(lockPath), () => {
+        removeStaleLockFile(lockPath);
+        others.push(holdLockFile(lockPath, {}));
+      });
+      for (const other of others) {
+        if (!other) continue;
+        met += 1;
+        expect({ at, isOurs: other.isOurs() }).toEqual({ at, isOurs: true });
+        other.release();
+      }
+      // Nothing is left behind, not even beside it.
+      expect(fs.readdirSync(path.dirname(lockPath))).toEqual([]);
+    }
+    expect(met).toBeGreaterThan(2);
+  });
+
+  it("is not renewed by the first worker, which closes its own file", () => {
+    vi.useFakeTimers();
+    const lockPath = path.join(tempDir(), "warm.lock");
+    const opened = vi.spyOn(fs, "openSync");
+    const closed = vi.spyOn(fs, "closeSync");
+    const lock = holdLockFile(lockPath, {})!;
+    const fd = opened.mock.results[0]!.value as number;
+    expect(closed).not.toHaveBeenCalled();
+    const readFileSync = fs.readFileSync;
+    vi.spyOn(fs, "readFileSync").mockImplementationOnce((...args: Parameters<typeof readFileSync>) => {
+      const content = readFileSync(...args);
+      fs.rmSync(lockPath);
+      write(path.dirname(lockPath), "warm.lock", { token: "another" });
+      fs.utimesSync(lockPath, OLD, OLD);
+      return content;
+    });
+    vi.advanceTimersByTime(STALE_CLAIM_LOCK_MS / 5);
+    expect(fs.statSync(lockPath).mtimeMs).toBe(OLD.getTime());
+    lock.release();
+    expect(heldBy(lockPath)).toBe("another");
+    expect(closed).toHaveBeenCalledWith(fd);
+  });
+
+  it("can be taken over at once when its worker could not remove it, or crashed while it did", () => {
+    const lockPath = path.join(tempDir(), "warm.lock");
+    const lock = holdLockFile(lockPath, {})!;
+    const rmSync = fs.rmSync;
+    const refused = vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (target === lockPath) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      rmSync(target, options);
+    });
+    lock.release();
+    refused.mockRestore();
+    expect(holdLockFile(lockPath, {})).toBeNull();
+    // A crash left the marker too.
+    const marker = vi.spyOn(fs, "openSync").mockImplementationOnce((file, ...rest) => { write(path.dirname(lockPath), path.basename(String(file)), ""); fs.utimesSync(file, OLD, OLD); return fs.openSync(file, ...rest); });
+    expect(removeStaleLockFile(lockPath)).toBe(false);
+    marker.mockRestore();
+    expect(removeStaleLockFile(lockPath)).toBe(true);
+    expect(fs.readdirSync(path.dirname(lockPath))).toEqual([]);
+  });
 });
 
 describe("the packages a spare is made with", () => {
@@ -474,6 +621,26 @@ describe("the packages a spare is made with", () => {
     // Another worker's lock is still there for it, and ours are gone.
     const locks = [pool.poolRoot, pool.slotsDir].flatMap((dir) => fs.readdirSync(dir).filter((name) => name.endsWith(".lock")).map((name) => fs.readFileSync(path.join(dir, name), "utf8")));
     expect(locks.every((lock) => JSON.parse(lock).token === "another")).toBe(true);
+  });
+
+  it.each(["the spare is broken", "the claim goes wrong"])("a claim gives its lock back when it can't clean up after %s", async (what) => {
+    const { root, pool, warm } = project();
+    expect(await warm(["node_modules"])).toMatchObject({ warmed: true });
+    const { slotId } = (await pool.getStatus()).slots[0]!;
+    if (what === "the spare is broken") fs.rmSync(path.join(pool.slotsDir, slotId), { recursive: true });
+    const rmSync = fs.rmSync;
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (String(target).endsWith(".meta.json")) throw Object.assign(new Error("EBUSY: in use"), { code: "EBUSY" });
+      rmSync(target, options);
+    });
+    const claimed = await pool.claimSpare({
+      laneId: "lane", branchRef: "daex/lane", startPoint: "main", targetWorktreePath: path.join(root, ".ade", "worktrees", "lane"), branchPreexisted: false,
+      onClaimStep: (step) => { if (step === "post_advance_refresh") throw new Error("goes wrong"); },
+    });
+    expect(claimed).toEqual({ hit: false, fallbackReason: what === "the spare is broken" ? "slot-corrupted" : "goes wrong" });
+    expect(fs.readdirSync(pool.slotsDir).filter((name) => name.includes(".lock"))).toEqual([]);
+    // What came after the failed removal was still done.
+    expect(execFileSync("git", ["branch", "--list", "daex/lane"], { cwd: root, encoding: "utf8" })).toBe("");
   });
 
   it("never copies over tracked packages, and never copies through a link out of the spare", async () => {
