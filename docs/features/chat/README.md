@@ -804,13 +804,30 @@ the person's Run now or un-pausing clears it (an agent's Run now does not).
 A recurring cron whose runs are at least 5 minutes apart (5-minute, hourly,
 daily) never counts toward the 120 (`isSteadyRecurringCron`); one-shot and
 `loop` wakes do. A cron whose chat refuses 12 runs in a row before a turn starts
-(`MAX_REFUSED_CRON_RUNS`: a model that takes no scheduled runs, a provider signed
-out) pauses the same way, with the last reason in its row: no turn exists that
-could stop it, and its timer would keep a cloud computer awake. Into a scout thread, scheduled wakes also follow the CTO's
-[unattended wake chain](../cto/README.md#unattended-wake-chain): while that
-chain is paused, a due row pauses with `autoPauseReason: "wake_chain"` and no
+(`MAX_REFUSED_CRON_RUNS`: a provider signed out, for example) pauses the same way,
+with the last reason in its row: no turn exists that could stop it, and its timer
+would keep a cloud computer awake. Into a scout thread, scheduled wakes also follow
+the CTO's [unattended wake chain](../cto/README.md#unattended-wake-chain): while
+that chain is paused, a due row pauses with `autoPauseReason: "wake_chain"` and no
 retry timer, and the person's next message there lifts it
 (`noteHumanActivity`).
+
+### Schedules on a DAEX Free Model
+
+A DAEX Free Model runs only while the person has the chat open, so it takes no
+scheduled wake (`adeFreeModelBlockReason`, also for a wake that arrives while a
+turn runs). A chat that runs one takes no new schedule, and refuses Resume and
+Run now. A model switch onto one pauses the chat's schedules row by row, with
+one notice and `agent_chat.free_model_scheduled_work_paused`. A wake that comes
+due there does the same and starts no turn. DAEX lists the rows it paused
+(`freeModelPausedWork`), and a switch to any other model lifts those. A chat or
+a row that the person paused stays paused, and timers made on another computer
+still wait for the person's Resume. DAEX's own continues are not armed there:
+after a restart the hold is `free_model` (`restartResumeHold`), a usage limit
+shows no resume time, and a fallback chain that ends there stops. After a limit
+or a model move, the chat's own continue goes before an overdue wake
+(`shouldDefer`). A wake on the paid backup of a free model runs there; the
+person's next message takes the chat back.
 
 ### Schedule teardown
 
@@ -1345,7 +1362,12 @@ maximum context; the running thread's reported limit is authoritative. See
 - Plugins use `pluginDelivery: "initialize"` for DAEX's binary (keeps Windows
   command lines short); `plugins_applied: false` logs
   `agent_chat.claude_plugins_ignored`. `claudeSubprocessReaper.ts` reaps
-  children at shutdown.
+  children at shutdown, and the next start reaps what a crashed brain left. On
+  Windows a brain crash ends Claude but not what Claude started, so 30 seconds
+  after that start it also stops the dead Claude's own children, found by parent
+  pid and start time (`killOrphansOfDeadWindowsProcesses`). The chat's wakes and
+  its continue wait for that (`stopsLeftoversOf`), and the note for its next turn
+  says that DAEX stops them.
 - Hook events, progress summaries, prompt suggestions, file checkpointing and
   all skills are on. Retry/refusal/notification events become `system_notice`
   rows; `TaskCreate`/`TaskUpdate` become `todo_update`.

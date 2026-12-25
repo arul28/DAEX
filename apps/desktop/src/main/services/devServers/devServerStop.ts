@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import type { DevServerRecord, DevServerStopResult } from "../../../shared/types/builtInBrowser";
 import type { Logger } from "../logging/logger";
-import { windowsTaskkillInvocation } from "../shared/processExecution";
+import { killWindowsProcessTreeAsync, windowsTaskkillInvocation } from "../shared/processExecution";
 import { signalProcessGroup } from "../shared/utils";
 import { listeningPidsOnPort, readProcessChatSessionIds } from "./devServerListenerScan";
 import { runWindowsPortScan } from "./windowsPortScan";
@@ -474,6 +474,39 @@ export async function stopChatDevServer(input: {
   }
   input.logger?.info("dev_servers.stopped", { chatSessionId, port, forced });
   return { ok: true, port, stopped: [...plan.expected.keys()], forced };
+}
+
+/** A Windows process that is gone, and the time it is known to have held its pid. */
+export type DeadWindowsProcess = { pid: number; aliveFromMs: number; aliveUntilMs: number };
+
+/**
+ * Windows: kill what dead processes left running. Windows never re-parents a
+ * child, so an orphan still names its dead parent's pid, and `taskkill /T` on
+ * that pid finds nothing once the parent is gone. A pid is given out again, so
+ * the name alone proves nothing: only a child that started while the dead
+ * process held the pid is its own. Never kills this runtime or anything
+ * protected around it. Returns the pids it stopped, the top of each tree.
+ */
+export async function killOrphansOfDeadWindowsProcesses(
+  parents: readonly DeadWindowsProcess[],
+  options: { logger?: Pick<Logger, "warn"> | null } = {},
+): Promise<number[]> {
+  const table = await readProcessTable("win32", (error) => {
+    options.logger?.warn("agent_chat.orphan_process_table_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }, options.logger);
+  if (!table) return [];
+  const protectedPids = protectedPidsFor(table, process.pid, "win32");
+  const orphans = [...table.values()].filter((entry) => !protectedPids.has(entry.pid)
+    && parents.some((parent) => entry.ppid === parent.pid
+      && entry.startedMs != null
+      && entry.startedMs >= parent.aliveFromMs
+      && entry.startedMs <= parent.aliveUntilMs));
+  const killed = await Promise.all(orphans.map(({ pid }) => killWindowsProcessTreeAsync(pid, (detail) => {
+    options.logger?.warn("agent_chat.orphan_taskkill_failed", { ...detail });
+  })));
+  return orphans.filter((_, index) => killed[index]).map(({ pid }) => pid);
 }
 
 /**

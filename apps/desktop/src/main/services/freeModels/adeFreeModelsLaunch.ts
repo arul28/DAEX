@@ -14,6 +14,13 @@ export const ADE_FREE_MODELS_CHAT_ONLY_MESSAGE = `${BRAND.NAME} Free Models are 
 export const ADE_FREE_MODELS_UNWATCHED_MESSAGE =
   `${BRAND.NAME} Free Models run only while you have the chat open in ${BRAND.NAME}, so automations and scheduled wake-ups can't use them. Pick another model for this one.`;
 
+/** Scheduled work asked for, resumed or run now in a chat that runs one. */
+export const ADE_FREE_MODELS_SCHEDULED_WORK_MESSAGE =
+  `${BRAND.NAME} Free Models run only while you have the chat open in ${BRAND.NAME}, so this chat can't use scheduled wake-ups. Pick another model for it first.`;
+/** The chat's own notice when its scheduled work pauses because it runs one. */
+export const ADE_FREE_MODELS_SCHEDULED_WORK_PAUSED_NOTICE =
+  `${BRAND.NAME} Free Models run only while you have the chat open in ${BRAND.NAME}, so this chat's scheduled wake-ups are paused. They start again when you pick another model.`;
+
 /** The relay registration a provider block is built from. */
 export type AdeFreeProviderEndpoint = { baseURL: string; apiKey: string };
 

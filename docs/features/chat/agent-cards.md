@@ -307,7 +307,7 @@ tools pane when the chat is on Work, otherwise in the system browser.
   use the same hidden message.
 - **A turn that waited on the person is not "Interrupted".** Restart recovery
   closes it as `completed` with `done.waitedOnPerson` and writes no restart
-  notice (only a line for background jobs the restart stopped). That end
+  notice (only a line for background jobs the restart cut off). That end
   finishes no work (`doneFinishedWork`): no chime, no report to a parent chat,
   no snoozed-row wake, no side-chat forward, no scout reply, no next-step
   suggestion. The chat stays "Needs you" across any number of restarts:
