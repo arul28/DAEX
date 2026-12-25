@@ -510,6 +510,20 @@ describe("folders on disk", () => {
     home.mockRestore();
   });
 
+  // `bare` has a `src` too, and `cd` looks there first unless `CDPATH` names the shell's own folder before it.
+  it.each([
+    ["bare", "cd src; ls", false],
+    ["nested:bare:.", "cd src; ls", false],
+    [".:bare", "cd src; ls", true],
+    [":bare", "cd src; ls", true],
+    ["nested", "cd src; ls", true],
+    ["bare", "cd ./src; ls", true],
+  ])("with CDPATH=%s, %j is read-only: %s", (value, command, readOnly) => {
+    vi.stubEnv("CDPATH", value);
+    expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);
+    vi.unstubAllEnvs();
+  });
+
   // Windows drops the dots and spaces that end a name, and gives a folder a second name with its stream.
   it.runIf(process.platform === "win32").each([
     ["cat src/a.ts", true],
