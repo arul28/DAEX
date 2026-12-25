@@ -291,6 +291,11 @@ function isCursorMcpToolName(toolName: string): boolean {
     || lower.startsWith("mcp_");
 }
 
+/** Cursor's own tools for the resources of an MCP server (`ListMcpResources`, `FetchMcpResource`, which can also save a file). */
+function isCursorMcpResourceTool(toolName: string): boolean {
+  return /mcp_?resource/.test(normalizeToolName(toolName));
+}
+
 /**
  * MCP tool name reported by Cursor's `preToolUse` hook envelope
  * (`mcp_tool_name` / `mcpToolName`) or carried in `request.toolName`
@@ -326,7 +331,7 @@ export function hostDecidesCursorHook(
 ): boolean {
   const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
   const isMcpName = isCursorMcpToolName(request.toolName);
-  if (hasHostPolicy && (server || isMcpName)) return true;
+  if (hasHostPolicy && (server || isMcpName || isCursorMcpResourceTool(request.toolName))) return true;
   return Boolean(isMcpName && server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
 }
 
@@ -1052,11 +1057,15 @@ export function evaluateCursorSdkHook(args: {
    */
   hostPermissionPolicy?: AgentChatPermissionPolicy | null;
 }): "allow" | "deny" | "ask" {
-  const mcpServer = extractCursorHookMcpServerName(args.request.raw) ?? parseMcpToolName(args.request.toolName)?.server ?? null;
+  const readsMcpResource = isCursorMcpResourceTool(args.request.toolName);
+  const mcpServer = extractCursorHookMcpServerName(args.request.raw)
+    ?? parseMcpToolName(args.request.toolName)?.server
+    // Only the input names the server of a resource, and Cursor asks that one.
+    ?? (readsMcpResource ? readString(asRecord(args.request.toolInput)?.server) : null);
   let hostMcpVerdict: PermissionPolicyDecision | null = null;
   if (args.hostPermissionPolicy && mcpServer) {
     hostMcpVerdict = evaluateMcpToolApprovalPolicy(args.hostPermissionPolicy, mcpServer, extractCursorHookMcpToolName(args.request));
-  } else if (args.hostPermissionPolicy && isCursorMcpToolName(args.request.toolName)) {
+  } else if (args.hostPermissionPolicy && (readsMcpResource || isCursorMcpToolName(args.request.toolName))) {
     // No rule can be read against a server that nobody named, a `deniedTools` one included.
     hostMcpVerdict = args.hostPermissionPolicy.fallback === "deny" ? "deny" : "ask";
   }

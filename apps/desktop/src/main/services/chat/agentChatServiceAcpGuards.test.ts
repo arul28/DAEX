@@ -287,33 +287,36 @@ describe("Antigravity chats", () => {
       { toolCall: git("git push"), options: [always, once, deny] },
       { toolCall: git("git status"), options: [always, deny] },
       { toolCall: { toolCallId: "edit", title: "edit_file", kind: "edit", locations: [{ path: path.join(tmpRoot, "a.ts") }] }, options: [once, deny] },
+      // The agent's own tool that reads, also outside the lane. An MCP server says itself that its tool reads.
+      { toolCall: { toolCallId: "search", title: "x in /other", kind: "search", rawInput: { pattern: "x", path: "/other" }, _meta: { toolName: "grep_search" } }, options: [always, once, deny] },
+      { toolCall: { toolCallId: "mcp", title: "get", kind: "read", rawInput: {}, _meta: { toolName: "mcp__github__get" } }, options: [always, once, deny] },
     ];
     const { service, ofType } = open(async (agent, sessionId) => {
       for (const call of calls) answers.push(await agent.callClient("session/request_permission", { sessionId, ...call }));
     });
     const chat = (acpPermissionMode: "plan" | "default", fallback: "ask" | "deny") => service.createSession({
       laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", surface: "personal",
-      acpPermissionMode, permissionPolicy: { allowedTools: ["run_command"], sandboxRoot: tmpRoot, fallback },
+      acpPermissionMode, permissionPolicy: { allowedTools: ["run_command", "grep_search", "mcp:github:*"], sandboxRoot: tmpRoot, fallback },
     });
     const picked = () => answers.splice(0).map((answer) => (answer as { outcome: { optionId: string } }).outcome.optionId);
 
     const asks = await chat("plan", "ask");
     const send = service.sendMessage({ sessionId: asks.id, text: "go" });
-    for (const [index, itemId] of ["git push", "git status", "edit"].entries()) {
+    for (const [index, itemId] of ["git push", "git status", "edit", "mcp"].entries()) {
       await vi.waitFor(() => expect(ofType("approval_request").map((event) => event.itemId)[index]).toBe(itemId));
       await service.respondToInput({ sessionId: asks.id, itemId, decision: "decline" });
     }
     await send;
     await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
-    expect(picked()).toEqual(["once", "deny", "deny", "deny"]);
+    expect(picked()).toEqual(["once", "deny", "deny", "deny", "once", "deny"]);
 
     // A host that denies by fallback shows no card, so the call is refused at once. Outside plan mode its allow holds.
-    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny"]], ["default", ["once", "once", "always", "once"]]] as const) {
+    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny", "once", "deny"]], ["default", ["once", "once", "always", "once", "once", "once"]]] as const) {
       await service.sendMessage({ sessionId: (await chat(mode, "deny")).id, text: "go" });
       await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
       expect([mode, picked()]).toEqual([mode, expected]);
     }
-    expect(ofType("approval_request")).toHaveLength(3);
+    expect(ofType("approval_request")).toHaveLength(4);
   });
 
   it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {

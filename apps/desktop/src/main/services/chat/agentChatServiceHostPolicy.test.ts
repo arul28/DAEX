@@ -956,7 +956,7 @@ describe("Cursor MCP calls under a host permission policy", () => {
       modelId: "cursor/composer-2",
       permissionMode,
       surface: "personal",
-      permissionPolicy: { deniedTools: ["mcp__github__create_issue"], allowedTools: ["mcp__github__*"], fallback: "deny" },
+      permissionPolicy: { deniedTools: ["mcp__github__create_issue"], allowedTools: ["mcp__github__*", "write"], fallback: "deny" },
     } as any);
     await service.sendMessage({ sessionId: session.id, text: "Do the work." });
     await vi.waitFor(() => expect(mockState.cursorSdkSendCalls).toHaveLength(1));
@@ -970,8 +970,9 @@ describe("Cursor MCP calls under a host permission policy", () => {
     const answers = await Promise.all([
       call("github", "create_issue"), call("github", "get_issue"), call("other", "get_issue"),
       onHookRequest({ id: "shell", toolName: "shell", title: "touch a", summary: "touch a", cwd: tmpRoot, risk: "shell", raw: {}, toolInput: { command: "touch a" } }),
+      onHookRequest({ id: "write", toolName: "Write", title: "a.ts", summary: "a.ts", cwd: tmpRoot, risk: "write", raw: {}, toolInput: { path: "a.ts" } }),
     ]);
-    expect(answers.map((answer) => answer.permission)).toEqual(["deny", "allow", "deny", shell]);
+    expect(answers.map((answer) => answer.permission)).toEqual(["deny", "allow", "deny", shell, "allow"]);
   });
 });
 
@@ -1119,6 +1120,15 @@ describe("Codex approvals under a host permission policy", () => {
     if (outcome !== "card") return;
     await service.respondToInput({ sessionId: session.id, itemId: "plan-read", decision: "accept" });
     await vi.waitFor(() => expect(answer()).toBe("accept"));
+  });
+
+  it("in plan mode refuses an MCP call that the policy allows, because it can write", async () => {
+    await openCodexSession({ allowedTools: ["mcp:github:*"], fallback: "deny" }, "plan");
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0", id: "plan-mcp", method: "mcpServer/elicitation/request",
+      params: { threadId: "thread-1", turnId: "turn-1", serverName: "github", mode: "form", _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "create_issue" }, message: "Allow?", requestedSchema: { type: "object", properties: {} } },
+    });
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads.find((payload) => payload.id === "plan-mcp")).toMatchObject({ result: { action: "decline" } }));
   });
 
   it("parks a rootless ask policy's command instead of auto-accepting it", async () => {

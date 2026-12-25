@@ -270,8 +270,14 @@ export const PERMISSION_POLICY_SUPPORT = {
   },
   cursor: {
     level: "unsupported",
-    mechanism: "none — the Cursor SDK takes a mode preset, not a rule set",
-    residual: null,
+    mechanism:
+      "none for Cursor's own tools — the Cursor SDK takes a mode preset, not a rule set. DAEX's "
+      + "tool hook judges MCP calls only: deniedTools, then allowedTools and "
+      + "autoApproveMcpServers, then fallback.",
+    residual:
+      "Commands and file changes follow the session's mode preset, so deniedTools and "
+      + "sandboxRoot do not stop them. When the preset asks about one, fallback 'deny' refuses "
+      + "it unless allowedTools names the tool.",
   },
   droid: {
     level: "unsupported",
@@ -299,9 +305,10 @@ export const PERMISSION_POLICY_SUPPORT = {
       "Copilot SDK onPermissionRequest gate evaluates deniedTools, allowedTools, "
       + "autoApproveMcpServers, and sandboxRoot file containment on every permission request.",
     residual:
-      "Requests marked managedApprovalRequired, sandbox bypass escalations, and mutating requests "
-      + "in plan mode still require explicit approval, and built-in actions Copilot executes without "
-      + "calling onPermissionRequest do not reach the policy gate.",
+      "An allow does not cover requests marked managedApprovalRequired, sandbox bypass escalations, "
+      + "or mutating requests in plan mode: fallback 'ask' raises an approval request for them and "
+      + "'deny' refuses them. Built-in actions Copilot executes without calling onPermissionRequest "
+      + "do not reach the policy gate.",
   },
 } as const satisfies Record<ShippedProvider | "copilot", PermissionPolicySupport>;
 

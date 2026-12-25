@@ -52,13 +52,13 @@ import {
   createPiExtensionUiContext,
   createPiUiBridge,
   withPiApproval,
+  withPiReadOnlyShell,
   type PiApprovalGate,
   type PiToolDefinitionLike,
   type PiUiBridge,
 } from "./piSdkUiBridge";
 import { errorMessage, nonEmpty, record, type Callable, type PiModule } from "./piSdkWorkerValues";
 import { BRAND } from "../../../shared/brand";
-import { shellCommandIsReadOnly, shellCommandIsReadOnlyInShell } from "./readOnlyShellCommand";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
 import { findWindowsGitBash } from "../ai/windowsGitBash";
 
@@ -405,28 +405,6 @@ function makeResourceLoader(
 
 /** Never consulted: a read-only session's shells use `withPiReadOnlyShell`. */
 const readOnlyShellGate: PiApprovalGate = { check: async () => false };
-
-/**
- * A shell for a read-only (plan or side chat) session: a command that only
- * reads runs, any other is refused without a card. `bash` runs through the
- * shell that the user's Pi settings name, which can be PowerShell or `cmd.exe`.
- */
-function withPiReadOnlyShell(definition: PiToolDefinitionLike, shellPath: string | null, cwd: string): PiToolDefinitionLike {
-  const reads = (command: unknown): boolean => definition.name === "powershell"
-    ? shellCommandIsReadOnly(command, "powershell", { cwd })
-    : shellCommandIsReadOnlyInShell(command, shellPath, process.platform, { cwd });
-  return {
-    ...definition,
-    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-      const command = (params && typeof params === "object" ? (params as Record<string, unknown>).command : undefined);
-      if (!reads(command)) {
-        // Pi marks a tool call failed only when execute throws.
-        throw new Error("This chat is read-only (plan mode): only commands that read can run. Present the plan before making changes.");
-      }
-      return definition.execute(toolCallId, params, signal, onUpdate, ctx);
-    },
-  };
-}
 
 /**
  * Assemble ADE's custom tools: `ask_user`, plus approval-gated rebuilds of the

@@ -458,6 +458,14 @@ describe("Cursor SDK policy", () => {
     expect(evalRaw("full-auto", unnamed, undefined, { deniedTools: ["mcp:github:*"], fallback: "ask" }).decision).toBe("ask");
     expect(evalRaw("full-auto", unnamed, undefined, { fallback: "deny" }).decision).toBe("deny");
     expect(evalRaw("full-auto", unnamed).decision).toBe("allow");
+    // Cursor's own tools for the resources of a server name it only in their input, or not at all.
+    const resource = { tool_name: "FetchMcpResource", tool_input: { server: "github", uri: "repo://x", download_path: "x" } };
+    const listing = { tool_name: "ListMcpResources", tool_input: {} };
+    expect([resource, listing].map((raw) => [hostDecidesCursorHook(hook(raw), false), hostDecidesCursorHook(hook(raw), true)])).toEqual([[false, true], [false, true]]);
+    expect(evalRaw("full-auto", resource, undefined, { deniedTools: ["mcp:github:*"], fallback: "ask" }).decision).toBe("ask");
+    expect(evalRaw("full-auto", resource, undefined, { allowedTools: ["mcp:github:create_issue"], fallback: "deny" }).decision).toBe("deny");
+    expect(evalRaw("full-auto", resource, undefined, { autoApproveMcpServers: ["github"], fallback: "deny" }).decision).toBe("allow");
+    expect(evalRaw("full-auto", listing, undefined, { autoApproveMcpServers: ["github"], fallback: "deny" }).decision).toBe("deny");
 
     // Third-party MCP servers keep pathGuardReason denials, approval prompts, and plan denials.
     const thirdPartyOutside = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { path: "/etc/passwd" } };

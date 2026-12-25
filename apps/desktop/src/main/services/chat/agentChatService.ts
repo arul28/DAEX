@@ -2082,6 +2082,7 @@ import {
   acpInlineMedia,
   acpModelRefusal,
   acpSessionGrantFor,
+  acpOwnToolReads,
   acpToolCallOnlyReads,
   buildAcpPromptBlocks,
   buildAcpPromptBlocksWithin,
@@ -48589,7 +48590,7 @@ export function createAgentChatService(args: {
         });
       const verdict = policyVerdictInPosture(managed, hostPolicy, policyVerdict, {
         planMode: readOnlyPosture,
-        reads: () => acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd),
+        reads: () => acpOwnToolReads(pending.toolCall) || acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd),
       });
       if (answeredByPolicy(hostPolicy, verdict)) return;
       hostPolicyRequiresAsk = true;
@@ -80021,8 +80022,10 @@ export function createAgentChatService(args: {
         return denyCursorHook(req.reason ?? "DAEX denied this Cursor tool call.");
       }
       // A host that denies by fallback shows no card, so the call would wait for an answer that never comes.
-      if (permissionPolicyDeniesByFallback(managed.session)) {
-        return denyCursorHook(`${BRAND.NAME} permission policy denied this Cursor tool call.`);
+      if (hostPermissionPolicy?.fallback === "deny") {
+        return evaluatePermissionPolicy(hostPermissionPolicy, { toolName: req.toolName, provider: "cursor" }) === "allow"
+          ? allowCursorCall(req, policy)
+          : denyCursorHook(`${BRAND.NAME} permission policy denied this Cursor tool call.`);
       }
 
       const itemId = req.id || randomUUID();
