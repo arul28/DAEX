@@ -176,6 +176,11 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["cat /proc/self/environ", false],
     ["cd /proc/self && cat environ", false],
     ["rg -a TOKEN /proc/self", false],
+    ["cat /proc/1234/fd/17", false],
+    ["cat /proc/./net/../1234/cwd/secrets/key.json", false],
+    ["ls -l /proc/1234/fd", false],
+    ["cd / && cat proc/1234/fd/17", false],
+    ["cd /proc && cat 1234/fd/17", false],
     ["cat /proc/cpuinfo", true],
     // Files written by an operand, by an option inside a cluster, or by a redirection that reads as `2>&1`.
     ["cat a | uniq - package.json", false],

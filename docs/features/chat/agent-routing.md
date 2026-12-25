@@ -708,7 +708,7 @@ links), `rg --hidden`, `-.`, `-uu` or a glob whose last part can match the folde
 piped into `Select-String`. A caller that knows the command's folder (the ACP
 agents) also gets a `..` path judged from there. A `jq` or `gh --jq` filter that
 reads the environment or another file is refused, and so are
-`/proc/<process>/environ` and `gh auth status -t`. `rg`, `grep`, `uniq`, `sort`,
+`/proc/<process>` and `gh auth status -t`. `rg`, `grep`, `uniq`, `sort`,
 `tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
 each word judged on its own; add a harmless option there when a read needs it.
 Claude applies it in

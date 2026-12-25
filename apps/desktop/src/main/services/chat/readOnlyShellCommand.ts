@@ -190,8 +190,6 @@ const READING_OPTIONS = {
 } satisfies Readonly<Record<string, { short: RegExp; long: readonly string[] }>>;
 /** `gh auth status -t` prints the GitHub token. */
 const GH_TOKEN_OPTIONS = /^(-[^-]*t|--show-token)/;
-/** Linux keeps a program's environment, tokens included, in `/proc/<process>/environ`. */
-const PROCESS_ENVIRONMENT = /(^|[\\/=])environ\/*$/;
 /**
  * jq words that read the environment, where tokens are, or a file named inside
  * the filter (`import ".ade/secrets/x" as $x`). The field `.env` is not one.
@@ -304,6 +302,17 @@ function uniqCommandIsReadOnly(args: string[]): boolean {
 function dateCommandIsReadOnly(args: string[]): boolean {
   if (!operandsWithReadingOptions("date", args)) return false;
   return args.every((word, index) => /^[-+]./.test(word) || /^(-[jnRu]*[dr]|--date|--reference)$/.test(args[index - 1] ?? ""));
+}
+
+/**
+ * Whether an argument names a process's folder on Linux (`/proc/<process>`).
+ * `environ` holds its environment, tokens included, and `fd`, `cwd` and `root`
+ * reach the files it has open, the data folder's too, by another name.
+ */
+function namesProcessData(program: string, word: string): boolean {
+  const place = path.posix.normalize(word.replace(/^-[^=]*=/, ""));
+  if (/(^|\/)(proc\/(self|thread-self|\d+)(\/|$)|environ\/?$)/.test(place)) return true;
+  return FOLDER_PROGRAMS.has(program) && /(^|\/)proc\/?$/.test(place);
 }
 
 /** Null-device targets a redirection may name. */
@@ -837,7 +846,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   // An argument the shell would rewrite cannot be judged from its text.
   if (words.slice(1).some((word) => word.unsafe)) return false;
   const args = words.slice(1).map((word) => word.text);
-  if (args.some((word) => PROCESS_ENVIRONMENT.test(word))) return false;
+  if (args.some((word) => namesProcessData(program, word))) return false;
   // ADE's own folder holds the project's secrets; a read that names it, or a
   // path through it (`grep -r . ./.ade`), is refused rather than judged.
   // PowerShell takes a path straight after a parameter's colon (`-Path:.ade`).
