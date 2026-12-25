@@ -975,10 +975,6 @@ describe("iosSimulatorService launch concurrency and ownership", () => {
     }
   });
 
-  // `launch-progress` broadcasts project-wide. Unstamped, a second drawer
-  // renders this launch's stepper over its own live view and — never seeing a
-  // terminal step it recognises as its own — the overlay sticks there.
-
   it("transfers ownership on attach takeOver without a shutdown, and still guards plain attach", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-attach-takeover-`);
@@ -988,7 +984,7 @@ describe("iosSimulatorService launch concurrency and ownership", () => {
     const service = createIosSimulatorService({ projectRoot, logger: noopLogger });
 
     try {
-      await service.launch({ projectRoot, build: true, chatSessionId: "chat-A" });
+      await service.launch({ projectRoot, build: true, laneId: "lane-A", chatSessionId: "chat-A" });
       // A different chat cannot attach without takeOver.
       expect(() => service.attachToChatSession("chat-B", "chat-B"))
         .toThrow(new RegExp(IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE));
@@ -1022,9 +1018,13 @@ describe("iosSimulatorService launch concurrency and ownership", () => {
     const service = createIosSimulatorService({ projectRoot, logger: noopLogger });
 
     try {
-      await service.launch({ projectRoot, build: true, chatSessionId: "chat-A" });
+      await service.launch({ projectRoot, build: true, laneId: "lane-A", chatSessionId: "chat-A" });
       expect(await service.releaseIfOwnedBy("chat-B")).toMatchObject({ released: false });
       expect((await service.getStatus()).activeSession).not.toBeNull();
+      // A turn's end leaves the app up with no owner: still lane-A's, so no chat of another lane ends it.
+      expect(await service.releaseIfOwnedBy("chat-A", { keepRunning: true })).toMatchObject({ released: true });
+      expect(await service.shutdown({ chatSessionId: "chat-B" })).toMatchObject({ released: false });
+      await service.launch({ projectRoot, build: true, laneId: "lane-A", chatSessionId: "chat-A" });
       expect(await service.releaseIfOwnedBy("chat-A")).toMatchObject({ released: true });
       expect((await service.getStatus()).activeSession).toBeNull();
     } finally {

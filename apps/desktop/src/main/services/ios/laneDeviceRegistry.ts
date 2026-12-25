@@ -313,7 +313,7 @@ function appleLaneExtraDeviceLimit(): number {
  * something looks wrong. A collision gets a numeric suffix rather than being
  * refused — two lanes can legitimately carry the same display name.
  */
-export function appleLaneDeviceName(input: {
+function appleLaneDeviceName(input: {
   laneId: string;
   laneName?: string | null;
   requested?: string | null;

@@ -270,8 +270,10 @@ picker asks first, naming the lane being interrupted.
 
 A command without a device never takes a simulator that it was not given.
 `ensure` always makes a new one, for a chat on another machine too. A chat or a
-folder that names no lane does not fall back to the one busy lane; only
-`shutdown` does, so its owner guard can name who holds the simulator.
+folder that names no lane does not fall back to the one busy lane. There are two
+exceptions: `shutdown` when another chat holds that simulator, so its owner guard
+can name the holder (or with `--force` / `--ignore-ownership`), and an attach,
+which means the running session.
 
 ### Extra devices
 

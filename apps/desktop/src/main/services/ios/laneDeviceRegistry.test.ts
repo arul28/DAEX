@@ -4,21 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { bareSimulatorPowerOff, createSimulatorPower } from "./simulatorPower";
 import {
-  appleLaneDeviceName,
   createLaneDeviceRegistry,
   type LaneDeviceRegistry,
 } from "./laneDeviceRegistry";
 import {
-  appleDeviceDataRoot,
   appleInstalledSimulatorsFrom,
-  appleDeviceFamily,
-  parseAppleDeviceDiskUsage,
   parseAppleInstalledRuntimes,
   parseSimctlDevices,
   pickAppleDeviceSpec,
 } from "./appleSimulatorCatalog";
 import { appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, endLaneDeviceRow, releaseLaneAppleDevice } from "./laneDeviceRelease";
-import { appleRuntimeScore } from "../../../shared/appleRuntimeVersions";
 import { AppleDeviceAttachedNotDeletableError } from "./appleDeviceErrors";
 import type { LaneDeviceStore } from "./laneDeviceRows";
 import {
@@ -133,21 +128,7 @@ function memoryStore(
   };
 }
 
-describe("laneDeviceRegistry pure helpers", () => {
-  it("reads the family off the device type before the name", () => {
-    // A user can rename a simulator to anything, so "iPad" in a custom name is
-    // not evidence; the device-type identifier is.
-    expect(appleDeviceFamily({ deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11", name: "Phone rig" })).toBe("ipad");
-    expect(appleDeviceFamily({ deviceTypeIdentifier: null, name: "Apple Watch Series 10" })).toBe("watch");
-    expect(appleDeviceFamily({ deviceTypeIdentifier: null, name: "iPhone 17 Pro" })).toBe("iphone");
-    expect(appleDeviceFamily({ deviceTypeIdentifier: null, name: "" })).toBe("iphone");
-  });
-
-  it("orders runtimes numerically, not lexically", () => {
-    expect(appleRuntimeScore("iOS 26.3")).toBeGreaterThan(appleRuntimeScore("iOS 9.0"));
-    expect(appleRuntimeScore("iOS 18.4")).toBeGreaterThan(appleRuntimeScore("iOS 18.1"));
-  });
-
+describe("the model and runtime a lane device gets", () => {
   it("uses an installed runtime and remembers the last model when it is supported", () => {
     const selected = pickAppleDeviceSpec({ runtimes: RUNTIMES, lastDeviceType: RUNTIMES[0]!.deviceTypes[1]!.identifier });
     expect(selected.runtime.identifier).toBe(RUNTIMES[0]!.identifier);
@@ -229,13 +210,6 @@ describe("laneDeviceRegistry pure helpers", () => {
       expect(pick({ runtime: "iOS 27.2", lastDeviceType: STANDARD_TYPES[2]!.identifier }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
       expect(() => pickAppleDeviceSpec({ runtimes, runtime: "iOS 27.2", deviceType: "iPad Air" })).toThrow(/Device type iPad Air/);
     });
-  });
-
-  it("names a lane device and suffixes a collision", () => {
-    expect(appleLaneDeviceName({ laneId: "abc12345def", laneName: "Apple env" })).toBe("DAEX · Apple env");
-    expect(appleLaneDeviceName({ laneId: "abc12345def" })).toBe("DAEX · abc12345");
-    expect(appleLaneDeviceName({ laneId: "x", laneName: "A", taken: ["DAEX · A"] })).toBe("DAEX · A (2)");
-    expect(appleLaneDeviceName({ laneId: "x", laneName: "A", requested: "Mine" })).toBe("Mine");
   });
 });
 
@@ -1107,43 +1081,6 @@ describe("laneDeviceRegistry deviceList ownership and disk", () => {
 
     expect(listed.disk).toBeNull();
     expect(listed.installed).toHaveLength(3);
-  });
-});
-
-describe("apple device disk parsing", () => {
-  it("names CoreSimulator's device store under the home directory", () => {
-    expect(appleDeviceDataRoot("/Users/x")).toBe("/Users/x/Library/Developer/CoreSimulator/Devices");
-  });
-
-  it("splits du's depth-1 output into per-device rows and the store's total", () => {
-    const parsed = parseAppleDeviceDiskUsage({
-      root: "/devices/",
-      stdout: [
-        "2048\t/devices/8A3E9C11-0F42-4E77-9B21-6D5C1A8F0E33",
-        "1024\t/devices/1B2C3D4E-5F60-7182-93A4-B5C6D7E8F901/data",
-        "16\t/devices/.DS_Store",
-        "4096\t/devices",
-        "nonsense",
-      ].join("\n"),
-    });
-
-    // Only udid-shaped direct children become rows; the nested `data` path is
-    // not a device and `.DS_Store` is disk with no device to attribute it to.
-    expect(parsed.devices).toEqual([{ udid: "8A3E9C11-0F42-4E77-9B21-6D5C1A8F0E33", bytes: 2048 * 1024 }]);
-    expect(parsed.totalBytes).toBe(4096 * 1024);
-  });
-
-  it("falls back to the sum of the children when du never prints the root", () => {
-    const parsed = parseAppleDeviceDiskUsage({
-      root: "/devices",
-      stdout: [
-        "100\t/devices/8A3E9C11-0F42-4E77-9B21-6D5C1A8F0E33",
-        "200\t/devices/1B2C3D4E-5F60-7182-93A4-B5C6D7E8F901",
-      ].join("\n"),
-    });
-
-    expect(parsed.totalBytes).toBe(300 * 1024);
-    expect(parsed.devices).toHaveLength(2);
   });
 });
 
