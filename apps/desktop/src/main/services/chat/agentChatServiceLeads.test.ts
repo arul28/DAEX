@@ -984,6 +984,21 @@ describe("DAEX Leads runtime contracts", () => {
       const history = await service.getChatEventHistory(coldLeadId);
       expect(history.events.some((env) => env.event.type === "approval_request" && env.event.itemId === extCardId)).toBe(true);
 
+      // A card only a read showed (never cached) still closes on the open page, once and without secrets.
+      await service.getChatEventHistory(coldLeadResolveId);
+      const settleShown = () => service.receiveExternalChildPendingInput({
+        kind: "resolved",
+        parentSessionId: coldLeadResolveId,
+        childSessionId: "remote-child-cold",
+        childItemId: "cold-item-2",
+        resolution: "accepted",
+        answers: { api_key: "sk-cold-secret", env: "prod" },
+      });
+      expect(settleShown()).toBe(true);
+      expect(settleShown()).toBe(false);
+      const shownClosed = eventsOf(events, coldLeadResolveId, "pending_input_resolved").filter((e) => e.itemId === extCard2Id);
+      expect(shownClosed.map((e) => e.answers)).toEqual([{ env: "prod" }]);
+
       const unresolved = await service.listUnresolvedPendingInputEnvelopes(coldLeadId);
       expect(unresolved.envelopes.some((env) => env.event.type === "approval_request" && env.event.itemId === extCardId)).toBe(true);
 

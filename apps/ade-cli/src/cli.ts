@@ -39248,16 +39248,17 @@ async function runServe(
   // project's chat service hands such completions to its router.
   let crossScopeChats: import("./services/chat/crossScopeChats").CrossScopeChats | null = null;
   if (!embedded) {
-    const [{ createCrossScopeChats }, externalChats, machineIdentity, { createCloudLaunchParents }, { setCloudLaneLaunchParents }] = await Promise.all([
+    const [{ createCrossScopeChats }, externalChats, machineIdentity, { createCloudLaunchParents }, { createCloudLaunchCancel }, { setCloudLaneLaunchParents }] = await Promise.all([
       import("./services/chat/crossScopeChats"),
       import("../../desktop/src/main/services/chat/externalChats"),
       import("../../desktop/src/main/services/account/localMachineIdentity"),
       import("./services/chat/cloudLaunchParents"),
+      import("./services/chat/cloudLaunchCancel"),
       import("../../desktop/src/main/services/adeCloud/cloudLaneLaunchBrainHost"),
     ]);
     const crossMachineStateDir = path.join(layout.adeDir, "cross-machine");
     externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"), { logger: headlessProjectLogger });
-    const cancelCloudLaunch = async ({ launchId, parentChatSessionId }: { launchId: string; parentChatSessionId: string }) => {
+    const cancelCloudLaunch = createCloudLaunchCancel(async ({ launchId, parentChatSessionId }) => {
       const cloud = (await machineAccountDomains()).cloud as Record<string, ((args?: unknown) => Promise<unknown>) | undefined> | undefined;
       const cancel = cloud?.lane_launch_cancel;
       if (typeof cancel !== "function") return null;
@@ -39265,7 +39266,7 @@ async function runServe(
         launchId,
         approval: { by: "agent", chatSessionId: parentChatSessionId },
       });
-    };
+    }, headlessProjectLogger);
     let cloudLaunchParents: ReturnType<typeof createCloudLaunchParents> | null = null;
     crossScopeChats = createCrossScopeChats({
       projectRegistry,

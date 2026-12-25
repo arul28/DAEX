@@ -67469,17 +67469,45 @@ export function createAgentChatService(args: {
    */
   /** Live mirrored child cards, by child: the parent chat that shows them and the child's own `itemId`s. */
   const mirroredChildCardIdsByChild = new Map<string, { parentSessionId: string; itemIds: Set<string> }>();
+  type ExternalMirroredChildCard = {
+    parentSessionId: string;
+    childSessionId: string;
+    childProjectRoot: string;
+    childItemId: string;
+    request: PendingInputRequest;
+  };
   /** Mirrored child cards received from a child living in another local scope (e.g. project lane -> bots scope). */
-  const externalMirroredChildCards = new Map<
-    string,
-    {
-      parentSessionId: string;
-      childSessionId: string;
-      childProjectRoot: string;
-      childItemId: string;
-      request: PendingInputRequest;
+  const externalMirroredChildCards = new Map<string, ExternalMirroredChildCard>();
+  /**
+   * External cards a read showed on a parent that is not loaded here. Never a
+   * source of open cards (the router is): kept so that their end still closes
+   * them on a page that shows them.
+   */
+  const externalCardsShownCold = new Map<string, ExternalMirroredChildCard>();
+  const MAX_EXTERNAL_CARDS_SHOWN_COLD = 256;
+  const coldShownCardKey = (parentSessionId: string, mirroredId: string): string => `${parentSessionId}\0${mirroredId}`;
+
+  /** Forgets an external card this parent shows; null when it shows none by that id. */
+  const takeExternalMirroredCard = (parentSessionId: string, mirroredId: string): ExternalMirroredChildCard | null => {
+    const coldKey = coldShownCardKey(parentSessionId, mirroredId);
+    const shownCold = externalCardsShownCold.get(coldKey) ?? null;
+    externalCardsShownCold.delete(coldKey);
+    const cached = externalMirroredChildCards.get(mirroredId);
+    if (cached?.parentSessionId !== parentSessionId) return shownCold;
+    externalMirroredChildCards.delete(mirroredId);
+    return cached;
+  };
+
+  /** Forgets every external card this parent shows, and returns their mirrored ids. */
+  const takeExternalMirroredCardsOf = (parentSessionId: string): string[] => {
+    const ids = new Set<string>();
+    for (const entry of [...externalMirroredChildCards.values(), ...externalCardsShownCold.values()]) {
+      if (entry.parentSessionId !== parentSessionId) continue;
+      ids.add(mirroredChildCardItemId(entry.childSessionId, entry.childItemId));
     }
-  >();
+    for (const mirroredId of ids) takeExternalMirroredCard(parentSessionId, mirroredId);
+    return [...ids];
+  };
 
   const scoutParentOfChild = (child: ManagedChatSession): ManagedChatSession | null => {
     if (child.session.spawnKind !== "subagent") return null;
@@ -67823,11 +67851,7 @@ export function createAgentChatService(args: {
         mirroredChildCardIdsByChild.delete(childSessionId);
       }
     }
-    for (const [mirroredId, entry] of [...externalMirroredChildCards]) {
-      if (entry.parentSessionId === parentSessionId) {
-        externalMirroredChildCards.delete(mirroredId);
-      }
-    }
+    takeExternalMirroredCardsOf(parentSessionId);
   };
 
   /** Receives a mirrored child card (or its resolution) from a child in another local scope. Returns true when accepted by a live coordinator mirror parent or when clearing a cached card. */
@@ -67836,18 +67860,17 @@ export function createAgentChatService(args: {
     const mirroredId = mirroredChildCardItemId(event.childSessionId, event.childItemId);
     const parent = managedSessions.get(parentSessionId) ?? null;
     if (event.kind === "resolved") {
-      const cached = externalMirroredChildCards.get(mirroredId);
-      if (!cached || cached.parentSessionId !== parentSessionId) return false;
-      externalMirroredChildCards.delete(mirroredId);
+      const shown = takeExternalMirroredCard(parentSessionId, mirroredId);
+      if (!shown) return false;
       const sanitizedAnswers = event.resolution === "accepted"
-        ? sanitizeAnswersForTranscript(cached.request.questions ?? [], event.answers)
+        ? sanitizeAnswersForTranscript(shown.request.questions ?? [], event.answers)
         : undefined;
-      closeMirroredCard(cached.parentSessionId, mirroredId, {
+      closeMirroredCard(parentSessionId, mirroredId, {
         resolution: event.resolution,
         ...(sanitizedAnswers ? { answers: sanitizedAnswers } : {}),
       });
       if (parent) mirroredCardsChanged(parent);
-      else if (getSessionLead(cached.parentSessionId)) sessionService.notifyChanged?.(cached.parentSessionId);
+      else if (getSessionLead(parentSessionId)) sessionService.notifyChanged?.(parentSessionId);
       return true;
     }
     if (!isCoordinatorMirrorParent(parent)) return false;
@@ -67914,6 +67937,12 @@ export function createAgentChatService(args: {
         if (seen.has(key)) continue;
         seen.add(key);
         mirrored.push(entry.request);
+        const coldKey = coldShownCardKey(parentSessionId, key);
+        externalCardsShownCold.delete(coldKey);
+        externalCardsShownCold.set(coldKey, entry);
+      }
+      while (externalCardsShownCold.size > MAX_EXTERNAL_CARDS_SHOWN_COLD) {
+        externalCardsShownCold.delete(externalCardsShownCold.keys().next().value!);
       }
     }
     return mirrored;
@@ -68060,9 +68089,7 @@ export function createAgentChatService(args: {
           closeMirroredCard(sessionId, mirroredChildCardItemId(childSessionId, childItemId), { resolution: "cancelled" });
         }
       }
-      for (const [mirroredId, entry] of [...externalMirroredChildCards]) {
-        if (entry.parentSessionId !== sessionId) continue;
-        externalMirroredChildCards.delete(mirroredId);
+      for (const mirroredId of takeExternalMirroredCardsOf(sessionId)) {
         closeMirroredCard(sessionId, mirroredId, { resolution: "cancelled" });
       }
       sessionService.notifyChanged?.(sessionId);
@@ -102125,8 +102152,7 @@ export function createAgentChatService(args: {
         resolution: "accepted" | "declined" | "cancelled",
         answers?: Record<string, string | string[]>,
       ): void => {
-        const removedLocally = externalMirroredChildCards.delete(trimmedItem);
-        if (removedLocally) {
+        if (takeExternalMirroredCard(externalEntry.parentSessionId, trimmedItem)) {
           closeMirroredCard(externalEntry.parentSessionId, trimmedItem, {
             resolution,
             ...(answers ? { answers } : {}),
@@ -104567,6 +104593,7 @@ export function createAgentChatService(args: {
     pendingAutoPauseNativeCleanupIds.clear();
     ctoHeldChildReports.clear();
     externalMirroredChildCards.clear();
+    externalCardsShownCold.clear();
     mirroredChildCardIdsByChild.clear();
     lastKnownLeads.clear();
     botAskSettledEarly.clear();

@@ -16,6 +16,7 @@ import {
   type ExternalParentWake,
 } from "../../../../desktop/src/main/services/chat/externalChats";
 import type { ChatLaunchArgs } from "../../../../desktop/src/shared/types";
+import { createCloudLaunchCancel } from "./cloudLaunchCancel";
 import { createCloudLaunchParents } from "./cloudLaunchParents";
 import { createCrossScopeChats, type CrossScopeChatsDeps } from "./crossScopeChats";
 
@@ -611,4 +612,26 @@ it("normalizes launchId in pendingLinks, drops discarded links immediately, and 
   slowParents.launchChanged({ launchId: awaitOrphanId, laneName: "AwaitOrphan", phase: "running", startedAt: 3 } as never, false);
   await vi.waitFor(() => expect(cancelled).toContainEqual({ launchId: awaitOrphanId.toLowerCase(), parentChatSessionId: PARENT }));
   expect(here.service.remoteChild(awaitOrphanId.toLowerCase())).toBeNull();
+});
+
+it("cancels an orphaned launch again until DAEX Cloud takes the cancel", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const here = brain("here-cancel-retry", PARENT, { thisMachineKey: () => "key-here" });
+    const cancel = vi.fn(async (_input: { launchId: string; parentChatSessionId: string }): Promise<unknown> => ({ launch: { phase: "cancelled" } }));
+    cancel.mockRejectedValueOnce(new Error("unreached")).mockRejectedValueOnce(new Error("unreached"));
+    const parents = createCloudLaunchParents({
+      chats: here.service,
+      cancelCloudLaunch: createCloudLaunchCancel(cancel),
+      thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+    });
+    await parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+    parents.discardPendingForParents([PARENT]);
+    parents.launchChanged({ launchId: LAUNCH, laneName: "Orphan", phase: "running", startedAt: 1 } as never, false);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(cancel.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ launchId: LAUNCH, parentChatSessionId: PARENT }]));
+    expect(here.service.remoteChild(LAUNCH)).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });

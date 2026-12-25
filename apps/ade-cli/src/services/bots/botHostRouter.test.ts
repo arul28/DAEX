@@ -1102,7 +1102,7 @@ describe("asks kept for a resting cloud home", () => {
         { sessionId: "child-a2", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true },
       ]);
       expect(reparentedB).toEqual([{ sessionId: "child-b1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true }]);
-      expect(leadDeleted).toEqual([{ sessionId: leadId, keepSubagents: true }]);
+      expect(leadDeleted).toEqual([{ sessionId: leadId, keepSubagents: true, keepCloudRunners: true }]);
       // Cross-project card (item-b1) and mirrorable same-project cards (req-a1, req-a2) are on the new Scout;
       // non-mirrorable `permissions` card (`req-perm`) is skipped and `req-a2` is never duplicated.
       expect(chats.router.collectExternalChildPendingInputs?.(leadId)).toEqual([]);
