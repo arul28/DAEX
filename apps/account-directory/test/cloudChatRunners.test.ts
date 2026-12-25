@@ -368,17 +368,15 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(replacement).not.toBe(settled.instanceId);
     expect(creates).toHaveLength(2);
 
-    // So is one whose launch failed before it joined: it still runs, but the sweep deletes it.
-    await db.DB.prepare("update cloud_launches set state = 'failed' where instance_id = ?").bind(replacement).run();
-    const again = await send("POST", "/cloud/launches", {
-      launchId: "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
-      kind: "runner",
-      chatSessionId: CHAT,
-      os: "linux",
-      sizeId: "medium",
-    });
-    expect(again.status).toBe(201);
-    expect(creates).toHaveLength(3);
+    // So is one whose launch failed or was cancelled before it joined: it still runs, but the sweep deletes it.
+    let left = replacement;
+    for (const [state, launchId, made] of [["failed", "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f", 3], ["cancelled", "0d1e2f3a-4b5c-4d6e-8f7a-8b9c0d1e2f3a", 4]] as const) {
+      await db.DB.prepare("update cloud_launches set state = ? where instance_id = ?").bind(state, left).run();
+      const again = await send("POST", "/cloud/launches", { launchId, kind: "runner", chatSessionId: CHAT, os: "linux", sizeId: "medium" });
+      expect(again.status).toBe(201);
+      expect(creates).toHaveLength(made);
+      left = ((await again.json()) as { instanceId: string }).instanceId;
+    }
   });
 
   it("deletes a cloud lane's chat's borrowed Mac (saved copy, unsaved launch session_id, and in-flight runner launch) without blocking the delete response", async () => {
@@ -458,6 +456,12 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(unsavedRow?.deleted_at).not.toBeNull();
     expect(deletes).toContain(unsavedRunnerId);
     expect(deletes.some((entry) => entry.includes(macId))).toBe(true);
+    // Its stop is written at the time it stopped: a computer that owes its delete holds its meter a year ahead.
+    expect(await db.DB.prepare(`
+      select status_changed_at <= ?2 as changed, (select max(created_at) from cloud_power_log where instance_id = ?1) <= ?2 as logged,
+        (select count(*) from cloud_computer_days where instance_id = ?1 and day > ?3) as later_days
+      from cloud_computers where instance_id = ?1
+    `).bind(macId, Date.now(), new Date().toISOString().slice(0, 10)).first()).toEqual({ changed: 1, logged: 1, later_days: 0 });
   });
 
   it("keeps borrowed Macs untouched on keepLane, keepChats, and move deletes, until the kept chats are deleted for good", async () => {
