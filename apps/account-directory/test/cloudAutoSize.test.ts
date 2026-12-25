@@ -90,19 +90,20 @@ describe("a default-size launch whose setup runs out of memory at 8 GB", () => {
   });
 
   // The repository's next default launch starts where its setup last ended, unless the account has no hours for it.
-  it.each<[string, string, Record<string, unknown>, boolean, { cpu: number; memory: number }]>([
-    ["a default Small", "c-4x16", { sizeId: "small" }, false, SIXTEEN],
-    ["a saved Medium", "c-4x16", { sizeId: "medium" }, false, SIXTEEN],
-    ["a saved Medium whose repository needed only Medium", "medium", { sizeId: "medium" }, false, MEDIUM],
-    ["a picked Small", "c-4x16", { sizeId: "small", sizeChoice: "picked" }, false, { cpu: 2, memory: 4 }],
-    ["a default Small with no hours left", "c-4x16", { sizeId: "small" }, true, { cpu: 2, memory: 4 }],
-  ])("%s of a repository remembered at %s", async (_label, needed, choice, outOfHours, expected) => {
+  it.each<[string, string, Record<string, unknown>, boolean, { cpu: number; memory: number }, string | null]>([
+    ["a default Small", "c-4x16", { sizeId: "small" }, false, SIXTEEN, "16 GB: this repo's setup needed more than 8 GB before."],
+    ["a saved Medium", "c-4x16", { sizeId: "medium" }, false, SIXTEEN, "16 GB: this repo's setup needed more than 8 GB before."],
+    ["a saved Medium (nothing bigger)", "medium", { sizeId: "medium" }, false, MEDIUM, null],
+    ["a picked Small", "c-4x16", { sizeId: "small", sizeChoice: "picked" }, false, { cpu: 2, memory: 4 }, null],
+    ["a default Small with no hours left", "c-4x16", { sizeId: "small" }, true, { cpu: 2, memory: 4 }, null],
+  ])("%s of a repository remembered at %s", async (_label, needed, choice, outOfHours, expected, note) => {
     harness.insert("cloud_repo_sizes", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", size_id: needed, launch_id: NEXT, recorded_at: clock - HOUR });
     if (outOfHours) harness.exec("update cloud_accounts set used_milli = included_milli where user_id = ?", OWNER);
 
-    await start(choice);
+    const { autoSize, autoSizeShape } = await start(choice);
 
     expect(size()).toEqual({ type: "default", ...expected });
+    expect([autoSize, autoSizeShape?.note ?? null]).toEqual([null, note]);
   });
 
   it.each<[string, Record<string, unknown>, () => void, string]>([
