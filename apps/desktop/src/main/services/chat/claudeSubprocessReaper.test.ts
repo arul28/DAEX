@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { brainRunEndpointKey, crashedBrain, recordBrainRunStart } from "../runtime/brainUnplannedRestart";
+import { brainRestartCause, brainRunEndpointKey, crashedBrain, recordBrainRunStart } from "../runtime/brainUnplannedRestart";
 import { createClaudeSubprocessReaper, parseEtimeSeconds } from "./claudeSubprocessReaper";
 
 /**
@@ -867,14 +867,16 @@ describe("createClaudeSubprocessReaper", () => {
   it.each([
     ["stops a Claude that outlived its brain", -500, [["/PID", "7300", "/T", "/F"]]],
     ["leaves a younger program that has its pid now", 5_000, []],
-  ])("on Windows %s", async (_label, startedAfterMs, killed) => {
+    ["leaves a program that Windows gives no start time for", null, []],
+    ["leaves a program that Windows does not name", -500, [], new Error("timed out")],
+  ])("on Windows %s", async (_label, startedAfterMs, killed, tasklistError: Error | null = null) => {
     const createdAt = Date.parse("2026-12-24T10:00:00.000Z");
     const registryPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-")), "registry.json");
     fs.writeFileSync(registryPath, JSON.stringify([{
       pid: 7300, ownerPid: 999_001, sessionId: "chat-1", laneId: "lane-1", cwd: "C:\\lane",
       command: "claude.exe", args: [], createdAt: new Date(createdAt).toISOString(),
     }]));
-    windowsProcesses.rows = [{ pid: 7300, ppid: 1, started: createdAt + startedAfterMs }];
+    windowsProcesses.rows = startedAfterMs == null ? [] : [{ pid: 7300, ppid: 1, started: createdAt + startedAfterMs }];
     taskkill.capture = [];
     vi.useFakeTimers();
     try {
@@ -888,7 +890,7 @@ describe("createClaudeSubprocessReaper", () => {
         },
       });
       // `node.exe` proves nothing: a shim's Claude and the person's own program both run as it.
-      taskkill.capture.shift()!.done(null, '"node.exe","7300","Console","1","12,345 K"');
+      taskkill.capture.shift()!.done(tasklistError, '"node.exe","7300","Console","1","12,345 K"');
       await vi.advanceTimersByTimeAsync(0);
       expect(taskkill.capture.map(({ args }) => args)).toEqual(killed);
     } finally {
@@ -1007,10 +1009,12 @@ describe("createClaudeSubprocessReaper", () => {
         nowMs: lastSignAt + restartMs,
         causeFacts: {
           currentVersion: "1.0.0",
-          // A later brain with the same pid wrote the heartbeat; any brain of this home writes the freeze.
+          // Else a brain with the same pid wrote the heartbeat, a later or an earlier one. Any brain of this home writes the freeze.
           lastHeartbeat: others
             ? { pid: brainPid, ts: othersSignAt, startedAt: lastSignAt + 90_000 }
-            : sign === "heartbeat" ? { pid: brainPid, ts: lastSignAt, startedAt: brainStartedAt - 2_000 } : null,
+            : sign === "heartbeat"
+              ? { pid: brainPid, ts: lastSignAt, startedAt: brainStartedAt - 2_000 }
+              : { pid: brainPid, ts: brainStartedAt - 1_000, startedAt: brainStartedAt - 3_600_000 },
           wedge: others
             ? { pid: brainPid - 1, atMs: othersSignAt, freezeCause: "self" }
             : sign === "freeze" ? { pid: brainPid, atMs: lastSignAt, freezeCause: "self" } : null,
@@ -1019,6 +1023,8 @@ describe("createClaudeSubprocessReaper", () => {
           diskGrow: null,
         },
       });
+      // The words of the restart take any freeze: a watchdog outside the brain names no pid.
+      if (others) expect(brainRestartCause()?.kind).toBe("service_restarted_by_watchdog");
       const seen = (lastSeenMs: number) => ({
         pid: brainPid, role: "ade-serve-daemon", projectRoot: null, startedAt: iso(lastSeenMs - 1_000), lastSeen: iso(lastSeenMs),
       });

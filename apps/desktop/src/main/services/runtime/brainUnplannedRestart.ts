@@ -238,17 +238,18 @@ export function recordBrainRunStart(args: {
         updateRequest: args.causeFacts.updateRequest,
         diskGrow: args.causeFacts.diskGrow ?? null,
       });
-      // All brains of this home share the two files, and a later brain can get
-      // the pid of this one. Its beats began after this run did.
+      // All brains of this home share the two files, and another brain can have
+      // the same pid. An earlier one left its sign before this run began; a
+      // later one began its beats after that.
       const ownSigns = [
         lastHeartbeat?.pid === previous.pid && lastHeartbeat.startedAt <= previousStartedAtMs ? lastHeartbeat.ts : null,
         wedge?.pid === previous.pid ? wedge.atMs : null,
-      ].filter((ms): ms is number => ms != null);
+      ].filter((ms): ms is number => ms != null && ms >= previousStartedAtMs);
       causeRun = cause && Number.isFinite(previousStartedAtMs)
         ? {
             startedAtMs: previousStartedAtMs,
             nextStartedAtMs: nowMs,
-            lastSignMs: ownSigns.length > 0 ? Math.max(previousStartedAtMs, ...ownSigns) : null,
+            lastSignMs: ownSigns.length > 0 ? Math.max(...ownSigns) : null,
           }
         : null;
     }

@@ -183,7 +183,8 @@ async function classifyWindowsPidForRecordAsync(
   if (!windowsExpectedImageNames(record.command).includes(probe.image)) return "reused";
   // `node.exe` or `cmd.exe` can be anyone's. A process younger than the record got the pid later.
   const startedMs = await readWindowsProcessStartMs(record.pid);
-  return startedMs != null && startedMs - Date.parse(record.createdAt) > PROCESS_START_TIME_TOLERANCE_MS ? "reused" : "matches";
+  if (startedMs == null) return "probe_failed";
+  return startedMs - Date.parse(record.createdAt) > PROCESS_START_TIME_TOLERANCE_MS ? "reused" : "matches";
 }
 
 /** What POSIX `ps` can tell us about a bare pid: is it ours, and does it lead a group? */
@@ -607,10 +608,11 @@ export function createClaudeSubprocessReaper(args: {
       // spawned process that reused this PID is never terminated.
       void classifyWindowsPidForRecordAsync(record)
         .then((verdict) => {
-          const gone = verdict === "not_running" || verdict === "reused";
-          if (gone || live.has(record.pid) || !isPidAlive(record.pid)) {
-            if (verdict === "reused") {
-              logger.warn("agent_chat.claude_subprocess_pid_reused", {
+          // Windows ends Claude with its brain, so a pid that runs is most
+          // likely another program's: no clear answer leaves it alone.
+          if (verdict !== "matches" || live.has(record.pid) || !isPidAlive(record.pid)) {
+            if (verdict === "reused" || verdict === "probe_failed") {
+              logger.warn(`agent_chat.claude_subprocess_pid_${verdict}`, {
                 pid: record.pid,
                 sessionId: record.sessionId,
                 reason,
