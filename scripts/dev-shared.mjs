@@ -64,19 +64,29 @@ function normalizeDefaultRole(value, fallback = null) {
 const MSYS_FOLDER = String.raw`/(?=(?:usr/)?(?:[.?]/)?(?:pipe|tmp|var|run|home|opt)/)`;
 const MSYS_ROOT = new RegExp(String.raw`^[a-z]:/(?:.*/)?(?:(?:portable|min)?git|msys(?:2|32|64)?|cygwin(?:64)?)(?:-[^/]+)?(?:/current|/v?\d[^/]*)?${MSYS_FOLDER}`, "i");
 const STARTS_IN_MSYS_FOLDER = new RegExp(`^${MSYS_FOLDER}`, "i");
-/** What is left of `\\\\.\\pipe\\x` once a shell has eaten or swapped its slashes. */
-const MANGLED_PIPE = /^(?:[a-z]:\/(?:(?:.*\/)?usr\/)?|\/+(?:usr\/)?)(?:([.?])\/+)?pipe\/+(.+)$/i;
+/**
+ * What is left of `\\\\.\\pipe\\x` once a shell has eaten or swapped its slashes and
+ * the install folder is off: `usr/` counts only at the start, so a checkout with
+ * a `usr/pipe` folder deeper down keeps its path.
+ */
+const MANGLED_PIPE = /^(?:[a-z]:\/|\/+)(?:usr\/)?(?:([.?])\/+)?pipe\/+([^/].*)$/i;
+/** A folder of an install, under its root: what the shell's own variables name. */
+const MSYS_SUBFOLDER = /\/(?:(?:usr\/)?(?:bin|cmd)|usr|(?:mingw|ucrt|clang|clangarm)(?:32|64))$/i;
+
+/** The install folders the shell itself names. Its other variables hold Unix paths (`/mingw64`), which say nothing here. */
+function msysRoots(env) {
+  const slashed = (dir) => dir?.trim().replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
+  return [
+    // Git's `bash.exe`, `msys2_shell.cmd`, and MSYS2's own setup.
+    env.EXEPATH, env.WD, env.MSYS2_ROOT, env.MSYSTEM_PREFIX,
+    ...(env.PATH ?? env.Path ?? "").split(";").filter((dir) => /\/usr\/bin$/i.test(slashed(dir))),
+  ].map((dir) => slashed(dir).replace(MSYS_SUBFOLDER, "")).filter((root) => /^[a-z]:\/./i.test(root));
+}
 
 /** `value` without the install folder in front: the one the shell itself names, or one that goes by a known name. */
 function withoutMsysRoot(value, env) {
-  const named = [
-    // `<root>`, `<root>/bin` or `<root>/usr/bin`, by which `bash.exe` was started.
-    env.EXEPATH?.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/(?:\/usr)?\/(?:bin|cmd)$/i, ""),
-    // `<root>/mingw64` and its like.
-    env.MSYSTEM_PREFIX?.trim().replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/(?:usr|(?:mingw|ucrt|clang|clangarm)(?:32|64))$/i, ""),
-  ];
-  for (const root of named) {
-    if (!root || !/^[a-z]:\/./i.test(root) || !value.toLowerCase().startsWith(`${root.toLowerCase()}/`)) continue;
+  for (const root of msysRoots(env)) {
+    if (!value.toLowerCase().startsWith(`${root.toLowerCase()}/`)) continue;
     const rest = value.slice(root.length);
     if (STARTS_IN_MSYS_FOLDER.test(rest)) return rest;
   }
@@ -92,6 +102,18 @@ function withUnixTempFolder(value, env) {
   return known ? `/tmp/${value.slice(known.length)}` : value;
 }
 
+/** Twin: apps/desktop/src/shared/namedPipePath.ts, which says what this repairs. The dev scripts load no TypeScript. */
+function restoreNamedPipePath(value, platform) {
+  const lost = /^\\([.?])(?:[\\/]pipe[\\/]|pipe[\\/]?)([^\\/].*)$/i.exec(value)
+    ?? (platform === "win32" ? /^\/([.?])\/pipe\/([^\\/].*)$/i.exec(value) : null);
+  return lost ? `\\\\${lost[1]}\\pipe\\${lost[2]}` : value;
+}
+
+/** One spelling for each pipe: Windows takes either slash in a name, and drops one at its end. */
+function namedPipe(host, name) {
+  return `\\\\${host}\\pipe\\${name.replace(/\//g, "\\").replace(/\\+$/, "")}`;
+}
+
 /**
  * The named pipe a Windows dev launch listens on. Windows cannot listen on a
  * file path (`EACCES`), so a Unix-style one, like the documented
@@ -102,7 +124,7 @@ function withUnixTempFolder(value, env) {
 function resolveWindowsDevPipe(candidate, env) {
   const typed = withoutMsysRoot(candidate.replace(/\\/g, "/"), env);
   const pipe = MANGLED_PIPE.exec(typed);
-  if (pipe) return `\\\\${pipe[1] ?? "."}\\pipe\\${pipe[2].replace(/\//g, "\\")}`;
+  if (pipe) return namedPipe(pipe[1] ?? ".", pipe[2]);
   const absolute = typed.startsWith("/") ? typed : path.win32.resolve(typed).replace(/\\/g, "/");
   const socketFile = withUnixTempFolder(path.posix.normalize(absolute).toLowerCase(), env);
   const standard = /^\/tmp\/ade-runtime-(dev|first-run)\.sock$/.exec(socketFile)?.[1];
@@ -116,11 +138,13 @@ function resolveWindowsDevPipe(candidate, env) {
 
 /** `platform` and `env` are parameters so any host can test the Windows rules. */
 export function resolveDevSocketPath(rawSocketPath = null, platform = process.platform, env = process.env) {
-  const candidate = rawSocketPath?.trim()
+  const candidate = restoreNamedPipePath(rawSocketPath?.trim()
     || env.ADE_DEV_RUNTIME_SOCKET_PATH?.trim()
-    || resolveDefaultDevSocketPath(platform, env);
-  const isWindowsNamedPipe = /^\\\\[.?]\\pipe\\/i.test(candidate);
-  if (isTcpSocketPath(candidate) || isWindowsNamedPipe) return candidate;
+    || resolveDefaultDevSocketPath(platform, env), platform);
+  // The CLI and the app look for `tcp://` in lower case.
+  if (isTcpSocketPath(candidate)) return candidate.replace(/^tcp/i, "tcp");
+  const pipe = /^\\\\([.?])\\pipe\\+([^\\/].*)$/i.exec(candidate);
+  if (pipe) return namedPipe(pipe[1], pipe[2]);
   return platform === "win32" ? resolveWindowsDevPipe(candidate, env) : path.posix.resolve(candidate);
 }
 
@@ -325,8 +349,64 @@ export function spawnWithHiddenConsole(command, args, { logPath = null, cwd = un
   });
 }
 
-export function run(command, args, extraEnv = {}) {
+/** An error for work a launcher was told to stop, which is not a failure to report. */
+function interruptedError(what) {
+  return Object.assign(new Error(`${what} was stopped.`), { code: "ADE_DEV_INTERRUPTED" });
+}
+
+export function isInterrupted(error) {
+  return error?.code === "ADE_DEV_INTERRUPTED";
+}
+
+/** What this process started and still waits for: the commands in `run`, and a brain that has not answered yet. */
+const waitedFor = new Set();
+
+const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+/** One Ctrl+C can arrive twice: the terminal tells every process, and npm passes its own on. */
+const SAME_PRESS_MS = 500;
+
+/**
+ * Runs `work(signal)` until it ends or somebody stops this process. App Control
+ * stops an app with SIGINT, then SIGTERM, then closes its terminal (SIGHUP), so
+ * each counts. The first aborts `signal`: the work ends what it started, in
+ * order, and cleans up. A second means now: what is still waited for is killed,
+ * `leaveNow` does the cleanup that cannot be skipped, and the process exits.
+ */
+export async function runUntilInterrupted(work, { leaveNow, events = process, exit = process.exit } = {}) {
+  const controller = new AbortController();
+  let last = null;
+  const stop = (name) => {
+    const at = performance.now();
+    if (last?.name === name && at - last.at < SAME_PRESS_MS) return;
+    last = { name, at };
+    if (!controller.signal.aborted) {
+      controller.abort();
+      return;
+    }
+    try {
+      for (const child of waitedFor) killSpawnedTree(child);
+      leaveNow?.();
+    } finally {
+      exit(130);
+    }
+  };
+  const listeners = STOP_SIGNALS.map((name) => [name, () => stop(name)]);
+  for (const [name, listener] of listeners) events.on(name, listener);
+  try {
+    return await work(controller.signal);
+  } finally {
+    for (const [name, listener] of listeners) events.off(name, listener);
+  }
+}
+
+/** How long a command gets to end by itself (Electron closes its windows) before it is killed. */
+const COMMAND_STOP_GRACE_MS = 5_000;
+
+/** `signal` ends the command and everything under it; the promise rejects once they are gone. */
+export function run(command, args, extraEnv = {}, { signal = null, graceMs = COMMAND_STOP_GRACE_MS } = {}) {
+  const label = `${command} ${args.join(" ")}`;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) throw interruptedError(label);
     // Every dev child — the brain AND the desktop — starts from the sanitized
     // parent env. An ADE chat that launches this script carries
     // ADE_CHAT_SESSION_ID / ADE_DEFAULT_ROLE=agent; a desktop that inherits
@@ -340,14 +420,36 @@ export function run(command, args, extraEnv = {}) {
       stdio: "inherit",
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
-    child.once("error", reject);
-    child.once("exit", (code, signal) => {
-      if (signal) {
-        reject(new Error(`${command} ${args.join(" ")} exited with signal ${signal}.`));
+    let stopping = null;
+    const stop = () => {
+      stopping = terminateSpawnedTree(child, { graceMs });
+    };
+    const ended = () => {
+      waitedFor.delete(child);
+      signal?.removeEventListener("abort", stop);
+    };
+    waitedFor.add(child);
+    signal?.addEventListener("abort", stop, { once: true });
+    child.once("error", (error) => {
+      ended();
+      reject(error);
+    });
+    child.once("exit", (code, exitSignal) => {
+      if (stopping) {
+        // What is under the command can outlast it.
+        void stopping.finally(() => {
+          ended();
+          reject(interruptedError(label));
+        });
+        return;
+      }
+      ended();
+      if (exitSignal) {
+        reject(new Error(`${label} exited with signal ${exitSignal}.`));
         return;
       }
       if (code !== 0) {
-        reject(new Error(`${command} ${args.join(" ")} exited with code ${code}.`));
+        reject(new Error(`${label} exited with code ${code}.`));
         return;
       }
       resolve();
@@ -390,30 +492,30 @@ export function resolveNpmInvocation(
   };
 }
 
-export function runNpm(args, extraEnv = {}) {
+export function runNpm(args, extraEnv = {}, options = {}) {
   const invocation = resolveNpmInvocation(args, {
     env: { ...process.env, ...extraEnv },
   });
-  return run(invocation.command, invocation.args, extraEnv);
+  return run(invocation.command, invocation.args, extraEnv, options);
 }
 
-export async function buildRuntimeCli(skipRuntimeBuild = false) {
+export async function buildRuntimeCli(skipRuntimeBuild = false, options = {}) {
   if (skipRuntimeBuild) return;
   process.stdout.write("[ade] building runtime CLI\n");
   await runNpm(["--prefix", "apps/ade-cli", "run", "build"], {
     ADE_CLI_VERSION: resolveDevAppVersion(),
     // Keeps this bundle's Sentry client off, wherever it is copied to (`apps/ade-cli/tsup.config.ts`).
     ADE_CLI_DEV_BUILD: "1",
-  });
+  }, options);
 }
 
-export async function buildRuntimeCliForDevClient(skipRuntimeBuild, socketPath) {
+export async function buildRuntimeCliForDevClient(skipRuntimeBuild, socketPath, options = {}) {
   if (skipRuntimeBuild) return;
   if (isRuntimeCliBuildFresh() && await canConnectToSocket(socketPath)) {
     process.stdout.write("[ade] dev runtime is already listening and CLI build is fresh; skipping runtime CLI rebuild\n");
     return;
   }
-  await buildRuntimeCli(false);
+  await buildRuntimeCli(false, options);
 }
 
 export async function assertRuntimeFresh(socketPath, projectRoot = null) {
@@ -426,7 +528,7 @@ export async function assertRuntimeFresh(socketPath, projectRoot = null) {
 }
 
 function createSocket(socketPath) {
-  if (socketPath.startsWith("tcp://")) {
+  if (isTcpSocketPath(socketPath)) {
     const parsed = new URL(socketPath);
     return net.createConnection({ host: parsed.hostname, port: Number(parsed.port) });
   }
@@ -434,7 +536,7 @@ function createSocket(socketPath) {
 }
 
 function isTcpSocketPath(socketPath) {
-  return socketPath.startsWith("tcp://");
+  return /^tcp:\/\//i.test(socketPath);
 }
 
 export function canAutoStartRuntime(socketPath) {
@@ -881,17 +983,21 @@ async function reuseRuntime(socketPath, projectRoot) {
  * `exclusive` reuses and stops nothing: a brain already on the socket, or one
  * that takes it while this call starts its own, is an error and keeps running.
  *
- * Returns whether this call started the brain, and with `exclusive` its `pid`,
- * for `shutdownRuntime` to stop that brain and no other.
+ * `signal` gives up, and ends a brain this call started.
+ *
+ * Returns whether this call started the brain. If it did, `child` is the process
+ * to end (`terminateSpawnedTree`) when the brain does not stop by itself, and with
+ * `exclusive`, `pid` lets `shutdownRuntime` stop that brain and no other.
  */
-export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLauncher = false, exclusive = false } = {}) {
+export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLauncher = false, exclusive = false, signal = null } = {}) {
   if (exclusive) {
     if (await canConnectToSocket(socketPath)) {
       throw new Error(`Another brain is already listening at ${socketPath}. It was left alone; this launch needs a socket of its own.`);
     }
   } else if (await reuseRuntime(socketPath, projectRoot)) {
-    return { started: false, pid: null };
+    return { started: false, pid: null, child: null };
   }
+  if (signal?.aborted) throw interruptedError("Starting the dev runtime");
   if (!canAutoStartRuntime(socketPath)) {
     throw new Error(`Cannot auto-start ADE dev runtime on remote TCP socket ${socketPath}. Start it with npm run dev:runtime, or use a local TCP/Unix socket for auto mode.`);
   }
@@ -946,6 +1052,7 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
         `ADE dev runtime exited before opening ${socketPath} (code=${code ?? "null"}, signal=${signal ?? "null"}).`,
       ));
     });
+    signal?.addEventListener("abort", () => reject(interruptedError("Starting the dev runtime")), { once: true });
   });
   // On Windows `child` is the console host, which names the brain under it.
   const brainPid = exclusive && process.platform === "win32"
@@ -955,52 +1062,124 @@ export async function ensureRuntime(socketPath, projectRoot = null, { exitWithLa
     })
     : child.pid;
   child.unref();
-  const timeoutMs = resolveDevRuntimeStartupTimeoutMs();
-  const ready = async () => {
-    await waitForSocket(socketPath, timeoutMs);
-    return exclusive ? await assertRuntimeProcess(socketPath, await brainPid, { timeoutMs }) : null;
-  };
+  waitedFor.add(child);
   try {
-    const pid = await Promise.race([ready(), runtimeExitedBeforeReady]);
-    return { started: true, pid };
+    const ready = waitForStartedRuntime(socketPath, {
+      brainPid: exclusive ? brainPid : undefined,
+      timeoutMs: resolveDevRuntimeStartupTimeoutMs(),
+    });
+    const pid = await Promise.race([ready, runtimeExitedBeforeReady]);
+    return { started: true, pid, child };
   } catch (error) {
     // The child is detached and unref'd, so a launcher that gives up here used
     // to walk away and leave an immortal brain behind — one per failed dev
     // start, each still signed in and still dialing the relay. Reap what we
     // spawned before surfacing the failure.
-    await terminateSpawnedRuntime(child);
+    await terminateSpawnedTree(child);
     throw error;
+  } finally {
+    waitedFor.delete(child);
+    // The console host lets go once it has sent the pid. One that could not would keep this process open.
+    if (child.connected) child.disconnect();
   }
 }
 
-async function terminateSpawnedRuntime(child) {
-  const pid = child?.pid;
-  if (!pid) return;
+/**
+ * Waits for a brain that was just started, all of it within `timeoutMs`: until
+ * its socket answers and, when a `brainPid` is given (a pid, or a promise of
+ * one), until the brain there says it is that process. Returns the pid, or null.
+ */
+export async function waitForStartedRuntime(socketPath, { brainPid = undefined, timeoutMs }) {
+  const deadline = Date.now() + timeoutMs;
+  await waitForSocket(socketPath, timeoutMs);
+  if (brainPid === undefined) return null;
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Timed out waiting to learn which process is the ADE dev runtime at ${socketPath}.`)),
+      Math.max(0, deadline - Date.now()),
+    );
+  });
+  let pid;
+  try {
+    pid = await Promise.race([brainPid, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+  return await assertRuntimeProcess(socketPath, pid, { timeoutMs: Math.max(1, deadline - Date.now()) });
+}
+
+function isSpawnedAlive(child) {
+  return Boolean(child?.pid) && child.exitCode === null && child.signalCode === null;
+}
+
+/** Every process and when it started, by pid. Empty where `ps` cannot say. */
+function processTable() {
+  // One `-o` each: in a list, everything after the first `=` is that column's title.
+  const { stdout } = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "lstart="], { encoding: "utf8", timeout: 2_000 });
+  const table = new Map();
+  for (const line of (stdout ?? "").split("\n")) {
+    const [, pid, ppid, startedAt] = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line) ?? [];
+    if (pid) table.set(Number(pid), { ppid: Number(ppid), startedAt });
+  }
+  return table;
+}
+
+/** `rootPid` and every process under it, as pid and start time. */
+function treeUnder(rootPid, table) {
+  const pids = [rootPid];
+  for (const parent of pids) {
+    for (const [pid, { ppid }] of table) if (ppid === parent) pids.push(pid);
+  }
+  return pids.map((pid) => [pid, table.get(pid)?.startedAt]);
+}
+
+/** What each child had under it when it was asked to end. A shell or npm can go first and leave the app behind. */
+const treesAskedToEnd = new WeakMap();
+
+/** Kills `child`, a process this one spawned, and everything under it, without asking or waiting. */
+export function killSpawnedTree(child) {
   if (process.platform === "win32") {
-    // The pid is the console host (`spawnWithHiddenConsole`); /T takes the brain under it.
-    spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
+    // By pid, so only while it runs: the system can give the pid of one that ended to somebody else's process.
+    if (!isSpawnedAlive(child)) return;
+    // For a brain the pid is the console host (`spawnWithHiddenConsole`); /T takes the brain under it.
+    const killed = spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], {
       stdio: "ignore",
       windowsHide: true,
     });
+    if (killed.status !== 0) child.kill();
     return;
   }
-  const alive = () => isPidAlive(pid);
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
-    return;
+  const askedToEnd = treesAskedToEnd.get(child) ?? [];
+  if (!isSpawnedAlive(child) && askedToEnd.length === 0) return;
+  const table = processTable();
+  const targets = new Map([...askedToEnd, ...(isSpawnedAlive(child) ? treeUnder(child.pid, table) : [])]);
+  for (const [pid, startedAt] of targets) {
+    // The same pid with another start time is somebody else's process.
+    if (!startedAt || table.get(pid)?.startedAt !== startedAt) continue;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
   }
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    if (!alive()) return;
-    // eslint-disable-next-line no-await-in-loop
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  if (isSpawnedAlive(child)) child.kill("SIGKILL");
+}
+
+/** Ends `child`, a process this one spawned, and everything under it. Off Windows it is asked first (SIGTERM). */
+export async function terminateSpawnedTree(child, { graceMs = 2_000 } = {}) {
+  if (process.platform !== "win32" && isSpawnedAlive(child)) {
+    const tree = treeUnder(child.pid, processTable());
+    treesAskedToEnd.set(child, tree);
+    child.kill("SIGTERM");
+    const deadline = Date.now() + graceMs;
+    while (Date.now() < deadline && (isSpawnedAlive(child) || tree.some(([pid]) => pid !== child.pid && isPidAlive(pid)))) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {
-    // already gone
-  }
+  killSpawnedTree(child);
+  treesAskedToEnd.delete(child);
 }
 
 /**
@@ -1030,7 +1209,8 @@ export function devDesktopBridgeSocketPath(socketPath, platform = process.platfo
     const address = endpoint.replace(/[^a-z0-9.]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
     return resolveDevSocketPath(`/tmp/ade-runtime-tcp-${address}-${shortHash(endpoint, 8)}-bridge.sock`, platform, env);
   }
-  if (/^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(socketPath)) return `${socketPath.replace(/\//g, "\\")}-bridge`;
+  const pipe = /^[\\/]{2}([.?])[\\/]pipe[\\/]+([^\\/].*)$/i.exec(restoreNamedPipePath(socketPath, platform));
+  if (pipe) return `${namedPipe(pipe[1], pipe[2])}-bridge`;
   return `${socketPath.replace(/\.sock$/u, "")}-bridge.sock`;
 }
 

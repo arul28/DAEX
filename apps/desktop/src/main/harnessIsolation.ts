@@ -7,16 +7,24 @@ import path from "node:path";
 // @ts-expect-error TS5097: the strip-types loader requires the source extension.
 import { resolveElectronAppDataPath } from "./desktopUserDataPath.ts";
 // @ts-expect-error TS5097: the strip-types loader requires the source extension.
-import { isReallyInside } from "./services/shared/pathCompare.ts";
+import { isReallyInside, pathsEqual } from "./services/shared/pathCompare.ts";
+// @ts-expect-error TS5097: the strip-types loader requires the source extension.
+import { restoreNamedPipePath } from "../shared/namedPipePath.ts";
 
-/** Written in every folder a harness ran on. The launcher takes no named folder without it unless it is empty. */
+/**
+ * Written in every folder a harness ran on. The launcher takes no named folder
+ * without it unless it is empty. `approvedProjectRoot` in it is the real path of
+ * the project the last launch there passed these rules with.
+ */
 export const HARNESS_MARKER = "daex-dev-harness.json";
 /**
  * The folders a launch writes to. Agent tools and compiled code do not follow
  * `ADE_HOME`: unnamed, they go beside the real home and in the real cache.
  */
 const FOLDER_NAMES = ["ADE_HOME", "ADE_DESKTOP_USER_DATA_PATH", "ADE_TOOLS_ROOT", "ADE_COMPILE_CACHE_DIR"];
-const SOCKET_NAMES = ["ADE_DEV_RUNTIME_SOCKET_PATH", "ADE_RUNTIME_SOCKET_PATH", "ADE_RPC_SOCKET_PATH", "ADE_DESKTOP_BRIDGE_SOCKET_PATH"];
+/** Where Node puts compiled code when it is set, in every process the app starts. */
+const NODE_CACHE_NAME = "NODE_COMPILE_CACHE";
+const SOCKET_NAMES = ["ADE_DEV_RUNTIME_SOCKET_PATH", "ADE_RUNTIME_SOCKET_PATH", "ADE_RPC_SOCKET_PATH", "ADE_RPC_URL", "ADE_DESKTOP_BRIDGE_SOCKET_PATH"];
 /**
  * What an installed DAEX's brain and desktop listen on in Windows:
  * `ade-runtime-stable-<16 hex>` (`windowsPipeName` in the CLI's
@@ -24,6 +32,16 @@ const SOCKET_NAMES = ["ADE_DEV_RUNTIME_SOCKET_PATH", "ADE_RUNTIME_SOCKET_PATH", 
  * starts. A dev launch's pipe holds a 12-digit hash and never looks like this.
  */
 const INSTALLED_PIPE = /^ade-(?:runtime|desktop-bridge)-[a-z]+-[0-9a-f]{16}(?:-.+)?$/i;
+
+/**
+ * The name of the pipe `socket` leads to, or null for a file. Windows opens one
+ * pipe by many spellings: either slash, `.` or `..` in the middle, dots at the
+ * end, and this computer's name, `localhost` or an address where the `.` goes.
+ */
+function namedPipeOf(socket: string): string | null {
+  const endpoint = path.win32.normalize(restoreNamedPipePath(socket));
+  return /^\\\\[^\\]+\\pipe\\+(.+?)[\\. ]*$/i.exec(endpoint)?.[1] ?? null;
+}
 
 /** `.ade`, `.daex` and every home named after them: Alpha, first-run, dev machines, backups. */
 const DATA_HOME_NAME = /^\.(?:ade|daex)/i;
@@ -66,8 +84,21 @@ function isDanglingLink(target: string): boolean {
   }
 }
 
+/**
+ * DAEX's own folder in the user's cache folder: compiled code, and on Windows
+ * the agent tools too. Twin: `compileCacheDir` in electron.cjs.
+ */
+function daexCacheFolder(homeDir: string, env: NodeJS.ProcessEnv): string {
+  if (process.platform === "win32") return path.join(env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"), "ADE");
+  if (process.platform === "darwin") return path.join(homeDir, "Library", "Caches", "ADE");
+  return path.join(env.XDG_CACHE_HOME || path.join(homeDir, ".cache"), "ade");
+}
+
+/** Folders outside a DAEX home that hold a person's DAEX state. */
+type SharedFolders = { appData: readonly string[]; caches: readonly string[] };
+
 /** Why `folder` is not a scratch folder, or null. Links and junctions count as the folder they lead to. */
-function realStateReason(folder: string, homeDirs: readonly string[], appDataPaths: readonly string[]): string | null {
+function realStateReason(folder: string, homeDirs: readonly string[], shared: SharedFolders): string | null {
   const chain = withParents(folder);
   const dangling = chain.find(isDanglingLink);
   if (dangling) return `${dangling} is a link that leads nowhere yet`;
@@ -78,10 +109,13 @@ function realStateReason(folder: string, homeDirs: readonly string[], appDataPat
     const home = existingDataHomes(homeDir).find((dir) => isReallyInside(folder, dir) || isReallyInside(dir, folder));
     if (home) return `it is in, or holds, ${home}`;
   }
+  const overlaps = (dir: string): boolean => isReallyInside(folder, dir) || isReallyInside(dir, folder);
   // Every real desktop profile (`ade-desktop`, `-dev`, `-dev-<lane>`, `-alpha`) is a folder in one of these,
   // and the home folder holds one.
-  const appData = appDataPaths.find((dir) => isReallyInside(folder, dir) || isReallyInside(dir, folder));
-  return appData ? `it is in, or holds, the app data folder ${appData}` : null;
+  const appData = shared.appData.find(overlaps);
+  if (appData) return `it is in, or holds, the app data folder ${appData}`;
+  const cache = shared.caches.find(overlaps);
+  return cache ? `it is in, or holds, the DAEX cache folder ${cache}` : null;
 }
 
 /** The checkout, and the project whose `.ade/worktrees` it is a lane of. */
@@ -110,10 +144,12 @@ function gitFolders(folder: string): string[] {
  *
  * The harness skips the sign-in screen and the questions asked before a quit,
  * so it must never run on a person's own state. Every folder has to be named
- * outright, and none may be, hold, or lead into a real DAEX home, Electron's
- * app data folder or the DAEX checkout. A project is also refused when DAEX
- * already keeps a database for it or for anything around it. The launcher, the
- * boot shim and `main.ts` all ask, so a launch that skips one meets the next.
+ * outright, and none may be, hold, or lead into a real DAEX home, DAEX's cache
+ * folder, Electron's app data folder or the DAEX checkout. A project is also
+ * refused when DAEX already keeps a database for it or for anything around it;
+ * the one this launch made for the project itself does not count (see
+ * `HARNESS_MARKER`). The launcher, the boot shim and `main.ts` all ask, so a
+ * launch that skips one meets the next.
  */
 export function assertHarnessIsolationPaths(args: {
   env: NodeJS.ProcessEnv;
@@ -124,10 +160,16 @@ export function assertHarnessIsolationPaths(args: {
   homeDirs?: readonly string[];
 }): { adeHome: string; userDataPath: string } {
   const homeDirs = args.homeDirs ?? currentHomeDirs();
-  // Also without the environment's say, which can point `appData` elsewhere.
-  const appDataPaths = homeDirs.flatMap((homeDir) => [{}, process.env].map((env) =>
-    resolveElectronAppDataPath({ platform: process.platform, env, homeDir })));
-  if (args.appDataPath) appDataPaths.push(args.appDataPath);
+  // Also without the environment's say, which can point either elsewhere.
+  const perUser = (resolve: (homeDir: string, env: NodeJS.ProcessEnv) => string): string[] =>
+    homeDirs.flatMap((homeDir) => [{}, process.env].map((env) => resolve(homeDir, env)));
+  const shared: SharedFolders = {
+    appData: [
+      ...perUser((homeDir, env) => resolveElectronAppDataPath({ platform: process.platform, env, homeDir })),
+      ...(args.appDataPath ? [args.appDataPath] : []),
+    ],
+    caches: perUser(daexCacheFolder),
+  };
   const checkouts = checkoutFolders(path.resolve(args.checkoutRoot));
   // The boot shim asks before `DAEX_X` is folded into `ADE_X`, and either may win, so each has to pass.
   const valuesOf = (name: string): string[] =>
@@ -137,7 +179,7 @@ export function assertHarnessIsolationPaths(args: {
   };
   const folderReason = (folder: string): string | null => {
     const checkout = checkouts.find((dir) => isReallyInside(folder, dir) || isReallyInside(dir, folder));
-    return checkout ? `it is in, or holds, the DAEX checkout ${checkout}` : realStateReason(folder, homeDirs, appDataPaths);
+    return checkout ? `it is in, or holds, the DAEX checkout ${checkout}` : realStateReason(folder, homeDirs, shared);
   };
   const scratchFolders = (name: string): string[] => valuesOf(name).map((value) => {
     if (!path.isAbsolute(value)) throw new Error(`Harness mode needs ${name} to be a full path, not ${value}.`);
@@ -152,6 +194,8 @@ export function assertHarnessIsolationPaths(args: {
     return folders;
   });
 
+  scratchFolders(NODE_CACHE_NAME);
+
   for (const project of scratchFolders("ADE_PROJECT_ROOT")) {
     refuseIf("ADE_PROJECT_ROOT", project, projectReason(project, path.dirname(adeHome), homeDirs, folderReason));
   }
@@ -159,13 +203,29 @@ export function assertHarnessIsolationPaths(args: {
   for (const name of SOCKET_NAMES) {
     for (const socket of valuesOf(name)) {
       if (/^tcp:\/\//i.test(socket)) continue;
-      const pipe = /^[\\/]{2}[.?][\\/]pipe[\\/]+(.+)$/i.exec(socket)?.[1];
-      refuseIf(name, socket, pipe
-        ? INSTALLED_PIPE.test(pipe) ? "it is the pipe of an installed DAEX" : null
-        : realStateReason(path.resolve(socket), homeDirs, appDataPaths));
+      const pipe = namedPipeOf(socket);
+      if (pipe && INSTALLED_PIPE.test(pipe)) refuseIf(name, socket, "it is the pipe of an installed DAEX");
+      // Off Windows `//host/pipe/x` is a file. A pipe is never looked at as one: that would open it.
+      const isFile = !pipe || (process.platform !== "win32" && socket.startsWith("/"));
+      if (isFile) refuseIf(name, socket, realStateReason(path.resolve(socket), homeDirs, shared));
     }
   }
   return { adeHome, userDataPath };
+}
+
+/**
+ * The project the last launch on `scratchRoot` passed these rules with, or null.
+ * The app asks again on every restart, when DAEX has made a database there. A
+ * path that now leads somewhere else is not that project any more.
+ */
+function approvedProjectOf(scratchRoot: string): string | null {
+  try {
+    const { approvedProjectRoot } = JSON.parse(fs.readFileSync(path.join(scratchRoot, HARNESS_MARKER), "utf8")) as { approvedProjectRoot?: unknown };
+    if (typeof approvedProjectRoot !== "string" || !path.isAbsolute(approvedProjectRoot)) return null;
+    return pathsEqual(fs.realpathSync.native(approvedProjectRoot), approvedProjectRoot) ? approvedProjectRoot : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Why a project may hold a person's work, or null. `folderReason` has already passed the folder itself. */
@@ -193,11 +253,14 @@ function projectReason(
   }
   // What a harness made is in the folder that holds its home and its marker.
   const isHarnessRoot = fs.existsSync(path.join(scratchRoot, HARNESS_MARKER));
+  const approved = isHarnessRoot ? approvedProjectOf(scratchRoot) : null;
   // Every folder above it as well: the project of a plain subfolder, and of a lane in `.ade/worktrees`.
   for (const dir of new Set(places.flatMap(withParents))) {
     // The database in a person's home folder is DAEX's own, and temp folders are under it on Windows.
     if (homeDirs.some((homeDir) => isSameFolder(dir, homeDir))) continue;
     if (isHarnessRoot && isReallyInside(dir, scratchRoot)) continue;
+    // That folder only: a database above it was there before, or is somebody else's.
+    if (approved && isSameFolder(dir, approved)) continue;
     const database = [".ade", ".daex"].map((name) => path.join(dir, name, "ade.db")).find((file) => fs.existsSync(file));
     if (database) return `DAEX already keeps a database for it (${database}). Use a throwaway copy, or one inside --harness-root to open it again later`;
   }

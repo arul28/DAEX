@@ -930,43 +930,118 @@ const DEV_HARNESS_DEFINES = [
   ["apps/desktop/vite.webclient.config.ts", '"false"'],
 ];
 const DEV_HARNESS_GUARD = 'typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__';
+/** Every way a condition may go on after the guard: how main, the boot shim, the preload and a page each know the mode is on. */
+const DEV_HARNESS_CONDITION = new RegExp([
+  '!app.isPackaged && process.env.ADE_DEV_HARNESS === "1"',
+  // The boot shim asks before `DAEX_*` names are folded into `ADE_*`.
+  '!app.isPackaged && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")',
+  "devHarnessActive",
+  "process.argv.includes(DEV_HARNESS_ARGV)",
+  "window.ade?.app?.devHarness",
+].map((rest) => `${DEV_HARNESS_GUARD} && ${rest}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll(" ", "\\s+")).join("|"), "g");
+/** Any name of the mode: the build flag, both variables, the argument, and what the app calls it. */
+const DEV_HARNESS_NAME = /DEV_HARNESS|[dD]evHarness/;
+/** The only places a name may stand outside a guarded branch. None of them does anything by itself. */
+const DEV_HARNESS_DECLARATIONS = [
+  /declare const __ADE_DEV_HARNESS__: boolean \| undefined;/g,
+  /let devHarnessActive = false;/g,
+  /export const DEV_HARNESS_ARGV = "--ade-dev-harness=__ADE_DEV_HARNESS_ACTIVE__";/g,
+  /\bdevHarness\?: boolean;/g,
+  // An import, under its own name.
+  /(?<=\bimport\s*\{[^{}]*)\bDEV_HARNESS_ARGV\b(?=\s*[,}])/g,
+];
+
+/** The index after the bracket that closes the one at `open`. `shape` is code with its text blanked. */
+function afterClosing(shape, open) {
+  let depth = 0;
+  for (let i = open; i < shape.length; i += 1) {
+    if ("([{".includes(shape[i])) depth += 1;
+    else if (")]}".includes(shape[i]) && (depth -= 1) === 0) return i + 1;
+  }
+  return shape.length;
+}
+
+/** The index of the first of `marks` at or after `from` that is in no bracket opened since. */
+function indexOutsideBrackets(shape, marks, from) {
+  for (let i = from; i < shape.length; i += 1) {
+    if (marks.includes(shape[i])) return i;
+    if ("([{".includes(shape[i])) i = afterClosing(shape, i) - 1;
+  }
+  return shape.length;
+}
+
+/**
+ * `text` without the code a bundler drops when `__ADE_DEV_HARNESS__` is false:
+ * what an `if (<guard>)` or a `(<guard> ? … : …)` runs when it holds, and a
+ * `!(<guard>)`. The guard has to be the whole condition: with an `||` after it,
+ * or in a name, the code stays in the build. An `else` stays too.
+ */
+function withoutDroppedHarnessCode(text) {
+  const code = withoutComments(text);
+  const shape = withoutComments(text, { blankText: true });
+  const kept = [];
+  let from = 0;
+  const drop = (start, end) => {
+    if (start < from) return;
+    kept.push(code.slice(from, start));
+    from = end;
+  };
+  const logger = code.search(/(?<!\bexport\s+)\bfunction logDevHarness\(/);
+  const dropLogger = () => {
+    // Main's own logger for the mode: a function nothing calls is dropped, and any call counts here.
+    if (logger >= 0) drop(logger, afterClosing(shape, shape.indexOf("{", afterClosing(shape, shape.indexOf("(", logger)))));
+  };
+  let loggerDropped = false;
+  for (const match of code.matchAll(DEV_HARNESS_CONDITION)) {
+    const start = match.index;
+    if (!loggerDropped && logger < start) {
+      dropLogger();
+      loggerDropped = true;
+    }
+    const before = code.slice(Math.max(0, start - 20), start);
+    const next = start + match[0].length + code.slice(start + match[0].length).search(/\S|$/);
+    if (code[next] === ")" && /\bif\s*\(\s*$/.test(before)) {
+      const branch = next + 1 + code.slice(next + 1).search(/\S|$/);
+      drop(start, code[branch] === "{" ? afterClosing(shape, branch) : indexOutsideBrackets(shape, ";\n", branch) + 1);
+    } else if (code[next] === ")" && /!\(\s*$/.test(before)) {
+      drop(start, next);
+    } else if (code[next] === "?" && /\(\s*$/.test(before)) {
+      drop(start, indexOutsideBrackets(shape, ":", next + 1));
+    }
+  }
+  if (!loggerDropped) dropLogger();
+  kept.push(code.slice(from));
+  return kept.join("");
+}
 
 /**
  * The harness skips the sign-in screen, so its code must not reach a person.
  * A bundler drops a branch only when the guard is written in the condition
- * itself: a const or function made from it keeps the code.
+ * itself, so every name of the mode has to be in such a branch.
  */
 export function checkDevHarnessGuards(root = DEFAULT_ROOT, { cache = null } = {}) {
   const errors = [];
   for (const [rel, value] of DEV_HARNESS_DEFINES) {
     const file = path.join(root, rel);
     if (!fileExistsCached(file, cache)) continue;
-    if (!withoutComments(readFileFromCacheOrDisk(file, cache)).includes(`__ADE_DEV_HARNESS__: ${value},`)) {
-      errors.push(`${rel}: must define \`__ADE_DEV_HARNESS__: ${value}\`, or a shipped build can hold the --harness mode.`);
+    const config = withoutComments(readFileFromCacheOrDisk(file, cache));
+    // Once: a second one, further down, would win.
+    if (!config.includes(`__ADE_DEV_HARNESS__: ${value},`) || config.split("__ADE_DEV_HARNESS__").length !== 2) {
+      errors.push(`${rel}: must define \`__ADE_DEV_HARNESS__: ${value}\`, once, or a shipped build can hold the --harness mode.`);
     }
   }
   for (const top of ["main", "preload", "renderer", "shared"]) {
     const dir = path.join(root, "apps/desktop/src", top);
     if (!fs.existsSync(dir)) continue;
     for (const { file, text } of readSources(dir, cache)) {
-      if (!/ADE_DEV_HARNESS|devHarnessActive/.test(text)) continue;
-      const rel = path.relative(root, file).replaceAll(path.sep, "/");
-      const code = withoutComments(text).replace(/\s+/g, " ");
-      if (/(?:=|=>|\breturn) *\(?typeof __ADE_DEV_HARNESS__/.test(code)) {
-        errors.push(`${rel}: keeps the __ADE_DEV_HARNESS__ guard in a name. Write it out in each condition, or the bundler keeps the code.`);
-      }
-      const unguarded = code
-        .replaceAll("declare const __ADE_DEV_HARNESS__: boolean | undefined;", "")
-        .replaceAll(`${DEV_HARNESS_GUARD} && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1"`, "")
-        // The boot shim asks before `DAEX_*` names are folded into `ADE_*`.
-        .replaceAll(`${DEV_HARNESS_GUARD} && !app.isPackaged && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")`, "")
-        .replaceAll("delete process.env.ADE_DEV_HARNESS;", "")
-        .replaceAll(`${DEV_HARNESS_GUARD} && devHarnessActive`, "")
-        .replaceAll(DEV_HARNESS_GUARD, "")
-        .replace(/let devHarnessActive = false;|devHarnessActive = true;/g, "");
-      if (/ADE_DEV_HARNESS(?:__)?\b|devHarnessActive/.test(unguarded)) {
-        errors.push(`${rel}: uses the --harness mode without \`${DEV_HARNESS_GUARD}\` (and \`!app.isPackaged\` where it turns on).`);
-      }
+      if (!DEV_HARNESS_NAME.test(text)) continue;
+      const left = DEV_HARNESS_DECLARATIONS.reduce((code, allowed) => code.replace(allowed, ""), withoutDroppedHarnessCode(text));
+      const found = left.split("\n").find((line) => DEV_HARNESS_NAME.test(line));
+      if (found === undefined) continue;
+      errors.push(
+        `${path.relative(root, file).replaceAll(path.sep, "/")}: \`${found.trim().slice(0, 120)}\` can put the --harness mode in a shipped build. `
+          + `Write \`${DEV_HARNESS_GUARD}\` out as the start of an \`if (…)\`, \`(… ? … : …)\` or \`!(…)\` condition, followed by \`&&\` and one of the forms in DEV_HARNESS_CONDITION, and nothing else.`,
+      );
     }
   }
   return errors;

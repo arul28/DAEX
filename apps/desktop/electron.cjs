@@ -15,8 +15,13 @@ const Module = require("node:module");
 // checked against the file's content, so an update recompiles rather than
 // reusing stale code. The directory is outside app.asar. NODE_DISABLE_COMPILE_CACHE
 // turns it off, and a directory that cannot be used only costs the speed-up.
+// A dev harness launch must leave the user's own cache alone, and the boot shim,
+// which checks its folders, has not run yet: without a folder named for it, it
+// has no cache.
 function enableMainCompileCache() {
   if (typeof Module.enableCompileCache !== "function") return;
+  const isDevHarness = process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1";
+  if (isDevHarness && !compileCacheOverride()) return;
   try {
     Module.enableCompileCache(compileCacheDir());
   } catch {
@@ -24,10 +29,15 @@ function enableMainCompileCache() {
   }
 }
 
+// `DAEX_*` wins, as everywhere; the names are folded together only once the main bundle loads.
+function compileCacheOverride() {
+  return process.env.DAEX_COMPILE_CACHE_DIR?.trim() || process.env.ADE_COMPILE_CACHE_DIR?.trim() || null;
+}
+
 // This runs before Electron's app is ready, so the per-user cache root is computed here
-// rather than taken from app.getPath().
+// rather than taken from app.getPath(). Twin: `daexCacheFolder` in src/main/harnessIsolation.ts.
 function compileCacheDir() {
-  const override = process.env.ADE_COMPILE_CACHE_DIR?.trim();
+  const override = compileCacheOverride();
   if (override) return override;
   if (process.platform === "win32") {
     return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "ADE", "compile-cache");

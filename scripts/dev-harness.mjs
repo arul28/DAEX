@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { assertHarnessIsolationPaths, HARNESS_MARKER } from "../apps/desktop/src/main/harnessIsolation.ts";
-import { isPathInside } from "../apps/desktop/src/main/services/shared/pathCompare.ts";
+import { isReallyInside } from "../apps/desktop/src/main/services/shared/pathCompare.ts";
 import { ADE_WELCOME_VIDEO_ID, ADE_WELCOME_VIDEO_VERSION } from "../apps/desktop/src/shared/welcomeVideo.ts";
 import { canConnectToSocket, repoRoot, resolveDevSocketPath } from "./dev-shared.mjs";
 import { userDataInUse } from "./dev-user-data.mjs";
@@ -21,11 +21,12 @@ const KEPT_ADE_ENV = /^ADE_(?:APP_CONTROL_\w+|ELECTRON_REMOTE_DEBUGGING_PORT|DEV
 /**
  * Takes the launching shell's DAEX state out of `env`: a chat's or another
  * app's home, sockets, project, account token and sync choices. `DAEX_*` names
- * go too, because the app and the brain read them over the `ADE_*` ones.
+ * go too, because the app and the brain read them over the `ADE_*` ones, and so
+ * does Node's compile cache: a DAEX shell names the one in its own home.
  */
 function clearInheritedDaexEnv(env) {
   for (const key of Object.keys(env)) {
-    if (/^(?:ADE|DAEX)_/i.test(key) && !KEPT_ADE_ENV.test(key)) delete env[key];
+    if (/^(?:(?:ADE|DAEX)_|NODE_COMPILE_CACHE$)/i.test(key) && !KEPT_ADE_ENV.test(key)) delete env[key];
   }
 }
 
@@ -71,8 +72,10 @@ export async function prepareHarness({ harnessRoot = null, projectRoot = null, s
   clearInheritedDaexEnv(env);
   if (projectRoot != null && !projectRoot.trim()) throw new Error("--project-root requires a path.");
   const { root, fresh } = prepareHarnessRoot(harnessRoot);
+  let finished = false;
   const finish = (ok) => {
-    if (!fresh) return;
+    if (!fresh || finished) return;
+    finished = true;
     if (!ok) {
       process.stdout.write(`[ade] harness kept its folder: ${root}\n`);
       return;
@@ -84,28 +87,37 @@ export async function prepareHarness({ harnessRoot = null, projectRoot = null, s
       process.stderr.write(`[ade] harness could not remove ${root}: ${error instanceof Error ? error.message : String(error)}\n`);
     }
   };
+  /** The first folder made for the project, until the marker says a harness made it. */
+  let madeForProject;
   try {
     env.ADE_HOME = path.join(root, "home");
     env.ADE_DESKTOP_USER_DATA_PATH = path.join(root, "desktop-app");
     // Neither follows ADE_HOME: agent tools download beside the real home, and Node's compiled code goes in the user's cache folder.
     env.ADE_TOOLS_ROOT = path.join(root, "tools");
     env.ADE_COMPILE_CACHE_DIR = path.join(root, "compile-cache");
+    env.NODE_COMPILE_CACHE = env.ADE_COMPILE_CACHE_DIR;
     env.ADE_DEV_ALLOW_ALT_HOME = "1";
     const project = projectRoot ? path.resolve(projectRoot) : path.join(root, "project");
     // One pipe or socket per folder, so two harnesses never meet on one.
     const folderHash = createHash("sha256").update(root).digest("hex").slice(0, 12);
     const typedSocket = socketPath?.trim() || `/tmp/ade-runtime-harness-${folderHash}.sock`;
     const socket = resolveDevSocketPath(typedSocket);
-    const { userDataPath } = assertHarnessIsolationPaths({
+    const assertScratch = (projectEnv) => assertHarnessIsolationPaths({
       env: {
         ...env,
-        ...(projectRoot ? { ADE_PROJECT_ROOT: project } : {}),
+        ...projectEnv,
         // Both: Windows turns a file path into a pipe named after it, and repairs a pipe Git Bash made a file path.
         ADE_DEV_RUNTIME_SOCKET_PATH: typedSocket,
         ADE_RUNTIME_SOCKET_PATH: socket,
       },
       checkoutRoot: repoRoot,
     });
+    const { userDataPath } = assertScratch({});
+    if (projectRoot) {
+      // The root has passed, so a project inside it may be made here. One anywhere else has to exist.
+      if (isReallyInside(project, root)) madeForProject = fs.mkdirSync(project, { recursive: true });
+      assertScratch({ ADE_PROJECT_ROOT: project });
+    }
 
     // Asked again when the brain starts (`ensureRuntime`'s `exclusive`), after the CLI build; here it saves that wait.
     if (await canConnectToSocket(socket)) {
@@ -115,16 +127,23 @@ export async function prepareHarness({ harnessRoot = null, projectRoot = null, s
       throw new Error(`A harness app is still open on ${userDataPath}. Quit it first.`);
     }
 
-    for (const folder of [env.ADE_HOME, userDataPath, ...(isPathInside(project, root) ? [project] : [])]) {
+    for (const folder of [env.ADE_HOME, userDataPath, ...(projectRoot ? [] : [project])]) {
       fs.mkdirSync(folder, { recursive: true });
     }
-    fs.writeFileSync(path.join(root, HARNESS_MARKER), `${JSON.stringify({ lastUsedAt: new Date().toISOString() })}\n`);
+    // The app checks its folders on every restart, and by then DAEX keeps a database in the project.
+    fs.writeFileSync(path.join(root, HARNESS_MARKER), `${JSON.stringify({
+      lastUsedAt: new Date().toISOString(),
+      approvedProjectRoot: fs.realpathSync.native(project),
+    })}\n`);
+    madeForProject = undefined;
     seedDesktopState(userDataPath);
     process.stdout.write(`[ade] harness   : ${root} (signed out, no sync${fresh ? "; removed when the app closes" : ""})\n`);
     // Home unless a project was named: the brain still gets the empty scratch
     // one, or it would look for a project above its working folder.
-    return { projectRoot: project, socketPath: socket, home: !projectRoot, interrupted: false, finish };
+    return { projectRoot: project, socketPath: socket, home: !projectRoot, finish };
   } catch (error) {
+    // Left there, it would make a new --harness-root look like a folder somebody else uses.
+    if (madeForProject) fs.rmSync(madeForProject, { recursive: true, force: true });
     finish(true);
     throw error;
   }

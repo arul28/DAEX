@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 const cp = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
@@ -29,6 +30,9 @@ delete process.env.ELECTRON_RUN_AS_NODE;
 const watchMain = process.env.ADE_DEV_NO_WATCH
   ? process.env.ADE_DEV_NO_WATCH !== "1"
   : !process.env.ADE_APP_CONTROL_CDP_PORT;
+const isHarness = process.env.ADE_DEV_HARNESS === "1";
+/** Browsers refuse some ports (6000, 6665 and others); none is this close above 5173 or 9222. */
+const HARNESS_PORT_SPREAD = 512;
 const forceViteOptimize =
   process.argv.includes("--force-vite") || process.env.ADE_VITE_FORCE_OPTIMIZE === "1";
 
@@ -84,6 +88,17 @@ async function choosePort(start = 5173, attempts = 32) {
     if (await isPortFree(port)) return port;
   }
   throw new Error(`No free dev port found in range ${start}-${start + attempts - 1}`);
+}
+
+/**
+ * Where to look for a free port from. Two harnesses that start together would
+ * both see the first one free and then fight over it, so each starts at a place
+ * of its own, taken from its scratch home. Every other launch starts at `base`.
+ */
+function firstPortToTry(base) {
+  if (!isHarness) return base;
+  const hash = createHash("sha256").update(process.env.ADE_HOME || "").digest();
+  return base + (hash.readUInt32BE(0) % HARNESS_PORT_SPREAD);
 }
 
 function waitForPort(port, timeoutMs) {
@@ -225,29 +240,38 @@ async function main() {
   await ensureAdeCliBuild();
   await ensureDevIcon();
   ensureDevElectronSigned();
-  const devPort = await choosePort(5173, 32);
+  const devPort = await choosePort(firstPortToTry(5173), 32);
   const devServerUrl = `http://localhost:${devPort}`;
   const remoteDebugPortRaw =
     process.env.ADE_APP_CONTROL_CDP_PORT
     || process.env.ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT
     || process.env.ADE_ELECTRON_REMOTE_DEBUGGING_PORT
-    // A harness runs beside other dev apps, so it takes the next free port.
-    || (process.env.ADE_DEV_HARNESS === "1" ? String(await choosePort(9222, 64)) : "9222");
+    || "9222";
+  // A harness runs beside other dev apps, so with no port named it takes a free
+  // one. It is chosen just before Electron starts: the build takes long enough
+  // for another app to take a port that was free now.
+  const choosesDebugPort = isHarness
+    && !process.env.ADE_APP_CONTROL_CDP_PORT
+    && !process.env.ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT
+    && !process.env.ADE_ELECTRON_REMOTE_DEBUGGING_PORT;
   if (!/^\d+$/.test(String(remoteDebugPortRaw).trim())) {
     throw new Error(`Invalid Electron remote debugging port: ${remoteDebugPortRaw}`);
   }
-  const remoteDebugPort = Number.parseInt(remoteDebugPortRaw, 10);
+  let remoteDebugPort = Number.parseInt(remoteDebugPortRaw, 10);
   if (!Number.isFinite(remoteDebugPort) || remoteDebugPort <= 0 || remoteDebugPort > 65535) {
     throw new Error(`Invalid Electron remote debugging port: ${remoteDebugPortRaw}`);
   }
-  if (!(await isPortFree(remoteDebugPort))) {
+  if (!choosesDebugPort && !(await isPortFree(remoteDebugPort))) {
     throw new Error(`Electron remote debugging port ${remoteDebugPort} is already in use.`);
   }
+  const announceDebugPort = () => {
+    process.stdout.write(`[ade] electron CDP endpoint: http://127.0.0.1:${remoteDebugPort}/json/version\n`);
+  };
   if (process.env.ADE_APP_CONTROL_CDP_PORT) {
     process.stdout.write(`[ade] honoring ADE App Control CDP port ${remoteDebugPort}\n`);
   }
   process.stdout.write(`[ade] dev launcher using ${devServerUrl}\n`);
-  process.stdout.write(`[ade] electron CDP endpoint: http://127.0.0.1:${remoteDebugPort}/json/version\n`);
+  if (!choosesDebugPort) announceDebugPort();
 
   const children = new Set();
   let shuttingDown = false;
@@ -377,6 +401,12 @@ async function main() {
     });
   }
 
+  if (choosesDebugPort) {
+    // Kept for every restart after a rebuild, so whoever drives the app can connect again.
+    remoteDebugPort = await choosePort(firstPortToTry(9222), 64);
+    announceDebugPort();
+  }
+  if (shuttingDown) return;
   launchElectron();
 }
 

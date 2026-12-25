@@ -53,6 +53,19 @@ describe("check-repo-invariants", () => {
       mainWith(`${turnsOn}\nif (${guard} && devHarnessActive) skip();`);
       const inShim = `if (${guard} && !app.isPackaged\n  && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")) check();`;
       write("src/main/bootShimEntry.ts", `declare const __ADE_DEV_HARNESS__: boolean | undefined;\n${inShim}\n`);
+      write("src/preload/preload.ts", [
+        'import {',
+        '  DEV_HARNESS_ARGV,',
+        '} from "../shared/packageChannel";',
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        `const app = { ...(${guard} && process.argv.includes(DEV_HARNESS_ARGV)\n  ? { devHarness: true }\n  : {}) };`,
+        "",
+      ].join("\n"));
+      write("src/renderer/Page.tsx", [
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        `const shown = open && !(${guard} && window.ade?.app?.devHarness);`,
+        "",
+      ].join("\n"));
       assert.deepEqual(checkDevHarnessGuards(dir), []);
 
       for (const broken of [
@@ -62,6 +75,18 @@ describe("check-repo-invariants", () => {
         "if (__ADE_DEV_HARNESS__) skip();",
         `const harness = ${guard};`,
         `const isHarness = () => ${guard};`,
+        // The guard is written out, but the build keeps the code after it.
+        `if (${guard} && devHarnessActive || true) skip();`,
+        `if (${guard} || devHarnessActive) skip();`,
+        `if (${guard} && devHarnessActive) skip(); else logDevHarness("off");`,
+        `run(${guard} && devHarnessActive);`,
+        `const options = { on: ${guard} && devHarnessActive };`,
+        // Another name of the mode, with no guard at all.
+        "devHarnessActive = true;",
+        'if (process.env.DAEX_DEV_HARNESS === "1") skip();',
+        "if (process.argv.includes(DEV_HARNESS_ARGV)) skip();",
+        "if (window.ade?.app?.devHarness) skip();",
+        'import { DEV_HARNESS_ARGV as flag } from "../shared/packageChannel";',
       ]) {
         mainWith(broken);
         assert.ok(checkDevHarnessGuards(dir).length > 0, broken);

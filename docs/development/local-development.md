@@ -273,9 +273,11 @@ drive. It does not sign in: the account reads signed out, so sync, Cloud and the
 Lead refuse as they do for anyone signed out. The computer's own agent and
 GitHub CLI sign-ins still work, as in `--first-run`.
 
-- Its DAEX home, app data, agent tools, compile cache and empty project are in a
-  new temp folder, which goes when the app closes and stays, with its path
-  printed, when the launch fails.
+- Its DAEX home, app data, agent tools, compile cache (`NODE_COMPILE_CACHE` too)
+  and empty project are in a new temp folder, which goes when the app closes or
+  you stop it, and stays, with its path printed, when the launch fails.
+- Ctrl+C, SIGTERM or a closed terminal ends the app and what it started, then the
+  brain, then the folder. A second signal does it at once.
 - It has its own brain and socket, with sync off, and refuses `--attach`. It
   neither uses nor stops a brain already on its socket, or one that takes the
   socket while the CLI builds: the launch fails instead.
@@ -286,27 +288,34 @@ GitHub CLI sign-ins still work, as in `--first-run`.
   `ADE_DISABLE_HARDWARE_ACCEL`, `ADE_CLI_VERSION` and `ADE_LOG_LEVEL`, and
   `ADE_OPEN_DEVTOOLS` is read before the rest go.
 - It refuses any folder that is, holds or links into `~/.ade*`, `~/.daex*`,
-  Electron's app data folder or the DAEX checkout. It refuses a `--socket` file in
-  one of the first three, and an installed DAEX's named pipe on Windows. It
-  refuses a project when DAEX has a database for it, for a folder above it, or for
-  the checkout its Git worktree belongs to, and when Git cannot say which that is.
-  A project inside `--harness-root` can be opened again.
+  Electron's app data folder, DAEX's folder in the user's cache folder or the DAEX
+  checkout. It refuses a `--socket` file in one of the first four, and an installed
+  DAEX's named pipe on Windows, however it is spelled. It refuses a project when
+  DAEX has a database for it, for a folder above it, or for the checkout its Git
+  worktree belongs to, and when Git cannot say which that is.
+- A `--project-root` inside `--harness-root` is made if it is not there, and can be
+  opened again. One outside has to exist. The marker file in the harness folder
+  names the project that passed, so the app can restart after a rebuild, and the
+  last one named can be opened again with the same `--harness-root`.
 - Its CDP port is, in this order, `ADE_APP_CONTROL_CDP_PORT`,
   `ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT`, then `--remote-debugging-port` or
   `ADE_ELECTRON_REMOTE_DEBUGGING_PORT` (the flag wins). A port named there and
-  already in use fails the launch. With none, it takes the first free one from
-  9222. It prints the one it uses.
-- No setup, tour or "What's new" opens by itself, and it closes without asking.
-  Unsaved edits or a lane being deleted keep it open instead; the log says so
-  (`desktop.dev_harness.*`).
+  already in use fails the launch. With none, it takes a free one from 9222 up when
+  Electron starts, looking from a place its folder decides, so two harnesses
+  started together do not want the same one. It prints the one it uses.
+- No setup, tour, tip, survey or "What's new" opens by itself, and it closes
+  without asking. Unsaved edits or a lane being deleted keep it open instead; the
+  log says so (`desktop.dev_harness.*`).
 
 `apps/desktop/src/main/harnessIsolation.ts` owns these refusals. The launcher
 (`scripts/dev-harness.mjs`), the boot shim and `main.ts` each ask it, so an app
 started without the launcher needs `ADE_HOME`, `ADE_DESKTOP_USER_DATA_PATH`,
 `ADE_TOOLS_ROOT` and `ADE_COMPILE_CACHE_DIR` set to scratch folders. No shipped
 build has the mode: `__ADE_DEV_HARNESS__` is false in every build but the dev
-launcher's, and `check-repo-invariants.mjs` and `validate-packaged-tree.mjs` (run
-on each pull request's build and on each release package) check that.
+launcher's. `check-repo-invariants.mjs` checks that the source uses it only in
+forms the bundler drops, and `validate-packaged-tree.mjs` looks for what would be
+left of it in each pull request's build, in the update layers before they are
+signed, and in each release package.
 
 ### Browser preview of the renderer
 
