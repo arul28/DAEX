@@ -3141,7 +3141,14 @@ extension SyncService {
     let remote = workParseRemoteLaneId(laneId)
     let plainLaneId = remote?.laneId ?? laneId
     let fleetKey = remote?.machineKey ?? focusedMachineKey
-    let chats = chatIds(on: fleetKey, accountMachineKey: fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) }, inLane: plainLaneId)
+    var chats = chatIds(on: fleetKey, accountMachineKey: fleetKey.flatMap { cloudAccountMachineKey(fleetKey: $0) }, inLane: plainLaneId)
+    // Another copy of the project there can hold a lane with this id too: what only that copy lists stays.
+    let ownProject = remote == nil && hasLocalLane(id: plainLaneId) ? activeProject.flatMap { rosterProject(for: $0) }?.projectId : remote?.checkoutProjectId
+    if let ownProject {
+      let projects = listedProjects(on: fleetKey)
+      func listed(_ projects: [RemoteRosterProject]) -> Set<String> { Set(projects.flatMap { $0.chats.map(\.id) }) }
+      chats.subtract(listed(projects.filter { $0.projectId != ownProject }).subtracting(listed(projects.filter { $0.projectId == ownProject })))
+    }
     return cloudBorrowedInstances(deletingChats: chats, inLanes: [plainLaneId], on: fleetKey)
   }
 
@@ -3169,6 +3176,12 @@ extension SyncService {
       .filter { box in box.runnerChatInstanceIds?.allSatisfy { $0 == instanceId } ?? true }
   }
 
+  /// The projects this phone lists on one computer (`fleetKey` nil: on any).
+  private func listedProjects(on fleetKey: String?) -> [RemoteRosterProject] {
+    let machines = (machineFleet?.machines ?? []).filter { fleetKey == nil || $0.machineKey == fleetKey }
+    return (fleetKey == nil || fleetKey == focusedMachineKey ? rosterProjectsIncludingOlderChats : []) + machines.flatMap(\.projects)
+  }
+
   /// The chats this phone knows on one computer (`fleetKey` nil: on any), all of them or those of one lane.
   /// Two computers can hold a lane with the same id, so a chat counts only for the computer it is on.
   private func chatIds(on fleetKey: String?, accountMachineKey: String?, inLane laneId: String?) -> Set<String> {
@@ -3178,14 +3191,8 @@ extension SyncService {
     }
     func here(_ machineKey: String?) -> Bool { fleetKey == nil || machineKey == fleetKey }
     var ids = Set<String>()
-    func add(_ projects: [RemoteRosterProject]) {
-      for project in projects { ids.formUnion(project.chats.filter { inLane($0.laneId) }.map(\.id)) }
-    }
-    if here(focusedMachineKey) {
-      add(rosterProjectsIncludingOlderChats)
-      if laneId == nil { ids.formUnion(personalChatSessions.map(\.sessionId)) }
-    }
-    for machine in machineFleet?.machines ?? [] where here(machine.machineKey) { add(machine.projects) }
+    for project in listedProjects(on: fleetKey) { ids.formUnion(project.chats.filter { inLane($0.laneId) }.map(\.id)) }
+    if laneId == nil, here(focusedMachineKey) { ids.formUnion(personalChatSessions.map(\.sessionId)) }
     for (id, chat) in chatSummaryCache where inLane(chat.laneId) && here(cachedChatMachineKey(id)) { ids.insert(id) }
     for (id, read) in unlistedBorrowers where inLane(read.chat.laneId) && here(read.machineKey) { ids.insert(id) }
     let accountKey = accountMachineKey?.lowercased()

@@ -113,7 +113,6 @@ func signInCloudComputerAgain(_ box: CloudServerInstance, sync: SyncService) asy
   return await signInCloudComputerAgain(instanceId: box.id, name: name, sync: sync)
 }
 
-/// What the Clear caches and Free computer confirms say, on every screen.
 /// The "Delete anyway" question of a computer kept after a failed save. One with no lane takes
 /// its chats along, and what they borrowed; with a lane, the chats stay.
 @MainActor
@@ -122,6 +121,7 @@ func cloudHeldDeleteBody(_ words: CloudIdleHeldWords, instanceId: String, sync: 
   return cloudPrependingBorrowedDelete(sync.cloudBorrowedInstances(onComputer: instanceId), subject: .computer, to: words.confirmBody)
 }
 
+/// What the Clear caches and Free computer confirms say, on every screen.
 enum CloudComputerActionWords {
   static func clearTitle(_ name: String) -> String { "Clear caches on \(name)?" }
 
