@@ -588,4 +588,87 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(settledLeadNesting.excludedTopLevelIds.has("child-cloud-done")).toBe(true);
     expect(settledLeadNesting.nestedChildToRootParentId.get("child-cloud-done")).toBe("lead-settled-mac");
   });
+
+  it("keeps an active promoted subagent Lead top-level and stops flattening subagents and attached shells at any effective Lead ancestor", () => {
+    const leadConfig = createDefaultLeadConfig({ seed: "nested-lead", promotedAt: "2026-12-24T09:00:00.000Z" });
+    const outer = makeSession({ id: "outer", laneId: "lane-main", runtimeState: "idle" });
+    const activeNestedLead = makeSession({
+      id: "nested-lead-active",
+      laneId: "lane-main",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "outer",
+      runtimeState: "idle",
+      lead: leadConfig,
+    });
+    const subOfActiveLead = makeSession({
+      id: "sub-of-active-lead",
+      laneId: "lane-other",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "nested-lead-active",
+      runtimeState: "running",
+    });
+    const cliOfActiveLead = makeSession({
+      id: "cli-of-active-lead",
+      laneId: "lane-main",
+      toolType: "claude",
+      chatSessionId: "nested-lead-active",
+      runtimeState: "running",
+    });
+
+    const activeNesting = buildWorkNesting([outer, activeNestedLead, subOfActiveLead, cliOfActiveLead], { nowMs });
+    expect(activeNesting.nestedChildIds.has("nested-lead-active")).toBe(false);
+    expect(activeNesting.nestedChildToRootParentId.get("sub-of-active-lead")).toBe("nested-lead-active");
+    expect(activeNesting.subagentsByParentId.get("nested-lead-active")?.map((s) => s.id)).toEqual(["sub-of-active-lead"]);
+    expect(activeNesting.subagentsByParentId.has("outer")).toBe(false);
+    expect(activeNesting.attachedShellsByParentId.get("nested-lead-active")?.map((s) => s.id)).toEqual(["cli-of-active-lead"]);
+
+    // Settled nested Lead still nests under `outer`, while its done subagents and
+    // attached shells stop at the Lead (and an asking CLI or running grandchild pulls up).
+    const settledNestedLead = makeSession({
+      ...activeNestedLead,
+      id: "nested-lead-settled",
+      settledAt: "2026-12-24T09:30:00.000Z",
+    });
+    const doneSubOfSettledLead = makeSession({
+      id: "sub-done-of-settled-lead",
+      laneId: "lane-other",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "nested-lead-settled",
+      runtimeState: "idle",
+      settledAt: "2026-12-24T09:20:00.000Z",
+    });
+    const runningGrandchild = makeSession({
+      id: "grandchild-running",
+      laneId: "lane-other",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "sub-done-of-settled-lead",
+      runtimeState: "running",
+    });
+    const askingCliOfSettledLead = makeSession({
+      id: "cli-asking-settled-lead",
+      laneId: "lane-main",
+      toolType: "claude",
+      chatSessionId: "nested-lead-settled",
+      runtimeState: "running",
+      pendingInputItemId: "ask-1",
+      attentionRequestedAt: "2026-12-24T09:45:00.000Z",
+    });
+    const runningCliOfSettledLead = makeSession({
+      id: "cli-running-settled-lead",
+      laneId: "lane-main",
+      toolType: "claude",
+      chatSessionId: "nested-lead-settled",
+      runtimeState: "running",
+    });
+
+    const settledNesting = buildWorkNesting(
+      [outer, settledNestedLead, doneSubOfSettledLead, runningGrandchild, askingCliOfSettledLead, runningCliOfSettledLead],
+      { nowMs },
+    );
+    expect(settledNesting.nestedChildToRootParentId.get("nested-lead-settled")).toBe("outer");
+    expect(settledNesting.nestedChildToRootParentId.get("sub-done-of-settled-lead")).toBe("nested-lead-settled");
+    expect(settledNesting.nestedChildIds.has("grandchild-running")).toBe(false);
+    expect(settledNesting.excludedTopLevelIds.has("cli-asking-settled-lead")).toBe(false);
+    expect(settledNesting.attachedShellsByParentId.get("nested-lead-settled")?.map((s) => s.id)).toEqual(["cli-running-settled-lead"]);
+  });
 });

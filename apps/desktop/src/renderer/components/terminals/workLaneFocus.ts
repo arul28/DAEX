@@ -718,8 +718,10 @@ export function resolveNestedRootParentId(args: {
   shouldStopAt?: (id: string) => boolean;
 }): string | null {
   const { session, nestedToRoot, crossRosterNestedToRoot, stopAtIds, shouldStopAt } = args;
+  // Pass `EMPTY_ROOT_MAP` so an attached shell inspects its direct parent chat
+  // against `stopAtIds` / `shouldStopAt` before walking `nestedToRoot`.
   const rawImmediate = nestedToRoot?.get(session.id)
-    ?? attachedShellNestParentId(session, nestedToRoot ?? EMPTY_ROOT_MAP);
+    ?? attachedShellNestParentId(session, EMPTY_ROOT_MAP);
   let cur = unwrapParentSessionId(rawImmediate);
   if (!cur || cur === session.id) return null;
 
@@ -822,8 +824,7 @@ export function collectOwnedOutsideLaneIds(args: {
       rootParent
       && !rootParent.archivedAt
       && !isHiddenFromWork(rootParent)
-      && (Boolean(rootParent.workGroup) || checkLead(rootParent))
-      && !excluded.has(rootParentId)
+      && (checkLead(rootParent) || (Boolean(rootParent.workGroup) && !excluded.has(rootParentId)))
     ) {
       args.into.add(session.id);
     }

@@ -1059,6 +1059,123 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     );
     expect(settledNestedLeadAsk.m2Area.desk.has("s2-nested-lead-cli")).toBe(true);
     expect(settledNestedLeadAsk.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
+
+    // 4. Wave 64 nested-Lead regressions:
+    //    (a) Same-machine attached CLI (`chatSessionId: "nested-lead-m1"`) under an
+    //        active OR settled Lead nested under a busy Workstream Group outer chat
+    //        must inspect the Lead before `nestedToRoot`, keeping M1's other lane
+    //        consistent with M2 and never falsely unfolding `outer`'s busy group.
+    //    (b) Cross-lane managed subagent `sub-of-lead` (M1) and its remote CLI
+    //        (`remote:mac-1:sub-of-lead`, M2) must stay bound to `nested-lead-m1`
+    //        instead of flattening straight through to `outer`.
+    const outerGroup = { id: "grp-outer", name: "Outer Group", icon: null, color: null };
+    const m1OuterGroupedBusy = makeSession({
+      id: "outer-grouped-m1",
+      laneId: "lane-m1",
+      runtimeState: "running",
+      workGroup: outerGroup,
+    });
+    const m1ActiveNestedLead = makeSession({
+      id: "nested-lead-m1",
+      laneId: "lane-m1",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "outer-grouped-m1",
+      runtimeState: "idle",
+      lead: TEST_LEAD,
+    });
+    const m1SubOfLeadRunning = makeSession({
+      id: "sub-of-lead-m1",
+      laneId: "lane-m1-other",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "nested-lead-m1",
+      runtimeState: "running",
+    });
+    const m1SubOfLeadAsking = makeSession({
+      ...m1SubOfLeadRunning,
+      pendingInputItemId: "ask-sub-of-lead",
+      attentionRequestedAt: "2026-12-25T11:59:45.000Z",
+    });
+    const m1OtherLaneDone = makeSession({
+      id: "m1-other-done",
+      laneId: "lane-m1-other",
+      runtimeState: "idle",
+    });
+    const m1OtherLaneBusy = makeSession({
+      id: "m1-other-busy",
+      laneId: "lane-m1-other",
+      runtimeState: "running",
+    });
+    const m1SameMachineLeadCliRunning = makeSession({
+      id: "s1-nested-lead-cli",
+      laneId: "lane-m1-other",
+      toolType: "claude",
+      chatSessionId: "nested-lead-m1",
+      runtimeState: "running",
+    });
+    const m1SameMachineLeadCliAsking = makeSession({
+      ...m1SameMachineLeadCliRunning,
+      pendingInputItemId: "ask-s1-nested-lead",
+      attentionRequestedAt: "2026-12-25T11:59:45.000Z",
+    });
+    const m2RemoteSubCliRunning = makeSession({
+      id: "s2-sub-of-lead-cli",
+      laneId: "lane-m2",
+      toolType: "claude",
+      chatSessionId: "remote:mac-1:sub-of-lead-m1",
+      runtimeState: "running",
+    });
+    const m2RemoteSubCliAsking = makeSession({
+      ...m2RemoteSubCliRunning,
+      pendingInputItemId: "ask-s2-sub-of-lead",
+      attentionRequestedAt: "2026-12-25T11:59:45.000Z",
+    });
+
+    const w64Running = evaluateTwoMachines(
+      [m1OuterGroupedBusy, m1ActiveNestedLead, m1SubOfLeadRunning, m1SameMachineLeadCliRunning, m1OtherLaneDone],
+      [m2RemoteSubCliRunning, m2UngroupedDone],
+      nestedLeadOpts,
+    );
+    expect(w64Running.groupFocus.foldsByGroupKey.get(workGroupKey(outerGroup))).toBe(true);
+    expect(w64Running.m1Area.desk.has("m1-other-done")).toBe(true);
+    expect(w64Running.m1Area.desk.has("sub-of-lead-m1")).toBe(false);
+    expect(w64Running.m1Area.desk.has("s1-nested-lead-cli")).toBe(false);
+    expect(w64Running.m2Area.desk.has("m2-ungrouped-done")).toBe(true);
+    expect(w64Running.m2Area.desk.has("s2-sub-of-lead-cli")).toBe(false);
+
+    const w64Asking = evaluateTwoMachines(
+      [m1OuterGroupedBusy, m1ActiveNestedLead, m1SubOfLeadAsking, m1SameMachineLeadCliAsking, m1OtherLaneBusy, m1OtherLaneDone],
+      [m2RemoteSubCliAsking, m2UnrelatedRunning, m2UngroupedDone],
+      nestedLeadOpts,
+    );
+    expect(w64Asking.groupFocus.foldsByGroupKey.get(workGroupKey(outerGroup))).toBe(true);
+    expect(w64Asking.m1Area.desk.has("sub-of-lead-m1")).toBe(true);
+    expect(w64Asking.m1Area.desk.has("s1-nested-lead-cli")).toBe(true);
+    expect(w64Asking.m1Area.desk.has("m1-other-done")).toBe(false);
+    expect(w64Asking.m2Area.desk.has("s2-sub-of-lead-cli")).toBe(true);
+    expect(w64Asking.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
+
+    // Same-machine attached CLI under a SETTLED nested Lead on M1:
+    // - Running: stays tucked under the quiet Lead and owned outside `lane-m1-other` (agrees with M2).
+    // - Asking: pulls up from the quiet Lead as a top-level asking row in `lane-m1-other` (reaching `desk`
+    //   and unfolding `lane-m1-other`, without falsely unfolding `outer`'s busy Workstream Group).
+    const m1SettledUnderOuterGroup = makeSession({
+      ...m1ActiveNestedLead,
+      settledAt: "2026-12-25T11:58:00.000Z",
+    });
+    const w64SettledM1Run = evaluateTwoMachines(
+      [m1OuterGroupedBusy, m1SettledUnderOuterGroup, m1SameMachineLeadCliRunning, m1OtherLaneDone],
+      [m2UngroupedDone],
+    );
+    expect(w64SettledM1Run.groupFocus.foldsByGroupKey.get(workGroupKey(outerGroup))).toBe(true);
+    expect(w64SettledM1Run.m1Area.desk.has("m1-other-done")).toBe(true);
+    expect(w64SettledM1Run.m1Area.desk.has("s1-nested-lead-cli")).toBe(false);
+    const w64SettledM1Ask = evaluateTwoMachines(
+      [m1OuterGroupedBusy, m1SettledUnderOuterGroup, m1SameMachineLeadCliAsking, m1OtherLaneBusy, m1OtherLaneDone],
+      [m2UngroupedDone],
+    );
+    expect(w64SettledM1Ask.groupFocus.foldsByGroupKey.get(workGroupKey(outerGroup))).toBe(true);
+    expect(w64SettledM1Ask.m1Area.desk.has("s1-nested-lead-cli")).toBe(true);
+    expect(w64SettledM1Ask.m1Area.desk.has("m1-other-done")).toBe(true);
   });
 
   it("honors optimistic Lead demotion via isLead in collectOwnedOutsideLaneIds", () => {

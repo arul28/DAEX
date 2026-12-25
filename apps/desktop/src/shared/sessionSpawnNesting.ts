@@ -222,9 +222,13 @@ function immediateSubagentParentId<T extends SpawnNestingSession>(
   return parent.id;
 }
 
+const EMPTY_NESTED_ROOT_MAP: ReadonlyMap<string, string> = new Map();
+
 /**
  * Walk through parents that themselves nest until a session that stays
- * top-level. Cycles refuse to nest rather than loop.
+ * top-level or an ancestor matched by `shouldStopAt` (e.g. a DAEX Lead that
+ * owns its own subtree even when quiet/nested). Cycles refuse to nest rather
+ * than loop.
  *
  * Quiet-parent pull-up is applied to the immediate edge first, so a working
  * child of a pulled-up (now top-level) subagent nests under that subagent
@@ -233,11 +237,13 @@ function immediateSubagentParentId<T extends SpawnNestingSession>(
 function flattenToRootParentId(
   sessionId: string,
   nestUnderImmediate: ReadonlyMap<string, string>,
+  shouldStopAt?: (parentId: string) => boolean,
 ): string | null {
   let parentId = nestUnderImmediate.get(sessionId) ?? null;
   if (!parentId) return null;
   const seen = new Set<string>([sessionId]);
   while (parentId && nestUnderImmediate.has(parentId)) {
+    if (shouldStopAt?.(parentId)) break;
     if (seen.has(parentId)) return null;
     seen.add(parentId);
     parentId = nestUnderImmediate.get(parentId) ?? null;
@@ -283,8 +289,22 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
       : (localById.has(id) || Boolean(parentSessions?.has(id)))
   );
 
+  const isActiveEffectiveLead = (session: T): boolean => (
+    isLead(session)
+    && !session.archivedAt
+    && !isHiddenFromWork(session)
+    && !isQuietParent(session, nowMs)
+  );
+  const isEffectiveLeadId = (id: string): boolean => {
+    const candidate = lookupParent(id);
+    return Boolean(candidate && isLead(candidate));
+  };
+
   const nestUnderImmediate = new Map<string, string>();
   for (const session of sessions) {
+    // Active Leads render on the top Leads shelf and own their own subtree, so
+    // they must not tuck under their spawner.
+    if (isActiveEffectiveLead(session)) continue;
     const parentId = immediateSubagentParentId(session, localById, parentSessions, isLead);
     if (!parentId) continue;
     const parent = lookupParent(parentId);
@@ -310,6 +330,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
       if (!parentId || seen.has(parentId)) break;
       seen.add(parentId);
       depth += 1;
+      if (isEffectiveLeadId(parentId)) break;
       current = parentId;
     }
     depthById.set(sessionId, depth);
@@ -317,7 +338,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   };
   const candidateIds = [...nestUnderImmediate.keys()].sort((a, b) => depthOf(a) - depthOf(b));
   for (const sessionId of candidateIds) {
-    const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate);
+    const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate, isEffectiveLeadId);
     if (!rootParentId) continue;
     const rootParent = lookupParent(rootParentId);
     const child = localById.get(sessionId);
@@ -331,7 +352,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   const nestedChildToRootParentId = new Map<string, string>();
 
   for (const session of sessions) {
-    const rootParentId = flattenToRootParentId(session.id, nestUnderImmediate);
+    const rootParentId = flattenToRootParentId(session.id, nestUnderImmediate, isEffectiveLeadId);
     if (!rootParentId) continue;
     if (!isParentVisible(rootParentId)) continue;
     nestedChildIds.add(session.id);
@@ -366,21 +387,27 @@ export function groupAttachedShellsByParentId<T extends SpawnNestingSession>(
   visibleParentIds?: ReadonlySet<string>,
   nowMs?: number,
   parentSessions?: ReadonlyMap<string, T>,
+  isLead: (session: T) => boolean = isLeadSession,
 ): Map<string, T[]> {
   const map = new Map<string, T[]>();
   if (sessions.length === 0) return map;
-  const localById = (nowMs !== undefined || !visibleParentIds)
-    ? new Map<string, T>(sessions.map((session) => [session.id, session] as const))
-    : null;
+  const localById = new Map<string, T>(sessions.map((session) => [session.id, session] as const));
   const isParentVisible = (id: string): boolean => (
     visibleParentIds
       ? visibleParentIds.has(id)
-      : Boolean(localById?.has(id) || parentSessions?.has(id))
+      : Boolean(localById.has(id) || parentSessions?.has(id))
   );
   for (const session of sessions) {
-    const parentId = attachedShellNestParentId(session, nestedChildToRootParentId);
-    if (!parentId || !isParentVisible(parentId)) continue;
-    if (localById && nowMs !== undefined) {
+    const directParentId = attachedShellNestParentId(session, EMPTY_NESTED_ROOT_MAP);
+    if (!directParentId) continue;
+    const directParent = localById.get(directParentId) ?? parentSessions?.get(directParentId);
+    // Keep attached shells bound to an effective Lead (even if quiet/nested)
+    // instead of hopping past the Lead to its outer spawner.
+    const parentId = directParent && isLead(directParent)
+      ? directParentId
+      : (nestedChildToRootParentId.get(directParentId) ?? directParentId);
+    if (!isParentVisible(parentId)) continue;
+    if (nowMs !== undefined) {
       const parent = localById.get(parentId) ?? parentSessions?.get(parentId);
       if (parent && isQuietParent(parent, nowMs) && spawnNestingPhase(session, nowMs) === "needs_you") continue;
     }
@@ -413,6 +440,7 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
     options?.visibleParentIds,
     nowMs,
     options?.parentSessions,
+    options?.isLead,
   );
   // Attached shells and filed subagents are listed in their chat's actions
   // pane, so here they only leave the top-level rows.
