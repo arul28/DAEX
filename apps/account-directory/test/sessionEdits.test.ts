@@ -260,7 +260,20 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await peer()).toMatchObject({ workGroup: null });
 
     // A name and a group from two devices both stay. An older computer did only the name: the group waits for its update.
-    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } });
+    // The name lands after the group's request read the words that wait, and before it wrote them.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "Older name" } });
+    const { DB } = box.env;
+    const prepare = DB.prepare.bind(DB);
+    DB.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      if (!sql.includes("select user_id, session_id, title_sealed from cloud_session_edits")) return statement;
+      DB.prepare = prepare;
+      return { bind: (...values: unknown[]) => ({ all: async () => {
+        const read = await statement.bind(...values).all();
+        await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name" } });
+        return read;
+      } }) } as unknown as D1PreparedStatement;
+    };
     await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: other } });
     expect(await box.pending()).toMatchObject([{ title: "New name", workGroup: other }]);
     await answer();
