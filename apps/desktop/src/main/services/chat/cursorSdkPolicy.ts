@@ -853,6 +853,11 @@ function realPathWithNearestExistingAncestor(filePath: string): string {
   return remainder ? path.resolve(realExisting, remainder) : realExisting;
 }
 
+/** Where the last name of a path is. For a link that is the link, not what it points to: a delete or a move changes the link. */
+function realPlaceOfName(filePath: string): string {
+  return path.join(realPathWithNearestExistingAncestor(path.dirname(filePath)), path.basename(filePath));
+}
+
 function isWithinPath(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
@@ -1016,8 +1021,12 @@ function pathGuardReason(args: {
     }
     const resolved = resolveCandidatePath(candidate, cwd, args.userHomeDir);
     const realResolved = realPathWithNearestExistingAncestor(resolved);
+    const placeOfName = realPlaceOfName(resolved);
+    // The lane's own folder can be a link.
+    const changesOutside = args.risk !== "read" && !isWithinPath(laneRootReal, placeOfName)
+      && pathComparisonKey(placeOfName) !== pathComparisonKey(realPlaceOfName(laneRoot));
     // By the real paths only: one folder can have two names (macOS `/var` is `/private/var`).
-    if (!isWithinPath(laneRootReal, realResolved)) {
+    if (changesOutside || !isWithinPath(laneRootReal, realResolved)) {
       if (isAllowedCursorSupportRead({
         candidatePath: resolved,
         laneRoot,
@@ -1036,15 +1045,17 @@ function pathGuardReason(args: {
       }
       return `Path is outside the active lane: ${candidate}`;
     }
-    const normalizedRel = path.relative(laneRootReal, realResolved).split(path.sep).join("/");
-    const isSecretReal = secretsRootsReal.some((secretsRootReal) => isWithinPath(secretsRootReal, realResolved));
-    const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
-    if (
-      relUnderDataFolder === ".daex/secrets"
-      || relUnderDataFolder.startsWith(".daex/secrets/")
-      || isSecretReal
-    ) {
-      return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+    for (const place of [realResolved, placeOfName]) {
+      const normalizedRel = path.relative(laneRootReal, place).split(path.sep).join("/");
+      const isSecretReal = secretsRootsReal.some((secretsRootReal) => isWithinPath(secretsRootReal, place));
+      const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
+      if (
+        relUnderDataFolder === ".daex/secrets"
+        || relUnderDataFolder.startsWith(".daex/secrets/")
+        || isSecretReal
+      ) {
+        return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+      }
     }
   }
   return null;

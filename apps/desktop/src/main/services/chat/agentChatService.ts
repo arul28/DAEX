@@ -639,6 +639,7 @@ import {
   permissionFieldsForLevel,
   permissionLevelLabel,
   sessionGrantLevel,
+  SESSION_PERMISSION_FIELDS,
   sessionPermissionLevel,
   type PermissionLevel,
   type SessionPermissionFields,
@@ -80475,6 +80476,10 @@ export function createAgentChatService(args: {
       descriptor: resolveSessionModelDescriptor(managed.session),
     });
     const launchModelParams = await resolveCursorSdkLocalModelParams(managed, launchModelSdkId);
+    // Both wait for Cursor's list. A switch that came in that time stays: open on its model.
+    if (managed.session.provider === "cursor" && resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) {
+      return ensureCursorSdkRuntime(managed);
+    }
     const poolKey = cursorSdkPoolKeyFor(managed, policy, launchModelSdkId, launchModelParams);
     const shouldSyncSessionModel = managed.session.model !== launchModelSdkId || !managed.session.modelId;
     if (shouldSyncSessionModel) {
@@ -105893,8 +105898,18 @@ export function createAgentChatService(args: {
   };
 
   let sessionUpdates = 0;
-  /** The number of the newest update that changed a chat's model, and of the newest one that set its access. */
-  const newestUpdateOf = new WeakMap<ManagedChatSession, { model: number; access: number }>();
+  type UpdateField = keyof AgentChatUpdateSessionArgs;
+  /** The number of the newest update that changed a chat's model, set its access (and to what), and set each other field. */
+  const newestUpdateOf = new WeakMap<ManagedChatSession, { model: number; access: { update: number; to: string }; fields: Map<UpdateField, number> }>();
+  /** The access that an update sets, as text to compare. */
+  const accessSetBy = (update: AgentChatUpdateSessionArgs): string => JSON.stringify(SESSION_PERMISSION_FIELDS.map((field) => [field, update[field]]));
+  const NOT_PLAIN_FIELDS: ReadonlySet<UpdateField> = new Set<UpdateField>(["sessionId", "runtimeActor", "modelId", "presetId", ...SESSION_PERMISSION_FIELDS]);
+  /** The other fields that an update sets. A title also says who named the chat, and Fast has an old name. */
+  const plainFieldsSetBy = (update: AgentChatUpdateSessionArgs): UpdateField[] => [
+    ...(Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && !NOT_PLAIN_FIELDS.has(field)),
+    ...(update.title !== undefined ? ["manuallyNamed" as const] : []),
+    ...((update.fastMode ?? update.codexFastMode) !== undefined ? ["fastMode" as const, "codexFastMode" as const] : []),
+  ];
 
   /**
    * The one session update. `policy` says how it treats the fallback chain:
@@ -105902,42 +105917,46 @@ export function createAgentChatService(args: {
    * releases a usage-limit hold; the chain's own move keeps it, lands on the
    * step's account, and is refused once the chain it moves for is gone.
    */
-  const applySessionUpdate = async ({
-    sessionId,
-    title,
-    tag,
-    manuallyNamed,
-    modelId,
-    presetId: requestedPresetIdArg,
-    reasoningEffort,
-    fastMode: requestedFastModeArg,
-    fastTier: requestedFastTier,
-    cursorCloudServiceTier: requestedCursorCloudServiceTier,
-    codexDaybreak: requestedCodexDaybreak,
-    codexFastMode: requestedLegacyFastModeArg,
-    interactionMode,
-    claudePermissionMode,
-    codexApprovalPolicy,
-    codexSandbox,
-    codexConfigSource,
-    opencodePermissionMode,
-    droidPermissionMode,
-    copilotPermissionMode,
-    copilotContextTier,
-    copilotAutoTier,
-    musePermissionMode: requestedMusePermissionModeArg,
-    cursorModeId,
-    cursorConfigValues: requestedCursorConfigValuesArg,
-    acpPermissionMode: requestedAcpPermissionMode,
-    devinPermissionMode: requestedDevinPermissionModeArg,
-    permissionMode,
-    spawnKind: requestedSpawnKind,
-    subagentTakeoverPromptShown,
-    autoContinueAtUsageLimit: requestedAutoContinueAtUsageLimit,
-    mcpServers: requestedMcpServers,
-    attachmentRoots: requestedAttachmentRoots,
-    runtimeActor,
-  }: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy & { clearCredential?: boolean }): Promise<AgentChatUpdateSessionResult> => {
+  const applySessionUpdate = async (
+    update: AgentChatUpdateSessionArgs,
+    policy: SessionUpdatePolicy & { clearCredential?: boolean },
+  ): Promise<AgentChatUpdateSessionResult> => {
+    const {
+      sessionId,
+      title,
+      tag,
+      manuallyNamed,
+      modelId,
+      presetId: requestedPresetIdArg,
+      reasoningEffort,
+      fastMode: requestedFastModeArg,
+      fastTier: requestedFastTier,
+      cursorCloudServiceTier: requestedCursorCloudServiceTier,
+      codexDaybreak: requestedCodexDaybreak,
+      codexFastMode: requestedLegacyFastModeArg,
+      interactionMode,
+      claudePermissionMode,
+      codexApprovalPolicy,
+      codexSandbox,
+      codexConfigSource,
+      opencodePermissionMode,
+      droidPermissionMode,
+      copilotPermissionMode,
+      copilotContextTier,
+      copilotAutoTier,
+      musePermissionMode: requestedMusePermissionModeArg,
+      cursorModeId,
+      cursorConfigValues: requestedCursorConfigValuesArg,
+      acpPermissionMode: requestedAcpPermissionMode,
+      devinPermissionMode: requestedDevinPermissionModeArg,
+      permissionMode,
+      spawnKind: requestedSpawnKind,
+      subagentTakeoverPromptShown,
+      autoContinueAtUsageLimit: requestedAutoContinueAtUsageLimit,
+      mcpServers: requestedMcpServers,
+      attachmentRoots: requestedAttachmentRoots,
+      runtimeActor,
+    } = update;
     // Cursor's Fast toggle sent as a model option by an older client becomes
     // the chat's Fast tier; an option record left empty by the fold clears.
     const foldedCursorFast = foldLegacyCursorFastConfigValue(
@@ -105950,7 +105969,7 @@ export function createAgentChatService(args: {
       : requestedCursorConfigValuesArg;
     const managed = ensureManagedSession(sessionId);
     const updateNumber = ++sessionUpdates;
-    const newest = newestUpdateOf.get(managed) ?? { model: 0, access: 0 };
+    const newest = newestUpdateOf.get(managed) ?? { model: 0, access: { update: 0, to: "" }, fields: new Map() };
     newestUpdateOf.set(managed, newest);
     const assertExpectedFallbackChain = (): void => {
       if (policy.expectedChain !== undefined && managed.session.fallbackChain !== policy.expectedChain) {
@@ -106071,41 +106090,58 @@ export function createAgentChatService(args: {
       nextProvider: AgentChatProvider;
       nextModel: string;
       presetId?: string;
+      /** A preset's model as its launch names it, when the chat moves onto that preset. */
+      launchModel?: string;
     } | null = null;
-    if (requestedPreset) {
-      const descriptor = getModelById(requestedPreset.model) ?? resolveModelAlias(requestedPreset.model) ?? null;
-      requestedModel = {
-        descriptor: descriptor && resolveProviderGroupForModel(descriptor) === requestedPreset.harness ? descriptor : null,
-        nextProvider: requestedPreset.harness,
-        nextModel: requestedPreset.model,
-        presetId: requestedPresetId,
-      };
-    } else if (modelId !== undefined) {
+    if (requestedPreset || modelId !== undefined) {
       const turnBefore = lastTurnStartedAtBySession.get(sessionId);
       const busyBefore = runtimeMidTurn(managed);
       const refuseIfChatEnded = chatEndCheck(managed, "The chat was closed before its model changed.");
-      requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
-        credentialId: policy.clearCredential === true ? null : policy.credentialId,
-        leavesPreset: requestedPresetIdArg === null,
-      });
-      // The check can wait for a provider's list, and all of these can happen in that time.
+      if (requestedPreset) {
+        const { harness: nextProvider, model: nextModel } = requestedPreset;
+        const descriptor = getModelById(nextModel) ?? resolveModelAlias(nextModel) ?? null;
+        requestedModel = {
+          descriptor: descriptor && resolveProviderGroupForModel(descriptor) === nextProvider ? descriptor : null,
+          nextProvider,
+          nextModel,
+          presetId: requestedPresetId,
+          launchModel: requestedPresetId === managed.session.presetId?.trim()
+            ? nextModel
+            : await resolvePresetLaunchModel(nextProvider, requestedPresetId, nextModel),
+        };
+      } else {
+        requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
+          credentialId: policy.clearCredential === true ? null : policy.credentialId,
+          leavesPreset: requestedPresetIdArg === null,
+        });
+      }
+      // Both can wait for a list of models, and all of these can happen in that time.
       refuseIfChatEnded();
       assertExpectedFallbackChain();
       assertPermissionCeiling();
       assertNoCompetingChange();
-      const modelMovedOn = newest.model > updateNumber && managed.session.modelId !== requestedModel.descriptor?.id;
-      if (modelMovedOn || (touchesPermissions && newest.access > updateNumber)) {
+      const samePreset = requestedPresetIdArg === undefined || (managed.session.presetId ?? "") === requestedPresetId;
+      const sameModelNow = samePreset && (requestedPreset !== null || managed.session.modelId === requestedModel.descriptor?.id);
+      const accessMovedOn = touchesPermissions && newest.access.update > updateNumber && newest.access.to !== accessSetBy(update);
+      if ((newest.model > updateNumber && !sameModelNow) || accessMovedOn) {
         if (policy.expectedChain !== undefined) throw new FallbackChainMoveSupersededError();
         throw new AdeExpectedError(`This chat's settings changed while ${BRAND.NAME} checked the model. Pick the model again if you still want it.`, "user");
       }
       // The switch would stop a turn or a compaction that started. Between two Cursor models the turn goes on, and
       // the fallback chain still moves, as it does with no wait.
-      const stopsWork = isAcpChatProvider(requestedModel.nextProvider)
-        || (requestedModel.nextProvider === "cursor" && managed.session.provider !== "cursor");
+      const stopsWork = requestedModel.nextProvider === "cursor"
+        ? managed.session.provider !== "cursor"
+        : requestedPreset !== null || isAcpChatProvider(requestedModel.nextProvider);
       const turnStarted = (managed.session.status === "active" && lastTurnStartedAtBySession.get(sessionId) !== turnBefore)
         || (!busyBefore && runtimeMidTurn(managed));
       if (turnStarted && stopsWork && policy.expectedChain === undefined) {
         throw turnInFlightError(`This chat started to work while ${BRAND.NAME} checked the model. Change the model when it is done.`);
+      }
+      // A title, an effort or another field that a newer update set stays: only the rest of this update still counts.
+      const replaced = (Object.keys(update) as UpdateField[])
+        .filter((field) => update[field] !== undefined && (newest.fields.get(field) ?? 0) > updateNumber);
+      if (replaced.length) {
+        return applySessionUpdate({ ...update, ...Object.fromEntries(replaced.map((field) => [field, undefined])) }, policy);
       }
     }
     // Read after that wait: another update can have changed these.
@@ -106197,7 +106233,8 @@ export function createAgentChatService(args: {
     // The chain's own move commits nothing once a newer save or a model
     // change overtook it (the checks above can wait on the Cursor SDK).
     assertExpectedFallbackChain();
-    if (touchesPermissions) newest.access = updateNumber;
+    if (touchesPermissions) newest.access = { update: updateNumber, to: accessSetBy(update) };
+    for (const field of plainFieldsSetBy(update)) newest.fields.set(field, updateNumber);
 
     // Use the same route decision for the consent check and the eventual
     // runtime teardown. A saved key or preset can stay on the current route.
@@ -106367,9 +106404,7 @@ export function createAgentChatService(args: {
         sessionLaunchPlanCache.delete(managed.session.id);
         launchPlanBlockBySession.delete(managed.session.id);
       }
-      const launchModel = joinsPreset && nextPresetId
-        ? await resolvePresetLaunchModel(nextProvider, nextPresetId, nextModel)
-        : nextModel;
+      const launchModel = requestedModel.launchModel ?? nextModel;
       if (providerChanged) {
         // What the Codex server last *reported* describes this session's Codex
         // thread, so leaving it behind a move to another provider draws a badge

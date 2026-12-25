@@ -156,11 +156,13 @@ function namesMcpTool(word: string): boolean {
 
 /**
  * Whether a title names an MCP tool, in any word: "get_issue (github MCP Server)", "Call mcp__github__get_issue".
- * A path is judged by its first folder. A file that the call says it reads can have such a name, and so can the
- * text of a search, which is in quotes.
+ * A path is judged by its first folder. A file that the call says it reads can have such a name, and so can text
+ * in quotes: what a search looks for, and the prompt of a web read whose tool has a name of its own (Qwen).
  */
-function titleNamesMcpTool(toolCall: ToolCall, title: string): boolean {
-  const said = toolCall.kind === "search" ? title.replace(/(^|[\s(:])(['"`]).*?\2(?=$|[\s),:])/g, "$1") : title;
+function titleNamesMcpTool(toolCall: ToolCall, title: string, hasName: boolean): boolean {
+  const quoted = toolCall.kind === "search" ? /(^|[\s(:])(['"`]).*?\2(?=$|[\s),:])/gs
+    : toolCall.kind === "fetch" && hasName ? /(^|[\s(:])(['"`]).*\2(?=$|[\s),:])/gs : null;
+  const said = quoted ? title.replace(quoted, "$1") : title;
   if (/\bmcp server\)|^(?:\w+\s+)?mcp\s+tool\b/i.test(said)) return true;
   const isFile = (word: string): boolean => /\.\w+$/.test(word)
     && (toolCall.locations ?? []).some((location) => typeof location?.path === "string" && location.path.endsWith(word));
@@ -182,7 +184,7 @@ export function acpOwnToolReads(provider: string, toolCall: ToolCall): boolean {
   const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
   if (names.some((name) => typeof name !== "string" || name.includes(":") || saysMcp(name) || namesMcpTool(name))) return false;
   if (!names.length && (!title || saysMcp(title.split(/\s/, 1)[0]!))) return false;
-  if (titleNamesMcpTool(toolCall, title)) return false;
+  if (titleNamesMcpTool(toolCall, title, names.length > 0)) return false;
   return !Object.keys(record(toolCall.rawInput) ?? {}).some((key) => COMMAND_LIKE_KEYS.has(foldedKey(key)) || MCP_WRAPPER_KEYS.has(foldedKey(key)));
 }
 

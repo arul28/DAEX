@@ -401,7 +401,25 @@ describe("Cursor SDK policy", () => {
           answer("read", ".daex/secrets/key"), answer("read", path.join(cwd, ".DAEX", "secrets", "key")),
           answer("read", path.join(root, "outside", "a.ts")), answer("read", "../outside/a.ts"),
         ]).toEqual(["deny", "deny", "deny", "deny"]);
+        // The lane's own folder can be a link, and its files stay in it.
+        expect([answer("write", path.join(cwd, "src", "a.ts")), answer("delete", laneRoot)]).toEqual(["ask", "ask"]);
       }
+    });
+  });
+
+  it("lets a call read through a link outside the lane, and never change that link", () => {
+    withTempRoot("ade-cursor-policy-", (root) => {
+      const laneRoot = path.join(root, "lane");
+      fs.mkdirSync(path.join(laneRoot, "src"), { recursive: true });
+      fs.mkdirSync(path.join(laneRoot, ".daex", "secrets"), { recursive: true });
+      const [outside, secret] = [path.join(root, "outside"), path.join(laneRoot, ".daex", "secrets", "link")];
+      for (const link of [outside, secret]) fs.symlinkSync(path.join(laneRoot, "src"), link, "junction");
+      const answer = (tool: string, input: Record<string, unknown>) => decide("agent", tool, input, { laneRoot }).decision;
+      expect(answer("read", { path: path.join(outside, "a.ts") })).toBe("allow");
+      expect([
+        answer("delete", { path: outside }), answer("shell", { command: `rm ${outside}` }), answer("shell", { command: `mv src ${outside}` }),
+        answer("read", { path: secret }), answer("delete", { path: secret }),
+      ]).toEqual(["deny", "deny", "deny", "deny", "deny"]);
     });
   });
 
