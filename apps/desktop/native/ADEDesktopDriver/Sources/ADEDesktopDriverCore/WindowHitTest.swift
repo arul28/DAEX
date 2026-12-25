@@ -80,23 +80,6 @@ public enum WindowHitTest {
         }
     }
 
-    /// Whether `pid` has a window on the user's own screen: off every ADE
-    /// lane display (`laneDisplays`, this lane's and the others'). With `pid`
-    /// frontmost, that is the app the user is working in. A panel or alert
-    /// counts as much as a document window: one the app opened on the user's
-    /// screen takes the user's keys just the same. From the menu band up, only
-    /// the app's `keyWindow` counts: a status icon has no keys, but the panel
-    /// that it opens can.
-    public static func hasWindowOnUserScreen(
-        _ rows: [WindowServerRow], pid: pid_t, keyWindow: UInt32?, laneDisplays: [CGRect]
-    ) -> Bool {
-        rows.contains { row in
-            row.pid == pid
-                && (row.layer >= 0 && row.layer < WindowLayerPolicy.menuBand || row.windowId == keyWindow)
-                && !laneDisplays.contains { $0.intersects(row.frame) }
-        }
-    }
-
     /// Where keys go: the frontmost window of the lane, or nil for none.
     public static func frontmostPid(in candidates: [WindowHitCandidate]) -> pid_t? {
         candidates.first(where: { !$0.minimized })?.pid

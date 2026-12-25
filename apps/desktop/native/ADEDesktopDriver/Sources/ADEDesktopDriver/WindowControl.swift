@@ -205,17 +205,23 @@ final class WindowControl {
     /// the observation walk, so a stall one of them sees is skipped by the
     /// other instead of paid for again. See `AXWalkBudget.swift`.
     let stalls: AXStallRegistry
+    /// The window server's entries for a set of options, front to back.
+    let windowInfo: (CGWindowListOption) -> [[String: Any]]
 
     init(
         ownership: OwnershipRegistry,
         log: @escaping (String) -> Void,
         emit: @escaping (DriverEvent) -> Void,
-        stalls: AXStallRegistry = AXStallRegistry()
+        stalls: AXStallRegistry = AXStallRegistry(),
+        windowInfo: @escaping (CGWindowListOption) -> [[String: Any]] = {
+            CGWindowListCopyWindowInfo($0, kCGNullWindowID) as? [[String: Any]] ?? []
+        }
     ) {
         self.ownership = ownership
         self.log = log
         self.emit = emit
         self.stalls = stalls
+        self.windowInfo = windowInfo
     }
 
     // -----------------------------------------------------------------------
@@ -329,10 +335,7 @@ final class WindowControl {
         pid: pid_t? = nil,
         windowIds: Set<CGWindowID>? = nil
     ) -> [DesktopWindow] {
-        let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
-        guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
+        let raw = windowInfo([.optionAll, .excludeDesktopElements])
         let scope = WindowListScope(laneId: laneId, pid: pid, windowIds: windowIds)
         lock.lock()
         let laneDisplay = laneId.flatMap { displayIds[$0] }
@@ -345,13 +348,23 @@ final class WindowControl {
         // One AX read per app, at most, and only for apps that have an entry the
         // window server says is not on screen. See `axWindowMinimizedState`.
         var axStateByPid: [pid_t: [CGWindowID: Bool]?] = [:]
-        // Sheets per app, read only when a panel-layer entry is not one of the
-        // app's windows and sits where a sheet would: that is rare.
+        // Sheets per app, read only when an entry sits where a sheet would:
+        // that is rare.
         var sheetParentsByPid: [pid_t: [CGWindowID: CGWindowID]] = [:]
-        // Each app's entries below the menu band, built on the first panel
-        // entry that might be a sheet: its window set (the sheet map's cache
-        // key) and the frames a sheet could hang from.
-        var appEntries: [pid_t: [(id: CGWindowID, frame: CGRect, onScreen: Bool)]]?
+        // Each app's entries below the menu band, built on the first entry
+        // that might be a sheet: its window set (the sheet map's cache key) and
+        // the frames a sheet could hang from.
+        lazy var appEntries = Self.entriesByPid(raw)
+        /// The window that an on-screen entry hangs from as a sheet.
+        func sheetParent(of windowId: CGWindowID, frame: CGRect, pid: pid_t) -> CGWindowID? {
+            let entries = appEntries[pid] ?? []
+            let others = entries.filter { $0.id != windowId && $0.onScreen }.map(\.frame)
+            guard WindowLayerPolicy.couldBeSheet(frame: frame, otherWindowFrames: others) else { return nil }
+            if sheetParentsByPid[pid] == nil {
+                sheetParentsByPid[pid] = sheetParents(pid: pid, windowIds: Set(entries.map(\.id)), candidate: windowId)
+            }
+            return sheetParentsByPid[pid]?[windowId]
+        }
         // One icon per app per reply: the renderer joins it across the app's
         // other rows, so forty windows of eight apps cost eight PNGs.
         var iconSentFor: Set<String> = []
@@ -442,27 +455,11 @@ final class WindowControl {
                     axStateByPid[ownerPid] = state
                 }
                 let isAXWindow = state?[windowId] != nil
-                var sheetParent: CGWindowID?
-                if !isAXWindow, state != nil {
-                    if appEntries == nil { appEntries = Self.entriesByPid(raw) }
-                    let entries = appEntries?[ownerPid] ?? []
-                    let others = entries.filter { $0.id != windowId && $0.onScreen }.map(\.frame)
-                    if WindowLayerPolicy.couldBeSheet(frame: frame, otherWindowFrames: others) {
-                        if sheetParentsByPid[ownerPid] == nil {
-                            sheetParentsByPid[ownerPid] = sheetParents(
-                                pid: ownerPid,
-                                windowIds: Set(entries.map(\.id)),
-                                candidate: windowId
-                            )
-                        }
-                        sheetParent = sheetParentsByPid[ownerPid]?[windowId]
-                    }
-                }
                 switch WindowLayerPolicy.panelAdmission(
                     layer: layer,
                     axKnown: state != nil,
                     isAXWindow: isAXWindow,
-                    sheetParent: sheetParent,
+                    sheetParent: isAXWindow || state == nil ? nil : sheetParent(of: windowId, frame: frame, pid: ownerPid),
                     ownerIsLaneApp: lanePids.contains(ownerPid),
                     isPanelSized: WindowLayerPolicy.isPanelSized(frame)
                 ) {
@@ -470,7 +467,16 @@ final class WindowControl {
                 case .sheet(let parent): sheetOf = parent
                 case .none: continue
                 }
+            } else if onScreen, ownedBy == nil, !scope.isUnscoped,
+                      lanePids.contains(ownerPid)
+                        || appEntries[ownerPid]?.contains(where: { ownership.owner(ofWindow: Int($0.id)) != nil }) == true {
+                // A sheet has the layer of its window: 0 on an ordinary one.
+                sheetOf = sheetParent(of: windowId, frame: frame, pid: ownerPid)
             }
+            // Lanes on a DAEX Cloud Mac share the primary display, and no lane
+            // holds a sheet itself: it is of the lane that holds its window.
+            if let laneId, let sheetOf,
+               let holder = ownership.owner(ofWindow: Int(sheetOf)), holder != laneId { continue }
             /*
               Off screen is three different facts, and reporting them as one is
               what put an app in the claim picker twice.
@@ -686,10 +692,12 @@ final class WindowControl {
     private func axSheetParents(pid: pid_t) -> [CGWindowID: CGWindowID]? {
         guard AXWindowBridge.isAvailable, let elements = axWindowElements(pid: pid) else { return nil }
         var parents: [CGWindowID: CGWindowID] = [:]
-        for element in elements {
-            guard let parentId = AXWindowBridge.windowId(of: element) else { continue }
+        var queue = elements.compactMap { element in AXWindowBridge.windowId(of: element).map { (element, $0) } }
+        while let (element, parentId) = queue.popLast() {
             for sheet in Self.sheetChildren(of: element, pid: pid, control: self) {
                 if let sheetId = AXWindowBridge.windowId(of: sheet) { parents[sheetId] = parentId }
+                // "Replace?" on a Save sheet: both hang from the one window.
+                queue.append((sheet, parentId))
             }
         }
         return parents
@@ -760,6 +768,28 @@ final class WindowControl {
     /// own app through Accessibility, and only when it is off screen.
     func window(withId windowId: CGWindowID) -> DesktopWindow? {
         listWindows(windowIds: [windowId]).first
+    }
+
+    /// The macOS service that draws what is in an Open or Save panel, with its
+    /// own window, which is never on screen. The first element in a panel names it.
+    func panelService(behind windowId: CGWindowID) -> (pid: pid_t, windowId: CGWindowID)? {
+        guard let panel = window(withId: windowId), let element = axWindow(for: panel) else { return nil }
+        var children: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, 1, &children) == .success,
+              let content = (children as? [AXUIElement])?.first,
+              let id = AXWindowBridge.windowId(of: content), id != windowId,
+              let owner = windowInfo([.optionAll, .excludeDesktopElements])
+                  .first(where: { $0[kCGWindowNumber as String] as? UInt32 == id })?[kCGWindowOwnerPID as String] as? pid_t,
+              WindowLayerPolicy.isOpenSavePanelService(
+                  bundleId: NSRunningApplication(processIdentifier: owner)?.bundleIdentifier
+              ) else { return nil }
+        return (owner, id)
+    }
+
+    /// The lane that holds a window, or the window that a sheet hangs from.
+    func holder(ofWindow windowId: CGWindowID) -> String? {
+        ownership.owner(ofWindow: Int(windowId))
+            ?? window(withId: windowId)?.sheetOf.flatMap { ownership.owner(ofWindow: Int($0)) }
     }
 
     private static func activeDisplayBounds() -> [(id: CGDirectDisplayID, bounds: CGRect)] {

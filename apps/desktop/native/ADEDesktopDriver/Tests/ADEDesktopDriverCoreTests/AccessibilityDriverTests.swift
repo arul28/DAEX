@@ -178,6 +178,14 @@ final class AccessibilityDriverTests: XCTestCase {
         behind.field.focused = true
         NSApplication.shared.setAccessibilityFocusedWindow(WebKitWindow.Node())
         try behind.click(nil)
+        // That window becomes key with the address bar in it: the click did not
+        // prove that the field has the keyboard.
+        NSApplication.shared.setAccessibilityFocusedWindow(behind.window)
+        XCTAssertFalse(behind.driver.hasEditingFocus(pid: getpid()))
+        behind.page.focused = true
+        XCTAssertTrue(behind.driver.hasEditingFocus(pid: getpid()))
+        behind.page.focused = false
+        NSApplication.shared.setAccessibilityFocusedWindow(WebKitWindow.Node())
         assertKeyboardRefused { try behind.driver.type(behind.element, record: behind.record, text: "secret", clear: true) }
         XCTAssertEqual(behind.field.focusWrites, 0)
 
@@ -349,12 +357,20 @@ final class AccessibilityDriverTests: XCTestCase {
         NSApplication.shared.setAccessibilityFocusedWindow(below)
         native.record.actions = ["AXPress"]
         native.field.setAccessibilityEnabled(true)
+        native.onScreen = Set(windows.map { CGWindowID($0.windowNumber) })
         native.pointerWindow = CGWindowID(popover.windowNumber)
         assertLeftToThePointer(native)
         for other in [CGWindowID(below.windowNumber), nil] {
             native.pointerWindow = other
             assertKeyboardRefused { try native.click {} }
         }
+        // A file name in an Open panel names a window of the service behind the
+        // panel, which is never on screen, and each click on it was refused. The
+        // app finds only its panel at that point; the service finds the name.
+        native.onScreen = [CGWindowID(below.windowNumber)]
+        native.pointerWindow = CGWindowID(below.windowNumber)
+        native.service = 7
+        assertLeftToThePointer(native)
         XCTAssertEqual(native.field.presses, 0)
 
         // The window server looks through a window with no opacity.
@@ -581,12 +597,17 @@ private final class WebKitWindow {
         }
     }
 
-    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] _, _ in front })
+    lazy var driver = AccessibilityDriver(handles: HandleRegistry(), log: { _ in }, hitTest: { [unowned self] pid, _ in
+        pid == service ?? getpid() ? front : windowElement
+    })
     let window = Node(), page = Node(), field = Node()
     /// What a pointer click at the centre of the field hits.
     lazy var front = element
+    /// The process that draws the field, when that is not the app.
+    var service: pid_t?
     /// The window that the caller's pointer click goes to.
     var pointerWindow: CGWindowID? = 1
+    var onScreen: Set<CGWindowID> = []
     /// False while something else in the window keeps the keyboard.
     var pageTakesFocus = true
     let windowElement: AXUIElement, element: AXUIElement
@@ -627,7 +648,9 @@ private final class WebKitWindow {
     }
 
     func click(_ makeKeyWindow: (() -> Void)?) throws {
-        try driver.click(element, record: record, makeKeyWindow: makeKeyWindow) { [unowned self] _ in pointerWindow }
+        try driver.click(element, record: record, makeKeyWindow: makeKeyWindow) { [unowned self] _ in
+            pointerWindow.map { PointerHit(windowId: $0, onScreen: onScreen, service: service) }
+        }
     }
 
     /// Looks at the window as a lane does, and answers the role of the innermost focus.

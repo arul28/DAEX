@@ -52,23 +52,4 @@ final class WindowHitTestTests: XCTestCase {
         XCTAssertEqual(WindowHitTest.window(at: CGPoint(x: -2450, y: 500), in: candidates)?.windowId, 1)
         XCTAssertNil(WindowHitTest.window(at: CGPoint(x: -50, y: 300), in: candidates))
     }
-
-    /// "The app the user is working in" means an ordinary window on the user's
-    /// own screen. A window on this lane's or another lane's display does not
-    /// count, and neither does a menu-bar extra (not layer 0) without the keys.
-    func testOnlyAnOrdinaryWindowOffEveryLaneDisplayIsTheUsersScreen() {
-        let otherLane = CGRect(x: -5120, y: 0, width: 2560, height: 1440)
-        let lanes = [laneDisplay, otherLane]
-        let onThisLane = row(100, 1, CGRect(x: -2500, y: 30, width: 800, height: 600))
-        let onOtherLane = row(100, 2, CGRect(x: -5000, y: 30, width: 800, height: 600))
-        let menuBarExtra = row(100, 3, layer: 25, CGRect(x: 4000, y: 0, width: 30, height: 24))
-        let onUsersScreen = row(100, 4, CGRect(x: 200, y: 200, width: 800, height: 600))
-        func isUsers(_ rows: [WindowHitTest.WindowServerRow], pid: pid_t = 100, keyWindow: UInt32? = 1) -> Bool {
-            WindowHitTest.hasWindowOnUserScreen(rows, pid: pid, keyWindow: keyWindow, laneDisplays: lanes)
-        }
-        XCTAssertFalse(isUsers([onThisLane, onOtherLane, menuBarExtra]))
-        XCTAssertTrue(isUsers([onThisLane, menuBarExtra], keyWindow: 3), "the user types in the panel of a menu-bar app")
-        XCTAssertTrue(isUsers([onThisLane, onUsersScreen]))
-        XCTAssertFalse(isUsers([onUsersScreen], pid: 999))
-    }
 }

@@ -50,6 +50,8 @@ final class DriverRuntime: NSObject {
     private lazy var capture = CaptureEngine(log: log, emit: emit)
     lazy var realInput = RealInput(leases: leases, log: log)
     lazy var backgroundInput = BackgroundInput(log: log)
+    /// The process of the app in front.
+    lazy var frontmostPid: () -> pid_t? = { [backgroundInput] in backgroundInput.frontmostPid() }
     lazy var pointerFence = PointerFence(
         shouldRedirect: { [weak self] laneId in
             guard let self else { return false }

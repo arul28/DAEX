@@ -179,6 +179,15 @@ struct ObservationResult {
     let walkMs: Int
 }
 
+/// Where a pointer click at a point goes now.
+struct PointerHit {
+    let windowId: CGWindowID
+    /// Every window that can be seen at the same moment.
+    let onScreen: Set<CGWindowID>
+    /// The process that draws what is in the window, when that is not its app.
+    let service: pid_t?
+}
+
 /// One walk's attribute reads: a memory of whether any read timed out, and
 /// the walk's deadline.
 ///
@@ -858,16 +867,16 @@ final class AccessibilityDriver {
     /// action answers.
     /// `makeKeyWindow` is nil while the user works in that app: their window
     /// keeps the keyboard, so there is nothing to wait for. Only a click on a
-    /// text field reads it. `pointerWindow` answers which window the caller's
-    /// pointer click at a point goes to.
+    /// text field reads it. `pointerHit` answers where the caller's pointer
+    /// click at a point goes.
     func click(
         _ element: AXUIElement,
         record: ObservedElement,
         makeKeyWindow: @autoclosure () -> (() -> Void)? = nil,
-        pointerWindow: (CGPoint) -> CGWindowID?
+        pointerHit: (CGPoint) -> PointerHit?
     ) throws {
         if ObservedElement.typedRoles.contains(record.role) {
-            return try clickTextField(element, record: record, makeKeyWindow: makeKeyWindow(), pointerWindow: pointerWindow)
+            return try clickTextField(element, record: record, makeKeyWindow: makeKeyWindow(), pointerHit: pointerHit)
         }
         // `NSOpenPanel` / `NSSavePanel` sidebar items and file-list rows
         // (`AXRow`, `AXOutlineRow`, `AXCell`) select via `AXSelected = true`
@@ -902,7 +911,7 @@ final class AccessibilityDriver {
         _ element: AXUIElement,
         record: ObservedElement,
         makeKeyWindow: (() -> Void)?,
-        pointerWindow: (CGPoint) -> CGWindowID?
+        pointerHit: (CGPoint) -> PointerHit?
     ) throws {
         // A field that takes no focus, such as a disabled one, still answers a
         // focus, and in a page a press, with success.
@@ -923,13 +932,16 @@ final class AccessibilityDriver {
         if let page {
             before = takesFocus ? keyboardElement(pid: record.pid) : nil
             let isReady = takesFocus && takeKeyboard(element, in: page, pid: record.pid, makeKeyWindow: makeKeyWindow)
-            notePageField(element, pid: record.pid, isReady: isReady)
+            // In a window that is not key, the page took the focus and the
+            // address bar can still have the keyboard: that proves nothing.
+            let hasKeyboard = isReady && (makeKeyWindow != nil || isInKeyWindow(element, pid: record.pid))
+            notePageField(element, pid: record.pid, isReady: hasKeyboard)
             if isReady {
                 _ = press()
                 return
             }
         } else if takesFocus, clickOtherField(
-            element, record: record, makeKeyWindow: makeKeyWindow, pointerWindow: pointerWindow
+            element, record: record, makeKeyWindow: makeKeyWindow, pointerHit: pointerHit
         ) {
             return
         }
@@ -949,7 +961,7 @@ final class AccessibilityDriver {
             // of the page.
             let named = Self.focusedElement(pid: record.pid), after = keyboardElement(pid: record.pid)
             let hasStayed = after == page ? named == page : after != nil && after == before
-            if !hasStayed, named != nil || isReachable(element, record: record, pointerWindow: pointerWindow) { return }
+            if !hasStayed, named != nil || isReachable(element, record: record, pointerHit: pointerHit) { return }
         }
         // In a window that is not key, a pointer click only makes it key. A field
         // outside WebKit that takes a focus has tried this already.
@@ -961,7 +973,7 @@ final class AccessibilityDriver {
         }
         // `AXPress` answers with success here too, and the address bar keeps
         // the keyboard. The pointer can still take it.
-        let isReachable = isReachable(element, record: record, pointerWindow: pointerWindow)
+        let isReachable = isReachable(element, record: record, pointerHit: pointerHit)
         // When something covers a field that never takes the keyboard, or the
         // user works in its app, a WebKit page still hears a press. It hears none
         // on a disabled field, or on a box around a field.
@@ -976,17 +988,19 @@ final class AccessibilityDriver {
     /// element where its observation saw it. A focus, or the scroll here, moves
     /// the page, so the observation gets the new place.
     private func isReachable(
-        _ element: AXUIElement, record: ObservedElement, pointerWindow: (CGPoint) -> CGWindowID?
+        _ element: AXUIElement, record: ObservedElement, pointerHit: (CGPoint) -> PointerHit?
     ) -> Bool {
         func isInFront() -> Bool {
             guard let frame = WindowControl.frame(of: element) else { return false }
             let center = CGPoint(x: frame.midX, y: frame.midY)
-            guard let found = hitTest(record.pid, center), Self.isInside(found, element),
-                  let front = pointerWindow(center) else { return false }
+            // An app finds only the panel itself at a point in an Open panel.
+            guard let front = pointerHit(center), let found = hitTest(front.service ?? record.pid, center),
+                  Self.isInside(found, element) else { return false }
             // Accessibility looks through the windows of other apps, and through
             // some of the app's own, such as the one of Siri beside a text field.
             // Only the window that the pointer click goes to tells what covers.
-            guard front == Self.windowId(around: found) ?? record.windowId else { return false }
+            let drawnBy = Self.windowId(around: found, onScreen: front.onScreen) ?? record.windowId
+            guard front.windowId == drawnBy else { return false }
             lock.lock()
             for (id, records) in recordsByObservation where records.indices.contains(record.index)
                 && records[record.index].handle == record.handle {
@@ -1011,8 +1025,11 @@ final class AccessibilityDriver {
     /// The window server's window that draws an element. A native element in a
     /// popover knows it, but names the window below as its window and as its top
     /// level. An element of a WebKit page does not know it, but its top level does.
-    private static func windowId(around element: AXUIElement) -> CGWindowID? {
-        AXWindowBridge.windowId(of: element) ?? topLevel(of: element).flatMap(AXWindowBridge.windowId(of:))
+    /// One in an Open or Save panel names the hidden window of the service, but its
+    /// top level is the panel that the person sees.
+    private static func windowId(around element: AXUIElement, onScreen: Set<CGWindowID>) -> CGWindowID? {
+        if let own = AXWindowBridge.windowId(of: element), onScreen.contains(own) { return own }
+        return topLevel(of: element).flatMap(AXWindowBridge.windowId(of:))
     }
 
     /// The window or sheet an element is in. A field in the Open or Save panel
@@ -1278,7 +1295,7 @@ final class AccessibilityDriver {
         _ element: AXUIElement,
         record: ObservedElement,
         makeKeyWindow: (() -> Void)?,
-        pointerWindow: (CGPoint) -> CGWindowID?
+        pointerHit: (CGPoint) -> PointerHit?
     ) -> Bool {
         let pid = record.pid, page = Self.webPage(of: element)
         guard Self.settles(within: 0.5, { !isBelowDialog(element, pid: pid) }) else { return false }
@@ -1306,7 +1323,7 @@ final class AccessibilityDriver {
                 return false
             }
             let before = isInKeyWindow(element, pid: pid) ? Self.focusedElement(pid: pid) : nil
-            let wasInFront = before != nil && isReachable(element, record: record, pointerWindow: pointerWindow)
+            let wasInFront = before != nil && isReachable(element, record: record, pointerHit: pointerHit)
             let focus = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             guard AXCallResult.wasDelivered(rawError: focus.rawValue) else { return false }
             guard Self.settles(within: 0.25, holds) else {

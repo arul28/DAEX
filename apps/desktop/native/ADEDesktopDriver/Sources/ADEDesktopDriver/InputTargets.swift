@@ -35,18 +35,41 @@ extension DriverRuntime {
         )
     }
 
-    /// Whether a lane can move the keyboard of an app from its `key` window. In
-    /// an app that is in front, a person can be typing: in a window of their own, in
-    /// a menu bar panel, on the desktop, or in the window of another lane. Nobody
-    /// loses the keyboard when a window of this lane has it already.
+    /// Whether a lane can move the keyboard of an app from its `key` window: every
+    /// click, scroll, drag and text of a lane that needs no lease asks this. In an
+    /// app that is in front, a person can be typing: in a window of their own, in a
+    /// menu bar panel, on the desktop, or in the window of another lane. Nobody
+    /// loses the keyboard when a window of this lane has it already. An app that
+    /// names no key window can have it in any window, so each must be the lane's.
     func canMoveKeyboard(of pid: pid_t, from key: @autoclosure () -> CGWindowID?, laneId: String) -> Bool {
         guard isAppActive(pid) else { return true }
-        guard let key = key() else { return false }
-        return windows.listWindows(laneId: laneId).contains { $0.id == key }
+        let key = key()
+        let rows = onScreenRows(withDesktop: key == nil)
+        let ids = key.map { [$0] }
+            ?? rows.filter { $0.pid == pid && $0.layer < WindowLayerPolicy.menuBand }.map(\.windowId)
+        // Nobody sits at a DAEX Cloud Mac, whose main display is the lane's: only
+        // another lane can lose the keyboard there.
+        if windows.isPrimaryDisplayLane(laneId) {
+            return ids.allSatisfy { [nil, laneId].contains(windows.holder(ofWindow: $0)) }
+        }
+        let lane = laneWindows(laneId: laneId, rows: rows)
+        return ids.allSatisfy { id in lane.listed.contains(id) || lane.pointer.contains { $0.windowId == id } }
+    }
+
+    /// The windows of a lane: those it lists, and those a background click of it can
+    /// go to, front to back. A menu or a popover is only among the second.
+    func laneWindows(
+        laneId: String, rows: [WindowHitTest.WindowServerRow]
+    ) -> (listed: Set<CGWindowID>, pointer: [WindowHitCandidate]) {
+        let lane = windows.listWindows(laneId: laneId), listed = Set(lane.map(\.id))
+        guard let display = windows.placement(forLane: laneId)?.frame else { return (listed, []) }
+        return (listed, WindowHitTest.backgroundCandidates(
+            rows, laneWindowIds: listed, lanePids: Set(lane.map(\.pid)), display: display
+        ))
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {
-        if let front = backgroundInput.frontmostPid() {
+        if let front = frontmostPid() {
             return front == pid
         }
         return NSRunningApplication(processIdentifier: pid)?.isActive == true
@@ -63,23 +86,10 @@ extension DriverRuntime {
             }
     }
 
-    /// The frames of every ADE lane display on this Mac — this helper's and
-    /// any other ADE helper's, which all share one vendor id — plus `lane`.
-    /// A display in a mirror set is none: while a person controls this Mac from
-    /// a phone, `PhysicalScreenFit` shows their own desktop on one.
-    static func adeDisplayFrames(including lane: CGRect) -> [CGRect] {
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [lane] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [lane] }
-        return [lane] + ids.prefix(Int(count))
-            .filter { VirtualDisplayIdentity.isADEDisplay($0) && CGDisplayIsInMirrorSet($0) == 0 }
-            .map { CGDisplayBounds($0) }
-    }
-
     /// Every on-screen window-server entry that can be seen, front to back.
-    static func onScreenRows() -> [WindowHitTest.WindowServerRow] {
-        rows(of: CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
+    /// `withDesktop` adds the desktop and its icons, which are a window of Finder.
+    func onScreenRows(withDesktop: Bool = false) -> [WindowHitTest.WindowServerRow] {
+        Self.rows(of: windows.windowInfo(withDesktop ? .optionOnScreenOnly : [.optionOnScreenOnly, .excludeDesktopElements]))
     }
 
     /// An entry with no opacity covers nothing: the window server gives it no

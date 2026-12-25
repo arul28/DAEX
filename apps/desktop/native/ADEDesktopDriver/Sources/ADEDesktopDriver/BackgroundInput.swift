@@ -32,8 +32,8 @@
 /// Known limits: a hover (`mouseMoved`) is not delivered (AppKit routes moves
 /// by the real pointer), and Chromium reports no held button during a drag.
 /// Those stay on `RealInput` behind the lease. So does input to a window of
-/// the app the user is working in: the focus records would make that window
-/// key in the user's own app (`InputCommands` refuses it).
+/// the app in front while a person or another lane has its keyboard: the focus
+/// records would make that window key (`canMoveKeyboard` refuses it).
 
 import AppKit
 import CoreGraphics
@@ -45,6 +45,12 @@ final class BackgroundInput {
         let pid: pid_t
         let windowId: UInt32
         let frame: CGRect
+        /// See `WindowControl.panelService`. The app owns the panel, but passes no
+        /// posted event on: a click on a file there did nothing.
+        var service: (pid: pid_t, windowId: UInt32)?
+
+        /// Where the events go. The guard and the reply keep to the app.
+        var receiver: (pid: pid_t, windowId: UInt32) { service ?? (pid, windowId) }
     }
 
     /// What one delivery did, for the reply. The caller still observes the
@@ -127,7 +133,7 @@ final class BackgroundInput {
             }
             wheel.location = point
             route(wheel, at: point, buttonNumber: 0, pressed: nil, target: target, report: &report)
-            send(wheel, to: target.pid, report: &report)
+            send(wheel, to: target.receiver.pid, report: &report)
         }
     }
 
@@ -198,14 +204,14 @@ final class BackgroundInput {
     /// The two target-only records, then a beat for the app to process them
     /// before the input arrives.
     private func focus(_ target: Target, report: inout Report) {
-        guard let psn = symbols.processSerialNumber(target.pid) else {
+        guard let psn = symbols.processSerialNumber(target.receiver.pid) else {
             report.degraded.append("focus:process_unavailable")
             return
         }
         let records = [
-            BackgroundEventRecord.focus(windowId: target.windowId),
-            BackgroundEventRecord.makeKey(windowId: target.windowId, down: true),
-            BackgroundEventRecord.makeKey(windowId: target.windowId, down: false),
+            BackgroundEventRecord.focus(windowId: target.receiver.windowId),
+            BackgroundEventRecord.makeKey(windowId: target.receiver.windowId, down: true),
+            BackgroundEventRecord.makeKey(windowId: target.receiver.windowId, down: false),
         ]
         for record in records {
             guard let status = symbols.postRecord(psn, record) else {
@@ -268,7 +274,7 @@ final class BackgroundInput {
         }
         if clickState > 0 { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
         route(event, at: point, buttonNumber: button == .right ? 1 : 0, pressed: pressed, target: target, report: &report)
-        send(event, to: target.pid, report: &report)
+        send(event, to: target.receiver.pid, report: &report)
     }
 
     private func route(
@@ -279,10 +285,10 @@ final class BackgroundInput {
         target: Target,
         report: inout Report
     ) {
-        let windowId = Int64(target.windowId)
+        let windowId = Int64(target.receiver.windowId)
         event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: windowId)
         event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: windowId)
-        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target.pid))
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target.receiver.pid))
         if let windowNumber = CGEventField(rawValue: 51) { event.setIntegerValueField(windowNumber, value: windowId) }
         if let clickGroup = CGEventField(rawValue: 58) { event.setIntegerValueField(clickGroup, value: 1) }
         event.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
