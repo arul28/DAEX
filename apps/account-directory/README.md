@@ -1619,9 +1619,8 @@ account texts one scout over Photon's shared iMessage lines. How it works:
 - Off until the var `SCOUT_TEXTS` is set (`all`, or user ids with commas).
   `SCOUT_TEXTS_SEATS` caps the people (25).
 - `SCOUT_CALL_CARDS` = `on` puts the scout's call address and a “Call in DAEX”
-  link on the contact card it texts. Leave it off until the iPhone app that
-  opens call links is out: an older app lands on a broken link. A card already
-  saved on a phone never changes.
+  link on the contact card it texts. An iPhone app from before voice calls
+  can't open that link. A card already saved on a phone never changes.
 - Secrets: `PHOTON_API_KEY`, `PHOTON_PROJECT_ID`, `PHOTON_WEBHOOK_SECRET` (the
   destination's `whsec_…`, shown once when it is made). Also needs the
   `WEBHOOK_RELAY` binding and `CLOUD_CHAT_MASTER_KEY`.
