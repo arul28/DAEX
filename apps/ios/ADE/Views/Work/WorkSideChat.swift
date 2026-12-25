@@ -456,6 +456,8 @@ struct WorkSideChatPanel: View {
   let crossProjectContext: WorkChatCrossProjectContext?
   let lanes: [LaneSummary]
   let isLive: Bool
+  /// The cloud computers the side chat borrowed: ending it deletes them too.
+  let borrowedComputers: @MainActor () -> [CloudServerInstance]
   /// Ends the side chat on its machine. Throws the brain's error.
   let onEnd: @MainActor () async throws -> Void
   /// Answers the continue-or-fresh choice. Throws the brain's error.
@@ -697,7 +699,11 @@ struct WorkSideChatPanel: View {
               }
               Button("Cancel", role: .cancel) {}
             } message: {
-              Text("It is deleted for good. You can start a new one from the chat's actions.")
+              Text(cloudPrependingBorrowedDelete(
+                borrowedComputers(),
+                subject: .chat,
+                to: "The side chat is deleted for good. You can start a new one from the chat's actions."
+              ))
             }
             .accessibilityIdentifier("Work.SideChat.End")
         }
@@ -892,6 +898,13 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  private var shownSideSessionId: String? {
+    switch sideChatPanelState {
+    case .open(let sideId, _), .choice(let sideId, _, _): return sideId
+    default: return nil
+    }
+  }
+
   /// The panel the sheet presents.
   @MainActor
   var sideChatPanel: some View {
@@ -903,12 +916,11 @@ extension WorkSessionDestinationContent {
       crossProjectContext: crossProjectContext,
       lanes: lanes,
       isLive: isLive,
+      borrowedComputers: {
+        syncService.cloudBorrowedInstances(deletingChats: Set([shownSideSessionId].compactMap { $0 }))
+      },
       onEnd: {
-        let shownSideSessionId: String? = {
-          if case .open(let sideId, _) = sideChatPanelState { return sideId }
-          if case .choice(let sideId, _, _) = sideChatPanelState { return sideId }
-          return nil
-        }()
+        let shownSideSessionId = shownSideSessionId
         try await syncService.endSideChat(mainSessionId: sessionId, expectedSideSessionId: shownSideSessionId)
         // A summary read that started before End still names the side chat.
         chatSummaryRefreshGeneration &+= 1

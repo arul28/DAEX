@@ -14,6 +14,7 @@ import { BRAND } from "../../../../shared/brand";
 import { formatBytes } from "../../../../shared/formatting";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../../shared/laneDisplayName";
 import { navigateToAppTarget } from "../../../lib/openExternal";
+import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
 import { useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
 import { showToast } from "../../app/toast/toastStore";
@@ -73,7 +74,7 @@ function defaultSelectedKey(
   sourcePinKey: string,
   sourceWorkspaceId: string,
 ): string | null {
-  const otherMachine = options.find((opt) => !opt.disabledReason && opt.pin && opt.pin.key !== sourcePinKey);
+  const otherMachine = options.find((opt) => !opt.disabledReason && opt.pin && !sameBindingKey(opt.pin.key, sourcePinKey));
   if (otherMachine) return otherMachine.key;
   const otherLane = options.find(
     (opt) => !opt.disabledReason && opt.pin && (opt.laneId ?? "") !== sourceWorkspaceId,
@@ -104,6 +105,7 @@ export function CopyToResourceDialog() {
   const groupedByMachine = useMemo<MachineDestinationGroup[]>(() => {
     const groups: MachineDestinationGroup[] = [];
     for (const machine of allMachineLanes.machines) {
+      const machineName = machine.checkoutLabel;
       const binding = machine.binding ?? machine.pin ?? null;
       const disabledReason = disabledReasonForMachine(machine);
       const machineLanes = allMachineLanes.lanesByMachineId.get(machine.machineId) ?? [];
@@ -112,7 +114,7 @@ export function CopyToResourceDialog() {
         ? [{
             key: `${machine.machineId}::primary`,
             machineId: machine.machineId,
-            machineName: machine.machineName,
+            machineName,
             isThisMachine: machine.isThisMachine,
             isCloud: Boolean(machine.isAdeCloud),
             online: machine.online,
@@ -125,7 +127,7 @@ export function CopyToResourceDialog() {
         : machineLanes.map((lane) => ({
             key: `${machine.machineId}::${lane.id}`,
             machineId: machine.machineId,
-            machineName: machine.machineName,
+            machineName,
             isThisMachine: machine.isThisMachine,
             isCloud: Boolean(machine.isAdeCloud),
             online: machine.online,
@@ -138,7 +140,7 @@ export function CopyToResourceDialog() {
 
       groups.push({
         machineId: machine.machineId,
-        machineName: machine.machineName,
+        machineName,
         isThisMachine: machine.isThisMachine,
         isCloud: Boolean(machine.isAdeCloud),
         online: machine.online,

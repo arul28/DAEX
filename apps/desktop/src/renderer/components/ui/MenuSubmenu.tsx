@@ -9,6 +9,7 @@ import React, {
 } from "react";
 import type { Icon } from "@phosphor-icons/react";
 
+import { isImeComposing } from "../../lib/imeComposition";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { Z_LAYERS } from "./zLayers";
 
@@ -31,6 +32,8 @@ export const SUBMENU_CLOSE_DELAY_MS = 300;
 const VIEWPORT_MARGIN = 8;
 /** Panel overlaps its trigger row slightly so the pointer never crosses a gap. */
 const PANEL_OVERLAP = 3;
+/** Selector matching both `role="menu"` submenu panels and bespoke `ContextMenuSurface` menus. */
+const MENU_SURFACE_SELECTOR = "[role='menu'], [data-menu-surface], .ade-liquid-glass-menu";
 
 export type MenuSubmenuProps = {
   /** Row label. */
@@ -147,17 +150,26 @@ export function MenuSubmenu({
 
   const scheduleOpen = useCallback(() => {
     if (disabled || open) return;
+    // Don't open a sibling submenu over an inline text field (e.g. Rename or
+    // Set tag) while the user is typing inside the same menu.
+    if (hasFocusedEditableFieldIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
     clearTimers();
     openTimer.current = setTimeout(() => {
       openTimer.current = null;
+      if (hasFocusedEditableFieldIn(triggerRef.current?.closest(MENU_SURFACE_SELECTOR) ?? null)) return;
       openNow();
     }, SUBMENU_OPEN_DELAY_MS);
   }, [clearTimers, disabled, open, openNow]);
 
   const scheduleClose = useCallback(() => {
+    // Keep the panel open while an inline text field inside it (e.g. Rename or
+    // Set tag) has focus; moving the pointer away while typing would otherwise
+    // blur the field, commit half-typed text, and close the menu.
+    if (hasFocusedEditableFieldIn(panelRef.current)) return;
     clearTimers();
     closeTimer.current = setTimeout(() => {
       closeTimer.current = null;
+      if (hasFocusedEditableFieldIn(panelRef.current)) return;
       closeNow();
     }, SUBMENU_CLOSE_DELAY_MS);
   }, [clearTimers, closeNow]);
@@ -274,7 +286,19 @@ export function MenuSubmenu({
             // A nested submenu's panel sits inside this one and handles its
             // own keys; they bubble here but are not ours.
             if (event.target instanceof Element && event.target.closest("[role='menu']") !== panelRef.current) return;
-            if (event.key === "Escape" || event.key === "ArrowLeft") {
+            const inField = isEditableField(event.target);
+            if (event.key === "Escape") {
+              if (event.defaultPrevented || isImeComposing(event)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              returnFocusAndClose();
+              return;
+            }
+            // An inline editable field (input, textarea, contenteditable) owns
+            // caret-navigation keys so typing/editing never blurs or closes the
+            // submenu mid-edit.
+            if (inField) return;
+            if (event.key === "ArrowLeft") {
               event.preventDefault();
               event.stopPropagation();
               returnFocusAndClose();
@@ -285,9 +309,7 @@ export function MenuSubmenu({
               moveFocus(panelRef.current, event.key === "ArrowDown" ? 1 : -1);
               return;
             }
-            // A field inside the submenu keeps Home and End for its caret.
-            const inField = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
-            if ((event.key === "Home" || event.key === "End") && !inField) {
+            if (event.key === "Home" || event.key === "End") {
               event.preventDefault();
               const items = focusableItems(panelRef.current);
               items[event.key === "Home" ? 0 : items.length - 1]?.focus();
@@ -299,6 +321,17 @@ export function MenuSubmenu({
       ) : null}
     </>
   );
+}
+
+function isEditableField(target: EventTarget | null): boolean {
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return true;
+  return target instanceof HTMLElement && target.isContentEditable;
+}
+
+function hasFocusedEditableFieldIn(container: Element | null): boolean {
+  if (!container || typeof document === "undefined") return false;
+  const active = document.activeElement;
+  return Boolean(active && container.contains(active) && isEditableField(active));
 }
 
 /** The panel's own enabled rows; a nested submenu's rows are its own. */

@@ -666,11 +666,14 @@ describe("chatLaunchService", () => {
     reloaded.dispose();
   });
 
-  it("a setup the memory guard stopped moves the computer up instead of growing the disk, and goes on at the new size across its restarts", async () => {
+  it.each<[string, { to?: string }, RegExp, string]>([
+    ["Medium", {}, /^Setup needed more than 4 GB, so DAEX moved this computer to Medium, which uses credits\.$/, "medium"],
+    ["16 GB", { to: "c-4x16" }, /^Setup needed more than 8 GB, so DAEX moved this computer to 16 GB, which uses more credits\.$/, "c-4x16"],
+  ])("a setup the memory guard stopped moves the computer up to %s instead of growing the disk, and goes on at the new size across its restarts", async (_label, verdict, said, size) => {
     const h = harness({ hasEnvironment: true, templateName: "npm packages" });
     const moreMemory = vi.fn(async ({ signal }: { signal: AbortSignal }) => ({
       state: "growing" as const,
-      detail: "Moving this computer to Medium",
+      detail: "Moving this computer up",
       ready: new Promise<boolean>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true })),
     }));
     const environmentDisk = {
@@ -678,7 +681,7 @@ describe("chatLaunchService", () => {
       setupEnded: vi.fn(),
       diskFull: vi.fn(() => ({ grow: true as const })),
       makeRoom: vi.fn(),
-      outOfMemory: vi.fn(() => ({ upsize: true as const })),
+      outOfMemory: vi.fn(() => ({ upsize: true as const, ...verdict })),
       moreMemory,
     };
     const service = createChatLaunchService({ ...h.deps, environmentDisk });
@@ -689,17 +692,20 @@ describe("chatLaunchService", () => {
       overallStatus: "failed",
       steps: [{ kind: "setup-script", label: "Setup script", status: "failed", error: "Setup used nearly all of this computer's memory (4 GB), so ADE stopped it before the computer had to restart. Use a bigger size, or make setup use less memory, then retry." }],
     } as never);
-    await h.waitFor((snapshot) => snapshot.stages.find((stage) => stage.id === "environment")?.detail === "Moving this computer to Medium");
+    await h.waitFor((snapshot) => snapshot.stages.find((stage) => stage.id === "environment")?.detail === "Moving this computer up");
     service.dispose();
     h.service.dispose();
     await new Promise<void>((resolve) => setImmediate(resolve));
 
-    // The move's restart, then one more while setup runs again: each resumes it, and says why the computer is bigger.
+    // The move's restart, then one more while setup runs again: each resumes it, and says why the computer is bigger, in
+    // words and, for the apps, by its size.
     for (let restart = 1; restart <= 2; restart += 1) {
       const runEnvironment = setupRunning();
       const resumed = createChatLaunchService({ ...h.deps, environmentDisk, runEnvironment });
       await vi.waitFor(() => expect(runEnvironment).toHaveBeenCalled());
-      expect(resumed.get({ launchId: LAUNCH_ID })?.stages.find((stage) => stage.id === "environment")?.detail).toMatch(/moved this computer to Medium/);
+      const environment = resumed.get({ launchId: LAUNCH_ID })?.stages.find((stage) => stage.id === "environment");
+      expect(environment?.detail).toMatch(said);
+      expect(environment?.autoSize).toEqual({ why: "setup_memory", to: size });
       resumed.dispose();
     }
     const reloaded = createChatLaunchService({ ...h.deps, environmentDisk, runEnvironment: setupPasses() });

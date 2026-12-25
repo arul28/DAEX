@@ -6,7 +6,7 @@ import { deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowClea
 import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
-import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNesting";
+import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
@@ -51,6 +51,12 @@ import {
   type SessionWorkGroup,
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
+import {
+  normalizeSessionLeadConfig,
+  parseSessionLeadConfigJson,
+  serializeSessionLeadConfig,
+  type SessionLeadConfig,
+} from "../../../shared/lead";
 import {
   isSessionActivityValue,
   nextAgentActivityReport,
@@ -98,6 +104,7 @@ type SessionRow = {
   settledAt: string | null;
   statusNote: string | null;
   workGroupJson: string | null;
+  leadJson: string | null;
   activityStatusJson: string | null;
   activityStatusChangedAt: string | null;
   attentionRequestedAt: string | null;
@@ -179,6 +186,7 @@ const SESSION_COLUMNS = `
   s.settled_at as settledAt,
   s.status_note as statusNote,
   s.work_group_json as workGroupJson,
+  s.lead_json as leadJson,
   s.activity_status_json as activityStatusJson,
   s.activity_status_changed_at as activityStatusChangedAt,
   s.attention_requested_at as attentionRequestedAt,
@@ -623,6 +631,16 @@ export function createSessionService({
     run(trimmed);
     emitChanged({ sessionId: trimmed, reason: "meta-updated" });
     return true;
+  };
+
+  const writeLeadJson = (id: string, lead: SessionLeadConfig | null): void => {
+    const serialized = serializeSessionLeadConfig(lead);
+    mutateSessionMeta(id, (targetId) => {
+      db.run(
+        "update terminal_sessions set lead_json = ? where id = ?",
+        [serialized, targetId],
+      );
+    });
   };
 
   type ParsedWorkGroupRow = {
@@ -1077,6 +1095,7 @@ export function createSessionService({
       settledAt: normalizeIsoTimestamp(row.settledAt),
       statusNote: normalizeSessionStatusNote(row.statusNote),
       workGroup: parseSessionWorkGroupJson(row.workGroupJson),
+      lead: parseSessionLeadConfigJson(row.leadJson),
       prFollowUpVerdict: prFollowUpVerdicts.get(row.id) ?? null,
       activityStatus,
       activityStatusChangedAt: normalizeIsoTimestamp(row.activityStatusChangedAt) ?? activityStatus?.updatedAt ?? null,
@@ -3598,6 +3617,41 @@ export function createSessionService({
         );
         statusNoteUpdatedAtById.set(id, new Date().toISOString());
       });
+    },
+
+    setLead(sessionId: string, lead: SessionLeadConfig | null): TerminalSessionSummary | null {
+      const trimmed = sessionId.trim();
+      if (!trimmed) return null;
+      const normalized = lead ? normalizeSessionLeadConfig(lead) : null;
+      if (lead && !normalized) {
+        throw new Error("Invalid lead configuration.");
+      }
+      const existing = this.get(trimmed);
+      if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
+      writeLeadJson(existing.id, normalized);
+      return this.get(existing.id);
+    },
+
+    /**
+     * At startup: no avatar is being drawn yet, so a Lead still marked as
+     * drawing lost its drawing to a restart. Only chats `runsHere` accepts are
+     * touched: another machine's Lead may really be drawing, and this write
+     * would sync over its result.
+     */
+    clearStaleLeadDrawings(runsHere: (sessionId: string) => boolean): number {
+      const rows = db.all<{ id: string; leadJson: string }>(
+        "select id, lead_json as leadJson from terminal_sessions where lead_json like '%\"generating\":true%'",
+      );
+      let cleared = 0;
+      for (const row of rows) {
+        const lead = parseSessionLeadConfigJson(row.leadJson);
+        if (!lead?.avatar.generating || !runsHere(row.id)) continue;
+        const existing = this.get(row.id);
+        if (!existing || !isLiveChatToolType(existing.toolType)) continue;
+        writeLeadJson(existing.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
+        cleared += 1;
+      }
+      return cleared;
     },
 
     setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {

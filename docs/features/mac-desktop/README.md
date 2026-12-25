@@ -358,8 +358,8 @@ against AppKit, Electron 41 and Ableton Live 12):
    `CGEventSetWindowLocation`, after a `mouseMoved` at the target.
 2. **Focus without activation**: `BackgroundEventRecord` focus and make-key
    records posted to the target with `SLPSPostEventRecordTo`. The user's app is
-   not touched; but a window of the app the user is in front of is refused
-   (their next keys would land in it).
+   not touched; but in the app in front, a click, scroll or drag is refused when
+   the user or another lane has its keyboard (`canMoveKeyboard`).
 3. **SkyLight posting** (`SLEventPostToPid`, falling back to
    `CGEventPostToPid`).
 4. **Guard**: if the target makes itself frontmost, the user's app is put back.

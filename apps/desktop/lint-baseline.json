@@ -159,6 +159,9 @@
     "apps/desktop/src/main/services/ai/tools/ctoCrossMachineTools.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
+    "apps/desktop/src/main/services/ai/tools/ctoOperatorTools.ts": {
+      "ade-ui/no-cross-app-relative-import": 1
+    },
     "apps/desktop/src/main/services/analytics/machineTelemetryId.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -849,9 +852,6 @@
     },
     "apps/desktop/src/renderer/components/settings/SyncDevicesSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/settings/cloudDashboard/CloudFreeUpSpace.tsx": {
-      "ade-ui/no-raw-lane-name": 1
     },
     "apps/desktop/src/renderer/components/settings/health/ProjectIgnore.tsx": {
       "ade-ui/no-pin-object-effect-dep": 2

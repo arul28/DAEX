@@ -1,16 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentChatSpawnCompletion } from "../../../shared/types";
-import { createParentWakeBatcher } from "./parentWakeBatcher";
+import { createParentWakeBatcher, PARENT_BUSY_RECHECK_MS } from "./parentWakeBatcher";
 
 const completion = (childSessionId: string) => ({ childSessionId } as unknown as AgentChatSpawnCompletion);
 
-function setup(state: { busy?: boolean; runningSiblings?: Set<string>; failWake?: boolean } = {}) {
+function setup(state: { busy?: boolean; runningSiblings?: Set<string>; failWake?: boolean; holdsWhileBusy?: boolean; urgent?: Set<string> } = {}) {
   const running = state.runningSiblings ?? new Set<string>();
   const wakes: Array<{ text: string; lead: AgentChatSpawnCompletion }> = [];
   const recorded: AgentChatSpawnCompletion[] = [];
   const delivered: Array<{ completions: number; heldMs: number; joinedLiveTurn: boolean }> = [];
   const batcher = createParentWakeBatcher({
     isParentBusy: () => state.busy === true,
+    holdsWhileBusy: () => state.holdsWhileBusy === true,
+    holdMsForParent: (_parent, entry) => (state.urgent?.has(entry.childSessionId) ? 0 : 1_000),
     hasRunningSibling: (_parent, except) => [...running].some((id) => id !== except),
     deliverWake: async (_parent, text, lead) => {
       if (state.failWake) throw new Error("wake failed");
@@ -72,6 +74,51 @@ describe("createParentWakeBatcher", () => {
     expect(secondWakes[0].text).toContain("C done");
   });
 
+  it("holds every result of a busy Lead, urgent ones too, and sends them as one wake after its turn", async () => {
+    const { batcher, running, wakes, state } = setup({ busy: true, holdsWhileBusy: true, runningSiblings: new Set(["a", "b"]), urgent: new Set(["b"]) });
+    const onHeld = vi.fn();
+    const first = batcher.wake("lead", "a", "A done", completion("a"), { onHeld });
+    running.delete("a");
+    const second = batcher.wake("lead", "b", "B failed", completion("b"), { onHeld });
+    running.delete("b");
+    // Told at once, so no caller waits out the Lead's turn.
+    expect(onHeld).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toHaveLength(0);
+
+    state.busy = false;
+    batcher.parentTurnEnded("lead");
+    await Promise.all([first, second]);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toContain("A done");
+    expect(wakes[0].text).toContain("B failed");
+  });
+
+  it("lets a Lead's failed child skip the wait for running siblings, and recovers a turn end nobody reported", async () => {
+    const { batcher, wakes, state } = setup({ holdsWhileBusy: true, runningSiblings: new Set(["a", "slow"]), urgent: new Set(["a"]) });
+    await batcher.wake("lead", "a", "A failed", completion("a"));
+    expect(wakes.map((wake) => wake.text)).toEqual(["A failed"]);
+
+    state.busy = true;
+    const held = batcher.wake("lead", "a", "A failed again", completion("a"));
+    state.busy = false;
+    await vi.advanceTimersByTimeAsync(PARENT_BUSY_RECHECK_MS);
+    await held;
+    expect(wakes).toHaveLength(2);
+  });
+
+  it("does not restart a Lead the person stopped until its next turn ends", async () => {
+    const { batcher, wakes, state } = setup({ busy: true, holdsWhileBusy: true });
+    const held = batcher.wake("lead", "a", "A done", completion("a"));
+    state.busy = false;
+    batcher.parentTurnEnded("lead", { stopped: true });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toHaveLength(0);
+    batcher.parentTurnEnded("lead");
+    await held;
+    expect(wakes.map((wake) => wake.text)).toEqual(["A done"]);
+  });
+
   it("withdraws a taken-over child's pending wake without losing a sibling's report", async () => {
     const { batcher, running, wakes } = setup({ runningSiblings: new Set(["c"]) });
     const a = batcher.wake("parent", "a", "A done", completion("a"));
@@ -102,5 +149,14 @@ describe("createParentWakeBatcher", () => {
     await expect(held).rejects.toThrow(/shutting down/);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(disposing.wakes).toEqual([]);
+  });
+
+  it("cancels pending timers and rejects held wakes when a parent is deleted via forgetParent", async () => {
+    const { batcher, wakes } = setup({ busy: true, holdsWhileBusy: true });
+    const held = batcher.wake("deleted-lead", "child-a", "A done", completion("child-a"));
+    batcher.forgetParent("deleted-lead");
+    await expect(held).rejects.toThrow("Parent session was deleted.");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(wakes).toEqual([]);
   });
 });

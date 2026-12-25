@@ -29,7 +29,9 @@ import { inList, projectKeysOf } from "./repositoryAddresses";
 import { lastLaneSizes, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
 import { payPromoQuietly } from "./promoCodes";
+import type { CloudProvider } from "./provider";
 import { rewardAfterCloudChat } from "./referrals";
+import { releaseComputersOfEndedCopies } from "./runnerComputers";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, warnCloud, type CloudEnv } from "./store";
 import { digestFor, openBytes, openText, sealBytes, sealText, userKeys, type UserKeys } from "./seal";
@@ -1200,31 +1202,40 @@ export async function deleteSavedChatsForLane(
 /**
  * Deletes every saved chat, CLI/shell copy, fork capsule, Git summary and queued
  * message saved under one deleted computer's `machineKey` (`@` menus are owned
- * separately by `deleteMenusWithComputer`).
+ * separately by `deleteMenusWithComputer`). With `workedAfter` (another
+ * computer took its place then), only what had work there later, and the
+ * changes it never read: the rest went along.
  */
 export async function deleteSavedDataForMachine(
   env: CloudEnv,
   userId: string,
   machineKey: string,
+  workedAfter: number | null = null,
 ): Promise<number> {
   const removed = await drainPages(
-    async (limit) => (await env.DB.prepare("select chat_id from cloud_chat_copies where user_id = ? and machine_key = ? limit ?")
-      .bind(userId, machineKey, limit).all<{ chat_id: string }>()).results ?? [],
+    async (limit) => (await env.DB.prepare("select chat_id from cloud_chat_copies where user_id = ?1 and machine_key = ?2 and (?3 is null or last_activity_at > ?3) limit ?4")
+      .bind(userId, machineKey, workedAfter, limit).all<{ chat_id: string }>()).results ?? [],
     async (rows) => {
       let deleted = 0;
       for (const row of rows) {
         if (await deleteSavedChat(env, userId, machineKey, row.chat_id, { followMove: false, keepOwnMenus: true, allowMissingBucket: true })) {
           deleted += 1;
         }
+        if (workedAfter != null) await deleteOrphanedSubagentCopies(env, userId, row.chat_id);
       }
       return deleted;
     },
   );
-  await deleteSessionCopiesForMachine(env, userId, machineKey);
+  await deleteSessionCopiesForMachine(env, userId, machineKey, workedAfter);
+  const editsGone = env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ?").bind(userId, machineKey);
+  if (workedAfter != null) {
+    await editsGone.run();
+    return removed;
+  }
   await deleteCapsulesForMachine(env, userId, machineKey);
   await env.DB.batch([
     env.DB.prepare("delete from cloud_chat_messages where user_id = ? and machine_key = ?").bind(userId, machineKey),
-    env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ?").bind(userId, machineKey),
+    editsGone,
     deleteGitSummariesForMachineStatement(env, userId, machineKey),
   ]);
   return removed;
@@ -1332,7 +1343,7 @@ async function handleSettleChats(
 }
 
 /** The saved-chat routes under `/cloud/chats`. The caller already passed the access gate. */
-export async function routeSavedChats(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+export async function routeSavedChats(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil, provider?: CloudProvider | null): Promise<Response> {
   const segments = path.slice(CLOUD_PATHS.chats.length).split("/").filter(Boolean).map((segment) => {
     try {
       return decodeURIComponent(segment);
@@ -1352,7 +1363,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     if (request.method === "GET") return handleGetChat(url, env, userId, machineKey, second, now);
     if (request.method === "DELETE") {
       if (!bucketFor(env)) return unavailable();
-      return json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
+      return await releaseComputersOfEndedCopies(url, env, userId, { chatId: second }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
     }
     return notFound();
   }
@@ -1361,7 +1372,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
   }
   if (segments.length === 3 && second === "lanes" && third && ROW_ID.test(third) && request.method === "DELETE") {
     if (!bucketFor(env)) return unavailable();
-    return json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
+    return await releaseComputersOfEndedCopies(url, env, userId, { machineKey, laneId: third }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "parts" && fourth && SEQ.test(fourth) && request.method === "PUT") {
     return handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);

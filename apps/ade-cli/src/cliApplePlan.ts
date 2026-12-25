@@ -15,7 +15,7 @@ import {
   type MobilePlanIntent,
 } from "../../desktop/src/shared/applePlan";
 import { BRAND } from "../../desktop/src/shared/brand";
-import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { quotePrintedWord } from "../../desktop/src/shared/shell";
 
 /**
  * Dedicated CLI module for `daex apple plan <preview|my-iphone|share|ship|test> [--ask]`
@@ -326,9 +326,7 @@ export function parseApplePlanArgs(
 }
 
 function formatArgv(argv: readonly string[]): string {
-  return argv
-    .map((part) => (/^[\w@%+=:,./\\-]+$/.test(part) ? part : quoteShellArg(part, { platform: process.platform })))
-    .join(" ");
+  return argv.map((part) => quotePrintedWord(part)).join(" ");
 }
 
 const CHOSEN_SOURCE_NOTES: Partial<Record<string, string>> = {

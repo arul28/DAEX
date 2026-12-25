@@ -3807,7 +3807,15 @@ No timer or poll is added. Home reads this computer's folders from the
 brain's project catalog (`project.listThisComputer`, one local IPC) on mount,
 when the recents change, and when a brain that the last read missed connects
 (one listener on the existing `app.onRuntimeStatusChanged` event; a heartbeat
-of the same brain reads nothing). The recents keep 24 folders, and the
+of a brain that answered reads nothing, one that was too busy is read again).
+The Work and Lanes union, the lane and draft machine pickers and the copies
+surfaces share that one store. They read it when they turn on and on window
+focus, and calls during one read share its answer. The union reads its other
+local folders again only when the catalog changes. The brain says which folder
+is a Git worktree, so the main process reads no folder for this. A one-time
+lookup (a project's origin, the PR banner) asks the brain only when the recents
+and the last catalog do not have the folder.
+The recents keep 24 folders, and the
 catalog lists all of them; a read that fails or finds no brain keeps the last
 catalog. Home and the top bar's copies menu build their
 copies from the snapshot and recents they already hold. The computers tag on

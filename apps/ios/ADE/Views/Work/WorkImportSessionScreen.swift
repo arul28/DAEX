@@ -51,7 +51,7 @@ struct WorkImportSource: Equatable {
 extension SyncService {
   /// Whether `source` can send a whole external conversation.
   func workImportSupportsDetail(_ source: WorkImportSource) -> Bool {
-    guard let key = source.machineKey else { return supportsExternalSessionDetail }
+    guard let key = source.machineKey, key != focusedMachineKey else { return supportsExternalSessionDetail }
     return machineFleet?.connection(for: key)?.commandDescriptors
       .contains { $0.action == "work.getExternalSessionDetail" } == true
   }

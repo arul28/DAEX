@@ -1,20 +1,25 @@
+import type { ReactNode } from "react";
 import { BRAND } from "../../../shared/brand";
 import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
+import { borrowedLead } from "../cloudLane/borrowedLead";
+import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
 import { botRecordOf } from "./avatar/botLookRegistry";
 
 /** The one confirm copy for deleting a scout; the settings Delete section and the rail share it. */
 export function deleteBotConfirmCopy(bot: BotSummary): {
   title: string;
-  message: string;
+  message: ReactNode;
   confirmLabel: string;
   cancelLabel: string;
 } {
+  const runnerWarning = borrowedRunnersWarningForChats([], "scout", null, [bot.status?.sessionId]);
+  const baseMessage = bot.kind === "cto"
+    ? `Its chat, memory, routines and local triggers go for good on every computer. You can set up a new ${BRAND.BOT_NOUN} for this project anytime.`
+    : "Its chat, memory, routines and local triggers go for good, on every computer.";
   return {
     title: `Delete ${bot.name}?`,
-    message: bot.kind === "cto"
-      ? `Its chat, memory, routines and local triggers go for good on every computer. You can set up a new ${BRAND.BOT_NOUN} for this project anytime.`
-      : "Its chat, memory, routines and local triggers go for good, on every computer.",
+    message: borrowedLead(runnerWarning, baseMessage),
     confirmLabel: "Delete",
     cancelLabel: "Keep it",
   };

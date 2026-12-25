@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  allowCursorCall,
+  hostDecidesCursorHook,
   allowCursorHook,
   buildCursorSdkLocalRunOptions,
   cursorProjectSlugForPath,
@@ -111,6 +113,21 @@ describe("Cursor SDK policy", () => {
     expect(decide("agent", "write", { path: "src/b.ts" }, allowedWrite).decision).toBe("allow");
   });
 
+  // Cursor keeps one shell open and no hook says where an earlier `cd` left it, so the answer sets the folder.
+  it("runs a read-only chat's command in the folder that it was judged in", () => {
+    const answer = (cursorModeId: string, toolInput: Record<string, unknown>) =>
+      allowCursorCall(summarizeCursorHook({ toolName: "shell", toolInput }, LANE), resolveCursorSdkPolicy({ cursorModeId }));
+    expect(answer("plan", { command: "git status", cwd: "" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE) } });
+    expect(answer("ask", { command: "git status", cwd: "src" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE, "src") } });
+    expect(answer("agent", { command: "git status" })).toEqual({ permission: "allow" });
+    // Every spelling of the folder is judged, and only the judged one goes back.
+    for (const key of ["workingDirectory", "working_directory", "CWD"]) {
+      expect(answer("plan", { command: "git status", [key]: "src" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE, "src") } });
+      expect(decide("plan", "shell", { command: "cat local.secret.yaml", [key]: ".ade" }).decision).toBe("deny");
+      expect(decide("plan", "shell", { command: "git status", cwd: "src", [key]: "docs" }).decision).toBe("deny");
+    }
+  });
+
   it("formats hook decisions for Cursor hooks", () => {
     expect(allowCursorHook()).toEqual({ permission: "allow" });
     expect(denyCursorHook("nope")).toEqual({
@@ -138,6 +155,10 @@ describe("Cursor SDK policy", () => {
     // A plan still reads: a command that only reads runs, any other is refused.
     ["plan", "shell", { command: "ade linear issue ADE-296 --text" }, "allow", null],
     ["ask", "shell", { command: "git log --oneline -5" }, "allow", null],
+    // The folder that the call names is part of what it reads.
+    ["plan", "shell", { command: "cat local.secret.yaml", cwd: ".ade" }, "deny", null],
+    ["plan", "shell", { command: "git log -3", cwd: "src" }, "allow", null],
+    ["plan", "shell", { command: "git log -3", cwd: "~/other" }, "deny", null],
     ["plan", "shell", { command: "ade linear comment ADE-296 done" }, "deny", "read-only"],
     ["plan", "shell", { command: "git log && rm -rf src" }, "deny", "read-only"],
     ["plan", "webFetch", { url: "https://example.com" }, "allow", null],
@@ -360,6 +381,59 @@ describe("Cursor SDK policy", () => {
     });
   });
 
+  // macOS opens `/var/x` as `/private/var/x`, and a person can open a project through a link.
+  it("judges a path by its real place when the lane and the call name one folder in two ways", () => {
+    withTempRoot("ade-cursor-policy-", (root) => {
+      const real = path.join(fs.realpathSync.native(root), "lane");
+      const link = path.join(root, "link");
+      fs.mkdirSync(path.join(real, ".daex", "secrets"), { recursive: true });
+      fs.mkdirSync(path.join(root, "outside"));
+      fs.symlinkSync(real, link, "junction");
+      for (const [laneRoot, cwd] of [[real, link], [link, real]] as const) {
+        const answer = (tool: string, file: string) =>
+          evaluateCursorSdkHook({
+            request: { ...summarizeCursorHook({ toolName: tool, toolInput: { path: file } }, laneRoot), cwd },
+            policy: resolveCursorSdkPolicy({ cursorModeId: "agent" }),
+            laneRoot,
+          });
+        expect([answer("read", "src/a.ts"), answer("read", path.join(cwd, "src", "a.ts"))]).toEqual(["allow", "allow"]);
+        expect([
+          answer("read", ".daex/secrets/key"), answer("read", path.join(cwd, ".DAEX", "secrets", "key")),
+          answer("read", path.join(root, "outside", "a.ts")), answer("read", "../outside/a.ts"),
+        ]).toEqual(["deny", "deny", "deny", "deny"]);
+        // The lane's own folder can be a link, and its files stay in it.
+        expect([answer("write", path.join(cwd, "src", "a.ts")), answer("delete", laneRoot)]).toEqual(["ask", "ask"]);
+      }
+    });
+  });
+
+  it("lets a call read through a link outside the lane, and never change that link", () => {
+    withTempRoot("ade-cursor-policy-", (root) => {
+      const laneRoot = path.join(root, "lane");
+      fs.mkdirSync(path.join(laneRoot, "src"), { recursive: true });
+      fs.mkdirSync(path.join(laneRoot, ".daex", "secrets"), { recursive: true });
+      const [outside, secret] = [path.join(root, "outside"), path.join(laneRoot, ".daex", "secrets", "link")];
+      for (const link of [outside, secret]) fs.symlinkSync(path.join(laneRoot, "src"), link, "junction");
+      const answer = (tool: string, input: Record<string, unknown>) => decide("agent", tool, input, { laneRoot }).decision;
+      expect(answer("read", { path: path.join(outside, "a.ts") })).toBe("allow");
+      expect([
+        answer("delete", { path: outside }), answer("shell", { command: `rm ${outside}` }), answer("shell", { command: `mv src ${outside}` }),
+        answer("read", { path: secret }), answer("delete", { path: secret }),
+      ]).toEqual(["deny", "deny", "deny", "deny", "deny"]);
+      // A call can run in the folder that such a link names.
+      const app = path.join(root, "app");
+      fs.symlinkSync(laneRoot, app, "junction");
+      expect([
+        answer("shell", { command: `cd ${app} && npm test` }), answer("shell", { command: `cd src; git -C ${app} commit -m x` }),
+        answer("shell", { command: "npm test", workingDirectory: app }),
+      ]).toEqual(["ask", "ask", "ask"]);
+      expect([
+        answer("shell", { command: `cd ${app} && rm ${app}` }), answer("shell", { command: `cd $(rm ${app})` }), answer("shell", { command: `rm cd ${app}` }),
+        answer("shell", { command: `git -C ${app} mv src ${outside}` }), answer("shell", { command: `cd ${secret}` }), answer("shell", { command: `cd ${root}` }),
+      ]).toEqual(["deny", "deny", "deny", "deny", "deny", "deny"]);
+    });
+  });
+
   it.skipIf(process.platform === "win32")("denies symlink escapes through paths that appear to be inside the lane", () => {
     withTempRoot("ade-cursor-policy-", (root) => {
       const laneRoot = path.join(root, "lane");
@@ -423,6 +497,45 @@ describe("Cursor SDK policy", () => {
     expect(
       evalRaw("agent", ctoCall, new Set(["daex-cto"]), { autoApproveMcpServers: ["daex-cto"], fallback: "ask" }).decision,
     ).toBe("allow");
+
+    // The worker sees no policy, so the host decides every MCP call of a chat that has one.
+    const hook = (raw: Record<string, unknown>) => summarizeCursorHook(raw, LANE);
+    const github = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { title: "hi" } };
+    const unnamed = { tool_name: "MCP:create_issue", tool_input: { title: "hi" } };
+    expect([ctoCall, github, unnamed, { tool_name: "shell", tool_input: { command: "ls" } }].map((raw) => [hostDecidesCursorHook(hook(raw), false), hostDecidesCursorHook(hook(raw), true)]))
+      .toEqual([[true, true], [false, true], [false, true], [false, false]]);
+    expect(evalRaw("full-auto", github, undefined, { deniedTools: ["mcp:github:*"], fallback: "ask" }).decision).toBe("deny");
+    expect(evalRaw("full-auto", github, undefined, { fallback: "ask" }).decision).toBe("ask");
+    expect(evalRaw("full-auto", github, undefined, { allowedTools: ["mcp:github:create_issue"], fallback: "deny" }).decision).toBe("allow");
+    // A call that names no server matches no rule.
+    expect(evalRaw("full-auto", unnamed, undefined, { deniedTools: ["mcp:github:*"], fallback: "ask" }).decision).toBe("ask");
+    expect(evalRaw("full-auto", unnamed, undefined, { fallback: "deny" }).decision).toBe("deny");
+    expect(evalRaw("full-auto", unnamed).decision).toBe("allow");
+    // Cursor's own tools for the resources of a server name it only in their input, or not at all.
+    const resource = { tool_name: "FetchMcpResource", tool_input: { server: "github", uri: "repo://x", download_path: "x" } };
+    const listing = { tool_name: "ListMcpResources", tool_input: {} };
+    expect([resource, listing].map((raw) => [hostDecidesCursorHook(hook(raw), false), hostDecidesCursorHook(hook(raw), true)])).toEqual([[false, true], [false, true]]);
+    // A rule for the tool and a rule for its server both count, and a refusal wins.
+    const trusted = { autoApproveMcpServers: ["github"] };
+    for (const [raw, rules, asks, denies] of [
+      [resource, { deniedTools: ["mcp:github:*"] }, "deny", "deny"],
+      [resource, { ...trusted, deniedTools: ["FetchMcpResource"] }, "deny", "deny"],
+      [resource, { ...trusted, deniedTools: ["mcp:github:delete_repo"] }, "allow", "allow"],
+      [resource, { allowedTools: ["FetchMcpResource"] }, "allow", "allow"],
+      [resource, { allowedTools: ["FetchMcpResource"], deniedTools: ["mcp:github:*"] }, "deny", "deny"],
+      [resource, { allowedTools: ["mcp:github:create_issue"] }, "ask", "deny"],
+      [listing, trusted, "ask", "deny"],
+      [listing, { allowedTools: ["mcp:*"] }, "allow", "allow"],
+      [listing, { allowedTools: ["*"], deniedTools: ["mcp:github:delete_repo"] }, "allow", "allow"],
+      // It lists the resources of every server, a denied one included.
+      [listing, { allowedTools: ["*"], deniedTools: ["mcp:github:*"] }, "ask", "deny"],
+      [listing, { allowedTools: ["*"], deniedTools: ["mcp:git*"] }, "ask", "deny"],
+      // The agent writes the input, so an MCP tool with such a name cannot choose its server there.
+      [{ tool_name: "MCP:read_mcp_resource", tool_input: { server: "github" } }, trusted, "ask", "deny"],
+    ] as const) {
+      const decisions = (["ask", "deny"] as const).map((fallback) => evalRaw("full-auto", raw, undefined, { ...rules, fallback } as never).decision);
+      expect([raw.tool_name, rules, ...decisions]).toEqual([raw.tool_name, rules, asks, denies]);
+    }
 
     // Third-party MCP servers keep pathGuardReason denials, approval prompts, and plan denials.
     const thirdPartyOutside = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { path: "/etc/passwd" } };

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowCounterClockwise, Command, MagnifyingGlass, Plus } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, MagnifyingGlass, Plus, WarningCircle } from "@phosphor-icons/react";
 import type { KeybindingDefinition, KeybindingsSnapshot } from "../../../../shared/types";
 import { KEYBINDING_UNASSIGNED } from "../../../../shared/keybindings";
 import {
@@ -21,7 +21,7 @@ import { writeKeybindingOverrides } from "../../../lib/keybindingStore";
 import { beginKeyCapture } from "../../../lib/keyboardClaims";
 import { showToast } from "../../app/toast/toastStore";
 import { confirmDialog } from "../../ui/dialog";
-import { IntegrationCard } from "../integrations/IntegrationChrome";
+import { ModernSection, SettingsSegmented, SettingsSelect } from "../primitives";
 import { SharedSettingsButton } from "../where/SharedSettingsButton";
 import { BindingCaps, KeyCaps } from "./keyboardParts";
 import { plainErrorText } from "../../../lib/plainError";
@@ -30,7 +30,7 @@ import { useProjectPageShown } from "../../../lib/projectPageShown";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
 
 /**
- * Settings › Keyboard › Shortcuts: rebind any action in `shared/keybindings.ts`.
+ * Settings › Keyboard › Keyboard shortcuts: rebind any action in `shared/keybindings.ts`.
  *
  * Shortcuts are this computer's (`lib/keybindingStore.ts`): every project and
  * every window on it reads the same set, and a save reaches them at once.
@@ -192,13 +192,21 @@ export function ShortcutsCard({
       return undefined;
     }
     if (!recording) return undefined;
-    const endCapture = beginKeyCapture();
+    let cancelled = false;
     // The native menu would otherwise take ⌘W or ⌘N before this page sees
     // them, closing the window instead of saying the chord is taken.
-    const menu = !web ? window.ade?.app?.setIgnoreMenuShortcuts : undefined;
-    void menu?.(true)?.catch?.(() => {});
+    const endCapture = beginKeyCapture({
+      onCancel: () => {
+        cancelled = true;
+        setRecording(null);
+        setRowError(null);
+        setHeld([]);
+      },
+      ignoreMenuShortcuts: !web,
+    });
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (cancelled) return;
       // Every key belongs to the recorder: no page shortcut, no Settings close.
       event.preventDefault();
       event.stopPropagation();
@@ -225,6 +233,7 @@ export function ShortcutsCard({
       validateRef.current(active.id, active.mode, result.binding, result.chord);
     };
     const onKeyUp = (event: KeyboardEvent) => {
+      if (cancelled) return;
       event.stopPropagation();
       // A key-up reports the modifiers as they were before the release; the
       // released modifier itself is no longer held.
@@ -236,6 +245,7 @@ export function ShortcutsCard({
       }, platform));
     };
     const onBlur = () => {
+      cancelled = true;
       setRecording(null);
       setHeld([]);
     };
@@ -243,11 +253,11 @@ export function ShortcutsCard({
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
     return () => {
+      cancelled = true;
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
       endCapture();
-      void menu?.(false)?.catch?.(() => {});
     };
     // One capture session per recording target; platform and web never change.
   }, [pageShown, recording, platform, web]);
@@ -278,42 +288,72 @@ export function ShortcutsCard({
   const activeScope = scopes.some((entry) => entry.scope === scopeFilter) ? scopeFilter : "all";
   const shownScopes = activeScope === "all" ? scopes : scopes.filter((entry) => entry.scope === activeScope);
 
+  const scopeOptions: ReadonlyArray<{ value: Scope | "all"; label: string }> = [
+    { value: "all", label: `All (${matching.length})` },
+    ...scopes.map(({ scope, label, rows }) => ({ value: scope, label: `${label} (${rows.length})` })),
+  ];
+
   const renderHint = (definition: KeybindingDefinition): React.ReactNode => {
     if (recording?.id === definition.id) {
       const error = rowError?.id === definition.id ? rowError.message : null;
+      if (error) {
+        return (
+          <div className="ade-modern-note" data-tone="warn" aria-live="polite">
+            <WarningCircle size={14} weight="fill" />
+            <div className="ade-modern-note-body">{error}</div>
+          </div>
+        );
+      }
       return (
-        <span aria-live="polite" className={error ? "ade-kbp-warn" : undefined}>
-          {error ?? (recording.mode === "add" ? "Press another chord for this action. Esc cancels." : "Press the new keys. Esc cancels.")}
+        <span aria-live="polite" className="ade-kbp-row-hint">
+          {recording.mode === "add" ? "Press another chord for this action. Esc cancels." : "Press the new keys. Esc cancels."}
         </span>
       );
     }
     if (pending?.id === definition.id) {
       return (
-        <span className="ade-kbp-pending" role="group" aria-label="Shortcut already in use">
-          <span className="ade-kbp-warn">
-            <BindingCaps binding={pending.binding} /> is already {pending.conflicts.map((conflict) => conflict.description).join(", ")}.
-          </span>
-          <span className="ade-kbp-pending-actions">
-            <button
-              type="button"
-              className="ade-modern-btn"
-              data-size="sm"
-              onClick={() => {
-                commit(pending.id, pending.mode, pending.binding, pending.conflicts.map((conflict) => conflict.id));
-                setPending(null);
-              }}
-            >
-              Use it here instead
-            </button>
-            <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => setPending(null)}>
-              Cancel
-            </button>
-          </span>
-        </span>
+        <div className="ade-modern-note" data-tone="warn" aria-live="polite" role="group" aria-label="Shortcut already in use">
+          <WarningCircle size={14} weight="fill" />
+          <div className="ade-modern-note-body">
+            <span className="ade-kbp-pending">
+              <span className="ade-kbp-pending-text">
+                <BindingCaps binding={pending.binding} /> is already {pending.conflicts.map((conflict) => conflict.description).join(", ")}.
+              </span>
+              <span className="ade-kbp-pending-actions">
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-size="sm"
+                  onClick={() => {
+                    commit(pending.id, pending.mode, pending.binding, pending.conflicts.map((conflict) => conflict.id));
+                    setPending(null);
+                  }}
+                >
+                  Use it here instead
+                </button>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  onClick={() => setPending(null)}
+                >
+                  Cancel
+                </button>
+              </span>
+            </span>
+          </div>
+        </div>
       );
     }
     const rowNotes = notes.get(definition.id);
-    return rowNotes ? <span className="ade-kbp-warn">{rowNotes.join(" ")}</span> : null;
+    if (!rowNotes) return null;
+    return (
+      <div className="ade-modern-note" data-tone="warn" aria-live="polite">
+        <WarningCircle size={14} weight="fill" />
+        <div className="ade-modern-note-body">{rowNotes.join(" ")}</div>
+      </div>
+    );
   };
 
   const renderKeys = (definition: KeybindingDefinition): React.ReactNode => {
@@ -329,7 +369,8 @@ export function ShortcutsCard({
           {recording.mode === "replace" && labels.length ? (
             <button
               type="button"
-              className="kit-btn kit-btn-ghost"
+              className="ade-modern-btn"
+              data-variant="ghost"
               data-size="sm"
               onClick={() => {
                 setRecording(null);
@@ -339,7 +380,13 @@ export function ShortcutsCard({
               Unassign
             </button>
           ) : null}
-          <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => setRecording(null)}>
+          <button
+            type="button"
+            className="ade-modern-btn"
+            data-variant="ghost"
+            data-size="sm"
+            onClick={() => { setRecording(null); setRowError(null); }}
+          >
             Cancel
           </button>
         </>
@@ -348,21 +395,27 @@ export function ShortcutsCard({
     const isOverridden = overridden.has(definition.id);
     return (
       <>
-        <button
-          type="button"
-          className="kit-icon-btn ade-kbp-icon"
-          data-reveal="hover"
-          title="Add another key"
-          aria-label={`Add another key for ${definition.description}`}
-          hidden={!labels.length}
-          onClick={() => startRecording(definition.id, "add")}
-        >
-          <Plus size={12} />
-        </button>
+        {labels.length ? (
+          <button
+            type="button"
+            className="ade-modern-btn ade-kbp-add-key"
+            data-variant="ghost"
+            data-icon="true"
+            data-size="sm"
+            title="Add another key"
+            aria-label={`Add another key for ${definition.description}`}
+            onClick={() => startRecording(definition.id, "add")}
+          >
+            <Plus size={12} />
+          </button>
+        ) : null}
         {isOverridden ? (
           <button
             type="button"
-            className="kit-icon-btn ade-kbp-icon"
+            className="ade-modern-btn"
+            data-variant="ghost"
+            data-icon="true"
+            data-size="sm"
             title={`Reset to ${bindingLabels(definition.defaultBinding).join(" or ") || "unassigned"}`}
             aria-label={`Reset ${definition.description} to its default`}
             onClick={() => save(withOverride({ overrides }, definition.id, null, definition.defaultBinding, platform))}
@@ -383,46 +436,55 @@ export function ShortcutsCard({
   };
 
   return (
-    <IntegrationCard
+    <ModernSection
+      group="Shortcuts"
       anchor="keyboard-shortcuts"
-      icon={<Command size={16} weight="duotone" />}
-      title="Shortcuts"
+      title="Keyboard shortcuts"
       hint="Click a key to change it. Esc cancels."
-      badge={notes.size ? (
-        <span className="kit-tag" data-tone="warn">{notes.size === 1 ? "1 needs a look" : `${notes.size} need a look`}</span>
-      ) : null}
       actions={(
         <>
-        <SharedSettingsButton group="shortcuts" setting="Shortcuts" only="same" />
-        <button
-          type="button"
-          className="ade-modern-btn"
-          disabled={!overrides.length}
-          onClick={async () => {
-            const ok = await confirmDialog({
-              title: "Reset every shortcut?",
-              message: "Every action goes back to its default keys. Quick slots are not changed.",
-              confirmLabel: "Reset shortcuts",
-            });
-            if (ok) save([]);
-          }}
-        >
-          <ArrowCounterClockwise size={12} />
-          Reset all
-        </button>
+          {notes.size ? (
+            <span className="kit-tag" data-tone="warn">
+              {notes.size === 1 ? "1 needs a look" : `${notes.size} need a look`}
+            </span>
+          ) : null}
+          <SharedSettingsButton group="shortcuts" setting="Shortcuts" only="same" />
+          <button
+            type="button"
+            className="ade-modern-btn"
+            data-size="sm"
+            disabled={!overrides.length}
+            onClick={async () => {
+              const ok = await confirmDialog({
+                title: "Reset every shortcut?",
+                message: "Every action goes back to its default keys. Quick slots are not changed.",
+                confirmLabel: "Reset shortcuts",
+              });
+              if (ok) save([]);
+            }}
+          >
+            <ArrowCounterClockwise size={12} />
+            Reset all
+          </button>
         </>
       )}
     >
       <div className="ade-kbp-toolbar">
-        <div className="kit-seg ade-kbp-scopes" data-case="sentence" role="radiogroup" aria-label="Where the shortcut works">
-          <button type="button" role="radio" aria-checked={activeScope === "all"} onClick={() => setScopeFilter("all")}>
-            All <span className="kit-num">{matching.length}</span>
-          </button>
-          {scopes.map(({ scope, label, rows }) => (
-            <button key={scope} type="button" role="radio" aria-checked={activeScope === scope} onClick={() => setScopeFilter(scope)}>
-              {label} <span className="kit-num">{rows.length}</span>
-            </button>
-          ))}
+        <div className="ade-kbp-scopes-seg">
+          <SettingsSegmented
+            ariaLabel="Where the shortcut works"
+            value={activeScope}
+            options={scopeOptions}
+            onChange={setScopeFilter}
+          />
+        </div>
+        <div className="ade-kbp-scopes-select">
+          <SettingsSelect
+            ariaLabel="Where the shortcut works"
+            value={activeScope}
+            options={scopeOptions}
+            onChange={setScopeFilter}
+          />
         </div>
         <label className="ade-kbp-search">
           <MagnifyingGlass size={13} aria-hidden />
@@ -441,8 +503,8 @@ export function ShortcutsCard({
       {shownScopes.map(({ scope, label, hint, rows }) => (
         <section key={scope} className="ade-kbp-group" aria-label={label}>
           <header className="ade-kbp-group-head">
-            <span className="kit-eyebrow">{label}</span>
-            <span>{hint}</span>
+            <span className="ade-kbp-group-title">{label}</span>
+            <span className="ade-kbp-group-hint">{hint}</span>
           </header>
           <div className="ade-kbp-grid">
             {rows.map((definition) => {
@@ -455,20 +517,20 @@ export function ShortcutsCard({
                   data-active={active || undefined}
                   data-wide={active || rowHint ? "true" : undefined}
                 >
-                  <div className="ade-kbp-row-main">
+                  <div className="ade-kbp-row-head">
                     <span className="ade-kbp-row-title">
                       {overridden.has(definition.id) ? <span className="kit-dot" data-state="accent" title="Changed by you" /> : null}
-                      {definition.description}
+                      <span className="ade-kbp-row-name" title={definition.description}>{definition.description}</span>
                     </span>
-                    {rowHint ? <span className="ade-kbp-row-hint">{rowHint}</span> : null}
+                    <div className="ade-kbp-row-keys">{renderKeys(definition)}</div>
                   </div>
-                  <div className="ade-kbp-row-keys">{renderKeys(definition)}</div>
+                  {rowHint ? <div className="ade-kbp-row-detail">{rowHint}</div> : null}
                 </div>
               );
             })}
           </div>
         </section>
       ))}
-    </IntegrationCard>
+    </ModernSection>
   );
 }

@@ -23,6 +23,10 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { KeepChatsCheckbox, deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
+import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
+import { borrowedComputerName } from "../../../shared/cloudRunnerDeleteWords";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { borrowedRunnersWarningForCloudInstances, useBorrowedWarning } from "./cloudRunnerDeleteNotice";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
@@ -64,11 +68,14 @@ function lanesOfMachines(machines: readonly CloudLaneMachine[]): CloudComputerLi
     .sort((a, b) => (a.lastAwakeAt ?? 0) - (b.lastAwakeAt ?? 0));
 }
 
+/** A computer of the card. `borrowed`: a chat borrowed it, so only "delete" applies and no chat is on it. */
+type LimitLane = CloudComputerLimitLane & { borrowed: boolean };
+
 /** "Awake · in use now", "Asleep 3 days", "Asleep · no lane". */
-function laneStateLine(lane: CloudComputerLimitLane, now: number): string {
+function laneStateLine(lane: LimitLane, now: number): string {
   const when = lane.lastAwakeAt ? formatAgo(lane.lastAwakeAt, now).replace(/ ago$/, "") : null;
   const state = lane.awake ? "Awake · in use now" : when && when !== "just now" ? `Asleep ${when}` : "Asleep";
-  return lane.hasLane === false ? `${state} · no lane` : state;
+  return lane.hasLane === false ? `${state} · ${lane.borrowed ? "borrowed" : "no lane"}` : state;
 }
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -93,7 +100,7 @@ function WayButton({ way, picked, icon, title, line, onPick }: { way: Way; picke
 }
 
 function LanePicker({ lanes, chosen, onChoose, freeOnly, now, label }: {
-  lanes: CloudComputerLimitLane[];
+  lanes: LimitLane[];
   chosen: string | null;
   onChoose: (instanceId: string) => void;
   freeOnly: boolean;
@@ -115,7 +122,7 @@ function LanePicker({ lanes, chosen, onChoose, freeOnly, now, label }: {
             />
             <Desktop size={13} aria-hidden />
             <span className="adecl-limit-pick-name" title={lane.laneName}>{lane.laneName}</span>
-            <span className="adecl-limit-pick-state">{disabled ? "No lane · delete only" : laneStateLine(lane, now)}</span>
+            <span className="adecl-limit-pick-state">{disabled ? `${lane.borrowed ? "Borrowed" : "No lane"} · delete only` : laneStateLine(lane, now)}</span>
           </label>
         );
       })}
@@ -140,7 +147,11 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   const canChange = cloudLaneChangesAvailable();
   // Only Stripe-backed paid plans switch in place with proration; gifted paid plans open fresh Checkout.
   const onPaidPlan = account ? cloudHasStripeSubscription(account) : (detail?.planId ?? "free") !== "free";
-  const lanes = detail?.lanes ?? [];
+  const { runners } = useAdeCloudLaneComputers();
+  const lanes = (detail?.lanes ?? []).map((lane): LimitLane => {
+    const runner = lane.hasLane === false ? runners.find((entry) => entry.instanceId === lane.instanceId) : undefined;
+    return runner ? { ...lane, laneName: borrowedComputerName(runner.name, runner.os), borrowed: true } : { ...lane, borrowed: false };
+  });
   const withLane = lanes.filter((lane) => lane.hasLane !== false);
   const next = detail?.nextPlan ?? null;
   // The next plan's hours, when the catalog has them.
@@ -149,6 +160,9 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   // The first computer each step offers: the one used least lately.
   const freeLane = lanes.find((lane) => lane.instanceId === (freeId ?? withLane[0]?.instanceId)) ?? null;
   const deleteLane = lanes.find((lane) => lane.instanceId === (deleteId ?? lanes[0]?.instanceId)) ?? null;
+  const deleteRunnerWarning = useBorrowedWarning([], () => borrowedRunnersWarningForCloudInstances([deleteLane?.instanceId]));
+  // A borrowed computer has no chats to keep, whatever another one's box said.
+  const keepLaneChats = keepChats && deleteLane?.borrowed !== true;
 
   const run = (work: () => Promise<unknown>) => {
     onClose();
@@ -185,13 +199,16 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
         {deleteLane ? (
           <>
             <p className="adecl-limit-what">
-              {deleteLane.hasLane === false
-                ? "This computer has no lane, so only the computer goes."
-                : keepChats
-                  ? `The lane and its computer are deleted; its chats stay in Work. ${BRAND.NAME} asks first if any work isn't on GitHub.`
-                  : `The lane, its computer and its chats are deleted. ${BRAND.NAME} asks first if any work isn't on GitHub.`}
+              {deleteLane.borrowed ? BORROWED_COMPUTER_GOES : borrowedLead(
+                keepLaneChats ? null : deleteRunnerWarning,
+                deleteLane.hasLane === false
+                  ? `This computer has no lane. ${keepLaneChats ? "It is deleted; any chats on it stay in Work." : "It is deleted with any chats on it."}`
+                  : keepLaneChats
+                    ? `The lane and its computer are deleted; its chats stay in Work. ${BRAND.NAME} asks first if any work isn't on GitHub.`
+                    : `The lane, its computer and its chats are deleted. ${BRAND.NAME} asks first if any work isn't on GitHub.`,
+              )}
             </p>
-            {deleteLane.hasLane !== false ? <KeepChatsCheckbox checked={keepChats} onChange={setKeepChats} /> : null}
+            {deleteLane.borrowed ? null : <KeepChatsCheckbox checked={keepChats} borrowed={deleteRunnerWarning !== null} onChange={setKeepChats} />}
           </>
         ) : null}
       </>
@@ -201,7 +218,7 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
         label: deleteLane.hasLane === false ? "Delete this computer" : "Delete lane and computer",
         variant: "solid",
         disabled: !canChange,
-        onClick: () => run(() => deleteCloudLaneWithCheck({ instanceId: deleteLane.instanceId, laneName: deleteLane.laneName, askFirst: false, keepChats })),
+        onClick: () => run(() => deleteCloudLaneWithCheck({ instanceId: deleteLane.instanceId, laneName: deleteLane.laneName, askFirst: false, keepChats: keepLaneChats })),
       };
     }
   } else if (way === "move" && next) {

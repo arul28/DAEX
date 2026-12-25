@@ -95,6 +95,18 @@ struct LaneBatchManageSheet: View {
       .map(\.id)
   }
 
+  /// Live borrowed DAEX Cloud computers owned by chats in the deletable lanes.
+  private var borrowedComputers: [CloudServerInstance] {
+    var seen = Set<String>()
+    var out: [CloudServerInstance] = []
+    for laneId in deletableLaneIds {
+      for box in syncService.cloudBorrowedInstances(forLaneId: laneId) where seen.insert(box.id).inserted {
+        out.append(box)
+      }
+    }
+    return out
+  }
+
   private var archivableLaneIds: [String] {
     snapshots
       .map(\.lane)
@@ -150,6 +162,13 @@ struct LaneBatchManageSheet: View {
 
           LaneFormSection(title: "Delete") {
             VStack(alignment: .leading, spacing: 12) {
+              if let borrowedWarning = cloudBorrowedDeleteSentence(
+                borrowedComputers,
+                subject: deletableLaneIds.count == 1 ? .lane : .lanes
+              ) {
+                ADESettingsNotice(message: borrowedWarning, tone: .warn)
+              }
+
               LaneChoiceList(items: LaneDeleteMode.allCases) { mode in
                 LaneChoiceRow(
                   title: mode.title,

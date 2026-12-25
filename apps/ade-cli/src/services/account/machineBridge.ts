@@ -56,6 +56,8 @@ import {
   getSharedAccountDirectoryBaseUrl,
 } from "./sharedAccountAuthService";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { worktreeParentOf } from "../../../../desktop/src/shared/linkedWorktree";
+import { folderPresenceOf, type FolderPresence } from "../../../../desktop/src/shared/projectFolderState";
 
 /** Opening a route, including one re-pair. */
 const CONNECT_BUDGET_MS = 25_000;
@@ -90,10 +92,17 @@ export type RemoteProjectRecord = {
   gitOriginUrl: string | null;
   lastOpenedAt: number;
   catalogVisibility?: "recent" | "system";
-  /** False when the folder is gone on that machine; absent from older brains. */
+  /** Whether the folder is on that machine (`FolderPresence`); both absent from older brains. */
   exists?: boolean;
+  folderState?: FolderPresence["folderState"];
   /** The account project this folder is a copy of; absent from older brains. */
   accountProjectId?: string;
+  /** The repository's main folder there, which `pickLiveCheckout` prefers; absent from older brains. */
+  isMain?: boolean;
+  /** The project's CTO lives in this folder (`pickCtoCheckout`). */
+  holdsCto?: boolean;
+  /** The folder is a Git worktree of another checkout there, not a checkout of its own. False: that machine looked. */
+  isWorktree?: boolean;
 };
 
 export type PooledConnection = {
@@ -248,10 +257,14 @@ export function coerceProjects(value: unknown): RemoteProjectRecord[] {
       ...(entry.catalogVisibility === "recent" || entry.catalogVisibility === "system"
         ? { catalogVisibility: entry.catalogVisibility }
         : {}),
-      ...(typeof entry.exists === "boolean" ? { exists: entry.exists } : {}),
+      ...folderPresenceOf(entry),
       ...(typeof entry.accountProjectId === "string" && /^ap_[0-9a-f]{32}$/.test(entry.accountProjectId)
         ? { accountProjectId: entry.accountProjectId }
         : {}),
+      ...(entry.isMain === true ? { isMain: true } : {}),
+      ...(entry.holdsCto === true ? { holdsCto: true } : {}),
+      ...(worktreeParentOf({ rootPath, worktreeOf: entry.worktreeOf }) ? { isWorktree: true }
+        : entry.worktreeOf === null ? { isWorktree: false } : {}),
     }];
   });
 }

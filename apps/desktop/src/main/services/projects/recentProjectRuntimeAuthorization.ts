@@ -1,11 +1,12 @@
 import fs from "node:fs";
-import path from "node:path";
 import { gitRemoteIdentity, isSameGitRepository } from "../github/githubSshAlias";
-import { readGitConfigOriginUrl } from "./recentProjectSummary";
+import { pathsEqual } from "../shared/pathCompare";
+import { findSameFolder, sameFolder } from "../shared/sameFolder";
+import { readGitOriginUrlFromConfigOrGit } from "./recentProjectSummary";
 import type { RecentProjectSummary } from "../../../shared/types";
 
-/** A local checkout a window may reach: its root and the origin something recorded for it. */
-type RuntimeRootCandidate = { rootPath: string; gitOriginUrl: string | null };
+/** A local checkout a window may reach. An origin recorded for it proves nothing, so none is kept here. */
+type RuntimeRootCandidate = { rootPath: string };
 
 /**
  * This machine's registered project at a root, with the repository links the
@@ -13,6 +14,7 @@ type RuntimeRootCandidate = { rootPath: string; gitOriginUrl: string | null };
  * and its account project, so these join its old and new addresses.
  */
 export type RegisteredRuntimeRoot = RuntimeRootCandidate & {
+  gitOriginUrl?: string | null;
   githubRepoId?: number;
   accountProjectId?: string;
   accountProjectUserId?: string;
@@ -20,11 +22,6 @@ export type RegisteredRuntimeRoot = RuntimeRootCandidate & {
 
 /** The repository links of the window's tab when it is on another machine (its copy there). */
 export type PeerRepositoryLinks = { githubRepoId?: number | null; accountProjectId?: string | null };
-
-function runtimeRootKey(rootPath: string): string {
-  const resolved = path.resolve(rootPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
 
 /**
  * A local runtime root a window may reach beyond the ones it shows: a local
@@ -55,31 +52,38 @@ export function authorizeRecentProjectRuntimeRoot(args: {
   /** Hears a registry read that failed (the root is then refused). */
   logger?: { warn(event: string, data?: Record<string, unknown>): void };
 }): string | null {
-  const requestedKey = runtimeRootKey(args.requestedRootPath);
-  const recent = args.localRecentProjects.find((entry) =>
-    entry.kind !== "remote" &&
-    entry.exists &&
-    runtimeRootKey(entry.rootPath) === requestedKey
-  );
-  const candidate = recent
-    ? { rootPath: recent.rootPath, gitOriginUrl: recent.gitOriginUrl ?? null }
-    : registeredCandidate(args.requestedRootPath, requestedKey, args.findRegisteredProject, args.logger);
+  // The brain registers a folder's real path and a recent keeps the spelling
+  // the person opened, so a symlink or another case is the same folder. The
+  // answer is always the root that passed the origin check below. Real paths
+  // of the recents come last: they are one disk read each, on the main thread.
+  const recents = args.localRecentProjects.filter((entry) => entry.kind !== "remote" && entry.exists);
+  const candidate: RuntimeRootCandidate | null =
+    recents.find((entry) => pathsEqual(entry.rootPath, args.requestedRootPath))
+    ?? registeredCandidate(args.requestedRootPath, args.findRegisteredProject, args.logger)
+    ?? findSameFolder(recents, (entry) => entry.rootPath, args.requestedRootPath);
   if (!candidate) return null;
-  // The origin on disk now, over the one recorded: a checkout whose origin
-  // changed since must not pass as the old repository.
-  const originOnDisk = readGitConfigOriginUrl(candidate.rootPath);
-  const candidateOrigin = originOnDisk ?? candidate.gitOriginUrl;
-  const requestedIdentity = gitRemoteIdentity(candidateOrigin);
+  // The origin on disk now, never the one recorded: a checkout whose origin
+  // changed or was removed since must not pass as the old repository. An
+  // origin that comes through `[include]` or `[includeIf]` is git's to answer.
+  // While git gives no answer, nothing says what the origin is, so refuse.
+  let originOnDisk: string | null;
+  try {
+    originOnDisk = readGitOriginUrlFromConfigOrGit(candidate.rootPath, { throwOnTransient: true });
+  } catch (error) {
+    args.logger?.warn("project_runtime.origin_read_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+  const requestedIdentity = gitRemoteIdentity(originOnDisk);
   if (!requestedIdentity) return null;
   const sameOrigin = args.activeOriginIsPeer
     // Another machine's alias belongs to its ssh config, so it never resolves
     // here. The raw origin on disk still matches an older peer that sends the
     // same alias as written.
-    ? isSameGitRepository(candidateOrigin, args.activeGitOriginUrl)
+    ? isSameGitRepository(originOnDisk, args.activeGitOriginUrl)
     : requestedIdentity === gitRemoteIdentity(args.activeGitOriginUrl);
   if (sameOrigin) return candidate.rootPath;
-  // The registry links join only a folder whose origin is read from disk: a
-  // recorded origin would vouch for its own link.
   return sameRegisteredRepository(candidate.rootPath, originOnDisk, args) ? candidate.rootPath : null;
 }
 
@@ -105,7 +109,7 @@ function sameRegisteredRepository(
   }
   const activeRootPath = args.activeRootPath?.trim();
   if (!activeRootPath) return false;
-  const active = currentRegisteredLinks(activeRootPath, readGitConfigOriginUrl(activeRootPath), args);
+  const active = currentRegisteredLinks(activeRootPath, readGitOriginUrlFromConfigOrGit(activeRootPath), args);
   if (!active) return false;
   if (candidate.githubRepoId && active.githubRepoId === candidate.githubRepoId) return true;
   return Boolean(
@@ -132,14 +136,13 @@ function currentRegisteredLinks(
     });
     return null;
   }
-  if (!record || runtimeRootKey(record.rootPath) !== runtimeRootKey(rootPath)) return null;
+  if (!record || !sameFolder(record.rootPath, rootPath)) return null;
   const recorded = gitRemoteIdentity(record.gitOriginUrl);
   return recorded && recorded === gitRemoteIdentity(originOnDisk) ? record : null;
 }
 
 function registeredCandidate(
   requestedRootPath: string,
-  requestedKey: string,
   findRegisteredProject: ((rootPath: string) => RuntimeRootCandidate | null) | undefined,
   logger: { warn(event: string, data?: Record<string, unknown>): void } | undefined,
 ): RuntimeRootCandidate | null {
@@ -154,6 +157,6 @@ function registeredCandidate(
     });
     return null;
   }
-  if (!registered || runtimeRootKey(registered.rootPath) !== requestedKey) return null;
+  if (!registered || !sameFolder(registered.rootPath, requestedRootPath)) return null;
   return fs.existsSync(registered.rootPath) ? registered : null;
 }

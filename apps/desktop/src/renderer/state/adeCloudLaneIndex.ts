@@ -62,13 +62,15 @@ export type AdeCloudComputerFacts = {
  */
 export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true; signedOut?: true; facts?: AdeCloudComputerFacts };
 
-/** A borrowed DAEX Cloud runner computer owned by a local chat (`runnerChatId`). */
+/** A borrowed DAEX Cloud runner computer owned by a chat (`runnerChatId`). */
 export type AdeCloudRunnerComputer = AdeCloudComputerFacts & {
   instanceId: string;
   chatId: string;
   name: string;
   projectOrigin: string | null;
   machineKey: string | null;
+  /** The cloud computers its chat lives on, as the server said: not in the saved copy, a chat moves. */
+  chatInstanceIds?: readonly string[];
 };
 
 export type AdeCloudIndexState = IndexState;
@@ -139,6 +141,7 @@ function parseSavedCloudRunners(raw: unknown): AdeCloudRunnerComputer[] {
       machineKey: typeof row.machineKey === "string" && row.machineKey ? row.machineKey : null,
       state,
       ...(row.os === "mac" ? { os: "mac" as const } : {}),
+      ...(Array.isArray(row.chatInstanceIds) ? { chatInstanceIds: row.chatInstanceIds.filter((id): id is string => typeof id === "string") } : {}),
     }];
   });
 }
@@ -191,7 +194,7 @@ function signature(
   return [
     ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.signedOut ? 1 : 0, computer.restart ?? "", computer.updateFailed ?? ""].join("\u0001")),
     ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}\u0001${computer.signedOut ? 1 : 0}\u0001${computer.facts ? factsSignature(computer.facts) : ""}`),
-    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${factsSignature(runner)}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.chatInstanceIds?.join(",") ?? "?"}\u0001${factsSignature(runner)}`),
   ].join("\u0002");
 }
 
@@ -249,6 +252,7 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
       name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
       projectOrigin: machine.runnerProjectOrigin ?? null,
       machineKey: machine.machineKey?.trim() || null,
+      ...(machine.runnerChatInstanceIds ? { chatInstanceIds: machine.runnerChatInstanceIds } : {}),
     }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   noteCloudLaneComputers(computers, cloudComputers, runners);
@@ -456,16 +460,43 @@ export function useAdeCloudLaneForBinding(binding: OpenProjectBinding | null | u
 
 /**
  * The DAEX Cloud `instanceId` for any binding — lane cloud computers AND bare
- * cloud computers (CTO, Scouts, personal cloud boxes) — or null. Follows the
- * index as reads arrive.
+ * cloud computers (CTO, Scouts, personal cloud boxes) — or null.
  */
-export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | null | undefined): string | null {
-  const index = useAdeCloudLaneComputers();
+export function adeCloudInstanceIdForBinding(
+  binding: OpenProjectBinding | null | undefined,
+  index: Pick<IndexState, "computers" | "cloudComputers"> = state,
+): string | null {
   if (!binding) return null;
   const laneInstanceId = adeCloudLaneForBinding(binding, index.computers)?.instanceId ?? null;
   if (laneInstanceId) return laneInstanceId;
   if (binding.kind !== "remote") return null;
   return adeCloudInstanceIdForMachine({ hostname: binding.hostname, targetId: binding.targetId, machineKey: binding.targetId }, index);
+}
+
+/**
+ * The DAEX Cloud `instanceId` for any binding — lane cloud computers AND bare
+ * cloud computers (CTO, Scouts, personal cloud boxes) — or null. Follows the
+ * index as reads arrive.
+ */
+export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | null | undefined): string | null {
+  const index = useAdeCloudLaneComputers();
+  return adeCloudInstanceIdForBinding(binding, index);
+}
+
+/** The OS of a known DAEX Cloud computer (`"mac"` or `"linux"`). */
+export function adeCloudOsForInstanceId(
+  instanceId: string | null | undefined,
+  index: Pick<IndexState, "computers" | "cloudComputers" | "runners"> = state,
+): "linux" | "mac" {
+  const id = instanceId?.trim();
+  if (!id) return "linux";
+  const lane = index.computers.find((entry) => entry.instanceId === id);
+  if (lane) return lane.os === "mac" ? "mac" : "linux";
+  const box = index.cloudComputers.find((entry) => entry.instanceId === id);
+  if (box?.facts?.os === "mac") return "mac";
+  const runner = index.runners.find((entry) => entry.instanceId === id);
+  if (runner?.os === "mac") return "mac";
+  return "linux";
 }
 
 /** What the account's list last read of a computer with no lane (a scout's, `ChatPaneScope.cloudMachine`), or null. */
@@ -489,6 +520,27 @@ function runnerPriority(runner: AdeCloudRunnerComputer): number {
   return 2;
 }
 
+/** All live (non-deleting) borrowed DAEX Cloud runners owned by any chat in `chatIds`, running first. */
+export function cloudRunnersForChats(
+  chatIds: Iterable<string | null | undefined>,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): readonly AdeCloudRunnerComputer[] {
+  if (!runners.length) return EMPTY_RUNNERS;
+  const ids = new Set<string>();
+  for (const raw of chatIds) {
+    const id = raw?.trim();
+    if (id) ids.add(id);
+  }
+  if (ids.size === 0) return EMPTY_RUNNERS;
+  const matching = runners.filter((runner) => ids.has(runner.chatId) && runner.state !== "deleting");
+  if (!matching.length) return EMPTY_RUNNERS;
+  return matching.sort(
+    (a, b) => runnerPriority(a) - runnerPriority(b)
+      || ((a.os === "mac" ? 1 : 0) - (b.os === "mac" ? 1 : 0))
+      || a.instanceId.localeCompare(b.instanceId),
+  );
+}
+
 /** All live (non-deleting) borrowed DAEX Cloud runners owned by `chatId`, running first. */
 export function cloudRunnersForChat(
   chatId: string | null | undefined,
@@ -496,13 +548,7 @@ export function cloudRunnersForChat(
 ): readonly AdeCloudRunnerComputer[] {
   const id = chatId?.trim();
   if (!id) return EMPTY_RUNNERS;
-  const matching = runners.filter((runner) => runner.chatId === id && runner.state !== "deleting");
-  if (!matching.length) return EMPTY_RUNNERS;
-  return matching.sort(
-    (a, b) => runnerPriority(a) - runnerPriority(b)
-      || ((a.os === "mac" ? 1 : 0) - (b.os === "mac" ? 1 : 0))
-      || a.instanceId.localeCompare(b.instanceId),
-  );
+  return cloudRunnersForChats([id], runners);
 }
 
 /**

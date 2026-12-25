@@ -228,8 +228,18 @@ final class MacDesktopLiveSession: ObservableObject {
   /// mode switch (e.g. 1280×800 virtual → 1440×900 shared) waits for the new frame.
   private var pictureChangeCount: UInt64 = 0
   private var pictureCountBeforeDisplayChange: UInt64?
-  var requestedFit: CGSize?
-  var fitDeadline: TimeInterval = 0
+  private(set) var requestedFit: CGSize?
+  private(set) var fitDeadline: TimeInterval = 0
+
+  var hasActiveDisplayChangeDeadline: Bool {
+    fitDeadline > ProcessInfo.processInfo.systemUptime
+  }
+
+  func syncHostDisplayMode(_ mode: String) {
+    guard displayMode != nil, displayMode != mode, !displayChanges.isChanging, requestedFit == nil else { return }
+    displayMode = mode
+    wantsVirtualDisplay = (mode == "virtual")
+  }
 
   func beginDisplayChange(virtualFit: CGSize?) {
     requestedFit = virtualFit
@@ -239,6 +249,7 @@ final class MacDesktopLiveSession: ObservableObject {
 
   func clearPendingDisplayChange() {
     requestedFit = nil
+    fitDeadline = 0
     pictureCountBeforeDisplayChange = nil
   }
 
@@ -246,15 +257,15 @@ final class MacDesktopLiveSession: ObservableObject {
   /// Keep input suspended until status confirms the host's actual point bounds.
   func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
     displayMode = reply.displayMode
-    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
     if let width = reply.width, let height = reply.height, width > 0, height > 0 {
       requestedFit = CGSize(width: width, height: height)
-      if pictureCountBeforeDisplayChange == nil {
-        pictureCountBeforeDisplayChange = pictureChangeCount
-      }
     } else if reply.displayMode != "virtual" {
       clearPendingDisplayChange()
+      return
     }
+    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
+    pictureCountBeforeDisplayChange = reply.displayUnchanged == true
+      ? nil : (pictureCountBeforeDisplayChange ?? pictureChangeCount)
   }
 
   func hasPictureForDisplay(_ size: CGSize) -> Bool {

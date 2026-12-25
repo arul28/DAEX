@@ -1,4 +1,6 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
+import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../../desktop/src/shared/lead";
+import { unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   assertVoicePayloadSize,
   parseCodexRealtimeStateArgs,
@@ -3508,6 +3510,13 @@ function parseAgentChatArchiveArgs(value: Record<string, unknown>, action: strin
   };
 }
 
+function parseAgentChatDeleteArgs(value: Record<string, unknown>, action: string): AgentChatArchiveArgs & { keepSubagents?: boolean } {
+  return {
+    sessionId: requireString(value.sessionId, `${action} requires sessionId.`),
+    ...(value.keepSubagents === true ? { keepSubagents: true } : {}),
+  };
+}
+
 function parseGetTranscriptArgs(value: Record<string, unknown>): {
   sessionId: string;
   limit?: number;
@@ -5065,14 +5074,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       const byId = new Map(sessions.map((session) => [session.id, session] as const));
       for (let i = 0; i < head.length; i += 1) {
         const row = head[i];
-        let parentId = row.spawnKind === "subagent" ? row.orchestrationParentSessionId?.trim() || null : null;
+        let parentId = row.spawnKind === "subagent" ? unwrapParentSessionId(row.orchestrationParentSessionId) : null;
         let guard = 0;
         while (parentId && !headIds.has(parentId) && guard < 8) {
           const parent = byId.get(parentId);
-          if (!parent || parent.laneId !== row.laneId || !isChatToolType(parent.toolType)) break;
+          if (!parent || (parent.laneId !== row.laneId && !parent.lead) || !isChatToolType(parent.toolType)) break;
           head.push(parent);
           headIds.add(parent.id);
-          parentId = parent.spawnKind === "subagent" ? parent.orchestrationParentSessionId?.trim() || null : null;
+          parentId = parent.spawnKind === "subagent" ? unwrapParentSessionId(parent.orchestrationParentSessionId) : null;
           guard += 1;
         }
       }
@@ -5286,6 +5295,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     if (!match) throw new Error(`Workstream group '${target}' was not found.`);
     return match;
   });
+  register("work.setLead", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const parsed = parseSetSessionLeadArgs(payload);
+    if (args.agentChatService?.setSessionLead) return await args.agentChatService.setSessionLead(parsed);
+    return args.sessionService.setLead(parsed.sessionId, parsed.lead);
+  });
+  register("work.generateLeadAvatar", { viewerAllowed: true, queueable: false }, async (payload) =>
+    await requireService(args.agentChatService, "Agent chat service not available.")
+      .generateLeadAvatar(parseGenerateLeadAvatarArgs(payload)));
   register("session.clearWokeMarker", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "session.clearWokeMarker requires sessionId.");
     return { ok: args.sessionService.clearWokeMarker(sessionId), sessionId };
@@ -6701,7 +6718,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ids: asStringArray(payload.ids),
     }));
   register("chat.delete", { viewerAllowed: true, queueable: true }, async (payload) => {
-    const result = await requireService(args.agentChatService, "Agent chat service not available.").deleteSession(parseAgentChatArchiveArgs(payload, "chat.delete"));
+    const result = await requireService(args.agentChatService, "Agent chat service not available.").deleteSession(parseAgentChatDeleteArgs(payload, "chat.delete"));
     // `recoverable`: whether Recently deleted holds it, so the client offers Undo.
     return { ok: true, recoverable: result?.recoverable !== false };
   });

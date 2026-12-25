@@ -9,10 +9,11 @@ import {
 import type { RecentProjectSummary, RemoteRuntimeConnectionSnapshot } from "../../../shared/types";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import { isLinkedWorktree } from "../../../shared/linkedWorktree";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
 import { canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
-import { arePathsEqual, isSystemTempPath, normalizePathForComparison } from "../../lib/pathUtils";
+import { isSystemTempPath, localPathKey, normalizePathForComparison, sameLocalPath } from "../../lib/pathUtils";
 import type { RemovalCopy, RemoveProjectTarget } from "./RemoveProjectDialog";
 import { repoKeyForUrl } from "./projectCopies";
 import {
@@ -153,7 +154,7 @@ function locationsOfCopies(
   const gitOriginUrl = canonicalAccountProjectOrigin(project) ?? undefined;
   const connections = input.sources.connections;
   const openedAt = (rootPath: string): number => {
-    const recent = facts?.recents.find((entry) => entry.kind !== "remote" && arePathsEqual(entry.rootPath, rootPath));
+    const recent = facts?.recents.find((entry) => entry.kind !== "remote" && sameLocalPath(entry.rootPath, rootPath));
     return recent ? ms(recent.lastOpenedAt) : 0;
   };
   return copies.map((copy): RecentProjectLocation => {
@@ -296,7 +297,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
   // another machine's copy at a path on this disk (F6).
   const usable = recents.filter((recent) => {
     if (recent.kind === "remote") return true;
-    if (input.foreignPaths.has(recent.rootPath)) return false;
+    if (input.foreignPaths.has(localPathKey(recent.rootPath))) return false;
     return recent.exists && !recent.rootPath.includes("ade-project");
   });
 
@@ -314,7 +315,9 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
   // project's row. A folder with a known origin joins by origin only: it can
   // hold another repository now than the one the account lists at its path.
   const thisMachineKey = input.sources.thisMachine?.machineKey ?? null;
-  const placeKey = (computer: string, rootPath: string) => `${computer}\u0000${normalizePathForComparison(rootPath)}`;
+  // This computer's folders compare by its own case rule; another computer's by the path's shape.
+  const placeKey = (computer: string, rootPath: string) =>
+    `${computer}\u0000${!webMode && computer === thisMachineKey ? localPathKey(rootPath) : normalizePathForComparison(rootPath)}`;
   const projectByPlace = new Map<string, AccountProjectView>();
   for (const project of projects) {
     for (const copy of project.copies) {
@@ -338,7 +341,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
   const hiddenLocal: RecentProjectSummary[] = [];
   for (const recent of usable) {
     const origin = originOfRecent(recent);
-    const project = recent.worktreeOf
+    const project = isLinkedWorktree(recent)
       ? undefined
       : (origin ? projectByOrigin.get(origin) : undefined)
         ?? (!origin ? projectAtPlaceOf(recent) : undefined);
@@ -371,7 +374,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
     for (const connection of input.remoteSnapshot?.connections ?? []) {
       if (connection.state !== "connected") continue;
       for (const record of connection.projects ?? []) {
-        if (record.exists === false || record.catalogVisibility === "system") continue;
+        if (record.exists === false || record.catalogVisibility === "system" || isLinkedWorktree(record)) continue;
         if (isSystemTempPath(record.rootPath)) continue;
         if (record.accountProjectId && projectIds.has(record.accountProjectId)) continue;
         const origin = cachedGitRemoteIdentity(record.gitOriginUrl ?? null);

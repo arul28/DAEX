@@ -443,10 +443,12 @@ final class MachineFleet: ObservableObject {
   }
 
   /// Scope steady-state fleet `roster_delta` pushes to the open project's copy
-  /// on each machine while inside a project, and clear the scope on the Hub so
+  /// on each machine while inside a project (a machine with several copies
+  /// keeps sending all: the feed takes one project), and clear the scope on the Hub so
   /// every other project catches up in one delta.
   func syncFleetRosterFocusScope() {
     guard let syncService else { return }
+    syncService.syncFocusedRosterFocusScope()
     if syncService.shouldShowProjectHub {
       for connection in connections.values {
         connection.setRosterFocusProjectId(nil)
@@ -454,7 +456,8 @@ final class MachineFleet: ObservableObject {
       return
     }
     let repos = syncService.remoteReposForActiveProject()
-    let focusByMachine = Dictionary(repos.map { ($0.machineKey, $0.projectId) }, uniquingKeysWith: { first, _ in first })
+    let focusByMachine = Dictionary(grouping: repos, by: \.machineKey)
+      .compactMapValues { $0.count == 1 ? $0[0].projectId : nil }
     for (key, connection) in connections {
       // Only narrow when this machine holds a known copy of the active project;
       // machines with no matching copy keep nil or stay quiet without losing Hub state.
@@ -1208,6 +1211,27 @@ final class MachineFleet: ObservableObject {
         self.publish()
       }
     }
+  }
+
+  /// Mirrors a Lead promote/customize/generate/demote into the in-memory fleet
+  /// roster immediately so open remote chats and the customize sheet read the
+  /// authoritative config without waiting for the next roster delta. When
+  /// `ifStill` is supplied, only updates rows whose current `lead` still matches.
+  @discardableResult
+  func applyLocalSessionLeadUpdate(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    ifStill expectedLead: SessionLeadConfig?? = nil
+  ) -> Bool {
+    var anyChanged = false
+    for connection in connections.values {
+      if connection.applyLocalSessionLeadUpdate(sessionId: sessionId, lead: lead, ifStill: expectedLead) {
+        anyChanged = true
+      }
+    }
+    guard anyChanged else { return false }
+    publish()
+    return true
   }
 
   /// Republish with the order and live set of the last reconcile. Roster

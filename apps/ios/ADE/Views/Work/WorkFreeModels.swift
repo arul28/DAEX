@@ -231,15 +231,23 @@ enum WorkAdeFreeHeldRefusal: String {
 
 /// The code comes in the failure's detail. The minute's limits carry the day's
 /// code too, so only the server's sentence tells a day that is over
-/// (`FLEET_DAY_USED_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`).
+/// (`FLEET_DAY_USED_MESSAGE`, `FLEET_DAY_USED_ALL_MODELS_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`).
 func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeldRefusal? {
   func carries(_ refusal: WorkAdeFreeHeldRefusal) -> Bool {
     message.contains(refusal.rawValue) || detail?.contains(refusal.rawValue) == true
   }
   if carries(.noAds) { return .noAds }
   if carries(.connectGitHub) { return .connectGitHub }
-  let dayOver = message.range(of: "(comes back|resets) at midnight UTC", options: [.regularExpression, .caseInsensitive]) != nil
+  let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
   return carries(.modelDayOver) && dayOver ? .modelDayOver : nil
+}
+
+/// How the server's sentences say the reset.
+private let workAdeFreeResetWords = "at midnight UTC"
+
+/// The server's sentence with its reset in the person's own time, for a refusal at `date`.
+func workAdeFreeLocalReset(_ message: String, at date: Date) -> String {
+  message.replacingOccurrences(of: workAdeFreeResetWords, with: "at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))", options: .caseInsensitive)
 }
 
 func workIsAdeFreeModel(_ modelId: String?) -> Bool {
@@ -341,12 +349,14 @@ func workCloudNothingSignedIn(_ facts: WorkCloudSignInFacts?) -> Bool? {
 /// The free model a new DAEX Cloud chat starts on when the account has
 /// nothing to run one with there, or nil (`cloudChatFreeDefaultModelId` in
 /// `shared/freeModels.ts`): the first of `workAdeFreeDefaultAliases` DAEX Cloud
-/// lists while they run for this person and they have not said no (the first message
-/// asks, in `submitOnCloud`), else OpenCode Zen's (`workZenFreeDefaultModelId`).
+/// lists while they run for this person, their day has room left and they have not
+/// said no (the first message asks, in `submitOnCloud`), else OpenCode Zen's
+/// (`workZenFreeDefaultModelId`).
 func workCloudFreeDefaultModelId(freeModels: CloudFreeModelsState?, listedModelIds: [String]) -> String? {
   if let freeModels, freeModels.available, freeModels.locked == nil,
      freeModels.throttle != CloudFreeModelsState.paused,
-     freeModels.consent != CloudSponsoredState.declined {
+     freeModels.consent != CloudSponsoredState.declined,
+     freeModels.usage.map({ $0.at(Date()).leftPercent > 0 }) ?? true {
     for alias in workAdeFreeDefaultAliases {
       if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }) { return id }
     }

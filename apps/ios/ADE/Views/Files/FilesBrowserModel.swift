@@ -273,17 +273,19 @@ final class FilesBrowserModel: ObservableObject {
   }
 
   /// A workspace of another computer names it. Once the project is open on that
-  /// computer, its workspaces go by their own ids.
+  /// computer, its workspaces go by their own ids; those of its other checkouts
+  /// keep naming it.
   private func ownIds(_ route: FilesTabRoute, among local: [FilesWorkspace]) -> FilesTabRoute {
     guard sync.activeProjectId != nil, let computer = sync.focusedMachineKey else { return route }
     func own(_ workspaceId: String) -> String {
-      guard let remote = workParseRemoteLaneId(workspaceId), remote.machineKey == computer else { return workspaceId }
+      guard let remote = workParseRemoteLaneId(workspaceId), remote.machineKey == computer,
+            !sync.isLaneOfOtherCheckout(workspaceId) else { return workspaceId }
       return local.first { $0.laneId == remote.laneId }?.id ?? remote.laneId
     }
     var next = route
     next.workspaceId = route.workspaceId.map(own)
     if let side = route.side { next.side?.workspaceId = own(side.workspaceId) }
-    next.remoteLanes = route.remoteLanes?.filter { $0.machineKey != computer }
+    next.remoteLanes = route.remoteLanes?.filter { sync.isLaneOfOtherCheckout($0.lane.id) }
     return next
   }
 

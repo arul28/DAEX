@@ -263,6 +263,8 @@ export type ComputerRow = {
    * Kept in `cloud_bot_computers`, not on the row: set only on rows read through `withBotLinks`.
    */
   bot_id?: string | null;
+  /** That link came from a scout launch, not from a CTO home (a person's general computer, with a clone of its repository). Hydrated alongside `bot_id`. */
+  bot_launched?: boolean;
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
   /**
@@ -928,7 +930,7 @@ export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boo
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   rows: T[],
@@ -943,8 +945,8 @@ export async function withBotLinks<
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
   const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
-      .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
+    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
       .catch((error: unknown) => {
@@ -975,6 +977,7 @@ export async function withBotLinks<
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
+    row.bot_launched = link?.launched === 1;
     row.bot_project_origin = link?.bot_project_origin ?? null;
     const runner = runnerById.get(row.instance_id);
     row.runner_chat_id = runner?.chat_id ?? null;
@@ -992,7 +995,7 @@ export async function withBotLinks<
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -1148,11 +1151,15 @@ export function statusGuard(computer: Pick<ComputerRow, "instance_id" | "status"
  * provider bills ADE: a stretch that closes (a stop, a delete) rounds up to
  * the next minute, and one that only settles part of itself (a restart at a
  * rate change or a period's turn, `partial`) charges the whole minutes so far
- * and leaves the rest open. Every other computer is charged to the ms.
+ * and leaves the rest open. Every other computer is charged to the ms. One
+ * whose delete waits is never charged past that delete's moment, whoever closes
+ * the stretch: one that finished its start after it is charged nothing.
  */
-export function stretchChargeEnd(computer: Pick<ComputerRow, "awake_since" | "provider">, upTo: number, partial: boolean): number {
+export function stretchChargeEnd(computer: Pick<ComputerRow, "awake_since" | "provider" | "mac_delete_after_save_at">, upTo: number, partial: boolean): number {
   const start = computer.awake_since;
-  if (start == null || computer.provider !== "nomac" || upTo <= start) return upTo;
+  if (start == null || upTo <= start) return upTo;
+  if (computer.mac_delete_after_save_at != null) upTo = Math.min(upTo, Math.max(start, computer.mac_delete_after_save_at));
+  if (computer.provider !== "nomac") return upTo;
   const minutes = (upTo - start) / 60_000;
   return start + (partial ? Math.floor(minutes) : Math.ceil(minutes)) * 60_000;
 }
@@ -1285,16 +1292,67 @@ export function freeWakeStatements(env: CloudDb, computer: ComputerRow, closedAt
     `).bind(computer.instance_id, day, computer.user_id, ms, computer.multiplier_milli, ...guard.binds, ...window.binds));
 }
 
+/** How long a move's new computer may run free at most, from its making: past every wait a move has (`moves.ts`). */
+const MOVE_FREE_MAX_MS = 3 * 60 * 60_000;
+
+/**
+ * A move charges one computer at a time: its new one runs free from its start
+ * until the old one is gone (`endFreeWindow`), as the old one is
+ * charged meanwhile. The window is as an update's: the meter waits at its end,
+ * and the free time lands in `free_ms`. Null when nothing is metered yet, one
+ * is open, or the move ran past `MOVE_FREE_MAX_MS`: the new one is charged
+ * again from there. The write holds only while the meter is the one read and
+ * the row is still a move's.
+ */
+export function moveFreeStatement(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement | null {
+  const start = computer.awake_since;
+  const until = computer.created_at + MOVE_FREE_MAX_MS;
+  if (start == null || start > now || computer.free_wake_started_at != null || until <= now) return null;
+  return env.DB.prepare(`
+    update cloud_computers set awake_since = ?, free_wake_started_at = ?, free_wake_until = ?
+    where instance_id = ? and awake_since = ? and free_wake_started_at is null and moving_from is not null and deleted_at is null
+  `).bind(until, start, until, computer.instance_id, start);
+}
+
+/**
+ * Ends an open free window now: its time so far is recorded and the meter runs
+ * from here. Nothing when none is open. Both writes hold to the window that
+ * was read: the daily settle records the earlier days of one and moves its
+ * start (`recordPastFreeTime`), and a window cleared after that with its time
+ * unwritten would be charged by the reconcile. One that moved is read again.
+ */
+export async function endFreeWindow(env: CloudDb, computer: ComputerRow, now: number): Promise<void> {
+  let read: ComputerRow | null = computer;
+  for (let tries = 0; read && tries < 3; tries += 1) {
+    if (read.awake_since == null || read.awake_since <= now || read.free_wake_started_at == null) return;
+    const guard = statusGuard(read);
+    const window = freeWindowGuard(read);
+    const results = await env.DB.batch([
+      ...freeWakeStatements(env, read, now, guard),
+      env.DB.prepare(`update cloud_computers set awake_since = ?, free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql} and ${window.sql}`)
+        .bind(now, read.instance_id, ...guard.binds, ...window.binds),
+    ]);
+    if (results.at(-1)?.meta.changes === 1) return;
+    read = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(computer.instance_id).first<ComputerRow>();
+  }
+  if (read) throw new Error("DAEX Cloud couldn't end this computer's free time.");
+}
+
+/** How long an owed delete's free time may run before the meter would start again: never in practice (it is reported long before). */
+const DELETE_OWED_FREE_MS = 365 * 86_400_000;
+
 /**
  * A computer whose delete the person asked for but the provider refused (a
- * launch's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
+ * launch's or an undone move's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and
- * the reconcile agree. Empty when nothing is metered.
+ * the reconcile agree. Empty when nothing is metered: a stretch one still
+ * starting opens later charges nothing (`stretchChargeEnd`).
  */
-export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, at: number, until: number): D1PreparedStatement[] {
+export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, at: number): D1PreparedStatement[] {
   if (computer.awake_since == null) return [];
+  const until = at + DELETE_OWED_FREE_MS;
   const guard = statusGuard(computer);
   const statements = [
     ...settleStatements(env, computer, at, guard),
@@ -1310,7 +1368,7 @@ export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, a
 }
 
 /** What the computer's open stretch has used up to `now`, in milli (0 while nothing is open). */
-export function liveMilli(computer: Pick<ComputerRow, "awake_since" | "multiplier_milli" | "provider">, now: number): number {
+export function liveMilli(computer: Pick<ComputerRow, "awake_since" | "multiplier_milli" | "provider" | "mac_delete_after_save_at">, now: number): number {
   // A running Mac counts its minute so far as whole, as its stop will charge it.
   return computer.awake_since == null ? 0 : hoursMilliFor(stretchChargeEnd(computer, now, false) - computer.awake_since, computer.multiplier_milli);
 }
@@ -1465,6 +1523,17 @@ export const LAUNCH_COMPUTER_DELETED = "This launch's DAEX Cloud computer was de
 /** The same ending as rows saved before the rename hold it; compare stored errors with both. */
 export const LEGACY_LAUNCH_COMPUTER_DELETED = "This launch's ADE Cloud computer was deleted before it finished. Retry makes a new one.";
 
+/**
+ * A deleted computer's unfinished launch ends too, or the web and phone list it as running for good.
+ * Not a Retry in flight ('retrying'): that launch is getting a new computer.
+ */
+export function endLaunchOfComputerStatement(env: CloudDb, instanceId: string, now: number): D1PreparedStatement {
+  return env.DB.prepare(`
+    update cloud_launches set state = 'failed', error = ?, updated_at = ?
+    where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
+  `).bind(LAUNCH_COMPUTER_DELETED, now, instanceId);
+}
+
 /** Settles an open stretch and marks the computer deleted, for after the provider's delete. */
 export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement[] {
   // Guarded: two deletes of one computer charge its last stretch once. A free
@@ -1487,12 +1556,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
   statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
-  // Its unfinished launch ends too, or the web and phone list it as running for good.
-  // Not a Retry in flight ('retrying'): that launch is getting a new computer.
-  statements.push(env.DB.prepare(`
-    update cloud_launches set state = 'failed', error = ?, updated_at = ?
-    where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
-  `).bind(LAUNCH_COMPUTER_DELETED, now, computer.instance_id));
+  statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now));
   return statements;
 }
 
@@ -1530,6 +1594,25 @@ function refusedDeleteStatement(env: CloudDb, computer: Pick<ComputerRow, "insta
  */
 export type DeleteArgs = { who: string | null; reason: string; powerReason?: string };
 
+/** Whether the `cloud_jobs` row `job` is a server's move to the `cloud_computers` row `target`, which it names only once it adopted it. */
+export const serverMoveToSql = (job: string, target: string): string =>
+  `${job}.user_id = ${target}.user_id and ${job}.kind = 'move' and (${job}.target_instance_id = ${target}.instance_id or ${job}.target_launch_id = ${target}.request_id)`;
+
+/**
+ * The live computers that took the place of computer `?2` of account `?1`, through every size change since
+ * (`cloud_computer_moves`). A chat with work there after `moved_at` never went along.
+ */
+export const REPLACED_BY_SQL = `(
+  with recursive took(instance_id, moved_at) as (
+    select target_instance_id, created_at from cloud_computer_moves where user_id = ?1 and source_instance_id = ?2
+    union
+    select m.target_instance_id, min(m.created_at, took.moved_at) from took
+    join cloud_computer_moves m on m.source_instance_id = took.instance_id and m.user_id = ?1
+  )
+  select t.instance_id, t.machine_key, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
+  where t.user_id = ?1 and t.deleted_at is null and t.mac_delete_after_save_at is null
+)`;
+
 /**
  * The log entry and the closed row for a computer that's gone. A row marked to
  * keep its lane (`lane_keep_reason`, set just before the delete) writes the
@@ -1552,6 +1635,27 @@ export function closedComputerStatements(
     `).bind(computer.instance_id, computer.user_id, args.powerReason ?? args.reason, now, computer.instance_id),
     // Before the close below clears the lane's facts.
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
+    // Which computer took its place, for a size change it was in, whoever closes it: a close after a crash (the tick
+    // finding the computer gone) says so too. Not before: until its files are copied, the new computer holds none of
+    // its chats, and may never.
+    ...(args.reason === "account_deleted" ? [] : [env.DB.prepare(`
+      insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
+      select t.moving_from, t.instance_id, t.user_id, ? from cloud_computers t where t.user_id = ? and t.moving_from = ? and t.deleted_at is null
+        and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
+    `).bind(now, computer.user_id, computer.instance_id),
+    // What clients did to its sessions and it never read is the new one's to do, and a delete can still be taken back
+    // there. By the link, as a change that ended with both computers has no mark left; a session with later work here
+    // never went along, nor did what was deleted with it.
+    env.DB.prepare(`
+      update or ignore cloud_session_edits set machine_key = m.machine_key from (
+        select machine_key, moved_at from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc limit 1
+      ) m
+      where cloud_session_edits.user_id = ?1 and cloud_session_edits.machine_key = ?3
+        and not exists (select 1 from cloud_chat_copies k where k.user_id = ?1 and k.machine_key = ?3
+          and k.chat_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
+        and not exists (select 1 from cloud_session_copies k where k.user_id = ?1 and k.machine_key = ?3
+          and k.session_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
+    `).bind(computer.user_id, computer.instance_id, computer.machine_key ?? "")]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
@@ -1622,6 +1726,12 @@ function forgetMachineStatements(env: CloudDb, computer: ComputerRow, now: numbe
     env.DB.prepare(`delete from account_lane_index_state where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
       .bind(computer.user_id, key, ...unshared.binds),
   ];
+}
+
+/** The new computer of a size change holds the old one's chats (`chatsOnLiveComputers`), also when the old one stays. */
+export function tookPlaceStatement(env: CloudDb, move: { sourceId: string; targetId: string; userId: string }, now: number): D1PreparedStatement {
+  return env.DB.prepare("insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values (?, ?, ?, ?)")
+    .bind(move.sourceId, move.targetId, move.userId, now);
 }
 
 /** A computer the provider no longer has, though nobody here deleted it. */
@@ -3165,4 +3275,18 @@ export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" 
     .bind(userId, kind, source, micros, now, ...binds));
   return statements;
 }
+
+/**
+ * The hourly total of `spendStatements` for a charge that comes after its account was deleted, so the delete doesn't
+ * hide the money from the backstop. The total names no account. `user` reads the charge's account id, by then a hash
+ * (`accountDeletion.ts`). Of what `unverifiedSql` asks only the GitHub and card claims are left under it: a deleted
+ * account that had paid or was exempt with neither still counts, which can only trip the backstop sooner.
+ */
+export const deletedSpendStatement = (env: CloudDb, kind: "free_models", micros: number, now: number, user: { sql: string; binds: unknown[] }): D1PreparedStatement =>
+  env.DB.prepare(`insert into cloud_unverified_spend_buckets select ?,?,?,? from (${user.sql}) charged where ? > 0
+    and not exists (select 1 from cloud_accounts a where a.user_id = charged.user_id and a.deleted_at is null and not exists (select 1 from account_erasures e where e.user_id = a.user_id))
+    and not exists (select 1 from cloud_free_github_claims g where g.user_id = charged.user_id)
+    and not exists (select 1 from cloud_free_card_claims c where c.user_id = charged.user_id)
+    on conflict do update set micros = micros + excluded.micros, updated_at = excluded.updated_at`)
+    .bind(Math.floor(now / 3_600_000), kind, micros, now, ...user.binds, micros);
 

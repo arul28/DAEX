@@ -3,6 +3,8 @@ import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { BRAND } from "../../../shared/brand";
+import { borrowedRunnersWarningForLanes, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedLead } from "../cloudLane/borrowedLead";
 
 export type HistoryLaneActionId =
   | "fetch"
@@ -347,8 +349,14 @@ async function promptOrCancel(title: string, fallback: string): Promise<string |
   return trimmed ? trimmed : null;
 }
 
-async function promptConfirmOrCancel(text: string, expected: string, options: HistoryConfirmOptions = {}): Promise<boolean> {
-  const value = await promptDialog({ ...splitQuestion(text), placeholder: expected, ...options });
+/** `borrowed`: the sentence that names borrowed computers. It goes under the question, never into the title. */
+async function promptConfirmOrCancel(
+  text: string,
+  expected: string,
+  { borrowed, ...options }: HistoryConfirmOptions & { borrowed?: string | null } = {},
+): Promise<boolean> {
+  const { title, message } = splitQuestion(text);
+  const value = await promptDialog({ title, message: borrowedLead(borrowed, message), placeholder: expected, ...options });
   return value?.trim() === expected;
 }
 
@@ -519,10 +527,12 @@ export async function runHistoryLaneAction(args: {
       }
       case "delete_lane_worktree": {
         const currentName = laneName?.trim() || "this lane";
+        if (!(await readBorrowersOnce(pin))) return;
+        const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
         if (!await promptConfirmOrCancel(
           `Delete ${currentName}'s ${BRAND.NAME} lane and worktree? Type delete to confirm. The local branch stays.`,
           "delete",
-          { confirmLabel: "Delete", destructive: true },
+          { confirmLabel: "Delete", destructive: true, borrowed: runnerWarning },
         )) {
           return;
         }
@@ -535,10 +545,12 @@ export async function runHistoryLaneAction(args: {
         const remote = await window.ade.git.getOriginRemote({ laneId }, pin);
         const branch = remote.branch?.trim() || "";
         const expected = branch || "delete";
+        if (!(await readBorrowersOnce(pin))) return;
+        const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
         const message = branch
           ? `Delete this ${BRAND.NAME} lane, worktree, and local branch "${branch}"? Type ${branch} to confirm.`
           : `Delete this ${BRAND.NAME} lane, worktree, and local branch? Type delete to confirm.`;
-        if (!await promptConfirmOrCancel(message, expected, { confirmLabel: "Delete", destructive: true })) {
+        if (!await promptConfirmOrCancel(message, expected, { confirmLabel: "Delete", destructive: true, borrowed: runnerWarning })) {
           return;
         }
         await window.ade.lanes.delete({ laneId, deleteBranch: true, force: false }, pin);

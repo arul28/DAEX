@@ -2,6 +2,7 @@ import { OWNER_MAC_TESTERS_PATH, handleOwnerMacTesters } from "./macSwitch";
 import { OWNER_UPSTREAM_PATH, handleOwnerUpstream } from "./upstream";
 import { OWNER_MAC_TEMPLATE_PATH, handleOwnerMacTemplate } from "./macDrives";
 import { stopAccountMacs } from "./macProvider";
+import { deletedAccountKey } from "./accountDeletion";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
 import { blockEmailHash, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
@@ -189,14 +190,15 @@ async function reopenComputer(env: CloudEnv, provider: CloudProvider, computer: 
 /**
  * The account's GitHub id (its grant, else its free-plan claim) and its cards:
  * the ones that unlocked its free hours and the ones saved on its Stripe
- * customer (best effort: Stripe failing never stops a block).
+ * customer (best effort: Stripe failing never stops a block). What a deletion
+ * keeps is under `gone`, so deleting the account first doesn't escape a block.
  */
-async function identityOf(env: CloudEnv, userId: string, blockIp = false) {
+async function identityOf(env: CloudEnv, userId: string, gone: string, blockIp = false) {
   const [github, claimed, customer] = await Promise.all([
     env.DB.prepare(`
-      select coalesce((select github_user_id from github_app_grants where user_id = ?), (select github_user_id from cloud_free_github_claims where user_id = ?)) as github_user_id
-    `).bind(userId, userId).first<{ github_user_id: number | null }>(),
-    env.DB.prepare("select card_fingerprint from cloud_free_card_claims where user_id = ?").bind(userId).all<{ card_fingerprint: string }>(),
+      select coalesce((select github_user_id from github_app_grants where user_id = ?), (select github_user_id from cloud_free_github_claims where user_id in (?, ?))) as github_user_id
+    `).bind(userId, userId, gone).first<{ github_user_id: number | null }>(),
+    env.DB.prepare("select card_fingerprint from cloud_free_card_claims where user_id in (?, ?)").bind(userId, gone).all<{ card_fingerprint: string }>(),
     env.DB.prepare("select stripe_customer_id from cloud_accounts where user_id = ?").bind(userId).first<{ stripe_customer_id: string | null }>(),
   ]);
   const saved = customer?.stripe_customer_id
@@ -210,7 +212,7 @@ async function identityOf(env: CloudEnv, userId: string, blockIp = false) {
     reportCloudFailure("cloud.block_email_hash_failed", { surface: "worker", component: "cloud-safety" });
     return null;
   });
-  const ipPrefixHash = blockIp ? await lastFreeNetwork(env, userId) : null;
+  const ipPrefixHash = blockIp ? await lastFreeNetwork(env, userId, gone) : null;
   return { githubUserId: github?.github_user_id ?? null, cards, emailHash, ipPrefixHash };
 }
 
@@ -228,17 +230,23 @@ function blockRowStatement(env: CloudEnv, row: { userId: string | null; githubUs
  * loses none of them; it throws, and the owner can send the block again.
  */
 export async function blockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, reason: string, now: number, waitUntil?: CloudWaitUntil, options: { hardLock?: boolean; blockIp?: boolean } = {}): Promise<BlockSummary> {
-  const alreadyBlocked = await isCloudBlocked(env, userId);
+  const gone = await deletedAccountKey(userId);
+  // While a deletion still repeats, a sign-in token may work: the ID refuses it, and the next run moves the block to the
+  // hash (`accountErasure.ts`). After the last run, the block goes there itself.
+  const erased = await env.DB.prepare(`select 1 from cloud_accounts where user_id = ?1 and deleted_at is not null
+    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first();
+  const listedAs = erased ? gone : userId;
+  const alreadyBlocked = await isCloudBlocked(env, listedAs);
   // The owner needs the current identity even if this user just changed email.
   forgetNotBlocked(userId);
-  const { githubUserId, cards, emailHash, ipPrefixHash } = await identityOf(env, userId, options.blockIp);
+  const { githubUserId, cards, emailHash, ipPrefixHash } = await identityOf(env, userId, gone, options.blockIp);
   await env.DB.batch([
     ...(!alreadyBlocked ? [
-      blockRowStatement(env, { userId, githubUserId, card: cards[0] ?? null, reason, now }),
-      ...cards.slice(1).map((card) => blockRowStatement(env, { userId, githubUserId: null, card, reason, now })),
+      blockRowStatement(env, { userId: listedAs, githubUserId, card: cards[0] ?? null, reason, now }),
+      ...cards.slice(1).map((card) => blockRowStatement(env, { userId: listedAs, githubUserId: null, card, reason, now })),
     ] : []),
     env.DB.prepare("update cloud_blocks set email_hash = coalesce(?,email_hash), ip_prefix_hash = coalesce(?,ip_prefix_hash) where user_id = ?")
-      .bind(emailHash, ipPrefixHash, userId),
+      .bind(emailHash, ipPrefixHash, listedAs),
     env.DB.prepare("update daex_git_tokens set revoked_at = ? where user_id = ? and revoked_at is null").bind(now, userId),
     ...(options.hardLock ? [env.DB.prepare("update daex_hosted_repos set hard_locked_at = ?, hard_lock_reason = ? where user_id = ?")
       .bind(now, reason, userId)] : []),
@@ -297,7 +305,7 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   }
   const subscriptionCancelled = cancelled > 0;
   if (!alreadyBlocked) {
-    await reportCloudAbuse(env, "account_blocked", userId, { reason, computers: computers.length, stopped, failed, subscriptionCancelled, billingFailed: billingFailure != null || compFailure != null }, now);
+    await reportCloudAbuse(env, "account_blocked", listedAs, { reason, computers: computers.length, stopped, failed, subscriptionCancelled, billingFailed: billingFailure != null || compFailure != null }, now);
     captureCloudSafety(env, waitUntil, userId, "blocked", "block", now);
   }
   if (billingFailure) throw billingFailure;
@@ -308,10 +316,12 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
 /**
  * Takes the account off the block list. Its computers get the internet back
  * but stay stopped (the person starts them). A cancelled plan stays cancelled.
+ * A deleted account's block is under its hash (`accountDeletion.ts`) and still
+ * covers its email and network, so that one goes too.
  */
 export async function unblockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<{ removed: number; reopened: number }> {
   const [removed] = await env.DB.batch([
-    env.DB.prepare("delete from cloud_blocks where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_blocks where user_id in (?, ?)").bind(userId, await deletedAccountKey(userId)),
     env.DB.prepare("update daex_hosted_repos set hard_locked_at = null, hard_lock_reason = null where user_id = ?").bind(userId),
   ]);
   let reopened = 0;

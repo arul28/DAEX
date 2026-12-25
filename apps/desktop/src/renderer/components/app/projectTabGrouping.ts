@@ -13,6 +13,7 @@ import {
   THIS_MACHINE_ID as LOCAL_MACHINE_ID,
   THIS_MACHINE_NAME as LOCAL_MACHINE_NAME,
 } from "../../../shared/machineIdentity";
+import { localPathKey } from "../../lib/pathUtils";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import type { AccountProjectView } from "../../../shared/accountProject";
 export { LOCAL_MACHINE_ID, LOCAL_MACHINE_NAME };
@@ -636,17 +637,13 @@ export function isAccountNoCopyLocation(summary: Pick<RecentProjectSummary, "kin
   return summary.kind === "remote" && summary.remote?.targetId === ACCOUNT_NO_COPY_TARGET_ID;
 }
 
-function connectionKeyOf(connection: RemoteRuntimeConnectionSnapshot["connections"][number]): string {
-  return connection.target.pairedMachine?.machineKey?.trim() || connection.target.id;
-}
-
 /**
  * The folders on this computer that are another machine's copy (F6). A path
  * can exist on two machines, and on a dev Mac a test machine's clone even
  * lives on this disk. A recent row at such a path is not this computer's
  * copy when the account lists the path on another machine and lists this
  * computer's copies without it. Empty until the account list and this
- * computer's machine key are both known.
+ * computer's machine key are both known. Holds `localPathKey` keys.
  */
 export function foreignCopyPaths(args: {
   projects: readonly AccountProjectView[] | null;
@@ -660,7 +657,7 @@ export function foreignCopyPaths(args: {
   for (const project of projects) {
     for (const copy of project.copies) {
       if (copy.machineKey === thisMachineKey) {
-        mine.add(copy.rootPath);
+        mine.add(localPathKey(copy.rootPath));
         publishesHere = true;
       }
     }
@@ -668,164 +665,8 @@ export function foreignCopyPaths(args: {
   if (!publishesHere) return foreign;
   for (const project of projects) {
     for (const copy of project.copies) {
-      if (copy.machineKey !== thisMachineKey && !mine.has(copy.rootPath)) foreign.add(copy.rootPath);
+      if (copy.machineKey !== thisMachineKey && !mine.has(localPathKey(copy.rootPath))) foreign.add(localPathKey(copy.rootPath));
     }
   }
   return foreign;
-}
-
-/**
- * Home rows with the account's projects: `shownGroups` (the recents), with
- * each account copy no recent row shows added to its project's row, then a
- * row for each account project no recent row shows (added or cloned on
- * another machine). Each copy is a location: this computer's folder, a
- * connected machine's checkout, or a machine with no saved connection
- * (`account-machine:<key>`, which opens the no-machine tab).
- */
-export function accountProjectGroups(args: {
-  projects: readonly AccountProjectView[];
-  shownGroups: readonly RecentProjectGroup[];
-  remoteSnapshot?: RemoteRuntimeConnectionSnapshot | null;
-  thisMachineKey: string | null;
-  machineNames?: Readonly<Record<string, string>>;
-  /** A shown row's machine id to its account machine key, when they differ (the web). */
-  accountMachineKeys?: ReadonlyMap<string, string>;
-}): RecentProjectGroup[] {
-  const { projects, shownGroups, remoteSnapshot = null, thisMachineKey, machineNames = {}, accountMachineKeys } = args;
-  const connections = remoteSnapshot?.connections ?? [];
-  // The shown row of each repository, by origin.
-  const shownByOrigin = new Map<string, number>();
-  shownGroups.forEach((group, index) => {
-    for (const location of group.locations) {
-      const origin = cachedGitRemoteIdentity(location.summary.gitOriginUrl ?? location.summary.remote?.gitOriginUrl ?? null);
-      if (origin && !shownByOrigin.has(origin)) shownByOrigin.set(origin, index);
-    }
-  });
-  const shown = [...shownGroups];
-  const groups: RecentProjectGroup[] = [];
-  for (const project of projects) {
-    const origins = [project.repoKey, ...project.aliases]
-      .map((key) => cachedGitRemoteIdentity(key.startsWith("repo:") ? key.slice("repo:".length) : key))
-      .filter((origin): origin is string => origin != null);
-    const shownIndex = origins.map((origin) => shownByOrigin.get(origin)).find((index) => index != null);
-    const address = project.repoKey.startsWith("repo:") ? project.repoKey.slice("repo:".length) : project.repoKey;
-    const gitOriginUrl = `https://${address}`;
-    const locations: RecentProjectLocation[] = [];
-    for (const copy of project.copies) {
-      const lastOpenedAt = copy.lastSeenAt > 0 ? new Date(copy.lastSeenAt).toISOString() : "";
-      if (thisMachineKey && copy.machineKey === thisMachineKey) {
-        locations.push({
-          summary: { rootPath: copy.rootPath, displayName: project.displayName ?? project.name, lastOpenedAt, exists: true, kind: "local", gitOriginUrl },
-          recentKey: null,
-          machineId: LOCAL_MACHINE_ID,
-          machineName: LOCAL_MACHINE_NAME,
-          connectionState: null,
-          reachable: true,
-        });
-        continue;
-      }
-      const connection = connections.find((entry) => connectionKeyOf(entry) === copy.machineKey) ?? null;
-      const row = connection?.projects?.find((entry) => entry.projectId === copy.checkoutId)
-        ?? connection?.projects?.find((entry) => entry.rootPath === copy.rootPath)
-        ?? null;
-      const targetId = connection ? connection.target.id : `${ACCOUNT_MACHINE_TARGET_PREFIX}${copy.machineKey}`;
-      const runtimeName = connection
-        ? connection.target.name?.trim() || connection.target.hostname || connection.target.id
-        : machineNames[copy.machineKey]?.trim() || "Another computer";
-      const state = connection?.state ?? "idle";
-      locations.push({
-        summary: {
-          rootPath: copy.rootPath,
-          displayName: project.displayName ?? project.name,
-          lastOpenedAt,
-          exists: row?.exists !== false,
-          kind: "remote",
-          gitOriginUrl,
-          remote: {
-            targetId,
-            projectId: row?.projectId ?? copy.checkoutId,
-            runtimeName,
-            hostname: connection?.target.hostname ?? "",
-            gitOriginUrl,
-            iconDataUrl: project.iconSource ? project.iconDataUrl ?? null : row?.icon?.dataUrl ?? null,
-            ...(connection?.target.transport ? { transport: connection.target.transport } : {}),
-          },
-        },
-        recentKey: null,
-        machineId: targetId,
-        machineName: runtimeName,
-        connectionState: state,
-        reachable: state === "connected" && row != null && row.exists !== false,
-      });
-    }
-    if (shownIndex != null) {
-      // Until this computer's identity is read, its copy looks like another
-      // computer's (`account-machine:`); merging then would list it twice.
-      if (!thisMachineKey && !accountMachineKeys) continue;
-      // A recent row shows this repository: add the copies on computers it
-      // lacks (a computer with no saved connection, for example).
-      const group = shown[shownIndex]!;
-      // By machine: a recent row's path can be spelled another way than the account's.
-      const has = new Set(group.locations.flatMap((location) => {
-        const accountKey = accountMachineKeys?.get(location.machineId);
-        return accountKey ? [location.machineId, `${ACCOUNT_MACHINE_TARGET_PREFIX}${accountKey}`] : [location.machineId];
-      }));
-      const missing = locations.filter((location) => !has.has(location.machineId));
-      if (missing.length > 0) {
-        const merged = [...group.locations, ...missing];
-        // An added copy on this computer opens before an offline recent.
-        const primary = group.primary.reachable
-          ? group.primary
-          : merged.find((location) => location.summary.kind !== "remote" && location.reachable)
-            ?? merged.find((location) => location.reachable)
-            ?? group.primary;
-        shown[shownIndex] = { ...group, locations: merged, primary };
-      }
-      continue;
-    }
-    // A project with no copy is still the account's (added with no
-    // computer, or every copy removed): its row opens the no-machine tab,
-    // where a copy can be added.
-    if (locations.length === 0) {
-      const addedAt = project.addedAt > 0 ? new Date(project.addedAt).toISOString() : "";
-      locations.push({
-        summary: {
-          rootPath: "",
-          displayName: project.displayName ?? project.name,
-          lastOpenedAt: addedAt,
-          exists: true,
-          kind: "remote",
-          gitOriginUrl,
-          remote: {
-            targetId: ACCOUNT_NO_COPY_TARGET_ID,
-            projectId: project.id,
-            runtimeName: "No computer",
-            hostname: "",
-            gitOriginUrl,
-            iconDataUrl: project.iconDataUrl ?? null,
-          },
-        },
-        recentKey: null,
-        machineId: ACCOUNT_NO_COPY_TARGET_ID,
-        machineName: "No computer",
-        connectionState: null,
-        reachable: false,
-      });
-    }
-    locations.sort((left, right) => recentTimestamp(right.summary) - recentTimestamp(left.summary));
-    const primary =
-      locations.find((location) => location.summary.kind !== "remote" && location.reachable)
-      ?? locations.find((location) => location.reachable)
-      ?? locations[0]!;
-    groups.push({
-      id: project.id,
-      displayName: project.displayName ?? project.name,
-      locations,
-      primary,
-      recentKeys: [],
-      pinned: false,
-      lastOpenedAt: primary.summary.lastOpenedAt,
-    });
-  }
-  return [...shown, ...groups];
 }

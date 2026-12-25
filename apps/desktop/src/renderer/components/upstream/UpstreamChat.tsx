@@ -22,6 +22,7 @@ import { AgentChatPane } from "../chat/AgentChatPane";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { clearSessionWokeMarker } from "../terminals/sessionLifecycleActions";
 import type { WorkSidebarContextTarget } from "../terminals/workToolContextInsertion";
+import { sameBindingKey } from "../../lib/pathUtils";
 import { useWorkMachineRouter } from "../terminals/useWorkMachineRouter";
 import { WorkToolsFrame, useWorkToolsPane, type WorkToolsPaneView } from "../terminals/WorkToolsPane";
 import { clampWorkSidebarWidthPct } from "../terminals/workSidebarSplitter";
@@ -85,7 +86,7 @@ function TaskChat({ target, home, onTasksMoved }: { target: UpstreamChatRef; hom
   }, [launchPhase, onTasksMoved, unlisted]);
 
   const slice = useMemo(
-    () => slices.find((entry) => entry.binding && entry.binding.key === pinKey)
+    () => slices.find((entry) => sameBindingKey(entry.binding?.key, pinKey))
       ?? slices.find((entry) => entry.sessions.some((session) => session.id === sessionId))
       ?? null,
     [pinKey, sessionId, slices],

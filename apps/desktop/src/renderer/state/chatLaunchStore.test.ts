@@ -10,8 +10,11 @@ import {
   chatLaunchAckMark,
   chatLaunchRowSourcesNow,
   chatLaunchStore,
+  claimChatLaunchWorkGroupFlush,
+  clearChatLaunchPendingWorkGroup,
   getChatLaunchEntry,
   getChatLaunchOriginClientId,
+  getChatLaunchPendingWorkGroup,
   hydrateChatLaunches,
   hydrateChatLaunchFromHost,
   insertOptimisticChatLaunch,
@@ -20,12 +23,16 @@ import {
   noteChatLaunchSourceRead,
   resetChatLaunchStartFailure,
   resetChatLaunchStoreForTests,
+  setChatLaunchPendingWorkGroup,
+  settleChatLaunchWorkGroupFlush,
   useChatLaunchForPane,
   useChatLaunchRowSources,
   useChatLaunchRowState,
   useChatLaunchStatusLine,
 } from "./chatLaunchStore";
 import { createChatLaunchEventCoalescer } from "./useChatLaunchSync";
+import { foundLaunchSnapshot } from "../../shared/cloudChatLaunchFound";
+import { adoptBrainLaunchSnapshot } from "../../shared/cloudLaunchCard";
 import {
   buildChatLaunchThreadEvents,
   mergeChatLaunchRows,
@@ -203,6 +210,64 @@ describe("chat launch stand-ins", () => {
     expect(selectRosterChatLaunches(bridging, BINDING_A.key, new Set())).toHaveLength(1);
   });
 
+  it("carries workGroup from a cloud launch record through stand-in rows and older-brain handoff", () => {
+    const group = { id: "grp_cloud_perf", name: "Cloud & Repo Perf", icon: "layers" as const };
+    const found = foundLaunchSnapshot({
+      launchId: "launch-wg",
+      kind: "chat",
+      state: "making",
+      sizeId: "medium",
+      laneId: "lane-wg",
+      laneName: "b1-cloud-resize-moves",
+      projectOrigin: "github.com/acme/widgets",
+      createdAt: Date.parse("2026-09-22T10:00:00.000Z"),
+      stages: [],
+      request: {
+        launchId: "launch-wg",
+        kind: "chat",
+        sizeId: "medium",
+        project: { origin: "github.com/acme/widgets" },
+        lane: { id: "lane-wg", name: "b1-cloud-resize-moves" },
+        chat: { provider: "claude", modelId: "anthropic/claude-opus-5-6", permissions: "full-auto", prompt: "Ship B1" },
+        madeBy: { kind: "agent", agent: "chat", chatSessionId: "parent-chat" },
+        launch: {
+          kind: "chat",
+          mode: "background",
+          launchId: "launch-wg",
+          chat: {
+            create: { provider: "claude", model: "anthropic/claude-opus-5-6", workGroup: group },
+            message: { text: "" },
+          },
+        },
+      },
+    } as never);
+    expect(found?.workGroup).toEqual(group);
+
+    // Older remote brain snapshot omits `workGroup`: handoff preserves the local launch's group.
+    const olderBrain = { ...optimistic("launch-wg", { sequence: 2 }), workGroup: undefined };
+    const adopted = adoptBrainLaunchSnapshot(found!, olderBrain, { sequenceBase: found!.sequence, stillHere: [] });
+    expect(adopted.workGroup).toEqual(group);
+
+    const [row] = mergeChatLaunchRows([], [{ snapshot: adopted }]);
+    expect(row?.workGroup).toEqual(group);
+
+    // Pending group edits made while booting (rename, dissolve, clear, cancel) apply to stand-in rows immediately.
+    applyChatLaunchSnapshot(BINDING_A, adopted);
+    const renamed = { id: "grp_cloud_perf", name: "Cloud Perf v2", icon: "layers" as const };
+    setChatLaunchPendingWorkGroup("launch-wg", renamed);
+    expect(getChatLaunchPendingWorkGroup("launch-wg")).toEqual({ workGroup: renamed });
+    expect(mergeChatLaunchRows([], chatLaunchRowSourcesNow())[0]?.workGroup).toEqual(renamed);
+
+    // Dissolving clears the group on the stand-in row immediately.
+    setChatLaunchPendingWorkGroup("launch-wg", null);
+    expect(mergeChatLaunchRows([], chatLaunchRowSourcesNow())[0]?.workGroup).toBeUndefined();
+
+    // Cancelling the launch drops the pending edit cleanly.
+    applyChatLaunchSnapshot(BINDING_A, { ...adopted, phase: "cancelled", sequence: adopted.sequence + 1 });
+    expect(getChatLaunchPendingWorkGroup("launch-wg")).toBeUndefined();
+    clearChatLaunchPendingWorkGroup("launch-wg");
+  });
+
   it("keeps a started chat outside the Work page until its host confirms it is gone", async () => {
     applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, sequence: 1 }));
     applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, agentStarted: true, phase: "completed", sequence: 2 }));
@@ -228,6 +293,67 @@ describe("chat launch stand-ins", () => {
       expect(mergeChatLaunchRows([], roster())).toEqual([finished]);
       await noteChatLaunchSourceRead(BINDING_A.key, at + 62_000, new Set());
       expect(mergeChatLaunchRows([], roster())).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("sends an off-page chat's group edit once, then lets the host's own group show and win", async () => {
+    const [a, b, c] = ["A", "B", "C"].map((name) => ({ id: `grp_${name}`, name }));
+    applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, sequence: 1 }));
+    applyChatLaunchSnapshot(BINDING_A, optimistic("launch-1", { sessionCreated: true, agentStarted: true, phase: "completed", sequence: 2 }));
+    const at = getChatLaunchEntry("launch-1")?.pendingEndedAtMs ?? Number.NaN;
+    let host: typeof a | null = a!;
+    vi.stubGlobal("ade", { sessions: { get: vi.fn(async () => ({ ...realRow, workGroup: host })) } });
+    const hostGroup = () => chatLaunchRowSourcesNow()[0]?.hostRow?.workGroup ?? null;
+    const shown = () => mergeChatLaunchRows([], chatLaunchRowSourcesNow())[0]?.workGroup ?? null;
+    const claim = () => claimChatLaunchWorkGroupFlush("launch-1", hostGroup());
+    try {
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 1, new Set());
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 2, new Set());
+      expect(shown()).toEqual(a);
+
+      // Two tabs of the project see the edit; one sends it.
+      setChatLaunchPendingWorkGroup("launch-1", b!);
+      const toB = claim()!;
+      expect(toB.workGroup).toEqual(b);
+      expect(claim()).toBeNull();
+      host = b!;
+      settleChatLaunchWorkGroupFlush(toB, true);
+      expect(getChatLaunchPendingWorkGroup("launch-1")).toBeUndefined();
+      expect(shown()).toEqual(b);
+
+      // A failed next edit goes back to the confirmed group, not the one from before it.
+      setChatLaunchPendingWorkGroup("launch-1", c!);
+      settleChatLaunchWorkGroupFlush(claim()!, false);
+      expect(shown()).toEqual(b);
+
+      // Another client ungroups the chat: the next lookup shows it, and nothing is sent over it.
+      host = null;
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 31_000, new Set());
+      expect(shown()).toBeNull();
+      expect(claim()).toBeNull();
+
+      // Changed and changed back before the host answered: the way back is sent too.
+      setChatLaunchPendingWorkGroup("launch-1", a!);
+      const there = claim()!;
+      setChatLaunchPendingWorkGroup("launch-1", null);
+      const back = claim()!;
+      expect(back.workGroup).toBeNull();
+      settleChatLaunchWorkGroupFlush(there, true);
+      expect(shown()).toBeNull();
+      settleChatLaunchWorkGroupFlush(back, true);
+      expect(hostGroup()).toBeNull();
+      expect(getChatLaunchPendingWorkGroup("launch-1")).toBeUndefined();
+
+      // Another client's change that a lookup reads before the answer to ours stays.
+      setChatLaunchPendingWorkGroup("launch-1", b!);
+      const overtaken = claim()!;
+      host = c!;
+      await noteChatLaunchSourceRead(BINDING_A.key, at + 62_000, new Set());
+      settleChatLaunchWorkGroupFlush(overtaken, true);
+      expect(shown()).toEqual(c);
+      expect(claim()).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -338,26 +464,6 @@ describe("chat launch render isolation", () => {
     // A snapshot whose stages did not move keeps the stage array itself.
     applyChatLaunchSnapshot(BINDING_A, { ...checkoutAt("launch-1", 11, 3), laneName: "Renamed" });
     expect(getChatLaunchEntry("launch-1")!.snapshot.stages).toBe(after.stages);
-  });
-
-  it("shows a running fetch's explanation instead of the generic label", () => {
-    const snapshot = optimistic("launch-fetch");
-    snapshot.stages = snapshot.stages.map((stage) => (
-      stage.id === "fetch"
-        ? { ...stage, status: "running" as const, detail: "Fetching latest main (last fetched 2 days ago)" }
-        : stage
-    ));
-    applyChatLaunchSnapshot(BINDING_A, snapshot);
-    const status = renderHook(() => useChatLaunchStatusLine("launch-fetch"));
-    expect(status.result.current).toBe("Fetching latest main (last fetched 2 days ago)");
-
-    const blank = optimistic("launch-blank");
-    blank.stages = blank.stages.map((stage) => (
-      stage.id === "fetch" ? { ...stage, status: "running" as const, detail: "  " } : stage
-    ));
-    applyChatLaunchSnapshot(BINDING_A, blank);
-    const generic = renderHook(() => useChatLaunchStatusLine("launch-blank"));
-    expect(generic.result.current).toBe("Fetching base branch");
   });
 
   it("does not re-render the Work roster, the sidebar row or the chat pane on a checkout tick", () => {

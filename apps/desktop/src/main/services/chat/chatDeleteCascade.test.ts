@@ -54,4 +54,52 @@ describe("chat delete cascade races", () => {
     await cascadeOver(chats, () => {}).deleteSession({ sessionId: "child", onlyIfSubagentOf: "old-parent" });
     expect(chats.has("child")).toBe(true);
   });
+
+  it("cancels provisioning launches for individual Scout/CTO deletes without cascading, while skipping moved-away copies and keepSubagents", async () => {
+    const cancelled: string[][] = [];
+    const warnings: string[] = [];
+    const chats = new Map<string, Chat>([
+      ["scout-1", {}],
+      ["scout-sub", { orchestrationParentSessionId: "scout-1", spawnKind: "subagent" }],
+      ["moved-copy", {}],
+      ["scout-keep", {}],
+      ["scout-err", {}],
+    ]);
+    const ownIds = new Set(["scout-1", "moved-copy", "scout-keep", "scout-err"]);
+    const movedIds = new Set(["moved-copy"]);
+    const cascade = createChatDeleteCascade({
+      candidatesOf: () => [...chats.keys()],
+      lineageOf: (id) => chats.get(id) ?? null,
+      isWorkOfItsOwn: (id) => ownIds.has(id),
+      shouldCancelProvisioningOnOwnDelete: (id) => ownIds.has(id) && !movedIds.has(id),
+      exists: (id) => chats.has(id),
+      indexLineage: () => {},
+      deleteChat: async ({ sessionId }) => {
+        chats.delete(sessionId);
+        return { recoverable: true };
+      },
+      onSubagentGoing: () => {},
+      stopTurn: async () => {},
+      awaitStep: async (_id, _step, work) => await work,
+      deleteSubagentsElsewhere: () => { throw new Error("must not cascade"); },
+      cancelProvisioningForDeletedParents: (ids) => {
+        if (ids.includes("scout-err")) throw new Error("router boom");
+        cancelled.push(ids);
+      },
+      logger: { warn: (event) => warnings.push(event) },
+    });
+
+    await cascade.deleteSession({ sessionId: "scout-1" });
+    expect(chats.has("scout-1")).toBe(false);
+    expect(chats.has("scout-sub")).toBe(true);
+    expect(cancelled).toEqual([["scout-1"]]);
+
+    await cascade.deleteSession({ sessionId: "moved-copy" });
+    await cascade.deleteSession({ sessionId: "scout-keep", keepSubagents: true });
+    expect(cancelled).toEqual([["scout-1"]]);
+
+    await expect(cascade.deleteSession({ sessionId: "scout-err" })).resolves.toEqual({ recoverable: true });
+    expect(chats.has("scout-err")).toBe(false);
+    expect(warnings).toContain("agent_chat.cancel_provisioning_for_deleted_parents_failed");
+  });
 });

@@ -6,10 +6,10 @@ import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
-import { evaluateMcpToolApprovalPolicy, parseMcpToolName } from "../../../shared/permissionPolicy";
+import { evaluateMcpToolApprovalPolicy, evaluatePermissionPolicy, parseMcpToolName, type PermissionPolicyDecision } from "../../../shared/permissionPolicy";
 import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
-import { shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
+import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import type {
   CursorSdkAgentMode,
@@ -291,6 +291,11 @@ function isCursorMcpToolName(toolName: string): boolean {
     || lower.startsWith("mcp_");
 }
 
+/** Cursor's own tools for the resources of an MCP server (`ListMcpResources`, `FetchMcpResource`, which can also save a file). */
+function isCursorMcpResourceTool(toolName: string): boolean {
+  return !isCursorMcpToolName(toolName) && /mcp_?resource/.test(normalizeToolName(toolName));
+}
+
 /**
  * MCP tool name reported by Cursor's `preToolUse` hook envelope
  * (`mcp_tool_name` / `mcpToolName`) or carried in `request.toolName`
@@ -315,17 +320,45 @@ export function extractCursorHookMcpToolName(
 }
 
 /**
- * Whether a Cursor hook targets a DAEX-owned MCP server name (`daex-cto` or
- * `daex-apps`) via Cursor's envelope `mcp_server_name`. The worker uses this
- * to delegate such hooks to the host, which owns session provenance and
- * `hostPermissionPolicy`.
+ * Whether the host decides a Cursor hook, not the worker: a call to a DAEX-owned
+ * MCP server (`daex-cto`, `daex-apps`), because the host owns session provenance,
+ * and every MCP call of a chat with a host permission policy (`hasHostPolicy`),
+ * which the worker does not hold.
  */
-export function isDaexOwnCursorMcpHook(
+export function hostDecidesCursorHook(
   request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+  hasHostPolicy: boolean,
 ): boolean {
-  if (!isCursorMcpToolName(request.toolName)) return false;
   const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
-  return Boolean(server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
+  const isMcpName = isCursorMcpToolName(request.toolName);
+  if (hasHostPolicy && (server || isMcpName || isCursorMcpResourceTool(request.toolName))) return true;
+  return Boolean(isMcpName && server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
+}
+
+/** The host policy's answer to a call that goes to an MCP server, or null for any other call. */
+function hostVerdictOnCursorMcp(policy: AgentChatPermissionPolicy, request: CursorSdkHookRequest): PermissionPolicyDecision | null {
+  const server = extractCursorHookMcpServerName(request.raw) ?? parseMcpToolName(request.toolName)?.server;
+  if (isCursorMcpResourceTool(request.toolName)) {
+    // Only the input names the server of a resource, and Cursor asks that one.
+    const asked = server ?? readString(asRecord(request.toolInput)?.server);
+    const judge = (rules: Partial<AgentChatPermissionPolicy>, toolName: string) =>
+      evaluatePermissionPolicy({ ...rules, fallback: "ask" }, { toolName, provider: "cursor" });
+    // A rule can name Cursor's tool or the server, so `fallback` answers only when neither has one.
+    const verdicts = [request.toolName, `mcp:${asked ?? "*"}:${request.toolName}`].map((toolName) => judge(policy, toolName));
+    if (verdicts.includes("deny")) return "deny";
+    // Without a server the call lists them all, also one where a rule refuses it.
+    const refusedOnOne = !asked && policy.deniedTools?.some((rule) => {
+      const named = parseMcpToolName(rule);
+      return named ? judge({ deniedTools: [rule] }, `mcp:${named.server}:${request.toolName}`) === "deny" : /^\s*mcp/i.test(rule);
+    });
+    if (verdicts.includes("allow") && !refusedOnOne) return "allow";
+  } else if (server) {
+    return evaluateMcpToolApprovalPolicy(policy, server, extractCursorHookMcpToolName(request));
+  } else if (!isCursorMcpToolName(request.toolName)) {
+    return null;
+  }
+  // No rule can be read against a server that nobody named, a `deniedTools` one included.
+  return policy.fallback === "deny" ? "deny" : "ask";
 }
 
 function daexOwnCursorMcpServer(
@@ -623,9 +656,18 @@ type ShellCommandStructure = {
   switches: Set<number>;
   /** Words that are a command line of their own, checked word by word. */
   commandTexts: Set<number>;
+  /** Words that only name the folder to run in: `cd <folder>`, `git -C <folder>`. */
+  folders: Set<number>;
   /** Decoded `-EncodedCommand` scripts, checked the same way. */
   decodedTexts: string[];
 };
+
+/** `runsIn`: the call only runs in this folder, so it cannot change a link by that name. */
+type PathCandidate = { path: string; runsIn?: boolean };
+
+const CHANGE_FOLDER_WORD = /^(?:cd|chdir|pushd|set-location)$/iu;
+/** Commands whose `-C` is the folder to run in. */
+const RUN_IN_FOLDER_WORD = /^(?:git|g?make|ninja|pnpm|tar)$/u;
 
 function decodePowerShellEncodedCommand(value: string): string | null {
   const text = value.trim();
@@ -683,7 +725,7 @@ function commandWordIndexes(words: string[], structure: ShellCommandStructure): 
  * Only a bare shell name counts; a shell named by path is a path and checked as one.
  */
 function shellCommandStructure(words: string[]): ShellCommandStructure {
-  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), decodedTexts: [] };
+  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), folders: new Set(), decodedTexts: [] };
   const restAreCommandTexts = (from: number, onlyWithSpaces: boolean) => {
     for (let cursor = from; cursor < words.length && !stopsNotePromptScan(words[cursor] ?? ""); cursor += 1) {
       if (!onlyWithSpaces || /\s/u.test(words[cursor] ?? "")) structure.commandTexts.add(cursor);
@@ -691,7 +733,15 @@ function shellCommandStructure(words: string[]): ShellCommandStructure {
   };
   for (const index of commandWordIndexes(words, structure)) {
     const command = words[index] ?? "";
-    if (process.platform === "win32" && /^cmd(?:\.exe)?$/iu.test(command)) {
+    if (CHANGE_FOLDER_WORD.test(command)) {
+      let cursor = index + 1;
+      while (/^(?:-.*|\/d)$/iu.test(words[cursor] ?? "")) cursor += 1;
+      structure.folders.add(cursor);
+    } else if (RUN_IN_FOLDER_WORD.test(command)) {
+      for (let cursor = index + 1; cursor < words.length && !stopsNotePromptScan(words[cursor] ?? ""); cursor += 1) {
+        if (words[cursor] === "-C") structure.folders.add(cursor + 1);
+      }
+    } else if (process.platform === "win32" && /^cmd(?:\.exe)?$/iu.test(command)) {
       let cursor = index + 1;
       while (cursor < words.length && CMD_SWITCH.test(words[cursor] ?? "")) {
         structure.switches.add(cursor);
@@ -744,12 +794,12 @@ function shellCommandStructure(words: string[]): ShellCommandStructure {
   return structure;
 }
 
-function collectShellCommandPaths(command: string, out: string[]): void {
+function collectShellCommandPaths(command: string, out: PathCandidate[]): void {
   const words = shellWords(command);
   const ignored = adeSlashCommandPromptIndexes(words);
   const structure = shellCommandStructure(words);
   for (const decoded of structure.decodedTexts) {
-    if (decoded === UNREADABLE_ENCODED_COMMAND) out.push(decoded);
+    if (decoded === UNREADABLE_ENCODED_COMMAND) out.push({ path: decoded });
     else collectShellCommandPaths(decoded, out);
   }
   for (let index = 0; index < words.length; index += 1) {
@@ -759,22 +809,22 @@ function collectShellCommandPaths(command: string, out: string[]): void {
     const token = trimShellToken(word);
     const flagValue = /^--?[A-Za-z0-9][A-Za-z0-9_-]*=(.+)$/.exec(token)?.[1];
     if (flagValue && looksLikePathToken(flagValue)) {
-      out.push(flagValue);
+      out.push({ path: flagValue });
       continue;
     }
     const assignmentValue = /^[A-Za-z_][A-Za-z0-9_]*=(.+)$/.exec(token)?.[1];
     if (assignmentValue && looksLikePathToken(assignmentValue)) {
-      out.push(assignmentValue);
+      out.push({ path: assignmentValue });
       continue;
     }
-    if (looksLikePathToken(token)) out.push(token);
+    if (looksLikePathToken(token)) out.push({ path: token, runsIn: structure.folders.has(index) });
   }
 }
 
-function collectPotentialPaths(value: unknown, out: string[] = [], pathContext = false): string[] {
+function collectPotentialPaths(value: unknown, out: PathCandidate[] = [], pathContext = false): PathCandidate[] {
   if (typeof value === "string") {
     const text = value.trim();
-    if (pathContext && text.length > 0) out.push(text);
+    if (pathContext && text.length > 0) out.push({ path: text });
     return out;
   }
   if (!value || typeof value !== "object") return out;
@@ -785,7 +835,7 @@ function collectPotentialPaths(value: unknown, out: string[] = [], pathContext =
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
     const keyIsPathLike = isPathLikeKey(key);
     if (typeof raw === "string" && raw.trim().length > 0 && keyIsPathLike) {
-      out.push(raw.trim());
+      out.push({ path: raw.trim(), runsIn: isShellFolderKey(key) });
     } else if (typeof raw === "string" && isShellCommandKey(key)) {
       collectShellCommandPaths(raw, out);
     } else {
@@ -818,6 +868,11 @@ function realPathWithNearestExistingAncestor(filePath: string): string {
   }
   const remainder = path.relative(existing, resolved);
   return remainder ? path.resolve(realExisting, remainder) : realExisting;
+}
+
+/** Where the last name of a path is. For a link that is the link, not what it points to: a delete or a move changes the link. */
+function realPlaceOfName(filePath: string): string {
+  return path.join(realPathWithNearestExistingAncestor(path.dirname(filePath)), path.basename(filePath));
 }
 
 function isWithinPath(root: string, candidate: string): boolean {
@@ -974,7 +1029,7 @@ function pathGuardReason(args: {
   ) {
     collectShellCommandPaths(args.value, candidates);
   }
-  for (const candidate of candidates) {
+  for (const { path: candidate, runsIn } of candidates) {
     if (candidate === UNREADABLE_ENCODED_COMMAND) {
       return `${BRAND.NAME} could not read this encoded PowerShell command, so it cannot check the paths in it.`;
     }
@@ -983,14 +1038,12 @@ function pathGuardReason(args: {
     }
     const resolved = resolveCandidatePath(candidate, cwd, args.userHomeDir);
     const realResolved = realPathWithNearestExistingAncestor(resolved);
-    const relative = path.relative(laneRoot, resolved);
-    const realRelative = path.relative(laneRootReal, realResolved);
-    if (
-      relative.startsWith("..")
-      || path.isAbsolute(relative)
-      || realRelative.startsWith("..")
-      || path.isAbsolute(realRelative)
-    ) {
+    const placeOfName = realPlaceOfName(resolved);
+    // The lane's own folder can be a link.
+    const changesOutside = args.risk !== "read" && !runsIn && !isWithinPath(laneRootReal, placeOfName)
+      && pathComparisonKey(placeOfName) !== pathComparisonKey(realPlaceOfName(laneRoot));
+    // By the real paths only: one folder can have two names (macOS `/var` is `/private/var`).
+    if (changesOutside || !isWithinPath(laneRootReal, realResolved)) {
       if (isAllowedCursorSupportRead({
         candidatePath: resolved,
         laneRoot,
@@ -1009,18 +1062,17 @@ function pathGuardReason(args: {
       }
       return `Path is outside the active lane: ${candidate}`;
     }
-    const normalizedRel = relative.split(path.sep).join("/");
-    const isSecretReal = secretsRootsReal.some((secretsRootReal) => {
-      const realSecretsRelative = path.relative(secretsRootReal, realResolved);
-      return realSecretsRelative === "" || (!realSecretsRelative.startsWith("..") && !path.isAbsolute(realSecretsRelative));
-    });
-    const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
-    if (
-      relUnderDataFolder === ".daex/secrets"
-      || relUnderDataFolder.startsWith(".daex/secrets/")
-      || isSecretReal
-    ) {
-      return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+    for (const place of [realResolved, placeOfName]) {
+      const normalizedRel = path.relative(laneRootReal, place).split(path.sep).join("/");
+      const isSecretReal = secretsRootsReal.some((secretsRootReal) => isWithinPath(secretsRootReal, place));
+      const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
+      if (
+        relUnderDataFolder === ".daex/secrets"
+        || relUnderDataFolder.startsWith(".daex/secrets/")
+        || isSecretReal
+      ) {
+        return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+      }
     }
   }
   return null;
@@ -1050,16 +1102,10 @@ export function evaluateCursorSdkHook(args: {
    */
   hostPermissionPolicy?: AgentChatPermissionPolicy | null;
 }): "allow" | "deny" | "ask" {
-  const mcpServer = extractCursorHookMcpServerName(args.request.raw);
-  const hostMcpVerdict = args.hostPermissionPolicy && mcpServer
-    ? evaluateMcpToolApprovalPolicy(
-      args.hostPermissionPolicy,
-      mcpServer,
-      extractCursorHookMcpToolName(args.request),
-    )
-    : null;
+  const hostMcpVerdict = args.hostPermissionPolicy ? hostVerdictOnCursorMcp(args.hostPermissionPolicy, args.request) : null;
   if (hostMcpVerdict === "deny") {
-    args.request.reason = `${BRAND.NAME} permission policy denied this ${mcpServer} tool call.`;
+    const mcpServer = extractCursorHookMcpServerName(args.request.raw) ?? parseMcpToolName(args.request.toolName)?.server;
+    args.request.reason = `${BRAND.NAME} permission policy denied this ${mcpServer ?? "MCP"} tool call.`;
     return "deny";
   }
 
@@ -1103,7 +1149,7 @@ export function evaluateCursorSdkHook(args: {
       : "This chat is read-only (plan/ask). Present the plan before making changes.";
     return "deny";
   }
-  if (hostMcpVerdict === "ask") return "ask";
+  if (hostMcpVerdict) return hostMcpVerdict;
   if (args.policy.approvalPolicy === "never") return "allow";
   if (args.request.risk === "read") return "allow";
   const grantKey = cursorSdkSessionApprovalKey(args.request);
@@ -1130,7 +1176,26 @@ function cursorReadOnlyRequestAllowed(request: CursorSdkHookRequest): boolean {
   if (request.risk !== "shell") return false;
   const input = asRecord(request.toolInput);
   const command = readString(input?.command) ?? readString(input?.cmd);
-  return shellCommandIsReadOnlyOnPlatform(command);
+  const folder = cursorShellFolder(request);
+  return folder !== null && shellCommandIsReadOnlyOnPlatform(command, process.platform, folder);
+}
+
+/** Every spelling of a shell call's folder: `cwd`, `workingDirectory`, `working_directory`. */
+function isShellFolderKey(key: string): boolean {
+  return ["cwd", "workingdirectory"].includes(normalizedObjectKey(key));
+}
+
+/**
+ * The folder a read-only chat's command is judged in and runs in (`allowCursorCall`):
+ * the one it names, or the chat's. Null when it names two, because this check
+ * cannot know which one Cursor takes.
+ */
+function cursorShellFolder(request: CursorSdkHookRequest): ReadOnlyShellOptions | null {
+  const named = new Set(Object.entries(asRecord(request.toolInput) ?? {})
+    .filter(([key, value]) => isShellFolderKey(key) && value !== undefined && value !== null && value !== "")
+    .map(([, value]) => value));
+  const [folder = ""] = named;
+  return named.size < 2 && typeof folder === "string" ? folderOfCall(request.cwd, folder) : null;
 }
 
 export function denyCursorHook(reason: string): CursorSdkHookDecision {
@@ -1143,6 +1208,19 @@ export function denyCursorHook(reason: string): CursorSdkHookDecision {
 
 export function allowCursorHook(): CursorSdkHookDecision {
   return { permission: "allow" };
+}
+
+/**
+ * The answer for a call that `evaluateCursorSdkHook` allows. Cursor keeps one
+ * shell open, and a call that names no folder runs where an earlier `cd` left
+ * it, which no hook says. So in a read-only chat the answer names the folder
+ * that the command was judged in, and only that one.
+ */
+export function allowCursorCall(request: CursorSdkHookRequest, policy: Pick<CursorSdkPermissionPolicy, "approvalPolicy">): CursorSdkHookDecision {
+  const folder = policy.approvalPolicy === "read-only" && request.risk === "shell" ? cursorShellFolder(request) : null;
+  if (!folder) return allowCursorHook();
+  const rest = Object.entries(asRecord(request.toolInput) ?? {}).filter(([key]) => !isShellFolderKey(key));
+  return { permission: "allow", updated_input: { ...Object.fromEntries(rest), cwd: folder.cwd } };
 }
 
 export function approvalPolicyLabel(policy: CursorSdkApprovalPolicy): string {

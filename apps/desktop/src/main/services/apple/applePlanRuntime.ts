@@ -28,6 +28,7 @@ import { resolveProjectKeysForRoot } from "./appleLocalRelease";
 import { discoverPhysicalDevices } from "./applePhysicalDevice";
 import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import { borrowedMacFact } from "../devicePicks/devicePlaces";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
 import { APPLE_LAST_DEVICE_TYPE_KEY } from "../ios/laneDeviceRegistry";
 import { captureProblem } from "../../../shared/sentry/capture";
@@ -308,9 +309,14 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
     }
 
     // Eligibility uses raw account units. Present the balance and rates in shown credits.
+    // Always store the full rate (as for Cloud Mac) so a saved yes stays valid
+    // whether or not an ad discounts a minute, while the label shows both rates.
     const creditsLeft = shownCredits(cloudStatus, cloudStatus?.hours?.left);
-    const ratePerMin = cloudStatus?.pricing?.iphone?.creditsPerMinute ?? shownCredits(cloudStatus, cloudStatus?.credits?.iphonePerMinute);
-    const rateLabel = cloudStatus?.pricing?.iphone?.price
+    const ratePerMin = shownCredits(cloudStatus, cloudStatus?.credits?.iphonePerMinute)
+      ?? cloudStatus?.pricing?.iphone?.creditsPerMinute
+      ?? null;
+    const rateLabel = cloudStatus?.iphone?.rate
+      ?? cloudStatus?.pricing?.iphone?.price
       ?? (typeof ratePerMin === "number" && Number.isFinite(ratePerMin)
         ? `${ratePerMin} credit${ratePerMin === 1 ? "" : "s"}/min`
         : null);
@@ -429,7 +435,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
       readAccount(),
       input.chatSessionId ? host.ownCloudMacState?.(input.chatSessionId).catch(() => null) ?? null : null,
     ]);
-    return borrowedMacFact(status, own) ?? null;
+    return borrowedMacFact(status, own, adeCloudComputerOs()) ?? null;
   };
 
   const resolver: ApplePlanResolver = createApplePlanResolver({

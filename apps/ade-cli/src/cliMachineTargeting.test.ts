@@ -17,6 +17,11 @@ import {
   peekCloudRunnerOs,
 } from "./cliMachineTargeting";
 import type { GlobalOptions } from "./cli";
+import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import { ProjectRegistry } from "./services/projects/projectRegistry";
+import { resolvePendingInputResponse, type PendingInputResponseFlags } from "../../desktop/src/shared/pendingInputCommand";
+import type { PendingInputRequest } from "../../desktop/src/shared/types/chat";
+import { commandFlag, parseCommandLine } from "../../desktop/src/shared/shell";
 
 /**
  * A request sent to another machine through this machine's brain. The brain is
@@ -49,10 +54,6 @@ afterEach(async () => {
 async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, hold?: Promise<void>, kickoffError?: { code: string; message: string }) {
   const created: Array<Record<string, unknown>> = [];
   const calls: Array<{ name: string; wake: unknown }> = [];
-  // Windows serves a named pipe, never a socket file.
-  const socketPath = process.platform === "win32"
-    ? `\\\\.\\pipe\\${path.basename(dir)}`
-    : path.join(dir, "b.sock");
   const answer = async (method: string, params: Record<string, any>): Promise<unknown> => {
     if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
     if (method === "ade/actions/call" && params.arguments?.action === "land") {
@@ -85,6 +86,17 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     }
     return { machine: { name: "Box" }, result: {} };
   };
+  const socketPath = await serveBrain(answer);
+  const options = parseCliArgs(["--socket", socketPath, "chat", "create"]).options;
+  return { created, calls, options };
+}
+
+/** A brain at a socket of its own, answering every request with `answer`. */
+async function serveBrain(answer: (method: string, params: Record<string, any>) => Promise<unknown>): Promise<string> {
+  // Windows serves a named pipe, never a socket file.
+  const socketPath = process.platform === "win32"
+    ? `\\\\.\\pipe\\${path.basename(dir)}`
+    : path.join(dir, "b.sock");
   server = net.createServer((socket) => {
     let buffer = "";
     socket.on("data", (chunk) => {
@@ -102,9 +114,426 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     });
   });
   await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
-  const options = parseCliArgs(["--socket", socketPath, "chat", "create"]).options;
-  return { created, calls, options };
+  return socketPath;
 }
+
+/**
+ * A repository with two clones and a worktree on this machine and on Box, a second one only on Box, and an unrelated one here.
+ * `slow`: the disk of a clone here does not answer now. It did before for the main one, so that one still ranks first.
+ * `unplugged`: a folder here is on a drive that is not there: the `main` one beside a live clone, or the
+ * repository's `only` one, or `every` folder of this machine. Box then has one
+ * clone, and Nas is online with no project list.
+ */
+async function serveClones({ slow = false, unplugged = null }: { slow?: "main" | "second" | false; unplugged?: "main" | "only" | "every" | null } = {}) {
+  const origin = "https://github.com/example/repo.git";
+  const main = path.join(dir, "main");
+  const second = path.join(dir, "second");
+  fs.mkdirSync(main);
+  execFileSync("git", ["init", "-q", main]);
+  execFileSync("git", ["-C", main, "remote", "add", "origin", origin]);
+  const registered: string[] = [];
+  const chatsByProject: Record<string, string[]> = {
+    "example/box-only": ["box-only"],
+    other: ["box-other"],
+    "p-other": ["here-other"],
+    "p-main": ["here-main", "shared"],
+    [secondId]: ["shared", "here-second"],
+    "p-worktree": ["here-worktree"],
+    "r-main": ["box-main"],
+    "r-second": ["box-second"],
+    "r-worktree": ["box-worktree"],
+  };
+  const sessionsOf = (projectId: unknown, action: unknown) => ({
+    structuredContent: {
+      domain: "chat",
+      action,
+      result: action === "listSessions" ? (chatsByProject[String(projectId)] ?? []).map((sessionId) => ({ sessionId })) : [],
+    },
+  });
+  const project = (projectId: string, rootPath: string, extra: Record<string, unknown> = {}) =>
+    ({ projectId, rootPath, displayName: "repo", gitOriginUrl: origin, exists: true, lastOpenedAt: 1, ...extra });
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add") {
+      registered.push(params.rootPath);
+      return project("p-main", main);
+    }
+    if (method === "projects.list") {
+      if (unplugged) {
+        return [
+          project(goneId, path.join(dir, "gone"), { exists: undefined, folderState: "driveMissing", isMain: true, lastOpenedAt: 9 }),
+          ...(unplugged === "main" ? [project("p-main", main)] : []),
+          ...(unplugged === "every" ? [] : [project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" })]),
+        ];
+      }
+      return [
+        project(secondId, second, { lastOpenedAt: 9, ...(slow === "second" ? { exists: undefined, folderState: "unknown" } : {}) }),
+        // An older brain says nothing of a lane's worktree but its path.
+        project("p-lane", path.join(main, ".ade", "worktrees", "lane")),
+        project("p-main", main, { isMain: true, ...(slow === "main" ? { folderState: "unknown" } : {}) }),
+        project("p-worktree", path.join(dir, "worktree"), { worktreeOf: { rootPath: main, displayName: "repo" } }),
+        project(goneId, path.join(dir, "gone"), { exists: false }),
+        project(goneElsewhereId, path.join(dir, "gone-elsewhere"), { exists: false, gitOriginUrl: "https://github.com/example/unlisted.git" }),
+        project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" }),
+      ];
+    }
+    if (method === "machines.list") {
+      const there = (projectId: string, extra: Record<string, unknown> = {}) =>
+        ({ projectId, name: "repo", rootPath: `/box/${projectId}`, origin: "github.com/example/repo", lastOpenedAt: 1, exists: true, ...extra });
+      return {
+        state: "ok",
+        machines: [
+          { machineKey: "here", name: "Here", isThisMachine: true, online: true },
+          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [...(unplugged ? [] : [there("r-second", { lastOpenedAt: 9 })]), there("r-worktree", { isWorktree: true, lastOpenedAt: 99 }), there("r-main", { isMain: true })] },
+          ...(unplugged ? [{ machineKey: "nas", name: "Nas", isThisMachine: false, online: true }] : []),
+        ],
+      };
+    }
+    if (method === "machines.call") {
+      const request = params.request?.params ?? {};
+      const selector = params.scope.kind === "repo" && params.scope.originUrl === origin ? "r-main" : params.scope.selector;
+      return { machine: { name: "Box" }, result: sessionsOf(selector, request.arguments?.action) };
+    }
+    if (method === "ade/actions/call") return sessionsOf(params.projectId, params.arguments?.action);
+    return {};
+  });
+  const list = async (...project: string[]) => {
+    const answer = await runCli(["--socket", socketPath, "chat", "list", "--all-machines", "--json", ...project]);
+    const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
+    return rows.map((row) => [row.machine, row.machineProject, row.sessionId ?? row.unavailable]);
+  };
+  return { main, second, registered, list };
+}
+
+const secondId = `project_${"2".repeat(24)}`;
+/** Registered here, with no folder left here. */
+const goneId = `project_${"3".repeat(24)}`;
+const unpluggedRow = () => ["Here", "repo", `${path.join(dir, "gone")} is on a drive that is not plugged in`];
+const goneElsewhereId = `project_${"4".repeat(24)}`;
+
+it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
+  const { main, second, registered, list } = await serveClones();
+  expect(await list("--project-root", main)).toEqual([
+    ["Here", "repo", "here-main"],
+    ["Here", "repo", "shared"],
+    ["Here", `repo (${second})`, "here-second"],
+    ["Box", "repo", "box-main"],
+    ["Box", "repo (/box/r-second)", "box-second"],
+  ]);
+  // Reading the other clone must not mark it as just opened.
+  expect(new Set(registered)).toEqual(new Set([main]));
+});
+
+it.each(["the other folder", "it"])("says that a clone here was not read while its disk does not answer, when the command names %s", async (named) => {
+  const { main, second, registered, list } = await serveClones({ slow: "second" });
+  expect((await list("--project-root", named === "it" ? secondId : main)).filter(([machine]) => machine === "Here")).toEqual([
+    ["Here", "repo", "here-main"],
+    ["Here", "repo", "shared"],
+    ["Here", `repo (${second})`, `the disk of ${second} is not answering; try again`],
+  ]);
+  expect(registered).not.toContain(second);
+});
+
+it("reads every other clone while the disk of the main folder here does not answer", async () => {
+  const { main, registered, list } = await serveClones({ slow: "main" });
+  expect(await list("--project-root", "example/repo")).toEqual([
+    ["Here", "repo", "shared"],
+    ["Here", "repo", "here-second"],
+    ["Here", `repo (${main})`, `the disk of ${main} is not answering; try again`],
+    ["Box", "repo", "box-main"],
+    ["Box", "repo (/box/r-second)", "box-second"],
+  ]);
+  expect(registered).not.toContain(main);
+});
+
+// The shell stands in another repository (this one). A command that names a
+// project reads that project's folders here, never the shell's.
+it("reads the named project with --all-machines, not the current folder", async () => {
+  const { main, second, registered, list } = await serveClones();
+  const box = [["Box", "repo", "box-main"], ["Box", "repo (/box/r-second)", "box-second"]];
+  const mainFirst = [
+    ["Here", "repo", "here-main"],
+    ["Here", "repo", "shared"],
+    ["Here", `repo (${second})`, "here-second"],
+    ...box,
+  ];
+  expect(await list("--project-root", "example/repo")).toEqual(mainFirst);
+  expect(await list("--project-root", secondId)).toEqual([
+    ["Here", "repo", "shared"],
+    ["Here", "repo", "here-second"],
+    ["Here", `repo (${main})`, "here-main"],
+    ...box,
+  ]);
+  // The folder of that id was deleted: its record still says which repository, so its clones are read.
+  expect(await list("--project-root", goneId)).toEqual(mainFirst);
+  // No machine has a folder of it: the id means nothing on Box, and Box is not asked for the current folder's repository.
+  expect(await list("--project-root", goneElsewhereId)).toEqual([["Box", undefined, `no folder of ${goneElsewhereId} there`]]);
+  // No folder of it here: nothing here is read, and the other machine is asked by name.
+  expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
+  expect(registered).toEqual([]);
+  // A name is never the folder called that in the current one.
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(dir);
+  try {
+    expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
+  } finally {
+    cwd.mockRestore();
+  }
+
+  // The registry holds real paths; the shell can stand in a link to one.
+  const link = path.join(dir, "link");
+  fs.symlinkSync(main, link, "junction");
+  expect(await list("--project-root", link)).toEqual(mainFirst);
+});
+
+it("reads the clone that is here, and every other machine, while the main folder is on a drive that is not plugged in", async () => {
+  const { main, list } = await serveClones({ unplugged: "main" });
+  const here = [["Here", "repo", "here-main"], ["Here", "repo", "shared"]];
+  const box = ["Box", "repo", "box-main"];
+  // Nas sent no project list: it finds the repository by the origin of the live clone.
+  expect(await list("--project-root", goneId)).toEqual([...here, unpluggedRow(), box, ["Nas", goneId, "box-main"]]);
+  expect(await list("--project-root", main)).toEqual([...here, box, ["Nas", null, "box-main"]]);
+  expect((await list("--project-root", "example/repo")).slice(0, 3)).toEqual([...here, box]);
+});
+
+it.each(["only", "every"] as const)("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in (%s folder)", async (unplugged) => {
+  const { list } = await serveClones({ unplugged });
+  const read = [unpluggedRow(), ["Box", "repo", "box-main"]];
+  expect((await list("--project-root", "example/repo")).slice(0, 2)).toEqual(read);
+  // Nas sent no project list, and the id means nothing there: it is asked by the repository's address.
+  expect(await list("--project-root", goneId)).toEqual([...read, ["Nas", goneId, "box-main"]]);
+});
+
+it("runs a command that names a repository in its clone here, never in a Git worktree registered as a project", async () => {
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", ...args]);
+  const main = path.join(fs.realpathSync.native(dir), "main");
+  const worktree = path.join(fs.realpathSync.native(dir), "worktree");
+  fs.mkdirSync(main);
+  git(main, "init", "-q");
+  git(main, "remote", "add", "origin", "https://github.com/example/repo.git");
+  git(main, "commit", "--no-gpg-sign", "--allow-empty", "-qm", "initial");
+  git(main, "worktree", "add", "-q", worktree);
+  const registry = new ProjectRegistry(resolveMachineAdeLayout());
+  const { projectId } = registry.add(main, { catalogVisibility: "recent", registrationSource: "desktop" });
+  const registeredWorktree = registry.add(worktree, { catalogVisibility: "recent", registrationSource: "desktop" });
+  expect(registeredWorktree.rootPath).toBe(worktree);
+  const usedRoots: string[] = [];
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add") {
+      usedRoots.push(params.rootPath);
+      return { projectId: "p-1", rootPath: params.rootPath, displayName: "repo" };
+    }
+    return method === "ade/actions/call" ? { structuredContent: { domain: "chat", action: "listSessions", result: [] } } : {};
+  });
+  const list = () => runCli(["--socket", socketPath, "--project-root", "example/repo", "chat", "list", "--json"]);
+  await list();
+  expect(new Set(usedRoots)).toEqual(new Set([main]));
+
+  registry.remove(projectId);
+  usedRoots.length = 0;
+  await expect(list()).rejects.toThrow(`${worktree} (${registeredWorktree.projectId})`);
+  // The main clone is on a drive that is not plugged in: the worktree is still one.
+  fs.renameSync(main, `${main}-unplugged`);
+  await expect(list()).rejects.toThrow(`${worktree} (${registeredWorktree.projectId})`);
+  expect(usedRoots).toEqual([]);
+});
+
+// Another computer sends its key, its project ids, its chats' ids and their cards' ids,
+// and a person or an agent pastes the suggested command into a shell here.
+it.each<[string, { machineKey?: string; projectId?: string; sessionId?: string; itemId?: string }, { here: string[]; box: string[] }]>([
+  ["ordinary ids: each answer names the folder the command named", {}, {
+    here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`],
+    box: ["daex chat respond chat-1 --item item:1 --approve --machine box --machine-project p-box"],
+  }],
+  ["a project id that reads as a flag", { projectId: "--machine=evil" }, { here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`], box: ["<this folder> chat respond chat-1 --item item:1 --approve --machine box"] }],
+  ["a project id with a command in it", { projectId: "p;touch x" }, { here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`], box: ["<this folder> chat respond chat-1 --item item:1 --approve --machine box"] }],
+  ["a machine key with a command in it", { machineKey: "$(touch x)" }, {
+    here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`],
+    box: process.platform === "win32" ? [] : ['daex chat respond chat-1 --item item:1 --approve --machine "\\$(touch x)" --machine-project p-box'],
+  }],
+  ["a machine key that reads as a flag", { machineKey: "-x" }, { here: [`daex --project-root ${secondId} chat respond chat-1 --item item:1 --approve`], box: [] }],
+  ["a chat id with a command in it", { sessionId: "chat-1 && touch x" }, { here: [], box: [] }],
+  ["a chat id that reads as a flag", { sessionId: "--help" }, { here: [], box: [] }],
+  ["a card id with a command in it", { itemId: "`touch x`" }, {
+    here: [`daex --project-root ${secondId} chat pending chat-1 --text`],
+    box: ["daex chat pending chat-1 --text --machine box --machine-project p-box"],
+  }],
+])("suggests only safe answer commands for %s", async (_label, sent, expected) => {
+  const { machineKey = "box", projectId = "p-box", sessionId = "chat-1", itemId = "item:1" } = sent;
+  const root = path.join(dir, "repo");
+  execFileSync("git", ["init", "-q", root]);
+  execFileSync("git", ["-C", root, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const answerTo = (action: unknown) => ({
+    structuredContent: {
+      domain: "chat",
+      action,
+      result: action === "list"
+        ? [{ id: sessionId, toolType: "claude-chat", title: "Chat", laneId: "lane-1", pendingInputItemId: itemId }]
+        : action === "listPendingInputs"
+          ? { ok: true, requests: [{ requestId: itemId, itemId, kind: "approval", title: "Run it?" }] }
+          : [],
+    },
+  });
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    const here = { projectId: secondId, rootPath: root, displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", exists: true };
+    if (method === "projects.add") return here;
+    if (method === "projects.list") return [here];
+    if (method === "machines.list") {
+      return { state: "ok", machines: [
+        { machineKey: "here", name: "Here", isThisMachine: true, online: true },
+        { machineKey, name: "Box", isThisMachine: false, online: true, projects: [{ projectId, name: "repo", rootPath: "/box/repo", origin: "github.com/example/repo", exists: true }] },
+      ] };
+    }
+    if (method === "machines.call") return { machine: { name: "Box" }, result: answerTo(params.request?.params?.arguments?.action) };
+    return method === "ade/actions/call" ? answerTo(params.arguments?.action) : {};
+  });
+  const { output } = await runCli(["--socket", socketPath, "--project-root", root, "chat", "inbox", "--all-machines", "--json"]);
+  const items = JSON.parse(output).items as Array<{ machine: string; respond: string[] }>;
+  const first = (machine: string) => items.find((item) => item.machine === machine)!.respond.slice(0, 1)
+    // A machine that names no usable folder is reached through this one's path.
+    .map((command) => command.replace(/^daex --project-root (?:"[^"]*"|\/\S+|[A-Za-z]:\S+)/, "<this folder>"));
+  expect({ here: first("Here"), box: first("Box") }).toEqual(expected);
+});
+
+// The answer runs in this folder. When its path can't go into a command, the
+// repository's address does: this machine's project id means nothing on Box.
+it("suggests an answer that reaches the repository on a machine that names no folder, also from a path no command can hold", async () => {
+  const root = path.join(dir, process.platform === "win32" ? "repo (it's)" : "repo\tone");
+  const origin = "https://github.com/example/repo.git";
+  execFileSync("git", ["init", "-q", root]);
+  execFileSync("git", ["-C", root, "remote", "add", "origin", "git@github.com:example/repo.git"]);
+  const scopes: unknown[] = [];
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add" || method === "projects.list") {
+      const here = { projectId: secondId, rootPath: root, displayName: "repo", gitOriginUrl: origin, exists: true };
+      return method === "projects.add" ? here : [here];
+    }
+    if (method === "machines.list") {
+      return { state: "ok", machines: [
+        { machineKey: "here", name: "Here", isThisMachine: true, online: true },
+        { machineKey: "box", name: "Box", isThisMachine: false, online: true },
+      ] };
+    }
+    if (method !== "machines.call") return {};
+    scopes.push(params.scope);
+    const action = params.request?.params?.arguments?.action;
+    const result = action === "list"
+      ? [{ id: "chat-1", toolType: "claude-chat", title: "Chat", laneId: "lane-1", pendingInputItemId: "item:1" }]
+      : action === "listPendingInputs"
+        ? { ok: true, requests: [{ requestId: "item:1", itemId: "item:1", kind: "approval", title: "Run it?" }] }
+        : { ok: true };
+    return { machine: { name: "Box" }, result: { structuredContent: { domain: "chat", action, result } } };
+  });
+  const { output } = await runCli(["--socket", socketPath, "--project-root", root, "chat", "inbox", "--all-machines", "--json"]);
+  const [command] = (JSON.parse(output).items as Array<{ respond: string[] }>)[0]!.respond;
+  expect(command).toBe(`daex chat respond chat-1 --item item:1 --approve --machine box ${commandFlag("--machine-project", origin)}`);
+  scopes.length = 0;
+  await runCli(["--socket", socketPath, ...parseCommandLine(command!).slice(1), "--json"]);
+  expect(scopes.length).toBeGreaterThan(0);
+  expect(scopes.every((scope) => JSON.stringify(scope) === JSON.stringify({ kind: "repo", originUrl: origin }))).toBe(true);
+});
+
+// Another computer sends its cards. Printed as they are, they could rewrite the terminal's screen, title or clipboard.
+const hostile = (text: string) => `${text}\u001b]52;c;eA==\u0007\u009b2K\u202e\r\n${text}`;
+const CONTROL = /[^\P{Cc}\n]|[\u202a-\u202e]|52;c;/u;
+
+it.each<[string, Partial<PendingInputRequest>, Partial<PendingInputResponseFlags>, number?]>([
+  ["an approval with no decision", { kind: "approval" }, {}],
+  ["an approval of a kind this build does not know", { kind: hostile("other") as PendingInputRequest["kind"], title: undefined, description: undefined }, {}],
+  ["a pick on an approval", { kind: "approval" }, { answers: ["1=2"] }],
+  ["a pick beside a decline", { kind: "approval" }, { answersJson: { a: "b" }, decision: "decline" }],
+  ["a pick that matches nothing", { kind: "question", questions: [{ id: "q", question: "?", options: [{ label: hostile("Yes"), value: "yes" }] }] }, { options: ["no"] }],
+  ["a pick that matches no option of a request without questions", { kind: "model_selection", options: [{ label: hostile("Yes"), value: "yes" }] }, { options: ["no"] }],
+  ["text for a question that takes an option", { kind: "question", questions: [{ id: "q", question: "?", allowsFreeform: false, options: [{ label: hostile("Yes"), value: "yes" }] }] }, { text: "no" }],
+  ["an answer to a question it does not have", { kind: "question", questions: [{ id: "q", question: "?" }] }, { answers: ["9=x"] }],
+  ["two cards", { kind: "approval" }, {}, 2],
+  ["another card's id", { kind: "approval" }, { itemId: hostile("not-it") }],
+  ["a card that could not be read", { kind: "approval" }, { itemId: hostile("not-it"), options: ["1"] }, 0],
+])("refuses %s without printing the card's control characters", (_label, card, flags, count = 1) => {
+  const request = { requestId: hostile("item"), itemId: hostile("item"), title: hostile("Run it?"), description: hostile("rm"), ...card } as PendingInputRequest;
+  let message = "";
+  try {
+    resolvePendingInputResponse(Array.from({ length: count }, () => request), count > 0, { sessionId: "chat-1", ...flags });
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  expect(message).not.toBe("");
+  expect(message).not.toMatch(CONTROL);
+});
+
+it("prints an inbox and a chat list merged from another machine without its control characters", async () => {
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add") return { projectId: "p-1", rootPath: dir, displayName: "repo" };
+    if (method === "projects.list") return [];
+    if (method === "machines.list") {
+      return { state: "ok", machines: [
+        { machineKey: "box", name: hostile("Box"), isThisMachine: false, online: true, projects: [{ projectId: "p-box", name: "repo", rootPath: "/box/repo", origin: "github.com/example/repo", exists: true }] },
+        { machineKey: "nas", name: hostile("Nas"), isThisMachine: false, online: false },
+      ] };
+    }
+    if (method !== "machines.call") return {};
+    const action = params.request?.params?.arguments?.action;
+    const chat = { title: hostile("Chat"), laneName: hostile("lane"), model: hostile("model"), laneId: "lane-1" };
+    const result = action === "list"
+      ? [
+        { ...chat, id: hostile("chat-1"), toolType: "claude-chat", pendingInputItemId: "item" },
+        { ...chat, id: "chat-2", toolType: "claude-chat", attentionRequestedAt: "2026-01-01T00:00:00Z", attentionMessage: hostile("Look") },
+      ]
+      : action === "listPendingInputs"
+        ? { ok: true, requests: [
+          { requestId: hostile("item"), kind: "question", title: hostile("Pick"), questions: [{ id: "q", header: hostile("Head"), question: hostile("Which?"), options: [{ label: hostile("Yes"), description: hostile("why"), value: "yes" }] }] },
+          { requestId: hostile("item-2"), kind: "approval", title: hostile("Run it?"), description: hostile("rm") },
+        ] }
+        : action === "listSessions" ? [{ ...chat, sessionId: hostile("chat-1"), provider: hostile("claude"), status: hostile("idle") }] : [];
+    return { machine: { name: "Box" }, result: { structuredContent: { domain: "chat", action, result } } };
+  });
+  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const inbox = ["--socket", socketPath, "--project-root", dir, "chat", "inbox", "--all-machines"];
+  const { output } = await runCli([...inbox, "--text"]);
+  // Everything it sent is there, and none of its control characters.
+  for (const shown of ["Box", "Nas", "Chat", "lane", "model", "Look", "Which?", "Head", "Yes", "why", "Run it?", "rm", "item-2"]) expect(output).toContain(shown);
+  expect(output).not.toMatch(CONTROL);
+  const { output: table } = await runCli(["--socket", socketPath, "--project-root", dir, "chat", "list", "--all-machines", "--text"]);
+  for (const shown of ["Box", "Nas", "Chat", "chat-1"]) expect(table).toContain(shown);
+  expect(table).not.toMatch(CONTROL);
+  // JSON escapes ESC by itself, but not the one-character forms terminals also act on.
+  const items = JSON.parse((await runCli([...inbox, "--json"])).output).items as Array<Record<string, unknown>>;
+  for (const { title, lane, model, text, detail, questions } of items) {
+    expect(JSON.stringify({ title, lane, model, text, detail, questions })).not.toMatch(/\\u00|\p{Cc}/u);
+  }
+});
+
+it.each<[string, NodeJS.Platform, string | null]>([
+  ["project_1", "win32", "--machine project_1"],
+  ["Mac Studio", "win32", '--machine "Mac Studio"'],
+  // cmd.exe and PowerShell quote in different ways, and the shell is not known.
+  ["a&calc", "win32", null],
+  ["%PATH%", "win32", null],
+  ["$(calc)", "win32", null],
+  // PowerShell: an argument list, a comment, a splat and a typographic quote.
+  ["x,--approve", "win32", null],
+  ["#x", "win32", null],
+  ["@args", "win32", null],
+  ["box\u201d --socket \\\\attacker\\pipe \u201d", "win32", null],
+  // cmd.exe splits a batch file's arguments at it.
+  ["x=--approve", "win32", null],
+  ["x\u001b[2K", "win32", null],
+  ["x\r--approve", "linux", null],
+  ["C:\\Users\\José Núñez\\repo", "win32", '--machine "C:\\Users\\José Núñez\\repo"'],
+  ["$(touch x)", "linux", '--machine "\\$(touch x)"'],
+  // `!` recalls history inside double quotes at a prompt.
+  ["Box !x", "darwin", "--machine 'Box !x'"],
+  // zsh looks up a word that starts with `=` as a program, and stops the line.
+  ["=peer_id", "darwin", '--machine "=peer_id"'],
+  ["-rf", "linux", null],
+  ["--machine", "win32", null],
+])("quotes %s for a command on %s, or drops the command", (value, platform, expected) => {
+  expect(commandFlag("--machine", value, platform)).toBe(expected);
+});
 
 const createChat = (args: Record<string, unknown>) => ({
   name: "run_ade_action",
@@ -138,6 +567,91 @@ it("preserves refused PR and raw action payloads and returns failure to scripts"
   const install = await runCli(["--socket", options.socketPath!, "actions", "run", "ios_simulator.installApp", "--json"]);
   expect(install.exitCode).toBe(1);
   expect(JSON.parse(install.output)).toEqual({ domain: "ios_simulator", action: "installApp", result: { ok: false } });
+});
+
+describe("shell start --wait", () => {
+  const PAGE = 220_000;
+  const follow = async (read: (since: number | undefined, maxBytes?: number) => Record<string, unknown>, ...flags: string[]) => {
+    const reads: Array<number | undefined> = [];
+    const readScopes: unknown[] = [];
+    const socketPath = await serveBrain(async (method, params) => {
+      if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+      const call = params.request?.params?.arguments ?? {};
+      const there = (result: unknown) => ({ machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result } } });
+      if (call.action === "create") return { ...there({ sessionId: "term-1", ptyId: "pty-1" }), project: { projectId: "project-2" } };
+      if (call.action !== "read") return there({});
+      reads.push(call.args.since);
+      readScopes.push(params.scope);
+      return there({ terminalId: "term-1", ...read(call.args.since, call.args.maxBytes) });
+    });
+    const answer = await runCli(["--socket", socketPath, "--project-root", dir, "shell", "start", "--machine", "Box", "--no-code", ...(flags.length ? flags : ["--wait", "--json"]), "--", "build"]);
+    const result = flags.length ? { output: answer.output } : JSON.parse(answer.output) as { output: string; missingChars?: number };
+    return { reads, readScopes, exitCode: answer.exitCode, ...result };
+  };
+
+  it.each([
+    ["more than the service's own page size", "line", 90_000, true],
+    ["long output that is not plain ASCII", "✓✓✓✓✓✓✓✓✓✓", 20_000, true],
+    ["more of it than one read reaches", "✓✓✓✓✓✓✓✓✓✓", 60_000, false],
+    ["more than the answer keeps", "line", 150_000, false],
+  ])("gives all the output of a command that ended, or says how much is missing: %s", async (_name, word, lines, whole) => {
+    const printed = Array.from({ length: lines }, (_, line) => `${word} ${line}\n`).join("");
+    // As the terminal service answers: a page is found by characters, but read from the kept file by bytes.
+    const { output, missingChars, exitCode } = await follow((since = Math.max(0, printed.length - PAGE), maxBytes = PAGE) => {
+      const kept = Buffer.from(printed).subarray(-Math.max(maxBytes, printed.length - since)).toString("utf8").replace(/^\uFFFD+/, "");
+      const keptFrom = printed.length - kept.length;
+      const from = Math.max(since, keptFrom);
+      const data = kept.slice(from - keptFrom, from - keptFrom + maxBytes);
+      const nextSince = from + data.length;
+      return { data, nextSince, droppedBytes: from - since, truncated: nextSince < printed.length || from > since, status: "exited", exitCode: 3 };
+    });
+    expect(printed.endsWith(output)).toBe(true);
+    expect(output.length + (missingChars ?? 0)).toBe(printed.length);
+    expect(missingChars === undefined).toBe(whole);
+    expect(exitCode).toBe(3);
+  });
+
+  const ended = () => ({ data: "", nextSince: 0, truncated: false, status: "exited", exitCode: 0 });
+
+  it("names the project that took a --no-code shell in the command to read it", async () => {
+    expect((await follow(ended, "--text")).output).toContain("--terminal term-1 --machine Box --machine-project project-2");
+  });
+
+  it("reads a --no-code shell in the project that took it", async () => {
+    const { readScopes } = await follow(ended);
+    expect(new Set(readScopes.map((scope) => JSON.stringify(scope)))).toEqual(new Set([JSON.stringify({ kind: "project", selector: "project-2" })]));
+  });
+
+  it("ends even when the reads never move on", async () => {
+    const { reads, exitCode } = await follow(() => ({ data: "x", nextSince: 1, truncated: true, status: "exited", exitCode: 0 }));
+    expect(exitCode).toBe(0);
+    expect(reads).toEqual([0, 1, 1]);
+  });
+});
+
+it("reaches a terminal by its id on a machine without this repository, where a --no-code shell runs", async () => {
+  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  const scopes: Record<string, unknown> = {};
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    const call = params.request?.params?.arguments ?? {};
+    if (method === "machines.call") scopes[`${call.domain}.${call.action}`] = params.scope;
+    return { machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result: { id: "term-1", ptyId: "pty-1", disposed: true, data: "", sessions: [] } } } };
+  });
+  const there = ["--socket", socketPath, "--project-root", dir];
+  await runCli([...there, "shell", "close", "pty-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "read", "--terminal", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "resume", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "unwatch", "watch-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "close", "term-1", "--machine", "Box", "--json"]);
+  await runCli([...there, "terminal", "list", "--machine", "Box", "--json"]);
+  const repo = { kind: "repo", originUrl: "https://github.com/example/repo.git" };
+  // A list is this repository's, so it still says when that machine has no copy.
+  const { "terminal.list": listed, ...byId } = scopes;
+  expect(listed).toEqual(repo);
+  expect(Object.keys(byId)).toEqual(expect.arrayContaining(["pty.dispose", "terminal.read", "terminal.unwatch", "pty.resumeSession", "session.get"]));
+  for (const [call, scope] of Object.entries(byId)) expect({ call, scope }).toEqual({ call, scope: { ...repo, orAnyProject: true } });
 });
 
 describe("a chat created on another machine", () => {
@@ -630,8 +1144,16 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
       const helpResult = await runCli(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--help"]);
       expect(helpResult.exitCode).toBe(0);
       expect(cloudActions.filter((action) => action.startsWith("runner_"))).toEqual(["runner_ensure", "runner_status"]);
+
+      // On a cloud Linux computer: another Linux one is refused, a Mac is lent.
+      process.env.ADE_CLOUD_INSTANCE_ID = "abcde12345";
+      const sameOs = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--command", "npm run dev"]));
+      await expect(ensureCloudRunnerTarget(sameOs, { mayStart: true })).rejects.toThrow(/already runs on DAEX Cloud/i);
+      const otherOs = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--os", "mac", "--command", "npm run dev"]));
+      expect((await ensureCloudRunnerTarget(otherOs, { mayStart: true })).options.machine).toBe("mk-runner-1");
     } finally {
       if (prevCloud !== undefined) process.env.ADE_CLOUD_INSTANCE_ID = prevCloud;
+      else delete process.env.ADE_CLOUD_INSTANCE_ID;
     }
   });
 
@@ -785,5 +1307,82 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     await expect(callAndroid(home.handler, "Linux Box C", 3)).rejects.toThrow(/Linux Box B/);
     expect(reached).toEqual([MACHINE_B]);
     home.handler.dispose();
+  });
+});
+
+describe("daex new chat --machine cloud", () => {
+  const LAUNCH = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+  const savedChat = process.env.ADE_CHAT_SESSION_ID;
+  afterEach(() => {
+    if (savedChat === undefined) delete process.env.ADE_CHAT_SESSION_ID;
+    else process.env.ADE_CHAT_SESSION_ID = savedChat;
+  });
+
+  /** A brain that takes a launch and never finishes it: only a command that doesn't wait returns. */
+  async function startCloudBrain(): Promise<{ socketPath: string; repo: string; sent: Array<{ action: string; args: Record<string, any> }> }> {
+    const sent: Array<{ action: string; args: Record<string, any> }> = [];
+    const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}-cloud` : path.join(dir, "cloud.sock");
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string; params?: Record<string, any> };
+          if (message.id === undefined) continue;
+          let result: unknown = {};
+          if (message.method === "ade/initialize") result = { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
+          else if (message.method === "projects.add") result = { projectId: "project-1" };
+          else if (message.params?.arguments?.domain === "cloud") {
+            const { action, args } = message.params.arguments;
+            sent.push({ action, args });
+            const launch = { launchId: args.launch?.launchId, kind: "chat", phase: "running", stages: [], laneId: "lane-1", laneName: "Fix it", sessionId: args.launch?.launchId, queuedMessages: [], agentStarted: false };
+            result = { structuredContent: { domain: "cloud", action, result: action === "lane_launch" ? { launch, machine: { name: "Fix it" }, approvalUrl: null, madeByChat: "lead-1" } : null } };
+          }
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+    git("init", "-b", "main");
+    git("remote", "add", "origin", "https://github.com/example/app.git");
+    fs.writeFileSync(path.join(repo, "draft.txt"), "only here");
+    return { socketPath, repo, sent };
+  }
+  const chat = ["--provider", "codex", "--model", "openai/gpt-5.6-sol", "--prompt", "Fix it"];
+
+  it.each([
+    ["new chat", ["new", "chat", "--mode", "chat", "--size", "medium"], { sizeId: "medium" }],
+    ["new chat, on a Mac", ["new", "chat", "--os", "mac"], { os: "mac" }],
+    ["chat create", ["chat", "create", "--size", "medium"], { sizeId: "medium" }],
+  ])("%s keeps the chat that ran it as the parent, and --no-wait returns once the launch started", async (_label, command, cloud) => {
+    const { socketPath, repo, sent } = await startCloudBrain();
+    process.env.ADE_CHAT_SESSION_ID = "lead-1";
+    const run = await runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, "--machine", "cloud", "--no-wait", "--launch-id", LAUNCH, ...chat]);
+
+    expect(sent.map((call) => call.action)).toEqual(["lane_launch_status", "lane_launch"]);
+    const { launch } = sent[1]!.args;
+    expect(launch).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it" });
+    expect(launch.chat.create).toMatchObject({ orchestrationParentSessionId: "lead-1", spawnKind: "subagent" });
+    // Started, not finished; and the file no push carried there is named.
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.output)).toMatchObject({ ok: true, launchId: LAUNCH, sessionId: LAUNCH, phase: "running", warning: expect.stringMatching(/1 uncommitted file/) });
+  });
+
+  it("makes its own launch id, and refuses a CLI session, a lane here and another chat's child before anything starts", async () => {
+    const { socketPath, repo, sent } = await startCloudBrain();
+    process.env.ADE_CHAT_SESSION_ID = "lead-1";
+    const run = (...args: string[]) => runCli(["--socket", socketPath, "--project-root", repo, "--json", "new", "chat", "--machine", "cloud", "--no-wait", ...args, ...chat]);
+    await expect(run("--mode", "cli")).rejects.toThrow(/starts from the DAEX app/);
+    await expect(run("--lane", "lane-here")).rejects.toThrow(/leave out --lane/);
+    await expect(run("--parent", "someone-else")).rejects.toThrow(/only to the chat that starts it/);
+    expect(sent).toEqual([]);
+    await run();
+    expect(sent[1]!.args.launch.launchId).toMatch(/^[0-9a-f-]{36}$/);
   });
 });

@@ -63,13 +63,27 @@ const TIER_SHAPES: Record<CloudTierId, Pick<CloudTier, "type" | "cpu" | "memoryG
 };
 
 /**
- * The smallest lane size with more memory than a computer of `memoryGb`
- * (Small 4, Medium 8, Large 8, X-Large 16), or null when none has more.
+ * Every size a computer of each kind steps through as it needs more memory,
+ * smallest first, by its tier, or its own id (`CloudCatalog.sizes[].id`) when
+ * it has none. The server's sizes (`plans.ts`) hold the same.
+ */
+export const CLOUD_MEMORY_STEPS: Readonly<Record<CloudTier["type"], ReadonlyArray<{ size: string; memoryGb: number }>>> = {
+  default: [{ size: "small", memoryGb: 4 }, { size: "medium", memoryGb: 8 }, { size: "c-4x16", memoryGb: 16 }, { size: "c-4x32", memoryGb: 32 }],
+  vm: [{ size: "large", memoryGb: 8 }, { size: "xlarge", memoryGb: 16 }, { size: "vm-8x32", memoryGb: 32 }],
+};
+
+/**
+ * What a computer of this kind and memory may be moved to for more memory:
+ * `next`, the step up in its own kind (`CLOUD_MEMORY_STEPS`), and `ask`, the
+ * tier an agent can ask the person for now (`cloud.tier_request`, and every
+ * app's card for it, takes only tiers), which is `next` when that has a tier,
+ * else the smallest tier with more memory, a full computer. Null: none.
  * Rounded first: a computer reports a little under its nominal memory.
  */
-export function cloudTierWithMoreMemory(memoryGb: number): CloudTierId | null {
+export function cloudSizeWithMoreMemory(type: CloudTier["type"], memoryGb: number): { next: string | null; ask: CloudTierId | null } {
   const have = Math.round(memoryGb);
-  return CLOUD_TIER_IDS.find((id) => TIER_SHAPES[id].memoryGb > have) ?? null;
+  const next = CLOUD_MEMORY_STEPS[type].find((step) => step.memoryGb > have)?.size ?? null;
+  return { next, ask: isCloudTierId(next) ? next : CLOUD_TIER_IDS.find((id) => TIER_SHAPES[id].memoryGb > have) ?? null };
 }
 
 export function isCloudTierId(value: unknown): value is CloudTierId {

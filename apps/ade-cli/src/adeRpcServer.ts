@@ -23,6 +23,7 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
+import { withoutLeadConfig } from "../../desktop/src/shared/lead";
 import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
 import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
@@ -551,7 +552,9 @@ function isUserClientSession(session: SessionState): boolean {
  * The web and phone clients reach these verbs through `apple.invoke` instead.
  */
 function mayUseUserOnlyActions(session: SessionState): boolean {
-  return isUserClientSession(session) && isDesktopClientName(session.clientName);
+  return isUserClientSession(session)
+    && !session.identity.remoteMcpConnectionId
+    && isDesktopClientName(session.clientName);
 }
 
 /**
@@ -4536,7 +4539,7 @@ function scopeAccessDenied(
   });
 }
 
-function ptyAccessDenied(method: string, session?: SessionState): never {
+function ptyAccessDenied(method: string, session?: SessionState, notRunningPtyId?: string | null): never {
   const callerChatSessionId = session?.identity.chatSessionId ?? null;
   // A chat on another machine has no lane here (lanes record no creator, so
   // one it made with `ade lanes create --machine` is not its own either). Its
@@ -4544,7 +4547,9 @@ function ptyAccessDenied(method: string, session?: SessionState): never {
   const foreignCaller = parseForeignCallerSessionId(callerChatSessionId);
   scopeAccessDenied("PTY access is limited to the caller's own terminal session and lane", method, {
     callerChatSessionId,
-    nextStep: foreignCaller
+    nextStep: notRunningPtyId
+      ? `No running terminal in this project has the id ${notRunningPtyId}. It may have ended already, or run in another project (--project <name>).`
+      : foreignCaller
       ? "A caller on another machine owns no lane here, including a lane it created. "
         + "Run `daex shell start --machine <this machine>` without --lane to use your code there, "
         + "or start a chat in that lane with `daex chat create --machine <this machine> --lane <lane> --provider <p> --model <id>` and open the terminal from it."
@@ -4572,9 +4577,12 @@ function externalSessionsAccessDenied(method: string): never {
   throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported external sessions method: ${method}`);
 }
 
-function listPtySessionsForAuthorization(runtime: AdeRuntime): TerminalSessionSummary[] {
+function listPtySessionsForAuthorization(
+  runtime: AdeRuntime,
+  args: { openOnly?: boolean; limit?: number | null } = {},
+): TerminalSessionSummary[] {
   try {
-    const rows = runtime.ptyService.list({});
+    const rows = runtime.ptyService.list(args);
     return Array.isArray(rows) ? rows.filter(isTerminalSessionSummaryLike) : [];
   } catch {
     return [];
@@ -4591,9 +4599,11 @@ function getPtySessionForAuthorization(runtime: AdeRuntime, sessionId: string | 
   }
 }
 
+/** Every open session is looked at, not a page of the newest: a long shell can be older than that page. */
 function findPtySessionByPtyId(runtime: AdeRuntime, ptyId: string | null): TerminalSessionSummary | null {
   if (!ptyId) return null;
-  return listPtySessionsForAuthorization(runtime).find((session) => session.ptyId === ptyId) ?? null;
+  return listPtySessionsForAuthorization(runtime, { openOnly: true, limit: null })
+    .find((session) => session.ptyId === ptyId) ?? null;
 }
 
 function authorizedPtyLaneIds(runtime: AdeRuntime, session: SessionState): Set<string> {
@@ -4664,12 +4674,13 @@ function ensurePtyTargetAuthorized(
   // Every id the caller names must be one it may use: services resolve the
   // two in different orders, so authorizing only the first would let an
   // allowed pty id carry someone else's terminal id.
+  const running = findPtySessionByPtyId(runtime, ptyId);
   const targets = [
-    ...(ptyId ? [findPtySessionByPtyId(runtime, ptyId)] : []),
+    ...(ptyId ? [running] : []),
     ...(sessionId ? [getPtySessionForAuthorization(runtime, sessionId)] : []),
   ];
   if (targets.length === 0 || targets.some((target) => !target || !isPtySessionAuthorized(runtime, session, target))) {
-    ptyAccessDenied(method, session);
+    ptyAccessDenied(method, session, running ? null : ptyId);
   }
 }
 
@@ -5145,6 +5156,8 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["setFallbackChain", "mesh"],
   ["requestSessionAttention", "self"],
   ["clearAsk", "self"],
+  ["leadUpdate", "self"],
+  ["leadSilent", "self"],
   // `ade devices use|current`: a chat picks and reads its own device sources.
   ["getDeviceSources", "self"],
   ["setDeviceSource", "self"],
@@ -5206,6 +5219,25 @@ const RUNTIME_ACTOR_CHAT_ACTIONS = new Set([
   // an agent's chain is held to the ceiling its own model change would be.
   "setFallbackChain",
 ]);
+
+/** Chat create/launch actions whose `lead` config is reserved for the person's own clients, mapped to their arg strippers. */
+const LEAD_CREATE_STRIPPERS: Readonly<Record<string, (args: Record<string, unknown>) => Record<string, unknown>>> = {
+  createSession: withoutLeadConfig,
+  launchHeadless: withoutLeadConfig,
+  createSessionAndSend: (args) => (isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args),
+  startLaunch: (args) => {
+    const chat = isRecord(args.chat) ? args.chat : null;
+    const create = chat && isRecord(chat.create) ? chat.create : null;
+    return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+  },
+};
+
+const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_STRIPPERS));
+
+/** Strips any `lead` field from a Lead-creating chat action's arguments. */
+function stripChatCreateLead(action: string, args: Record<string, unknown>): Record<string, unknown> {
+  return LEAD_CREATE_CHAT_ACTIONS.has(action) ? LEAD_CREATE_STRIPPERS[action]!(args) : args;
+}
 
 /**
  * `args` with the runtime's `actor` in place of anything the caller sent:
@@ -7073,7 +7105,7 @@ async function callerRuntimeActor(
   session: SessionState,
   isUserClient: boolean,
 ): Promise<AgentChatRuntimeActor | null> {
-  if (isUserClient) return null;
+  if (isUserClient && !session.identity.remoteMcpConnectionId) return null;
   if (await callerIsTrustedCto(runtime, session)) return { kind: "cto" };
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
 }
@@ -9224,7 +9256,9 @@ async function runTool(args: {
       // shell may be an agent's, as for `sentByUser`: its answer is delivered
       // but not attributed to the person.
       const unattributedAnswer = action === "respondToInput" && !mayUseUserOnlyActions(session);
-      if ((!isUserClient || unattributedAnswer) && (argsList || hasScalarArg)) {
+      const nonDesktopLeadCreate = LEAD_CREATE_CHAT_ACTIONS.has(action) && !mayUseUserOnlyActions(session);
+      const hasRemoteMcp = Boolean(session.identity.remoteMcpConnectionId);
+      if ((!isUserClient || hasRemoteMcp || unattributedAnswer || nonDesktopLeadCreate) && (argsList || hasScalarArg)) {
         throw new JsonRpcError(
           JsonRpcErrorCode.invalidParams,
           `run_ade_action:chat.${action} takes one object argument.`,
@@ -9232,6 +9266,9 @@ async function runTool(args: {
       }
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
+      if (nonDesktopLeadCreate) {
+        scopedObjectArgs = stripChatCreateLead(action, scopedObjectArgs);
+      }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);
       }

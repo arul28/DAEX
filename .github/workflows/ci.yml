@@ -637,6 +637,10 @@ jobs:
       # separate build.
       - name: Check the ADE CLI help digest is current
         run: cd apps/desktop && npm run regen-cli-help -- --check
+      # Also uses the built CLI. It is the one check here that lets the brain
+      # run for some seconds, where a stop of the whole process shows.
+      - name: Check the brain still answers after its start
+        run: node scripts/check-brain-start.mjs
       - run: cd apps/web && npm run build
 
   # The hosted web client's own build, with its startup size limit, run in

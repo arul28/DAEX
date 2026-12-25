@@ -1,0 +1,352 @@
+/**
+ * The parent's side of a chat started on DAEX Cloud: what `machines.call` does
+ * for a child on a machine that exists, done before the computer does. The
+ * child's chat id is the launch id, so its report is accepted from the first
+ * one; the computer's key is filled in once the launch has one.
+ */
+import { randomBytes } from "node:crypto";
+import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isPermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
+import { foreignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
+import type {
+  CloudLaneLaunchParents,
+  CloudLaunchParentLink,
+  CloudLaunchParentOrphaned,
+} from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import { errorMessage } from "../account/machineBridge";
+import type { CrossScopeChats } from "./crossScopeChats";
+
+export type CloudLaunchParentLinkHandle = CloudLaunchParentLink & {
+  /** Discards an uncommitted pending link immediately when `service.start()` fails before publishing. */
+  discard(): void;
+};
+
+export type CloudLaunchParentsHandle = Omit<CloudLaneLaunchParents, "link"> & {
+  link(input: Parameters<CloudLaneLaunchParents["link"]>[0]): Promise<CloudLaunchParentLinkHandle | CloudLaunchParentOrphaned | null>;
+  /**
+   * Discards uncommitted subagent pending links whose parent chat was deleted
+   * mid-preflight, remembering them briefly so a launch that finishes preflight
+   * afterwards is cancelled instead of committed as a phantom child.
+   */
+  discardPendingForParents(parentSessionIds: readonly string[]): string[];
+};
+
+export function createCloudLaunchParents(deps: {
+  chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "noteRemoteChildWorking" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild" | "parentReboundSince">
+    & Partial<Pick<CrossScopeChats, "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound">>;
+  /** This machine on the account; null before it has an identity. */
+  thisMachine(): Promise<{ deviceId: string; machineKey: string; name: string } | null>;
+  /** Optional synchronous check for parents deleted mid-preflight. */
+  isParentDeleted?: ((parentSessionId: string) => boolean) | null;
+  /** Cancels an orphaned subagent launch whose parent was deleted mid-preflight. */
+  cancelCloudLaunch?: ((input: { launchId: string; parentChatSessionId: string }) => Promise<unknown>) | null;
+  logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null;
+}): CloudLaunchParentsHandle {
+  const { chats } = deps;
+  /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
+  const reported = new Set<string>();
+  /**
+   * Pending links created before `service.start()` validates gitPreflight/model.
+   * Committed to `remote-children.json` only once `launchChanged` (synchronous
+   * `publish(record)` inside `service.start()`) or `link.started()` fires, so a
+   * rejected `service.start()` never leaves a durable phantom `working: true` entry.
+   */
+  type PendingLinkRecord = Parameters<CrossScopeChats["recordRemoteChild"]>[0] & { requestedAt: number };
+  type PendingLinkEntry = { createdAt: number; record: PendingLinkRecord };
+  const PENDING_LINK_TTL_MS = 5 * 60_000;
+  const MAX_PENDING_LINKS = 64;
+  const MAX_DELETED_PARENTS = 256;
+  const pendingLinks = new Map<string, PendingLinkEntry>();
+  const deletedParents = new Map<string, number>();
+  const orphanedPendingLaunches = new Map<string, { createdAt: number; parentChatSessionId: string }>();
+
+  const normalizeLaunchKey = (launchId: string): string => launchId.trim().toLowerCase();
+
+  const pruneBounded = <T>(
+    map: Map<string, T>,
+    maxSize: number,
+    cutoff: number,
+    timestampOf: (value: T) => number,
+  ): void => {
+    for (const [key, entry] of map) {
+      if (timestampOf(entry) < cutoff) map.delete(key);
+    }
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
+
+  const pruneTracking = (now = Date.now(), pendingLimit = MAX_PENDING_LINKS): void => {
+    const cutoff = now - PENDING_LINK_TTL_MS;
+    pruneBounded(pendingLinks, pendingLimit, cutoff, (entry) => entry.createdAt);
+    pruneBounded(orphanedPendingLaunches, MAX_PENDING_LINKS, cutoff, (entry) => entry.createdAt);
+    pruneBounded(deletedParents, MAX_DELETED_PARENTS, cutoff, (at) => at);
+  };
+
+  const isParentDeleted = (parentSessionId: string): boolean => {
+    const trimmed = parentSessionId.trim();
+    if (!trimmed) return false;
+    const deletedAt = deletedParents.get(trimmed);
+    if (deletedAt !== undefined) {
+      if (Date.now() - deletedAt <= PENDING_LINK_TTL_MS) return true;
+      deletedParents.delete(trimmed);
+    }
+    return deps.isParentDeleted?.(trimmed) === true;
+  };
+
+  /** The chat a link asked for by `parentSessionId` belongs to now: a Lead made a scout since then is that scout. */
+  const currentParentId = (parentSessionId: string, requestedAt: number): string =>
+    chats.parentReboundSince(parentSessionId, requestedAt)?.to ?? parentSessionId;
+
+  /** Finds that chat, booting its scope when requested, and repeats when graduation rebinds it mid-search. */
+  const locateCurrentParent = async (
+    parentSessionId: string,
+    requestedAt: number,
+    options?: { bootIfFound?: boolean },
+  ) => {
+    for (;;) {
+      const rebound = chats.parentReboundSince(parentSessionId, requestedAt);
+      const id = rebound?.to ?? parentSessionId;
+      let located = await chats.locateChat(id, { boot: false, ...(rebound ? { hint: rebound.toScope } : {}) });
+      if ((!located || !located.runtime.agentChatService) && options?.bootIfFound) {
+        if (chats.locateChatBootingIfFound) {
+          located = (await chats.locateChatBootingIfFound(id, rebound?.toScope ?? null)) ?? null;
+        } else if (chats.findChat) {
+          const onDiskScope = await chats.findChat(id);
+          if (onDiskScope) {
+            located = await chats.locateChat(id, { boot: true, hint: onDiskScope });
+          }
+        }
+      }
+      if (currentParentId(parentSessionId, requestedAt) === id) return { id, located };
+    }
+  };
+
+  const cancelOrphaned = (launchId: string, parentChatSessionId: string): void => {
+    if (!deps.cancelCloudLaunch) return;
+    void deps.cancelCloudLaunch({ launchId, parentChatSessionId }).catch((error: unknown) => {
+      deps.logger?.warn("cloud_launch_parents.orphan_cancel_failed", {
+        launchId,
+        parentChatSessionId,
+        error: errorMessage(error),
+      });
+    });
+  };
+
+  const commitPendingLink = (launchId: string): "committed" | "orphaned" | "missing" => {
+    const key = normalizeLaunchKey(launchId);
+    const orphaned = orphanedPendingLaunches.get(key);
+    if (orphaned) {
+      orphanedPendingLaunches.delete(key);
+      pendingLinks.delete(key);
+      cancelOrphaned(key, orphaned.parentChatSessionId);
+      return "orphaned";
+    }
+    const pending = pendingLinks.get(key);
+    if (!pending) return "missing";
+    pendingLinks.delete(key);
+    const { parentChatSessionId, requestedAt } = pending.record;
+    if (!pending.record.peer && isParentDeleted(currentParentId(parentChatSessionId, requestedAt))) {
+      // As the chat that started it: only that one may cancel it without asking.
+      cancelOrphaned(key, parentChatSessionId);
+      return "orphaned";
+    }
+    chats.recordRemoteChild(pending.record);
+    return "committed";
+  };
+
+  return {
+    async link({ launchId, parentChatSessionId, permissionLevel, args, requestedAt: askedAt }) {
+      const requestedAt = typeof askedAt === "number" && Number.isFinite(askedAt) ? askedAt : Date.now();
+      const create = args.chat?.create;
+      const key = normalizeLaunchKey(launchId);
+      const trimmedParentId = parentChatSessionId.trim();
+      const spawnKind = create?.spawnKind === "peer" ? "peer" : "subagent";
+      if (!create || !key || !trimmedParentId) return null;
+      const markOrphaned = (): CloudLaunchParentOrphaned => {
+        const now = Date.now();
+        orphanedPendingLaunches.delete(key);
+        orphanedPendingLaunches.set(key, { createdAt: now, parentChatSessionId: trimmedParentId });
+        pruneTracking(now);
+        return { orphaned: true };
+      };
+      const machine = await deps.thisMachine();
+      if (spawnKind !== "peer" && isParentDeleted(currentParentId(trimmedParentId, requestedAt))) return markOrphaned();
+      const parentSessionId = machine ? foreignCallerSessionId(machine.deviceId, trimmedParentId) : null;
+      let parentId: string;
+      let located: Awaited<ReturnType<typeof locateCurrentParent>>["located"];
+      try {
+        ({ id: parentId, located } = await locateCurrentParent(trimmedParentId, requestedAt, {
+          bootIfFound: spawnKind !== "peer",
+        }));
+      } catch (error: unknown) {
+        deps.logger?.warn("cloud_launch_parents.locate_parent_failed", {
+          launchId: key,
+          parentChatSessionId: currentParentId(trimmedParentId, requestedAt),
+          error: errorMessage(error),
+        });
+        if (spawnKind !== "peer") {
+          markOrphaned();
+          throw error;
+        }
+        return null;
+      }
+      const service = located?.runtime.agentChatService;
+      if (spawnKind !== "peer" && (isParentDeleted(parentId) || !located || !service)) {
+        return markOrphaned();
+      }
+      if (!machine || !parentSessionId || !located || !service) return null;
+      // The same launch sent twice at once keeps the token the first one gave out.
+      const known = chats.remoteChild(key) ?? chats.remoteChild(launchId);
+      const pending = pendingLinks.get(key)?.record ?? null;
+      const wakeToken = known && (known.parentChatSessionId === trimmedParentId || known.formerParents?.includes(trimmedParentId))
+        ? known.wakeToken
+        : pending?.parentChatSessionId === trimmedParentId
+          ? pending.wakeToken
+          : randomBytes(24).toString("base64url");
+      // A computer that can't ask this one whether the parent is a Lead learns how it wants its reports.
+      const childReportMode = located.runtime.sessionService.get(parentId)?.lead?.childReportMode;
+      const createdAt = Date.now();
+      pruneTracking(createdAt, MAX_PENDING_LINKS - 1);
+      orphanedPendingLaunches.delete(key);
+      const entry: PendingLinkEntry = {
+        createdAt,
+        record: {
+          parentChatSessionId: trimmedParentId,
+          parentScope: located.scope,
+          childSessionId: key,
+          machineKey: null,
+          machineName: BRAND.CLOUD_NAME,
+          cloud: true,
+          ...(spawnKind === "peer" ? { peer: true } : {}),
+          wakeToken,
+          requestedAt,
+        },
+      };
+      pendingLinks.set(key, entry);
+      return {
+        grant: {
+          parentSessionId,
+          machineKey: machine.machineKey,
+          machineName: machine.name,
+          permissionLevel: isPermissionLevel(permissionLevel) ? permissionLevel : null,
+          wakeToken,
+          spawnKind,
+          ...(childReportMode ? { childReportMode } : {}),
+        },
+        started(launch) {
+          const state = commitPendingLink(key);
+          const shownIn = currentParentId(trimmedParentId, requestedAt);
+          if (state === "orphaned" || (spawnKind !== "peer" && isParentDeleted(shownIn))) return;
+          const show = (parentService: typeof service | null | undefined, parentSessionId: string): void => {
+            parentService?.notifyRemoteChildSpawned({
+              parentSessionId,
+              childSessionId: key,
+              laneId: launch.laneId,
+              label: launch.title || launch.laneName,
+              spawnKind,
+              provider: create.provider,
+              model: create.modelId ?? create.model ?? null,
+              reasoningEffort: create.reasoningEffort ?? null,
+              machineName: BRAND.CLOUD_NAME,
+            });
+          };
+          const showFailed = (error: unknown): void => {
+            // The launch goes on, and its report still arrives.
+            deps.logger?.warn("cloud_launch_parents.show_child_failed", {
+              launchId: key,
+              parentChatSessionId: shownIn,
+              error: errorMessage(error),
+            });
+          };
+          if (shownIn !== parentId) {
+            void locateCurrentParent(trimmedParentId, requestedAt, { bootIfFound: spawnKind !== "peer" })
+              .then((found) => show(found.located?.runtime.agentChatService, found.id))
+              .catch(showFailed);
+            return;
+          }
+          try {
+            show(service, parentId);
+          } catch (error) {
+            showFailed(error);
+          }
+        },
+        discard() {
+          if (pendingLinks.get(key) === entry) pendingLinks.delete(key);
+          orphanedPendingLaunches.delete(key);
+        },
+        isOrphaned() {
+          return orphanedPendingLaunches.has(key)
+            || (spawnKind !== "peer" && isParentDeleted(currentParentId(trimmedParentId, requestedAt)));
+        },
+      };
+    },
+
+    discardPendingForParents(parentSessionIds) {
+      const now = Date.now();
+      pruneTracking(now);
+      const parents = new Set(parentSessionIds.map((id) => id.trim()).filter(Boolean));
+      if (!parents.size) return [];
+      for (const id of parents) {
+        deletedParents.delete(id);
+        deletedParents.set(id, now);
+      }
+      const discarded: string[] = [];
+      for (const [key, entry] of [...pendingLinks]) {
+        if (entry.record.peer || !parents.has(currentParentId(entry.record.parentChatSessionId, entry.record.requestedAt))) continue;
+        pendingLinks.delete(key);
+        orphanedPendingLaunches.set(key, {
+          createdAt: now,
+          parentChatSessionId: entry.record.parentChatSessionId,
+        });
+        discarded.push(key);
+      }
+      pruneTracking(now);
+      return discarded;
+    },
+
+    launchChanged(launch, stoppedByParent) {
+      const key = normalizeLaunchKey(launch.launchId);
+      if (commitPendingLink(key) === "orphaned") return;
+      const child = chats.remoteChild(key) ?? chats.remoteChild(launch.launchId);
+      if (!child?.cloud) return;
+      const childId = child.childSessionId;
+      const machineKey = launch.cloud?.machineKey;
+      const started = launch.agentStarted || launch.phase === "completed" || launch.phase === "cancelled";
+      if (machineKey) chats.bindRemoteChild(childId, { machineKey, machineName: launch.laneName, started });
+      else if (started) chats.markRemoteChildStarted?.(childId);
+      // A retried failed/stopped launch returns to `phase === "running"` before its
+      // agent starts: restore durable `working: true` so the parent counts it again.
+      if (launch.phase === "running" && !launch.agentStarted) {
+        chats.noteRemoteChildWorking(childId, true);
+        return;
+      }
+      const failed = launch.phase === "failed";
+      // Once its agent ran, the chat there reports for itself.
+      if ((!failed && launch.phase !== "cancelled") || (launch.agentStarted && !launch.cloud?.computerGone)) return;
+      const childTurnId = `launch:${launch.startedAt}`;
+      const reportKey = `${childId}\0${childTurnId}`;
+      if (reported.has(reportKey)) return;
+      const title = launch.title || launch.laneName;
+      const spawnKind = child.peer ? "peer" as const : "subagent" as const;
+      const status = failed ? "failed" as const : "stopped" as const;
+      const why = launch.error?.trim() || (failed ? "The launch failed." : "The launch was cancelled.");
+      const summary = `It never started on ${BRAND.CLOUD_NAME}: ${why}`;
+      const saved = chats.reportForRemoteChild({
+        childSessionId: childId,
+        childTitle: title,
+        childProvider: "unknown",
+        spawnKind,
+        resultStatus: status,
+        summary,
+        wakeText: `The chat "${title}" you started did not start on ${BRAND.CLOUD_NAME}. ${why}\n(See its steps with: daex chat launch-status ${childId} --machine cloud)`,
+        spawnCompletion: { childSessionId: childId, childTitle: title, spawnKind, status, childTurnId, summary },
+        // The parent cancelled it itself: its card closes, and nothing wakes it.
+        ...(stoppedByParent ? { routeQuietly: true } : {}),
+      });
+      if (saved) reported.add(reportKey);
+    },
+  };
+}

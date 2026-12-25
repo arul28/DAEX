@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import type { Client, ConnectConfig, SFTPWrapper } from "ssh2";
 import type { ProjectIcon } from "../../../shared/types/core";
+import { worktreeParentOf } from "../../../shared/linkedWorktree";
+import { folderPresenceOf } from "../../../shared/projectFolderState";
 import { DESKTOP_CLIENT_NAMES } from "../../../shared/runtimeClientNames";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import type {
@@ -2179,6 +2181,7 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
     const projectId = typeof record.projectId === "string" ? record.projectId : "";
     const rootPath = typeof record.rootPath === "string" ? record.rootPath : "";
     if (!projectId || !rootPath) return [];
+    const worktreeOf = worktreeParentOf({ rootPath, worktreeOf: record.worktreeOf });
     return [{
       projectId,
       rootPath,
@@ -2198,7 +2201,9 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
         record.registrationSource === "test"
           ? record.registrationSource
           : undefined,
-      ...(typeof record.exists === "boolean" ? { exists: record.exists } : {}),
+      ...folderPresenceOf(record),
+      // The host's own "no" is kept: a list is read through here more than once.
+      ...(worktreeOf || record.worktreeOf === null ? { worktreeOf } : {}),
       ...(record.isMain === true ? { isMain: true } : {}),
       ...(record.holdsCto === true ? { holdsCto: true } : {}),
       ...(typeof record.accountProjectId === "string" && ACCOUNT_PROJECT_ID_PATTERN.test(record.accountProjectId)

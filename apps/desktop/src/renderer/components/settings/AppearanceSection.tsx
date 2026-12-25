@@ -9,6 +9,7 @@ import {
   Plus,
   Shuffle,
   Sun,
+  WarningCircle,
   X,
 } from "@phosphor-icons/react";
 import {
@@ -19,12 +20,6 @@ import {
 } from "../../state/appStore";
 import { DEFAULT_SCENE_PREFERENCES, defaultScenePreferences, type SceneShuffleEvery, type SceneTexture } from "../../scene/scenePreferences";
 import { usePageKeydown } from "../app/usePageKeydown";
-import type {
-  ChatChromeTint,
-  ChatShellGeometry,
-  ChatTranscriptDensity,
-  CodeBlockCopyButtonPosition,
-} from "../../state/appStore";
 import {
   ADE_THEME_FAMILIES,
   resolveTheme,
@@ -33,9 +28,24 @@ import {
 } from "../../../shared/theme";
 import { modifierChordLabel } from "../../lib/platform";
 import { setAppZoom, useAppZoom } from "../../lib/appZoom";
-import { ModernRow, ModernSection, SettingsColumn, SettingsSectionAction, SettingsSelect, SettingsToggle } from "./primitives";
+import {
+  ModernRow,
+  ModernRows,
+  ModernSection,
+  SettingsMore,
+  SettingsMoreRow,
+  SettingsSectionAction,
+  SettingsSegmented,
+  SettingsSelect,
+  SettingsSlider,
+  SettingsToggle,
+  roveButtons,
+  type SegmentedOption,
+} from "./primitives";
+import { confirmDialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
 import { TerminalSettings } from "./AppearanceTerminal";
+import { TERMINAL_FONT_FAMILY_OPTIONS } from "./terminalOptions";
 import { ThemeGallery, useThemeMode, type ThemeMode } from "./ThemeGallery";
 import { clearThemeHoverPreview, useHoveredThemeId } from "./themeHoverPreview";
 import { ThemeCustomizer } from "./ThemeCustomizer";
@@ -55,7 +65,7 @@ import {
 import { addUserScene, removeUserScene, userSceneUrl } from "../../scene/userScenes";
 import { backdropThemeFromScene } from "../../scene/scenePalette";
 import { MiniChrome, SANS_FONT_LABELS, UserSceneThumb, gradientSceneBackground } from "./appearanceArt";
-import { AppearanceScheduleSettings } from "./AppearanceScheduleSettings";
+import { AppearanceScheduleSettings, useAppearanceScheduleSummary } from "./AppearanceScheduleSettings";
 import { SharedSettingsButton } from "./where/SharedSettingsButton";
 import { setStreamerMode, useStreamerMode, useStreamerModeWindowOnly } from "../../lib/streamerMode";
 import "./AppearanceSection.css";
@@ -99,7 +109,8 @@ function ZoomRow() {
   const choices = ZOOM_CHOICES.includes(zoom) ? ZOOM_CHOICES : [...ZOOM_CHOICES, zoom].sort((left, right) => left - right);
   return (
     <ModernRow
-      title="Size of everything"
+      anchor="zoom"
+      title="Zoom"
       hint={`${modifierChordLabel("+")} and ${modifierChordLabel("-")} change it from any page.`}
       control={(
         <SettingsSelect
@@ -119,11 +130,13 @@ export function AppearanceSection() {
   const resetThemeAndChatFontDefaults = useAppStore((s) => s.resetThemeAndChatFontDefaults);
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const interfacePreferences = useAppStore((s) => s.interfacePreferences);
+  const terminalPreferences = useAppStore((s) => s.terminalPreferences);
   const setInterfacePreferences = useAppStore((s) => s.setInterfacePreferences);
   const setTheme = useAppStore((s) => s.setTheme);
   const mode = useAppStore((s) => s.theme);
   const setScene = useSetScene();
   const { activeMode, choose } = useThemeMode();
+  const scheduleSummary = useAppearanceScheduleSummary();
 
   // A few single-key shortcuts while this page is open, as on a playground:
   // r = a random theme, b = shuffle the background, m = cycle the mode.
@@ -157,148 +170,204 @@ export function AppearanceSection() {
     });
   };
 
+  const handleReset = async () => {
+    const ok = await confirmDialog({
+      title: "Reset appearance?",
+      message: `This restores the ${BRAND.NAME} dark theme, interface and code fonts, default background, and chat font defaults. Zoom, motion, and terminal text do not change.`,
+      confirmLabel: "Reset appearance",
+    });
+    if (ok) resetAll();
+  };
+
+  const codeFontLabel = MONO_SPECIMENS.find((option) => option.value === interfacePreferences.monoFont)?.label ?? "JetBrains Mono";
+  const terminalFontLabel =
+    TERMINAL_FONT_FAMILY_OPTIONS.find((option) => option.value === terminalPreferences.fontFamily)?.label
+    ?? (terminalPreferences.fontFamily.split(",")[0]?.replace(/["']/g, "").trim() || "Custom");
+  const terminalSummary = `${terminalFontLabel}, ${terminalPreferences.fontSize.toFixed(1).replace(/\.0$/, "")}px`;
+
   return (
-    <SettingsColumn wide>
+    <>
       <div className="ade-appearance">
-       <div className="ade-ap-layout">
-        <div className="ade-ap-main">
-          <SharedSettingsButton group="look" setting="This look">
-            {(button) => (
-              <div className="ade-ap-rowcard">
-                <div>
-                  <div className="ade-ap-rowtitle">Use this look on</div>
-                  <div className="ade-ap-rowhint">Theme, background, schedule, fonts and motion. Zoom and terminal text stay on each computer.</div>
-                </div>
-                {button}
+        <div className="ade-ap-layout">
+          <div className="ade-ap-main ade-settings-stack">
+            <SharedSettingsButton group="look" setting="This look">
+              {(button) => (
+                <ModernRows>
+                  <ModernRow
+                    title="Use this look on"
+                    hint="Theme, background, schedule, fonts and motion. Zoom and terminal text stay on each computer."
+                    control={button}
+                  />
+                </ModernRows>
+              )}
+            </SharedSettingsButton>
+
+            <ModernSection
+              group="Theme"
+              anchor="theme"
+              title="Theme"
+              hint="Light, dark, or auto, plus colors, corners and type for the app, editor and terminal."
+              actions={(
+                <>
+                  <SettingsSectionAction
+                    icon={<PaintBrush size={13} />}
+                    label="Customize"
+                    title="Change colors and save the result as your own theme"
+                    onClick={() => setCustomizerOpen(true)}
+                  />
+                  <ThemeImportExport />
+                </>
+              )}
+            >
+              <div className="ade-ap-theme-stack">
+                <ModeCards />
+                <ThemeGallery compact />
               </div>
-            )}
-          </SharedSettingsButton>
+            </ModernSection>
 
-          <ModernSection group="Theme" anchor="theme" title="Mode" hint="Light, dark, or follow your system.">
-            <ModeCards />
-          </ModernSection>
+            <ModernSection
+              group="Background"
+              anchor="background"
+              title="Background"
+              hint="What fills the window behind the top bar, the home screen and new chats."
+            >
+              <BackgroundPicker />
+            </ModernSection>
 
-          <ModernSection
-            group="Theme"
-            title="Theme"
-            hint="Colours, corners and type for the app, editor and terminal."
-            actions={(
-              <>
-                <SettingsSectionAction
-                  icon={<PaintBrush size={13} />}
-                  label="Customize"
-                  title="Change colours and save the result as your own theme"
-                  onClick={() => setCustomizerOpen(true)}
+            <ModernSection group="Interface" title="Interface">
+              <ModernRows>
+                <ZoomRow />
+                <ModernRow
+                  anchor="reduce-motion"
+                  title="Reduce motion"
+                  hint="Turn off animations and transitions everywhere, including the background."
+                  control={(
+                    <SettingsToggle
+                      label="Reduce motion"
+                      checked={interfacePreferences.reduceMotion}
+                      onChange={(reduceMotion) => setInterfacePreferences({ reduceMotion })}
+                    />
+                  )}
                 />
-                <ThemeImportExport />
-              </>
-            )}
-          >
-            <ThemeGallery compact />
-            <ThemeFilesHelp />
-          </ModernSection>
+                <ModernRow
+                  anchor="streamer-mode"
+                  title="Streamer mode"
+                  hint={(
+                    <>
+                      <span>
+                        Hide account details, email addresses, home folders and pairing codes on this device.
+                        Check chats, code, terminals and other apps before sharing.
+                      </span>
+                      <span className="ade-ap-streamer-example">
+                        Example · demo@example.com · /Users/demo/project · <span data-streamer-private="">123 456</span>
+                      </span>
+                    </>
+                  )}
+                  control={<SettingsToggle label="Streamer mode" checked={streamerMode} onChange={setStreamerMode} />}
+                >
+                  {windowOnly ? (
+                    <div role="status" className="ade-modern-note" data-tone="warn">
+                      <WarningCircle size={14} weight="fill" />
+                      <div className="ade-modern-note-body">
+                        Can't save this setting. It applies only in this window until you reload.
+                      </div>
+                    </div>
+                  ) : null}
+                </ModernRow>
+              </ModernRows>
+            </ModernSection>
 
-          <ModernSection
-            group="Background"
-            anchor="background"
-            title="Background"
-            hint="What fills the window behind the top bar, the home screen and new chats."
-          >
-            <BackgroundPicker />
-          </ModernSection>
-
-          <ModernSection
-            group="Background"
-            anchor="schedule"
-            title="Schedule"
-            hint="Change the whole look by time of day: theme, mode, background and fonts."
-          >
-            <AppearanceScheduleSettings />
-          </ModernSection>
-
-          <ModernSection group="Interface" anchor="interface-font" title="Interface font" hint="Everything outside code and the terminal.">
-            <SpecimenGrid
-              options={SANS_SPECIMENS}
-              value={interfacePreferences.sansFont}
-              onChange={(sansFont) => setInterfacePreferences({ sansFont })}
-              sample="Ship the lane"
-              ariaLabel="Interface font"
-            />
-          </ModernSection>
-
-          <ModernSection group="Interface" anchor="code-font" title="Code font" hint="Code blocks, diffs and file previews.">
-            <SpecimenGrid
-              options={MONO_SPECIMENS}
-              value={interfacePreferences.monoFont}
-              onChange={(monoFont) => setInterfacePreferences({ monoFont })}
-              sample="fn main() {}"
-              ariaLabel="Code font"
-            />
-          </ModernSection>
-
-          <ModernSection group="Interface" anchor="zoom" title="Zoom">
-            <ZoomRow />
-          </ModernSection>
-
-          <ModernSection group="Interface" anchor="reduce-motion" title="Motion">
-            <div className="ade-ap-rowcard">
-              <div>
-                <div className="ade-ap-rowtitle">Reduce motion</div>
-                <div className="ade-ap-rowhint">Turn off animations and transitions everywhere, including the background.</div>
-              </div>
-              <SettingsToggle
-                label="Reduce motion"
-                checked={interfacePreferences.reduceMotion}
-                onChange={(reduceMotion) => setInterfacePreferences({ reduceMotion })}
-              />
-            </div>
-          </ModernSection>
-
-          <ModernSection group="Interface" anchor="streamer-mode" title="Screen sharing">
-            <div className="ade-ap-rowcard">
-              <div>
-                <div className="ade-ap-rowtitle">Streamer mode</div>
-                <div className="ade-ap-rowhint">
-                  Hide account details, email addresses, home folders and pairing codes on this device.
-                  Check chats, code, terminals and other apps before sharing.
+            <SettingsMore>
+              <SettingsMoreRow
+                title="Schedule"
+                value={scheduleSummary}
+                entryIds={["appearance.schedule"]}
+              >
+                <div id="schedule" data-settings-anchor="schedule" className="ade-ap-more-pane">
+                  <p className="ade-modern-muted">Change the whole look by time of day: theme, mode, background and fonts.</p>
+                  <AppearanceScheduleSettings />
                 </div>
-                {windowOnly && (
-                  <div role="status" className="ade-ap-rowhint">
-                    Can't save this setting. It applies only in this window until you reload.
-                  </div>
-                )}
-                <div className="ade-ap-rowhint">
-                  Example · demo@example.com · /Users/demo/project · <span data-streamer-private="">123 456</span>
-                </div>
-              </div>
-              <SettingsToggle label="Streamer mode" checked={streamerMode} onChange={setStreamerMode} />
-            </div>
-          </ModernSection>
+              </SettingsMoreRow>
 
-          <ModernSection group="Terminal" anchor="terminal-text" title="Terminal" hint="Work terminals, lane shells and the chat drawer.">
-            <TerminalSettings />
-          </ModernSection>
+              <SettingsMoreRow
+                title="Interface font"
+                value={SANS_FONT_LABELS[interfacePreferences.sansFont]}
+                entryIds={["appearance.interface-font"]}
+              >
+                <div id="interface-font" data-settings-anchor="interface-font" className="ade-ap-more-pane">
+                  <p className="ade-modern-muted">Everything outside code and the terminal.</p>
+                  <SpecimenGrid
+                    options={SANS_SPECIMENS}
+                    value={interfacePreferences.sansFont}
+                    onChange={(sansFont) => setInterfacePreferences({ sansFont })}
+                    sample="Ship the lane"
+                    ariaLabel="Interface font"
+                  />
+                </div>
+              </SettingsMoreRow>
+
+              <SettingsMoreRow
+                title="Code font"
+                value={codeFontLabel}
+                entryIds={["appearance.code-font"]}
+              >
+                <div id="code-font" data-settings-anchor="code-font" className="ade-ap-more-pane">
+                  <p className="ade-modern-muted">Code blocks, diffs and file previews.</p>
+                  <SpecimenGrid
+                    options={MONO_SPECIMENS}
+                    value={interfacePreferences.monoFont}
+                    onChange={(monoFont) => setInterfacePreferences({ monoFont })}
+                    sample="fn main() {}"
+                    ariaLabel="Code font"
+                  />
+                </div>
+              </SettingsMoreRow>
+
+              <SettingsMoreRow
+                title="Terminal text"
+                value={terminalSummary}
+                entryIds={["appearance.terminal"]}
+              >
+                <div id="terminal-text" data-settings-anchor="terminal-text" className="ade-ap-more-pane">
+                  <p className="ade-modern-muted">Work terminals, lane shells and the chat drawer.</p>
+                  <TerminalSettings />
+                </div>
+              </SettingsMoreRow>
+
+              <SettingsMoreRow
+                title="Theme files"
+                value="Import from VS Code and others"
+              >
+                <ThemeFilesHelp />
+              </SettingsMoreRow>
+            </SettingsMore>
+          </div>
+
+          <aside className="ade-ap-aside">
+            <div className="ade-ap-aside-head">
+              <span className="ade-more-title">Preview</span>
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-variant="ghost"
+                data-size="sm"
+                onClick={() => void handleReset()}
+              >
+                <ArrowCounterClockwise size={12} weight="bold" /> Reset
+              </button>
+            </div>
+            <AppearancePreview />
+            <div className="ade-ap-keys" aria-label="Shortcuts on this page">
+              <span><kbd>r</kbd> random theme</span>
+              <span><kbd>b</kbd> shuffle background</span>
+              <span><kbd>m</kbd> mode</span>
+            </div>
+          </aside>
         </div>
-
-        <aside className="ade-ap-aside">
-          <div className="ade-ap-aside-head">
-            <span className="kit-eyebrow">Preview</span>
-            <button type="button" className="ade-ap-reset" onClick={resetAll} title={`Restore ${BRAND.NAME}, dark, Geist, and the default background`}>
-              <ArrowCounterClockwise size={11} weight="bold" /> Reset
-            </button>
-          </div>
-          <AppearancePreview />
-          <div className="ade-ap-keys" aria-label="Shortcuts on this page">
-            <span><kbd>r</kbd> random theme</span>
-            <span><kbd>b</kbd> shuffle background</span>
-            <span><kbd>m</kbd> mode</span>
-          </div>
-        </aside>
-       </div>
       </div>
 
       <ThemeCustomizer open={customizerOpen} onOpenChange={setCustomizerOpen} />
-    </SettingsColumn>
+    </>
   );
 }
 
@@ -320,6 +389,9 @@ function usePalettes(): { light: ResolvedAdeThemePalette; dark: ResolvedAdeTheme
 
 function ModeCards() {
   const { activeMode, choose } = useThemeMode();
+  const themeId = useAppStore(selectEffectiveThemeId);
+  const customThemes = useAppStore((s) => s.customThemes);
+  const painted = useMemo(() => resolveThemeById(themeId, customThemes), [themeId, customThemes]);
   const { light, dark } = usePalettes();
   const cards: { mode: ThemeMode; label: string; Icon: typeof Sun }[] = [
     { mode: "light", label: "Light", Icon: Sun },
@@ -327,41 +399,52 @@ function ModeCards() {
     { mode: "system", label: "Auto", Icon: Desktop },
   ];
   return (
-    <div className="ade-ap-grid3" role="radiogroup" aria-label="Mode">
-      {cards.map(({ mode, label, Icon }) => {
-        const active = activeMode === mode;
-        return (
-          <button
-            key={mode}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            className="ade-ap-choice"
-            data-active={active}
-            onClick={() => choose(mode)}
-          >
-            <div className="ade-ap-mode-art">
-              {mode === "system" ? (
-                <>
-                  <div className="ade-ap-split" style={{ clipPath: "polygon(0 0, 100% 0, 0 100%)" }}>
-                    <MiniChrome palette={light} />
-                  </div>
-                  <div className="ade-ap-split" style={{ clipPath: "polygon(100% 0, 100% 100%, 0 100%)" }}>
-                    <MiniChrome palette={dark} />
-                  </div>
-                </>
-              ) : (
-                <MiniChrome palette={mode === "light" ? light : dark} />
-              )}
-            </div>
-            <div className="ade-ap-choice-foot">
-              <Icon size={13} />
-              <span>{label}</span>
-              {active ? <Check size={12} weight="bold" className="ade-ap-check" /> : null}
-            </div>
-          </button>
-        );
-      })}
+    <div>
+      <div
+        className="ade-ap-grid3"
+        role="radiogroup"
+        aria-label="Mode"
+        onKeyDown={(event) => roveButtons(event, "radio")}
+      >
+        {cards.map(({ mode, label, Icon }) => {
+          const active = activeMode === mode;
+          return (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              tabIndex={active || (activeMode === null && mode === "light") ? 0 : -1}
+              className="ade-ap-choice"
+              data-active={active}
+              onClick={() => choose(mode)}
+            >
+              <div className="ade-ap-mode-art">
+                {mode === "system" ? (
+                  <>
+                    <div className="ade-ap-split" style={{ clipPath: "polygon(0 0, 100% 0, 0 100%)" }}>
+                      <MiniChrome palette={light} />
+                    </div>
+                    <div className="ade-ap-split" style={{ clipPath: "polygon(100% 0, 100% 100%, 0 100%)" }}>
+                      <MiniChrome palette={dark} />
+                    </div>
+                  </>
+                ) : (
+                  <MiniChrome palette={mode === "light" ? light : dark} />
+                )}
+              </div>
+              <div className="ade-ap-choice-foot">
+                <Icon size={13} />
+                <span>{label}</span>
+                {active ? <Check size={12} weight="bold" className="ade-ap-check" /> : null}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+      {activeMode === null ? (
+        <p className="ade-ap-mode-note">This theme has only a {painted.baseMode} mode.</p>
+      ) : null}
     </div>
   );
 }
@@ -399,26 +482,40 @@ function BackgroundPicker() {
   const screen = useScreenPixels();
   const pickedId = scenePrefs.mode === "image" ? scenePrefs.imageId : null;
   const usingPicture = scenePrefs.mode === "image" || scenePrefs.mode === "shuffle";
+  const hasMatchedScene =
+    scenePrefs.mode === "plain"
+    || scenePrefs.mode === "gradient"
+    || scenePrefs.mode === "shuffle"
+    || BUNDLED_SCENES.some((scene) => scene.id === pickedId)
+    || userScenes.some((scene) => scene.id === pickedId);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div className="ade-ap-scenes" role="radiogroup" aria-label="Background">
+      <div className="ade-ap-scenes">
+        <div
+          role="radiogroup"
+          aria-label="Background"
+          style={{ display: "contents" }}
+          onKeyDown={(event) => roveButtons(event, "radio")}
+        >
         <button
           type="button"
           role="radio"
           aria-checked={scenePrefs.mode === "plain"}
+          tabIndex={scenePrefs.mode === "plain" || !hasMatchedScene ? 0 : -1}
           className="ade-ap-scene"
           data-active={scenePrefs.mode === "plain"}
           onClick={() => setScene({ mode: "plain" })}
         >
           <div className="ade-ap-scene-art" style={{ background: palette.bg }} />
-          <SceneLabel name="Plain" sub="Theme colours, still" active={scenePrefs.mode === "plain"} />
+          <SceneLabel name="Plain" sub="Theme colors, still" active={scenePrefs.mode === "plain"} />
         </button>
 
         <button
           type="button"
           role="radio"
           aria-checked={scenePrefs.mode === "gradient"}
+          tabIndex={scenePrefs.mode === "gradient" ? 0 : -1}
           className="ade-ap-scene"
           data-active={scenePrefs.mode === "gradient"}
           onClick={() => setScene({ mode: "gradient" })}
@@ -434,6 +531,7 @@ function BackgroundPicker() {
           type="button"
           role="radio"
           aria-checked={scenePrefs.mode === "shuffle"}
+          tabIndex={scenePrefs.mode === "shuffle" ? 0 : -1}
           className="ade-ap-scene"
           data-active={scenePrefs.mode === "shuffle"}
           onClick={() => {
@@ -461,6 +559,7 @@ function BackgroundPicker() {
             type="button"
             role="radio"
             aria-checked={pickedId === scene.id}
+            tabIndex={pickedId === scene.id ? 0 : -1}
             className="ade-ap-scene"
             data-active={pickedId === scene.id}
             onClick={() => setScene({ mode: "image", imageId: scene.id })}
@@ -483,7 +582,14 @@ function BackgroundPicker() {
             name={scene.name}
             active={pickedId === scene.id}
             onPick={() => setScene({ mode: "image", imageId: scene.id })}
-            onRemove={() => {
+            onRemove={async () => {
+              const ok = await confirmDialog({
+                title: `Remove “${scene.name}”?`,
+                message: "This removes the picture from this computer.",
+                confirmLabel: "Remove",
+                destructive: true,
+              });
+              if (!ok) return;
               if (pickedId === scene.id) setScene({ mode: "gradient", imageId: null });
               removeUserScene(scene.id).catch((err: unknown) => {
                 setError(err instanceof Error ? err.message : "Could not remove that picture");
@@ -491,6 +597,7 @@ function BackgroundPicker() {
             }}
           />
         ))}
+        </div>
 
         <button
           type="button"
@@ -554,63 +661,84 @@ function BackgroundPicker() {
       ) : null}
 
       {usingPicture ? (
-        <div className="ade-ap-options">
-          <div className="ade-ap-option">
-            <span className="kit-eyebrow">App colours</span>
-            <div className="kit-seg" role="group" aria-label="Whether the picture sets the app's colours">
-              <button type="button" aria-pressed={scenePrefs.matchTheme} onClick={() => setScene({ matchTheme: true })}>From picture</button>
-              <button type="button" aria-pressed={!scenePrefs.matchTheme} onClick={() => setScene({ matchTheme: false })}>From theme</button>
-            </div>
-          </div>
-          <div className="ade-ap-option">
-            <span className="kit-eyebrow">Show</span>
-            <div className="kit-seg" role="group" aria-label="How the picture shows">
-              <button type="button" aria-pressed={scenePrefs.showImage} onClick={() => setScene({ showImage: true })}>Picture</button>
-              <button type="button" aria-pressed={!scenePrefs.showImage} onClick={() => setScene({ showImage: false })}>Colours only</button>
-            </div>
-          </div>
+        <ModernRows>
+          <ModernRow
+            title="App colors"
+            control={(
+              <SettingsSegmented
+                ariaLabel="Whether the picture sets the app's colors"
+                value={scenePrefs.matchTheme ? "picture" : "theme"}
+                options={SCENE_COLOR_OPTIONS}
+                onChange={(next) => setScene({ matchTheme: next === "picture" })}
+              />
+            )}
+          />
+          <ModernRow
+            title="Show"
+            hint={!scenePrefs.showImage ? "The animated gradient takes its colors from the picture." : undefined}
+            control={(
+              <SettingsSegmented
+                ariaLabel="How the picture shows"
+                value={scenePrefs.showImage ? "picture" : "colors"}
+                options={SCENE_SHOW_OPTIONS}
+                onChange={(next) => setScene({ showImage: next === "picture" })}
+              />
+            )}
+          />
           {scenePrefs.showImage ? (
             <>
-              <div className="ade-ap-option">
-                <span className="kit-eyebrow">Texture</span>
-                <div className="kit-seg" role="group" aria-label="Texture">
-                  {(["none", "dots", "grain"] as SceneTexture[]).map((texture) => (
-                    <button key={texture} type="button" aria-pressed={scenePrefs.texture === texture} onClick={() => setScene({ texture })}>
-                      {texture === "none" ? "None" : texture === "dots" ? "Halftone" : "Grain"}
-                    </button>
-                  ))}
-                </div>
-                {scenePrefs.texture === "dots" && !hiDpi ? (
-                  <div className="ade-ap-rowhint">Halftone only shows on high-resolution (2x) screens.</div>
-                ) : null}
-              </div>
-              <label className="ade-ap-option">
-                <span className="kit-eyebrow">Veil</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={60}
-                  step={2}
-                  value={scenePrefs.dim}
-                  onChange={(event) => setScene({ dim: Number(event.target.value) })}
-                  className="ade-ap-range"
-                  aria-label="How much the theme veils the picture"
-                />
-                <span className="kit-num ade-ap-range-value">{scenePrefs.dim}%</span>
-              </label>
+              <ModernRow
+                title="Texture"
+                hint={scenePrefs.texture === "dots" && !hiDpi ? "Halftone only shows on high-resolution (2x) screens." : undefined}
+                control={(
+                  <SettingsSegmented
+                    ariaLabel="Texture"
+                    value={scenePrefs.texture}
+                    options={SCENE_TEXTURE_OPTIONS}
+                    onChange={(texture) => setScene({ texture })}
+                  />
+                )}
+              />
+              <ModernRow
+                title="Veil"
+                hint="How much the theme softens the picture."
+                control={(
+                  <SettingsSlider
+                    ariaLabel="How much the theme veils the picture"
+                    min={0}
+                    max={60}
+                    step={2}
+                    value={scenePrefs.dim}
+                    valueLabel={`${scenePrefs.dim}%`}
+                    onChange={(dim) => setScene({ dim })}
+                  />
+                )}
+              />
             </>
-          ) : (
-            <p className="ade-ap-rowhint" style={{ margin: 0 }}>
-              The animated gradient takes its colours from the picture.
-            </p>
-          )}
-        </div>
+          ) : null}
+        </ModernRows>
       ) : null}
     </div>
   );
 }
 
-const SHUFFLE_EVERY_OPTIONS: { value: SceneShuffleEvery; label: string }[] = [
+const SCENE_COLOR_OPTIONS: readonly SegmentedOption<"picture" | "theme">[] = [
+  { value: "picture", label: "From picture" },
+  { value: "theme", label: "From theme" },
+];
+
+const SCENE_SHOW_OPTIONS: readonly SegmentedOption<"picture" | "colors">[] = [
+  { value: "picture", label: "Picture" },
+  { value: "colors", label: "Colors only" },
+];
+
+const SCENE_TEXTURE_OPTIONS: readonly SegmentedOption<SceneTexture>[] = [
+  { value: "none", label: "None" },
+  { value: "dots", label: "Halftone" },
+  { value: "grain", label: "Grain" },
+];
+
+const SHUFFLE_EVERY_OPTIONS: readonly SegmentedOption<SceneShuffleEvery>[] = [
   { value: "wake", label: "On wake" },
   { value: "launch", label: "Each launch" },
   { value: "hour", label: "Hourly" },
@@ -654,59 +782,78 @@ function ShuffleOptions({
     if (next) onPool(next.shuffleExclude, next.shuffleInclude);
   };
   return (
-    <div className="ade-ap-shuffle">
-      <div className="ade-ap-shuffle-head">
-        <div className="ade-ap-option">
-          <span className="kit-eyebrow">Change</span>
-          <div className="kit-seg" role="group" aria-label="When shuffle changes the picture">
-            {SHUFFLE_EVERY_OPTIONS.map((option) => (
-              <button key={option.value} type="button" aria-pressed={every === option.value} onClick={() => onEvery(option.value)}>
-                {option.label}
+    <ModernRows>
+      <ModernRow
+        title="Change picture"
+        control={(
+          <SettingsSegmented
+            ariaLabel="When shuffle changes the picture"
+            value={every}
+            options={SHUFFLE_EVERY_OPTIONS}
+            onChange={onEvery}
+          />
+        )}
+      />
+      <ModernRow
+        title="In the shuffle"
+        hint={`${included} of ${pictures.length} pictures`}
+        control={(
+          <div className="ade-ap-shuffle-actions">
+            {included < pictures.length ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-size="sm"
+                data-variant="ghost"
+                onClick={() => onPool([], pictures.map((picture) => picture.id))}
+              >
+                Include all
               </button>
-            ))}
-          </div>
-        </div>
-        <button type="button" className="ade-ap-shuffle-now" onClick={() => reshuffleScene()}>
-          <Shuffle size={12} weight="bold" /> Shuffle now
-        </button>
-      </div>
-      <div className="ade-ap-shuffle-label">
-        <span className="kit-eyebrow">In the shuffle</span>
-        <span className="kit-num">{included} of {pictures.length}</span>
-        {included < pictures.length ? (
-          <button type="button" className="ade-ap-shuffle-all" onClick={() => onPool([], pictures.map((picture) => picture.id))}>Include all</button>
-        ) : null}
-        {exclude.length > 0 || include.length > 0 ? (
-          <button type="button" className="ade-ap-shuffle-all" onClick={() => onPool([], [])} title="Every picture sized for this screen, plus your own">
-            Best for this screen
-          </button>
-        ) : null}
-      </div>
-      <div className="ade-ap-shuffle-grid" role="group" aria-label="Pictures in the shuffle">
-        {pictures.map((picture) => {
-          const on = inShuffle(picture.id, pool, screen);
-          return (
-            <button
-              key={picture.id}
-              type="button"
-              role="checkbox"
-              aria-checked={on}
-              className="ade-ap-shuffle-item"
-              data-on={on || undefined}
-              data-current={picture.id === activeId || undefined}
-              onClick={() => toggle(picture.id)}
-              title={on ? `${picture.name}: in the shuffle` : `${picture.name}: left out`}
-            >
-              <span className="ade-ap-shuffle-thumb">
-                {picture.src ? <img src={picture.src} alt="" draggable={false} style={{ objectPosition: picture.position }} /> : <UserSceneThumb id={picture.id} />}
-                <span className="ade-ap-shuffle-check" aria-hidden>{on ? <Check size={10} weight="bold" /> : null}</span>
-              </span>
-              <span className="ade-ap-shuffle-name">{picture.name}</span>
+            ) : null}
+            {exclude.length > 0 || include.length > 0 ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-size="sm"
+                data-variant="ghost"
+                onClick={() => onPool([], [])}
+                title="Every picture sized for this screen, plus your own"
+              >
+                Best for this screen
+              </button>
+            ) : null}
+            <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => reshuffleScene()}>
+              <Shuffle size={12} weight="bold" /> Shuffle now
             </button>
-          );
-        })}
-      </div>
-    </div>
+          </div>
+        )}
+      >
+        <div className="ade-ap-shuffle-grid" role="group" aria-label="Pictures in the shuffle">
+          {pictures.map((picture) => {
+            const on = inShuffle(picture.id, pool, screen);
+            return (
+              <button
+                key={picture.id}
+                type="button"
+                role="checkbox"
+                aria-checked={on}
+                className="ade-ap-shuffle-item"
+                data-on={on || undefined}
+                data-current={picture.id === activeId || undefined}
+                onClick={() => toggle(picture.id)}
+                title={on ? `${picture.name}: in the shuffle` : `${picture.name}: left out`}
+              >
+                <span className="ade-ap-shuffle-thumb">
+                  {picture.src ? <img src={picture.src} alt="" draggable={false} style={{ objectPosition: picture.position }} /> : <UserSceneThumb id={picture.id} />}
+                  <span className="ade-ap-shuffle-check" aria-hidden>{on ? <Check size={10} weight="bold" /> : null}</span>
+                </span>
+                <span className="ade-ap-shuffle-name">{picture.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      </ModernRow>
+    </ModernRows>
   );
 }
 
@@ -731,7 +878,7 @@ function UserSceneTile({
   name: string;
   active: boolean;
   onPick: () => void;
-  onRemove: () => void;
+  onRemove: () => void | Promise<void>;
 }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -745,11 +892,25 @@ function UserSceneTile({
   }, [id]);
   return (
     <div className="ade-ap-scene-wrap">
-      <button type="button" role="radio" aria-checked={active} className="ade-ap-scene" data-active={active} onClick={onPick}>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={active}
+        tabIndex={active ? 0 : -1}
+        className="ade-ap-scene"
+        data-active={active}
+        onClick={onPick}
+      >
         <div className="ade-ap-scene-art">{url ? <img src={url} alt="" draggable={false} /> : null}</div>
         <SceneLabel name={name} sub="Yours" active={active} />
       </button>
-      <button type="button" className="ade-ap-scene-remove" aria-label={`Remove ${name}`} title="Remove" onClick={onRemove}>
+      <button
+        type="button"
+        className="ade-ap-scene-remove"
+        aria-label={`Remove ${name}`}
+        title="Remove"
+        onClick={() => void onRemove()}
+      >
         <X size={10} weight="bold" />
       </button>
     </div>
@@ -772,7 +933,12 @@ function SpecimenGrid<T extends string>({
   ariaLabel: string;
 }) {
   return (
-    <div className="ade-ap-grid3" role="radiogroup" aria-label={ariaLabel}>
+    <div
+      className="ade-ap-grid3"
+      role="radiogroup"
+      aria-label={ariaLabel}
+      onKeyDown={(event) => roveButtons(event, "radio")}
+    >
       {options.map((option) => {
         const active = option.value === value;
         return (
@@ -781,13 +947,14 @@ function SpecimenGrid<T extends string>({
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={active ? 0 : -1}
             className="ade-ap-choice ade-ap-specimen"
             data-active={active}
             onClick={() => onChange(option.value)}
           >
             <span className="ade-ap-specimen-big" style={{ fontFamily: option.stack }}>Aa 0123</span>
             <span className="ade-ap-specimen-sample" style={{ fontFamily: option.stack }}>{sample}</span>
-            <span className="ade-ap-specimen-name kit-eyebrow">
+            <span className="ade-ap-specimen-name">
               {option.label}
               {active ? <Check size={11} weight="bold" className="ade-ap-check" /> : null}
             </span>
@@ -885,8 +1052,14 @@ function AppearancePreview() {
         </div>
       </div>
       <div className="ade-ap-preview-foot">
-        <span className="kit-eyebrow">{previewing ? `Preview · ${painted.name}` : `${painted.name} · ${painted.baseMode}`}</span>
-        <span className="kit-eyebrow">{sceneLabel} · {sansFont === "geist-mono" ? "mono" : sansFont}</span>
+        <span className="ade-ap-preview-meta">
+          {previewing
+            ? `Preview · ${painted.name}`
+            : painted.name.toLowerCase().includes(painted.baseMode)
+              ? painted.name
+              : `${painted.name} · ${painted.baseMode}`}
+        </span>
+        <span className="ade-ap-preview-meta">{sceneLabel} · {SANS_FONT_LABELS[sansFont]}</span>
       </div>
     </div>
   );
@@ -895,7 +1068,7 @@ function AppearancePreview() {
 function sceneStatus(scene: ActiveScene): string {
   if (scene.kind === "plain") return "Plain";
   if (scene.kind === "gradient") return "Gradient";
-  return scene.showImage ? scene.name : `${scene.name} colours`;
+  return scene.showImage ? scene.name : `${scene.name} colors`;
 }
 
 function PreviewBackdrop({ scene, palette }: { scene: ActiveScene; palette: ResolvedAdeThemePalette }) {

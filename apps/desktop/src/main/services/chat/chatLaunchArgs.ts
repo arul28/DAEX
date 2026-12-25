@@ -21,15 +21,17 @@ import type {
 import { chatLaunchKindOf, normalizeChatLaunchPriorStages } from "../../../shared/chatLaunch";
 import { normalizeChatContextAttachments } from "../../../shared/chatContextAttachments";
 import { normalizeCopilotAutoTier } from "../../../shared/copilotAutoTier";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { normalizeHarnessPreset } from "../../../shared/harnessPresets";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
+import { normalizeSessionLeadConfig } from "../../../shared/lead";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
 import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
 import { normalizeLaneBranchVarValues } from "../../../shared/laneBranchName";
 import { normalizeLaneStart } from "../../../shared/laneStart";
 import { parseGuestCommentSelections, parseThreadCommentClientIds, type ChatThreadCommentSelection } from "../../../shared/threadComments";
-import { normalizeSessionWorkGroup } from "../../../shared/workGroups";
+import { readRequestedWorkGroup } from "../../../shared/workGroups";
 import { isRecord } from "../shared/utils";
 import { normalizeClientSendId } from "./chatClientSendLedger";
 
@@ -196,8 +198,14 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // The launching machine's copy of that preset, for a list not synced here yet.
   const presetSnapshot = parsed.presetId ? normalizeHarnessPreset(value.presetSnapshot) : null;
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
-  const workGroup = normalizeSessionWorkGroup(value.workGroup);
-  if (workGroup) parsed.workGroup = workGroup;
+  const workGroup = readRequestedWorkGroup(value.workGroup);
+  if (workGroup !== undefined) parsed.workGroup = workGroup;
+  if (value.lead != null && !parsed.runtimeActor) {
+    const lead = normalizeSessionLeadConfig(value.lead);
+    if (!lead) throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
+    parsed.lead = lead;
+  }
+  if (value.noParent === true) parsed.noParent = true;
 
   return parsed;
 }

@@ -23,15 +23,14 @@ import {
 import type { LaneShareGivenEntry, LaneShareReceivedEntry, LaneShareRequestView } from "../../../shared/types/laneShare";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { LANE_SHARING_UNAVAILABLE } from "../../../shared/laneShareDirectory";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
-import { useActiveRepositoryReader } from "../../state/repositoryScope";
-import { ModernRows, ModernSection, SettingsMore, SettingsMoreRow } from "../settings/primitives";
+import { ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsMoreRow } from "../settings/primitives";
 import { useAccountMachines } from "../../lib/account";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui/ContextMenu";
 import { Banner } from "../ui/notice";
 import { confirmDialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { LaneShareRightsPanel, LaneShareRiskSummary } from "./LaneShareRightsPanel";
 import { LaneShareRiskWord, LaneShareState } from "./laneShareUi";
@@ -76,7 +75,8 @@ import {
   withdrawOutgoingRequestWithToast,
 } from "./guest/laneShareGuestStore";
 import { openLaneShare } from "./guest/laneShareOpen";
-import { RequestsForYou } from "./SharingRequestsSection";
+import { ownSharesAcrossCheckouts, ownSharesHere, siblingCheckoutPins, useBoundRuntimeReady, useLaneShareTopology, type OwnedShares } from "./laneShareRoutes";
+import { RequestsForYou, type RequestsSummary } from "./SharingRequestsSection";
 import "./sharingSettings.css";
 
 /**
@@ -128,14 +128,6 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin: OpenProjectBinding | null } {
-  const boundKey = useAppStore((s) => s.projectBinding?.key ?? null);
-  const activeKey = useRootAppStore((s) => s.projectBinding?.key ?? null);
-  const tabActive = Boolean(boundKey) && boundKey === activeKey;
-  const pin = useActiveRepositoryReader(tabActive);
-  return { boundKey, active: tabActive && pin != null, pin };
-}
-
 /** A project's name and how many rows it holds, with an optional action on the right. */
 function GroupHead({ title, count, label, action }: { title: string; count: number; label: string; action?: React.ReactNode }) {
   return (
@@ -144,6 +136,21 @@ function GroupHead({ title, count, label, action }: { title: string; count: numb
       <span className="ade-shr-group-count" title={label} aria-label={label}>{count}</span>
       {action ? <span className="ade-shr-group-action">{action}</span> : null}
     </div>
+  );
+}
+
+/** A calm single-row skeleton while a list reads. */
+function LoadingRow() {
+  return (
+    <ModernRows>
+      <div className="ade-shr-row ade-shr-loading" aria-busy="true" aria-label="Loading">
+        <span className="ade-shr-skel-avatar" aria-hidden />
+        <div className="ade-shr-main">
+          <span className="ade-shr-skel-line" style={{ width: "36%" }} aria-hidden />
+          <span className="ade-shr-skel-line" style={{ width: "58%", height: 10 }} aria-hidden />
+        </div>
+      </div>
+    </ModernRows>
   );
 }
 
@@ -198,9 +205,35 @@ function RiskDot({ level }: { level: "low" | "medium" | "high" | null | undefine
   );
 }
 
+type GivenSummary = {
+  status: "loading" | "ready" | "error";
+  laneCount: number;
+  peopleCount: number;
+  expiredCount: number;
+  liveGuests: number;
+  signedOut: boolean;
+};
+
+type ReceivedSummary = {
+  status: "idle" | "loading" | "ready" | "error";
+  count: number;
+  pendingInvites: number;
+  waiting: number;
+  signedOut: boolean;
+};
+
+const NO_OWNERS: OwnedShares["owners"] = new Map();
+
+/** The checkouts that hold a share, other than `pinKey`'s own, each once. */
+function otherOwners(owners: OwnedShares["owners"], pinKey: string | null): BindingKeyMap<OpenProjectBinding> {
+  const others = new BindingKeyMap<OpenProjectBinding>();
+  for (const owner of owners.values()) if (!sameBindingKey(owner.key, pinKey)) others.set(owner.key, owner);
+  return others;
+}
+
 // ── Lanes you shared ─────────────────────────────────────────────────────
 
-function LanesYouShared() {
+function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: GivenSummary) => void; reloadNonce?: number }) {
   const { boundKey, active, pin } = useBoundRuntimeReady();
   const pinKey = pin?.key ?? null;
   const pinRef = React.useRef(pin);
@@ -208,9 +241,23 @@ function LanesYouShared() {
   const revokePending = useLaneShareStore((s) => s.revokePending);
   const { machines } = useAccountMachines(true);
   const machineNames = React.useMemo(() => new Map(machines.map((machine) => [machine.machineKey, machine.name])), [machines]);
-  const [state, setState] = React.useState<ListState<LaneShareGivenEntry[]>>({ status: "loading", data: null, problem: null });
+  const [state, setState] = React.useState<ListState<OwnedShares>>({ status: "loading", data: null, problem: null });
   const [menu, setMenu] = React.useState<{ point: ContextMenuState; entry: LaneShareGivenEntry } | null>(null);
   const [busyGroup, setBusyGroup] = React.useState<string | null>(null);
+
+  // Which checkout holds each share: this tab's, or another clone of it on the
+  // same computer. That one's runtime makes the change. Kept with the list, so
+  // a row is never on screen without its owner.
+  const owners = state.data?.owners ?? NO_OWNERS;
+  const topology = useLaneShareTopology(pin);
+  const topologyRef = React.useRef(topology);
+  topologyRef.current = topology;
+  const siblingsKey = React.useMemo(
+    () => (pinRef.current ? siblingCheckoutPins(pinRef.current, topology).map((sibling) => sibling.key).join("\n") : ""),
+    // `pinKey` carries the pin's identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pinKey, topology],
+  );
 
   // A local runtime shares this desktop's account, so its account-scoped list
   // avoids a duplicate `GET /lane-shares/given` call. A remote runtime may be
@@ -219,11 +266,19 @@ function LanesYouShared() {
   const load = React.useCallback(async () => {
     const seq = ++loadSeq.current;
     const listPin = active ? pinRef.current : null;
+    const show = async (shares: LaneShareGivenEntry[]) => {
+      // The first list shows at once; the other checkouts answer after it.
+      const here = ownSharesHere(shares, listPin);
+      setState((current) => (current.data ? current : { status: "ready", data: here, problem: null }));
+      const owned = listPin ? await ownSharesAcrossCheckouts(listPin, shares, topologyRef.current) : here;
+      if (seq !== loadSeq.current) return;
+      setState({ status: "ready", data: owned, problem: null });
+    };
     if (listPin?.kind === "local") {
       try {
         const result = await window.ade.laneShare.list({ scope: "account" }, listPin);
         if (seq !== loadSeq.current) return;
-        setState({ status: "ready", data: result?.shares ?? [], problem: null });
+        await show(result?.shares ?? []);
         return;
       } catch (error) {
         if (seq !== loadSeq.current) return;
@@ -246,10 +301,10 @@ function LanesYouShared() {
     const byId = new Map<string, LaneShareGivenEntry>();
     for (const entry of account.status === "fulfilled" ? account.value : []) byId.set(entry.grantId, entry);
     for (const entry of enriched) if (entry.local || !byId.has(entry.grantId)) byId.set(entry.grantId, entry);
-    setState({ status: "ready", data: [...byId.values()], problem: null });
-    // `pinKey` carries the pin's identity.
+    await show([...byId.values()]);
+    // `pinKey` and `siblingsKey` carry what is read from the refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, pinKey]);
+  }, [active, pinKey, siblingsKey]);
 
   React.useEffect(() => {
     void load();
@@ -270,27 +325,68 @@ function LanesYouShared() {
       off();
       if (timer) clearTimeout(timer);
     };
-  }, [active, boundKey, load]);
+  }, [active, boundKey, load, reloadNonce]);
 
-  const rows = (state.data ?? []).filter((entry) => isLiveLaneShare(entry) || entry.state === "expired");
+  // The other checkouts' shares change there: a guest who joins one is this list's news too.
+  const siblingOwnersKey = [...otherOwners(owners, pinKey).keys()].sort().join("\n");
+  React.useEffect(() => {
+    if (!active || !siblingOwnersKey) return undefined;
+    const pins = otherOwners(owners, pinKey);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const stops = [...pins.values()].map((owner) => window.ade.laneShare.onEvent((event) => {
+      if (event.type === "lane_share_guest_turn_running" || timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void load();
+      }, 400);
+    }, owner));
+    return () => {
+      for (const stop of stops) stop();
+      if (timer) clearTimeout(timer);
+    };
+    // `siblingOwnersKey` carries the owners' identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, load, pinKey, siblingOwnersKey]);
+
+  const ownerOf = (entry: LaneShareGivenEntry): OpenProjectBinding | null => owners.get(entry.grantId) ?? null;
+
+  const rows = (state.data?.shares ?? []).filter((entry) => isLiveLaneShare(entry) || entry.state === "expired");
+  const liveRows = rows.filter((entry) => isLiveLaneShare(entry) && !laneShareInviteExpired(entry));
+  const laneCount = new Set(liveRows.map((entry) => `${entry.machineKey ?? ""}\0${entry.repoKey ?? ""}\0${entry.laneId}`)).size;
+  const sharedPeopleCount = peopleCount(liveRows);
+  const expiredCount = rows.length - liveRows.length;
   const groups = groupBy(rows);
-  const listKey = laneShareListKey(pin, boundKey);
+  const liveGuests = rows.filter((entry) => entry.state === "active" && entry.connectedDevices > 0).length;
+  const signedOut = state.problem?.code === "signed_out";
+
+  React.useEffect(() => {
+    onSummary?.({
+      status: state.status,
+      laneCount,
+      peopleCount: sharedPeopleCount,
+      expiredCount,
+      liveGuests,
+      signedOut,
+    });
+  }, [expiredCount, laneCount, liveGuests, onSummary, sharedPeopleCount, signedOut, state.status]);
 
   const edit = (entry: LaneShareGivenEntry) => {
+    const owner = ownerOf(entry) ?? pin;
     openLaneShareSheet({
-      listKey,
+      listKey: laneShareListKey(owner, boundKey),
       laneId: entry.laneId,
       laneName: entry.laneLabel ?? "Lane",
-      pin,
+      pin: owner,
       machineName: null,
       grantId: entry.grantId,
     });
   };
 
   const resend = async (entry: LaneShareGivenEntry) => {
-    if (!pin || !requireVisibleRecipient(laneSharePerson(entry).name)) return;
+    const owner = ownerOf(entry);
+    if (!owner || !requireVisibleRecipient(laneSharePerson(entry).name)) return;
     try {
-      await window.ade.laneShare.resendInvite({ grantId: entry.grantId }, pin);
+      await window.ade.laneShare.resendInvite({ grantId: entry.grantId }, owner);
       showToast({ tone: "success", title: "Invite sent again", message: "It works for 24 hours." });
       await load();
     } catch (error) {
@@ -313,11 +409,23 @@ function LanesYouShared() {
     if (!ok) return;
     setBusyGroup(groupKey);
     try {
-      // A share of the copy that answered stops on its computer, which drops
-      // the guest at once; any other stops at the account (`revokeGivenShares`).
-      const here = pin ? entries.filter((entry) => entry.local) : [];
-      const elsewhere = entries.filter((entry) => !here.includes(entry));
-      if (here.length > 0) await revokeLaneShares(here, pin, listKey);
+      // A share stops on the checkout that holds it, which drops the guest at
+      // once; one this window can't reach stops at the account (`revokeGivenShares`).
+      const byOwner = new BindingKeyMap<{ owner: OpenProjectBinding; entries: LaneShareGivenEntry[] }>();
+      const elsewhere: LaneShareGivenEntry[] = [];
+      for (const entry of entries) {
+        const owner = ownerOf(entry);
+        if (!owner) {
+          elsewhere.push(entry);
+          continue;
+        }
+        const held = byOwner.get(owner.key) ?? { owner, entries: [] };
+        held.entries.push(entry);
+        byOwner.set(owner.key, held);
+      }
+      for (const { owner, entries: held } of byOwner.values()) {
+        await revokeLaneShares(held, owner, laneShareListKey(owner, boundKey));
+      }
       if (elsewhere.length > 0) await revokeGivenShares(elsewhere);
       await load();
     } finally {
@@ -376,7 +484,7 @@ function LanesYouShared() {
 
   let body: React.ReactNode = null;
   if (state.status === "loading") {
-    body = <p className="ade-modern-muted">Loading…</p>;
+    body = <LoadingRow />;
   } else if (groups.length === 0 && state.status === "ready") {
     body = (
       <EmptyRow
@@ -526,7 +634,7 @@ function SharedByMeRow({ entry, computer, revokePending, onMenu }: {
 
 // ── Lanes shared with you ────────────────────────────────────────────────
 
-function LanesSharedWithYou() {
+function LanesSharedWithYou({ onSummary }: { onSummary?: (summary: ReceivedSummary) => void }) {
   // Account level: the guest calls go from this device to the account
   // directory (no project and no machine needed). Opening a lane connects
   // to the owner's computer with a one-use ticket (`/shared`).
@@ -542,6 +650,7 @@ function LanesSharedWithYou() {
   }, []);
 
   const accept = async (entry: LaneShareReceivedEntry) => {
+    if (busy) return;
     setBusy(entry.grantId);
     try {
       await acceptLaneShare(entry.grantId);
@@ -554,6 +663,7 @@ function LanesSharedWithYou() {
   };
 
   const leave = async (entry: LaneShareReceivedEntry) => {
+    if (busy) return;
     const declining = entry.state === "pending";
     const ok = await confirmDialog({
       title: declining ? "Decline this invite?" : "Leave this lane?",
@@ -562,15 +672,19 @@ function LanesSharedWithYou() {
       destructive: true,
     });
     if (!ok) return;
+    setBusy(entry.grantId);
     try {
       await leaveLaneShare(entry.grantId);
       showToast({ tone: "success", title: declining ? "Invite declined" : "You left the lane" });
     } catch (error) {
-      showToast({ tone: "error", title: "Couldn't leave the lane", message: laneShareGuestProblem(error).message });
+      showToast({ tone: "error", title: declining ? "Couldn't decline the invite" : "Couldn't leave the lane", message: laneShareGuestProblem(error).message });
+    } finally {
+      setBusy(null);
     }
   };
 
   const withdraw = async (request: LaneShareRequestView) => {
+    if (busy) return;
     setBusy(request.id);
     try {
       await withdrawOutgoingRequestWithToast(request.id);
@@ -581,6 +695,18 @@ function LanesSharedWithYou() {
 
   const rows = (received ?? []).filter((entry) => entry.state === "pending" || entry.state === "active" || entry.state === "expired");
   const groups = groupBy(rows);
+  const pendingInvites = rows.filter((entry) => entry.state === "pending" && !laneShareInviteExpired(entry)).length;
+  const signedOut = problem?.code === "signed_out";
+
+  React.useEffect(() => {
+    onSummary?.({
+      status,
+      count: rows.length,
+      pendingInvites,
+      waiting: waiting.length,
+      signedOut,
+    });
+  }, [onSummary, pendingInvites, rows.length, signedOut, status, waiting.length]);
   // My asks the owner has not answered: kept here (and in the `/shared` rail)
   // so an ask left with Keep working is never lost.
   const waitingRows = waiting.length > 0 ? (
@@ -596,7 +722,7 @@ function LanesSharedWithYou() {
 
   let body: React.ReactNode = null;
   if (status === "loading" && rows.length === 0 && !waitingRows) {
-    body = <p className="ade-modern-muted">Loading…</p>;
+    body = <LoadingRow />;
   } else if (rows.length === 0 && waitingRows) {
     body = <div className="ade-shr-groups">{waitingRows}</div>;
   } else if (status === "ready" && rows.length === 0) {
@@ -701,7 +827,7 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
           </button>
         ) : null}
         {entry.state === "active" ? (
-          <button type="button" className="ade-modern-btn" data-tone="primary" data-size="sm" onClick={() => { void openLaneShare(entry, navigate); }}>
+          <button type="button" className="ade-modern-btn" data-tone="primary" data-size="sm" disabled={busy} onClick={() => { void openLaneShare(entry, navigate); }}>
             <ArrowSquareOut size={12} aria-hidden />
             Open
           </button>
@@ -712,6 +838,7 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
             className="ade-modern-btn ade-shr-quiet"
             data-variant="ghost"
             data-size="sm"
+            disabled={busy}
             onClick={onLeave}
             title={entry.state === "pending" ? "Decline the invite" : "Leave this lane"}
           >
@@ -852,12 +979,88 @@ function DefaultAccess() {
 }
 
 export function SharingSettingsPage() {
+  const [reloadNonce, setReloadNonce] = React.useState(0);
+  const [requests, setRequests] = React.useState<RequestsSummary>({ ready: false, count: 0, failed: false, signedOut: false });
+  const [given, setGiven] = React.useState<GivenSummary>({ status: "loading", laneCount: 0, peopleCount: 0, expiredCount: 0, liveGuests: 0, signedOut: false });
+  const [received, setReceived] = React.useState<ReceivedSummary>({ status: "loading", count: 0, pendingInvites: 0, waiting: 0, signedOut: false });
+
+  const reloadAll = React.useCallback(() => {
+    setReloadNonce((current) => current + 1);
+    void loadLaneShareReceived({ force: true, retry: true });
+  }, []);
+
+  const signedOut = given.signedOut || received.signedOut || requests.signedOut;
+  const anyLoading = given.status === "loading" || received.status === "loading" || received.status === "idle" || !requests.ready;
+  const anyError = given.status === "error" || received.status === "error" || requests.failed;
+  const sharingSummary = given.laneCount > 0
+    ? `Sharing ${countText(given.laneCount, "lane", "lanes")} with ${countText(given.peopleCount, "person", "people")}`
+    : null;
+
+  let leadFact: string;
+  let leadSub: string;
+  let leadAction: React.ReactNode = undefined;
+
+  if (signedOut) {
+    leadFact = "Sign in to share lanes";
+    leadSub = "Shared lanes, invites and access requests follow your account.";
+  } else if (requests.count > 0) {
+    leadFact = `${countText(requests.count, "access request", "access requests")} waiting`;
+    const extras = [
+      sharingSummary,
+      given.liveGuests > 0 ? `${given.liveGuests} live now` : null,
+      received.count > 0 ? `${received.count} shared with you` : null,
+    ].filter(Boolean);
+    leadSub = extras.length > 0 ? extras.join(" · ") : "Approve or deny requests below.";
+  } else if (given.laneCount > 0 || received.count > 0 || received.waiting > 0 || given.expiredCount > 0) {
+    leadFact = sharingSummary
+      ?? (received.count > 0
+        ? `${countText(received.count, "lane", "lanes")} shared with you`
+        : received.waiting > 0
+          ? `${countText(received.waiting, "request", "requests")} waiting for approval`
+          : countText(given.expiredCount, "expired invite", "expired invites"));
+    const details = [
+      given.liveGuests > 0 ? `${given.liveGuests} live now` : null,
+      given.laneCount > 0 && received.count > 0 ? `${received.count} shared with you` : null,
+      received.pendingInvites > 0 ? `${countText(received.pendingInvites, "invite", "invites")} to accept` : null,
+      received.waiting > 0 && (given.laneCount > 0 || received.count > 0) ? `${received.waiting} waiting` : null,
+    ].filter(Boolean);
+    leadSub = details.length > 0 ? details.join(" · ") : "Manage access and shared lanes across your computers.";
+    if (received.pendingInvites > 0) {
+      leadAction = (
+        <button
+          type="button"
+          className="ade-modern-btn"
+          onClick={() => document.getElementById("sharing-with-me")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        >
+          Review invites
+        </button>
+      );
+    }
+  } else if (anyLoading) {
+    leadFact = "Checking shared lanes…";
+    leadSub = "Reading shares, invites and access requests on your account.";
+  } else if (anyError) {
+    leadFact = "Couldn't check shared lanes";
+    leadSub = "Try again to reload your shared lanes.";
+    leadAction = (
+      <button type="button" className="ade-modern-btn" onClick={reloadAll}>
+        Try again
+      </button>
+    );
+  } else {
+    leadFact = "No shared lanes yet";
+    leadSub = "Click Share in any lane or chat header to invite someone with a live pass.";
+  }
+
   // Each section carries its own anchor, so search and links (`#sharing-with-me`) land on it.
   return (
     <div className="ade-settings-stack">
-      <RequestsForYou />
-      <LanesYouShared />
-      <LanesSharedWithYou />
+      <div className="ade-shr-lead">
+        <SettingsLead tone="teal" fact={leadFact} sub={leadSub} action={leadAction} />
+      </div>
+      <RequestsForYou onSummary={setRequests} reloadNonce={reloadNonce} />
+      <LanesYouShared onSummary={setGiven} reloadNonce={reloadNonce} />
+      <LanesSharedWithYou onSummary={setReceived} />
       <SettingsMore>
         <DefaultAccess />
       </SettingsMore>

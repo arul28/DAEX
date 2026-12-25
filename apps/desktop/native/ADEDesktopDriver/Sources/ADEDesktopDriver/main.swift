@@ -50,6 +50,8 @@ final class DriverRuntime: NSObject {
     private lazy var capture = CaptureEngine(log: log, emit: emit)
     lazy var realInput = RealInput(leases: leases, log: log)
     lazy var backgroundInput = BackgroundInput(log: log)
+    /// The process of the app in front.
+    lazy var frontmostPid: () -> pid_t? = { [backgroundInput] in backgroundInput.frontmostPid() }
     lazy var pointerFence = PointerFence(
         shouldRedirect: { [weak self] laneId in
             guard let self else { return false }
@@ -1023,10 +1025,11 @@ final class DriverRuntime: NSObject {
         // never cuts the alert off behind a long document window.
         // A sheet before the window it hangs from: it is what blocks that
         // window, and its buttons must not sit behind the window's own tree.
+        // The newest sheet first: "Replace?" hangs from the Save sheet.
         let walkOrder = parked.enumerated()
             .sorted {
-                ($0.element.layer, $0.element.sheetOf == nil ? 0 : 1, -$0.offset)
-                    > ($1.element.layer, $1.element.sheetOf == nil ? 0 : 1, -$1.offset)
+                ($0.element.layer, $0.element.sheetOf == nil ? -1 - $0.offset : $0.offset)
+                    > ($1.element.layer, $1.element.sheetOf == nil ? -1 - $1.offset : $1.offset)
             }
             .map(\.element)
         var observation = accessibility.observe(

@@ -26,7 +26,7 @@ import { useAppStore } from "./appStore";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
-import { arePathsEqual } from "../lib/pathUtils";
+import { arePathsEqual, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
 import { originUrlForBinding, subscribeProjectOriginMemory } from "../components/lanes/laneMachines";
 import { useStableBinding } from "./laneMachineRouting";
 import { useRemoteTargetMachineKey, useRemoteTargetState, withMachineTimeout } from "./projectMachines";
@@ -79,10 +79,12 @@ function repositoryTabForBinding(
   if (list.state === "ready") {
     // Two computers can hold unrelated projects at one path, so a copy counts
     // only on the binding's own computer. DAEX Cloud binds the account id.
+    // A folder here compares by this computer's rules, another computer's by its own spelling.
+    const samePath = binding.kind === "local" ? sameLocalPath : arePathsEqual;
     const matched = list.projects.find((row) => (binding.kind === "remote" && row.id === binding.projectId)
       || row.copies.some((copy) => sameMachineKey(copy.machineKey, machineKey)
         && ((binding.kind === "remote" && copy.checkoutId === binding.projectId)
-          || (Boolean(binding.rootPath) && arePathsEqual(copy.rootPath, binding.rootPath)))));
+          || (Boolean(binding.rootPath) && samePath(copy.rootPath, binding.rootPath)))));
     if (matched) return repositoryTabFromAccountProject(matched, { iconDataUrl });
   }
   return thisComputerOnlyTab({ rootPath: binding.rootPath, displayName: binding.displayName, iconDataUrl });
@@ -208,7 +210,7 @@ export function useOnlineCopyPins(active = true): readonly MachineAddress[] {
     const pins: MachineAddress[] = tabPin ? [tabPin] : [];
     for (const copy of copies) {
       if (!copy.online || !copy.address) continue;
-      if (pins.some((pin) => pin.key === copy.address?.key)) continue;
+      if (pins.some((pin) => sameBindingKey(pin.key, copy.address?.key))) continue;
       pins.push(copy.address);
     }
     return pins;

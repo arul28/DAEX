@@ -1,6 +1,6 @@
 import type { PermissionRequestResult } from "@microsoft/copilot-sdk";
 import { asRecord as record, toOptionalString as text } from "../shared/utils";
-import { shellCommandIsReadOnly } from "./readOnlyShellCommand";
+import { shellCommandIsReadOnly, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { QUESTION_DECLINED_MODEL_MESSAGE, QUESTION_UNANSWERED_MODEL_MESSAGE } from "../../../shared/pendingInputAnswers";
 import {
   evaluateMcpToolApprovalPolicy,
@@ -154,12 +154,24 @@ export function copilotSessionApprovalLabel(approval: SessionApproval): string {
  *
  * The runtime's mark covers only what still needs approval, so a command whose
  * writing part was allowed for the session can carry it. Plan mode must not
- * write at all, so there only DAEX's reader decides.
+ * write at all, and asks before every command, so there only DAEX's reader decides.
  */
-export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean): boolean {
+export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean, chatFolder: string): boolean {
   if (request.kind !== "shell" || request.hasWriteFileRedirection === true) return false;
   if (!planMode && (request.readOnly === true || record(request.promptRequest)?.readOnly === true)) return true;
-  return request.shellType === "powershell" && shellCommandIsReadOnly(request.fullCommandText, "powershell");
+  const folder = copilotShellFolder(request, chatFolder);
+  if (request.shellType === "powershell") return shellCommandIsReadOnly(request.fullCommandText, "powershell", folder);
+  return planMode && shellCommandIsReadOnlyOnPlatform(request.fullCommandText, process.platform, folder);
+}
+
+/**
+ * The folder a Copilot command runs in. "Each command runs in a fresh process
+ * that starts in the session working directory", so a `cd` moves no later one
+ * (the text of the runtime in SDK 2.0.12, and measured). It declares
+ * `resolvedWorkingDirectory` for the folder but did not send it there.
+ */
+function copilotShellFolder(request: Record<string, unknown>, chatFolder: string): ReadOnlyShellOptions {
+  return { cwd: text(request.resolvedWorkingDirectory) ?? chatFolder, root: chatFolder };
 }
 
 function isAbsoluteAnyPlatform(candidate: string): boolean {
@@ -224,6 +236,8 @@ export function evaluateCopilotPermissionPolicy(
   options: {
     planMode?: boolean;
     platform?: PermissionPolicyPlatform;
+    /** The chat's folder. Without it, no shell command counts as a read. */
+    chatFolder?: string;
     /** Real-filesystem path resolver (symlink-aware). Returns canonical path inside `sandboxRoot` or null on escape. */
     resolvePath?: (sandboxRoot: string, candidate: string) => string | null;
   } = {},
@@ -285,7 +299,7 @@ export function evaluateCopilotPermissionPolicy(
     return "ask";
   }
   if (decision === "allow" && options.planMode) {
-    const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true);
+    const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true, options.chatFolder ?? "");
     if (!readOnly) return "ask";
   }
 

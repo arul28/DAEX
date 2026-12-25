@@ -49,6 +49,12 @@ final class WorkRootBookkeeping {
   /// Which lanes came back out of the Working shelf, handed from one
   /// presentation build to the next so returned lanes keep floating.
   var laneReturnState = WorkLaneReturnState.empty
+  /// Which Workstream Groups came back out of the Working shelf, so returned
+  /// groups float to the top of unpinned active groups.
+  var workGroupReturnState = WorkLaneReturnState.empty
+  /// First-seen `startedAt` latched per roster-projected session id when an
+  /// older host omits `RemoteRosterChat.startedAt`.
+  var rosterStartedAtBySessionId: [String: String] = [:]
   /// Active bounded drain loop for `listChatSessions` refreshes; cancelled and
   /// reset only when switching projects so overlapping ticks for the same
   /// project never discard in-flight lane results.
@@ -265,8 +271,10 @@ private extension View {
 private struct WorkViewStateScopeModifier: ViewModifier {
   let filterPanelOpen: Bool
   let signature: WorkProjectViewState
+  let autoExpandFilterKey: String
   let applyScope: () -> Void
   let onFiltersOpened: () -> Void
+  let onAutoExpandFilterKeyChanged: (String) -> Void
   let persist: () -> Void
 
   func body(content: Content) -> some View {
@@ -275,6 +283,9 @@ private struct WorkViewStateScopeModifier: ViewModifier {
       // from here on their choices are theirs and get persisted again.
       .onChange(of: filterPanelOpen) { _, isOpen in
         if isOpen { onFiltersOpened() }
+      }
+      .onChange(of: autoExpandFilterKey) { _, next in
+        onAutoExpandFilterKeyChanged(next)
       }
       .onChange(of: signature) { _, _ in persist() }
       .task { applyScope() }
@@ -350,10 +361,8 @@ struct WorkRootSessionPresentationTaskKey: Equatable {
   /// deletions. Already narrowed and compared once by `WorkRootScreen`.
   let sync: WorkRootSyncInputs
   let loadedProjectionProjectId: String?
-  /// Bumped when the soonest snooze deadline lapses so the cached groups
-  /// re-derive. Snooze expiry has no event to key on — it is pure clock math —
-  /// so without this the row stays parked in the Snoozed tail until some
-  /// unrelated change happens to rebuild the presentation.
+  /// Bumped when the soonest snooze, wake-grace, or 5-minute turn-stall
+  /// deadline lapses so the cached groups re-derive.
   let snoozeEpoch: Int
   let pinnedLaneIdsStorage: String
   let foldBusyLanes: Bool
@@ -511,11 +520,11 @@ struct WorkRootSyncInputs: Equatable {
   var workOlderSessionsMode: WorkOlderSessionsMode = .none
   var workHasMoreOlderSessions = false
   var workLoadingMoreSessions = false
-  /// Machine keys of matched `remoteMachineRepos` whose live connection still
-  /// has unloaded older roster chats.
-  var remoteOlderChatMachineKeys: Set<String> = []
-  /// Machine keys of matched `remoteMachineRepos` currently paging older chats.
-  var remoteLoadingOlderChatMachineKeys: Set<String> = []
+  /// The `remoteMachineRepos` (by `id`) whose live connection still has
+  /// unloaded older roster chats.
+  var remoteOlderChatRepoIds: Set<String> = []
+  /// The `remoteMachineRepos` (by `id`) currently paging older chats.
+  var remoteLoadingOlderChatRepoIds: Set<String> = []
 
   init() {}
 
@@ -608,37 +617,24 @@ struct WorkRootSyncInputs: Equatable {
     // Every paired machine with a copy whose rows show: live, reconnecting,
     // or an ADE Cloud computer. An offline, parked or disconnected computer's
     // rows are not listed.
+    // The focused computer's other folders of the repository are listed first,
+    // for as long as its own rows show.
     remoteMachineReposProjectId = activeProject?.id
+    let focusedOthers = primaryListsWork ? sync.focusedMachineOtherCheckouts() : []
+    remoteMachineRepos = focusedOthers
     let shownMachines = fleet?.shownMachines ?? []
-    if let fleet, !shownMachines.isEmpty, let activeProject {
-      let identity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
-        ?? workRepoIdentity(originUrl: sync.rosterProject(for: activeProject)?.repoOriginUrl)
-      remoteMachineRepos = workRemoteMachineRepos(
-        machines: shownMachines,
-        identity: identity,
-        folderKey: hubProjectFolderKey(activeProject.rootPath, displayName: activeProject.displayName),
-        account: sync.accountCopiesOfActiveProject()
-      )
-      var remoteHasMoreKeys: Set<String> = []
-      var remoteLoadingKeys: Set<String> = []
-      for repo in remoteMachineRepos {
+    if let fleet, !shownMachines.isEmpty {
+      remoteMachineRepos += sync.remoteReposForActiveProject(machines: shownMachines)
+      for repo in remoteMachineRepos where repo.machineKey != sync.focusedMachineKey {
         awayMachines[repo.machineKey] = fleet.machine(for: repo.machineKey).flatMap { WorkAwayMachine($0) }
-        guard let connection = fleet.connection(for: repo.machineKey) else { continue }
-        if connection.hasMoreOlderRosterChats(projectId: repo.projectId) {
-          remoteHasMoreKeys.insert(repo.machineKey)
-        }
-        if connection.isLoadingOlderRosterChats(projectId: repo.projectId) {
-          remoteLoadingKeys.insert(repo.machineKey)
-        }
       }
-      remoteOlderChatMachineKeys = remoteHasMoreKeys
-      remoteLoadingOlderChatMachineKeys = remoteLoadingKeys
-      // Do NOT eagerly download `all: true` older Done chats from every fleet
-      // machine on Work open — `rosterChatPagesV1` already delivered all
-      // running, waiting, failed, pinned, and 30 most recent chats per machine.
-      // Older remote chats page in one page at a time via user Load More (or a
-      // single bounded page on search).
     }
+    // Do NOT eagerly download `all: true` older Done chats of every checkout on
+    // Work open — `rosterChatPagesV1` already delivered all running, waiting,
+    // failed, pinned, and 30 most recent chats per project. Older ones page in
+    // one page at a time via user Load More (or a single bounded page on search).
+    remoteOlderChatRepoIds = Set(remoteMachineRepos.filter(sync.hasMoreOlderChats(in:)).map(\.id))
+    remoteLoadingOlderChatRepoIds = Set(remoteMachineRepos.filter(sync.isLoadingOlderChats(in:)).map(\.id))
     cloudRowFacts = workCloudRowFacts(repos: remoteMachineRepos, sync: sync, fleet: fleet)
     // The filter says "offline" from when the rows stop to open, not before.
     machineFilterOptions = workMachineFilterOptions(
@@ -648,6 +644,7 @@ struct WorkRootSyncInputs: Equatable {
       isLive: { fleet?.machine(for: $0)?.rowState.countsOnline ?? false },
       isCloud: { sync.isCloudFleetKey($0) },
       primaryIsCloud: sync.isCloudFleetKey(sync.focusedMachineKey),
+      primaryMachineKey: sync.focusedMachineKey,
       includePrimary: !sync.isAccountProjectScope
     )
     #if DEBUG
@@ -776,6 +773,9 @@ struct WorkRootListScreen: View, Equatable {
   var inputs: WorkRootSyncInputs { (start.lastInputs ?? drawnInputs).wrappedValue }
   @State private var steadyRows = SteadyRowsHolder<String, WorkSteadySessionRow>()
   @State private var clockTick = 0
+  /// Transient auto-expand overlay while search or filters are active (never
+  /// persisted to `collapsedSectionIdsStorage`).
+  @State private var transientAutoExpand = WorkTransientAutoExpandState()
   let start: WorkListStart
   @Binding var path: NavigationPath
   /// The phone's pushed page is an ADE Cloud launch page (`openCloudLaunch`).
@@ -791,14 +791,9 @@ struct WorkRootListScreen: View, Equatable {
     guard hasActiveFilters,
           let scopeKey = inputs.activeProjectId ?? inputs.accountScopeProjectId
     else { return nil }
-    let fleet = syncService.machineFleet
     let reposKey = inputs.remoteMachineRepos
       .map { repo -> String in
-        let connection = fleet?.connection(for: repo.machineKey)
-        let shouldPrefetch = connection.map {
-          $0.hasMoreOlderRosterChats(projectId: repo.projectId)
-            && !$0.hasLoadedOlderRosterChats(projectId: repo.projectId)
-        } ?? false
+        let shouldPrefetch = syncService.hasMoreOlderChats(in: repo) && !syncService.hasLoadedOlderChats(in: repo)
         return "\(repo.machineKey)/\(repo.projectId):\(shouldPrefetch ? 1 : 0)"
       }
       .sorted()
@@ -828,8 +823,7 @@ struct WorkRootListScreen: View, Equatable {
 
   private func loadOlderRemoteChatsForSearch() async {
     guard hasActiveFilters,
-          !inputs.remoteMachineRepos.isEmpty,
-          let fleet = syncService.machineFleet
+          !inputs.remoteMachineRepos.isEmpty
     else { return }
     let requestedProjectId = inputs.activeProjectId
     let requestedAccountScopeId = inputs.accountScopeProjectId
@@ -840,13 +834,10 @@ struct WorkRootListScreen: View, Equatable {
             syncService.activeProjectId == requestedProjectId,
             syncService.activeAccountProjectId == requestedAccountScopeId
       else { return }
-      guard let connection = fleet.connection(for: repo.machineKey),
-            connection.hasMoreOlderRosterChats(projectId: repo.projectId),
-            !connection.hasLoadedOlderRosterChats(projectId: repo.projectId)
-      else { continue }
+      guard syncService.hasMoreOlderChats(in: repo), !syncService.hasLoadedOlderChats(in: repo) else { continue }
       // Bounded single-page prefetch on search; users can pull more pages
       // explicitly with the Load More control without unbounded eager fetches.
-      await connection.loadOlderRosterChats(projectId: repo.projectId, all: false)
+      await syncService.loadOlderChats(in: repo)
     }
   }
 
@@ -871,11 +862,15 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var filteredRemoteOlderChatRepos: [WorkRemoteMachineRepo] {
-    guard !inputs.remoteOlderChatMachineKeys.isEmpty else { return [] }
+    filteredRemoteRepos(inputs.remoteOlderChatRepoIds)
+  }
+
+  /// The listed checkouts among `ids` that the Machine filter shows.
+  private func filteredRemoteRepos(_ ids: Set<String>) -> [WorkRemoteMachineRepo] {
+    guard !ids.isEmpty else { return [] }
     let filter = expandedMachineFilter
     return inputs.remoteMachineRepos.filter { repo in
-      inputs.remoteOlderChatMachineKeys.contains(repo.machineKey)
-        && (filter.isEmpty || filter.contains(repo.machineKey))
+      ids.contains(repo.id) && (filter.isEmpty || filter.contains(repo.machineKey))
     }
   }
 
@@ -888,11 +883,8 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var isLoadingAnyMoreOlderWorkSessions: Bool {
-    let filter = expandedMachineFilter
-    let remoteLoading = inputs.remoteLoadingOlderChatMachineKeys.contains { key in
-      filter.isEmpty || filter.contains(key)
-    }
-    return (primaryMachineIncludedInFilter && inputs.workLoadingMoreSessions) || remoteLoading
+    (primaryMachineIncludedInFilter && inputs.workLoadingMoreSessions)
+      || !filteredRemoteRepos(inputs.remoteLoadingOlderChatRepoIds).isEmpty
   }
 
   /// True when older sessions can include non-settled rows (focused host hit
@@ -909,7 +901,6 @@ struct WorkRootListScreen: View, Equatable {
     let remoteRepos = filteredRemoteOlderChatRepos
     guard loadFocused || !remoteRepos.isEmpty else { return }
     let syncService = self.syncService
-    let fleet = syncService.machineFleet
     let requestedProjectId = inputs.activeProjectId
     let requestedAccountScopeId = inputs.accountScopeProjectId
     let accountGeneration = syncService.accountDataGeneration
@@ -922,17 +913,13 @@ struct WorkRootListScreen: View, Equatable {
           await syncService.loadOlderWorkSessions()
         }
       }
-      if let fleet {
-        for repo in remoteRepos {
-          guard let connection = fleet.connection(for: repo.machineKey) else { continue }
-          let remoteProjectId = repo.projectId
-          group.addTask { @MainActor in
-            guard syncService.accountDataGeneration == accountGeneration,
-                  syncService.activeProjectId == requestedProjectId,
-                  syncService.activeAccountProjectId == requestedAccountScopeId
-            else { return }
-            await connection.loadOlderRosterChats(projectId: remoteProjectId, all: false)
-          }
+      for repo in remoteRepos {
+        group.addTask { @MainActor in
+          guard syncService.accountDataGeneration == accountGeneration,
+                syncService.activeProjectId == requestedProjectId,
+                syncService.activeAccountProjectId == requestedAccountScopeId
+          else { return }
+          await syncService.loadOlderChats(in: repo)
         }
       }
     }
@@ -1126,6 +1113,12 @@ struct WorkRootListScreen: View, Equatable {
   /// A group waiting on the dissolve confirmation, with its chats.
   @WorkBoxedState var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
   @State var workGroupErrorMessage: String?
+  /// Lead customization sheet target and error state.
+  @WorkBoxedState var customizeLeadTarget: TerminalSessionSummary?
+  @WorkBoxedState var scoutLeadTarget: TerminalSessionSummary?
+  /// A Lead waiting on what its delete does with its threads.
+  @WorkBoxedState var leadDeletePlan: WorkLeadDeletePlan?
+  @State var leadErrorMessage: String?
 
   /// The one open chat, terminal or cloud launch page: pushed over the list on
   /// a phone, in the detail column on a wide display, nil when only the list
@@ -1205,6 +1198,7 @@ struct WorkRootListScreen: View, Equatable {
     }
     workViewStateDeeplinkActive = false
     workViewStateBeforeDeeplink = nil
+    transientAutoExpand = WorkTransientAutoExpandState()
     showWorkViewState(WorkViewStateStore.load(scope: nextScope))
   }
 
@@ -1407,7 +1401,16 @@ struct WorkRootListScreen: View, Equatable {
     selectedStatus != .all
       || selectedLaneId != "all"
       || !machineFilterStorage.isEmpty
-      || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      || (!searchText.isEmpty && workSearchIsActive)
+  }
+
+  /// Key identifying the active search or filter combination for transient
+  /// auto-expansion of matching shelves, lanes, groups, and quiet tails.
+  /// Empty when no search or filter is active.
+  private var workAutoExpandFilterKey: String {
+    guard hasActiveFilters else { return "" }
+    let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return "\(query)\0\(selectedStatus.rawValue)\0\(selectedLaneId)\0\(machineFilterStorage)"
   }
 
   // No screen-wide live/attention rollup is derived here any more. The counts and
@@ -1496,31 +1499,30 @@ struct WorkRootListScreen: View, Equatable {
     collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(ids)
   }
 
-  /// A quiet expansion belongs only to the current quiet spell. Once a lane
-  /// contains real work again, discard its inverted marker so the next
-  /// all-quiet transition returns to the thin collapsed row.
-  func pruneStaleQuietOpenMarkers(sessions: [TerminalSessionSummary]) {
-    var ids = collapsedSectionIds
-    var removedMarkers = Set<String>()
-    for marker in ids.filter({ $0.hasPrefix("lane-open:") }) {
-      let laneId = String(marker.dropFirst("lane-open:".count))
-      guard sessions.contains(where: { $0.laneId == laneId }) else { continue }
-      if !workLaneSessionsAreQuiet(
-        laneId: laneId,
-        sessions: sessions,
-        chatSummaries: chatSummaries,
-        archivedSessionIds: archivedSessionIds,
-        now: Date()
-      ) {
-        ids.remove(marker)
-        removedMarkers.insert(marker)
-      }
-    }
-    if !removedMarkers.isEmpty {
-      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(ids)
+  /// A quiet expansion belongs only to the current quiet spell. Once a lane or
+  /// Workstream Group contains real work again, discard its inverted marker so
+  /// the next all-quiet transition returns to the thin collapsed row.
+  func pruneStaleQuietOpenMarkers(
+    sessions: [TerminalSessionSummary],
+    workStreamGroups: [WorkStreamGroupBucket] = [],
+    chatSummaries summariesOverride: [String: AgentChatSessionSummary]? = nil,
+    archivedSessionIds archivedOverride: Set<String>? = nil,
+    showingArchived: Bool = false
+  ) {
+    let result = workPruneStaleQuietOpenMarkers(
+      collapsedSectionIds: collapsedSectionIds,
+      laneQuietReferenceSessions: sessions,
+      workStreamGroups: workStreamGroups,
+      chatSummaries: summariesOverride ?? chatSummaries,
+      archivedSessionIds: archivedOverride ?? archivedSessionIds,
+      showingArchived: showingArchived,
+      now: Date()
+    )
+    if !result.removedMarkers.isEmpty {
+      collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(result.updatedIds)
       if var base = workViewStateBeforeDeeplink {
         var baseIds = workParseCollapsedSectionIds(base.collapsedSectionIds)
-        baseIds.subtract(removedMarkers)
+        baseIds.subtract(result.removedMarkers)
         base.collapsedSectionIds = workSerializeCollapsedSectionIds(baseIds)
         workViewStateBeforeDeeplink = base
       }
@@ -1528,6 +1530,12 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   func pushNewChatRoute() {
+    // A lane of another folder on this computer opens that folder first.
+    if workParseRemoteLaneId(selectedLaneId)?.machineKey == syncService.focusedMachineKey,
+       let lane = laneById[selectedLaneId] {
+      startChatInLane(lane)
+      return
+    }
     let preferred = selectedLaneId == "all" ? nil : selectedLaneId
     pushNewChatRoute(preferredLaneId: preferred)
   }
@@ -1571,6 +1579,25 @@ struct WorkRootListScreen: View, Equatable {
 
   var workStreamGroups: [WorkStreamGroupBucket] {
     sessionPresentation.workStreamGroups
+  }
+
+  var activeWorkStreamGroups: [WorkStreamGroupBucket] {
+    workStreamGroups.filter { $0.shelf == .active }
+  }
+
+  private func workStreamGroups(inShelfSection sectionId: String) -> [WorkStreamGroupBucket] {
+    let shelf: WorkStreamGroupShelf
+    switch sectionId {
+    case workWorkingSectionId: shelf = .working
+    case workSnoozedSectionId: shelf = .snoozed
+    case workSettledSectionId: shelf = .settled
+    default: return []
+    }
+    return workStreamGroups.filter { $0.shelf == shelf }
+  }
+
+  var activeLeadSessions: [TerminalSessionSummary] {
+    sessionPresentation.leadSessions.map { sessionPresentation.rowById[$0.id] ?? $0 }
   }
 
   /// The row menu's group callbacks, typed once here so the row initializer
@@ -2440,8 +2467,9 @@ struct WorkRootListScreen: View, Equatable {
 
   private var duoBoardCards: some View {
     let _ = bookkeeping.rowCapabilities.startPass()
+    let leadIds = Set(activeLeadSessions.map(\.id))
     let topLevel = displaySessions
-      .filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) }
+      .filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) && !leadIds.contains($0.id) }
       .map { sessionPresentation.rowById[$0.id] ?? $0 }
     let board = duoWorkBoardColumns(
       sessions: topLevel,
@@ -2456,6 +2484,17 @@ struct WorkRootListScreen: View, Equatable {
       waitingReasons: board.waitingReasons,
       laneColor: { session in
         laneById[session.laneId].map { LaneColorPalette.displayColor(forHex: $0.color) }
+      },
+      leadsHeader: {
+        WorkLeadsShelf(
+          leads: activeLeadSessions,
+          chatSummaries: chatSummaries,
+          subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
+          selectedSessionId: openRoute?.sessionId,
+          duoCompact: false,
+          onOpen: { openSession($0) },
+          menuRow: leadMenuRow
+        )
       },
       card: { session in
         steadySessionRow(sessionListRow(
@@ -2948,6 +2987,7 @@ struct WorkRootListScreen: View, Equatable {
       parentId: route.sessionId,
       sessions: mergedSessions,
       chatSummaries: chatSummaries,
+      focusedMachineKey: syncService.focusedMachineKey,
       now: Date()
     ))
     // The chat's ⋯ is the list row's own menu (Select aside), wired to the
@@ -3283,7 +3323,21 @@ struct WorkRootListScreen: View, Equatable {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           } else if !listEmpty {
-            ForEach(workStreamGroups) { bucket in
+            if !activeLeadSessions.isEmpty {
+              WorkLeadsShelf(
+                leads: activeLeadSessions,
+                chatSummaries: chatSummaries,
+                subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
+                selectedSessionId: duoLayout.isWide ? openRoute?.sessionId : nil,
+                duoCompact: duoColumn,
+                onOpen: { openSession($0) },
+                menuRow: leadMenuRow
+              )
+              .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+              .listRowBackground(Color.clear)
+              .listRowSeparator(.hidden)
+            }
+            ForEach(activeWorkStreamGroups) { bucket in
               workStreamGroupSection(bucket, notePlaces: notePlaces)
             }
             ForEach(visibleSessionGroups, id: \.listId) { group in
@@ -3426,8 +3480,12 @@ struct WorkRootListScreen: View, Equatable {
       .modifier(WorkViewStateScopeModifier(
         filterPanelOpen: filterPanelOpen,
         signature: currentWorkViewState,
+        autoExpandFilterKey: workAutoExpandFilterKey,
         applyScope: { applyWorkViewStateScope() },
         onFiltersOpened: restoreWorkViewStateAfterDeeplink,
+        onAutoExpandFilterKeyChanged: { nextKey in
+          transientAutoExpand.sync(filterKey: nextKey)
+        },
         persist: persistWorkViewState
       ))
   }
@@ -3548,7 +3606,13 @@ struct WorkRootListScreen: View, Equatable {
           Task { await performBulkDelete() }
         }
       } message: {
-        Text("This permanently removes the saved chat history from \(Brand.name).")
+        let chatIds = Set(bulkSelectedSessions.filter { isChatSession($0) }.map(\.id))
+        let borrowed = syncService.cloudBorrowedInstances(deletingChats: chatIds)
+        Text(cloudPrependingBorrowedDelete(
+          borrowed,
+          subject: chatIds.count == 1 ? .chat : .chats,
+          to: bulkDeleteMessage
+        ))
       }
       .alert("Action failed",
              isPresented: Binding(
@@ -3755,17 +3819,25 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text("Tags the Claude session so you can find it in Claude's own session list.")
       }
-      .alert("Delete this session?", isPresented: Binding(
-        get: { savedCopyDeleteTarget != nil },
-        set: { if !$0 { savedCopyDeleteTarget = nil } }
-      ), presenting: savedCopyDeleteTarget) { session in
+      .alert(
+        savedCopyDeleteTarget.map { isChatSession($0) ? "Delete this chat?" : "Delete this session?" } ?? "Delete this session?",
+        isPresented: Binding(
+          get: { savedCopyDeleteTarget != nil },
+          set: { if !$0 { savedCopyDeleteTarget = nil } }
+        ),
+        presenting: savedCopyDeleteTarget
+      ) { session in
         Button("Cancel", role: .cancel) { savedCopyDeleteTarget = nil }
         Button("Delete", role: .destructive) {
           savedCopyDeleteTarget = nil
           deleteSavedCopy(session)
         }
-      } message: { _ in
-        Text("Its computer was deleted, so this can't be undone.")
+      } message: { session in
+        let borrowed = syncService.cloudBorrowedInstances(deletingChats: [session.id])
+        let base = syncService.cloudSessionRest(session.id) == .deleted
+          ? "Its computer was deleted, so this can't be undone."
+          : ""
+        Text(cloudPrependingBorrowedDelete(borrowed, subject: .chat, to: base))
       }
       .alert("Stop the turn and restart?", isPresented: Binding(
         get: { restartStopTurnTarget != nil },
@@ -3812,6 +3884,7 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text(workGroupErrorMessage ?? "")
       }
+      .modifier(leadPresentations)
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.
       .workTabTask(id: "\(inputs.autoHandoffAvailable)|\(inputs.activeProjectId ?? "")|\(sessions.count)") { key in
@@ -3827,21 +3900,39 @@ struct WorkRootListScreen: View, Equatable {
   /// with, so a collapsed one would be a row the user could not get back.
   private func workGroupIsCollapsed(_ group: WorkSessionGroup) -> Bool {
     if group.isHeaderless { return false }
+    if let transient = transientAutoExpand.isCollapsed(group.id, filterKey: workAutoExpandFilterKey) {
+      return transient
+    }
     return group.isQuiet
       ? !collapsedSectionIds.contains(group.quietOpenSectionId)
       : collapsedSectionIds.contains(group.id)
+  }
+
+  private func workStreamGroupTransientKey(_ bucket: WorkStreamGroupBucket) -> String {
+    "work-group:\(workCollapseMarkerKey(bucket.canonicalKey))"
   }
 
   /// Workstream Groups use the same inverted marker for a fully quiet group:
   /// quiet groups start folded, and only an explicit open is recorded. A group
   /// with live work follows the lane rule (open unless explicitly closed).
   private func workStreamGroupIsCollapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
-    bucket.isCollapsed(markers: collapsedSectionIds)
+    if let transient = transientAutoExpand.isCollapsed(
+      workStreamGroupTransientKey(bucket),
+      filterKey: workAutoExpandFilterKey
+    ) {
+      return transient
+    }
+    return bucket.isCollapsed(markers: collapsedSectionIds)
   }
 
   private func toggleWorkStreamGroupCollapsed(_ bucket: WorkStreamGroupBucket) {
+    let filterKey = workAutoExpandFilterKey
     withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-      toggleCollapsed(bucket.collapseMarker)
+      if !filterKey.isEmpty {
+        transientAutoExpand.toggle(workStreamGroupTransientKey(bucket), filterKey: filterKey)
+      } else {
+        toggleCollapsed(bucket.collapseMarker)
+      }
     }
   }
 
@@ -3947,14 +4038,22 @@ struct WorkRootListScreen: View, Equatable {
     func isFirstRow(_ session: TerminalSessionSummary) -> Bool {
       !workIsPendingChatCreationSession(session) && isFirst(session.laneId)
     }
-    for bucket in workStreamGroups where !workStreamGroupIsCollapsed(bucket) {
-      for item in workStreamGroupItems(bucket) {
-        if case .row(let session, _, _, _) = item, isFirstRow(session) {
-          places.rows.insert(session.id)
+    func visitBuckets(_ buckets: [WorkStreamGroupBucket]) {
+      for bucket in buckets where !unnamed.isEmpty && !workStreamGroupIsCollapsed(bucket) {
+        for item in workStreamGroupItems(bucket) where !unnamed.isEmpty {
+          if case .row(let session, _, _, _) = item, isFirstRow(session) {
+            places.rows.insert(session.id)
+          }
         }
       }
     }
+    visitBuckets(activeWorkStreamGroups)
     for group in visibleSessionGroups where !unnamed.isEmpty {
+      let shelfBuckets = workStreamGroups(inShelfSection: group.id)
+      if !shelfBuckets.isEmpty && !workGroupIsCollapsed(group) {
+        visitBuckets(shelfBuckets)
+      }
+      if group.id == workWorkingSectionId { continue }
       if let laneId = group.laneId, !group.isHeaderless {
         if isFirst(laneId) { places.headers.insert(group.listId) }
       } else if !workGroupIsCollapsed(group) {
@@ -4008,6 +4107,137 @@ struct WorkRootListScreen: View, Equatable {
     )
   }
 
+  /// Unified Working / Snoozed / Settled shelf rendering: keeps one stable
+  /// `@ViewBuilder` shape whether or not the shelf currently holds Workstream
+  /// Groups so quiet groups appearing/disappearing never swap branch identity.
+  /// Workstream Groups always render ahead of ungrouped rows, matching desktop.
+  @ViewBuilder
+  private func workShelfSection(
+    _ group: WorkSessionGroup,
+    notePlaces: WorkComputerNotePlaces
+  ) -> some View {
+    let collapsed = workGroupIsCollapsed(group)
+    let shelfBuckets = workStreamGroups(inShelfSection: group.id)
+    let rows = collapsed ? [] : workTopLevelSessions(in: group)
+    let showsOlderSettled = !collapsed
+      && group.id == workSettledSectionId
+      && hasAnyMoreOlderWorkSessions
+      && !hasMoreBeyondSettledShelf
+    Section {
+      if !collapsed && shelfBuckets.isEmpty {
+        workShelfUngroupedRows(
+          rows,
+          showsOlderSettled: showsOlderSettled,
+          notePlaces: notePlaces
+        )
+      }
+    } header: {
+      workSidebarSectionHeaderView(
+        group,
+        collapsed: collapsed,
+        isLaneDeleting: false,
+        computer: WorkRowComputer()
+      )
+    }
+    .id(group.listId)
+
+    if !collapsed && !shelfBuckets.isEmpty {
+      ForEach(shelfBuckets) { bucket in
+        workStreamGroupSection(bucket, notePlaces: notePlaces)
+      }
+      if !rows.isEmpty {
+        Section {
+          workShelfUngroupedRows(
+            rows,
+            showsOlderSettled: showsOlderSettled,
+            notePlaces: notePlaces
+          )
+        } header: {
+          WorkShelfUngroupedHeader(count: rows.count, wide: duoLayout.isWide)
+            .listRowBackground(ADEColor.pageBackground)
+            .listRowSeparator(.hidden)
+            .listRowInsets(workGroupedRowInsets)
+        }
+        .id("\(group.listId):ungrouped")
+      } else if showsOlderSettled {
+        Section {
+          workLoadMoreSessionsRow(allHistory: false)
+        }
+        .id("\(group.listId):older")
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func workShelfUngroupedRows(
+    _ rows: [TerminalSessionSummary],
+    showsOlderSettled: Bool,
+    notePlaces: WorkComputerNotePlaces
+  ) -> some View {
+    ForEach(workListCells(rows)) { cell in
+      workListCellView(
+        cell,
+        firstRowId: rows.first?.id,
+        lastRowId: rows.last?.id,
+        compact: false,
+        showsLaneIdentity: true,
+        railColor: nil,
+        notePlaces: notePlaces
+      )
+    }
+    if showsOlderSettled {
+      workLoadMoreSessionsRow(allHistory: false)
+    }
+  }
+
+  private func workSidebarSectionHeaderView(
+    _ group: WorkSessionGroup,
+    collapsed: Bool,
+    isLaneDeleting: Bool,
+    computer: WorkRowComputer
+  ) -> some View {
+    WorkSidebarSectionHeader(
+      group: group,
+      collapsed: collapsed,
+      onToggle: {
+        let filterKey = workAutoExpandFilterKey
+        withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+          if !filterKey.isEmpty {
+            transientAutoExpand.toggle(group.id, filterKey: filterKey)
+          } else {
+            toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id)
+          }
+        }
+      },
+      pullRequest: group.isOrphaned ? nil : group.laneId.flatMap { lanePrTagsByLaneId[$0] },
+      onOpenPullRequest: { tag in
+        openLanePullRequest(tag: tag, laneId: group.laneId)
+      },
+      onRefreshOrphanedSessions: group.isOrphaned
+        ? { Task { await refreshFromPullGesture() } }
+        : nil,
+      // Lane-scoped git state belongs to the lane, so it is stated once here
+      // rather than repeated on every row beneath. Orphaned sections have no
+      // lane record to read it from.
+      laneStatus: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0]?.status },
+      // An archived lane keeps its chats but offers no lane actions.
+      lane: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0] }.flatMap { $0.archivedAt == nil ? $0 : nil },
+      laneMenu: workLaneMenuActions,
+      startsQuietZone: group.id == quietZoneStartGroupId,
+      branch: duoLayout.isWide ? group.laneId.flatMap { laneById[$0]?.branchRef } : nil,
+      minimal: duoLayout.isWide,
+      computer: computer
+    )
+    .disabled(isLaneDeleting)
+    .redacted(reason: isLaneDeleting ? .placeholder : [])
+    // Opaque, not `.clear`: a pinned `List(.plain)` header is transparent by
+    // default, so rows would scroll visibly underneath the lane name. This is
+    // the same token `adeScreenBackground()` paints behind the list.
+    .listRowBackground(ADEColor.pageBackground)
+    .listRowSeparator(.hidden)
+    .listRowInsets(workGroupedRowInsets)
+  }
+
   @ViewBuilder
   private func workSessionGroupSection(_ group: WorkSessionGroup, notePlaces: WorkComputerNotePlaces) -> some View {
     // The singleton form: one top-level row in the lane, so the header would be
@@ -4025,6 +4255,8 @@ struct WorkRootListScreen: View, Equatable {
         }
       }
       .id(group.listId)
+    } else if group.isShelf {
+      workShelfSection(group, notePlaces: notePlaces)
     } else {
       workSessionGroupSectionWithHeader(group, notePlaces: notePlaces)
     }
@@ -4089,48 +4321,14 @@ struct WorkRootListScreen: View, Equatable {
             notePlaces: notePlaces
           )
         }
-        if group.id == workSettledSectionId,
-           hasAnyMoreOlderWorkSessions,
-           !hasMoreBeyondSettledShelf {
-          workLoadMoreSessionsRow(allHistory: false)
-        }
       }
     } header: {
-      WorkSidebarSectionHeader(
-        group: group,
+      workSidebarSectionHeaderView(
+        group,
         collapsed: collapsed,
-        onToggle: {
-          withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-            toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id)
-          }
-        },
-        pullRequest: group.isOrphaned ? nil : group.laneId.flatMap { lanePrTagsByLaneId[$0] },
-        onOpenPullRequest: { tag in
-          openLanePullRequest(tag: tag, laneId: group.laneId)
-        },
-        onRefreshOrphanedSessions: group.isOrphaned
-          ? { Task { await refreshFromPullGesture() } }
-          : nil,
-        // Lane-scoped git state belongs to the lane, so it is stated once here
-        // rather than repeated on every row beneath. Orphaned sections have no
-        // lane record to read it from.
-        laneStatus: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0]?.status },
-        // An archived lane keeps its chats but offers no lane actions.
-        lane: group.isOrphaned ? nil : group.laneId.flatMap { laneById[$0] }.flatMap { $0.archivedAt == nil ? $0 : nil },
-        laneMenu: workLaneMenuActions,
-        startsQuietZone: group.id == quietZoneStartGroupId,
-        branch: duoLayout.isWide ? group.laneId.flatMap { laneById[$0]?.branchRef } : nil,
-        minimal: duoLayout.isWide,
+        isLaneDeleting: isLaneDeleting,
         computer: computer
       )
-      .disabled(isLaneDeleting)
-      .redacted(reason: isLaneDeleting ? .placeholder : [])
-      // Opaque, not `.clear`: a pinned `List(.plain)` header is transparent by
-      // default, so rows would scroll visibly underneath the lane name. This is
-      // the same token `adeScreenBackground()` paints behind the list.
-      .listRowBackground(ADEColor.pageBackground)
-      .listRowSeparator(.hidden)
-      .listRowInsets(workGroupedRowInsets)
     }
     // On the `Section`, not on the header row: the header is no longer a row of
     // its own, and the lane deeplink scrolls to this id.
@@ -4189,8 +4387,13 @@ struct WorkRootListScreen: View, Equatable {
                 nextIsRow: cell.nextIsRow,
                 wide: duoLayout.isWide,
                 onToggleMarker: { marker in
+                  let filterKey = workAutoExpandFilterKey
                   withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
-                    toggleCollapsed(marker)
+                    if !filterKey.isEmpty {
+                      transientAutoExpand.toggle(marker, filterKey: filterKey)
+                    } else {
+                      toggleCollapsed(marker)
+                    }
                   }
                 },
                 laneComputer: { workRowComputer(laneId: $0, carriesNote: false, namesLane: true) }
@@ -4223,6 +4426,7 @@ struct WorkRootListScreen: View, Equatable {
         onDissolve: { workGroupDissolveTarget = bucket.dissolveTarget },
         wide: duoLayout.isWide
       )
+      .opacity(bucket.isQuiet && collapsed ? 0.72 : 1)
       .listRowBackground(ADEColor.pageBackground)
       .listRowSeparator(.hidden)
       .listRowInsets(workGroupedRowInsets)
@@ -4231,11 +4435,15 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private func workStreamGroupItems(_ bucket: WorkStreamGroupBucket) -> [WorkStreamGroupItem] {
-    buildWorkStreamGroupItems(
+    let filterKey = workAutoExpandFilterKey
+    return buildWorkStreamGroupItems(
       bucket,
       shownSessionIds: sessionPresentation.topLevelDisplaySessionIds,
       openMarkers: collapsedSectionIds,
-      lanesById: laneById
+      lanesById: laneById,
+      isTailOpen: filterKey.isEmpty ? nil : { marker in
+        transientAutoExpand.isCollapsed(marker, filterKey: filterKey) != true
+      }
     )
   }
 
@@ -4426,6 +4634,11 @@ struct WorkRootListScreen: View, Equatable {
     )
   }
 
+  /// A shelf tile's menu is the row's own, so the two never offer different things.
+  private func leadMenuRow(_ session: TerminalSessionSummary) -> WorkSessionListRow {
+    sessionListRow(session, compact: false, showsLaneIdentity: true, asksCapabilities: true)
+  }
+
   /// One argument list, two callers (the top-level session row and the nested
   /// child loop). `WorkSessionListRow` takes ~35 arguments, nearly all of them
   /// threaded straight off `self`; when they were spelled out at both call
@@ -4453,6 +4666,21 @@ struct WorkRootListScreen: View, Equatable {
       : bookkeeping.rowCapabilities.capabilities(syncService, sessionId: session.id, rest: rest)
     // Typed locals keep the row initializer (at the type-checker's limit)
     // free of conditional closure expressions.
+    let live = rest == nil
+    let leadActionsAvailable = live
+      && workCanBeLead(toolType: session.toolType)
+      && syncService.supportsLeadActions(sessionId: session.id, knownToolType: session.toolType)
+    let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
+      ? WorkSessionLeadMenuActions(
+        onPromote: promoteSessionToLead,
+        onCustomize: { customizeLeadTarget = $0 },
+        onDemote: demoteSessionFromLead,
+        onToggleArchive: toggleArchive,
+        onSaveAsScout: session.isLead && syncService.canSaveLeadAsScout(sessionId: session.id)
+          ? { scoutLeadTarget = $0 }
+          : nil
+      )
+      : nil
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
     // A chat that waits to be sent is the phone's own: it opens and is discarded here.
@@ -4532,6 +4760,7 @@ struct WorkRootListScreen: View, Equatable {
       onCreateWorkGroup: rowCreateWorkGroup,
       restartAvailable: offers.restart,
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
+      leadMenu: rowLeadMenu,
       localHandoffAvailable: offers.localHandoff,
       crossMachineHandoffAvailable: offers.crossMachineHandoff
         || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil,

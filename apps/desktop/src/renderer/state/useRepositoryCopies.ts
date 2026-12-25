@@ -17,6 +17,7 @@
  * changes nothing returns the same arrays.
  */
 
+import { rendererHostPlatform } from "../lib/platform";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { AccountProjectView } from "../../shared/accountProject";
 import { captureError } from "../../shared/sentry/capture";
@@ -29,6 +30,7 @@ import {
   type MachineAddress,
   type RepositoryCopy,
   type RepositoryCopyInputs,
+  type RepositoryCopyOptions,
   type RepositoryTab,
   type StartOnChoice,
 } from "../../shared/repositoryTab";
@@ -38,11 +40,12 @@ import { refreshCloudMachinesIfStale } from "../components/remoteTargets/useClou
 import { rememberProjectOriginSummaries } from "../components/lanes/laneMachines";
 import { subscribeCopyJobReady } from "../components/projects/projectCopyJobs";
 import { sameRepository } from "../../shared/repositoryAliases";
+import { localPathKey } from "../lib/pathUtils";
 import { isWebClientMode } from "../lib/webClientMode";
 import { adeCloudMachineLabel, adeCloudLaneComputerForMachine, useAdeCloudLaneComputers } from "./adeCloudLaneIndex";
 import { useAdeCloudEnabled } from "./cloudAccess";
 import { useStableBinding } from "./laneMachineRouting";
-import { readThisComputerCatalog, useThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
+import { readThisComputerCatalog, useLiveThisComputerCatalog, useThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
 import { useRemoteConnectionSnapshot } from "./projectMachines";
 import { readWebAccountMachineKeys, subscribeWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { readThisMachineKey, thisMachineKeyNow, useAccountProjectList } from "./accountProjectListStore";
@@ -90,6 +93,7 @@ function useThisComputer(active: boolean): ThisComputer | null {
   const web = isWebClientMode();
   const [machineKey, setMachineKey] = useState<string | null>(thisMachineKeyNow());
   const [localProjects, setLocalProjects] = useState<readonly RecentProjectSummary[]>(NO_RECENTS);
+  useLiveThisComputerCatalog(active);
 
   useEffect(() => {
     if (!active || web) return undefined;
@@ -100,7 +104,6 @@ function useThisComputer(active: boolean): ThisComputer | null {
       void readThisMachineKey().then((key) => {
         if (!cancelled && key) setMachineKey(key);
       });
-      readThisComputerCatalog();
       if (typeof listRecent !== "function") return;
       const readId = ++latestRead;
       void listRecent().then(
@@ -121,7 +124,9 @@ function useThisComputer(active: boolean): ThisComputer | null {
     // A clone on this computer just finished: its copy is new to the recents,
     // and a tab on ADE Cloud moves to it (`useAdeCloudTabFollowsCopy`).
     const unsubscribeReady = subscribeCopyJobReady((job) => {
-      if (job.machine.targetId == null) read();
+      if (job.machine.targetId != null) return;
+      void readThisComputerCatalog(job);
+      read();
     });
     return () => {
       cancelled = true;
@@ -206,9 +211,9 @@ export function useRepositoryCopySources(active: boolean, given?: GivenCopySourc
   const givenKey = given?.machineKey ?? null;
   const desktop = active && !isWebClientMode();
   // Given recents that change (an open, a forget, a remove) change the
-  // catalog too; the own path reads it with the recents.
+  // catalog too; the own path keeps it live (`useThisComputer`).
   useEffect(() => {
-    if (desktop && hasGiven) readThisComputerCatalog();
+    if (desktop && hasGiven) void readThisComputerCatalog(givenRecents);
   }, [desktop, givenRecents, hasGiven]);
   const catalog = useThisComputerCatalog(desktop);
   const accountProjects = list.state === "ready" ? list.projects : null;
@@ -221,19 +226,23 @@ export function useRepositoryCopySources(active: boolean, given?: GivenCopySourc
     // machine's copy at a path on this disk (F6).
     const foreign = foreignCopyPaths({ projects: accountProjects, thisMachineKey: base.machineKey });
     const all = withCatalogFolders(base.localProjects, catalog);
-    const localProjects = foreign.size === 0 ? all : all.filter((project) => !foreign.has(project.rootPath));
+    const localProjects = foreign.size === 0 ? all : all.filter((project) => !foreign.has(localPathKey(project.rootPath)));
     return localProjects === base.localProjects ? base : { ...base, localProjects };
   }, [accountProjects, catalog, givenKey, givenRecents, hasGiven, ownThisComputer]);
   return useMemo<RepositoryCopySources>(() => ({
     connections,
-    thisMachine: thisComputer,
+    thisMachine: thisComputer && { ...thisComputer, pathPlatform: rendererHostPlatform() },
     machineNames: list.machineNames,
     isAdeCloudMachine: (machine) => adeCloudLaneComputerForMachine(machine, computers) != null,
     adeCloudMachineLabel: (machine) => adeCloudMachineLabel(machine, cloudIndex),
   }), [cloudIndex, computers, connections, list.machineNames, thisComputer]);
 }
 
-function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean): RepositoryCopiesState {
+/** Constants, so the copies are not built again on each render. */
+const NO_OPTIONS: RepositoryCopyOptions = {};
+const CTO_FOLDER_OPTIONS: RepositoryCopyOptions = { withCtoWorktree: true };
+
+function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean, options: RepositoryCopyOptions = NO_OPTIONS): RepositoryCopiesState {
   const on = active && tab != null;
   const list = useAccountProjectList();
   const sources = useRepositoryCopySources(on);
@@ -246,8 +255,8 @@ function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean): Rep
   const inputs = useMemo<RepositoryCopyInputs>(() => ({ ...sources, accountCopies }), [accountCopies, sources]);
 
   const copies = useMemo(
-    () => (tab ? buildRepositoryCopies(tab, inputs) : NO_COPIES),
-    [inputs, tab],
+    () => (tab ? buildRepositoryCopies(tab, inputs, options) : NO_COPIES),
+    [inputs, options, tab],
   );
   return { copies, inputs };
 }
@@ -259,6 +268,11 @@ function useRepositoryCopyState(tab: RepositoryTab | null, active: boolean): Rep
  */
 export function useRepositoryCopies(tab: RepositoryTab | null, active = true): RepositoryCopy[] {
   return useRepositoryCopyState(tab, active).copies;
+}
+
+/** The folders a project's CTO can live in, for `pickCtoCheckout`: the copies, and a Git worktree that holds it. */
+export function useCtoFolders(tab: RepositoryTab | null, active = true): RepositoryCopy[] {
+  return useRepositoryCopyState(tab, active, CTO_FOLDER_OPTIONS).copies;
 }
 
 export type StartOnState = {

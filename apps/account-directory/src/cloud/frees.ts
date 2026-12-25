@@ -12,7 +12,7 @@ import {
 import { notMarkerSql } from "./adPrice";
 import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
-import { JOB_RECORD_TTL_MS, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
+import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, NO_RESIZE_SQL, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { IDLE_BUSY_RECENT_MS, type IdleBusyCause } from "./idleSleep";
 import { isMacRow } from "./macProvider";
@@ -462,14 +462,15 @@ export async function handleFreeStart(request: Request, env: CloudEnv, computer:
   if (wake) return wake;
   const { now } = deps;
   try {
-    await env.DB.prepare(`
+    const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      values (?, ?, ?, ?, ?, ?, '{}', 'checking', 'check', ?, ?, ?, ?, ?, ?)
+      select ?, ?, ?, ?, ?, ?, '{}', 'checking', 'check', ?, ?, ?, ?, ?, ? where ${NO_RESIZE_SQL}
     `).bind(
       freeId, FREE_JOB_KIND, computer.user_id, computer.instance_id, computer.name ?? computer.instance_id, computer.machine_key,
-      `Checking ${computer.name ?? "the computer"}…`, JSON.stringify(facts), now, now, now, now + JOB_RECORD_TTL_MS,
+      `Checking ${computer.name ?? "the computer"}…`, JSON.stringify(facts), now, now, now, now + JOB_RECORD_TTL_MS, computer.instance_id,
     ).run();
+    if (started.meta.changes !== 1) return fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
   } catch (error) {
     // Another job for this computer got in first (one live job per computer), or the same id did.
     const winner = await readJob(env, freeId);

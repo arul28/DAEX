@@ -4,8 +4,10 @@ import { launchModelRequiredMessage } from "../../../../desktop/src/shared/launc
 import { resolveModelDescriptor } from "../../../../desktop/src/shared/modelRegistry";
 import { redactOutgoingChatText } from "../../../../desktop/src/main/utils/redaction";
 import { CHAT_SETTING_FIELDS } from "../../../../desktop/src/shared/chatTurnStatus";
+import { LIVE_QUOTA_PROVIDERS } from "../../../../desktop/src/shared/types/usage";
 import type { SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
 import { spawnedChatAccess } from "../../../../desktop/src/shared/permissionLadder";
+import { canonicalizeChatProvider } from "../../chatProviderAlias";
 import type { RemoteMcpToolResult } from "./remoteMcpForward";
 import { MAX_OUTPUT_BYTES, MAX_STDIN_BYTES, type RemoteRunResult } from "./remoteMcpRunner";
 import { ADE_DIR_NAME_PATTERN } from "../../../../desktop/src/shared/adeDirNames";
@@ -1125,7 +1127,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     properties: {
       provider: {
         type: "string",
-        enum: ["claude", "codex", "cursor", "copilot", "grok", "opencode", "kimi", "muse"],
+        enum: [...LIVE_QUOTA_PROVIDERS],
         description: "Only this provider.",
       },
     },
@@ -1418,7 +1420,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     build: (input) => {
       const prompt = text(input, "prompt");
       if (!prompt) return { error: "Pass `prompt`." };
-      if (!text(input, "model")) return { error: launchModelRequiredMessage(text(input, "provider") || null, "model") };
+      if (!text(input, "model")) return { error: launchModelRequiredMessage(canonicalizeChatProvider(text(input, "provider")), "model") };
       const lane = optionalWord(input, "lane");
       if ("error" in lane) return lane;
       const cloud = isCloudStartInput(input);
@@ -1514,7 +1516,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const startSha = nonEmptyString(launch.startSha);
       const startNotes = Array.isArray(launch.startNotes) ? launch.startNotes.filter((note) => typeof note === "string" && note.trim()) : [];
       // The chat's real access, when its provider is known here (the launch does not print it).
-      const access = chatAccess(session, text(input, "provider"));
+      const access = chatAccess(session, canonicalizeChatProvider(text(input, "provider")));
       const modelLabel = chatModelLabel(session.model ?? session.modelId ?? text(input, "model"));
       const attached = attachedSummary(input);
       // While the lane is still being made, the launch is what to follow (`chat launch-status`): its chat starts after.

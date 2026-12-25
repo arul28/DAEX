@@ -88,6 +88,36 @@ final class MachineDesktopLifecycleTests: XCTestCase {
     XCTAssertFalse(session.hasPictureForDisplay(bounds))
     try await picture(1512, 982)
     XCTAssertTrue(session.hasPictureForDisplay(bounds))
+    // Host no-op reply (e.g., stale client displayMode) emits no new config; unblock immediately.
+    session.clearPendingDisplayChange()
+    session.beginDisplayChange(virtualFit: bounds)
+    session.confirmDisplayChange(.init(displayMode: "virtual", displayUnchanged: true, ok: true, width: 1512, height: 982))
+    XCTAssertTrue(session.hasPictureForDisplay(bounds))
+    session.clearPendingDisplayChange()
+    try await picture(2560, 1662)
+    session.beginDisplayChange(virtualFit: nil)
+    session.confirmDisplayChange(.init(displayMode: "shared", displayUnchanged: true, ok: true, width: 1512, height: 982))
+    XCTAssertTrue(session.hasPictureForDisplay(bounds))
+    session.clearPendingDisplayChange()
+    XCTAssertFalse(session.hasActiveDisplayChangeDeadline)
+    // Equal-bounds switch (1440×900 virtual → 1440×900 shared) without explicit displayUnchanged must still wait.
+    try await picture(1440, 900)
+    session.displayMode = "virtual"
+    session.beginDisplayChange(virtualFit: nil)
+    session.confirmDisplayChange(.init(displayMode: "shared", ok: true, width: 1440, height: 900))
+    XCTAssertFalse(session.hasPictureForDisplay(sameAspectBounds))
+    try await picture(2880, 1800)
+    XCTAssertTrue(session.hasPictureForDisplay(sameAspectBounds))
+    session.clearPendingDisplayChange()
+    // Syncing an external host mode change updates wantsVirtualDisplay so the mode button stays responsive,
+    // while an initial poll matching the current mode keeps wantsVirtualDisplay intact.
+    session.wantsVirtualDisplay = true
+    session.syncHostDisplayMode("shared")
+    XCTAssertTrue(session.wantsVirtualDisplay)
+    session.displayMode = "virtual"
+    session.syncHostDisplayMode("shared")
+    XCTAssertEqual(session.displayMode, "shared")
+    XCTAssertFalse(session.wantsVirtualDisplay)
   }
 
   func testBriefInactivePreservesSingleConnectionWithoutReload() {

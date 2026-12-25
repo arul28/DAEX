@@ -4,6 +4,7 @@ import type { LaneJiraIssue } from "./jira";
 import type { LaneCreator, LaneGitHubIssue, LaneLinearIssue } from "./lanes";
 import type { LaneStart } from "../laneStart";
 import type { OpenProjectBinding } from "./core";
+import type { SessionWorkGroup } from "../workGroups";
 import type { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, CloudComputerLimitDetail, CloudLaunchSnapshotInfo, CloudRemoteSignInKind } from "../../../../account-directory/src/cloud/contract";
 
 /**
@@ -100,6 +101,12 @@ export type ChatLaunchStage = {
   error: string | null;
   /** `environment` only: the lane-environment steps (env files, Docker, dependencies, setup script…). */
   steps?: LaneEnvInitStep[];
+  /**
+   * `environment` only: setup ran out of memory and ADE Cloud moved the
+   * computer up to this size (`CloudAutoSizeStep.to`: a tier, or a size's own
+   * id). `detail` says it in words; an older brain sends only those.
+   */
+  autoSize?: { why: "setup_memory"; to: string };
 };
 
 export type ChatLaunchPhase =
@@ -153,6 +160,8 @@ export type ChatLaunchCloudRefusal = {
 export type ChatLaunchCloudState = {
   /** The size picked at Send (a `CloudTierId`); Medium once ADE Cloud started a default Small there (`sizeNote`). */
   sizeId: string;
+  /** The computer's size by its own id when it has no tier (setup needed 16 GB); `sizeId` is then the tier nearest to it. */
+  shapeId?: string;
   /** How the size was chosen (`CloudLaunchSizeChoice`); absent is `picked`. */
   sizeChoice?: "default" | "picked";
   /** A DAEX Cloud Mac (`CloudServerLaunchRequest.os`); absent is Linux. */
@@ -298,6 +307,8 @@ export type ChatLaunchSnapshot = {
   };
   /** Chat model id the launch runs with (for display). */
   modelId: string | null;
+  /** Workstream Group assigned to this launch's chat, so its booting row renders in the right group immediately. */
+  workGroup?: SessionWorkGroup | null;
   /**
    * What the person picked at Send besides the model (effort, Fast,
    * permissions), so every client shows it while the chat is set up, after a
@@ -499,7 +510,7 @@ export type ChatLaunchCloudTarget = {
   sizeId: string;
   /**
    * How it was chosen (`CloudLaunchSizeChoice`): `default` when nobody picked
-   * one for this launch, so a Small may move to Medium when its setup needs
+   * one for this launch, so ADE may move it up when its setup needs
    * more memory. Absent is `picked`: the size stays.
    */
   sizeChoice?: "default" | "picked";

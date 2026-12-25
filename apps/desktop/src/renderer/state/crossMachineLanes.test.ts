@@ -3,14 +3,16 @@
 import { createElement, type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { LaneSummary, OpenProjectBinding, RecentProjectSummary, TerminalSessionSummary } from "../../shared/types";
 import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
-import { AppStoreProvider, createProjectAppStore, useAppStore } from "./appStore";
+import { buildRepositoryCopies, type RepositoryTab } from "../../shared/repositoryTab";
+import { withCtoFolder } from "../components/cto/ctoHomeMachine";
+import { AppStoreProvider, createProjectAppStore, useAppStore, type CrossMachineMachineLanes } from "./appStore";
 import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRouting";
-import { rowShowsConnected } from "./cloudRestingRows";
-import { refreshCloudSavedChats } from "./cloudSavedChatsSync";
+import { rowShowsConnected, sessionOwnerBindings } from "./cloudRestingRows";
+import { machineOnline, refreshCloudSavedChats, shouldHoldThreadCommentOnDevice } from "./cloudSavedChatsSync";
 import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import {
   buildCrossMachineLaneRows,
@@ -21,7 +23,12 @@ import {
   retainCrossMachineHydratedSession,
   selectOtherMachineBranchStates,
   startCrossMachineLaneSync,
+  unionSlotIdForBinding,
+  useCloudViewOnScreen,
+  useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
+  resolveThisMachineBindingForOrigin,
+  resolveThisMachineCtoBinding,
 } from "./crossMachineLanes";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { publishAccountStatus } from "../lib/account";
@@ -188,6 +195,51 @@ describe("selectOtherMachineBranchStates", () => {
     });
   });
 
+  // Two clones on one computer both have a `primary` lane.
+  it.each<[string, "a" | "b", string]>([
+    ["the tab's own clone", "a", "b"],
+    ["the other clone, from a chat pinned to it", "b", "a"],
+  ])("warns %s about the unpushed clone beside it, never about itself", (_label, pushing, other) => {
+    const binding = (name: string): OpenProjectBinding =>
+      ({ kind: "local", key: `local:/repo-${name}`, rootPath: `/repo-${name}`, displayName: name });
+    const primary = (ahead: number) => makeLane({
+      id: "primary",
+      branchRef: "main",
+      status: { dirty: false, ahead, behind: 0, remoteBehind: 0, rebaseInProgress: false },
+    });
+    const aheadOf = { a: 2, b: 3 };
+    useAppStore.setState({
+      projectBinding: binding("a"),
+      lanes: [primary(aheadOf.a)],
+      crossMachineLanesByMachineId: {
+        "this-mac#checkout:/repo-b": {
+          machineId: "this-mac#checkout:/repo-b", machineName: "This computer", targetId: null, projectId: null, online: true,
+          binding: binding("b"), lanes: [primary(aheadOf.b)], sessions: [], prs: [], lastSyncedAtMs: 1, lanesSyncedAtMs: 1, error: null,
+        },
+      },
+    });
+    const guard = binding(pushing);
+    const others = selectOtherMachineBranchStates(useAppStore.getState(), "primary", guard);
+    expect(others.map((entry) => entry.ahead)).toEqual([aheadOf[other as "a" | "b"]]);
+    expect(detectPushDivergence({
+      current: { machineId: unionSlotIdForBinding(guard), machineName: "This computer", branchRef: "main", headSha: null, ahead: aheadOf[pushing], behind: 0 },
+      others,
+    })).toMatchObject({ aheadBy: aheadOf[other as "a" | "b"] });
+  });
+});
+
+describe("sessionOwnerBindings", () => {
+  it("keeps the tab's own chat on the tab when a clone with a copied .ade lists the same id", () => {
+    const own: OpenProjectBinding = { kind: "local", key: "local:/repo-a", rootPath: "/repo-a", displayName: "a" };
+    const clone: OpenProjectBinding = { kind: "local", key: "local:/repo-b", rootPath: "/repo-b", displayName: "b" };
+    const slice: CrossMachineMachineLanes = {
+      machineId: "this-mac#checkout:/repo-b", machineName: "This computer", targetId: null, projectId: null, online: true, binding: clone,
+      lanes: [], sessions: [makeSession({ id: "copied" }), makeSession({ id: "clone-only" })], prs: [], lastSyncedAtMs: 1, lanesSyncedAtMs: 1, error: null,
+    };
+    const owners = sessionOwnerBindings([slice], { binding: own, sessionIds: new Set(["copied"]) });
+    expect(owners.get("copied")).toBe(own);
+    expect(owners.get("clone-only")).toBe(clone);
+  });
 });
 
 /** One pinned machine read, as the union issues it: which list, with what arguments. */
@@ -205,6 +257,100 @@ function pinnedMachineReads(read: (request: MachineReadRequest, binding: unknown
     prs: { listAll: vi.fn((binding: unknown) => read({ domain: "pr", action: "listAll" }, binding)) },
   };
 }
+
+describe("this computer's other checkouts of the tab's repository", () => {
+  it("never answers with a Git worktree for the repository, also one marked main", () => {
+    const origin = "git@github.com:acme/repo-a.git";
+    const folder = (rootPath: string, extra: Partial<RecentProjectSummary> = {}): RecentProjectSummary =>
+      ({ rootPath, displayName: "Repo A", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: origin, ...extra });
+    const worktree = folder("/work/wt", { isMain: true, worktreeOf: { rootPath: "/work/repo-a", displayName: "repo-a" } });
+    const clone = folder("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree, clone], origin)?.rootPath).toBe("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree], origin, new Set([worktree.rootPath]))).toBeNull();
+    // The CTO alone can live in one: another folder here would be a second, empty CTO.
+    const ctoAt = (...folders: RecentProjectSummary[]) => resolveThisMachineCtoBinding(folders, ["https://github.com/acme/old-name", origin])?.rootPath ?? null;
+    const main = { ...clone, isMain: true };
+    const holder = { ...worktree, isMain: false, holdsCto: true };
+    expect(ctoAt(main, holder)).toBe("/work/wt");
+    expect(ctoAt(holder)).toBe("/work/wt");
+    expect(ctoAt(worktree, folder("/work/second"), main)).toBe("/work/repo-a");
+    expect(ctoAt(worktree)).toBeNull();
+    expect(ctoAt(main, { ...holder, exists: false })).toBe("/work/repo-a");
+    expect(ctoAt({ ...holder, gitOriginUrl: "git@github.com:acme/other.git" }, folder("/work/no-origin", { gitOriginUrl: null }))).toBeNull();
+  });
+
+  // The machine list says a computer with only a worktree has no copy, but every CTO call needs the CTO's folder there.
+  it.each([
+    ["reaches the CTO in a Git worktree that is the computer's only folder", true, { hasRepo: true, routable: true, rootPath: "/box/wt" }],
+    ["never takes a worktree the CTO does not live in", false, { hasRepo: false, routable: false, rootPath: null }],
+  ])("%s", (_label, holdsCto, expected) => {
+    const tab: RepositoryTab = { kind: "account", id: "ap_1", displayName: "repo-a", iconDataUrl: null, host: "github.com", repoKeys: ["repo:github.com/acme/repo-a"] };
+    const folders = buildRepositoryCopies(tab, {
+      accountCopies: null,
+      connections: [{
+        state: "connected",
+        target: { id: "box", name: "Box", hostname: "box" },
+        projects: [{ projectId: "wt", rootPath: "/box/wt", displayName: "repo-a", gitOriginUrl: "git@github.com:acme/repo-a.git", exists: true, holdsCto, worktreeOf: { rootPath: "/gone/repo-a", displayName: "repo-a" } }],
+      }],
+      thisMachine: null,
+    } as unknown as Parameters<typeof buildRepositoryCopies>[1], { withCtoWorktree: true });
+    const box = { machineId: "box", machineName: "Box", online: true, pin: null, hasRepo: false, routable: false } as unknown as Parameters<typeof withCtoFolder>[0];
+    const { hasRepo, routable, pin } = withCtoFolder(box, folders);
+    expect({ hasRepo, routable, rootPath: pin?.rootPath ?? null }).toEqual(expected);
+  });
+
+  it("lists the chats of a clone only the brain registers, read from that clone, once the brain connects", async () => {
+    const origin = "git@github.com:acme/repo-a.git";
+    const folder = (rootPath: string, extra: Record<string, unknown> = {}) => ({
+      rootPath, displayName: "Repo A", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: origin, ...extra,
+    });
+    const status: { emit: ((next: unknown) => void) | null } = { emit: null };
+    let brainAnswers = false;
+    const readFrom = new Set<string>();
+    window.ade = {
+      ...pinnedMachineReads(async (request, binding) => {
+        const key = (binding as OpenProjectBinding).key;
+        readFrom.add(key);
+        if (request.domain === "lane") return [makeLane()];
+        return request.domain === "session" ? [makeSession({ id: `chat of ${key}` })] : [];
+      }),
+      app: { onRuntimeStatusChanged: (listener: (next: unknown) => void) => { status.emit = listener; return () => undefined; } },
+      project: {
+        listRecent: async () => [folder("C:\\Work\\repo-a")],
+        // The brain spells the tab's own folder in its own way, and registers a lane's worktree too.
+        listThisComputer: async () => (brainAnswers
+          ? [
+            folder("c:/work/repo-a"),
+            folder("D:\\sandbox\\repo-a"),
+            folder("D:\\lanes\\one", { worktreeOf: { rootPath: "C:\\Work\\repo-a", displayName: "Repo A" } }),
+          ]
+          : null),
+      },
+      remoteRuntime: {
+        getConnectionSnapshot: async () => ({ connections: [], connectedCount: 0, updatedAt: 1 }),
+        onConnectionSnapshotChanged: () => () => undefined,
+      },
+    } as unknown as typeof window.ade;
+    useAppStore.setState({
+      project: { rootPath: "C:\\Work\\repo-a", displayName: "Repo A", baseRef: "main" } as never,
+      projectBinding: { kind: "local", key: "local:C:\\Work\\repo-a", rootPath: "C:\\Work\\repo-a", displayName: "Repo A" },
+    });
+
+    const surface = renderHook(() => useCrossMachineLaneSync(true));
+    await act(async () => {});
+    expect(readFrom).toEqual(new Set());
+
+    brainAnswers = true;
+    await act(async () => { status.emit?.({ connectionState: "connected", pid: 1 }); });
+    await vi.waitFor(() => {
+      const chats = Object.values(useAppStore.getState().crossMachineLanesByMachineId).flatMap((slice) => slice.sessions.map((session) => session.id));
+      expect(chats).toEqual(["chat of local:D:\\sandbox\\repo-a"]);
+    });
+    expect(readFrom).toEqual(new Set(["local:D:\\sandbox\\repo-a"]));
+    surface.unmount();
+    useAppStore.setState({ project: null });
+  });
+});
 
 describe("cross-machine refresh scheduling", () => {
 
@@ -378,6 +524,134 @@ describe("believing a drop before a machine dims", () => {
     stop();
   });
 
+});
+
+describe("the open tab's own ADE Cloud computer falls asleep", () => {
+  // It has no slice while awake, so no row dims. Its saved chats must still take
+  // over: the chat pane and a send read the computer as asleep only from them.
+  it.each([
+    { name: "while its relay stays connected", dropped: null, TARGET: "target-relay", startsAt: "2027-01-01T10:00:00Z" },
+    { name: "and its connection drops", dropped: "connecting", TARGET: "target-drops", startsAt: "2027-01-01T12:00:00Z" },
+    { name: "and the window hides before the read", dropped: "connecting", hides: true, TARGET: "target-hides", startsAt: "2027-01-01T14:00:00Z" },
+    { name: "and the account never calls it asleep", dropped: "disconnected", unlisted: true, TARGET: "target-unlisted", startsAt: "2027-01-01T16:00:00Z" },
+    { name: "and it is deleted before its connection drops", dropped: "disconnected", gone: "deleted", TARGET: "target-deleted", startsAt: "2027-01-01T18:00:00Z" },
+    { name: "and it is not paired here any more", dropped: null, gone: "removed", TARGET: "target-removed", startsAt: "2027-01-01T20:00:00Z" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, gone, TARGET, startsAt }) => {
+    vi.useFakeTimers({ now: new Date(startsAt) });
+    const connection = (state: string, connectedAt: string) => ({
+      connections: [{
+        state,
+        connectedAt,
+        target: { id: TARGET, name: "Cloud", hostname: null, pairedMachine: { machineKey: "key-cloud" } },
+        projects: [{ projectId: "proj", rootPath: "/repo", displayName: "repo", gitOriginUrl: "git@github.com:acme/repo.git" }],
+      }],
+      connectedCount: 1,
+    });
+    let boxState = "running";
+    let emit!: (next: unknown) => void;
+    const pin = { kind: "remote", key: `${TARGET}:proj`, targetId: TARGET, runtimeName: "Cloud", transport: "paired", projectId: "proj", rootPath: "/repo", displayName: "repo" } as OpenProjectBinding;
+    // A comment wakes a computer, so it must stay here before the saved chats arrive.
+    let commentHeldAtRead: boolean | null = null;
+    window.ade = {
+      cloudAccess: { read: async () => ({ enabled: true, state: "on" }), onChanged: () => () => undefined },
+      cloud: {
+        onStatusChanged: () => () => undefined,
+        listMachines: async () => ({ state: "ok", machines: boxState === "deleted" ? [] : [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
+        savedChats: {
+          list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), {
+            nextCursor: null,
+            chats: [{
+              machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
+              laneId: "lane-1", laneName: "Lane One", status: "active", toolType: "claude-chat", provider: null, model: null,
+              projectKey: "github.com/acme/repo", projectId: "proj", projectRoot: "/repo", lastActivityAt: null, computer: { state: boxState === "deleted" ? "deleted" : "exists" },
+            }],
+          }),
+        },
+      },
+      remoteRuntime: {
+        callAction: vi.fn(async () => ({ result: {} })),
+        getConnectionSnapshot: async () => connection("connected", "first"),
+        onConnectionSnapshotChanged: (listener: typeof emit) => {
+          emit = listener;
+          return () => undefined;
+        },
+      },
+    } as unknown as typeof window.ade;
+    useAppStore.setState({ projectBinding: pin });
+    const stop = startCrossMachineLaneSync({
+      scopeKey: `remote:${TARGET}:proj`,
+      repoDisplayName: "repo",
+      repoOriginUrl: "git@github.com:acme/repo.git",
+      boundTargetId: TARGET,
+      boundProjectId: "proj",
+    });
+    // One that is not paired here any more has no connection to show them under.
+    const savedCopies = (removed = gone === "removed") => useAppStore.getState().crossMachineLanesByMachineId[removed ? "cloud-saved:key-cloud" : TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(machineOnline(TARGET)).toBe(true);
+    expect(savedCopies()).toBeUndefined();
+    // The open chat counts as a cloud view once the first read named its computer.
+    const view = renderHook(() => useCloudViewOnScreen(true));
+
+    // The saved chats were just read, so only a forced read comes within 30 seconds.
+    await vi.advanceTimersByTimeAsync(50_000);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(savedCopies()).toBeUndefined();
+
+    if (gone) {
+      // The last read leaves the chats to the connection that still stands, and the next one is due in 30 seconds.
+      if (gone === "deleted") {
+        boxState = "deleted";
+        await vi.advanceTimersByTimeAsync(31_000);
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(savedCopies()).toBeUndefined();
+      }
+      emit(dropped ? connection(dropped, "first") : { connections: [], connectedCount: 0 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(machineOnline(TARGET)).toBe(false);
+      expect(savedCopies()).toEqual(["chat-1"]);
+      stop();
+      view.unmount();
+      return;
+    }
+
+    boxState = unlisted ? "deleting" : "asleep";
+    if (dropped) emit(connection(dropped, "first"));
+    if (hides) {
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(savedCopies()).toBeUndefined();
+      visibility.mockRestore();
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    // With no word of sleep, its rows wait out a short drop first.
+    if (unlisted) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(savedCopies()).toBeUndefined();
+    }
+    await vi.advanceTimersByTimeAsync(dropped ? (unlisted ? 12_000 : 2_000) : 12_000);
+    expect(machineOnline(TARGET)).toBe(false);
+    expect(savedCopies()).toEqual(["chat-1"]);
+    expect(commentHeldAtRead).toBe(!unlisted);
+    if (hides) {
+      // Removed while it sleeps: its chats stay listed, whenever the last read was.
+      emit({ connections: [], connectedCount: 0 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(savedCopies()).toBeUndefined();
+      expect(savedCopies(true)).toEqual(["chat-1"]);
+    }
+
+    boxState = "running";
+    emit(connection("connected", "second"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(machineOnline(TARGET)).toBe(true);
+    expect(savedCopies()).toBeUndefined();
+    expect(savedCopies(true)).toBeUndefined();
+    stop();
+    view.unmount();
+  });
 });
 
 describe("pinned lane resolution reads the store that owns the union", () => {

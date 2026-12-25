@@ -3944,6 +3944,7 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
       settled_at text,
       status_note text,
       work_group_json text,
+      lead_json text,
       activity_status_json text,
       activity_status_changed_at text,
       attention_requested_at text,
@@ -3987,6 +3988,7 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   );
   safeAddColumn(db, "alter table terminal_sessions add column status_note text");
   safeAddColumn(db, "alter table terminal_sessions add column work_group_json text");
+  safeAddColumn(db, "alter table terminal_sessions add column lead_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_changed_at text");
   safeAddColumn(db, "alter table terminal_sessions add column attention_requested_at text");

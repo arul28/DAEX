@@ -11,6 +11,9 @@ struct WorkSessionSettingsSheet: View {
   let laneName: String
   let summary: AgentChatSessionSummary
   let onSaved: @MainActor () async -> Void
+  /// Resolved in `init` so `body` stays free of SQLite and roster lookups on keystrokes.
+  let initialToolType: String?
+  let canBeLead: Bool
 
   @State var titleText: String
   @State var models: [AgentChatModelInfo] = []
@@ -18,6 +21,11 @@ struct WorkSessionSettingsSheet: View {
   @State var selectedReasoningEffort: String
   @State var selectedRuntimeMode: String
   @State var selectedCodexFastMode: Bool
+  /// The Lead as last read here, for a sheet whose computer has no row for it.
+  @State var knownLead: SessionLeadConfig?
+  @State var customizeLeadTarget: TerminalSessionSummary?
+  @State var leadBusy = false
+  @State var leadError: String?
   @State var busy = false
   @State var errorMessage: String?
 
@@ -36,6 +44,11 @@ struct WorkSessionSettingsSheet: View {
     _selectedReasoningEffort = State(initialValue: summary.reasoningEffort ?? "")
     _selectedRuntimeMode = State(initialValue: workInitialRuntimeMode(summary))
     _selectedCodexFastMode = State(initialValue: summary.effectiveFastMode)
+    _knownLead = State(initialValue: SyncService.shared?.currentLead(sessionId: sessionId))
+    let resolvedToolType = SyncService.shared?.localSession(id: sessionId)?.toolType
+      ?? SyncService.shared?.remoteMachineRosterChat(sessionId: sessionId)?.toolType
+    self.initialToolType = resolvedToolType
+    self.canBeLead = workCanBeLead(toolType: summary.provider) && workCanBeLead(toolType: resolvedToolType)
   }
 
   var selectedModel: AgentChatModelInfo? {
@@ -260,6 +273,11 @@ struct WorkSessionSettingsSheet: View {
                 }
               }
             }
+          }
+
+          if canBeLead,
+             syncService.supportsLeadActions(sessionId: sessionId, knownToolType: initialToolType ?? summary.provider) {
+            leadCard
           }
 
           if let errorMessage, !models.isEmpty {

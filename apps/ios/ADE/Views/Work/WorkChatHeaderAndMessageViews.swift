@@ -52,6 +52,8 @@ struct WorkChatHeaderMenuModel: Equatable {
   /// The Side chat item's status ("Ask a quick question", "Answering",
   /// "3 turns behind"), or nil when this chat cannot have a side chat.
   var sideChatStatus: String? = nil
+  /// The chat is a Lead: its items say so.
+  var isLead: Bool = false
   /// The chat's computer takes voice calls, and calls are on for this account.
   var offersCall: Bool = false
 }
@@ -146,6 +148,7 @@ struct WorkChatActionsMenuItems: View {
   var onTogglePinned: () -> Void
   var onRestartAgent: (() -> Void)?
   @Environment(\.workSessionActionsMenu) private var provider
+  @Environment(\.workChatMakeScout) private var makeScout
   /// The chat's lane when the phone can share it (set by the open chat).
   @Environment(\.laneShareMenuTarget) private var shareTarget
 
@@ -198,6 +201,10 @@ struct WorkChatActionsMenuItems: View {
     let delete = onDelete
     row.onRename = { _ in rename() }
     row.onDelete = { _ in delete() }
+    // The Lead's chat is gone once it is a scout: this chat asks, so it can leave.
+    if row.leadMenu?.onSaveAsScout != nil, let makeScout {
+      row.leadMenu?.onSaveAsScout = { _ in makeScout() }
+    }
     return row
   }
 }
@@ -452,7 +459,7 @@ struct WorkChatRailButtons: View {
 /// the phone header's ⋯ menu and the Duo rail's overflow menu so the two can
 /// never offer different actions.
 extension EnvironmentValues {
-  /// "Make this a scout" for the open plain chat (its destination sets it);
+  /// "Make this a scout" for the open plain chat or Lead (its destination sets it);
   /// nil for every other chat.
   @Entry var workChatMakeScout: (() -> Void)? = nil
 }
@@ -478,7 +485,11 @@ struct WorkChatSessionMenuItems: View {
 
     if let makeScout {
       Button(action: makeScout) {
-        Label { Text("Make this a \(Brand.botNoun)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+        if model.isLead {
+          WorkSaveAsScoutLabel()
+        } else {
+          Label { Text("Make this a \(Brand.botNoun)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+        }
       }
     }
 
@@ -531,7 +542,7 @@ struct WorkChatSessionMenuItems: View {
 
   private var deleteButton: some View {
     Button(role: .destructive, action: onDelete) {
-      Label("Delete chat", systemImage: "trash")
+      Label(model.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
     }
   }
 }
@@ -676,7 +687,9 @@ struct WorkChatMessageBubble: View, Equatable {
   @Environment(\.workMessageTextSelection) private var textSelection
 
   var body: some View {
-    if message.role == "assistant" {
+    if message.leadInternal && !message.leadUserUpdate {
+      WorkLeadInternalActivityRow(text: message.markdown, role: message.role)
+    } else if message.role == "assistant" {
       assistantRow
     } else if let provenance = message.provenance, provenance.source != .cto {
       // Another scout, chat, agent or terminal sent it: one row naming them,
@@ -3585,5 +3598,76 @@ struct WorkAdeMessageRow: View {
     )
     .frame(maxWidth: .infinity, alignment: .trailing)
     .adeInspectable("Work.Chat.AdeMessageRow", metadata: ["reason": reason])
+  }
+}
+
+/// What a Lead's footer says, or nil when nothing works. The Lead's own step
+/// wins; between its turns the line is about the threads it waits for.
+/// Mirrors desktop `LeadWorkingFooter.tsx`.
+func workLeadStatusLine(isLeadRunning: Bool, activity: String?, crewNames: [String]) -> String? {
+  let namedCrew = crewNames
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .filter { !$0.isEmpty }
+  let crewCount = crewNames.count
+  if isLeadRunning {
+    let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !activity.isEmpty {
+      return crewCount > 0
+        ? "\(activity) · \(crewCount) \(crewCount == 1 ? "thread" : "threads")"
+        : activity
+    }
+    if crewCount == 0 { return "Working" }
+  }
+  switch crewCount {
+  case 0: return nil
+  case 1:
+    if let only = namedCrew.first {
+      return "\(only) is working"
+    }
+    return "1 thread working"
+  default:
+    let summary = "\(crewCount) threads working"
+    guard !namedCrew.isEmpty else { return summary }
+    let preview = namedCrew.prefix(2).joined(separator: ", ")
+    let more = namedCrew.count > 2 ? " +\(namedCrew.count - 2) more" : ""
+    return "\(summary) · \(preview)\(more)"
+  }
+}
+
+/// A Lead's live status, directly above the composer: its working face
+/// and one line. Tapping it opens the steps, or Chat Info between turns.
+struct WorkLeadWorkingFooter: View {
+  let lead: SessionLeadConfig
+  let seed: String
+  let status: String
+  var onOpen: (() -> Void)? = nil
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    Button {
+      onOpen?()
+    } label: {
+      HStack(spacing: 8) {
+        LeadAvatarView(lead: lead, seed: seed, appearance: .working, size: 30)
+        Text(status)
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .truncationMode(.tail)
+          .contentTransition(.opacity)
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: status)
+      }
+      .padding(.leading, 4)
+      .padding(.trailing, 14)
+      .padding(.vertical, 3)
+      .workChatGlass(in: Capsule(style: .continuous))
+      .contentShape(Capsule(style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .allowsHitTesting(onOpen != nil)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityLabel(status)
+    .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

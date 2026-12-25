@@ -593,14 +593,17 @@ effort.
   choices → sent as is. An accepted model is recorded with
   `AcpSession.noteCurrentModel`.
 - **A model the agent does not have** never runs on the agent's own model.
-  `createSession` refuses a bare name that neither the registry nor a fresh
-  read of the provider's list has. A full id, or a name when the list cannot be
-  read, is taken as written, and the session decides: a model it does not offer
+  `createSession` refuses a model, bare name or full id, that a fresh read of the
+  provider's list does not have. The check is for the provider that gets the
+  chat, also when the caller named another one or none. An import of a session
+  from such a model goes on with the provider's default, and the chat says so.
+  When the list cannot be read, the name is taken as written, and the session
+  decides: a model it does not offer
   (`agent_chat.acp_model_not_offered`) or refuses with invalid params is kept in
   `AcpRuntimeState.refusedModel`, and the next turn fails before it is sent, with
   the ids the agent offers (`acpModelRefusal`). Not refused: `default`, a chat
-  that a preset or saved key launches (its model is in the agent's own config),
-  and Devin
+  that a preset or saved key launches (its model is in the agent's own config,
+  so a name such as `openai/gpt-5.5` never moves it to another provider), and Devin
   (`modelChoicesIncomplete`: its list names families, `--model` takes variants).
   Other failures log `agent_chat.acp_set_model_failed` and the turn runs.
 - **Effort** (`reasoningEffortOption`): Qwen and Grok use `reasoning_effort`,

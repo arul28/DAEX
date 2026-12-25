@@ -31,8 +31,9 @@ export function idleEntryName(entry: CloudIdleCleanupEntry): string {
   return entry.laneName ?? entry.name ?? "A computer without a lane";
 }
 
-/** "pricing-page's computer": the idle cleanup deletes the computer; the lane stays. */
+/** "pricing-page's computer", or a scout's: the idle cleanup deletes the computer; the lane, or the scout, stays. */
 function idleSubject(entry: CloudIdleCleanupEntry): string {
+  if (entry.scout) return `${entry.scout.name ?? `Your ${BRAND.BOT_NOUN}`}'s computer`;
   return entry.laneName ? `${entry.laneName}'s computer` : idleEntryName(entry);
 }
 
@@ -98,6 +99,7 @@ export function CloudIdleCleanupNotices({ account, now, onChanged }: { account: 
             entry={entry}
             now={now}
             why={idleWhy(entry)}
+            scout={entry.scout != null}
             keep={{ busy: busy === entry.instanceId, disabled: busy != null, onClick: () => void keep(entry) }}
             // One computer: its list is open. Several: each opens its own.
             factsOpen={entries.length === 1}

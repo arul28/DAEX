@@ -76,6 +76,10 @@ public enum WindowLayerPolicy {
     /// `kCGModalPanelWindowLevel`: an app-modal alert or panel.
     public static let modalPanel = 8
 
+    /// More than the height of the menu bar, beside a camera too: an entry of an
+    /// app from the menu band up that is no higher is its icon there.
+    public static let menuBarMaxHeight: CGFloat = 44
+
     /// Whether an entry at `layer` may be listed.
     ///
     /// A panel layer (1 up to the menu band) is kept only for an app a lane

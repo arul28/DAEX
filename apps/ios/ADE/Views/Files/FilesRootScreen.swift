@@ -757,6 +757,7 @@ struct FilesRootContent: View, Equatable {
         workspaces: workspaces,
         lanes: lanes,
         selectedWorkspaceId: selectedWorkspaceBinding,
+        focusedMachineKey: syncService.focusedMachineKey,
         offlineMachineKeys: Set(inputs.offlineMachineKeys),
         cloudLanesAtRest: { cloudLanesAtRest() }
       )

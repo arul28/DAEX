@@ -1139,9 +1139,11 @@ describe("ADE Cloud account", () => {
       // Never cancelled: another account's on the same customer; one that names nobody goes to the owner by email.
       harness.net.subscriptions.set("sub_other_account", { ...activeSubscription, metadata: { ade_user_id: OTHER } });
       harness.net.subscriptions.set("sub_unnamed", { ...activeSubscription, metadata: {}, items: { data: [{ price: { id: "price_other" } }] } });
-      const response = await deleteAccountOverClerk();
-
-      expect(response.status).toBe(200);
+      // What stays for the owner names accounts in its text: its own alert and events, and another account's.
+      const alert = () => harness.insert("cloud_owner_alerts", { alert_key: `rate_limited:creates:${OWNER}:1`, kind: "rate_limited", user_id: OWNER, created_at: NOW });
+      for (const user of [OWNER, OTHER]) harness.insert("cloud_abuse_events", { user_id: user, kind: "card_reused", detail_json: JSON.stringify({ holder: OWNER }), created_at: NOW });
+      alert();
+      expect((await deleteAccountOverClerk()).status).toBe(200);
       expect(providerCalls(harness, /DELETE .*\/subscriptions\//).map((call) => call.url.split("/").pop()).sort()).toEqual(["sub_1", "sub_old_price", "sub_unseen"]);
       const unnamed = harness.net.calls.filter((call) => call.url.includes("resend") && call.body?.subject === "DAEX Cloud deleted account's customer holds an unknown subscription");
       expect(unnamed.map((call) => String(call.body?.text).includes("sub_unnamed"))).toEqual([true]);
@@ -1154,9 +1156,10 @@ describe("ADE Cloud account", () => {
       // still running must find it). The usage and cost stay, under the hash, unnamed.
       const tables = harness.rows("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'") as Array<{ name: string }>;
       // The list of deletions to run again keeps the ID too, for a day (`accountErasure.ts`).
-      expect(tables.filter(({ name }) => harness.rows(`select * from "${name}"`).some((row) => Object.values(row).includes(OWNER))).map(({ name }) => name).sort())
+      expect(tables.filter(({ name }) => harness.rows(`select * from "${name}"`).some((row) => JSON.stringify(row).includes(OWNER))).map(({ name }) => name).sort())
         .toEqual(["account_erasures", "cloud_accounts"]);
       const hashed = expect.stringMatching(/^deleted:[0-9a-f]{64}$/);
+      expect(harness.rows("select user_id from cloud_abuse_events where kind = 'card_reused' order by id")).toEqual([{ user_id: hashed }, { user_id: OTHER }]);
       expect(harness.rows("select user_id, name, machine_key from cloud_computers")).toEqual([{ user_id: hashed, name: null, machine_key: null }]);
       expect(harness.rows("select user_id, metered_ms from cloud_computer_days")).toEqual([{ user_id: hashed, metered_ms: HOUR }]);
       expect(harness.rows("select user_id, peak_gb from cloud_disk_days")).toEqual([{ user_id: hashed, peak_gb: 20 }]);
@@ -1164,6 +1167,10 @@ describe("ADE Cloud account", () => {
       expect(harness.relayCalls).toEqual([
         { method: "DELETE", url: `https://relay.test/directory/accounts/${OWNER}`, directoryAuth: "directory-secret" },
       ]);
+      // The same alert written again after the deletion doesn't fail its next run, or stay by the account's ID.
+      alert();
+      expect((await deleteAccountOverClerk()).status).toBe(200);
+      expect(harness.rows("select user_id from cloud_owner_alerts where kind = 'rate_limited'")).toEqual([{ user_id: hashed }]);
     }],
     ["a Stripe that fails or no longer has the customer never keeps a deleted account's data or computers", async () => {
       harness.exec("update cloud_accounts set plan = 'paid', stripe_customer_id = 'cus_gone', stripe_subscription_id = 'sub_1', stripe_status = 'active' where user_id = ?", OWNER);
@@ -5322,8 +5329,8 @@ describe("ADE Cloud server launcher", () => {
       let refusing = true;
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
-        // The provider bills the day's awake minutes: the wait up to the stop at the cancel.
-        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 13, total_micros: 100_000 }] : [] }), { status: 200 });
+        // The provider bills the day's awake minutes: the wait up to the stop at the cancel, and three more its free time doesn't hold.
+        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 16, total_micros: 100_000 }] : [] }), { status: 200 });
         const method = init?.method ?? (input instanceof Request ? input.method : "GET");
         if (refusing && new RegExp(`/instances/${MADE}$`).test(url) && method === "DELETE") return new Response(JSON.stringify({ error: { code: "upstream" } }), { status: 500 });
         return network(input, init);
@@ -5332,7 +5339,7 @@ describe("ADE Cloud server launcher", () => {
       await harness.tick();
       expect(harness.row("select value from cloud_settings where key = 'last_daily_day'").value).toBe("2026-11-10");
       expect(harness.row("select provider_minutes, corrected_milli, reconciled_at from cloud_computer_days where instance_id = ? and day = '2026-11-09'", MADE))
-        .toEqual({ provider_minutes: 13, corrected_milli: 0, reconciled_at: clock });
+        .toEqual({ provider_minutes: 16, corrected_milli: 0, reconciled_at: clock });
       expect(usedMilli(harness)).toBe(0);
       refusing = false;
       clock += MIN;
@@ -14811,7 +14818,7 @@ describe("Pricing v3's ad price", () => {
 
     // The same network where only another account's computer is: it counts, and the owner is told.
     harness.exec("update cloud_computers set join_asn = null where instance_id = ?", INSTANCE);
-    seedComputer(harness, { instance_id: "cloud-else", user_id: OTHER, net_asn: CLOUD_NET });
+    seedComputer(harness, { instance_id: "cloud-else", user_id: OTHER, join_asn: CLOUD_NET });
     expect(await sent({ messageId: "m-3" }, from(CLOUD_NET))).toEqual({ counted: true });
     expect(priced()).toEqual({ rate: 0, adFull: 500 });
     expect(alerts("ad_cloud_network")).toBe(1);

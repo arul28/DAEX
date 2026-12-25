@@ -8,7 +8,7 @@ import { stripElectronErrorWrapper } from "../../shared/codedError";
 import { remoteProjectBindingKey } from "../../shared/projectIdentity";
 import { useRemoteConnectionSnapshot } from "../state/projectMachines";
 import { isAdeAvailable } from "./adeAvailability";
-import { normalizePathForComparison } from "./pathUtils";
+import { normalizePathForComparison, sameBindingKey } from "./pathUtils";
 import { useAppStore } from "../state/appStore";
 import { useActiveRepositoryCopies } from "../state/repositoryScope";
 import { PRODUCT_NAME_PATTERN } from "../../shared/brandNames";
@@ -106,7 +106,7 @@ function useLocalWorkPins(active: boolean): LocalWorkPins {
     const pins: OpenProjectBinding[] = binding?.kind === "local" ? [binding] : [];
     for (const copy of copies) {
       if (!copy.isThisMachine || copy.address?.kind !== "local") continue;
-      if (!pins.some((pin) => pin.key === copy.address!.key)) pins.push(copy.address);
+      if (!pins.some((pin) => sameBindingKey(pin.key, copy.address!.key))) pins.push(copy.address);
     }
     return pins;
     // Keyed on the pins' keys: a rebuilt list of the same pins is the same list.

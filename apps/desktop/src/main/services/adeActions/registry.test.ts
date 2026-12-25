@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import type { LaneSummary } from "../../../shared/types";
 import {
   ADE_ACTION_ALLOWLIST,
+  buildCloudChatApprovals,
   createAutomationAdeActionLookup,
   getAdeActionInputContract,
   getAdeActionDomainServices,
@@ -13,6 +14,7 @@ import {
   isAllowedAdeAction,
   listAllowedAdeActionNames,
   scopeAccountStatusForRole,
+  setCloudCardChatLocator,
 } from "./registry";
 import { runGit } from "../git/git";
 import { createAccountSettingsStore } from "../../../../../ade-cli/src/services/account/accountSettingsStore";
@@ -1098,5 +1100,100 @@ describe("getTurnFileDiffFromGit", () => {
     });
 
     expect(diff.modified.exists).toBe(false);
+  });
+});
+
+describe("buildCloudChatApprovals Workstream Group planning", () => {
+  const dirs: string[] = [];
+
+  const makeGitDir = async (originUrl: string | null): Promise<string> => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-wg-"));
+    dirs.push(cwd);
+    if (originUrl) {
+      await runGit(["init", "--initial-branch=main"], { cwd, timeoutMs: 20_000 });
+      await runGit(["remote", "add", "origin", originUrl], { cwd, timeoutMs: 20_000 });
+    }
+    return cwd;
+  };
+
+  afterAll(() => {
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches same-repo callers, rejects different-repo and non-git personal roots, and skips unknown chats", async () => {
+    const repoA = await makeGitDir("git@github.com:acme/widgets.git");
+    const repoB = await makeGitDir("https://github.com/acme/other.git");
+    const nonGitRoot = await makeGitDir(null);
+    const group = { id: "grp_widgets", name: "Widgets", icon: "layers" as const };
+    const rows = new Map<string, { id: string; workGroup?: typeof group | null }>([
+      ["chat_same", { id: "chat_same", workGroup: null }],
+    ]);
+    const setCalls: Array<{ id: string; group: unknown }> = [];
+    const makeApprovals = (holderRoot: string, runtimeRoot: string) =>
+      buildCloudChatApprovals({
+        logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+        projectRoot: runtimeRoot,
+        projectId: runtimeRoot === holderRoot ? "proj_same" : "proj_other",
+        agentChatService: {
+          requestChatInput: async () => ({ decision: "accept", answers: {} }),
+          permissionLevelOf: (id: string) => (id === "chat_same" ? "full-auto" : null),
+          planWorkGroupForRemoteChild: (id: string) => (rows.has(id) ? { group, createdForParent: true } : null),
+        },
+        sessionService: {
+          get: (id: string) => rows.get(id) ?? null,
+          setWorkGroup: (id: string, next: typeof group | null) => {
+            setCalls.push({ id, group: next });
+            const row = rows.get(id);
+            if (row) row.workGroup = next;
+          },
+          isManuallyUngrouped: () => false,
+        },
+      } as never)!;
+
+    // Same repo (SSH origin on disk vs HTTPS origin on launch) plans the group.
+    const sameRepo = makeApprovals(repoA, repoA);
+    expect(await sameRepo.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
+      .toEqual({ group, createdForParent: true });
+
+    // Different repo is refused.
+    const diffRepo = makeApprovals(repoB, repoB);
+    expect(await diffRepo.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
+      .toBeNull();
+
+    // A runtime with no repository of its own (personal chats, a plain folder) is refused too, also for its own chat.
+    const nonGitRuntime = makeApprovals(nonGitRoot, nonGitRoot);
+    expect(await nonGitRuntime.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
+      .toBeNull();
+
+    // Non-git folder (e.g. personal chat state root located across scopes) is refused when launching a repo.
+    const clearLocator = setCloudCardChatLocator(async (id) => (id === "chat_personal"
+      ? {
+          chat: {
+            requestChatInput: async () => ({ decision: "accept", answers: {} }),
+            permissionLevelOf: () => "full-auto",
+            planWorkGroupForRemoteChild: () => ({ group, createdForParent: true }),
+          } as never,
+          sessions: { get: () => ({ workGroup: null }), setWorkGroup: () => {} },
+          projectRoot: nonGitRoot,
+          projectId: "proj_personal",
+        }
+      : null));
+    try {
+      expect(await sameRepo.planWorkGroup!("chat_personal", { originUrl: "https://github.com/acme/widgets.git" }))
+        .toBeNull();
+      expect(await sameRepo.planWorkGroup!("chat_unknown", { originUrl: "https://github.com/acme/widgets.git" }))
+        .toBeNull();
+    } finally {
+      clearLocator();
+    }
+    // Unknown chat never writes via setParentWorkGroup; real chat writes once and respects existing group.
+    await sameRepo.setParentWorkGroup!("chat_missing", group);
+    expect(setCalls).toEqual([]);
+    await sameRepo.setParentWorkGroup!("chat_same", group);
+    expect(setCalls).toEqual([{ id: "chat_same", group }]);
+    await sameRepo.setParentWorkGroup!("chat_same", { id: "grp_other", name: "Other" });
+    expect(setCalls).toHaveLength(1);
   });
 });

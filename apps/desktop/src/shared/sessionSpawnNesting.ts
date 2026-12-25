@@ -8,9 +8,11 @@ import {
   scheduledWakeState,
   sessionStatusPresentation,
   sessionStatusShoutsLabel,
+  sessionTurnStallMs,
   type SessionStatusTone,
 } from "./sessionStatusPresentation";
-import { isHiddenFromWork, type TerminalSessionSummary } from "./types/sessions";
+import { isHiddenFromWork, isTrackedAgentCliToolType, type TerminalSessionSummary } from "./types/sessions";
+import { isLeadSession } from "./lead";
 import { pluralCount } from "./formatting";
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
 
@@ -60,9 +62,12 @@ export type SpawnNestingSession = Pick<
   | "usageLimitResume"
   | "chatActivityMode"
   | "nextWakeAt"
+  | "currentTurnStartedAt"
+  | "turnOpenWorkCount"
   | "archivedAt"
   | "identityKey"
   | "sideChatParentSessionId"
+  | "lead"
 >;
 
 export type SpawnNestingIndex<T extends SpawnNestingSession = SpawnNestingSession> = {
@@ -73,6 +78,7 @@ export type SpawnNestingIndex<T extends SpawnNestingSession = SpawnNestingSessio
 
 export type WorkNesting<T extends SpawnNestingSession = SpawnNestingSession> = {
   subagentsByParentId: Map<string, T[]>;
+  attachedShellsByParentId: Map<string, T[]>;
   nestedChildIds: Set<string>;
   nestedChildToRootParentId: Map<string, string>;
   excludedTopLevelIds: Set<string>;
@@ -116,6 +122,11 @@ export function isChatToolType(toolType: string | null | undefined): boolean {
 /** A chat with an agent behind it: every chat row but a read-only T3 Code copy. */
 export function isLiveChatToolType(toolType: string | null | undefined): boolean {
   return isChatToolType(toolType) && toolType !== "t3-chat";
+}
+
+/** Agent chats and tracked agent CLIs; plain shells are not agents. */
+export function isWorkAgentSession(session: Pick<TerminalSessionSummary, "toolType">): boolean {
+  return isChatToolType(session.toolType) || isTrackedAgentCliToolType(session.toolType);
 }
 
 /** What a session is, in the words lane surfaces use: an agent chat, an agent CLI in a terminal, or a shell. */
@@ -199,19 +210,37 @@ function sortNestedChildren<T extends SpawnNestingSession>(children: T[]): T[] {
   return children.sort(compareNestedChildren);
 }
 
-function immediateSubagentParentId(
-  session: SpawnNestingSession,
-  byId: ReadonlyMap<string, SpawnNestingSession>,
+function immediateSubagentParentId<T extends SpawnNestingSession>(
+  session: T,
+  localById: ReadonlyMap<string, T>,
+  parentSessions: ReadonlyMap<string, T> | undefined,
+  isLead: (session: T) => boolean,
 ): string | null {
   if (session.spawnKind !== "subagent") return null;
-  const parentId = session.orchestrationParentSessionId?.trim() ?? "";
+  const rawParentId = session.orchestrationParentSessionId?.trim() ?? "";
+  if (!rawParentId) return null;
+  const foreignCaller = parseForeignCallerSessionId(rawParentId);
+  const lookup = (id: string): T | undefined => localById.get(id) ?? parentSessions?.get(id);
+  // Unwrap `remote:<deviceId>:<chatId>` so a Lead on one machine can tuck its
+  // managed lanes even when they carry a cross-machine parent reference.
+  const rawParent = lookup(rawParentId);
+  const parentId = rawParent ? rawParentId : (foreignCaller?.chatSessionId ?? "");
   if (!parentId || parentId === session.id) return null;
-  const parent = byId.get(parentId);
+  const parent = rawParent ?? lookup(parentId);
   if (!parent) return null;
-  if (parent.laneId !== session.laneId) return null;
   // Only a chat lists its subagents (its actions pane). A child of a tracked
   // CLI or a shell stays a top-level row, or nothing would show it.
   if (!isChatToolType(parent.toolType)) return null;
+  // A DAEX Lead tucks its managed children across lanes and across machines
+  // into Chat Actions -> Managing.
+  if (isLead(parent)) return parent.id;
+  // Ordinary Work chats file only same-lane subagents on the same machine:
+  // reject cross-machine references, parents only present in an external
+  // cross-machine/cross-lane lookup (whose lane id could collide across
+  // machines), and different-lane parents.
+  if (foreignCaller !== null) return null;
+  if (!localById.has(parent.id)) return null;
+  if (parent.laneId !== session.laneId) return null;
   return parent.id;
 }
 
@@ -245,22 +274,42 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
     /**
      * Session ids that currently render as cards. A child whose (flattened)
      * parent is filtered out of this set stays top-level so it remains
-     * reachable. Defaults to every id in `sessions`.
+     * reachable. Defaults to every id in `sessions` (plus `parentSessions`).
      */
     visibleParentIds?: ReadonlySet<string>;
+    /**
+     * Additional sessions (e.g. across lanes or machines) that may resolve as a
+     * Lead parent for subagents in `sessions`. Ordinary non-Lead parents still
+     * require a same-lane match within `sessions` itself.
+     */
+    parentSessions?: ReadonlyMap<string, T>;
+    /**
+     * Optional override for checking whether a parent session is a Lead (for
+     * example, to honor optimistic promote/demote state). Defaults to
+     * `isLeadSession`.
+     */
+    isLead?: (session: T) => boolean;
   },
 ): SpawnNestingIndex<T> {
   if (sessions.length === 0) return emptySpawnNestingIndex<T>();
   const nowMs = options?.nowMs ?? Date.now();
-  const byId = new Map<string, T>();
-  for (const session of sessions) byId.set(session.id, session);
-  const visibleParentIds = options?.visibleParentIds ?? new Set(byId.keys());
+  const isLead = options?.isLead ?? isLeadSession;
+  const parentSessions = options?.parentSessions;
+  const localById = new Map<string, T>();
+  for (const session of sessions) localById.set(session.id, session);
+  const lookupParent = (id: string): T | undefined => localById.get(id) ?? parentSessions?.get(id);
+  const visibleParentIds = options?.visibleParentIds;
+  const isParentVisible = (id: string): boolean => (
+    visibleParentIds
+      ? visibleParentIds.has(id)
+      : (localById.has(id) || Boolean(parentSessions?.has(id)))
+  );
 
   const nestUnderImmediate = new Map<string, string>();
   for (const session of sessions) {
-    const parentId = immediateSubagentParentId(session, byId);
+    const parentId = immediateSubagentParentId(session, localById, parentSessions, isLead);
     if (!parentId) continue;
-    const parent = byId.get(parentId);
+    const parent = lookupParent(parentId);
     if (!parent) continue;
     if (isQuietParent(parent, nowMs) && isNotDone(session, nowMs)) continue;
     nestUnderImmediate.set(session.id, parentId);
@@ -292,8 +341,8 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   for (const sessionId of candidateIds) {
     const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate);
     if (!rootParentId) continue;
-    const rootParent = byId.get(rootParentId);
-    const child = byId.get(sessionId);
+    const rootParent = lookupParent(rootParentId);
+    const child = localById.get(sessionId);
     if (rootParent && child && isQuietParent(rootParent, nowMs) && isNotDone(child, nowMs)) {
       nestUnderImmediate.delete(sessionId);
     }
@@ -306,7 +355,7 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
   for (const session of sessions) {
     const rootParentId = flattenToRootParentId(session.id, nestUnderImmediate);
     if (!rootParentId) continue;
-    if (!visibleParentIds.has(rootParentId)) continue;
+    if (!isParentVisible(rootParentId)) continue;
     nestedChildIds.add(session.id);
     nestedChildToRootParentId.set(session.id, rootParentId);
     const list = childrenByRootParentId.get(rootParentId) ?? [];
@@ -336,16 +385,25 @@ export function attachedShellNestParentId(
 export function groupAttachedShellsByParentId<T extends SpawnNestingSession>(
   sessions: readonly T[],
   nestedChildToRootParentId: ReadonlyMap<string, string>,
-  visibleParentIds: ReadonlySet<string>,
+  visibleParentIds?: ReadonlySet<string>,
   nowMs?: number,
+  parentSessions?: ReadonlyMap<string, T>,
 ): Map<string, T[]> {
-  const byId = nowMs !== undefined ? new Map(sessions.map((session) => [session.id, session] as const)) : null;
   const map = new Map<string, T[]>();
+  if (sessions.length === 0) return map;
+  const localById = (nowMs !== undefined || !visibleParentIds)
+    ? new Map<string, T>(sessions.map((session) => [session.id, session] as const))
+    : null;
+  const isParentVisible = (id: string): boolean => (
+    visibleParentIds
+      ? visibleParentIds.has(id)
+      : Boolean(localById?.has(id) || parentSessions?.has(id))
+  );
   for (const session of sessions) {
     const parentId = attachedShellNestParentId(session, nestedChildToRootParentId);
-    if (!parentId || !visibleParentIds.has(parentId)) continue;
-    if (byId && nowMs !== undefined) {
-      const parent = byId.get(parentId);
+    if (!parentId || !isParentVisible(parentId)) continue;
+    if (localById && nowMs !== undefined) {
+      const parent = localById.get(parentId) ?? parentSessions?.get(parentId);
       if (parent && isQuietParent(parent, nowMs) && spawnNestingPhase(session, nowMs) === "needs_you") continue;
     }
     const list = map.get(parentId) ?? [];
@@ -361,6 +419,8 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   options?: {
     nowMs?: number;
     visibleParentIds?: ReadonlySet<string>;
+    parentSessions?: ReadonlyMap<string, T>;
+    isLead?: (session: T) => boolean;
     nestSubagents?: boolean;
   },
 ): WorkNesting<T> {
@@ -369,12 +429,12 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   const index = nestSubagents
     ? indexNestedSubagents(sessions, { ...options, nowMs })
     : emptySpawnNestingIndex<T>();
-  const visibleParentIds = options?.visibleParentIds ?? new Set(sessions.map((session) => session.id));
   const attachedShellsByParentId = groupAttachedShellsByParentId(
     sessions,
     index.nestedChildToRootParentId,
-    visibleParentIds,
+    options?.visibleParentIds,
     nowMs,
+    options?.parentSessions,
   );
   // Attached shells and filed subagents are listed in their chat's actions
   // pane, so here they only leave the top-level rows.
@@ -395,6 +455,7 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
   }
   return {
     subagentsByParentId: index.childrenByRootParentId,
+    attachedShellsByParentId,
     nestedChildIds: index.nestedChildIds,
     nestedChildToRootParentId: index.nestedChildToRootParentId,
     excludedTopLevelIds,
@@ -405,14 +466,25 @@ export function buildWorkNesting<T extends SpawnNestingSession>(
  * Does this subagent keep its parent's work open? True while it is mid-turn or
  * parked on a scheduled wake that has not come due (`scheduledWakeState`): it
  * reports back and wakes its parent when that turn ends, so the parent's real
- * Done is still to come. An archived, snoozed, settled, finished or failed
- * child does not.
+ * Done is still to come. An archived, snoozed, settled, stale/stalled, finished,
+ * or failed child does not — a stale run, or a live turn silent past the stall
+ * bar with no open work (`sessionTurnStallMs`), must not lift a resting
+ * cross-lane or cross-machine parent into Waiting and bury the parent/group in
+ * Working.
  */
 export function subagentKeepsParentBusy(child: SpawnNestingSession, nowMs: number = Date.now()): boolean {
   if (child.archivedAt) return false;
   const phase = spawnNestingPhase(child, nowMs);
   if (isSessionFiledAsSnoozed(child, phase, nowMs)) return false;
-  if (phase === "starting" || phase === "running" || phase === "stale") return true;
+  if (phase === "starting" || phase === "running") {
+    // A live turn that went silent past the stall bar with no open work may be
+    // dead (`sessionTurnStallMs`), long before the three-hour stale bar moves
+    // its phase. Treat it like a stale run unless a scheduled wake still
+    // promises a report; a turn with open work never stalls, so a legitimate
+    // long-running command keeps its parent busy.
+    return sessionTurnStallMs(child, nowMs) === null
+      || scheduledWakeState(child.nextWakeAt, nowMs) === "pending";
+  }
   return (phase === "ready" || phase === "idle") && scheduledWakeState(child.nextWakeAt, nowMs) === "pending";
 }
 

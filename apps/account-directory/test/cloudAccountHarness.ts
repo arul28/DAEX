@@ -1,4 +1,5 @@
 import { vi } from "vitest";
+import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import { handleCloudRequest } from "../src/cloud/routes";
 import type { CloudEnv } from "../src/cloud/store";
@@ -37,6 +38,8 @@ export function fakeNetwork() {
   /** Runs once after the matching call has its answer, before the caller sees it. */
   const after: Array<{ match: RegExp; run: () => Promise<void> | void }> = [];
   /** A computer's shell, when a test gives it one: what each command prints (else exit 0, nothing). */
+  // Both ends of a move count the same files, unless a test's shell says otherwise.
+  const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_RECEIVED_COMMAND]: "3" };
   const hooks: { exec: ((id: string, command: string) => { exit_code: number; stdout: string } | null) | null } = { exec: null };
 
   const instanceJson = (instance: FakeInstance) => ({ ...instance, resources: instance.resources ?? { cpu: 2, memory: 4, disk: 4 } });
@@ -108,7 +111,7 @@ export function fakeNetwork() {
       instances.delete(id);
       return reply(null, 204);
     }
-    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: "" }) });
+    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: MOVE_COUNTS[String(body?.command)] ?? "" }) });
     if (method === "POST" && action === "signed-url") return reply({ url: `https://serve-${id}.test/?sig=secret-link`, expires_at: null });
     if (method === "POST" && action) {
       const next = ({ sleep: "sleeping", stop: "stopped", start: "running" } as Record<string, string>)[action] ?? instance.status;

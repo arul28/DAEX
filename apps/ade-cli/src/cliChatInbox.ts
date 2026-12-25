@@ -2,10 +2,12 @@ import type { PendingInputRequest } from "../../desktop/src/shared/types/chat";
 import { isUserOnlyConsentCard } from "../../desktop/src/shared/types/macDesktop";
 import { readPasswordLoginRequestCard } from "../../desktop/src/shared/passwordLoginRequest";
 import { optionsForQuestion } from "../../desktop/src/shared/pendingInputAnswers";
+import { oneLine, printableText } from "../../desktop/src/shared/ansiStrip";
 import { pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
 import { isChatToolType } from "../../desktop/src/shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../desktop/src/shared/types/sessions";
 import { buildDeeplink, parseDeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
+import { isCommandId } from "../../desktop/src/shared/shell";
 import {
   actionStep,
   asString,
@@ -69,7 +71,10 @@ export type ChatInboxItem = {
   questions?: ChatInboxQuestion[];
   /** When it started waiting (ISO), when known. */
   since: string | null;
-  /** The exact commands that answer it; `<…>` marks a value to fill in. */
+  /**
+   * The exact commands that answer it; `<…>` marks a value to fill in. Empty
+   * when the chat's id is not one a command can hold (`isCommandId`).
+   */
   respond: string[];
   /**
    * The secure sign-in card: only the person answers it, in ADE (the login
@@ -80,8 +85,14 @@ export type ChatInboxItem = {
 };
 
 function clip(text: string, max = MAX_TEXT_CHARS): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = oneLine(text);
   return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
+
+/** A name another computer sent (a chat's title, a lane, a model), or null. */
+function name(value: unknown): string | null {
+  const text = asString(value);
+  return text === null ? null : oneLine(text) || null;
 }
 
 function inboxKind(request: Pick<PendingInputRequest, "kind">): ChatInboxKind {
@@ -151,6 +162,8 @@ function questionsOf(request: PendingInputRequest): ChatInboxQuestion[] {
 }
 
 function respondCommands(sessionId: string, itemId: string, kind: ChatInboxKind, questions: ChatInboxQuestion[]): string[] {
+  // The card's id goes no further into a shell; the chat still shows what it asks.
+  if (!isCommandId(itemId)) return [`daex chat pending ${sessionId} --text`];
   const base = `daex chat respond ${sessionId} --item ${itemId}`;
   if (kind !== "question") {
     return [`${base} --approve`, `${base} --approve-session`, `${base} --deny --text "<why>"`];
@@ -200,11 +213,13 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
     const laneId = asString(row.laneId) ?? "";
     const chat = {
       sessionId,
-      title: asString(row.title),
+      title: name(row.title),
       laneId,
-      lane: asString(row.laneName),
-      model: asString(row.model),
+      lane: name(row.laneName),
+      model: name(row.model),
     };
+    // Another computer sends its own ids, and a person or an agent runs these commands here.
+    const commands = (...suggested: string[]): string[] => (isCommandId(sessionId) ? suggested : []);
     const link = chatLink(sessionId, laneId, values);
     const since = asString(row.attentionRequestedAt) ?? asString(row.lastActivityAt);
     if (isAgentCliRow(row)) {
@@ -212,16 +227,16 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       const message = asString(row.attentionMessage);
       items.push({
         ...chat,
-        model: chat.model ?? asString(row.toolType),
+        model: chat.model ?? name(row.toolType),
         kind: "terminal",
         requestId: null,
         text: message ? clip(message) : "The CLI session is waiting for you.",
         since,
-        respond: [
+        respond: commands(
           `daex terminal read ${sessionId} --text`,
           `daex terminal write --terminal ${sessionId} --data "<keys, e.g. 1 or y>"`,
           `daex chat send ${sessionId} --text "<answer>"`,
-        ],
+        ),
         link,
       });
       continue;
@@ -241,8 +256,8 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
           ...chat,
           kind,
           requestId,
-          text: `Sign in to ${signIn.site}`,
-          detail: `${signIn.reason} The person answers this in ${BRAND.NAME}; the login is saved to Passwords and never passes through chat.`,
+          text: `Sign in to ${oneLine(signIn.site)}`,
+          detail: `${oneLine(signIn.reason)} The person answers this in ${BRAND.NAME}; the login is saved to Passwords and never passes through chat.`,
           since,
           respond: [],
           signIn: { site: signIn.site, origin: signIn.origin },
@@ -275,7 +290,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
         ...(kind !== "question" && description && clip(description) !== clip(heading) ? { detail: clip(description) } : {}),
         ...(kind === "question" && questions.length ? { questions } : {}),
         since,
-        respond: respondCommands(sessionId, requestId, kind, questions),
+        respond: commands(...respondCommands(sessionId, requestId, kind, questions)),
         link,
       });
     }
@@ -292,7 +307,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
         requestId: itemId,
         text: message ? clip(message) : "Waiting on an answer.",
         since,
-        respond: [`daex chat pending ${sessionId} --text`],
+        respond: commands(`daex chat pending ${sessionId} --text`),
         link,
       });
       continue;
@@ -303,7 +318,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       requestId: null,
       text: message ? clip(message) : "The chat asked for you.",
       since,
-      respond: [`daex chat send ${sessionId} --text "<answer>"`],
+      respond: commands(`daex chat send ${sessionId} --text "<answer>"`),
       link,
     });
   }
@@ -352,7 +367,11 @@ function ago(iso: string | null): string | null {
   return hours < 48 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
 }
 
-/** `--text`: one block per item, grouped under its chat. Rows merged from other machines lead with the machine. */
+/**
+ * `--text`: one block per item, grouped under its chat. Rows merged from other
+ * machines lead with the machine. Every line goes out without control
+ * characters, whichever field of whichever computer they came in.
+ */
 function formatChatInbox(value: unknown): string {
   const rows = firstArray(value, ["items"]);
   const unavailable = rows.filter((row) => asString(row.unavailable));
@@ -386,5 +405,5 @@ function formatChatInbox(value: unknown): string {
     for (const command of item.respond) lines.push(`  $ ${command}`);
   }
   for (const row of unavailable) lines.push("", `${asString(row.machine) ?? "machine"}: ${asString(row.unavailable)}`);
-  return lines.join("\n");
+  return lines.map(printableText).join("\n");
 }

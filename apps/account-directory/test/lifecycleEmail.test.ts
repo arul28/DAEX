@@ -459,6 +459,107 @@ describe("lifecycle email guards", () => {
     expect(Math.max(...[...perAccount.values()].map((subjects) => subjects.size))).toBe(1);
   });
 
+  it("no_github_unlocked: only Free accounts the GitHub rule stopped and that never came back, once each, and nothing while the gate is closed or new computers are paused", async () => {
+    const now = Date.UTC(2026, 11, 26, 15, 0, 0);
+    const unlocked = Date.UTC(2026, 11, 23, 3, 52, 21);
+    vi.setSystemTime(now);
+    const data = sqliteD1();
+    const env = environment(data.DB);
+    const reached = ["ok", "dormantComputer", "lost", "lostAgain", ...Array.from({ length: 50 }, (_, index) => `fill${index}`)].map((name) => `user_${name}`);
+    // In the 10% other campaigns hold out: this one has no holdout.
+    reached.push(...await pickIds("uh", true, 1, "no_github_unlocked"));
+    const skipped = { optedOut: "opted_out", winbackOut: "category_opted_out", team: "internal", clerkLinked: "github_linked", capped: "frequency_cap" };
+    const outside = ["paid", "gifted", "deleted", "blocked", "refused", "connected", "claimed", "tooNew", "returned", "cloudUser", "active", "signedUpAfter"];
+    for (const id of [...reached, ...[...Object.keys(skipped), ...outside].map((name) => `user_${name}`)]) {
+      const createdAt = id === "user_signedUpAfter" ? unlocked + 1 : unlocked - 10 * DAY;
+      data.exec("insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at, free_github_hold) values (?, ?, 0, ?, ?, ?, ?, ?)",
+        id, id === "user_paid" ? "paid" : "free", now, now + 30 * DAY, createdAt, createdAt, id === "user_tooNew" ? "github_too_new" : id === "user_returned" ? null : "no_github");
+    }
+    data.exec("update cloud_accounts set comp_plan = 'pro' where user_id = 'user_gifted'");
+    data.exec("update cloud_accounts set deleted_at = ? where user_id = 'user_deleted'", now);
+    data.exec("update cloud_accounts set free_refused_at = ? where user_id = 'user_refused'", now);
+    data.exec("insert into cloud_blocks (user_id, reason, created_at) values ('user_blocked', 'abuse', ?)", now);
+    data.exec("insert into github_app_grants (user_id, github_user_id, github_login, access_token_sealed, access_token_sha256, access_expires_at, origin, state, generation, created_at, updated_at) values ('user_connected', 61, 'a', 'x', 'x', 1, 'web_flow', 'active', 1, ?, ?)", now, now);
+    data.exec("insert into cloud_free_github_claims (github_user_id, user_id, claimed_at) values (62, 'user_claimed', ?)", now);
+    data.exec("insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at, updated_at) values ('i-1', 'user_cloudUser', 'small', 2, 4, 20, 1000, 'deleted', ?1, ?1, ?1)", unlocked - 9 * DAY);
+    const machine = "insert into machines (user_id, machine_key, name, last_seen_at, created_at) values (?, ?, 'Mac', ?, ?)";
+    data.exec(machine, "user_active", "mk-1", unlocked + DAY, unlocked - 9 * DAY);
+    data.exec(machine, "user_dormantComputer", "mk-2", unlocked - 5 * DAY, unlocked - 9 * DAY);
+    data.exec("insert into email_opt_outs (user_id, opted_out_at) values ('user_optedOut', ?)", now - DAY);
+    data.exec("insert into email_category_opt_outs (user_id, category, opted_out_at) values ('user_winbackOut', 'winback', ?)", now - DAY);
+    data.exec("insert into lifecycle_email_log (user_id, campaign_id, occurrence, outcome, claimed_at, sent_at) values ('user_capped', 'weekly_digest', '2026-W51', 'sent', ?, ?)", now - DAY, now - DAY);
+    clerk.user_team = { internal: true };
+    clerk.user_clerkLinked = { github: true };
+    answerLost.add("user_lost").add("user_lostAgain");
+
+    type Page = { listed: number; nextAfter: string | null; preview?: { subject: string; text: string; html: string }; recipients: Array<{ userId: string; result: string; reason?: string }> };
+    const run = async (extra: Record<string, unknown> = {}, worker = env) => {
+      const pages: Page[] = [];
+      for (let after: string | null | undefined; after !== null; after = pages.at(-1)!.nextAfter) {
+        const response = await untilDone(ownerCall(worker, { action: "send", campaign: "no_github_unlocked", ...(after ? { after } : {}), ...extra }));
+        expect(response.status).toBe(200);
+        pages.push(await response.json() as Page);
+      }
+      const recipients = pages.flatMap((page) => page.recipients);
+      return { pages, outcomes: Object.fromEntries(recipients.map((entry) => [entry.userId, entry.reason ? `${entry.result}:${entry.reason}` : entry.result])) };
+    };
+    const expected = (outcome: string) => ({
+      ...Object.fromEntries(reached.map((id) => [id, outcome])),
+      ...Object.fromEntries(Object.entries(skipped).map(([name, reason]) => [`user_${name}`, `skipped:${reason}`])),
+    });
+    const logged = () => data.rows("select user_id from lifecycle_email_log where campaign_id = 'no_github_unlocked'");
+
+    // The spend backstop can close the gate again: the letter would be untrue, so nobody is emailed or settled.
+    await ownerCall(env, { action: "set", campaign: "no_github_unlocked", enabled: true });
+    expect((await run({ confirm: true })).outcomes.user_ok).toBe("retry_later:github_gate_closed");
+    expect(logged().map((row) => row.user_id)).not.toContain("user_ok");
+    data.exec("delete from lifecycle_email_log where campaign_id = 'no_github_unlocked'");
+    data.exec("insert into cloud_settings (key, value, updated_at) values ('free_github_gate', 'open', ?)", now);
+    const pausedEnv = { ...env, CLOUD_CREATES_PAUSED: "1" };
+    expect((await run({ confirm: true }, pausedEnv)).outcomes.user_ok).toBe("retry_later:creates_paused");
+    expect(logged().map((row) => row.user_id)).not.toContain("user_ok");
+    data.exec("delete from lifecycle_email_log where campaign_id = 'no_github_unlocked'");
+
+    const dry = await run();
+    expect(dry.outcomes).toEqual(expected("would_send"));
+    expect(dry.pages.map((page) => [page.listed, page.nextAfter !== null])).toEqual([[50, true], [10, false]]);
+    expect(dry.pages[0]!.preview!.subject).toBe("No GitHub needed for DAEX Cloud");
+    expect(dry.outcomes).toEqual(expected("would_send"));
+    expect(resendCalls).toEqual([]);
+    expect(logged()).toEqual([]);
+
+    await ownerCall(env, { action: "set", campaign: "no_github_unlocked", enabled: false });
+    expect((await ownerCall(env, { action: "send", campaign: "no_github_unlocked", confirm: true })).status).toBe(409);
+    await ownerCall(env, { action: "set", campaign: "no_github_unlocked", enabled: true });
+    expect((await run({ confirm: true })).outcomes).toEqual({ ...expected("sent"), user_lost: "failed:resend_unreachable", user_lostAgain: "failed:resend_unreachable" });
+    expect(resendCalls.map((call) => call.to).sort()).toEqual([...reached].sort());
+    const email = resendCalls.find((call) => call.to === "user_ok")!;
+    expect(email.text.startsWith("Hi there,\n")).toBe(true);
+    expect(email.text).toContain("Open DAEX: https://app.ade-app.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_github_unlocked\n");
+    expect(email.headers["List-Unsubscribe"]).toContain("c=winback");
+
+    // Run again: only the failed ones are tried, and nobody gets it twice.
+    resendCalls = [];
+    answerLost.delete("user_lost");
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    await run({ confirm: true });
+    expect(resendCalls.map((call) => call.to)).toEqual(["user_lost", "user_lostAgain"]);
+    // A Worker that dies in the send three times over may have sent it each time.
+    resendCalls = [];
+    data.exec("update lifecycle_email_log set outcome = 'sending', attempts = 3 where user_id = 'user_lost'");
+    // Another campaign's email holds the next try back, which says nothing about the lost one.
+    data.exec("insert into lifecycle_email_log (user_id, campaign_id, occurrence, outcome, claimed_at, sent_at) values ('user_lostAgain', 'weekly_digest', '2026-W52', 'sent', ?, ?)", Date.now(), Date.now());
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    expect((await run({ confirm: true })).outcomes).toMatchObject({ user_lost: "skipped:already_gave_up", user_lostAgain: "skipped:frequency_cap" });
+    expect(resendCalls).toEqual([]);
+    // Days later Resend no longer drops a repeat, and the lost answer may have been an email that went.
+    resendCalls = [];
+    answerLost.clear();
+    vi.setSystemTime(Date.now() + 4 * DAY);
+    expect((await run({ confirm: true })).outcomes.user_lostAgain).toBe("skipped:already_gave_up");
+    expect(resendCalls.map((call) => call.to)).toEqual(["user_capped"]);
+  });
+
   it("weekly_digest cron paces sends under Resend's rate limit and recovers from a transient 429", async () => {
     const mondayCronMs = Date.UTC(2026, 11, 7, 15, 7, 0); // Monday 15:07 UTC
     vi.setSystemTime(mondayCronMs);

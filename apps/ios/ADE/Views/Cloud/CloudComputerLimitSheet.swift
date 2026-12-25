@@ -234,9 +234,16 @@ struct CloudComputerLimitSheet: View {
       .filter { !$0.isGone }
       .sorted { ($0.lastActiveAt ?? 0) < ($1.lastActiveAt ?? 0) }
       .map { instance in
-        CloudComputerLimit.Lane(
+        let label: String
+        if instance.isBorrowed {
+          let chatTitle = instance.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+          label = chatTitle.map { "\($0) (borrowed)" } ?? (instance.isMac ? "Borrowed Mac" : "Borrowed computer")
+        } else {
+          label = instance.laneName ?? instance.name.flatMap { nonEmptyTrimmed($0) } ?? "Computer \(instance.id.prefix(6))"
+        }
+        return CloudComputerLimit.Lane(
           instanceId: instance.id,
-          laneName: instance.laneName ?? instance.name.flatMap { nonEmptyTrimmed($0) } ?? "Computer \(instance.id.prefix(6))",
+          laneName: label,
           awake: instance.isAwake,
           lastAwakeAt: instance.lastActiveAt,
           hasLane: instance.laneId != nil

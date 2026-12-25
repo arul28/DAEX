@@ -69,6 +69,8 @@ import {
   rollPeriodIfDue,
   statusChangeStatements,
   statusGuard,
+  serverMoveToSql,
+  tookPlaceStatement,
   writeSetting,
   type AccountRow,
   type CloudEnv,
@@ -249,8 +251,10 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     // from today's row. With no grow waiting, a row ahead of a resting computer comes back down.
     const disk = instance.resources?.disk;
     const pending = computer.disk_reserved_at != null;
+    // A size change claims the computer the same way with its disk as it was (`handleResize`): the disk says nothing about it.
+    const grows = computer.disk_confirmed_gb !== computer.disk_gb;
     const settles = pending
-      ? disk != null && disk > 0 && (disk >= computer.disk_gb || now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS)
+      ? disk != null && disk > 0 && (grows && disk >= computer.disk_gb || now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS)
       : disk != null && disk > 0 && disk !== computer.disk_gb && isRestingStatus(instance.status);
     if (settles && disk) {
       statements.push(env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_gb = ? and disk_reserved_at is ?")
@@ -805,19 +809,24 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
  */
 async function endMoves(env: CloudEnv, now: number): Promise<void> {
   const rows = await env.DB.prepare(`
-    select m.instance_id, m.user_id, (m.deleted_at is null and s.instance_id is not null) as source_left
+    select m.instance_id, m.user_id, m.moving_from, (m.deleted_at is null and s.instance_id is not null) as source_left,
+      exists (select 1 from cloud_jobs f where ${serverMoveToSql("f", "m")} and f.state in ('failed', 'cancelled')) as failed
     from cloud_computers m
     left join cloud_computers s on s.instance_id = m.moving_from and s.deleted_at is null
     where m.moving_from is not null and (m.deleted_at is not null or s.instance_id is null or (m.created_at <= ?
       -- A server move still running holds its grace until it ends (it is bounded by its own limits).
       and not exists (select 1 from cloud_jobs j where j.target_instance_id = m.instance_id and j.state not in ('done', 'failed', 'cancelled'))))
-  `).bind(now - MOVE_GRACE_MS).all<{ instance_id: string; user_id: string; source_left: number }>();
+  `).bind(now - MOVE_GRACE_MS).all<{ instance_id: string; user_id: string; moving_from: string; source_left: number; failed: number }>();
   const ended = rows.results ?? [];
   if (ended.length === 0) return;
   const statements = ended.map((row) => env.DB.prepare("update cloud_computers set moving_from = null where instance_id = ?").bind(row.instance_id));
-  const left = new Map(ended.filter((row) => row.source_left).map((row) => [row.user_id, true]));
+  const sourceLeft = ended.filter((row) => row.source_left);
+  const left = new Map(sourceLeft.map((row) => [row.user_id, true]));
   if (left.size) {
-    // The desktop didn't finish the move (closed, or the delete failed): both computers count now.
+    // The desktop didn't finish the move (closed, or the delete failed): both computers count now. The new one may
+    // hold the old one's chats, so what they borrowed outlives a later delete of the old one. Not after a server's move
+    // that failed: its lane stayed on the old one.
+    statements.push(...sourceLeft.filter((row) => !row.failed).map((row) => tookPlaceStatement(env, { sourceId: row.moving_from, targetId: row.instance_id, userId: row.user_id }, now)));
     reportCloudFailure("cloud.move_source_left", { count: left.size });
     statements.push(...await diskDayStatements(env, left, now));
   }
@@ -933,30 +942,36 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
 }
 
 /**
- * Writes the free time of an earlier day (an update's window) to its day while the computer stays awake. It is
- * otherwise written when the stretch closes, and the reconcile of that day, which runs next, would charge it. A
+ * Writes the free time of the earlier days (an update's window, a move's, an owed delete's) to its days while the
+ * computer stays awake. It is otherwise written when the stretch closes, and the reconcile of those days, which runs
+ * next, would charge it as minutes nobody metered. A window that ended goes; one still open goes on from today. A
  * window of today stays: a sign-in that finishes still charges its wait from it.
  */
-function recordEndedFreeWindow(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
+function recordPastFreeTime(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
   const start = computer.free_wake_started_at;
-  if (start == null || computer.free_wake_until == null || computer.free_wake_until > now || utcDay(start) === utcDay(now)) return [];
+  const until = computer.free_wake_until;
+  if (start == null || until == null || utcDay(start) === utcDay(now)) return [];
+  const today = Date.parse(`${utcDay(now)}T00:00:00Z`);
+  const ended = until <= now;
   // The window alone: a rate change since this tick read the row moves `awake_since` and keeps the window.
   const guard = freeWindowGuard(computer);
+  const next = ended ? { start: null, until: null } : { start: today, until };
   const statements = [
-    ...freeWakeStatements(env, computer, now, guard),
-    env.DB.prepare(`update cloud_computers set free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
-      .bind(computer.instance_id, ...guard.binds),
+    ...freeWakeStatements(env, computer, ended ? now : today, guard),
+    env.DB.prepare(`update cloud_computers set free_wake_started_at = ?, free_wake_until = ? where instance_id = ? and ${guard.sql}`)
+      .bind(next.start, next.until, computer.instance_id, ...guard.binds),
   ];
-  computer.free_wake_started_at = null;
-  computer.free_wake_until = null;
+  computer.free_wake_started_at = next.start;
+  computer.free_wake_until = next.until;
   return statements;
 }
 
 async function settleOpenStretches(env: CloudEnv, computers: TickComputer[], now: number): Promise<void> {
   const statements: D1PreparedStatement[] = [];
   for (const computer of computers) {
-    if (computer.awake_since == null || computer.awake_since > now) continue;
-    statements.push(...recordEndedFreeWindow(env, computer, now));
+    if (computer.awake_since == null) continue;
+    statements.push(...recordPastFreeTime(env, computer, now));
+    if (computer.awake_since > now) continue;
     // Guarded: a sleep since this tick read the row has already charged this stretch.
     statements.push(...restartStretchStatements(env, computer, now));
   }

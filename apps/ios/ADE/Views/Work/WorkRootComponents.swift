@@ -252,7 +252,7 @@ struct WorkFiltersSection: View {
       }
     }
     .font(.caption.weight(.semibold))
-    .foregroundStyle(ADEColor.accent)
+    .foregroundStyle(ADEColor.accentText)
     .buttonStyle(.plain)
     .accessibilityLabel("Clear Work filters")
   }
@@ -272,27 +272,6 @@ struct WorkFiltersSection: View {
     var ids = selectedMachines
     if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
     machineFilter.wrappedValue = workSerializeMachineFilter(ids)
-  }
-
-  /// The chip accents, mapped one-for-one onto the desktop board's column
-  /// accents (`WorkKanbanBoard.tsx`): amber for Needs you — your move and
-  /// nothing else, blue for Working — something is happening and nothing is
-  /// asked, a plain foreground neutral for Waiting — true, but not actionable,
-  /// and emerald for Done. Every value is an existing text or semantic token,
-  /// so both appearances are already covered; no chip carries a literal colour.
-  ///
-  /// Archived moves off amber, which it used to share with Needs you: with the
-  /// chips now reading as the board's columns, a second amber would claim
-  /// attention for a shelf nobody is being asked to look at.
-  private func statusFilterTint(_ status: WorkSessionStatusFilter) -> Color {
-    switch status {
-    case .needsYou: return ADEColor.warning
-    case .working: return ADEColor.info
-    case .waiting: return ADEColor.textMuted
-    case .done: return ADEColor.success
-    case .archived: return ADEColor.textSecondary
-    case .all: return ADEColor.accent
-    }
   }
 }
 
@@ -391,7 +370,7 @@ struct WorkSidebarSectionHeader: View {
             // Working keeps its colour on the label, then a hairline rule.
             Text(group.label)
               .font(.caption.weight(.medium))
-              .foregroundStyle(ADEColor.info)
+              .foregroundStyle(ADEColor.workingText)
               .lineLimit(1)
             Rectangle()
               .fill(ADEColor.textMuted.opacity(0.12))
@@ -467,19 +446,30 @@ struct WorkSidebarSectionHeader: View {
       }
 
       if isQuietRow, group.isShelf {
-        // A shelf names itself with its icon in the trailing cluster; the slot
-        // says when the first row comes back (Snoozed) and how many rows it holds.
+        // A shelf names itself with its icon in the trailing cluster; Snoozed
+        // shows when the first row comes back before its count, while Working
+        // shows its count followed by "· N done" when finished chats sit inside.
         HStack(spacing: 6) {
           if group.icon != .none {
             sectionIcon
           }
-          if let detail = group.shelfDetail {
-            Text(detail)
-              .font(.caption2)
-              .lineLimit(1)
+          if group.id == workWorkingSectionId {
+            Text("\(group.displayCount)")
+              .font(.caption2.monospacedDigit().weight(.medium))
+            if let detail = group.shelfDetail {
+              Text("· \(detail)")
+                .font(.caption2.monospacedDigit())
+                .lineLimit(1)
+            }
+          } else {
+            if let detail = group.shelfDetail {
+              Text(detail)
+                .font(.caption2)
+                .lineLimit(1)
+            }
+            Text("\(group.displayCount)")
+              .font(.caption2.monospacedDigit().weight(.medium))
           }
-          Text("\(group.displayCount)")
-            .font(.caption2.monospacedDigit().weight(.medium))
         }
         .foregroundStyle(ADEColor.textMuted.opacity(0.75))
         .accessibilityHidden(true)
@@ -573,7 +563,7 @@ struct WorkSidebarSectionHeader: View {
 
   private var quietAwareLabelColor: Color {
     if isQuietRow { return ADEColor.textSecondary }
-    if group.isOrphaned { return ADEColor.warning }
+    if group.isOrphaned { return ADEColor.warningText }
     return group.laneColor != nil ? group.tint : ADEColor.textPrimary
   }
 
@@ -587,7 +577,9 @@ struct WorkSidebarSectionHeader: View {
     let noun = "session\(count == 1 ? "" : "s")"
     let action = collapsed ? "expand" : "collapse"
     if group.id == workWorkingSectionId {
-      return "Working, \(count) lane\(count == 1 ? "" : "s") with nothing waiting on you. Tap to \(action)."
+      let chatNoun = "chat\(count == 1 ? "" : "s")"
+      let detail = group.shelfDetail.map { ", \($0)" } ?? ""
+      return "Working, \(count) \(chatNoun) with nothing waiting on you\(detail). Tap to \(action)."
     }
     if group.id == workSnoozedSectionId {
       let detail = group.shelfDetail.map { ", next \($0)" } ?? ""
@@ -617,7 +609,7 @@ struct WorkSidebarSectionHeader: View {
     case .warning:
       Image(systemName: "exclamationmark.triangle")
         .font(.caption)
-        .foregroundStyle(ADEColor.warning)
+        .foregroundStyle(ADEColor.warningText)
         .frame(width: 12, height: 12)
     // The three shelves wear desktop's marks (`SessionListPane.tsx`): a
     // dashed circle for Working, a moon for Snoozed, a hollow ring for Settled.
@@ -625,7 +617,7 @@ struct WorkSidebarSectionHeader: View {
     case .working:
       Image(systemName: "circle.dashed")
         .font(.system(size: 11, weight: .bold))
-        .foregroundStyle(ADEColor.info)
+        .foregroundStyle(ADEColor.workingText)
         .frame(width: 12, height: 12)
     case .snoozed:
       Image(systemName: "moon.fill")
@@ -883,6 +875,24 @@ struct WorkSteadySessionRow: View, Equatable {
 /// Single-row renderer for the session list that carries the swipe + context-menu action set.
 /// Used inside the sidebar's grouped loop so the Work root screen can drive the section
 /// organization directly (byLane / byStatus / byTime) without a nested Section wrapper.
+/// The Lead items of a Work session row's menu.
+struct WorkSessionLeadMenuActions {
+  let onPromote: (TerminalSessionSummary) -> Void
+  let onCustomize: (TerminalSessionSummary) -> Void
+  let onDemote: (TerminalSessionSummary) -> Void
+  /// Archives the Lead, or restores an archived one.
+  let onToggleArchive: (TerminalSessionSummary) -> Void
+  /// Nil where the Lead's computer can't make a scout.
+  var onSaveAsScout: ((TerminalSessionSummary) -> Void)? = nil
+}
+
+/// "Save as Scout" on a Lead, with the scout's own face.
+struct WorkSaveAsScoutLabel: View {
+  var body: some View {
+    Label { Text("Save as \(Brand.botNoun.capitalized)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+  }
+}
+
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
   let lane: LaneSummary?
@@ -943,7 +953,7 @@ struct WorkSessionListRow: View {
   var onDemoteToPeer: (TerminalSessionSummary) -> Void = { _ in }
   /// Promote a peer chat back to a subagent so it reports to its parent again.
   var onPromoteToSubagent: (TerminalSessionSummary) -> Void = { _ in }
-  /// The parent chat's title, for "Stop reports to …" / "Report back to …".
+  /// The parent chat's title, for "Release from …" / "Report back to …".
   var parentChatTitle: String? = nil
   /// The host advertises `chat.setSpawnKind`. Older hosts have
   /// `chat.updateSession` but cannot apply spawn-kind writes.
@@ -974,6 +984,8 @@ struct WorkSessionListRow: View {
   /// The host advertises `chat.restartSession`.
   var restartAvailable: Bool = false
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
+  /// Lead menu actions. Nil hides Lead items when the host cannot accept Lead mutations.
+  var leadMenu: WorkSessionLeadMenuActions? = nil
   /// `Hand off ▸` destinations, asked of the brain that owns THIS chat. Each
   /// false hides its item: `chat.handoff`, `chat.startCrossMachineHandoff`, and
   /// the three `automations.*` rule commands.
@@ -1577,6 +1589,14 @@ struct WorkSessionListRow: View {
           Label("Stop runtime", systemImage: "stop.fill")
         }
       }
+      // The list archives in bulk with Select, which a shelf tile can't offer.
+      if session.isLead, let leadMenu {
+        Button {
+          leadMenu.onToggleArchive(session)
+        } label: {
+          Label(isArchived ? "Restore" : "Archive", systemImage: isArchived ? "arrow.uturn.backward" : "archivebox")
+        }
+      }
     }
   }
 
@@ -1597,11 +1617,38 @@ struct WorkSessionListRow: View {
     )
   }
 
-  /// Section 5 — the agent itself: restart, promote / demote.
+  /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
-    if isChat && (restartAvailable || canDemoteToPeer || canPromoteToSubagent) {
+    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent) {
       Section {
+        if let leadMenu {
+          if session.isLead {
+            Button {
+              leadMenu.onCustomize(session)
+            } label: {
+              Label("Customize Lead…", systemImage: "sparkles")
+            }
+            if let saveAsScout = leadMenu.onSaveAsScout {
+              Button {
+                saveAsScout(session)
+              } label: {
+                WorkSaveAsScoutLabel()
+              }
+            }
+            Button {
+              leadMenu.onDemote(session)
+            } label: {
+              Label("Demote to chat", systemImage: "arrow.down.circle")
+            }
+          } else {
+            Button {
+              leadMenu.onPromote(session)
+            } label: {
+              Label("Promote to Lead", systemImage: "sparkles")
+            }
+          }
+        }
         if restartAvailable {
           Button {
             onRestartAgent(session)
@@ -1746,7 +1793,7 @@ struct WorkSessionListRow: View {
         Button(role: .destructive) {
           onDelete(session)
         } label: {
-          Label("Delete chat", systemImage: "trash")
+          Label(session.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
         }
       }
       if canDeleteStoppedSession(status: status) {
@@ -3018,8 +3065,8 @@ struct WorkFilterMenu: View {
   }
 }
 
-/// A lane's rolled-up status as one dot in the board column's accent — the same
-/// accents as the status chips (`statusFilterTint`) and the desktop board.
+/// A lane's rolled-up status as one dot in the board column's accent — matching
+/// the desktop board's column accents.
 struct WorkLaneFocusDot: View {
   let status: WorkLaneFocusStatus
 

@@ -638,15 +638,17 @@ const UNVERIFIED_ALERT_MS = 7 * 24 * 60 * 60_000;
  * lately), so not a person at a screen: the proof doesn't count. `cloud`,
  * DAEX Cloud's network but none of the account's computers (a VPN or an
  * office proxy there): it counts, and the owner hears of it. Null otherwise,
- * or with no network data.
+ * or with no network data. A computer's own report of its network (`net_asn`)
+ * answers for its own account only: anyone signed in can send one, so another
+ * account's answer comes from joins alone, which this server checked.
  */
 export async function cloudNetworkOf(env: GravityEnv, userId: string, asn: number | null, now: number): Promise<"own" | "cloud" | null> {
   if (asn == null) return null;
   const joined = now - JOINED_NETWORK_MS;
   const row = await env.DB.prepare(`
     select exists (select 1 from cloud_computers where user_id = ? and ((deleted_at is null and net_asn = ?) or (join_asn = ? and created_at >= ?))) as own,
-      exists (select 1 from cloud_computers where (deleted_at is null and net_asn = ?) or (join_asn = ? and created_at >= ?)) as cloud
-  `).bind(userId, asn, asn, joined, asn, asn, joined).first<{ own: number; cloud: number }>();
+      exists (select 1 from cloud_computers where join_asn = ? and (deleted_at is null or created_at >= ?)) as cloud
+  `).bind(userId, asn, asn, joined, asn, joined).first<{ own: number; cloud: number }>();
   return row?.own ? "own" : row?.cloud ? "cloud" : null;
 }
 

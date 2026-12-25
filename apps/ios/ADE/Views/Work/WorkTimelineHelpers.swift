@@ -10,7 +10,9 @@ func buildWorkChatTimelineSnapshot(
   /// `usageLimitResume.turnId` from the session summary, when a limit is live.
   /// Lets the turn footer read as a pause even when the transcript's own `done`
   /// frame carried no 429.
-  usageLimitTurnId: String? = nil
+  usageLimitTurnId: String? = nil,
+  /// A Lead's thread leaves its crew's traffic out (`workLeadTimelineEntries`).
+  isLead: Bool = false
 ) -> WorkChatTimelineSnapshot {
   // Failures ADE fixed by itself draw nothing (a no-op pass for most chats).
   let transcript = workFoldSelfHealedFailures(transcript).transcript
@@ -19,7 +21,8 @@ func buildWorkChatTimelineSnapshot(
     fallbackEntries: fallbackEntries,
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
-    usageLimitTurnId: usageLimitTurnId
+    usageLimitTurnId: usageLimitTurnId,
+    isLead: isLead
   )
   // Raw derivation. `pendingInputs` is the transcript-only view of it and is
   // what suppresses the originating approval/tool envelopes below; the full
@@ -70,7 +73,8 @@ func buildWorkChatTimelineSnapshot(
     localEchoMessages: localEchoMessages,
     usageLimitTurnId: usageLimitTurnId,
     scheduledWorkSnapshots: scheduledWorkSnapshots,
-    sourceCountsByTurn: sourceList.countsByTurn
+    sourceCountsByTurn: sourceList.countsByTurn,
+    isLead: isLead
   )
   return makeWorkChatTimelineSnapshot(
     signature: signature,
@@ -86,7 +90,9 @@ func buildWorkChatTimelineSnapshot(
     latestTranscriptTimestamp: latestTranscriptTimestamp,
     sourceList: sourceList,
     taskList: taskList,
-    timeline: timeline
+    timeline: timeline,
+    isLead: isLead,
+    endedTurnIds: isLead ? workEndedTurnIds(from: transcript) : []
   )
 }
 
@@ -106,9 +112,18 @@ func makeWorkChatTimelineSnapshot(
   latestTranscriptTimestamp: String?,
   sourceList: WorkChatSourceList,
   taskList: WorkChatTaskListSnapshot?,
-  timeline: [WorkTimelineEntry]
+  timeline: [WorkTimelineEntry],
+  isLead: Bool = false,
+  endedTurnIds: Set<String> = []
 ) -> WorkChatTimelineSnapshot {
-  let latestAssistantTail = latestWorkTimelineAssistantTail(timeline)
+  // A Lead's hidden turn draws nothing, so the last reply on screen can belong
+  // to a finished turn (including a quiet turn whose turn-end marker was
+  // dropped). That reply is not what is streaming.
+  let latestAssistantTail = latestWorkTimelineAssistantTail(
+    timeline,
+    openTurnOnly: isLead,
+    endedTurnIds: endedTurnIds
+  )
   return WorkChatTimelineSnapshot(
     signature: signature,
     pendingInputs: pendingInputQueue.liveItems,
@@ -130,7 +145,7 @@ func makeWorkChatTimelineSnapshot(
     latestMessageAssistantId: latestAssistantTail?.id,
     latestMessageAssistantItemId: latestAssistantTail?.itemId,
     latestTurnEndTurnId: workLatestTurnEndTurnId(in: timeline),
-    liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline),
+    liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline, endedTurnIds: isLead ? endedTurnIds : []),
     timeline: timeline,
     firstTeamStartToolCardId: toolCards.first(where: { workTeamStartProvider($0) != nil })?.id
   )
@@ -145,7 +160,8 @@ private func workChatTimelineSnapshotSignature(
   /// compares nothing else, so a rebuild triggered purely by the summary's
   /// resume row would compare equal to the stale snapshot and the turn footer
   /// would never flip between "Failed" and the quiet pause.
-  usageLimitTurnId: String?
+  usageLimitTurnId: String?,
+  isLead: Bool
 ) -> Int {
   var fold = WorkTimelineSignatureFold()
   for envelope in transcript {
@@ -155,7 +171,8 @@ private func workChatTimelineSnapshotSignature(
     fallbackEntries: fallbackEntries,
     artifacts: artifacts,
     localEchoMessages: localEchoMessages,
-    usageLimitTurnId: usageLimitTurnId
+    usageLimitTurnId: usageLimitTurnId,
+    isLead: isLead
   )
 }
 
@@ -185,6 +202,8 @@ struct WorkTimelineSignatureFold {
     combineOptional(envelope.stopSource, into: &hasher)
     combineOptional(envelope.stopReason, into: &hasher)
     combineOptional(envelope.textPhase, into: &hasher)
+    hasher.combine(envelope.leadInternal)
+    hasher.combine(envelope.leadUserUpdate)
     combineWorkChatEventSignature(envelope.event, into: &hasher)
   }
 
@@ -192,10 +211,12 @@ struct WorkTimelineSignatureFold {
     fallbackEntries: [AgentChatTranscriptEntry],
     artifacts: [ComputerUseArtifactSummary],
     localEchoMessages: [WorkLocalEchoMessage],
-    usageLimitTurnId: String?
+    usageLimitTurnId: String?,
+    isLead: Bool
   ) -> Int {
     var hasher = self.hasher
     hasher.combine(count)
+    hasher.combine(isLead)
     combineOptional(usageLimitTurnId, into: &hasher)
 
     if count == 0 {
@@ -664,9 +685,42 @@ private struct WorkTimelineAssistantTail {
   let itemId: String?
 }
 
-private func latestWorkTimelineAssistantTail(_ timeline: [WorkTimelineEntry]) -> WorkTimelineAssistantTail? {
+/// Every turn id that has already received a `.done` event in `transcript`,
+/// including quiet background turns whose `.turnEndMarker` is hidden from a
+/// Lead's timeline.
+func workEndedTurnIds(from transcript: [WorkChatEnvelope]) -> Set<String> {
+  var ids = Set<String>()
+  for envelope in transcript {
+    if case .done(_, _, _, let turnId, _, _, _) = envelope.event,
+       let key = normalizedWorkTurnId(turnId) {
+      ids.insert(key)
+    }
+  }
+  return ids
+}
+
+private func latestWorkTimelineAssistantTail(
+  _ timeline: [WorkTimelineEntry],
+  openTurnOnly: Bool,
+  endedTurnIds: Set<String> = []
+) -> WorkTimelineAssistantTail? {
   for entry in timeline.reversed() {
+    if openTurnOnly, case .turnEndMarker = entry.payload { return nil }
+    if openTurnOnly,
+       let turnId = normalizedWorkTurnId(entry.turnId),
+       endedTurnIds.contains(turnId) {
+      return nil
+    }
     guard case .message(let message) = entry.payload else { continue }
+    if openTurnOnly {
+      // `leadUserUpdate` is a complete one-shot post (never streamed deltas),
+      // and a completed quiet turn's marker is dropped from the Lead timeline —
+      // never reopen either as streaming during a subsequent quiet wake.
+      if message.leadUserUpdate { return nil }
+      if let turnId = normalizedWorkTurnId(message.turnId), endedTurnIds.contains(turnId) {
+        return nil
+      }
+    }
     return WorkTimelineAssistantTail(
       id: message.role == "assistant" ? message.id : nil,
       itemId: message.role == "assistant" ? message.itemId : nil
@@ -1961,7 +2015,8 @@ func buildWorkTimeline(
   /// frame carried no 429.
   usageLimitTurnId: String? = nil,
   scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]? = nil,
-  sourceCountsByTurn: [String: Int]? = nil
+  sourceCountsByTurn: [String: Int]? = nil,
+  isLead: Bool = false
 ) -> [WorkTimelineEntry] {
   let scheduledSnapshots = scheduledWorkSnapshots ?? buildWorkScheduledWorkSnapshots(from: transcript)
   let messages = transcript.isEmpty && !fallbackEntries.isEmpty
@@ -1993,7 +2048,8 @@ func buildWorkTimeline(
     adeCards: buildWorkAdeCards(from: transcript),
     turnEndMarkers: turnEndMarkers,
     artifacts: artifacts,
-    localEchoMessages: localEchoMessages
+    localEchoMessages: localEchoMessages,
+    leadInternalTurnIds: isLead ? workLeadInternalTurnIds(transcript) : nil
   )
 }
 
@@ -2038,7 +2094,9 @@ func assembleWorkTimeline(
   adeCards: [WorkAdeCardModel],
   turnEndMarkers: [WorkTurnEndMarker],
   artifacts: [ComputerUseArtifactSummary],
-  localEchoMessages: [WorkLocalEchoMessage]
+  localEchoMessages: [WorkLocalEchoMessage],
+  /// Set for a Lead's thread only (`workLeadInternalTurnIds`).
+  leadInternalTurnIds: Set<String>? = nil
 ) -> [WorkTimelineEntry] {
   let backgroundJobs = buildWorkBackgroundJobs(from: scheduledSnapshots)
   let backgroundTaskIds = Set(backgroundJobs.compactMap { $0.taskId?.trimmingCharacters(in: .whitespacesAndNewlines) })
@@ -2170,6 +2228,11 @@ func assembleWorkTimeline(
     return WorkTimelineEntry(id: "echo-\(echo.id)", timestamp: echo.timestamp, rank: 3_000 + index, payload: .message(message))
   })
 
+  // Before the sort and the collapses, so hidden rows never join a visible group.
+  if let leadInternalTurnIds {
+    entries = workLeadTimelineEntries(entries, internalTurnIds: leadInternalTurnIds)
+  }
+
   let sorted = entries.sorted { lhs, rhs in
     if lhs.timestamp == rhs.timestamp {
       return lhs.rank < rhs.rank
@@ -2208,6 +2271,97 @@ func assembleWorkTimeline(
   folded = collapseActivityPhaseTimelineEntries(folded)
   if !artifacts.isEmpty { folded = workCollapsingInlineProof(folded) }
   return folded
+}
+
+/// The turns a Lead closed as internal (`metadata.leadInternal`).
+func workLeadInternalTurnIds(_ transcript: [WorkChatEnvelope]) -> Set<String> {
+  var ids = Set<String>()
+  for envelope in transcript where envelope.leadInternal && !envelope.leadUserUpdate {
+    switch envelope.event {
+    case .userMessage, .subagentResult, .systemNotice:
+      // Crew news a turn received, which says nothing about whose turn it was.
+      continue
+    default:
+      break
+    }
+    if let turnId = normalizedWorkTurnId(workTurnId(for: envelope.event)) { ids.insert(turnId) }
+  }
+  return ids
+}
+
+/// A Lead's thread as the person reads it: their words, the Lead's replies,
+/// questions, proof and errors. Crew reports, spawn cards and quiet background
+/// turns are left out whole; Chat Info lists every child, live. Mirrors
+/// `leadTranscriptRows` in `apps/desktop/src/renderer/components/leads/leadTranscriptFolds.ts`.
+func workLeadTimelineEntries(
+  _ entries: [WorkTimelineEntry],
+  internalTurnIds: Set<String>
+) -> [WorkTimelineEntry] {
+  // A background turn is one a wake ran by itself: nobody wrote in it.
+  var backgroundTurnIds = internalTurnIds
+  // A quiet turn is one the Lead ended with nothing to tell the person.
+  var quietTurnIds = Set<String>()
+  for entry in entries {
+    if case .turnEndMarker(let marker) = entry.payload, marker.quiet,
+       let turnId = normalizedWorkTurnId(marker.turnId) {
+      quietTurnIds.insert(turnId)
+    }
+  }
+  if !backgroundTurnIds.isEmpty {
+    for entry in entries {
+      guard case .message(let message) = entry.payload, message.role.lowercased() == "user",
+            !message.writtenByAde, message.provenance == nil, message.botAuthor == nil, !message.leadInternal,
+            let turnId = normalizedWorkTurnId(message.turnId)
+      else { continue }
+      backgroundTurnIds.remove(turnId)
+    }
+  }
+
+  return entries.filter { entry in
+    let turnId = normalizedWorkTurnId(entry.turnId)
+    let inQuietTurn = turnId.map(quietTurnIds.contains) ?? false
+    let inBackgroundTurn = inQuietTurn || (turnId.map(backgroundTurnIds.contains) ?? false)
+    switch entry.payload {
+    case .message(let message):
+      if message.role.lowercased() == "user" {
+        // One that could not be delivered still needs the person.
+        if message.deliveryState?.lowercased() == "unprocessed" { return true }
+        if message.leadInternal || message.provenance?.source == .agent { return false }
+        return !(inBackgroundTurn && message.writtenByAde)
+      }
+      // What the Lead wrote before it chose to end quietly carries no mark of its own.
+      return message.leadUserUpdate || !(message.leadInternal || inQuietTurn)
+    case .subagent(let row):
+      return row.kind == .backgroundCommand && !inBackgroundTurn
+    case .eventCard(let card):
+      if card.spawnCompletionChildId != nil { return false }
+      if inQuietTurn { return workLeadQuietTurnShows(card) }
+      return !(inBackgroundTurn && card.kind == "reasoning")
+    case .adeCard:
+      return !inQuietTurn
+    case .toolCard, .commandCard, .fileChangeCard, .backgroundJob:
+      return !inBackgroundTurn
+    case .scheduledWork(let snapshot):
+      return !inBackgroundTurn || workIsUndeliveredSchedule(summary: snapshot.summary, error: snapshot.error)
+    case .turnEndMarker(let marker):
+      let status = marker.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      return !inBackgroundTurn || marker.usageLimitPaused || !(status.isEmpty || status == "completed")
+    default:
+      return true
+    }
+  }
+}
+
+/// What a Lead's quiet turn may still show: a question, a request or a problem.
+private func workLeadQuietTurnShows(_ card: WorkEventCardModel) -> Bool {
+  switch card.kind {
+  case "error", "question", "permission", "approval", "planApproval", "codexRecovery", "turnDiagnostics":
+    return true
+  case "notice":
+    return ["auth", "rate_limit", "provider_health", "thread_error", "warning", "error"].contains(card.noticeKind ?? "")
+  default:
+    return false
+  }
 }
 
 /// Desktop's inline proof count: a run of consecutive proof rows becomes one
@@ -2660,9 +2814,15 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry, teamStartCardId: Stri
   case .message(let message):
     let messageTurnId = normalizedWorkTurnId(message.turnId) ?? turnId
     if message.role.lowercased() == "user" {
+      if message.leadInternal && !message.leadUserUpdate {
+        return WorkTurnFoldFacts(role: .history, turnId: messageTurnId, trivial: false)
+      }
       // A queued steer is not a message yet, so it must not split the turn.
       let queued = message.deliveryState?.lowercased() == "queued"
       return WorkTurnFoldFacts(role: queued ? .keep : .boundary, turnId: messageTurnId, trivial: false)
+    }
+    if message.leadInternal && !message.leadUserUpdate {
+      return WorkTurnFoldFacts(role: .history, turnId: messageTurnId, trivial: false)
     }
     let empty = message.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     return WorkTurnFoldFacts(role: .text, turnId: messageTurnId, trivial: empty)
@@ -2759,6 +2919,8 @@ private let workTurnFoldProseStructurePattern = #"(?m)^ {0,3}(?:[-*+] +\S|\d{1,3
 /// markdown-structured prose stays unless the provider labelled it
 /// `commentary`. Short plain narration folds.
 private func workTurnFoldProseStaysVisible(_ message: WorkChatMessage) -> Bool {
+  if message.leadInternal && !message.leadUserUpdate { return false }
+  if message.leadUserUpdate { return true }
   let text = message.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
   guard !text.isEmpty else { return false }
   if text.range(of: workTurnFoldProseProofPattern, options: .regularExpression) != nil
@@ -6024,7 +6186,7 @@ func eventCard(
           icon: "hourglass",
           tint: .warning,
           timestamp: envelope.timestamp,
-          body: message,
+          body: workAdeFreeLocalReset(message, at: workParsedDate(envelope.timestamp) ?? Date()),
           bullets: [],
           metadata: [],
           technicalDetail: detail,
@@ -6983,6 +7145,9 @@ func workPiModelDisplayName(_ metadata: WorkPiModelMetadata) -> String {
 }
 
 private func prettyWorkChatBaseModelName(_ trimmed: String) -> String {
+  if let free = workAdeFreeModel(modelId: trimmed) {
+    return free.displayName
+  }
   if let known = workKnownModelDisplayName(trimmed) {
     return known
   }

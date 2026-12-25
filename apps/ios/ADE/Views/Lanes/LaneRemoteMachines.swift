@@ -5,7 +5,9 @@ import Foundation
 /// desktop's Lanes tab lists every machine (`crossMachineLanes.ts`).
 ///
 /// Every machine's lanes are listed at once, from its last answer or, before
-/// one, from its roster (`showKnown`). A live machine then answers
+/// one, from its roster (`showKnown`). A machine with several checkouts of the
+/// repository is one entry with the lanes of all of them; the focused machine is
+/// one too when it has other checkouts than the open project. A live machine then answers
 /// `lanes.refreshSnapshots` over its roster link (the same rows the focused
 /// machine's list shows, with namespaced lane ids), and its rows take that in
 /// place, without waiting for the other machines. A machine with no live link
@@ -18,10 +20,15 @@ final class LaneRemoteMachinesModel: ObservableObject {
   struct MachineLanes: Equatable, Identifiable {
     let machineKey: String
     let name: String
-    /// The project id and root of the repository's checkout on that machine.
+    /// The project id and root of the repository's main checkout on that
+    /// machine, where a new lane goes. A listed lane can be in another one
+    /// (`SyncService.remoteLaneRepo(laneId:)`).
     let projectId: String
     let rootPath: String?
     let isLive: Bool
+    /// The open computer: its entry holds the lanes of its other checkouts, and
+    /// the open project's own rows are not here.
+    let isFocused: Bool
     let isCloud: Bool
     /// A DAEX Cloud computer that is not up: its lanes come last in the list.
     let isAtRest: Bool
@@ -32,7 +39,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
     let lastUpdateAt: Date?
     var snapshots: [LaneListSnapshot]
     /// Why the last read failed, when the rows are older than the last attempt.
-    let error: String?
+    var error: String?
     var id: String { machineKey }
     /// Live, or dropped a moment ago.
     var countsOnline: Bool { isLive || rowState == .holding }
@@ -45,6 +52,9 @@ final class LaneRemoteMachinesModel: ObservableObject {
   static let readTimeoutNanoseconds: UInt64 = 8_000_000_000
 
   @Published private(set) var machines: [MachineLanes] = []
+  /// `machines` without the open computer, which every list of computers names
+  /// already.
+  var otherMachines: [MachineLanes] { machines.filter { !$0.isFocused } }
   /// Whether every machine has been asked since the last reset: an empty
   /// `machines` before it means "not read yet", not "no lanes".
   @Published private(set) var hasRead = false
@@ -55,7 +65,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
   private var leftMachines: [String: MachineLanes] = [:]
   /// The last answer of each machine: shown while a read runs, after it fails,
   /// and while the machine's link is down.
-  /// Keyed by `laneRemoteReadKey`: a read belongs to one machine's checkout.
+  /// Keyed by the checkout's `id`: a read belongs to one machine's checkout.
   private var lastRead: [String: [LaneListSnapshot]] = [:]
   private var scope = ""
   private static let memoryKey = "lanes-remote"
@@ -91,16 +101,16 @@ final class LaneRemoteMachinesModel: ObservableObject {
     var failures: [String: String] = [:]
     var hasShown = false
     await withTaskGroup(of: (String, Result<[LaneListSnapshot], Error>).self) { group in
-      for repo in repos where fleet.isLive(repo.machineKey) {
+      for repo in repos where Self.isLive(repo.machineKey, sync: sync, fleet: fleet) {
         group.addTask { @MainActor in
           do {
             let snapshots = try await sync.fetchRemoteLaneSnapshots(
               repo: repo,
               timeoutNanoseconds: Self.readTimeoutNanoseconds
             )
-            return (laneRemoteReadKey(repo), .success(snapshots))
+            return (repo.id, .success(snapshots))
           } catch {
-            return (laneRemoteReadKey(repo), .failure(error))
+            return (repo.id, .failure(error))
           }
         }
       }
@@ -128,9 +138,13 @@ final class LaneRemoteMachinesModel: ObservableObject {
   /// list with a last answer that has the lane.
   func hasAnswered(without laneId: String, sync: SyncService) -> Bool {
     guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey else { return false }
-    let answers = lastRead.filter { $0.key.hasPrefix("\(machineKey)|") }.values
+    let answers = lastRead.filter { $0.key.hasPrefix("\(machineKey)|") }
     guard !answers.isEmpty else { return false }
-    let named = answers.flatMap { $0 } + (sync.remoteLaneRepo(machineKey: machineKey).map(laneRemoteRosterSnapshots) ?? [])
+    // The lane can be in any of its checkouts, so each of them has to answer.
+    let checkouts = (sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject())
+      .filter { $0.machineKey == machineKey }
+    guard checkouts.allSatisfy({ answers[$0.id] != nil }) else { return false }
+    let named = answers.values.flatMap { $0 } + checkouts.flatMap(laneRemoteRosterSnapshots)
     return !laneSnapshotsWithoutCloudMainCheckout(named, machineKey: machineKey, sync: sync).contains { $0.lane.id == laneId }
   }
 
@@ -148,10 +162,14 @@ final class LaneRemoteMachinesModel: ObservableObject {
   private func shownRepos(sync: SyncService, fleet: MachineFleet) -> [WorkRemoteMachineRepo] {
     let now = Date()
     return sync.shownRemoteReposForActiveProject().filter { repo in
-      guard let machine = fleet.machine(for: repo.machineKey), machine.rowState == .updating, !machine.isCloud,
+      guard repo.machineKey != sync.focusedMachineKey, let machine = fleet.machine(for: repo.machineKey), machine.rowState == .updating, !machine.isCloud,
             let lastUpdateAt = machine.lastUpdateAt else { return true }
       return now.timeIntervalSince(lastUpdateAt) < MachineRowState.redialingWindow
     }
+  }
+
+  private static func isLive(_ machineKey: String, sync: SyncService, fleet: MachineFleet) -> Bool {
+    machineKey == sync.focusedMachineKey ? sync.isFocusedAndLive(machineKey) : fleet.isLive(machineKey)
   }
 
   /// A lane's row and its computer: also of a computer that left the list.
@@ -168,13 +186,13 @@ final class LaneRemoteMachinesModel: ObservableObject {
   private func show(sync: SyncService, fleet: MachineFleet, failures: [String: String]) {
     var next: [MachineLanes] = []
     for repo in shownRepos(sync: sync, fleet: fleet) {
-      let key = laneRemoteReadKey(repo)
-      let machine = fleet.machine(for: repo.machineKey)
-      let isLive = machine?.state == .live
-      let rowState = machine?.rowState ?? .connected
+      let isFocused = repo.machineKey == sync.focusedMachineKey
+      let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
+      let isLive = isFocused ? sync.isFocusedAndLive(repo.machineKey) : machine?.state == .live
+      let rowState = isFocused ? sync.focusedRowState : machine?.rowState ?? .connected
       let isCloud = sync.isCloudFleetKey(repo.machineKey)
       let chats = Dictionary(grouping: repo.chats, by: \.laneId)
-      let read = laneRemoteKnownSnapshots(repo, lastRead: lastRead[key], isLive: isLive)
+      let read = laneRemoteKnownSnapshots(repo, lastRead: lastRead[repo.id], isLive: isLive)
       // Badge counts by the Hub's rule, from that machine's roster. An ADE
       // Cloud lane computer's main checkout is only its lane's clone: left out,
       // as on desktop (`crossMachineLanes.ts`).
@@ -185,18 +203,27 @@ final class LaneRemoteMachinesModel: ObservableObject {
         return next
       }
       LaneEdits.shared.settle(with: snapshots)
+      // Another checkout of a listed machine: its lanes join that entry. A lane
+      // id both name is the first one's, where a command for it goes too.
+      if let index = next.firstIndex(where: { $0.machineKey == repo.machineKey }) {
+        let listed = Set(next[index].snapshots.map(\.lane.id))
+        next[index].snapshots += snapshots.filter { !listed.contains($0.lane.id) }
+        if next[index].error == nil { next[index].error = failures[repo.id] }
+        continue
+      }
       next.append(MachineLanes(
         machineKey: repo.machineKey,
         name: repo.machineName,
         projectId: repo.projectId,
         rootPath: repo.rootPath,
         isLive: isLive,
+        isFocused: isFocused,
         isCloud: isCloud,
         isAtRest: isCloud && !isLive && sync.cloudServerInstance(fleetKey: repo.machineKey)?.isAwake != true,
         rowState: rowState,
         lastUpdateAt: rowState == .connected ? nil : machine?.lastUpdateAt,
         snapshots: snapshots,
-        error: failures[key]
+        error: failures[repo.id]
       ))
       leftMachines[repo.machineKey] = nil
     }
@@ -236,11 +263,6 @@ final class LaneRemoteMachinesModel: ObservableObject {
     if !machines.isEmpty { machines = [] }
     if hasRead { hasRead = false }
   }
-}
-
-/// One machine's checkout of the repository: a read result belongs to it.
-func laneRemoteReadKey(_ repo: WorkRemoteMachineRepo) -> String {
-  "\(repo.machineKey)|\(repo.projectId)"
 }
 
 /// Lane rows from a machine's roster alone: name, branch, color and type.

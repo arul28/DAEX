@@ -755,6 +755,14 @@ account bearer. The plan rules, hours, disk and cleanups are in
   can't leave the account over, and an account over its plan gets
   `over_plan_limits` for a move as for a create. About 25 may be awake at once
   (`AWAKE_COMPUTER_CAP`).
+- A resize, a disk grow or an update, the computer's own too, answers 409
+  `computer_busy` while its computer moves (either end) or is part of a server job
+  (`computerJobBusy`); a move doesn't start on such a computer, nor beside an
+  update, a resize or a delete (`moveCollision`). A person's delete of a
+  computer in a server's move or copy, and its sleep or stop in a move, answer
+  the same 409 (`serverJobHolds`). What fits a move to a
+  smaller disk, how its copy is checked and who pays meanwhile:
+  [the feature doc](../../docs/features/ade-cloud/README.md), "Size change".
 - An outside agent (ADE MCP: lane metadata `ade_made_by_agent: "mcp"`, a
   launch's `madeBy.agent: "mcp"`, or `origin: "mcp"` on a copy, move, start or
   sent message) on the free plan (`past_due` included) is refused with 403
@@ -1381,9 +1389,10 @@ owner email when it stops a call; until its real cost is in, a call counts at
 what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
 (default $20) the owner gets one email and nothing stops. It is part of the
 month's cost estimate, and the daily report has its own line. An account with
-neither GitHub nor a card may use $0.50 a day of it, and ten turns in a row
-with no ad to show pause these calls for the account until one comes
-(migration `0156`). Before a rollback to a Worker from before 0156, set
+neither GitHub nor a card may use $0.50 a day of it (a call goes only when a
+usual answer still fits, so one very long answer can end past it), and ten ad
+requests in a row with no ad to show, a long turn's timed ones too, pause these
+calls for the account until one comes (migration `0156`). Before a rollback to a Worker from before 0156, set
 `free_models_fallback` to `off`, and check that Terra and Sol answer nobody:
 that Worker has no cap for every account together. Its minute cron also settles
 a stopped answer whose cost it can't read at a guess, which gives that call's
@@ -1856,11 +1865,16 @@ the account (`accountErasure.ts`: lane shares, the getting-started email,
 projects, the GitHub App grant, then `cloud/accountDeletion.ts`, which ends
 with the push relay's purge). The machine list and the computers' logs go too
 (`forgetDeletedAccountComputers`). Some rows stay under the one-way hash
-`deleted:<sha256>`: the anti-abuse claims, blocks, referrals and paid promo
-codes (with the hashes of the computers the account was seen on), and the
-computers' usage and cost rows for the cost report. The `cloud_accounts` row
-stays under the account ID, marked deleted, so the minute cron deletes a
-computer whose create was still running.
+`deleted:<sha256>`: the anti-abuse claims, blocks (with their email and
+network hashes), abuse events, owner alerts, referrals, survey rewards and
+paid promo codes (with the hashes of the computers the account was seen on),
+and the computers', iPhones' and DAEX Free Models' usage and cost rows for the
+cost report. Its network rows (`cloud_free_ip_accounts`,
+`cloud_unverified_ip_accounts`) and its sign-up address (`cloud_signup_ips`)
+stay under that hash too, but only for the rest of their seven days
+(`pruneUnverifiedSpend`, hourly), so deleting an account doesn't empty its
+network's counts. The `cloud_accounts` row stays under the account ID, marked
+deleted, so the minute cron deletes a computer whose create was still running.
 
 Tokens are checked offline, so a computer still signed in can write again
 until its token expires (about an hour for a device sign-in). The webhook

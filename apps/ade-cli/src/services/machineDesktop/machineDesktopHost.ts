@@ -94,6 +94,7 @@ export type MachineDesktopStreamFanout = {
     connectionId: string;
     viewerLabel?: string | null;
     acknowledgements?: boolean;
+    highRefresh?: boolean;
     sink: MacDesktopSyncStreamSink;
   }): Promise<SyncMacDesktopStreamSubscribeResult>;
   unsubscribe(subscriptionId: string, connectionId?: string | null): { ok: boolean };
@@ -394,6 +395,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       now: now(),
       idleTimeoutMs: idleTimeoutOf(session),
       physicalViewOnly: () => physical?.viewOnly() !== false,
+      physicalDisplayMode: () => physical?.displayMode(session.id),
     });
 
   /** Opening apps and listing windows belong to a private desktop only. */
@@ -767,6 +769,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       const connectionId = sink.connectionId;
       const key = `${connectionId}\n${subscriptionId}`;
       const existing = session.subscriptions.get(key);
+      let displayUnchanged = false;
       if (payload.displayMode !== undefined) {
         if (!existing || session.kind !== "physical" || (payload.displayMode !== "virtual" && payload.displayMode !== "shared")) {
           fail(CODES.invalidArgs, "Changing display mode needs an active display subscription.");
@@ -777,7 +780,14 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
         const size = parseSize({
           resolution: payload.displayMode === "virtual" ? "fit" : undefined, fit: payload.fit,
         });
-        await physicalOf().changeDisplay(session.id, subscriptionId, sink, holder, size.kind === "fit" ? size.size : undefined);
+        const changed = await physicalOf().changeDisplay(
+          session.id,
+          subscriptionId,
+          sink.connectionId,
+          holder,
+          size.kind === "fit" ? size.size : undefined,
+        );
+        displayUnchanged = changed.unchanged;
       }
       if (payload.localCursor !== undefined) {
         if (!existing || session.kind !== "physical" || typeof payload.localCursor !== "boolean") {
@@ -806,7 +816,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
             existing.result.height = session.display.height;
           }
         }
-        return { ...existing.result, sessionId: session.id };
+        return { ...existing.result, ...(displayUnchanged ? { displayUnchanged: true } : {}), sessionId: session.id };
       }
       if (startingViewers.has(key) || liveSessions().some((candidate) => candidate.subscriptions.has(key))) {
         fail(CODES.invalidArgs, "This screen subscription is already in use.");

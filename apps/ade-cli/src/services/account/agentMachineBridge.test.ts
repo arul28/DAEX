@@ -87,6 +87,7 @@ vi.mock("./accountMachineDirectoryService", async (importActual) => ({
             platform: "darwin",
             lastSeenAt: Date.now(),
           },
+          { machineKey: "machine-trees", deviceId: "device-trees", name: "Trees", online: true, platform: "darwin", lastSeenAt: Date.now() },
           ...["Sleeper before", "Sleeper after"].map((name, index) => ({
             name, machineKey: `machine-sleeper-${index}`, deviceId: `device-sleeper-${index}`, online: true, platform: "linux", lastSeenAt: Date.now(),
             cloud: { state: "running", stateAt: 0 },
@@ -171,6 +172,17 @@ vi.mock("./pairedRemoteConnector", async () => {
               { projectId: "project-sandbox", rootPath: "/srv/sandbox/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", lastOpenedAt: 1 },
             ];
           }
+          // One checkout, and a lane's worktree of it that was opened last.
+          if (args.target.pairedMachine?.machineKey === "machine-trees") {
+            const gitOriginUrl = "https://github.com/example/repo.git";
+            return [
+              { projectId: "project-main", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl, lastOpenedAt: 1, worktreeOf: null },
+              {
+                projectId: "project-worktree", rootPath: "/srv/trees/lane", displayName: "lane", gitOriginUrl, lastOpenedAt: 2,
+                worktreeOf: { rootPath: "/srv/repo", displayName: "repo" },
+              },
+            ];
+          }
           return [{ projectId: "project-b", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git" }];
         }
         if (method === "ade/actions/call" && params.name === "run_ade_action") {
@@ -239,12 +251,12 @@ describe("agent machine bridge", () => {
       scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
       method: "ade/actions/call",
       params: { name: "run_ade_action", arguments: { domain: "chat", action: "createSession", args: {} } },
-      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", ...(wakeToken ? { wakeToken } : {}) },
+      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone", ...(wakeToken ? { wakeToken } : {}) },
     });
 
     const forwarded = target.received.find((entry) => entry.method === "ade/actions/call");
     expect(forwarded?.params.projectId).toBe("project-b");
-    expect(forwarded?.params.remoteCaller).toMatchObject({ chatSessionId: "chat-a", permissionLevel: "full-auto" });
+    expect(forwarded?.params.remoteCaller).toMatchObject({ chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone" });
     if (wakeToken) expect(forwarded?.params.remoteCaller).toMatchObject({ wakeToken });
     else expect(forwarded?.params.remoteCaller).not.toHaveProperty("wakeToken");
     expect(answer.machine).toEqual({ machineKey: "machine-b", name: "Mac mini", platform: "darwin" });
@@ -628,11 +640,11 @@ describe("agent machine bridge", () => {
   it("lands a chat's calls in the checkout holding its work copy, and keeps that pick", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     const bridge = createAgentMachineBridge({ appVersion: "test" });
-    const callFrom = async (chatSessionId: string) => {
+    const callFrom = async (chatSessionId: string, kind: "repo" | "anyProject" = "repo") => {
       target.received.length = 0;
       await bridge.call({
         machine: "Studio",
-        scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+        scope: { kind, originUrl: "git@github.com:example/repo.git" },
         method: "ade/actions/call",
         params: { name: "run_ade_action", arguments: { domain: "lane", action: "list", args: {} } },
         caller: { chatSessionId },
@@ -651,10 +663,33 @@ describe("agent machine bridge", () => {
     target.copyRoots["chat-copy"] = ["/srv/repo", "/srv/sandbox/repo"];
     expect(await callFrom("chat-copy")).toEqual({ landedIn: "project-sandbox", asked: 0 });
 
+    // A call any project there may answer (closing a shell by its id) goes there too, also as the chat's first.
+    expect(await callFrom("chat-copy", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 0 });
+    target.copyRoots["chat-close"] = ["/srv/sandbox/repo"];
+    expect(await callFrom("chat-close", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 1 });
+
     // An older ADE there has no such lookup: the usual pick, kept from then on.
     target.copyRoots["chat-old"] = "refuse";
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 1 });
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 0 });
+  });
+
+  // A lane's worktree registered as a project holds copies too, but only its
+  // own id, path or name picks it.
+  it.each(["repo", "anyProject"] as const)("never moves a chat's %s call onto a linked worktree, nor asks about one", async (kind) => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    target.copyRoots["chat-tree"] = ["/srv/trees/lane"];
+    target.received.length = 0;
+    await bridge.call({
+      machine: "Trees",
+      scope: { kind, originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "lane", action: "list", args: {} } },
+      caller: { chatSessionId: "chat-tree" },
+    });
+    const calls = target.received.filter((entry) => entry.method === "ade/actions/call");
+    expect(calls.map((entry) => [entry.params.name, entry.params.projectId])).toEqual([["run_ade_action", "project-main"]]);
   });
 
   it("does not start a sleeping cloud computer for quiet peer or routeQuietly completions", async () => {

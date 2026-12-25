@@ -134,7 +134,7 @@ A tool is never gated because of what its name contains. `mcp:studio:edit_clip` 
 | claude, `fallback: "deny"` | **enforced**, or best-effort when an allow entry names one MCP tool | The tool lists and the MCP scope, both applied up front. See [above](#what-fallback-deny-does-on-claude). |
 | claude, `fallback: "ask"` | best-effort | The same two lists, plus a `canUseTool` callback. Residual: the ask verdict needs the Agent SDK to call DAEX's gate. On 0.3.280 it does for MCP tools and for commands that change things, but not for a command that Claude Code classifies as read-only, which runs without an approval. A Claude setting loaded through `settingSources` (`permissions.allow`, or `permissions.defaultMode: auto`) can also approve an unlisted tool before the gate runs. |
 | codex | best-effort | `approvalPolicy: on-request` with a `workspace-write` sandbox. The policy governs sandbox **escapes** and **MCP tool calls**. An escape needs a `sandboxRoot` to be auto-accepted. An MCP tool call is judged on its tool name. See [below](#codex-mcp-tool-calls). |
-| cursor | unsupported | The Cursor SDK takes a mode preset, not a rule set. |
+| cursor | unsupported | The Cursor SDK takes a mode preset, not a rule set. DAEX judges only MCP calls and Cursor's MCP resource tools by the policy. When the preset asks about another tool, `fallback: "deny"` refuses it unless `allowedTools` names it. |
 | droid | unsupported | The Factory SDK takes an autonomy level, not a rule set. |
 | opencode | unsupported | OpenCode takes an agent profile, not a rule set. |
 | pi | unsupported | The Pi SDK takes a tool policy DAEX derives from the session mode. |

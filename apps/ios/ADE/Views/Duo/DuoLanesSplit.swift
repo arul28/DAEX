@@ -208,7 +208,7 @@ extension LanesTabView {
           }
         }
       }
-      ForEach(remoteLanes.machines.filter { !syncService.isCloudFleetKey($0.machineKey) }) { machine in
+      ForEach(remoteLanes.otherMachines.filter { !syncService.isCloudFleetKey($0.machineKey) }) { machine in
         Button {
           machineFilter = .machine(machine.machineKey)
         } label: {

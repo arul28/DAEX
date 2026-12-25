@@ -6,7 +6,7 @@ import { Archive, ArrowClockwise, CaretDown, CaretRight, Circle, CircleDashed, C
 import { AnimatePresence, motion } from "motion/react";
 import { BranchIcon, LaneIcon } from "../ui/vcsIcons";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
-import { isTrackedAgentCliToolType, type LaneSummary, type OpenProjectBinding, type PrSummary, type TerminalSessionSummary } from "../../../shared/types";
+import type { LaneSummary, OpenProjectBinding, PrSummary, TerminalSessionSummary } from "../../../shared/types";
 import { isHiddenFromWork } from "../../../shared/types/sessions";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { openLanePr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
@@ -17,12 +17,12 @@ import { useArchivedMissingLaneIds } from "./useArchivedMissingLanes";
 import {
   canonicalInputFromSummary,
   effectiveSessionFilingBuckets,
+  filesAsSettled,
   sessionCanonicalUiState,
   sessionNeedsYou,
   sessionStatusBucket,
   type SessionFilingBucket,
 } from "../../lib/terminalAttention";
-import { scheduledWakeState, sessionTurnStallMs } from "../../../shared/sessionStatusPresentation";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
 import { rootAppStoreApi, selectActiveProjectRoot, useAppStore, useRootAppStore } from "../../state/appStore";
 import { isSavedTerminalSession } from "../../state/cloudSavedTerminals";
@@ -81,14 +81,25 @@ import { useWorkLaneReorder } from "./useWorkLaneReorder";
 import { WorkStackRail } from "./WorkStackRail";
 import { LaneFocusStatusDot } from "./LaneFocusStatusDot";
 import {
+  EMPTY_WORK_GROUP_FOCUS,
   EMPTY_WORK_SEEN_AT,
+  appendFocusQueueSlices,
+  collectNestedOwnedByRoots,
+  collectOwnedOutsideLaneIds,
+  collectWorkGroupFocus,
+  countDoneAgentSessions,
   floatReturnedLanes,
+  selectFocusQueueSlices,
   workFocusQueueBuckets,
+  workRowFocus,
   type WorkFocusQueueBuckets,
+  type WorkGroupFocusRoster,
   type WorkLaneFocus,
   type WorkLaneFocusStatus,
 } from "./workLaneFocus";
 import {
+  filterRosterStable,
+  laneFocusRowsCached,
   lastActivityMsForSessions,
   parseIsoTimestampCached,
   summarizeLaneFocusCached,
@@ -146,13 +157,15 @@ import {
   type HandoffLaunchJob,
 } from "../../lib/handoffLaunchJobs";
 import {
+  isWorkAgentSession,
   nestedSubagentMark,
   parentsWithAnyBusySubagents,
-  sessionParentOrLauncherId,
   buildWorkNesting,
   type NestedSubagentMark,
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
+import { WorkLeadsShelf, type WorkLeadShelfItem } from "../leads/WorkLeadsShelf";
+import { managedChildrenByParent, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
 import { QUIET_LABEL_CLASS } from "./sessionListStyles";
 import { usePendingChatLaunchLaneIds } from "../../state/chatLaunchStore";
 import { openPrInChatToolsPane } from "../chat/chatPrPaneRequests";
@@ -172,13 +185,14 @@ import { BRAND } from "../../../shared/brand";
 import {
   UNGROUPED_WORK_GROUP_KEY,
   collectWorkGroups,
-  evaluateWorkGroupFocus,
+  compareWorkGroupLaneClusterOrder,
+  compareWorkGroupMemberOrder,
+  compareWorkGroupOrder,
   resolveWorkGroupAccentColor,
   sameWorkGroup,
   workGroupCanonicalKey,
   workGroupKey,
   type SessionWorkGroup,
-  type WorkGroupMemberFocusInput,
 } from "../../../shared/workGroups";
 import {
   WORK_GROUP_LANE_DND_MIME,
@@ -201,7 +215,30 @@ const EMPTY_SESSIONS: TerminalSessionSummary[] = [];
 const EMPTY_LANE_IDS: string[] = [];
 const EMPTY_FOCUS_BUCKETS: WorkFocusQueueBuckets = { urgent: [], done: [] };
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
-const EMPTY_SUBAGENTS_MAP: ReadonlyMap<string, TerminalSessionSummary[]> = new Map();
+
+type UnfilteredWorkGroupMeta = {
+  hasLive: boolean;
+  snoozedCount: number;
+  settledCount: number;
+  createdMs: number | null;
+  latestMs: number | null;
+  hasPinnedLiveLane: boolean;
+  hasPinnedAnyLane: boolean;
+  /** Each lane cluster's sort times, by `WorkGroupMember.laneKey`: its live chats only. */
+  liveLaneTimes: Map<string, { createdMs: number | null; latestMs: number | null }>;
+};
+
+const EMPTY_WORK_GROUP_META_MAP: ReadonlyMap<string, UnfilteredWorkGroupMeta> = new Map();
+
+function parseFiniteMs(iso: string | null | undefined): number | null {
+  const parsed = parseIsoTimestampCached(iso);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function maxFiniteMs(current: number | null, candidate: number | null): number | null {
+  if (candidate === null) return current;
+  return current === null || candidate > current ? candidate : current;
+}
 const WORK_GROUP_DRAG_OVER_CLASS =
   "bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] ring-1 ring-[color-mix(in_srgb,var(--color-accent)_50%,transparent)]";
 const WORK_GROUP_MOVE_HERE_BADGE = (
@@ -217,10 +254,6 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
     if (!b.has(id)) return false;
   }
   return true;
-}
-
-function isWorkAgentSession(session: TerminalSessionSummary): boolean {
-  return isChatToolType(session.toolType) || isTrackedAgentCliToolType(session.toolType);
 }
 
 function buildNestedSubagentBriefItems(
@@ -430,6 +463,8 @@ type ForeignLaneEntry = {
   /** Filing over the full row, for the parents' subagent marks. */
   fullNesting: WorkNesting<TerminalSessionSummary>;
   shelf: WorkLaneShelf | null;
+  /** Unfiltered Focus fold state, invariant under active filters (mirrors local `foldedLaneIds`). */
+  foldedBusy: boolean;
   /** Rolled-up lane status for the header dot; null when nothing is live. */
   focusStatus: WorkLaneFocusStatus | null;
   focusFailed: boolean;
@@ -444,6 +479,48 @@ type WorkLaneShelf = "working" | "snoozed" | "settled";
 /** Snoozed and Settled: their lanes render flat, because the shelf names the tier. */
 function isQuietLaneShelf(shelf: WorkLaneShelf | null): shelf is "snoozed" | "settled" {
   return shelf === "snoozed" || shelf === "settled";
+}
+
+/**
+ * Reconcile an ungrouped lane's shelf with the ungrouped rows actually visible
+ * while a search, chip, or lane filter is active (mirroring Workstream Group
+ * shelving):
+ * - Visible active hits (including untucked Lead children or pending handoffs)
+ *   never file under Snoozed/Settled: keep `"working"` when Focus folded the
+ *   lane there, else lift to Active (`null`).
+ * - Quiet-only visible hits file under Settled/Snoozed — never under Working
+ *   or buried in a nested tail.
+ * - Lanes with zero visible ungrouped rows keep their unfiltered shelf.
+ */
+function resolveFilteredLaneShelf(args: {
+  unfilteredShelf: WorkLaneShelf | null;
+  visibleActiveCount: number;
+  visibleSnoozedCount: number;
+  visibleSettledCount: number;
+  unfilteredSnoozedCount: number;
+  unfilteredSettledCount: number;
+}): WorkLaneShelf | null {
+  const {
+    unfilteredShelf,
+    visibleActiveCount,
+    visibleSnoozedCount,
+    visibleSettledCount,
+    unfilteredSnoozedCount,
+    unfilteredSettledCount,
+  } = args;
+  if (visibleActiveCount > 0) {
+    return unfilteredShelf === "working" ? "working" : null;
+  }
+  if (visibleSnoozedCount + visibleSettledCount > 0) {
+    if (visibleSettledCount > 0 && visibleSnoozedCount === 0) return "settled";
+    if (visibleSnoozedCount > 0 && visibleSettledCount === 0) return "snoozed";
+    if (unfilteredSnoozedCount + unfilteredSettledCount > 0) {
+      return unfilteredSettledCount > unfilteredSnoozedCount ? "settled" : "snoozed";
+    }
+    // Total fallback when all unfiltered own rows are owned outside the lane (e.g. untucked filtered hits).
+    return visibleSettledCount > visibleSnoozedCount ? "settled" : "snoozed";
+  }
+  return unfilteredShelf;
 }
 
 type ClusterableLaneItem =
@@ -539,19 +616,33 @@ function countUnexcluded(
 }
 
 /**
- * A lane's own top-level rows: neither nested under a parent nor drawn in a
- * Workstream Group, which shows its chats in the group instead of the lane.
- * Feed it the unfiltered roster, so a search never changes the count.
+ * A lane's own top-level rows: neither nested under a parent, nor owned
+ * outside this lane (active Leads on the top Leads shelf, Workstream Group
+ * members, or cross-lane/group tucked children). Feed it the unfiltered
+ * roster, so a search never changes the count.
  */
 function countLaneOwnRows(
   sessions: readonly TerminalSessionSummary[],
   excluded: ReadonlySet<string>,
+  ownedOutsideLaneIds: ReadonlySet<string>,
 ): number {
   let count = 0;
   for (const session of sessions) {
-    if (!session.workGroup && !excluded.has(session.id)) count += 1;
+    if (!session.workGroup && !excluded.has(session.id) && !ownedOutsideLaneIds.has(session.id)) count += 1;
   }
   return count;
+}
+
+/**
+ * Whether a visible session renders as an ungrouped row of its own lane
+ * (neither nested/excluded, nor on the Leads shelf, nor in a Workstream Group).
+ */
+function isVisibleOwnLaneRow(
+  session: TerminalSessionSummary,
+  visibleExcludedIds: ReadonlySet<string>,
+  activeLeadIds: ReadonlySet<string>,
+): boolean {
+  return !visibleExcludedIds.has(session.id) && !activeLeadIds.has(session.id) && !session.workGroup;
 }
 
 /**
@@ -564,23 +655,16 @@ function quietShelfForRows(
   snoozed: readonly TerminalSessionSummary[],
   settled: readonly TerminalSessionSummary[],
   excluded: ReadonlySet<string>,
+  ownedOutsideLaneIds: ReadonlySet<string>,
 ): "snoozed" | "settled" | null {
-  let snoozedRows = countLaneOwnRows(snoozed, excluded);
-  let settledRows = countLaneOwnRows(settled, excluded);
+  let snoozedRows = countLaneOwnRows(snoozed, excluded, ownedOutsideLaneIds);
+  let settledRows = countLaneOwnRows(settled, excluded, ownedOutsideLaneIds);
   if (snoozedRows + settledRows === 0) {
     snoozedRows = countUnexcluded(snoozed, excluded);
     settledRows = countUnexcluded(settled, excluded);
   }
   if (snoozedRows + settledRows === 0) return null;
   return settledRows > snoozedRows ? "settled" : "snoozed";
-}
-
-/**
- * Whether a row files on the Settled shelf. A pin outranks settling, as it
- * does for a lane: a pinned chat stays up in the active run.
- */
-function filesAsSettled(bucket: SessionFilingBucket | null, session: TerminalSessionSummary): boolean {
-  return bucket === "settled" && !session.pinned;
 }
 
 function partitionQuietSessions(
@@ -899,17 +983,22 @@ const StickyGroupHeader = memoWithLatestHandlers<StickyGroupHeaderProps>(functio
   // PR badge off the edge. Non-lane group headers keep their sub-label.
   const showBranchCluster = !isLane && branchText.length > 0;
   const resolvedLabel = namingLane ? "Naming lane…" : label;
-  const laneHeaderTitle = branchText ? `${resolvedLabel} · ${branchText}` : resolvedLabel;
+  // Count placement. Every disclosure follows the same rule: collapsed folds
+  // the hidden item count into the label (`Settled (12)`, `Lane name (3)`),
+  // expanded shows the bare label because the rows themselves are visible.
+  const showInlineCount = collapsed;
+  const baseHeaderTitle = branchText ? `${resolvedLabel} · ${branchText}` : resolvedLabel;
+  // Fold `countSuffix` into the hover title while collapsed so narrow truncated
+  // headers (e.g. Working shelf with `· N done`) still expose the done count.
+  const laneHeaderTitle = showInlineCount && countSuffix
+    ? `${baseHeaderTitle} (${count}${countSuffix})`
+    : baseHeaderTitle;
   // `laneSurfaceTint` is now consulted for its TEXT channel only. The background,
   // border, and left-accent it also returns are deliberately unused here: surface
   // is reserved for interaction, so the lane accent moved onto the lane NAME.
   // Lane = accent colour + LaneIcon, branch = muted + BranchIcon, never crossed.
   const laneTint = laneSurfaceTint(accentColor, "pastel");
   const laneLabelColor = isLane ? laneTint.text ?? accentColor ?? undefined : undefined;
-  // Count placement. Every disclosure follows the same rule: collapsed folds
-  // the hidden item count into the label (`Settled (12)`, `Lane name (3)`),
-  // expanded shows the bare label because the rows themselves are visible.
-  const showInlineCount = collapsed;
   // The chevron is a second hit target for the SAME toggle, never decoration —
   // it looks like the control, so it has to behave like it. It cannot live
   // inside the label button: it sits at the far end of the trailing cluster,
@@ -1013,7 +1102,7 @@ const StickyGroupHeader = memoWithLatestHandlers<StickyGroupHeaderProps>(functio
           // two drag sources never nest.
           {...(busyLabel ? {} : isLane ? dragProps ?? {} : {})}
           {...(heading
-            ? { role: "heading" as const, "aria-level": 3, "aria-label": `${resolvedLabel} (${count})` }
+            ? { role: "heading" as const, "aria-level": 3, "aria-label": `${resolvedLabel} (${count}${showInlineCount ? countSuffix : ""})` }
             : {})}
         >
           {groupDropActive ? (
@@ -1042,7 +1131,7 @@ const StickyGroupHeader = memoWithLatestHandlers<StickyGroupHeaderProps>(functio
               {...(isQuietLane
                 ? { "aria-label": `${resolvedLabel} (${count} quiet)` }
                 : heading
-                  ? { "aria-label": `${resolvedLabel} (${count})` }
+                  ? { "aria-label": `${resolvedLabel} (${count}${showInlineCount ? countSuffix : ""})` }
                   : {})}
             >
               {icon}
@@ -1351,6 +1440,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   loadingMoreSettled = false,
   onLoadMoreSettled,
   resolveSessionRuntimePin,
+  onNewLead,
   onAssignWorkGroupSessions,
   onDissolveWorkGroupSessions,
   onUpdateWorkGroupSessions,
@@ -1516,6 +1606,8 @@ export const SessionListPane = React.memo(function SessionListPane({
    * so the archived-lane read goes to that machine rather than the tab's.
    */
   resolveSessionRuntimePin: (session: TerminalSessionSummary) => OpenProjectBinding | null;
+  /** Opens a new Work draft in Lead mode from the Leads shelf `+` button. */
+  onNewLead?: () => void;
   onAssignWorkGroupSessions: (
     targets: ReadonlyArray<{
       sessionId: string;
@@ -2061,14 +2153,16 @@ export const SessionListPane = React.memo(function SessionListPane({
   // `sessionFilingBucket` and which also folds settled-chat children) — so a
   // lane where everything is snoozed but one
   // row has raised its hand is not snoozed here either, for free.
+  const localEffectiveFilingBuckets = useMemo(
+    () => effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered),
+    [allSessionsUnfiltered, effectiveFilingBucketsProp],
+  );
   const unfilteredQuietBuckets = useMemo(() => {
     const snoozed = new Set<string>();
     const settled = new Set<string>();
     const all = new Set<string>();
-    const buckets = effectiveFilingBucketsProp
-      ?? effectiveSessionFilingBuckets(allSessionsUnfiltered);
     for (const session of allSessionsUnfiltered) {
-      const bucket = buckets.get(session.id) ?? null;
+      const bucket = localEffectiveFilingBuckets.get(session.id) ?? null;
       if (bucket === "snoozed") {
         snoozed.add(session.id);
         all.add(session.id);
@@ -2078,8 +2172,14 @@ export const SessionListPane = React.memo(function SessionListPane({
       }
     }
     return { snoozed, settled, all };
-  }, [allSessionsUnfiltered, effectiveFilingBucketsProp]);
+  }, [allSessionsUnfiltered, localEffectiveFilingBuckets]);
   const unfilteredQuietIdSet = unfilteredQuietBuckets.all;
+  /** The part of its Workstream Group that a chat of this tab files into. */
+  const quietTierOf = useCallback((sessionId: string): "active" | "snoozed" | "settled" => (
+    unfilteredQuietBuckets.settled.has(sessionId)
+      ? "settled"
+      : unfilteredQuietBuckets.snoozed.has(sessionId) ? "snoozed" : "active"
+  ), [unfilteredQuietBuckets]);
   const prevUnfilteredSessionsByLaneRef = useRef<Map<string, TerminalSessionSummary[]>>(new Map());
   const unfilteredSessionsByLane = useMemo(() => {
     const map = new Map<string, TerminalSessionSummary[]>();
@@ -2105,41 +2205,318 @@ export const SessionListPane = React.memo(function SessionListPane({
     prevUnfilteredSessionsByLaneRef.current = map;
     return map;
   }, [allSessionsUnfiltered]);
-  const visibleSessionIdSet = useMemo(
-    () => new Set(allSessions.map((session) => session.id)),
-    [allSessions],
+  // Cross-machine unfiltered roster (local + every foreign lane): used for
+  // turn-stall clocks, busy-subagent parent discovery, and cross-machine /
+  // cross-lane Lead parent resolution during Work sidebar nesting.
+  const clockSessions = useMemo(
+    () => (foreignRows.length === 0
+      ? allSessionsUnfiltered
+      : [...allSessionsUnfiltered, ...foreignRows.flatMap((row) => row.sessions)]),
+    [allSessionsUnfiltered, foreignRows],
   );
-  // Same-lane `spawnKind: "subagent"` chats nest under the parent in by-lane
-  // list mode only. Status, time, and the board stay flat so a swarm cannot
-  // hide inside a column that is supposed to be one row per session.
-  const nestSubagents = isByLane && !boardReplacesList;
+  const clockSessionById = useMemo(
+    () => new Map(clockSessions.map((session) => [session.id, session] as const)),
+    [clockSessions],
+  );
+  // Foreign lanes worth a row: ones with chats, after the same search, lane, and
+  // chip filters the local list applies. Lanes elsewhere with nothing running
+  // stay out of the sidebar — the union is about work in flight, not an inventory.
+  //
+  // This is the RENDER list. Anything deciding a lane's SHAPE rather than its
+  // visibility must read `foreignRows` instead, so the column does not reshape
+  // as the user types (see `headerlessLaneIds`).
+  const visibleForeignRows = useMemo(() => {
+    if (foreignRows.length === 0) return EMPTY_FOREIGN_ROWS;
+    const query = q.trim().toLowerCase();
+    const nowMs = foreignFilingNowMs;
+    const rows: CrossMachineLaneRow[] = [];
+    for (const row of foreignRows) {
+      if (laneFilterActive && row.lane.id !== normalizedFilterLaneId) continue;
+      const effectiveFilingBuckets = filingBucketsForForeignSessions(row.sessions);
+      const matched = query || chipFiltersActive
+        ? row.sessions.filter((session) => {
+            if (query && !`${primarySessionLabel(session)} ${row.lane.name} ${laneDisplayName(row.lane)}`.toLowerCase().includes(query)) {
+              return false;
+            }
+            return !chipFiltersActive || matchesWorkSessionFilters(session, workSessionFilters, {
+              nowMs,
+              // PR summaries are local to the active runtime. Fail closed for a
+              // remote lane instead of incorrectly treating an unknown PR as open.
+              laneHasPr: () => false,
+              laneIsDirty: (laneId) => laneId === row.lane.id && row.lane.status.dirty,
+              machineId: row.computerGone ? ADE_CLOUD_MACHINE_ID : filterMachineIdOf(machineIdOfSlot(row.machineId), row.binding),
+              effectiveFilingBuckets,
+            });
+          })
+        : row.sessions;
+      // A filter that removed nothing keeps the original array, so the row below
+      // stays referentially identical instead of being rebuilt every keystroke.
+      const sessions = matched.length === row.sessions.length ? row.sessions : matched;
+      if (sessions.length === 0) continue;
+      // Another machine's Primary is still a Primary: it takes the same reserved
+      // purple as this machine's, which is what makes "purple = Primary" hold
+      // across the whole union.
+      const lane = row.lane.laneType === "primary" && row.lane.color !== resolveLaneAccentColor(row.lane)
+        ? { ...row.lane, color: resolveLaneAccentColor(row.lane) }
+        : row.lane;
+      rows.push(sessions === row.sessions && lane === row.lane ? row : { ...row, lane, sessions });
+    }
+    return rows.length > 0 ? rows : EMPTY_FOREIGN_ROWS;
+  }, [chipFiltersActive, filingBucketsForForeignSessions, filterMachineIdOf, foreignFilingNowMs, foreignRows, laneFilterActive, normalizedFilterLaneId, q, workSessionFilters]);
+  // Every session id currently visible in the sidebar across local and foreign
+  // machines so a Lead on one machine can tuck its managed children on another
+  // machine while visible, yet release them if a filter hides the Lead itself.
+  const visibleAllSessionIdSet = useMemo(() => {
+    const ids = new Set<string>();
+    for (const session of allSessions) ids.add(session.id);
+    for (const row of visibleForeignRows) {
+      for (const session of row.sessions) ids.add(session.id);
+    }
+    return ids;
+  }, [allSessions, visibleForeignRows]);
+
+  const optimisticLeadVersion = useOptimisticLeadVersion();
+  const isEffectiveLead = useCallback((session: TerminalSessionSummary) => {
+    void optimisticLeadVersion;
+    return Boolean(resolveEffectiveLead(session.id, session.lead));
+  }, [optimisticLeadVersion]);
+
+  /**
+   * Leads that sit on the top Leads shelf, read from the unfiltered roster. A
+   * lane or group never lists them, so they must not decide its quietness,
+   * focus shelf, or place — also while a search or chip hides the Lead itself.
+   */
+  const unfilteredActiveLeadIdSet = useMemo<ReadonlySet<string>>(() => {
+    void optimisticLeadVersion;
+    const ids = new Set<string>();
+    const add = (session: TerminalSessionSummary) => {
+      if (!session.archivedAt && resolveEffectiveLead(session.id, session.lead)) ids.add(session.id);
+    };
+    for (const session of allSessionsUnfiltered) {
+      if (!unfilteredQuietIdSet.has(session.id)) add(session);
+    }
+    for (const row of foreignRows) {
+      const buckets = filingBucketsForForeignSessions(row.sessions);
+      for (const session of row.sessions) {
+        const bucket = buckets.get(session.id) ?? null;
+        if (bucket !== "snoozed" && !filesAsSettled(bucket, session)) add(session);
+      }
+    }
+    return ids.size > 0 ? ids : EMPTY_STRING_SET;
+  }, [allSessionsUnfiltered, filingBucketsForForeignSessions, foreignRows, optimisticLeadVersion, unfilteredQuietIdSet]);
+
+  // Same-lane `spawnKind: "subagent"` chats (and Lead cross-lane / cross-machine
+  // managed children) nest under the parent in by-lane list mode only. When a
+  // search query is active, disable nesting so matching hidden managed children
+  // stay discoverable in search results.
+  const searchActive = q.trim().length > 0;
+  // While any search, chip, or lane filter is active, matching shelves,
+  // Workstream Groups, lanes, and quiet tails transiently expand without
+  // mutating persisted collapse preferences; clearing all filters restores them.
+  const autoExpandMatchesActive = searchActive || chipFiltersActive || laneFilterActive;
+  const anyListFilterActive = autoExpandMatchesActive;
+  const baseAutoExpandFilterKey = autoExpandMatchesActive
+    ? `${q.trim().toLowerCase()}\0${JSON.stringify(workSessionFilters)}\0${normalizedFilterLaneId}`
+    : "";
+  // Increment a filter-session epoch whenever the active filter key changes so
+  // clearing a filter (or editing and reverting it) and re-applying the exact
+  // same filter always starts freshly expanded without an extra commit.
+  const prevBaseAutoExpandFilterKeyRef = useRef(baseAutoExpandFilterKey);
+  const filterSessionEpochRef = useRef(0);
+  const autoExpandFilterKey = useMemo(() => {
+    if (baseAutoExpandFilterKey !== prevBaseAutoExpandFilterKeyRef.current) {
+      prevBaseAutoExpandFilterKeyRef.current = baseAutoExpandFilterKey;
+      if (baseAutoExpandFilterKey !== "") {
+        filterSessionEpochRef.current += 1;
+      }
+    }
+    return baseAutoExpandFilterKey
+      ? `${filterSessionEpochRef.current}\0${baseAutoExpandFilterKey}`
+      : "";
+  }, [baseAutoExpandFilterKey]);
+  const [transientCollapseState, setTransientCollapseState] = useState<{
+    key: string;
+    collapsedKeys: ReadonlySet<string>;
+  }>({ key: "", collapsedKeys: EMPTY_STRING_SET });
+  const activeTransientCollapsedKeys =
+    autoExpandMatchesActive && transientCollapseState.key === autoExpandFilterKey
+      ? transientCollapseState.collapsedKeys
+      : EMPTY_STRING_SET;
+  const toggleTransientCollapsed = useCallback((key: string) => {
+    setTransientCollapseState((prev) => {
+      const base = prev.key === autoExpandFilterKey ? prev.collapsedKeys : EMPTY_STRING_SET;
+      const next = new Set(base);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return { key: autoExpandFilterKey, collapsedKeys: next };
+    });
+  }, [autoExpandFilterKey]);
+  const isShelfCollapsed = useCallback((sectionId: string): boolean => (
+    autoExpandMatchesActive
+      ? activeTransientCollapsedKeys.has(sectionId)
+      : isQuietShelfCollapsed(workCollapsedSectionIds, sectionId)
+  ), [activeTransientCollapsedKeys, autoExpandMatchesActive, workCollapsedSectionIds]);
+  const toggleShelfCollapsed = useCallback((sectionId: string) => {
+    if (autoExpandMatchesActive) {
+      toggleTransientCollapsed(sectionId);
+      return;
+    }
+    toggleWorkSectionCollapsed(quietShelfOpenMarker(sectionId));
+  }, [autoExpandMatchesActive, toggleTransientCollapsed, toggleWorkSectionCollapsed]);
+  const isRegularSectionCollapsed = useCallback((sectionId: string): boolean => (
+    autoExpandMatchesActive
+      ? activeTransientCollapsedKeys.has(sectionId)
+      : workCollapsedSectionIds.includes(sectionId)
+  ), [activeTransientCollapsedKeys, autoExpandMatchesActive, workCollapsedSectionIds]);
+  const toggleRegularSectionCollapsed = useCallback((sectionId: string) => {
+    if (autoExpandMatchesActive) {
+      toggleTransientCollapsed(sectionId);
+      return;
+    }
+    toggleWorkSectionCollapsed(sectionId);
+  }, [autoExpandMatchesActive, toggleTransientCollapsed, toggleWorkSectionCollapsed]);
+  const isWorkGroupCollapsed = useCallback((canonicalKey: string, legacyGroupId: string): boolean => {
+    const sectionKey = `work-group:${canonicalKey}`;
+    if (autoExpandMatchesActive) return activeTransientCollapsedKeys.has(sectionKey);
+    return workCollapsedSectionIds.includes(sectionKey)
+      || workCollapsedSectionIds.includes(`work-group:${legacyGroupId}`);
+  }, [activeTransientCollapsedKeys, autoExpandMatchesActive, workCollapsedSectionIds]);
+  const toggleWorkGroupCollapsed = useCallback((canonicalKey: string, legacyGroupId: string) => {
+    const sectionKey = `work-group:${canonicalKey}`;
+    if (autoExpandMatchesActive) {
+      toggleTransientCollapsed(sectionKey);
+      return;
+    }
+    const legacySectionKey = `work-group:${legacyGroupId}`;
+    if (workCollapsedSectionIds.includes(legacySectionKey) && legacySectionKey !== sectionKey) {
+      toggleWorkSectionCollapsed(legacySectionKey);
+    } else {
+      toggleWorkSectionCollapsed(sectionKey);
+    }
+  }, [autoExpandMatchesActive, toggleTransientCollapsed, toggleWorkSectionCollapsed, workCollapsedSectionIds]);
+  const isQuietWorkGroupExpanded = useCallback((canonicalKey: string): boolean => {
+    if (autoExpandMatchesActive) return !activeTransientCollapsedKeys.has(`work-group:${canonicalKey}`);
+    return workCollapsedSectionIds.includes(`work-group-open:${canonicalKey}`);
+  }, [activeTransientCollapsedKeys, autoExpandMatchesActive, workCollapsedSectionIds]);
+  const toggleQuietWorkGroupExpanded = useCallback((canonicalKey: string) => {
+    if (autoExpandMatchesActive) {
+      toggleTransientCollapsed(`work-group:${canonicalKey}`);
+      return;
+    }
+    toggleWorkSectionCollapsed(`work-group-open:${canonicalKey}`);
+  }, [autoExpandMatchesActive, toggleTransientCollapsed, toggleWorkSectionCollapsed]);
+  const isLaneSectionCollapsed = useCallback((laneKey: string, laneQuiet: boolean): boolean => {
+    if (autoExpandMatchesActive) {
+      return activeTransientCollapsedKeys.has(`lane:${laneKey}`);
+    }
+    const laneOpenMarker = `lane-open:${laneKey}`;
+    return laneQuiet
+      ? !workCollapsedSectionIds.includes(laneOpenMarker)
+      : workCollapsedLaneIds.includes(laneKey);
+  }, [activeTransientCollapsedKeys, autoExpandMatchesActive, workCollapsedLaneIds, workCollapsedSectionIds]);
+  const toggleLaneSectionCollapsed = useCallback((laneKey: string, laneQuiet: boolean) => {
+    if (autoExpandMatchesActive) {
+      toggleTransientCollapsed(`lane:${laneKey}`);
+      return;
+    }
+    const laneOpenMarker = `lane-open:${laneKey}`;
+    if (laneQuiet) toggleWorkSectionCollapsed(laneOpenMarker);
+    else toggleWorkLaneCollapsed(laneKey);
+  }, [autoExpandMatchesActive, toggleTransientCollapsed, toggleWorkLaneCollapsed, toggleWorkSectionCollapsed]);
+  const isQuietTailCollapsed = useCallback((openMarker: string, forceOpen = false): boolean => {
+    if (forceOpen) return false;
+    if (autoExpandMatchesActive) return activeTransientCollapsedKeys.has(openMarker);
+    return !workCollapsedSectionIds.includes(openMarker);
+  }, [activeTransientCollapsedKeys, autoExpandMatchesActive, workCollapsedSectionIds]);
+  const toggleQuietTailCollapsed = useCallback((openMarker: string) => {
+    if (autoExpandMatchesActive) {
+      toggleTransientCollapsed(openMarker);
+      return;
+    }
+    toggleWorkSectionCollapsed(openMarker);
+  }, [autoExpandMatchesActive, toggleTransientCollapsed, toggleWorkSectionCollapsed]);
+
+  const nestSubagentsUnfiltered = isByLane && !boardReplacesList;
+  const nestSubagents = nestSubagentsUnfiltered && !searchActive;
   // One filing pass for the local by-lane list: filed subagents, attached
   // shells, and the ids that must not also render as top-level cards.
   const workNesting = useMemo(
     () => buildWorkNesting(allSessions, {
-      visibleParentIds: visibleSessionIdSet,
+      parentSessions: clockSessionById,
+      visibleParentIds: visibleAllSessionIdSet,
       nestSubagents,
       nowMs: foreignFilingNowMs,
+      isLead: isEffectiveLead,
     }),
-    [allSessions, nestSubagents, visibleSessionIdSet, foreignFilingNowMs],
+    [allSessions, clockSessionById, visibleAllSessionIdSet, nestSubagents, foreignFilingNowMs, isEffectiveLead],
   );
+  // Shelves, Focus folding and sort anchors read this one, so it must not follow
+  // the search box: typing would otherwise move lanes and groups between shelves.
   const unfilteredNesting = useMemo(
     () => buildWorkNesting(allSessionsUnfiltered, {
-      nestSubagents,
+      parentSessions: clockSessionById,
+      nestSubagents: nestSubagentsUnfiltered,
       nowMs: foreignFilingNowMs,
+      isLead: isEffectiveLead,
     }),
-    [allSessionsUnfiltered, nestSubagents, foreignFilingNowMs],
+    [allSessionsUnfiltered, clockSessionById, nestSubagentsUnfiltered, foreignFilingNowMs, isEffectiveLead],
   );
   const unfilteredForeignNestingByCompositeId = useMemo(() => {
     const map = new Map<string, WorkNesting<TerminalSessionSummary>>();
     for (const row of foreignRows) {
       map.set(
         `${row.machineId}:${row.lane.id}`,
-        buildWorkNesting(row.sessions, { nestSubagents, nowMs: foreignFilingNowMs }),
+        buildWorkNesting(row.sessions, {
+          parentSessions: clockSessionById,
+          nestSubagents: nestSubagentsUnfiltered,
+          nowMs: foreignFilingNowMs,
+          isLead: isEffectiveLead,
+        }),
       );
     }
     return map;
-  }, [foreignRows, nestSubagents, foreignFilingNowMs]);
+  }, [clockSessionById, foreignRows, nestSubagentsUnfiltered, foreignFilingNowMs, isEffectiveLead]);
+  /**
+   * Lane-shape ownership: sessions drawn outside their ungrouped lane in
+   * By-Lane mode — active Leads on the top Leads shelf, top-level Workstream
+   * Group members, and nested subagents or attached shells filed under any
+   * unarchived, unhidden Workstream Group member or Lead (including quiet
+   * settled/snoozed parents). Evaluated from the unfiltered roster and
+   * decoupled from `foldBusyLanesActive` so ungrouped lane quietness, Working
+   * folding, and shelving never leak Workstream Group or Lead activity into
+   * the lane.
+   */
+  const prevUnfilteredOwnedOutsideLaneIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const unfilteredOwnedOutsideLaneIds = useMemo<ReadonlySet<string>>(() => {
+    const owned = new Set<string>();
+    const collectOwned = (
+      sessions: readonly TerminalSessionSummary[],
+      nesting: WorkNesting<TerminalSessionSummary> | undefined,
+    ) => collectOwnedOutsideLaneIds({
+      sessions,
+      nesting,
+      activeLeadIds: unfilteredActiveLeadIdSet,
+      sessionById: clockSessionById,
+      into: owned,
+    });
+    collectOwned(allSessionsUnfiltered, unfilteredNesting);
+    for (const row of foreignRows) {
+      collectOwned(row.sessions, unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`));
+    }
+    const next: ReadonlySet<string> = owned.size > 0 ? owned : EMPTY_STRING_SET;
+    if (sameStringSet(prevUnfilteredOwnedOutsideLaneIdsRef.current, next)) {
+      return prevUnfilteredOwnedOutsideLaneIdsRef.current;
+    }
+    prevUnfilteredOwnedOutsideLaneIdsRef.current = next;
+    return next;
+  }, [
+    allSessionsUnfiltered,
+    clockSessionById,
+    foreignRows,
+    unfilteredActiveLeadIdSet,
+    unfilteredForeignNestingByCompositeId,
+    unfilteredNesting,
+  ]);
   // Live-children badge: count, per spawner id, its still-running spawned chats.
   // Counts from the UNFILTERED session list (not `allSessions`, which is already
   // search/lane-filtered) so hiding a running child by filter does not undercount
@@ -2400,23 +2777,41 @@ export const SessionListPane = React.memo(function SessionListPane({
    * lane, not the current search/chip view, or a filtered-out needs-you row
    * would let a busy lane collapse into a thin quiet header.
    */
-  const isLaneQuiet = useCallback((laneId: string) => {
+  const isLaneQuiet = useCallback((
+    laneId: string,
+    hasVisibleActive?: boolean,
+  ) => {
     const fullList = unfilteredSessionsByLane.get(laneId) ?? [];
     if (fullList.length === 0 || (unfilteredHandoffCountByLaneId.get(laneId) ?? 0) > 0) return false;
     const excluded = unfilteredNesting.excludedTopLevelIds;
     let topLevelCount = 0;
     for (const session of fullList) {
+      // Active Leads and Workstream Group members (plus their tucked children)
+      // render outside this ungrouped lane, so they must not trap a quiet lane
+      // in Active.
+      if (unfilteredOwnedOutsideLaneIds.has(session.id)) continue;
       if (excluded.has(session.id)) {
-        if (!isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session))) return false;
+        if (
+          !isHiddenFromWork(session)
+          && sessionNeedsYou(canonicalInputFromSummary(session))
+        ) return false;
         continue;
       }
       topLevelCount += 1;
       if (!unfilteredQuietIdSet.has(session.id)) return false;
     }
+    // When a local lane has no unfiltered own active rows (e.g. its active
+    // chats are tucked under a Lead) and a filter hides the parent Lead so
+    // non-quiet children untuck into the visible list (`hasVisibleActive`),
+    // keep the lane bright — local lanes treat any non-quiet visible row as
+    // non-quiet, whereas `isForeignLaneQuiet` checks `foreignRowHasLiveWork`
+    // (online/live work) against the untucked rows.
+    if (hasVisibleActive) return false;
     return topLevelCount > 0;
   }, [
     unfilteredHandoffCountByLaneId,
     unfilteredNesting.excludedTopLevelIds,
+    unfilteredOwnedOutsideLaneIds,
     unfilteredQuietIdSet,
     unfilteredSessionsByLane,
   ]);
@@ -2428,12 +2823,6 @@ export const SessionListPane = React.memo(function SessionListPane({
 
   // The stall and wake rules depend on time passing, not on new data. Foreign
   // rows count too: a missed wake on another machine must unfold its lane here.
-  const clockSessions = useMemo(
-    () => (foreignRows.length === 0
-      ? allSessionsUnfiltered
-      : [...allSessionsUnfiltered, ...foreignRows.flatMap((row) => row.sessions)]),
-    [allSessionsUnfiltered, foreignRows],
-  );
   const stallNowMs = useTurnStallClock(clockSessions);
 
   /**
@@ -2461,11 +2850,16 @@ export const SessionListPane = React.memo(function SessionListPane({
    */
   const laneFocusByLaneId = useMemo(() => {
     const map = new Map<string, WorkLaneFocus>();
-    const filingBuckets = effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered);
     for (const [laneId, roster] of unfilteredSessionsByLane) {
+      // Active Leads and Workstream Group members (plus children filed under
+      // them) live outside this ungrouped lane; skip them here so a running
+      // grouped chat or Lead cannot falsely fold ungrouped Done chats to Working.
+      const focusRoster = unfilteredOwnedOutsideLaneIds.size > 0
+        ? filterRosterStable(roster, (session) => !unfilteredOwnedOutsideLaneIds.has(session.id))
+        : roster;
       map.set(laneId, summarizeLaneFocusCached({
-        sessions: roster,
-        filingBuckets,
+        sessions: focusRoster,
+        filingBuckets: localEffectiveFilingBuckets,
         laneWaiting: lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, laneId)) !== null,
         seenAtBySessionId: workSeenAtBySessionId,
         nestedSessionIds: unfilteredNesting.excludedTopLevelIds,
@@ -2476,13 +2870,13 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     return map;
   }, [
-    allSessionsUnfiltered,
-    effectiveFilingBucketsProp,
+    busySubagentParentIds,
+    localEffectiveFilingBuckets,
     prsByLaneId,
     stallNowMs,
     unfilteredHandoffCountByLaneId,
     unfilteredNesting.excludedTopLevelIds,
-    busySubagentParentIds,
+    unfilteredOwnedOutsideLaneIds,
     unfilteredSessionsByLane,
     workSeenAtBySessionId,
   ]);
@@ -2502,148 +2896,43 @@ export const SessionListPane = React.memo(function SessionListPane({
   }, [foldBusyLanesActive, laneFocusByLaneId, workPinnedLaneIdSet]);
 
   /**
-   * Unfiltered Workstream Group Focus folding (Approach A1): evaluated on the
-   * full local + foreign rosters so search queries and chip filters can never
-   * teleport a group into Working mid-search. Nested children that hold out
-   * (Needs you, stale/stalled, overdue wake) also hold their group upstairs.
+   * Unfiltered Workstream Group Focus folding (matches normal-lane folding in
+   * `summarizeLaneFocus`): evaluated on the full local + foreign rosters so
+   * search queries and chip filters can never teleport a group into Working
+   * mid-search. Nested children (subagents and attached shells) that hold out
+   * (Needs you, stale/stalled, overdue wake) and live members in pinned lanes
+   * hold their group upstairs; resting agents with busy subagents, pending
+   * scheduled wakes, or `awaitingOwnWorkAt` coordinators with a busy launched
+   * agent lift to Waiting.
    */
   const unfilteredWorkGroupFocus = useMemo(() => {
-    const empty = {
-      foldsByGroupKey: new Map<string, boolean>(),
-      foldedSessionIds: EMPTY_STRING_SET,
-      unfoldedSessionIds: EMPTY_STRING_SET,
-    };
-    if (!foldBusyLanesActive) return empty;
-    const hasAnyGroup = clockSessions.some((session) => Boolean(session.workGroup));
-    if (!hasAnyGroup) return empty;
-
-    const isSeenFailure = (session: TerminalSessionSummary): boolean => {
-      const seenAt = workSeenAtBySessionId[session.id];
-      if (!seenAt) return false;
-      const seenMs = parseIsoTimestampCached(seenAt);
-      if (!Number.isFinite(seenMs)) return false;
-      let latestMs = parseIsoTimestampCached(session.startedAt);
-      for (const value of [session.lastActivityAt, session.endedAt, session.activityStatusChangedAt]) {
-        if (!value) continue;
-        const parsed = parseIsoTimestampCached(value);
-        if (Number.isFinite(parsed) && (!Number.isFinite(latestMs) || parsed > latestMs)) latestMs = parsed;
-      }
-      return seenMs >= (Number.isFinite(latestMs) ? latestMs : 0);
-    };
-
-    const nestedChildHoldsOut = (child: TerminalSessionSummary): boolean => {
-      const uiState = sessionCanonicalUiState(canonicalInputFromSummary(child));
-      const phase = uiState.phase;
-      if (phase === "needs_you" || sessionNeedsYou(child) || phase === "stale") return true;
-      if ((phase === "starting" || phase === "running") && sessionTurnStallMs(child, stallNowMs) !== null) return true;
-      const wake = scheduledWakeState(child.nextWakeAt, stallNowMs);
-      return wake === "overdue" && (phase === "ready" || phase === "idle" || uiState.liveness === "pr_watch");
-    };
-
-    const evaluateSessionFocus = (
-      session: TerminalSessionSummary,
-      bucket: SessionFilingBucket,
-      nestedChildren: readonly TerminalSessionSummary[] | undefined,
-    ): WorkGroupMemberFocusInput => {
-      const uiState = sessionCanonicalUiState(canonicalInputFromSummary(session));
-      const phase = uiState.phase;
-      const wake = scheduledWakeState(session.nextWakeAt, stallNowMs);
-      const isNeedsYou = phase === "needs_you" || sessionNeedsYou(session);
-      const isFailed = phase === "failed";
-      const isStalledRunning =
-        (phase === "starting" || phase === "running")
-        && sessionTurnStallMs(session, stallNowMs) !== null;
-      const isOverdueWake =
-        wake === "overdue"
-        && (phase === "ready" || phase === "idle" || uiState.liveness === "pr_watch");
-      const anyNestedHoldsOut = Boolean(nestedChildren?.some(nestedChildHoldsOut));
-      const holdsOut =
-        isNeedsYou
-        || phase === "stale"
-        || isStalledRunning
-        || isOverdueWake
-        || (isFailed && !isSeenFailure(session))
-        || anyNestedHoldsOut;
-      const agent = isWorkAgentSession(session);
-      const isRunning =
-        !holdsOut
-        && agent
-        && (phase === "starting" || phase === "running" || bucket === "running" || Boolean(session.activePrWatch));
-      const isResting = phase === "ready" || phase === "idle";
-      const isWaiting =
-        !holdsOut
-        && !isRunning
-        && agent
-        && isResting
-        && (busySubagentParentIds.has(session.id) || wake === "pending");
-      return {
-        id: session.id,
-        isRunning,
-        isWaiting,
-        holdsOut,
-        parentSessionId: sessionParentOrLauncherId(session),
-      };
-    };
-
-    const membersByKey = new Map<string, WorkGroupMemberFocusInput[]>();
-    const externalBusyIds = new Set<string>();
-    const recordSession = (
-      session: TerminalSessionSummary,
-      bucket: SessionFilingBucket,
-      excludedIds: ReadonlySet<string>,
-      subagentsByParentId: ReadonlyMap<string, TerminalSessionSummary[]>,
-    ) => {
-      if (bucket === "settled" || bucket === "snoozed") return;
-      const input = evaluateSessionFocus(session, bucket, subagentsByParentId.get(session.id));
-      if (!input.holdsOut && (input.isRunning || input.isWaiting)) {
-        externalBusyIds.add(session.id);
-      }
-      if (!session.workGroup || excludedIds.has(session.id)) return;
-      const key = workGroupKey(session.workGroup);
-      let list = membersByKey.get(key);
-      if (!list) {
-        list = [];
-        membersByKey.set(key, list);
-      }
-      list.push(input);
-    };
-
-    for (const session of allSessionsUnfiltered) {
-      if (unfilteredQuietBuckets.settled.has(session.id) || unfilteredQuietBuckets.snoozed.has(session.id)) continue;
-      recordSession(
-        session,
-        sessionStatusBucket(session),
-        unfilteredNesting.excludedTopLevelIds,
-        unfilteredNesting.subagentsByParentId,
-      );
-    }
+    if (!foldBusyLanesActive) return EMPTY_WORK_GROUP_FOCUS;
+    if (!clockSessions.some((session) => Boolean(session.workGroup))) return EMPTY_WORK_GROUP_FOCUS;
+    const rosters: WorkGroupFocusRoster[] = [
+      {
+        sessions: allSessionsUnfiltered,
+        filingBuckets: localEffectiveFilingBuckets,
+        isLanePinned: (laneId) => workPinnedLaneIdSet.has(laneId),
+        nesting: unfilteredNesting,
+      },
+    ];
     for (const row of foreignRows) {
       const compositeLaneId = `${row.machineId}:${row.lane.id}`;
-      const nesting = unfilteredForeignNestingByCompositeId.get(compositeLaneId);
-      const foreignBuckets = filingBucketsForForeignSessions(row.sessions);
-      for (const session of row.sessions) {
-        const bucket = foreignBuckets.get(session.id) ?? sessionStatusBucket(session);
-        recordSession(
-          session,
-          bucket,
-          nesting?.excludedTopLevelIds ?? EMPTY_STRING_SET,
-          nesting?.subagentsByParentId ?? EMPTY_SUBAGENTS_MAP,
-        );
-      }
+      const lanePinned = workPinnedLaneIdSet.has(compositeLaneId);
+      rosters.push({
+        sessions: row.sessions,
+        filingBuckets: filingBucketsForForeignSessions(row.sessions),
+        isLanePinned: () => lanePinned,
+        nesting: unfilteredForeignNestingByCompositeId.get(compositeLaneId),
+      });
     }
-
-    const foldsByGroupKey = new Map<string, boolean>();
-    const foldedSessionIds = new Set<string>();
-    const unfoldedSessionIds = new Set<string>();
-    for (const [key, list] of membersByKey) {
-      const decision = evaluateWorkGroupFocus(list, externalBusyIds);
-      foldsByGroupKey.set(key, decision.folds);
-      for (const member of list) {
-        if (decision.folds) foldedSessionIds.add(member.id);
-        else unfoldedSessionIds.add(member.id);
-      }
-    }
-    return { foldsByGroupKey, foldedSessionIds, unfoldedSessionIds };
+    return collectWorkGroupFocus({
+      rosters,
+      activeLeadIds: unfilteredActiveLeadIdSet,
+      seenAtBySessionId: workSeenAtBySessionId,
+      busySubagentParentIds,
+      nowMs: stallNowMs,
+    });
   }, [
     allSessionsUnfiltered,
     busySubagentParentIds,
@@ -2651,116 +2940,286 @@ export const SessionListPane = React.memo(function SessionListPane({
     filingBucketsForForeignSessions,
     foldBusyLanesActive,
     foreignRows,
+    localEffectiveFilingBuckets,
     stallNowMs,
+    unfilteredActiveLeadIdSet,
     unfilteredForeignNestingByCompositeId,
-    unfilteredNesting.excludedTopLevelIds,
-    unfilteredNesting.subagentsByParentId,
-    unfilteredQuietBuckets.settled,
-    unfilteredQuietBuckets.snoozed,
+    unfilteredNesting,
+    workPinnedLaneIdSet,
     workSeenAtBySessionId,
   ]);
 
   /**
+   * Focus-slice ownership: narrows `unfilteredOwnedOutsideLaneIds` for Focus
+   * queue slicing by gating nested Workstream Group ownership on live roots in
+   * `unfilteredWorkGroupFocus.allSessionIds` (and active Leads). Rows owned
+   * outside their lane by a quiet or remote-nested parent stay in
+   * `unfilteredOwnedOutsideLaneIds \ unfilteredFocusOwnedOutsideLaneIds` and
+   * are rescued via `selectFocusQueueSlices`'s `rescuedNested` slice so an
+   * asking remote shell is never dropped when unrelated work folds its lane.
+   */
+  const prevFocusOwnedOutsideLaneIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const unfilteredFocusOwnedOutsideLaneIds = useMemo<ReadonlySet<string>>(() => {
+    if (!foldBusyLanesActive) {
+      prevFocusOwnedOutsideLaneIdsRef.current = EMPTY_STRING_SET;
+      return EMPTY_STRING_SET;
+    }
+    const owned = new Set<string>();
+    const liveGroupRootIds = unfilteredWorkGroupFocus.allSessionIds;
+    const collectOwned = (
+      sessions: readonly TerminalSessionSummary[],
+      nesting: WorkNesting<TerminalSessionSummary> | undefined,
+    ) => collectOwnedOutsideLaneIds({
+      sessions,
+      nesting,
+      activeLeadIds: unfilteredActiveLeadIdSet,
+      sessionById: clockSessionById,
+      liveGroupRootIds,
+      into: owned,
+    });
+    collectOwned(allSessionsUnfiltered, unfilteredNesting);
+    for (const row of foreignRows) {
+      collectOwned(row.sessions, unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`));
+    }
+    const next: ReadonlySet<string> = owned.size > 0 ? owned : EMPTY_STRING_SET;
+    if (sameStringSet(prevFocusOwnedOutsideLaneIdsRef.current, next)) {
+      return prevFocusOwnedOutsideLaneIdsRef.current;
+    }
+    prevFocusOwnedOutsideLaneIdsRef.current = next;
+    return next;
+  }, [
+    allSessionsUnfiltered,
+    clockSessionById,
+    foldBusyLanesActive,
+    foreignRows,
+    unfilteredActiveLeadIdSet,
+    unfilteredForeignNestingByCompositeId,
+    unfilteredNesting,
+    unfilteredWorkGroupFocus.allSessionIds,
+  ]);
+
+  /**
+   * Sessions belonging to unfolded Workstream Groups (including nested
+   * subagents/shells filed under them) so Focus Queue evaluates them
+   * independently of their underlying ungrouped lanes.
+   */
+  const prevUnfoldedGroupOwnedIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const unfilteredUnfoldedGroupOwnedIds = useMemo<ReadonlySet<string>>(() => {
+    const unfoldedRoots = unfilteredWorkGroupFocus.unfoldedSessionIds;
+    if (unfoldedRoots.size === 0) {
+      prevUnfoldedGroupOwnedIdsRef.current = EMPTY_STRING_SET;
+      return EMPTY_STRING_SET;
+    }
+    const owned = new Set<string>();
+    collectNestedOwnedByRoots({
+      rosters: [
+        { sessions: allSessionsUnfiltered, nesting: unfilteredNesting },
+        ...foreignRows.map((row) => ({
+          sessions: row.sessions,
+          nesting: unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`),
+        })),
+      ],
+      rootIds: unfoldedRoots,
+      excludeIds: unfilteredActiveLeadIdSet,
+      into: owned,
+    });
+    const next: ReadonlySet<string> = owned.size > 0 ? owned : EMPTY_STRING_SET;
+    if (sameStringSet(prevUnfoldedGroupOwnedIdsRef.current, next)) {
+      return prevUnfoldedGroupOwnedIdsRef.current;
+    }
+    prevUnfoldedGroupOwnedIdsRef.current = next;
+    return next;
+  }, [
+    allSessionsUnfiltered,
+    foreignRows,
+    unfilteredActiveLeadIdSet,
+    unfilteredForeignNestingByCompositeId,
+    unfilteredNesting,
+    unfilteredWorkGroupFocus.unfoldedSessionIds,
+  ]);
+
+  /**
+   * Active Leads on the top Leads shelf plus every nested subagent and
+   * attached shell whose root parent is an active Lead, so Focus Queue
+   * evaluates both the Leads and any asking/overdue-wake children tucked under
+   * them independently of their origin lanes.
+   */
+  const prevActiveLeadOwnedIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const unfilteredActiveLeadOwnedIds = useMemo<ReadonlySet<string>>(() => {
+    if (unfilteredActiveLeadIdSet.size === 0) {
+      prevActiveLeadOwnedIdsRef.current = EMPTY_STRING_SET;
+      return EMPTY_STRING_SET;
+    }
+    const owned = new Set<string>();
+    collectNestedOwnedByRoots({
+      rosters: [
+        { sessions: allSessionsUnfiltered, nesting: unfilteredNesting },
+        ...foreignRows.map((row) => ({
+          sessions: row.sessions,
+          nesting: unfilteredForeignNestingByCompositeId.get(`${row.machineId}:${row.lane.id}`),
+        })),
+      ],
+      rootIds: unfilteredActiveLeadIdSet,
+      into: owned,
+    });
+    const next: ReadonlySet<string> = owned.size > 0 ? owned : EMPTY_STRING_SET;
+    if (sameStringSet(prevActiveLeadOwnedIdsRef.current, next)) {
+      return prevActiveLeadOwnedIdsRef.current;
+    }
+    prevActiveLeadOwnedIdsRef.current = next;
+    return next;
+  }, [
+    allSessionsUnfiltered,
+    foreignRows,
+    unfilteredActiveLeadIdSet,
+    unfilteredForeignNestingByCompositeId,
+    unfilteredNesting,
+  ]);
+
+  /**
    * The Focus grid's chats: every unsettled, unsnoozed, non-working agent chat
-   * in lanes Focus left unfolded (plus active chats anchored upstairs inside an
-   * unfolded Workstream Group), partitioned into urgent rows and Done rows
-   * after the user's own filters. Empty while Focus is off.
+   * in ungrouped lanes Focus left unfolded (evaluated without Workstream Group
+   * or active Lead interference), plus active chats anchored upstairs inside an
+   * unfolded Workstream Group and active Leads (with their tucked children) on
+   * the top Leads shelf (rescued even when an unrelated chat in their origin
+   * lane folded into Working), partitioned into urgent rows and Done rows after
+   * the user's own filters. Empty while Focus is off.
    */
   const focusQueueBuckets = useMemo(() => {
     if (!foldBusyLanesActive) return EMPTY_FOCUS_BUCKETS;
-    const filingBuckets = effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered);
-    const base = workFocusQueueBuckets({
+    const laneWaiting = (laneId: string) => lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, laneId)) !== null;
+    const { ungrouped, unfoldedGroup, leads, rescuedNested } = selectFocusQueueSlices({
       sessions: allSessions,
-      filingBuckets,
-      foldedLaneIds,
-      laneWaiting: (laneId) => lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, laneId)) !== null,
+      excludedFromUngroupedIds: unfilteredFocusOwnedOutsideLaneIds,
+      laneOwnedOutsideIds: unfilteredOwnedOutsideLaneIds,
+      unfoldedGroupIds: unfilteredUnfoldedGroupOwnedIds,
+      activeLeadOwnedIds: unfilteredActiveLeadOwnedIds,
+    });
+    if (ungrouped.length + unfoldedGroup.length + leads.length + rescuedNested.length === 0) return EMPTY_FOCUS_BUCKETS;
+    const base = ungrouped.length > 0
+      ? workFocusQueueBuckets({
+          sessions: ungrouped,
+          filingBuckets: localEffectiveFilingBuckets,
+          foldedLaneIds,
+          laneWaiting,
+          seenAtBySessionId: workSeenAtBySessionId,
+          nestedSessionIds: unfilteredNesting.excludedTopLevelIds,
+          busySubagentParentIds,
+          nowMs: stallNowMs,
+        })
+      : EMPTY_FOCUS_BUCKETS;
+    return appendFocusQueueSlices({
+      base,
+      slices: [unfoldedGroup, leads, rescuedNested],
+      filingBuckets: localEffectiveFilingBuckets,
+      laneWaiting,
       seenAtBySessionId: workSeenAtBySessionId,
       nestedSessionIds: unfilteredNesting.excludedTopLevelIds,
       busySubagentParentIds,
       nowMs: stallNowMs,
     });
-    if (unfilteredWorkGroupFocus.unfoldedSessionIds.size === 0 || foldedLaneIds.size === 0) {
-      return base;
-    }
-    const rescued = allSessions.filter(
-      (session) => foldedLaneIds.has(session.laneId) && unfilteredWorkGroupFocus.unfoldedSessionIds.has(session.id),
-    );
-    if (rescued.length === 0) return base;
-    const extra = workFocusQueueBuckets({
-      sessions: rescued,
-      filingBuckets,
-      foldedLaneIds: EMPTY_STRING_SET,
-      laneWaiting: (laneId) => lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, laneId)) !== null,
-      seenAtBySessionId: workSeenAtBySessionId,
-      nestedSessionIds: unfilteredNesting.excludedTopLevelIds,
-      busySubagentParentIds,
-      nowMs: stallNowMs,
-    });
-    if (extra.urgent.length === 0 && extra.done.length === 0) return base;
-    const seenIds = new Set([...base.urgent, ...base.done]);
-    return {
-      urgent: [...base.urgent, ...extra.urgent.filter((id) => !seenIds.has(id))],
-      done: [...base.done, ...extra.done.filter((id) => !seenIds.has(id))],
-    };
   }, [
     stallNowMs,
     allSessions,
-    allSessionsUnfiltered,
-    effectiveFilingBucketsProp,
+    localEffectiveFilingBuckets,
     foldBusyLanesActive,
     foldedLaneIds,
     prsByLaneId,
+    unfilteredActiveLeadOwnedIds,
+    unfilteredFocusOwnedOutsideLaneIds,
     unfilteredNesting.excludedTopLevelIds,
-    unfilteredWorkGroupFocus.unfoldedSessionIds,
+    unfilteredOwnedOutsideLaneIds,
+    unfilteredUnfoldedGroupOwnedIds,
     busySubagentParentIds,
     workSeenAtBySessionId,
   ]);
 
-  // Foreign lanes worth a row: ones with chats, after the same search, lane, and
-  // chip filters the local list applies. Lanes elsewhere with nothing running
-  // stay out of the sidebar — the union is about work in flight, not an inventory.
-  //
-  // This is the RENDER list. Anything deciding a lane's SHAPE rather than its
-  // visibility must read `foreignRows` instead, so the column does not reshape
-  // as the user types (see `headerlessLaneIds`).
-  const visibleForeignRows = useMemo(() => {
-    if (foreignRows.length === 0) return EMPTY_FOREIGN_ROWS;
-    const query = q.trim().toLowerCase();
-    const nowMs = foreignFilingNowMs;
-    const rows: CrossMachineLaneRow[] = [];
+  // Partition active (non-archived, non-settled, not snoozed) Leads into the top `WorkLeadsShelf`.
+  // Snoozed, settled and archived Leads stay out of the shelf and flow into their own sections.
+  const { activeLeadShelfItems, activeLeadIdSet } = useMemo(() => {
+    void optimisticLeadVersion;
+    const items: WorkLeadShelfItem[] = [];
+    const seenIds = new Set<string>();
+    const childrenByLead = managedChildrenByParent(clockSessions);
+    const laneMachineBySessionId = new Map<string, string | null>();
     for (const row of foreignRows) {
-      if (laneFilterActive && row.lane.id !== normalizedFilterLaneId) continue;
-      const effectiveFilingBuckets = filingBucketsForForeignSessions(row.sessions);
-      const matched = query || chipFiltersActive
-        ? row.sessions.filter((session) => {
-            if (query && !`${primarySessionLabel(session)} ${row.lane.name} ${laneDisplayName(row.lane)}`.toLowerCase().includes(query)) {
-              return false;
-            }
-            return !chipFiltersActive || matchesWorkSessionFilters(session, workSessionFilters, {
-              nowMs,
-              // PR summaries are local to the active runtime. Fail closed for a
-              // remote lane instead of incorrectly treating an unknown PR as open.
-              laneHasPr: () => false,
-              laneIsDirty: (laneId) => laneId === row.lane.id && row.lane.status.dirty,
-              machineId: row.computerGone ? ADE_CLOUD_MACHINE_ID : filterMachineIdOf(machineIdOfSlot(row.machineId), row.binding),
-              effectiveFilingBuckets,
-            });
-          })
-        : row.sessions;
-      // A filter that removed nothing keeps the original array, so the row below
-      // stays referentially identical instead of being rebuilt every keystroke.
-      const sessions = matched.length === row.sessions.length ? row.sessions : matched;
-      if (sessions.length === 0) continue;
-      // Another machine's Primary is still a Primary: it takes the same reserved
-      // purple as this machine's, which is what makes "purple = Primary" hold
-      // across the whole union.
-      const lane = row.lane.laneType === "primary" && row.lane.color !== resolveLaneAccentColor(row.lane)
-        ? { ...row.lane, color: resolveLaneAccentColor(row.lane) }
-        : row.lane;
-      rows.push(sessions === row.sessions && lane === row.lane ? row : { ...row, lane, sessions });
+      for (const s of row.sessions) laneMachineBySessionId.set(s.id, row.machineId);
     }
-    return rows.length > 0 ? rows : EMPTY_FOREIGN_ROWS;
-  }, [chipFiltersActive, filingBucketsForForeignSessions, filterMachineIdOf, foreignFilingNowMs, foreignRows, laneFilterActive, normalizedFilterLaneId, q, workSessionFilters]);
+
+    const buildItem = (
+      session: TerminalSessionSummary,
+      meta?: { binding?: OpenProjectBinding | null; machineName?: string | null; machineId?: string | null },
+    ): WorkLeadShelfItem | null => {
+      if (seenIds.has(session.id) || session.archivedAt) return null;
+      const lead = resolveEffectiveLead(session.id, session.lead);
+      if (!lead) return null;
+      seenIds.add(session.id);
+
+      const children = childrenByLead.get(session.id) ?? EMPTY_SESSIONS;
+      const prIds = new Set<string>();
+
+      const addLanePrs = (laneId: string, machineId: string | null) => {
+        const list = machineId
+          ? lanePrsForMachine(prsByLaneId, machineId, laneId)
+          : boundMachineLanePrs(prsByLaneId, laneId);
+        for (const pr of list) prIds.add(pr.id);
+      };
+      addLanePrs(session.laneId, meta?.machineId ?? null);
+
+      for (const child of children) addLanePrs(child.laneId, laneMachineBySessionId.get(child.id) ?? null);
+
+      return {
+        ...summarizeLeadCrew(session, children, stallNowMs),
+        session,
+        lead,
+        binding: meta?.binding ?? null,
+        machineName: meta?.machineName ?? null,
+        machineId: meta?.machineId ?? null,
+        prCount: prIds.size,
+      };
+    };
+
+    for (const session of allSessions) {
+      if (settledIdSet.has(session.id) || snoozedIdSet.has(session.id)) continue;
+      const built = buildItem(session);
+      if (built) items.push(built);
+    }
+
+    for (const row of visibleForeignRows) {
+      const quiet = partitionQuietSessions(row.sessions, filingBucketsForForeignSessions(row.sessions));
+      for (const session of quiet.active) {
+        const built = buildItem(session, {
+          binding: row.binding ?? null,
+          // A row names its computer only when that is not this one (`rowMachineChip`).
+          machineName: row.isThisMachine ? null : row.machineName,
+          machineId: row.machineId,
+        });
+        if (built) items.push(built);
+      }
+    }
+
+    items.sort((a, b) => {
+      if (Boolean(a.session.pinned) !== Boolean(b.session.pinned)) return a.session.pinned ? -1 : 1;
+      const aTs = parseIsoTimestampCached(a.session.startedAt) || 0;
+      const bTs = parseIsoTimestampCached(b.session.startedAt) || 0;
+      if (aTs !== bTs) return bTs - aTs;
+      return a.session.id.localeCompare(b.session.id);
+    });
+
+    const idSet: ReadonlySet<string> = items.length > 0 ? new Set(items.map((item) => item.session.id)) : EMPTY_STRING_SET;
+    return { activeLeadShelfItems: items, activeLeadIdSet: idSet };
+  }, [
+    allSessions,
+    clockSessions,
+    filingBucketsForForeignSessions,
+    foreignRows,
+    optimisticLeadVersion,
+    prsByLaneId,
+    settledIdSet,
+    snoozedIdSet,
+    stallNowMs,
+    visibleForeignRows,
+  ]);
 
   // Flat organizations use the same loaded roster as the lane view. Keep
   // each foreign row's owner so selection and actions remain machine-scoped.
@@ -2807,10 +3266,17 @@ export const SessionListPane = React.memo(function SessionListPane({
       result.awaiting = result.awaiting.filter((session) => !session.pinned);
       result.ended = result.ended.filter((session) => !session.pinned);
     }
+    if (activeLeadIdSet.size > 0) {
+      result.pinned = result.pinned.filter((session) => !activeLeadIdSet.has(session.id));
+      result.running = result.running.filter((session) => !activeLeadIdSet.has(session.id));
+      result.awaiting = result.awaiting.filter((session) => !activeLeadIdSet.has(session.id));
+      result.ended = result.ended.filter((session) => !activeLeadIdSet.has(session.id));
+      result.snoozed = result.snoozed.filter((session) => !activeLeadIdSet.has(session.id));
+    }
     return result;
   }, [runningFiltered, awaitingInputFiltered, endedFiltered, pinnedSettled, visibleSnoozed, visibleSettled,
     isByLane, allSessionsUnfiltered, foreignRows, visibleForeignRows, unfilteredForeignNestingByCompositeId,
-    foreignFilingNowMs, filingBucketsForForeignSessions]);
+    foreignFilingNowMs, filingBucketsForForeignSessions, activeLeadIdSet]);
   const timeBuckets = useMemo(
     () => bucketByTime([...flatLists.running, ...flatLists.awaiting, ...flatLists.ended]),
     [flatLists],
@@ -2935,25 +3401,35 @@ export const SessionListPane = React.memo(function SessionListPane({
     const fullQuiet = partitionQuietSessions(fullRow.sessions, effectiveFilingBuckets);
     const nowMs = foreignFilingNowMs;
     const fullNesting = unfilteredForeignNestingByCompositeId.get(compositeLaneId)
-      ?? buildWorkNesting(fullRow.sessions, { nestSubagents, nowMs });
-    // File from the visible slice so a search-hidden parent cannot keep a
-    // still-visible child filed away. Shelf from the full row so nested
-    // settled helpers cannot flip a snoozed parent into Settled.
-    const nesting = row.sessions === fullRow.sessions
+      ?? buildWorkNesting(fullRow.sessions, {
+        parentSessions: clockSessionById,
+        nestSubagents: nestSubagentsUnfiltered,
+        nowMs,
+        isLead: isEffectiveLead,
+      });
+    // File from the visible slice so a search- or filter-hidden parent (local
+    // or foreign) cannot keep a still-visible child filed away. Shelf from the
+    // full row so nested settled helpers cannot flip a snoozed parent into Settled.
+    const nesting = !anyListFilterActive && row.sessions === fullRow.sessions && nestSubagents === nestSubagentsUnfiltered
       ? fullNesting
       : buildWorkNesting(row.sessions, {
-          visibleParentIds: new Set(row.sessions.map((session) => session.id)),
+          parentSessions: clockSessionById,
+          visibleParentIds: visibleAllSessionIdSet,
           nestSubagents,
           nowMs,
+          isLead: isEffectiveLead,
         });
     const quiet = row.sessions === fullRow.sessions
       ? fullQuiet
       : partitionQuietSessions(row.sessions, effectiveFilingBuckets);
     const excluded = fullNesting.excludedTopLevelIds;
+    const focusSessions = unfilteredOwnedOutsideLaneIds.size > 0
+      ? filterRosterStable(fullRow.sessions, (session) => !unfilteredOwnedOutsideLaneIds.has(session.id))
+      : fullRow.sessions;
     // A foreign lane has no local PR snapshot, so its running rows read
     // Working rather than Waiting; both fold alike.
     const focus = summarizeLaneFocusCached({
-      sessions: fullRow.sessions,
+      sessions: focusSessions,
       filingBuckets: effectiveFilingBuckets,
       laneWaiting: false,
       seenAtBySessionId: workSeenAtBySessionId,
@@ -2961,29 +3437,71 @@ export const SessionListPane = React.memo(function SessionListPane({
       busySubagentParentIds,
       nowMs: stallNowMs,
     });
-    const shelf = ((): WorkLaneShelf | null => {
-      if (workPinnedLaneIdSet.has(compositeLaneId) || workPinnedLaneIdSet.has(row.lane.id)) return null;
+    const unfilteredShelf = ((): WorkLaneShelf | null => {
+      if (workPinnedLaneIdSet.has(compositeLaneId)) return null;
       if (row.sessions.length === 0) return null;
       const hasExcludedNeedsYou = fullRow.sessions.some(
-        (session) => excluded.has(session.id) && !isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session)),
+        (session) => excluded.has(session.id)
+          && !unfilteredOwnedOutsideLaneIds.has(session.id)
+          && !isHiddenFromWork(session)
+          && sessionNeedsYou(canonicalInputFromSummary(session)),
       );
-      if (countUnexcluded(fullQuiet.active, excluded) > 0 || hasExcludedNeedsYou) {
+      if (countLaneOwnRows(fullQuiet.active, excluded, unfilteredOwnedOutsideLaneIds) > 0 || hasExcludedNeedsYou) {
         return foldBusyLanesActive && focus.folds && !hasExcludedNeedsYou ? "working" : null;
       }
       // The primary lane folds like any lane, but never moves to a quiet shelf.
       if (row.lane.laneType === "primary") return null;
-      return quietShelfForRows(fullQuiet.snoozed, fullQuiet.settled, excluded);
+      return quietShelfForRows(fullQuiet.snoozed, fullQuiet.settled, excluded, unfilteredOwnedOutsideLaneIds);
     })();
-    return { row, compositeLaneId, quiet, fullQuiet, nesting, fullNesting, shelf, focusStatus: focus.status, focusFailed: focus.failed };
+    const foldedBusy = unfilteredShelf === "working";
+    const shelf = ((): WorkLaneShelf | null => {
+      if (
+        !anyListFilterActive
+        || workPinnedLaneIdSet.has(compositeLaneId)
+        || (row.lane.laneType === "primary" && !foldedBusy)
+      ) {
+        return unfilteredShelf;
+      }
+      const visibleExcluded = nesting.excludedTopLevelIds;
+      let visibleActiveCount = 0;
+      for (const session of quiet.active) if (isVisibleOwnLaneRow(session, visibleExcluded, activeLeadIdSet)) visibleActiveCount += 1;
+      let visibleSnoozedCount = 0;
+      for (const session of quiet.snoozed) if (isVisibleOwnLaneRow(session, visibleExcluded, activeLeadIdSet)) visibleSnoozedCount += 1;
+      let visibleSettledCount = 0;
+      for (const session of quiet.settled) if (isVisibleOwnLaneRow(session, visibleExcluded, activeLeadIdSet)) visibleSettledCount += 1;
+      let unfilteredSnoozedCount = 0;
+      let unfilteredSettledCount = 0;
+      if (visibleActiveCount === 0 && visibleSnoozedCount > 0 && visibleSettledCount > 0) {
+        unfilteredSnoozedCount = countLaneOwnRows(fullQuiet.snoozed, excluded, unfilteredOwnedOutsideLaneIds);
+        unfilteredSettledCount = countLaneOwnRows(fullQuiet.settled, excluded, unfilteredOwnedOutsideLaneIds);
+      }
+      const resolved = resolveFilteredLaneShelf({
+        unfilteredShelf,
+        visibleActiveCount,
+        visibleSnoozedCount,
+        visibleSettledCount,
+        unfilteredSnoozedCount,
+        unfilteredSettledCount,
+      });
+      return row.lane.laneType === "primary" && isQuietLaneShelf(resolved) ? null : resolved;
+    })();
+    return { row, compositeLaneId, quiet, fullQuiet, nesting, fullNesting, shelf, foldedBusy, focusStatus: focus.status, focusFailed: focus.failed };
   }), [
+    activeLeadIdSet,
+    anyListFilterActive,
     busySubagentParentIds,
+    clockSessionById,
     filingBucketsForForeignSessions,
     foldBusyLanesActive,
     foreignFilingNowMs,
     foreignRowByCompositeId,
+    isEffectiveLead,
     nestSubagents,
+    nestSubagentsUnfiltered,
     stallNowMs,
     unfilteredForeignNestingByCompositeId,
+    unfilteredOwnedOutsideLaneIds,
+    visibleAllSessionIdSet,
     visibleForeignRows,
     workPinnedLaneIdSet,
     workSeenAtBySessionId,
@@ -2994,7 +3512,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   // of the inbox when it needs the user, not stay buried below unrelated work.
   const foldedForeignLaneSignature = useMemo(() => (
     foreignLaneShelving
-      .filter((entry) => entry.shelf === "working")
+      .filter((entry) => entry.foldedBusy)
       .map((entry) => entry.compositeLaneId)
       .sort()
       .join("\n")
@@ -3035,18 +3553,24 @@ export const SessionListPane = React.memo(function SessionListPane({
   const orderedLanes = useMemo(() => {
     const needActivityMs = workLaneSortMode === "activity";
     const ordered = orderWorkLanes(
-      lanes.map((lane) => ({
-        id: lane.id,
-        name: lane.name,
-        laneType: lane.laneType,
-        createdAt: lane.createdAt,
-        lastActivityMs: needActivityMs
-          ? lastActivityMsForSessions(unfilteredSessionsByLane.get(lane.id))
-          : null,
-        quiet: isLaneQuiet(lane.id),
-        pinned: workPinnedLaneIdSet.has(lane.id),
-        lane,
-      })),
+      lanes.map((lane) => {
+        const roster = unfilteredSessionsByLane.get(lane.id);
+        const ownRoster = needActivityMs && roster && unfilteredOwnedOutsideLaneIds.size > 0
+          ? filterRosterStable(roster, (session) => !unfilteredOwnedOutsideLaneIds.has(session.id))
+          : roster;
+        return {
+          id: lane.id,
+          name: lane.name,
+          laneType: lane.laneType,
+          createdAt: lane.createdAt,
+          lastActivityMs: needActivityMs
+            ? lastActivityMsForSessions(ownRoster)
+            : null,
+          quiet: isLaneQuiet(lane.id),
+          pinned: workPinnedLaneIdSet.has(lane.id),
+          lane,
+        };
+      }),
       workLaneSortMode,
       workLaneOrder,
     );
@@ -3060,7 +3584,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       laneReturnState.returnedAtMs,
       (entry) => entry.laneType !== "primary" && !entry.pinned && !entry.quiet,
     ).map((entry) => entry.lane);
-  }, [isLaneQuiet, laneReturnState, lanes, unfilteredSessionsByLane, workLaneOrder, workLaneSortMode, workPinnedLaneIdSet]);
+  }, [isLaneQuiet, laneReturnState, lanes, unfilteredOwnedOutsideLaneIds, unfilteredSessionsByLane, workLaneOrder, workLaneSortMode, workPinnedLaneIdSet]);
 
   const renderedLaneIds = useMemo(() => orderedLanes.map((lane) => lane.id), [orderedLanes]);
 
@@ -3095,28 +3619,81 @@ export const SessionListPane = React.memo(function SessionListPane({
   // session tick, and the shelf split is read once per lane per section.
   const laneShelfByLaneId = useMemo(() => {
     const map = new Map<string, WorkLaneShelf>();
-    // Folding is decided (pins exempt) in `foldedLaneIds`; a
-    // folded lane is never also quiet, because folding needs live work.
-    for (const laneId of foldedLaneIds) map.set(laneId, "working");
     for (const [laneId, roster] of unfilteredSessionsByLane) {
       // A pin is an explicit "keep this where I can see it", which outranks
       // every automatic demotion — the same exemption the quiet header grants.
       if (workPinnedLaneIdSet.has(laneId)) continue;
-      // Primary is pinned to the very top of the column, above every tier. A
-      // shelf demotion would move it to the bottom on a quiet afternoon, which
-      // is exactly the fixed landmark this lane is supposed to be.
-      if (laneById.get(laneId)?.laneType === "primary") continue;
-      if (foldedLaneIds.has(laneId)) continue;
-      if (roster.length === 0 || !isLaneQuiet(laneId)) continue;
-      const shelf = quietShelfForRows(
-        roster.filter((session) => unfilteredQuietBuckets.snoozed.has(session.id)),
-        roster.filter((session) => unfilteredQuietBuckets.settled.has(session.id)),
-        unfilteredNesting.excludedTopLevelIds,
-      );
-      if (shelf) map.set(laneId, shelf);
+      // Primary is pinned to the very top of the column, above every tier. It
+      // folds into Working like any other lane, but never demotes to a quiet
+      // shelf — unfiltered or while searching/filtering.
+      const isPrimary = laneById.get(laneId)?.laneType === "primary";
+      if (isPrimary && !foldedLaneIds.has(laneId)) continue;
+      // Folding is decided (pins exempt) in `foldedLaneIds`; a folded lane is
+      // never also quiet unfiltered, because folding needs live work.
+      let unfilteredShelf: WorkLaneShelf | null = null;
+      if (foldedLaneIds.has(laneId)) {
+        unfilteredShelf = "working";
+      } else if (isLaneQuiet(laneId)) {
+        unfilteredShelf = quietShelfForRows(
+          roster.filter((session) => unfilteredQuietBuckets.snoozed.has(session.id)),
+          roster.filter((session) => unfilteredQuietBuckets.settled.has(session.id)),
+          unfilteredNesting.excludedTopLevelIds,
+          unfilteredOwnedOutsideLaneIds,
+        );
+      }
+      if (!anyListFilterActive) {
+        if (unfilteredShelf) map.set(laneId, unfilteredShelf);
+        continue;
+      }
+      const visibleRaw = sessionsGroupedByLane?.get(laneId) ?? EMPTY_SESSIONS;
+      let visibleActiveCount = handoffJobsByLaneId.get(laneId)?.length ?? 0;
+      let visibleSnoozedCount = 0;
+      let visibleSettledCount = 0;
+      for (const session of visibleRaw) {
+        if (!isVisibleOwnLaneRow(session, workNesting.excludedTopLevelIds, activeLeadIdSet)) continue;
+        if (unfilteredQuietBuckets.snoozed.has(session.id)) visibleSnoozedCount += 1;
+        else if (unfilteredQuietBuckets.settled.has(session.id)) visibleSettledCount += 1;
+        else visibleActiveCount += 1;
+      }
+      let unfilteredSnoozedCount = 0;
+      let unfilteredSettledCount = 0;
+      if (visibleActiveCount === 0 && visibleSnoozedCount > 0 && visibleSettledCount > 0) {
+        for (const session of roster) {
+          if (
+            session.workGroup
+            || unfilteredNesting.excludedTopLevelIds.has(session.id)
+            || unfilteredOwnedOutsideLaneIds.has(session.id)
+          ) continue;
+          if (unfilteredQuietBuckets.snoozed.has(session.id)) unfilteredSnoozedCount += 1;
+          else if (unfilteredQuietBuckets.settled.has(session.id)) unfilteredSettledCount += 1;
+        }
+      }
+      const shelf = resolveFilteredLaneShelf({
+        unfilteredShelf,
+        visibleActiveCount,
+        visibleSnoozedCount,
+        visibleSettledCount,
+        unfilteredSnoozedCount,
+        unfilteredSettledCount,
+      });
+      if (shelf && !(isPrimary && isQuietLaneShelf(shelf))) map.set(laneId, shelf);
     }
     return map;
-  }, [foldedLaneIds, isLaneQuiet, laneById, unfilteredNesting.excludedTopLevelIds, unfilteredQuietBuckets, unfilteredSessionsByLane, workPinnedLaneIdSet]);
+  }, [
+    activeLeadIdSet,
+    anyListFilterActive,
+    foldedLaneIds,
+    handoffJobsByLaneId,
+    isLaneQuiet,
+    laneById,
+    sessionsGroupedByLane,
+    unfilteredNesting.excludedTopLevelIds,
+    unfilteredOwnedOutsideLaneIds,
+    unfilteredQuietBuckets,
+    unfilteredSessionsByLane,
+    workNesting.excludedTopLevelIds,
+    workPinnedLaneIdSet,
+  ]);
   const laneShelfFor = useCallback(
     (laneId: string): WorkLaneShelf | null => laneShelfByLaneId.get(laneId) ?? null,
     [laneShelfByLaneId],
@@ -3124,32 +3701,74 @@ export const SessionListPane = React.memo(function SessionListPane({
 
   /**
    * Lanes a same-branch sibling keeps in the inbox even though their own rows
-   * would shelve them (`inboxIdsKeptForSharedBranch`). Stabilized with
-   * `sameStringSet` so downstream memos stay quiet across session ticks.
+   * would shelve them (`inboxIdsKeptForSharedBranch`). Deliberately filter-scoped
+   * while a search/chip/lane filter is active so only currently visible lanes
+   * cluster together; stabilized with `sameStringSet` so downstream memos stay
+   * quiet across session ticks.
    */
   const prevSharedBranchInboxKeepIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
   const sharedBranchInboxKeepIds = useMemo<ReadonlySet<string>>(() => {
     const next = inboxIdsKeptForSharedBranch([
-      ...orderedLanes.map((lane) => ({
-        id: lane.id,
-        clusterKey: sharedBranchClusterKey({ branchRef: lane.branchRef, laneType: lane.laneType }),
-        shelf: laneShelfFor(lane.id),
-      })),
-      ...foreignLaneShelving.map((entry) => ({
-        id: entry.compositeLaneId,
-        clusterKey: sharedBranchClusterKey({
-          branchRef: entry.row.lane.branchRef,
-          laneType: entry.row.lane.laneType,
-        }),
-        shelf: entry.shelf,
-      })),
+      ...orderedLanes
+        .filter((lane) => (
+          anyListFilterActive
+            ? (
+                (handoffJobsByLaneId.get(lane.id)?.length ?? 0) > 0
+                || (sessionsGroupedByLane?.get(lane.id) ?? EMPTY_SESSIONS).some(
+                  (session) => isVisibleOwnLaneRow(session, workNesting.excludedTopLevelIds, activeLeadIdSet),
+                )
+              )
+            : (
+                (unfilteredHandoffCountByLaneId.get(lane.id) ?? 0) > 0
+                || (unfilteredSessionsByLane.get(lane.id) ?? EMPTY_SESSIONS).some(
+                  (session) => !unfilteredNesting.excludedTopLevelIds.has(session.id) && !unfilteredOwnedOutsideLaneIds.has(session.id),
+                )
+              )
+        ))
+        .map((lane) => ({
+          id: lane.id,
+          clusterKey: sharedBranchClusterKey({ branchRef: lane.branchRef, laneType: lane.laneType }),
+          shelf: laneShelfFor(lane.id),
+        })),
+      ...foreignLaneShelving
+        .filter((entry) => (
+          anyListFilterActive
+            ? entry.row.sessions.some(
+                (session) => isVisibleOwnLaneRow(session, entry.nesting.excludedTopLevelIds, activeLeadIdSet),
+              )
+            : (foreignRowByCompositeId.get(entry.compositeLaneId) ?? entry.row).sessions.some(
+                (session) => !entry.fullNesting.excludedTopLevelIds.has(session.id) && !unfilteredOwnedOutsideLaneIds.has(session.id),
+              )
+        ))
+        .map((entry) => ({
+          id: entry.compositeLaneId,
+          clusterKey: sharedBranchClusterKey({
+            branchRef: entry.row.lane.branchRef,
+            laneType: entry.row.lane.laneType,
+          }),
+          shelf: entry.shelf,
+        })),
     ]);
     if (sameStringSet(prevSharedBranchInboxKeepIdsRef.current, next)) {
       return prevSharedBranchInboxKeepIdsRef.current;
     }
     prevSharedBranchInboxKeepIdsRef.current = next;
     return next;
-  }, [foreignLaneShelving, laneShelfFor, orderedLanes]);
+  }, [
+    activeLeadIdSet,
+    anyListFilterActive,
+    foreignLaneShelving,
+    foreignRowByCompositeId,
+    handoffJobsByLaneId,
+    laneShelfFor,
+    orderedLanes,
+    sessionsGroupedByLane,
+    unfilteredHandoffCountByLaneId,
+    unfilteredNesting.excludedTopLevelIds,
+    unfilteredOwnedOutsideLaneIds,
+    unfilteredSessionsByLane,
+    workNesting.excludedTopLevelIds,
+  ]);
 
   /**
    * Lanes that render their group WITHOUT a divider — the singleton form.
@@ -3190,22 +3809,13 @@ export const SessionListPane = React.memo(function SessionListPane({
     const isHeaderlessRoster = (
       roster: readonly TerminalSessionSummary[],
       excluded: ReadonlySet<string>,
-      isQuiet: (sessionId: string) => boolean,
-    ): boolean => {
-      if (countLaneOwnRows(roster, excluded) !== 1) return false;
-      // Its one own row is snoozed or settled while a grouped chat keeps the
-      // lane live: only the header's quiet tail keeps that row put away.
-      const own = roster.find((session) => !session.workGroup && !excluded.has(session.id));
-      return !own || !isQuiet(own.id)
-        || roster.every((session) => !session.workGroup || isQuiet(session.id));
-    };
+    ): boolean => countLaneOwnRows(roster, excluded, unfilteredOwnedOutsideLaneIds) === 1;
     for (const lane of orderedLanes) {
       if (workPinnedLaneIdSet.has(lane.id)) continue;
       if ((unfilteredHandoffCountByLaneId.get(lane.id) ?? 0) > 0) continue;
       if (isHeaderlessRoster(
         unfilteredSessionsByLane.get(lane.id) ?? [],
         unfilteredNesting.excludedTopLevelIds,
-        (sessionId) => unfilteredQuietIdSet.has(sessionId),
       )) ids.add(lane.id);
     }
     // `foreignRows`, NOT `visibleForeignRows`: the latter is already search- and
@@ -3221,32 +3831,28 @@ export const SessionListPane = React.memo(function SessionListPane({
       // when its work should stop occupying a prime row. Same shape of exemption
       // as a pinned lane: an explicit reason to keep the header wins.
       if (!rowShowsConnected(row)) continue;
-      // Both pin keys, for the same reason `foreignLaneShelving` checks both:
-      // this pane addresses a foreign lane by its composite id while the pin
-      // store only ever writes bare lane ids.
-      if (workPinnedLaneIdSet.has(compositeLaneId) || workPinnedLaneIdSet.has(row.lane.id)) continue;
+      // Foreign lanes pin under their composite id `${machineId}:${laneId}` so
+      // a local lane pin never collides with another machine's bare lane id.
+      if (workPinnedLaneIdSet.has(compositeLaneId)) continue;
       // Handoff jobs are local-runtime records, so a foreign group never has one
       // — asserted by reading the same map rather than assumed, so this stays
       // correct if foreign handoffs ever land.
       if ((unfilteredHandoffCountByLaneId.get(compositeLaneId) ?? 0) > 0) continue;
       const nesting = unfilteredForeignNestingByCompositeId.get(compositeLaneId);
       if (!nesting) continue;
-      const { active } = partitionQuietSessions(row.sessions, filingBucketsForForeignSessions(row.sessions));
-      const liveIds = new Set(active.map((session) => session.id));
-      if (isHeaderlessRoster(row.sessions, nesting.excludedTopLevelIds, (sessionId) => !liveIds.has(sessionId))) ids.add(compositeLaneId);
+      if (isHeaderlessRoster(row.sessions, nesting.excludedTopLevelIds)) ids.add(compositeLaneId);
     }
     return ids;
   }, [
     orderedLanes,
     foreignRows,
-    filingBucketsForForeignSessions,
     unfilteredHandoffCountByLaneId,
-    unfilteredQuietIdSet,
     unfilteredSessionsByLane,
     workLaneSortMode,
     workPinnedLaneIdSet,
     unfilteredNesting.excludedTopLevelIds,
     unfilteredForeignNestingByCompositeId,
+    unfilteredOwnedOutsideLaneIds,
   ]);
 
   // Cheap order signature for the sink animation: without it `layout` would
@@ -3454,6 +4060,42 @@ export const SessionListPane = React.memo(function SessionListPane({
     window.requestAnimationFrame(() => openPrInChatToolsPane(request));
   };
 
+  const resolveSessionMenuState = (
+    session: TerminalSessionSummary,
+    foreignRow: CrossMachineLaneRow | undefined,
+  ) => {
+    // A card on an unreachable machine is shown as last reported and every
+    // action on it would fail, so it is inert and says which machine is gone.
+    // A foreign card reads the entry its machine's delete wrote (`machineId:laneId`).
+    const laneDeleteProgress = deleteProgressByLaneId[
+      foreignRow ? foreignLaneKey(foreignRow.machineId, session.laneId) : session.laneId
+    ] ?? null;
+    // Work of an ADE Cloud computer that is only asleep opens normally and
+    // reads its saved copy; only an action in it wakes the computer.
+    const cloudResting = foreignRow != null && !foreignRow.online && foreignRow.cloudResting === true;
+    const savedCopyReadable = session.cloudSavedCopy === true && foreignRow != null && !foreignRow.online;
+    // Inside its redial window the machine is reconnecting, not offline (as on Lanes).
+    const machineBlocked = foreignRow && !savedCopyReadable && !cloudResting
+      ? machineBlockedReason({
+        machineName: foreignRow.machineName,
+        online: foreignRow.online,
+        routable: foreignRow.binding != null,
+        reconnecting: reconnectingMachineIds.includes(foreignRow.machineId),
+        updating: updatingMachines.get(machineIdOfSlot(foreignRow.machineId)) ?? null,
+      })
+      : null;
+    const disabledReason = machineBlocked
+      ?? (laneDeleteProgress ? `${getLaneDeleteStatusLabel(laneDeleteProgress)} lane` : null);
+    // A DAEX Cloud computer that is not awake has its own full menu: the
+    // account takes the changes. A lane being deleted takes none.
+    const cloudAtRest = !disabledReason
+      && cloudMachineKeyAtRest(foreignRow?.binding ?? resolveSessionRuntimePin(session)) != null;
+    const readOnlyReason = cloudAtRest
+      ? null
+      : resolveSessionMenuReadOnlyReason({ disabledReason, reconnectingMachineName, foreignRow });
+    return { disabledReason, cloudAtRest, readOnlyReason };
+  };
+
   const renderCardCore = (session: TerminalSessionSummary, options?: RenderCardOptions) => {
     const isFirst = !sessionItemAnchorEmitted;
     if (isFirst) sessionItemAnchorEmitted = true;
@@ -3470,29 +4112,8 @@ export const SessionListPane = React.memo(function SessionListPane({
           : boundMachineLanePrs(prsByLaneId, session.laneId))
       : [];
     const sessionPr = sessionLane ? selectPrimaryLanePr(sessionLane, sessionLanePrs) : null;
-    // A card on an unreachable machine is shown as last reported and every
-    // action on it would fail, so it is inert and says which machine is gone.
-    // A foreign card reads the entry its machine's delete wrote (`machineId:laneId`).
-    const laneDeleteProgress = deleteProgressByLaneId[
-      foreignRow ? foreignLaneKey(foreignRow.machineId, session.laneId) : session.laneId
-    ] ?? null;
-    // Work of an ADE Cloud computer that is only asleep opens normally and
-    // reads its saved copy; only an action in it wakes the computer.
-    const cloudResting = foreignRow != null && !foreignRow.online && foreignRow.cloudResting === true;
     const laneNote = laneMarkOf(foreignRow, session.laneId);
-    const savedCopyReadable = session.cloudSavedCopy === true && foreignRow != null && !foreignRow.online;
-    // Inside its redial window the machine is reconnecting, not offline (as on Lanes).
-    const machineBlocked = foreignRow && !savedCopyReadable && !cloudResting
-      ? machineBlockedReason({
-        machineName: foreignRow.machineName,
-        online: foreignRow.online,
-        routable: foreignRow.binding != null,
-        reconnecting: reconnectingMachineIds.includes(foreignRow.machineId),
-        updating: updatingMachines.get(machineIdOfSlot(foreignRow.machineId)) ?? null,
-      })
-      : null;
-    const disabledReason = machineBlocked
-      ?? (laneDeleteProgress ? `${getLaneDeleteStatusLabel(laneDeleteProgress)} lane` : null);
+    const { disabledReason, cloudAtRest, readOnlyReason } = resolveSessionMenuState(session, foreignRow);
     const card = (
       <SessionCard
         key={session.id}
@@ -3545,13 +4166,6 @@ export const SessionListPane = React.memo(function SessionListPane({
             worktreePath: sessionLane?.worktreePath,
             binding: foreignRow?.binding ?? projectBinding,
           });
-          // A DAEX Cloud computer that is not awake has its own full menu: the
-          // account takes the changes. A lane being deleted takes none.
-          const cloudAtRest = !disabledReason
-            && cloudMachineKeyAtRest(foreignRow?.binding ?? resolveSessionRuntimePin(session)) != null;
-          const readOnlyReason = cloudAtRest
-            ? null
-            : resolveSessionMenuReadOnlyReason({ disabledReason, reconnectingMachineName, foreignRow });
           onContextMenu(
             session,
             e,
@@ -3675,6 +4289,7 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     const chunks: React.ReactNode[] = [];
     for (let offset = 0; offset < visibleItems.length; offset += SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
+      const chunkIndex = offset / SESSION_LIST_VIRTUAL_CHUNK_SIZE;
       const slice = visibleItems.slice(offset, offset + SESSION_LIST_VIRTUAL_CHUNK_SIZE);
       const ids = slice.map((session) => session.id);
       const containsFirst = !firstChunkClaimed;
@@ -3686,7 +4301,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         || slice.some((session) => session.id === selectedSessionId || Boolean(selectedSessionIds?.has(session.id)));
       chunks.push(
         <VirtualizedSessionChunk
-          key={`chunk:${ids[0]}:${ids.length}`}
+          key={`lane-chunk:${chunkIndex}`}
           sessionIds={ids}
           forceMounted={forceMounted}
           defaultMounted={defaultMounted}
@@ -3842,8 +4457,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   ) => {
     if (count === 0) return null;
     // Quiet tails start collapsed without needing to persist one entry per group.
-    // Presence of the open marker (or a filter matching only quiet rows) opens it.
-    const collapsed = !options?.forceOpen && !workCollapsedSectionIds.includes(openMarker);
+    // Presence of the open marker (or an active search/status filter) opens it.
+    const collapsed = isQuietTailCollapsed(openMarker, Boolean(options?.forceOpen));
     return (
       // The in-lane / in-group tail is the quiet shelf's idiom one step down:
       // same uppercase grey label with no rule, smaller, so "quiet" reads the
@@ -3851,7 +4466,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       <div className="mt-1">
         <button
           type="button"
-          onClick={() => toggleWorkSectionCollapsed(openMarker)}
+          onClick={() => toggleQuietTailCollapsed(openMarker)}
           className={cn(
             "flex w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-left text-[9px] transition-colors hover:bg-fg/[0.03] hover:text-muted-fg/70",
             QUIET_LABEL_CLASS,
@@ -3947,15 +4562,19 @@ export const SessionListPane = React.memo(function SessionListPane({
       }
       const foreignRow = foreignRowByCompositeId.get(laneId);
       if (foreignRow) {
-        const foreignExcluded = unfilteredForeignNestingByCompositeId.get(laneId)?.excludedTopLevelIds;
+        const foreignNesting = unfilteredForeignNestingByCompositeId.get(laneId);
+        const foreignExcluded = foreignNesting?.excludedTopLevelIds;
         const activeForeign = partitionQuietSessions(
           foreignRow.sessions,
           filingBucketsForForeignSessions(foreignRow.sessions),
-        ).active.filter((session) => !foreignExcluded?.has(session.id));
+        ).active.filter((session) => !foreignExcluded?.has(session.id) && !unfilteredOwnedOutsideLaneIds.has(session.id));
         const hasForeignExcludedNeedsYou = Boolean(
           foreignExcluded?.size
           && foreignRow.sessions.some(
-            (session) => foreignExcluded.has(session.id) && !isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session)),
+            (session) => foreignExcluded.has(session.id)
+              && !unfilteredOwnedOutsideLaneIds.has(session.id)
+              && !isHiddenFromWork(session)
+              && sessionNeedsYou(canonicalInputFromSummary(session)),
           ),
         );
         if (
@@ -3977,6 +4596,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     reconnectingMachineIds,
     toggleWorkSectionCollapsed,
     unfilteredForeignNestingByCompositeId,
+    unfilteredOwnedOutsideLaneIds,
     unfilteredSessionsByLane,
     unfilteredHandoffCountByLaneId,
     workCollapsedSectionIds,
@@ -4004,7 +4624,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   // `renderCards` or consume the top-of-list virtualization mount budget.
   const renderSnoozedStatusSection = () => {
     if (isByLane || flatLists.snoozed.length === 0) return null;
-    const collapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "status:snoozed");
+    const collapsed = isShelfCollapsed("status:snoozed");
     return (
       <StickyGroupHeader
         sectionId="status:snoozed"
@@ -4016,7 +4636,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         count={flatLists.snoozed.length}
         // Collapsed unless explicitly opened — see `quietShelfOpenMarker`.
         collapsed={collapsed}
-        onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("status:snoozed"))}
+        onToggleCollapsed={() => toggleShelfCollapsed("status:snoozed")}
       >
         {collapsed ? null : renderCards(flatLists.snoozed)}
       </StickyGroupHeader>
@@ -4040,7 +4660,7 @@ export const SessionListPane = React.memo(function SessionListPane({
 
   const renderSettledStatusSection = () => {
     if (isByLane || flatLists.settled.length === 0) return null;
-    const collapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "status:settled");
+    const collapsed = isShelfCollapsed("status:settled");
     return (
       <StickyGroupHeader
         sectionId="status:settled"
@@ -4050,7 +4670,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         tone="settled"
         count={flatLists.settled.length}
         collapsed={collapsed}
-        onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("status:settled"))}
+        onToggleCollapsed={() => toggleShelfCollapsed("status:settled")}
       >
         {collapsed ? null : renderCards(flatLists.settled)}
       </StickyGroupHeader>
@@ -4058,17 +4678,18 @@ export const SessionListPane = React.memo(function SessionListPane({
   };
 
   // Pinned chats lead the flat views, from every machine, in their status order.
-  // A section's Settle acts on the rows it shows. Pinned rows sit in Pinned.
-  const quietlyAwaitingUnpinned = flatLists.pinned.length > 0
-    ? quietlyAwaitingSessions.filter((session) => !session.pinned)
-    : quietlyAwaitingSessions;
-  const endedUnpinned = flatLists.pinned.length > 0
-    ? endedFiltered.filter((session) => !session.pinned)
-    : endedFiltered;
+  // Active Leads live on the top Leads shelf instead of these flat sections.
+  // A section's Settle acts only on the unpinned, non-Lead rows it shows.
+  const quietlyAwaitingUnpinned = quietlyAwaitingSessions.filter(
+    (session) => !session.pinned && !activeLeadIdSet.has(session.id),
+  );
+  const endedUnpinned = endedFiltered.filter(
+    (session) => !session.pinned && !activeLeadIdSet.has(session.id),
+  );
 
   const renderPinnedStatusSection = () => {
     if (isByLane || flatLists.pinned.length === 0) return null;
-    const collapsed = workCollapsedSectionIds.includes("status:pinned");
+    const collapsed = isRegularSectionCollapsed("status:pinned");
     return (
       <StickyGroupHeader
         sectionId="status:pinned"
@@ -4076,7 +4697,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         label="Pinned"
         count={flatLists.pinned.length}
         collapsed={collapsed}
-        onToggleCollapsed={() => toggleWorkSectionCollapsed("status:pinned")}
+        onToggleCollapsed={() => toggleRegularSectionCollapsed("status:pinned")}
       >
         {collapsed ? null : renderCards(flatLists.pinned)}
       </StickyGroupHeader>
@@ -4084,9 +4705,9 @@ export const SessionListPane = React.memo(function SessionListPane({
   };
 
   const renderGroupedByStatusList = () => {
-    const runningCollapsed = workCollapsedSectionIds.includes("status:running");
-    const awaitingCollapsed = workCollapsedSectionIds.includes("status:awaiting");
-    const endedCollapsed = workCollapsedSectionIds.includes("status:ended");
+    const runningCollapsed = isRegularSectionCollapsed("status:running");
+    const awaitingCollapsed = isRegularSectionCollapsed("status:awaiting");
+    const endedCollapsed = isRegularSectionCollapsed("status:ended");
     return (
     // Single rhythm, container-owned (see StickyGroupHeader): with the borders
     // gone, whitespace IS the grouping, so the gap between groups is the large
@@ -4099,7 +4720,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         label="Running"
         count={flatLists.running.length + filteredHandoffJobs.length}
         collapsed={runningCollapsed}
-        onToggleCollapsed={() => toggleWorkSectionCollapsed("status:running")}
+        onToggleCollapsed={() => toggleRegularSectionCollapsed("status:running")}
       >
         {runningCollapsed ? null : (
           <>
@@ -4114,7 +4735,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         label="Your move"
         count={flatLists.awaiting.length}
         collapsed={awaitingCollapsed}
-        onToggleCollapsed={() => toggleWorkSectionCollapsed("status:awaiting")}
+        onToggleCollapsed={() => toggleRegularSectionCollapsed("status:awaiting")}
         headerAction={quietlyAwaitingUnpinned.length > 0 ? (
           <button
             type="button"
@@ -4136,7 +4757,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         label="Ended"
         count={flatLists.ended.length}
         collapsed={endedCollapsed}
-        onToggleCollapsed={() => toggleWorkSectionCollapsed("status:ended")}
+        onToggleCollapsed={() => toggleRegularSectionCollapsed("status:ended")}
         headerAction={endedUnpinned.length > 0 ? (
           <button
             type="button"
@@ -4269,9 +4890,12 @@ export const SessionListPane = React.memo(function SessionListPane({
       : rawList;
     const laneHandoffJobs = handoffJobsByLaneId.get(lane.id) ?? [];
     const lanePinned = workPinnedLaneIdSet.has(lane.id);
+    const hasVisibleActive = list.some(
+      (session) => !workNesting.excludedTopLevelIds.has(session.id) && !quietIdSet.has(session.id),
+    );
     // A pinned lane keeps the full header even when everything in it has
     // settled; only its position is exempt from the sink.
-    const laneQuiet = isLaneQuiet(lane.id) && !lanePinned;
+    const laneQuiet = isLaneQuiet(lane.id, hasVisibleActive) && !lanePinned;
     const deleteProgress = deleteProgressByLaneId[lane.id] ?? null;
     // A lane being torn down keeps its divider: the busy overlay lives on the
     // header, and "Deleting lane" is the one thing worth reading at that moment.
@@ -4279,11 +4903,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     // A quiet lane starts collapsed, and — like the quiet tails — records
     // only the *explicit expand*, so it re-quiets on its own once the user
     // moves on instead of leaving a stale "expanded" entry behind forever.
-    const laneOpenMarker = `lane-open:${lane.id}`;
-    const collapsed = laneQuiet
-      ? !workCollapsedSectionIds.includes(laneOpenMarker)
-      : workCollapsedLaneIds.includes(lane.id);
-    const total = list.length + laneHandoffJobs.length;
+    const collapsed = isLaneSectionCollapsed(lane.id, laneQuiet);
+    const total = countUnexcluded(list, workNesting.excludedTopLevelIds) + laneHandoffJobs.length;
+    if (total === 0) return null;
     const laneAccent = lane.color ?? null;
     const laneHeaderTint = laneSurfaceTint(laneAccent, "pastel");
     const laneIcon = (
@@ -4302,7 +4924,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     const primaryPr = selectPrimaryLanePr(lane, lanePrs);
     // The divider's pill opens in the lane's open session when there is one,
     // else its most recent; a lane with no sessions has no pane to open in.
-    const prSession = list.find((session) => session.id === selectedSessionId) ?? list[0] ?? null;
+    const prSession = list.find(
+      (session) => !workNesting.excludedTopLevelIds.has(session.id) && session.id === selectedSessionId,
+    ) ?? list.find((session) => !workNesting.excludedTopLevelIds.has(session.id)) ?? list[0] ?? null;
     const prBadge = primaryPr ? (
       <LanePrBadge
         pr={primaryPr}
@@ -4375,8 +4999,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           : null}
         onToggleCollapsed={() => {
           if (deleteProgress) return;
-          if (laneQuiet) toggleWorkSectionCollapsed(laneOpenMarker);
-          else toggleWorkLaneCollapsed(lane.id);
+          toggleLaneSectionCollapsed(lane.id, laneQuiet);
         }}
         onContextMenu={deleteProgress ? undefined : (e) => triggerLaneContextMenu(lane.id, e)}
       >
@@ -4431,6 +5054,42 @@ export const SessionListPane = React.memo(function SessionListPane({
     );
   };
 
+  const isForeignLaneQuiet = useCallback((
+    entry: ForeignLaneEntry,
+    visibleActiveFallback?: readonly TerminalSessionSummary[],
+  ): boolean => {
+    const { row, compositeLaneId, fullQuiet, fullNesting } = entry;
+    if (workPinnedLaneIdSet.has(compositeLaneId)) return false;
+    const rowUpdating = updatingMachines.has(machineIdOfSlot(row.machineId));
+    const fullRow = foreignRowByCompositeId.get(compositeLaneId) ?? row;
+    const fullExcluded = fullNesting.excludedTopLevelIds;
+    const activeTopLevelForeign = fullQuiet.active.filter(
+      (session) => !fullExcluded.has(session.id) && !unfilteredOwnedOutsideLaneIds.has(session.id),
+    );
+    const hasExcludedNeedsYou = fullRow.sessions.some(
+      (session) => fullExcluded.has(session.id)
+        && !unfilteredOwnedOutsideLaneIds.has(session.id)
+        && !isHiddenFromWork(session)
+        && sessionNeedsYou(canonicalInputFromSummary(session)),
+    );
+    // When a Cloud/foreign lane has no unfiltered own active rows (e.g. its
+    // running chats are tucked under a Lead) and a filter hides the parent
+    // Lead so live children untuck into `visibleActiveFallback`, evaluate
+    // liveness against those untucked rows even if the lane also has its own
+    // snoozed/settled rows, so it stays open over matching running hits.
+    const livenessActiveRows = activeTopLevelForeign.length > 0
+      ? activeTopLevelForeign
+      : (visibleActiveFallback ?? activeTopLevelForeign);
+    return !hasExcludedNeedsYou
+      && !foreignRowHasLiveWork(row, livenessActiveRows, reconnectingMachineIds.includes(row.machineId) || rowUpdating);
+  }, [
+    foreignRowByCompositeId,
+    reconnectingMachineIds,
+    unfilteredOwnedOutsideLaneIds,
+    updatingMachines,
+    workPinnedLaneIdSet,
+  ]);
+
   /**
    * The cross-machine counterpart of `renderLaneGroup`. One function, called
    * from the main list AND from both shelves, so a foreign lane is filed by the
@@ -4439,7 +5098,7 @@ export const SessionListPane = React.memo(function SessionListPane({
    * shelve at all.
    */
   const renderForeignLaneGroup = (entry: ForeignLaneEntry, excludeSessionIds?: ReadonlySet<string>) => {
-    const { row, compositeLaneId, quiet, fullQuiet, nesting, fullNesting, shelf } = entry;
+    const { row, compositeLaneId, quiet, nesting, fullNesting, shelf } = entry;
     // One resolver, one answer. With lanes from several computers on screen,
     // every header not on this computer names its computer, so two Primaries
     // read as two computers.
@@ -4458,18 +5117,25 @@ export const SessionListPane = React.memo(function SessionListPane({
     // test (see `foreignLaneShelving`) — an offline machine's last-reported
     // running row collapses the group but keeps the lane in the inbox.
     const rowUpdating = updatingMachines.has(machineIdOfSlot(row.machineId));
-    const fullRow = foreignRowByCompositeId.get(compositeLaneId) ?? row;
-    const fullExcluded = fullNesting.excludedTopLevelIds;
-    const activeTopLevelForeign = fullQuiet.active.filter((session) => !fullExcluded.has(session.id));
-    const hasExcludedNeedsYou = fullRow.sessions.some(
-      (session) => fullExcluded.has(session.id) && !isHiddenFromWork(session) && sessionNeedsYou(canonicalInputFromSummary(session)),
+    const lanePinned = workPinnedLaneIdSet.has(compositeLaneId);
+    const foreignExcluded = nesting.excludedTopLevelIds;
+    const visibleForeignSessions = row.sessions.filter(
+      (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
     );
-    const laneQuiet = !hasExcludedNeedsYou
-      && !foreignRowHasLiveWork(row, activeTopLevelForeign, reconnectingMachineIds.includes(row.machineId) || rowUpdating);
-    const laneOpenMarker = `lane-open:${compositeLaneId}`;
-    const collapsed = laneQuiet
-      ? !workCollapsedSectionIds.includes(laneOpenMarker)
-      : workCollapsedLaneIds.includes(compositeLaneId);
+    if (visibleForeignSessions.length === 0) return null;
+    const quietTop = {
+      active: quiet.active.filter(
+        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
+      ),
+      snoozed: quiet.snoozed.filter(
+        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
+      ),
+      settled: quiet.settled.filter(
+        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
+      ),
+    };
+    const laneQuiet = isForeignLaneQuiet(entry, quietTop.active);
+    const collapsed = isLaneSectionCollapsed(compositeLaneId, laneQuiet);
     // A shelved lane shows nothing but its header, so the header has to keep
     // carrying everything that identifies the lane — the machine marker below,
     // and the PR badge here. The lookup is keyed by the row's OWN machine: a
@@ -4487,21 +5153,6 @@ export const SessionListPane = React.memo(function SessionListPane({
       machineMarker: headerMarker,
       nesting,
       markNesting: fullNesting,
-    };
-    const foreignExcluded = nesting.excludedTopLevelIds;
-    const visibleForeignSessions = excludeSessionIds?.size
-      ? row.sessions.filter((session) => !excludeSessionIds.has(session.id))
-      : row.sessions;
-    const quietTop = {
-      active: quiet.active.filter(
-        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
-      ),
-      snoozed: quiet.snoozed.filter(
-        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
-      ),
-      settled: quiet.settled.filter(
-        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
-      ),
     };
     // The lane menu would otherwise have no right-click target once the divider
     // is gone. Same rescue `renderLaneGroup` performs for a local singleton,
@@ -4522,6 +5173,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         count={visibleForeignSessions.length}
         collapsed={collapsed}
         headerless={headerless}
+        pinned={lanePinned}
         busyLabel={deleteProgress ? getLaneDeleteStatusLabel(deleteProgress) : null}
         // That machine's delete has no progress feed here, so Stop is always
         // offered and the machine says whether it still can.
@@ -4551,10 +5203,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         dragProps={row.binding ? buildLaneGroupDragProps(null, quietTop.active, compositeLaneId, laneDisplayName(row.lane)) : null}
         groupDropActive={dragOverLaneKey === compositeLaneId}
         laneNote={laneNoteOf(row, row.lane.id)}
-        onToggleCollapsed={() => {
-          if (laneQuiet) toggleWorkSectionCollapsed(laneOpenMarker);
-          else toggleWorkLaneCollapsed(compositeLaneId);
-        }}
+        onToggleCollapsed={() => toggleLaneSectionCollapsed(compositeLaneId, laneQuiet)}
         onContextMenu={row.binding
           ? (event) => triggerForeignLaneContextMenu(
             row.lane,
@@ -4692,20 +5341,21 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     return count;
   }, [handoffJobsByLaneId, sessionsGroupedByLane, workNesting.excludedTopLevelIds]);
-  // Only the user opens or closes the Working shelf. The open lane folds into
-  // it like any other busy lane: the chat stays open in the main pane, and its
+  // Only the user opens or closes the Working shelf (or an active filter
+  // transiently expands matching shelves). The open lane folds into it
+  // like any other busy lane: the chat stays open in the main pane, and its
   // card shows again when the user unfolds the shelf.
-  const workingShelfCollapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "lane-shelf:working");
+  const workingShelfCollapsed = isShelfCollapsed("lane-shelf:working");
 
   /**
    * Is this shelved row actually showing cards? A shelved lane is quiet by
-   * construction, so its collapse state is the explicit-expand marker (the same
-   * rule `renderLaneGroup`/`renderForeignLaneGroup` apply). A headerless
-   * singleton is "open", but it is one flat card with no header above it — a
-   * row, not a group — so it keeps the row rhythm.
+   * construction, so its collapse state is the explicit-expand marker (or
+   * transient active-filter auto-expand). A headerless singleton is
+   * "open", but it is one flat card with no header above it — a row, not a
+   * group — so it keeps the row rhythm.
    */
   const isShelfRowExpanded = (rowId: string, headerless = false) => (
-    !headerless && workCollapsedSectionIds.includes(`lane-open:${rowId}`)
+    !headerless && !isLaneSectionCollapsed(rowId, true)
   );
   /** Wraps a shelf child so the gap around it can depend on its own state. */
   const shelfRow = (rowId: string, expanded: boolean, node: React.ReactNode) => (
@@ -4725,61 +5375,74 @@ export const SessionListPane = React.memo(function SessionListPane({
   ): ClusterableLaneItem[] => [
     // `StickyGroupHeader` returns null when its count is zero, but the JSX
     // element itself is still truthy until React evaluates that component.
-    // Filter at the source so an empty/deleted local lane cannot qualify a
-    // foreign sibling for a dashed cluster.
+    // Filter at the source so an empty/deleted lane or one whose only sessions
+    // are tucked under a Lead cannot render a ghost header or qualify a
+    // sibling for a dashed cluster.
     ...localLanes
       .filter((lane) => (
-        (sessionsGroupedByLane?.get(lane.id)?.length ?? 0)
+        countUnexcluded(sessionsGroupedByLane?.get(lane.id) ?? EMPTY_SESSIONS, workNesting.excludedTopLevelIds)
         + (handoffJobsByLaneId.get(lane.id)?.length ?? 0) > 0
       ))
       .map((lane): ClusterableLaneItem => ({ id: lane.id, kind: "local", lane })),
-    ...foreignEntries.map((entry): ClusterableLaneItem => ({
-      id: entry.compositeLaneId,
-      kind: "foreign",
-      entry,
-    })),
-  ], [handoffJobsByLaneId, sessionsGroupedByLane]);
+    ...foreignEntries
+      .filter((entry) => countUnexcluded(entry.row.sessions, entry.nesting.excludedTopLevelIds) > 0)
+      .map((entry): ClusterableLaneItem => ({
+        id: entry.compositeLaneId,
+        kind: "foreign",
+        entry,
+      })),
+  ], [handoffJobsByLaneId, sessionsGroupedByLane, workNesting.excludedTopLevelIds]);
 
-  const stackPlacementForLaneItem = (item: ClusterableLaneItem) => {
+  const stackPlacementForLaneItem = useCallback((item: ClusterableLaneItem) => {
     const lane = item.kind === "local" ? item.lane : item.entry.row.lane;
     const lanePrs = item.kind === "local"
       ? boundMachineLanePrs(prsByLaneId, lane.id)
       : lanePrsForMachine(prsByLaneId, item.entry.row.machineId, lane.id);
     const stack = selectPrimaryLanePr(lane, lanePrs)?.stack ?? null;
     return stack && stack.size > 1 ? { key: stack.id, position: stack.position } : null;
-  };
+  }, [prsByLaneId]);
 
   // A GitHub stack is pulled together top layer first, except in Manual, where
   // the user's own order wins and only stack lanes they placed together share
-  // a rail.
-  const renderClusterItems = (items: ClusterableLaneItem[], excludeSessionIds?: ReadonlySet<string>) => {
+  // a rail. Shared by both rendering and `renderedSessionIds` so Shift-click
+  // range selection follows exact DOM order across local and foreign lanes.
+  const orderClusterItems = useCallback((items: ClusterableLaneItem[]) => {
     const stacked = applyStackAdjacency(items, stackPlacementForLaneItem);
     const stackKeyById = new Map(stacked.map((entry) => [entry.item.id, entry.stackKey]));
     const ordered = workLaneSortMode === "manual" ? items : stacked.map((entry) => entry.item);
-    return applySharedBranchAdjacency(ordered, clusterKeyForLaneItem).map((entry) => {
-      const stackKey = stackKeyById.get(entry.item.id) ?? null;
-      switch (entry.item.kind) {
+    return applySharedBranchAdjacency(ordered, clusterKeyForLaneItem).map((entry) => ({
+      item: entry.item,
+      clusterKey: entry.clusterKey,
+      stackKey: stackKeyById.get(entry.item.id) ?? null,
+    }));
+  }, [stackPlacementForLaneItem, workLaneSortMode]);
+
+  const renderClusterItems = (
+    items: ReturnType<typeof orderClusterItems>,
+    excludeSessionIds?: ReadonlySet<string>,
+  ) =>
+    items.map(({ item, clusterKey, stackKey }) => {
+      switch (item.kind) {
         case "local":
           return {
-            id: entry.item.id,
-            clusterKey: entry.clusterKey,
+            id: item.id,
+            clusterKey,
             stackKey,
-            node: renderLaneGroup(entry.item.lane, excludeSessionIds),
+            node: renderLaneGroup(item.lane, excludeSessionIds),
           };
         case "foreign":
           return {
-            id: entry.item.id,
-            clusterKey: entry.clusterKey,
+            id: item.id,
+            clusterKey,
             stackKey,
-            node: renderForeignLaneGroup(entry.item.entry, excludeSessionIds),
+            node: renderForeignLaneGroup(item.entry, excludeSessionIds),
           };
         default: {
-          const _exhaustive: never = entry.item;
+          const _exhaustive: never = item;
           return _exhaustive;
         }
       }
     });
-  };
 
   // A returned lane leads the active tier. Pins, the primary lane, and quiet
   // rows stay put, exactly as they do for the local-only order in
@@ -4798,14 +5461,13 @@ export const SessionListPane = React.memo(function SessionListPane({
             && !workPinnedLaneIdSet.has(item.lane.id)
             && !isLaneQuiet(item.lane.id)
           : item.entry.row.lane.laneType !== "primary"
-            && !workPinnedLaneIdSet.has(item.id)
-            && !workPinnedLaneIdSet.has(item.entry.row.lane.id)),
+            && !workPinnedLaneIdSet.has(item.id)),
       )),
     [buildLaneItems, isLaneQuiet, laneReturnState.returnedAtMs, mainForeignRows, mainLanes, workLaneSortMode, workPinnedLaneIdSet],
   );
 
   const clusteredShelfItems = (
-    items: ClusterableLaneItem[],
+    items: ReturnType<typeof orderClusterItems>,
     excludeSessionIds?: ReadonlySet<string>,
   ) => renderClusterItems(items, excludeSessionIds).map((item) => ({
     ...item,
@@ -4875,6 +5537,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     laneKey: string;
     laneName: string;
     laneAccent: string | null;
+    lanePinned: boolean;
+    startedAtMs: number | null;
+    lastActivityMs: number | null;
     foreignRow?: CrossMachineLaneRow;
     lanePr: PrSummary | null;
     lanePrs: PrSummary[];
@@ -4884,6 +5549,17 @@ export const SessionListPane = React.memo(function SessionListPane({
     isRunning: boolean;
     isFailed: boolean;
     isNeedsYou: boolean;
+    isDone: boolean;
+  };
+
+  type WorkGroupLaneCluster = {
+    laneKey: string;
+    laneName: string;
+    laneAccent: string | null;
+    lanePinned: boolean;
+    createdMs: number | null;
+    latestMs: number | null;
+    items: WorkGroupMember[];
   };
 
   type WorkGroupBucket = {
@@ -4891,14 +5567,18 @@ export const SessionListPane = React.memo(function SessionListPane({
     group: SessionWorkGroup;
     /** All raw `workGroup.id` values merged into this bucket (handles legacy cross-machine splits). */
     groupIds: string[];
+    laneClusters: WorkGroupLaneCluster[];
     members: WorkGroupMember[];
     snoozedMembers: WorkGroupMember[];
     settledMembers: WorkGroupMember[];
-    latestMs: number;
+    hasPinnedLane: boolean;
+    createdMs: number | null;
+    latestMs: number | null;
     allFoldedBusy: boolean;
     workingCount: number;
     needsYouCount: number;
     failedCount: number;
+    doneCount: number;
   };
 
   const emptyWorkGroupBucketsRef = useRef<{
@@ -4919,38 +5599,131 @@ export const SessionListPane = React.memo(function SessionListPane({
     workingSessionIds: EMPTY_STRING_SET,
   });
 
-  // Canonical group keys that have at least one active top-level chat in the
-  // unfiltered roster, so search/chip filters cannot teleport a mixed group
-  // into the collapsed Snoozed/Settled shelf mid-query.
-  const unfilteredActiveWorkGroupKeys = useMemo<ReadonlySet<string>>(() => {
-    if (allWorkGroups.length === 0) return EMPTY_STRING_SET;
-    const keys = new Set<string>();
+  // Unfiltered per-group metadata across local + foreign rosters so search/chip
+  // filters never teleport a group across shelves (Active/Working vs dominant
+  // Snoozed/Settled) or reorder groups by filtered timestamps/pins.
+  const unfilteredWorkGroupMeta = useMemo<ReadonlyMap<string, UnfilteredWorkGroupMeta>>(() => {
+    if (allWorkGroups.length === 0) return EMPTY_WORK_GROUP_META_MAP;
+    const map = new Map<string, UnfilteredWorkGroupMeta>();
+    const seen = new Set<string>();
+    const record = (
+      session: TerminalSessionSummary,
+      laneKey: string,
+      tier: "active" | "snoozed" | "settled",
+      lanePinned: boolean,
+      excluded: ReadonlySet<string>,
+    ) => {
+      if (!session.workGroup || excluded.has(session.id) || seen.has(session.id)) return;
+      if (unfilteredActiveLeadIdSet.has(session.id)) return;
+      seen.add(session.id);
+      const key = workGroupKey(session.workGroup);
+      let meta = map.get(key);
+      if (!meta) {
+        meta = {
+          hasLive: false,
+          snoozedCount: 0,
+          settledCount: 0,
+          createdMs: null,
+          latestMs: null,
+          hasPinnedLiveLane: false,
+          hasPinnedAnyLane: false,
+          liveLaneTimes: new Map(),
+        };
+        map.set(key, meta);
+      }
+      const startedAtMs = parseFiniteMs(session.startedAt);
+      const lastActivityMs = parseFiniteMs(session.lastActivityAt) ?? startedAtMs;
+      meta.createdMs = maxFiniteMs(meta.createdMs, startedAtMs);
+      meta.latestMs = maxFiniteMs(meta.latestMs, lastActivityMs);
+      if (lanePinned) meta.hasPinnedAnyLane = true;
+      if (tier === "snoozed") {
+        meta.snoozedCount += 1;
+      } else if (tier === "settled") {
+        meta.settledCount += 1;
+      } else {
+        meta.hasLive = true;
+        if (lanePinned) meta.hasPinnedLiveLane = true;
+        const lane = meta.liveLaneTimes.get(laneKey);
+        meta.liveLaneTimes.set(laneKey, {
+          createdMs: maxFiniteMs(lane?.createdMs ?? null, startedAtMs),
+          latestMs: maxFiniteMs(lane?.latestMs ?? null, lastActivityMs),
+        });
+      }
+    };
+
     for (const session of allSessionsUnfiltered) {
       if (!session.workGroup) continue;
-      if (unfilteredNesting.excludedTopLevelIds.has(session.id)) continue;
-      if (unfilteredQuietBuckets.settled.has(session.id) || unfilteredQuietBuckets.snoozed.has(session.id)) continue;
-      keys.add(workGroupKey(session.workGroup));
+      const tier = quietTierOf(session.id);
+      record(
+        session,
+        `local:${session.laneId}`,
+        tier,
+        workPinnedLaneIdSet.has(session.laneId),
+        unfilteredNesting.excludedTopLevelIds,
+      );
     }
     for (const row of foreignRows) {
       const compositeLaneId = `${row.machineId}:${row.lane.id}`;
       const excluded = unfilteredForeignNestingByCompositeId.get(compositeLaneId)?.excludedTopLevelIds ?? EMPTY_STRING_SET;
-      const fullQuiet = partitionQuietSessions(row.sessions, filingBucketsForForeignSessions(row.sessions));
-      for (const session of fullQuiet.active) {
-        if (!session.workGroup || excluded.has(session.id)) continue;
-        keys.add(workGroupKey(session.workGroup));
+      const lanePinned = workPinnedLaneIdSet.has(compositeLaneId);
+      const buckets = filingBucketsForForeignSessions(row.sessions);
+      for (const session of row.sessions) {
+        if (!session.workGroup) continue;
+        const bucket = buckets.get(session.id) ?? null;
+        const tier: "active" | "snoozed" | "settled" = bucket === "snoozed"
+          ? "snoozed"
+          : filesAsSettled(bucket, session)
+            ? "settled"
+            : "active";
+        record(session, compositeLaneId, tier, lanePinned, excluded);
       }
     }
-    return keys;
+    return map;
   }, [
     allSessionsUnfiltered,
     allWorkGroups.length,
     filingBucketsForForeignSessions,
     foreignRows,
+    quietTierOf,
+    unfilteredActiveLeadIdSet,
     unfilteredForeignNestingByCompositeId,
     unfilteredNesting.excludedTopLevelIds,
-    unfilteredQuietBuckets.settled,
-    unfilteredQuietBuckets.snoozed,
+    workPinnedLaneIdSet,
   ]);
+
+  // Workstream Groups returning from the Working shelf float to the top of
+  // active groups (newest return first, pins staying above), matching normal
+  // lanes (`laneReturnState`). Tracked against unfiltered live groups so search
+  // or settling a whole group directly from Working never mints a return stamp.
+  // `normalizeWorkGroupName` strips control chars and collapses whitespace, so
+  // the `\n`-delimited stability signature is collision-free.
+  const foldedWorkGroupSignature = useMemo(() => {
+    const keys: string[] = [];
+    for (const [key, folds] of unfilteredWorkGroupFocus.foldsByGroupKey) {
+      if (folds) keys.push(key);
+    }
+    return keys.sort().join("\n");
+  }, [unfilteredWorkGroupFocus.foldsByGroupKey]);
+  const foldedWorkGroupKeys = useMemo(
+    () => new Set(foldedWorkGroupSignature ? foldedWorkGroupSignature.split("\n") : []),
+    [foldedWorkGroupSignature],
+  );
+  const presentLiveWorkGroupSignature = useMemo(() => {
+    const keys: string[] = [];
+    for (const [key, meta] of unfilteredWorkGroupMeta) {
+      if (meta.hasLive) keys.push(key);
+    }
+    return keys.sort().join("\n");
+  }, [unfilteredWorkGroupMeta]);
+  const presentLiveWorkGroupKeys = useMemo(
+    () => (presentLiveWorkGroupSignature ? presentLiveWorkGroupSignature.split("\n") : EMPTY_LANE_IDS),
+    [presentLiveWorkGroupSignature],
+  );
+  const workGroupReturnState = useWorkLaneReturnState(
+    foldBusyLanesActive,
+    foldedWorkGroupKeys,
+    presentLiveWorkGroupKeys,
+  );
 
   const workGroupBuckets = useMemo(() => {
     if (allWorkGroups.length === 0) return emptyWorkGroupBucketsRef.current;
@@ -4962,14 +5735,16 @@ export const SessionListPane = React.memo(function SessionListPane({
       members: WorkGroupMember[];
       snoozedMembers: WorkGroupMember[];
       settledMembers: WorkGroupMember[];
-      latestMs: number;
+      createdMs: number | null;
+      latestMs: number | null;
     }>();
     const groupedSessionIds = new Set<string>();
 
     const classifyHeaderStatus = (
       session: TerminalSessionSummary,
       bucket: SessionFilingBucket,
-    ): { isRunning: boolean; isFailed: boolean; isNeedsYou: boolean } => {
+      effectiveBucket: SessionFilingBucket | undefined,
+    ): { isRunning: boolean; isFailed: boolean; isNeedsYou: boolean; isDone: boolean } => {
       const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
       const isNeedsYou = phase === "needs_you" || sessionNeedsYou(session);
       const isFailed = phase === "failed";
@@ -4979,27 +5754,52 @@ export const SessionListPane = React.memo(function SessionListPane({
         && phase !== "stale"
         && isWorkAgentSession(session)
         && (phase === "starting" || phase === "running" || bucket === "running" || Boolean(session.activePrWatch));
-      return { isRunning, isFailed, isNeedsYou };
+      let isDone = false;
+      if (
+        !isRunning
+        && !isNeedsYou
+        && !isFailed
+        && isWorkAgentSession(session)
+        && !unfilteredWorkGroupFocus.waitingSessionIds.has(session.id)
+      ) {
+        const row = workRowFocus({
+          session,
+          filingBucket: effectiveBucket,
+          seen: true,
+          nowMs: stallNowMs,
+        });
+        isDone = Boolean(
+          row
+          && row.status === "done"
+          && !row.failed
+          && !row.missedWake
+          && !(row.resting && busySubagentParentIds.has(session.id)),
+        );
+      }
+      return { isRunning, isFailed, isNeedsYou, isDone };
     };
 
     const addMember = (member: WorkGroupMember, tier: "active" | "snoozed" | "settled") => {
       const g = member.session.workGroup;
       if (!g) return;
+      if (activeLeadIdSet.has(member.session.id)) return;
       if (member.nesting.excludedTopLevelIds.has(member.session.id)) return;
       if (groupedSessionIds.has(member.session.id)) return;
       groupedSessionIds.add(member.session.id);
-      const ts = parseIsoTimestampCached(member.session.lastActivityAt ?? member.session.startedAt) || 0;
       const key = workGroupKey(g);
       let bucket = groupsByKey.get(key);
       if (!bucket) {
         bucket = {
           canonicalKey: key,
-          group: allWorkGroups.find((candidate) => sameWorkGroup(candidate, g)) ?? g,
+          group: allWorkGroups.find((candidate) => workGroupKey(candidate) === key)
+            ?? allWorkGroups.find((candidate) => sameWorkGroup(candidate, g))
+            ?? g,
           groupIdSet: new Set<string>(),
           members: [],
           snoozedMembers: [],
           settledMembers: [],
-          latestMs: ts,
+          createdMs: null,
+          latestMs: null,
         };
         groupsByKey.set(key, bucket);
       }
@@ -5007,7 +5807,40 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (tier === "snoozed") bucket.snoozedMembers.push(member);
       else if (tier === "settled") bucket.settledMembers.push(member);
       else bucket.members.push(member);
-      if (ts > bucket.latestMs) bucket.latestMs = ts;
+      bucket.createdMs = maxFiniteMs(bucket.createdMs, member.startedAtMs);
+      bucket.latestMs = maxFiniteMs(bucket.latestMs, member.lastActivityMs);
+    };
+
+    // A quiet chat goes in the group's quiet tail and shows no live status.
+    const addSessionToGroup = (args: {
+      session: TerminalSessionSummary;
+      tier: "active" | "snoozed" | "settled";
+      effectiveBucket: SessionFilingBucket | undefined;
+      laneKey: string;
+      laneName: string;
+      laneAccent: string | null;
+      lanePinned: boolean;
+      foreignRow?: CrossMachineLaneRow;
+      lanePr: PrSummary | null;
+      lanePrs: PrSummary[];
+      machineMarker: CrossMachineLaneMarker | null;
+      nesting: WorkNesting<TerminalSessionSummary>;
+      markNesting: WorkNesting<TerminalSessionSummary>;
+    }) => {
+      const { session, tier, effectiveBucket, ...rest } = args;
+      if (!session.workGroup) return;
+      const status = tier === "active"
+        ? classifyHeaderStatus(session, sessionStatusBucket(session), effectiveBucket)
+        : { isRunning: false, isFailed: false, isNeedsYou: false, isDone: false };
+      const startedAtMs = parseFiniteMs(session.startedAt);
+      const lastActivityMs = parseFiniteMs(session.lastActivityAt) ?? startedAtMs;
+      addMember({
+        session,
+        ...rest,
+        startedAtMs,
+        lastActivityMs,
+        ...status,
+      }, tier);
     };
 
     const collectLocalLanes = (lanesToScan: LaneSummary[]) => {
@@ -5016,29 +5849,23 @@ export const SessionListPane = React.memo(function SessionListPane({
         const lanePrs = boundMachineLanePrs(prsByLaneId, lane.id);
         const primaryPr = selectPrimaryLanePr(lane, lanePrs);
         const machineMarker = markersByLaneId.get(lane.id) ?? null;
+        const lanePinned = workPinnedLaneIdSet.has(lane.id);
         for (const session of list) {
           if (!session.workGroup) continue;
-          const tier: "active" | "snoozed" | "settled" = unfilteredQuietBuckets.settled.has(session.id)
-            ? "settled"
-            : unfilteredQuietBuckets.snoozed.has(session.id)
-              ? "snoozed"
-              : "active";
-          const bucket = sessionStatusBucket(session);
-          const status = tier === "active"
-            ? classifyHeaderStatus(session, bucket)
-            : { isRunning: false, isFailed: false, isNeedsYou: false };
-          addMember({
+          addSessionToGroup({
             session,
+            tier: quietTierOf(session.id),
+            effectiveBucket: localEffectiveFilingBuckets.get(session.id),
             laneKey: `local:${lane.id}`,
             laneName: laneDisplayName(lane),
             laneAccent: lane.color ?? null,
+            lanePinned,
             lanePr: primaryPr,
             lanePrs,
             machineMarker,
             nesting: workNesting,
             markNesting: unfilteredNesting,
-            ...status,
-          }, tier);
+          });
         }
       }
     };
@@ -5049,25 +5876,28 @@ export const SessionListPane = React.memo(function SessionListPane({
         const lanePrs = lanePrsForMachine(prsByLaneId, entry.row.machineId, lane.id);
         const primaryPr = selectPrimaryLanePr(lane, lanePrs);
         const machineMarker = markersByLaneId.get(entry.compositeLaneId) ?? null;
+        const lanePinned = workPinnedLaneIdSet.has(entry.compositeLaneId);
+        const foreignBuckets = entry.quiet.active.some((session) => Boolean(session.workGroup))
+          ? filingBucketsForForeignSessions((foreignRowByCompositeId.get(entry.compositeLaneId) ?? entry.row).sessions)
+          : null;
         const pushTier = (list: readonly TerminalSessionSummary[], tier: "active" | "snoozed" | "settled") => {
           for (const session of list) {
             if (!session.workGroup) continue;
-            const status = tier === "active"
-              ? classifyHeaderStatus(session, sessionStatusBucket(session))
-              : { isRunning: false, isFailed: false, isNeedsYou: false };
-            addMember({
+            addSessionToGroup({
               session,
+              tier,
+              effectiveBucket: foreignBuckets?.get(session.id),
               laneKey: entry.compositeLaneId,
               laneName: laneDisplayName(lane),
               laneAccent: lane.color ?? null,
+              lanePinned,
               foreignRow: entry.row,
               lanePr: primaryPr,
               lanePrs,
               machineMarker,
               nesting: entry.nesting,
               markNesting: entry.fullNesting,
-              ...status,
-            }, tier);
+            });
           }
         };
         // Read `entry.quiet` directly (derived from `fullRow.sessions` with
@@ -5079,14 +5909,42 @@ export const SessionListPane = React.memo(function SessionListPane({
       }
     };
 
-    // Collect all four lane tiers together so a Workstream Group is NEVER
-    // fragmented across Active, Working, Snoozed, and Settled. Partially quiet
-    // groups keep their settled/snoozed chats inside an in-group quiet tail;
-    // fully quiet groups move intact to the dominant quiet shelf.
+    // Collect all four lane tiers together — plus launching, orphan, and
+    // archived local lanes — so a Workstream Group is NEVER fragmented across
+    // Active, Working, Snoozed, Settled, or missing-lane sections. Partially
+    // quiet groups keep their settled/snoozed chats inside an in-group quiet
+    // tail; fully quiet groups move intact to the dominant quiet shelf.
+    const collectMissingLaneGroups = (groups: readonly LaneGroup[]) => {
+      for (const [laneId, list] of groups) {
+        const fallbackLaneName = (list[0] ? sessionLaneDisplayName(list[0]).trim() : "") || laneId;
+        const lanePinned = workPinnedLaneIdSet.has(laneId);
+        for (const session of list) {
+          if (!session.workGroup) continue;
+          addSessionToGroup({
+            session,
+            tier: quietTierOf(session.id),
+            effectiveBucket: localEffectiveFilingBuckets.get(session.id),
+            // The key it keeps once the lane list has it.
+            laneKey: `local:${laneId}`,
+            laneName: sessionLaneDisplayName(session).trim() || fallbackLaneName,
+            laneAccent: null,
+            lanePinned,
+            lanePr: null,
+            lanePrs: [],
+            machineMarker: null,
+            nesting: workNesting,
+            markNesting: unfilteredNesting,
+          });
+        }
+      }
+    };
     collectLocalLanes(mainLanes);
     collectLocalLanes(workingShelfLanes);
     collectLocalLanes(snoozedShelfLanes);
     collectLocalLanes(settledShelfLanes);
+    collectMissingLaneGroups(launchingLaneGroups);
+    collectMissingLaneGroups(orphanLaneGroups);
+    collectMissingLaneGroups(archivedLaneGroups);
     collectForeignRows(mainForeignRows);
     collectForeignRows(workingShelfForeignRows);
     collectForeignRows(snoozedShelfForeignRows);
@@ -5094,72 +5952,246 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     if (groupsByKey.size === 0) return emptyWorkGroupBucketsRef.current;
 
+    const sortMembers = (list: WorkGroupMember[]): WorkGroupMember[] =>
+      list.sort((a, b) => compareWorkGroupMemberOrder(
+        { id: a.session.id, pinned: a.session.pinned, startedAtMs: a.startedAtMs },
+        { id: b.session.id, pinned: b.session.pinned, startedAtMs: b.startedAtMs },
+      ));
+
     const allSorted: WorkGroupBucket[] = [...groupsByKey.values()]
       .map((entry) => {
+        // Cluster and sort members deterministically BEFORE rendering so row
+        // and cluster order never depends on whether a lane happens to be in
+        // `mainLanes` vs `workingShelfLanes`, and matches `renderedSessionIds`.
+        const laneClusters: WorkGroupLaneCluster[] = [];
+        const byLaneKey = new Map<string, WorkGroupLaneCluster>();
+        for (const member of entry.members) {
+          let cluster = byLaneKey.get(member.laneKey);
+          if (!cluster) {
+            cluster = {
+              laneKey: member.laneKey,
+              laneName: member.laneName,
+              laneAccent: member.laneAccent,
+              lanePinned: member.lanePinned,
+              createdMs: null,
+              latestMs: null,
+              items: [],
+            };
+            byLaneKey.set(member.laneKey, cluster);
+            laneClusters.push(cluster);
+          }
+          cluster.lanePinned = cluster.lanePinned || member.lanePinned;
+          cluster.createdMs = maxFiniteMs(cluster.createdMs, member.startedAtMs);
+          cluster.latestMs = maxFiniteMs(cluster.latestMs, member.lastActivityMs);
+          cluster.items.push(member);
+        }
+        const meta = unfilteredWorkGroupMeta.get(entry.canonicalKey);
+        for (const cluster of laneClusters) {
+          sortMembers(cluster.items);
+          // The full roster's times, so a search that hides a lane's newest chat
+          // does not move the lane.
+          const times = meta?.liveLaneTimes.get(cluster.laneKey);
+          if (times) {
+            cluster.createdMs = times.createdMs;
+            cluster.latestMs = times.latestMs;
+          }
+        }
+        laneClusters.sort((a, b) => compareWorkGroupLaneClusterOrder(a, b, workLaneSortMode));
+
+        const members = laneClusters.flatMap((cluster) => cluster.items);
+        const snoozedMembers = sortMembers(entry.snoozedMembers);
+        const settledMembers = sortMembers(entry.settledMembers);
+
         let workingCount = 0;
         let needsYouCount = 0;
         let failedCount = 0;
-        for (const m of entry.members) {
+        let doneCount = 0;
+        for (const m of members) {
           if (m.isNeedsYou) needsYouCount += 1;
           else if (m.isFailed) failedCount += 1;
           else if (m.isRunning) workingCount += 1;
+          else if (m.isDone) doneCount += 1;
         }
+        const hasPinnedLane = meta
+          ? (meta.hasLive ? meta.hasPinnedLiveLane : meta.hasPinnedAnyLane)
+          : (members.length > 0
+              ? laneClusters.some((cluster) => cluster.lanePinned)
+              : snoozedMembers.some((m) => m.lanePinned) || settledMembers.some((m) => m.lanePinned));
+        const createdMs = meta ? meta.createdMs : entry.createdMs;
+        const latestMs = meta ? meta.latestMs : entry.latestMs;
         return {
           canonicalKey: entry.canonicalKey,
           group: entry.group,
           groupIds: [...entry.groupIdSet],
-          members: entry.members,
-          snoozedMembers: entry.snoozedMembers,
-          settledMembers: entry.settledMembers,
-          latestMs: entry.latestMs,
+          laneClusters,
+          members,
+          snoozedMembers,
+          settledMembers,
+          hasPinnedLane,
+          createdMs,
+          latestMs,
           allFoldedBusy: unfilteredWorkGroupFocus.foldsByGroupKey.get(entry.canonicalKey) === true,
           workingCount,
           needsYouCount,
           failedCount,
+          doneCount,
         };
       })
-      .sort((a, b) => b.latestMs - a.latestMs);
-    const activeList: WorkGroupBucket[] = [];
+      .sort((a, b) => compareWorkGroupOrder(
+        {
+          canonicalKey: a.canonicalKey,
+          name: a.group.name,
+          hasPinnedLane: a.hasPinnedLane,
+          createdMs: a.createdMs,
+          latestMs: a.latestMs,
+        },
+        {
+          canonicalKey: b.canonicalKey,
+          name: b.group.name,
+          hasPinnedLane: b.hasPinnedLane,
+          createdMs: b.createdMs,
+          latestMs: b.latestMs,
+        },
+        workLaneSortMode,
+      ));
+    const activeListRaw: WorkGroupBucket[] = [];
     const workingList: WorkGroupBucket[] = [];
     const snoozedList: WorkGroupBucket[] = [];
     const settledList: WorkGroupBucket[] = [];
     const workingSessionIds = new Set<string>();
     for (const bucket of allSorted) {
-      if (bucket.members.length > 0 || unfilteredActiveWorkGroupKeys.has(bucket.canonicalKey)) {
+      const meta = unfilteredWorkGroupMeta.get(bucket.canonicalKey);
+      if (bucket.members.length > 0) {
         if (foldBusyLanesActive && bucket.allFoldedBusy) {
           workingList.push(bucket);
           for (const member of bucket.members) workingSessionIds.add(member.session.id);
         } else {
-          activeList.push(bucket);
+          activeListRaw.push(bucket);
         }
-      } else if (bucket.settledMembers.length > bucket.snoozedMembers.length) {
-        settledList.push(bucket);
       } else if (bucket.snoozedMembers.length + bucket.settledMembers.length > 0) {
-        snoozedList.push(bucket);
+        // When a filter (such as Status = Settled or Snoozed, or a search)
+        // matches only quiet members of a group that also has filtered-out live
+        // chats, file the match under Settled/Snoozed — never under Working.
+        const settledDominates =
+          bucket.settledMembers.length > 0 && bucket.snoozedMembers.length === 0
+            ? true
+            : bucket.snoozedMembers.length > 0 && bucket.settledMembers.length === 0
+              ? false
+              : meta
+                ? meta.settledCount > meta.snoozedCount
+                : bucket.settledMembers.length > bucket.snoozedMembers.length;
+        if (settledDominates) settledList.push(bucket);
+        else snoozedList.push(bucket);
       }
     }
+    const activeList = workGroupReturnState.returnedAtMs.size > 0
+      ? floatReturnedLanes(
+          activeListRaw.map((bucket) => ({ id: bucket.canonicalKey, bucket })),
+          workGroupReturnState.returnedAtMs,
+          (entry) => !entry.bucket.hasPinnedLane,
+        ).map((entry) => entry.bucket)
+      : activeListRaw;
     return { list: allSorted, activeList, workingList, snoozedList, settledList, groupedSessionIds, workingSessionIds };
   }, [
     allWorkGroups,
+    archivedLaneGroups,
+    busySubagentParentIds,
+    filingBucketsForForeignSessions,
     foldBusyLanesActive,
+    foreignRowByCompositeId,
+    launchingLaneGroups,
+    localEffectiveFilingBuckets,
     mainForeignRows,
     mainLanes,
     markersByLaneId,
+    orphanLaneGroups,
     prsByLaneId,
+    quietTierOf,
     sessionsGroupedByLane,
     settledShelfForeignRows,
     settledShelfLanes,
     snoozedShelfForeignRows,
     snoozedShelfLanes,
-    unfilteredActiveWorkGroupKeys,
+    stallNowMs,
     unfilteredNesting,
-    unfilteredQuietBuckets.settled,
-    unfilteredQuietBuckets.snoozed,
     unfilteredWorkGroupFocus.foldsByGroupKey,
+    unfilteredWorkGroupFocus.waitingSessionIds,
+    unfilteredWorkGroupMeta,
+    workGroupReturnState.returnedAtMs,
+    workLaneSortMode,
+    workNesting,
+    workPinnedLaneIdSet,
     workingShelfForeignRows,
     workingShelfLanes,
-    workNesting,
+    activeLeadIdSet,
   ]);
+
+  const excludedFromLaneLists = useMemo(() => {
+    if (activeLeadIdSet.size === 0) return workGroupBuckets.groupedSessionIds;
+    if (workGroupBuckets.groupedSessionIds.size === 0) return activeLeadIdSet;
+    return new Set([...workGroupBuckets.groupedSessionIds, ...activeLeadIdSet]);
+  }, [activeLeadIdSet, workGroupBuckets.groupedSessionIds]);
+
+  // Ungrouped lanes exclude lanes whose visible top-level active sessions are
+  // already shown inside the Leads shelf or a Workstream Group above.
+  const filterUngroupedLaneItems = useCallback(
+    (items: ReturnType<typeof buildLaneItems>) => {
+      if (excludedFromLaneLists.size === 0) return items;
+      return items.filter((item) => {
+        if (item.kind === "local") {
+          const list = sessionsGroupedByLane?.get(item.lane.id) ?? [];
+          const handoffs = handoffJobsByLaneId.get(item.lane.id) ?? [];
+          if (handoffs.length > 0) return true;
+          return list.some(
+            (s) => !workNesting.excludedTopLevelIds.has(s.id) && !excludedFromLaneLists.has(s.id),
+          );
+        }
+        return item.entry.row.sessions.some(
+          (s) => !item.entry.nesting.excludedTopLevelIds.has(s.id) && !excludedFromLaneLists.has(s.id),
+        );
+      });
+    },
+    [excludedFromLaneLists, handoffJobsByLaneId, sessionsGroupedByLane, workNesting.excludedTopLevelIds],
+  );
+
+  const ungroupedMainLaneItems = useMemo(
+    () => filterUngroupedLaneItems(mainLaneItems),
+    [filterUngroupedLaneItems, mainLaneItems],
+  );
+
+  const ungroupedWorkingLaneItems = useMemo(
+    () => filterUngroupedLaneItems(buildLaneItems(workingShelfLanes, workingShelfForeignRows)),
+    [buildLaneItems, filterUngroupedLaneItems, workingShelfForeignRows, workingShelfLanes],
+  );
+
+  const ungroupedSnoozedLaneItems = useMemo(
+    () => filterUngroupedLaneItems(buildLaneItems(snoozedShelfLanes, snoozedShelfForeignRows)),
+    [buildLaneItems, filterUngroupedLaneItems, snoozedShelfForeignRows, snoozedShelfLanes],
+  );
+
+  const ungroupedSettledLaneItems = useMemo(
+    () => filterUngroupedLaneItems(buildLaneItems(settledShelfLanes, settledShelfForeignRows)),
+    [buildLaneItems, filterUngroupedLaneItems, settledShelfForeignRows, settledShelfLanes],
+  );
+
+  // Memoize the four clustered/ordered lane lists once and reuse them in both
+  // `renderedSessionIds` and `renderByLaneList` (4 passes instead of 8).
+  const orderedMainClusterItems = useMemo(
+    () => orderClusterItems(ungroupedMainLaneItems),
+    [orderClusterItems, ungroupedMainLaneItems],
+  );
+  const orderedWorkingClusterItems = useMemo(
+    () => orderClusterItems(ungroupedWorkingLaneItems),
+    [orderClusterItems, ungroupedWorkingLaneItems],
+  );
+  const orderedSnoozedClusterItems = useMemo(
+    () => orderClusterItems(ungroupedSnoozedLaneItems),
+    [orderClusterItems, ungroupedSnoozedLaneItems],
+  );
+  const orderedSettledClusterItems = useMemo(
+    () => orderClusterItems(ungroupedSettledLaneItems),
+    [orderClusterItems, ungroupedSettledLaneItems],
+  );
 
   // Discard explicit quiet-shelf expansion markers for Workstream Groups once
   // they wake back up with active work, mirroring `lane-open:` above.
@@ -5188,7 +6220,10 @@ export const SessionListPane = React.memo(function SessionListPane({
     seenAtBySessionId: workSeenAtBySessionId,
     busySubagentParentIds,
     excludedSessionIds: unfilteredWorkGroupFocus.foldedSessionIds,
-    unfoldedGroupSessionIds: unfilteredWorkGroupFocus.unfoldedSessionIds,
+    excludedFromUngroupedLaneIds: unfilteredFocusOwnedOutsideLaneIds,
+    laneOwnedOutsideLaneIds: unfilteredOwnedOutsideLaneIds,
+    unfoldedGroupSessionIds: unfilteredUnfoldedGroupOwnedIds,
+    activeLeadSessionIds: unfilteredActiveLeadOwnedIds,
     nowMs: stallNowMs,
     onChange: onFocusQueueChange,
   });
@@ -5210,19 +6245,16 @@ export const SessionListPane = React.memo(function SessionListPane({
       };
       const walkWorkGroups = (buckets: readonly WorkGroupBucket[]) => {
         for (const bucket of buckets) {
-          const collapsed =
-            workCollapsedSectionIds.includes(`work-group:${bucket.canonicalKey}`)
-            || workCollapsedSectionIds.includes(`work-group:${bucket.group.id}`);
-          if (collapsed) continue;
+          if (isWorkGroupCollapsed(bucket.canonicalKey, bucket.group.id)) continue;
           for (const member of bucket.members) {
             pushIds(collectVisibleIdsFrom([member.session], member.nesting));
           }
-          if (bucket.members.length === 0 || workCollapsedSectionIds.includes(`snoozed-open:work-group:${bucket.canonicalKey}`)) {
+          if (!isQuietTailCollapsed(`snoozed-open:work-group:${bucket.canonicalKey}`, bucket.members.length === 0)) {
             for (const member of bucket.snoozedMembers) {
               pushIds(collectVisibleIdsFrom([member.session], member.nesting));
             }
           }
-          if (bucket.members.length === 0 || workCollapsedSectionIds.includes(`settled-open:work-group:${bucket.canonicalKey}`)) {
+          if (!isQuietTailCollapsed(`settled-open:work-group:${bucket.canonicalKey}`, bucket.members.length === 0)) {
             for (const member of bucket.settledMembers) {
               pushIds(collectVisibleIdsFrom([member.session], member.nesting));
             }
@@ -5231,7 +6263,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       };
       const walkQuietWorkGroups = (buckets: readonly WorkGroupBucket[]) => {
         for (const bucket of buckets) {
-          if (!workCollapsedSectionIds.includes(`work-group-open:${bucket.canonicalKey}`)) continue;
+          if (!isQuietWorkGroupExpanded(bucket.canonicalKey)) continue;
           for (const member of [...bucket.snoozedMembers, ...bucket.settledMembers]) {
             pushIds(collectVisibleIdsFrom([member.session], member.nesting));
           }
@@ -5240,85 +6272,144 @@ export const SessionListPane = React.memo(function SessionListPane({
       const laneVisibleIds = (laneId: string, list: TerminalSessionSummary[]): string[] => {
         const active = list.filter((session) => !quietIdSet.has(session.id));
         const out = collectVisibleIds(active);
-        if (workCollapsedSectionIds.includes(`snoozed-open:${laneId}`)) {
+        if (!isQuietTailCollapsed(`snoozed-open:${laneId}`)) {
           out.push(...collectVisibleIds(list.filter((session) => snoozedIdSet.has(session.id))));
         }
-        if (workCollapsedSectionIds.includes(`settled-open:${laneId}`)) {
+        if (!isQuietTailCollapsed(`settled-open:${laneId}`)) {
           out.push(...collectVisibleIds(list.filter((session) => settledIdSet.has(session.id))));
         }
         return out;
       };
-      // Walked in render order — active Workstream Groups, ungrouped inbox
-      // lanes, orphans, then the Working, Snoozed and Settled shelves — so
-      // shift-range selection spans what is on screen (including busy members
-      // kept upstairs inside an active Workstream Group under Focus mode).
-      walkWorkGroups(workGroupBuckets.activeList);
-      const shelfOf = (laneId: string): WorkLaneShelf | null => (
-        sharedBranchInboxKeepIds.has(laneId) ? null : laneShelfFor(laneId)
-      );
-      const walkLane = (lane: LaneSummary, shelf: WorkLaneShelf | null) => {
-        const raw = sessionsGroupedByLane?.get(lane.id) ?? [];
-        const list = workGroupBuckets.groupedSessionIds.size > 0
-          ? raw.filter((session) => !workGroupBuckets.groupedSessionIds.has(session.id))
-          : raw;
-        if (list.length === 0) return;
-        if (headerlessLaneIds.has(lane.id)) {
-          pushIds(collectVisibleIds(list));
+      const walkLaneItem = (item: ClusterableLaneItem, shelf: WorkLaneShelf | null) => {
+        if (item.kind === "local") {
+          const lane = item.lane;
+          const raw = sessionsGroupedByLane?.get(lane.id) ?? [];
+          const list = excludedFromLaneLists.size > 0
+            ? raw.filter((session) => !excludedFromLaneLists.has(session.id))
+            : raw;
+          if (list.length === 0) return;
+          const deleteProgress = deleteProgressByLaneId[lane.id] ?? null;
+          if (headerlessLaneIds.has(lane.id) && !deleteProgress) {
+            pushIds(collectVisibleIds(list));
+            return;
+          }
+          const hasVisibleActive = list.some(
+            (session) => !workNesting.excludedTopLevelIds.has(session.id) && !quietIdSet.has(session.id),
+          );
+          const laneQuiet = isLaneQuiet(lane.id, hasVisibleActive) && !workPinnedLaneIdSet.has(lane.id);
+          if (isLaneSectionCollapsed(lane.id, laneQuiet)) return;
+          if (isQuietLaneShelf(shelf)) {
+            pushIds(collectVisibleIds(list));
+            return;
+          }
+          pushIds(laneVisibleIds(lane.id, list));
           return;
         }
+        const entry = item.entry;
+        const { row, compositeLaneId, quiet, nesting } = entry;
+        const foreignExcluded = nesting.excludedTopLevelIds;
+        const visibleForeignSessions = row.sessions.filter(
+          (session) => !foreignExcluded.has(session.id) && !excludedFromLaneLists.has(session.id),
+        );
+        if (visibleForeignSessions.length === 0) return;
+        const deleteProgress = deleteProgressByLaneId[compositeLaneId] ?? null;
+        if (headerlessLaneIds.has(compositeLaneId) && !deleteProgress) {
+          pushIds(visibleForeignSessions.map((session) => session.id));
+          return;
+        }
+        const active = quiet.active.filter(
+          (session) => !foreignExcluded.has(session.id) && !excludedFromLaneLists.has(session.id),
+        );
+        const laneQuiet = isForeignLaneQuiet(entry, active);
+        if (isLaneSectionCollapsed(compositeLaneId, laneQuiet)) return;
         if (isQuietLaneShelf(shelf)) {
-          if (workCollapsedSectionIds.includes(`lane-open:${lane.id}`)) pushIds(collectVisibleIds(list));
+          pushIds(visibleForeignSessions.map((session) => session.id));
           return;
         }
-        if (workCollapsedLaneIds.includes(lane.id)) return;
-        pushIds(laneVisibleIds(lane.id, list));
+        pushIds(active.map((session) => session.id));
+        if (!isQuietTailCollapsed(`snoozed-open:${compositeLaneId}`)) {
+          const snoozed = quiet.snoozed.filter(
+            (session) => !foreignExcluded.has(session.id) && !excludedFromLaneLists.has(session.id),
+          );
+          pushIds(snoozed.map((session) => session.id));
+        }
+        if (!isQuietTailCollapsed(`settled-open:${compositeLaneId}`)) {
+          const settled = quiet.settled.filter(
+            (session) => !foreignExcluded.has(session.id) && !excludedFromLaneLists.has(session.id),
+          );
+          pushIds(settled.map((session) => session.id));
+        }
       };
-      for (const lane of orderedLanes) {
-        if (shelfOf(lane.id) === null) walkLane(lane, null);
+      const walkMissingGroups = (groups: readonly LaneGroup[]) => {
+        for (const [laneId, list] of groups) {
+          if (isLaneSectionCollapsed(laneId, false)) continue;
+          const ungrouped = excludedFromLaneLists.size > 0
+            ? list.filter((session) => !excludedFromLaneLists.has(session.id))
+            : list;
+          if (ungrouped.length === 0) continue;
+          pushIds(laneVisibleIds(laneId, ungrouped));
+        }
+      };
+      // Walked in exact DOM render order — Leads shelf, active Workstream Groups,
+      // launching lanes, ungrouped inbox lanes (local + foreign, clustered),
+      // orphan/archived lanes, then the Working, Snoozed and Settled shelves —
+      // so Shift-click range selection spans what is on screen.
+      if (activeLeadShelfItems.length > 0) {
+        pushIds(activeLeadShelfItems.map((item) => item.session.id));
       }
-      for (const [laneId, list] of missingLaneSessionGroups) {
-        if (workCollapsedLaneIds.includes(laneId)) continue;
-        pushIds(laneVisibleIds(laneId, list));
+      walkWorkGroups(workGroupBuckets.activeList);
+      walkMissingGroups(launchingLaneGroups);
+      for (const clustered of orderedMainClusterItems) {
+        walkLaneItem(clustered.item, null);
       }
+      walkMissingGroups(orphanLaneGroups);
+      walkMissingGroups(archivedLaneGroups);
       for (const shelf of ["working", "snoozed", "settled"] as const) {
-        const collapsed = isQuietShelfCollapsed(workCollapsedSectionIds, `lane-shelf:${shelf}`);
-        if (collapsed) continue;
+        if (isShelfCollapsed(`lane-shelf:${shelf}`)) continue;
         if (shelf === "working") {
           walkWorkGroups(workGroupBuckets.workingList);
+          for (const clustered of orderedWorkingClusterItems) {
+            walkLaneItem(clustered.item, "working");
+          }
         } else if (shelf === "snoozed") {
           walkQuietWorkGroups(workGroupBuckets.snoozedList);
+          for (const clustered of orderedSnoozedClusterItems) {
+            walkLaneItem(clustered.item, "snoozed");
+          }
         } else if (shelf === "settled") {
           walkQuietWorkGroups(workGroupBuckets.settledList);
-        }
-        for (const lane of orderedLanes) {
-          if (shelfOf(lane.id) !== shelf) continue;
-          walkLane(lane, shelf);
+          for (const clustered of orderedSettledClusterItems) {
+            walkLaneItem(clustered.item, "settled");
+          }
         }
       }
       return ids;
     }
-    const pinnedIds = workCollapsedSectionIds.includes("status:pinned") ? [] : collectVisibleIds(flatLists.pinned);
+    const activeLeadIds = activeLeadShelfItems.map((item) => item.session.id);
+    const pinnedIds = isRegularSectionCollapsed("status:pinned") ? [] : collectVisibleIds(flatLists.pinned);
     if (isByTime) {
-      const ids: string[] = [...pinnedIds];
-      if (!workCollapsedSectionIds.includes("time:today")) ids.push(...collectVisibleIds(timeBuckets.today));
-      if (!workCollapsedSectionIds.includes("time:yesterday")) ids.push(...collectVisibleIds(timeBuckets.yesterday));
-      if (!workCollapsedSectionIds.includes("time:older")) ids.push(...collectVisibleIds(timeBuckets.older));
-      if (!isQuietShelfCollapsed(workCollapsedSectionIds, "status:snoozed")) ids.push(...collectVisibleIds(flatLists.snoozed));
-      if (!isQuietShelfCollapsed(workCollapsedSectionIds, "status:settled")) ids.push(...collectVisibleIds(flatLists.settled));
+      const ids: string[] = [...activeLeadIds, ...pinnedIds];
+      if (!isRegularSectionCollapsed("time:today")) ids.push(...collectVisibleIds(timeBuckets.today));
+      if (!isRegularSectionCollapsed("time:yesterday")) ids.push(...collectVisibleIds(timeBuckets.yesterday));
+      if (!isRegularSectionCollapsed("time:older")) ids.push(...collectVisibleIds(timeBuckets.older));
+      if (!isShelfCollapsed("status:snoozed")) ids.push(...collectVisibleIds(flatLists.snoozed));
+      if (!isShelfCollapsed("status:settled")) ids.push(...collectVisibleIds(flatLists.settled));
       return ids;
     }
-    const ids: string[] = [...pinnedIds];
-    if (!workCollapsedSectionIds.includes("status:running")) ids.push(...collectVisibleIds(flatLists.running));
-    if (!workCollapsedSectionIds.includes("status:awaiting")) ids.push(...collectVisibleIds(flatLists.awaiting));
-    if (!workCollapsedSectionIds.includes("status:ended")) ids.push(...collectVisibleIds(flatLists.ended));
-    if (!isQuietShelfCollapsed(workCollapsedSectionIds, "status:snoozed")) ids.push(...collectVisibleIds(flatLists.snoozed));
-    if (!isQuietShelfCollapsed(workCollapsedSectionIds, "status:settled")) ids.push(...collectVisibleIds(flatLists.settled));
+    const ids: string[] = [...activeLeadIds, ...pinnedIds];
+    if (!isRegularSectionCollapsed("status:running")) ids.push(...collectVisibleIds(flatLists.running));
+    if (!isRegularSectionCollapsed("status:awaiting")) ids.push(...collectVisibleIds(flatLists.awaiting));
+    if (!isRegularSectionCollapsed("status:ended")) ids.push(...collectVisibleIds(flatLists.ended));
+    if (!isShelfCollapsed("status:snoozed")) ids.push(...collectVisibleIds(flatLists.snoozed));
+    if (!isShelfCollapsed("status:settled")) ids.push(...collectVisibleIds(flatLists.settled));
     return ids;
   }, [
+    archivedLaneGroups,
     boardReplacesList,
     boardSessionIds,
     collectVisibleIds,
     collectVisibleIdsFrom,
+    deleteProgressByLaneId,
     flatLists.awaiting,
     flatLists.ended,
     flatLists.pinned,
@@ -5328,24 +6419,35 @@ export const SessionListPane = React.memo(function SessionListPane({
     headerlessLaneIds,
     isByLane,
     isByTime,
-    laneShelfFor,
-    missingLaneSessionGroups,
-    orderedLanes,
+    isForeignLaneQuiet,
+    isLaneQuiet,
+    isLaneSectionCollapsed,
+    isQuietTailCollapsed,
+    isQuietWorkGroupExpanded,
+    isRegularSectionCollapsed,
+    isShelfCollapsed,
+    isWorkGroupCollapsed,
+    launchingLaneGroups,
+    orderedMainClusterItems,
+    orderedSettledClusterItems,
+    orderedSnoozedClusterItems,
+    orderedWorkingClusterItems,
+    orphanLaneGroups,
     quietIdSet,
     sessionsGroupedByLane,
     settledIdSet,
-    sharedBranchInboxKeepIds,
     snoozedIdSet,
     timeBuckets.older,
     timeBuckets.today,
     timeBuckets.yesterday,
-    workCollapsedLaneIds,
-    workCollapsedSectionIds,
     workGroupBuckets.activeList,
-    workGroupBuckets.groupedSessionIds,
     workGroupBuckets.settledList,
     workGroupBuckets.snoozedList,
     workGroupBuckets.workingList,
+    workNesting.excludedTopLevelIds,
+    workPinnedLaneIdSet,
+    activeLeadShelfItems,
+    excludedFromLaneLists,
   ]);
 
   const assignWorkGroupTargets = useCallback(
@@ -5499,6 +6601,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     const chunks: React.ReactNode[] = [];
     for (let start = 0; start < members.length; start += SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
+      const chunkIndex = start / SESSION_LIST_VIRTUAL_CHUNK_SIZE;
       const slice = members.slice(start, start + SESSION_LIST_VIRTUAL_CHUNK_SIZE);
       const ids = slice.map((member) => member.session.id);
       const defaultMounted = remainingInitialMountBudget > 0;
@@ -5507,7 +6610,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (containsFirst) firstChunkClaimed = true;
       chunks.push(
         <VirtualizedSessionChunk
-          key={`group-members:${ids[0]}:${ids.length}`}
+          key={`group-members:${chunkIndex}`}
           sessionIds={ids}
           estimatedRowHeightPx={quiet ? 32 : undefined}
           forceMounted={containsFirst || ids.some((id) => id === selectedSessionId || Boolean(selectedSessionIds?.has(id)))}
@@ -5526,37 +6629,14 @@ export const SessionListPane = React.memo(function SessionListPane({
     if (groups.length === 0) return null;
     return (
       <div className="flex flex-col gap-3" data-testid={testId}>
-        {groups.map(({ canonicalKey, group, groupIds, members, snoozedMembers, settledMembers, workingCount, needsYouCount, failedCount }) => {
-          const sectionKey = `work-group:${canonicalKey}`;
-          const legacySectionKey = `work-group:${group.id}`;
-          const collapsed =
-            workCollapsedSectionIds.includes(sectionKey)
-            || workCollapsedSectionIds.includes(legacySectionKey);
+        {groups.map(({ canonicalKey, group, groupIds, laneClusters, members, snoozedMembers, settledMembers, allFoldedBusy, workingCount, needsYouCount, failedCount, doneCount }) => {
+          const collapsed = isWorkGroupCollapsed(canonicalKey, group.id);
           const groupAccent = resolveWorkGroupAccentColor(group.color);
           const isDragOver = dragOverGroupId === canonicalKey;
           const forceOpenQuietTails = members.length === 0;
           const headerCount = members.length > 0
             ? members.length
             : snoozedMembers.length + settledMembers.length;
-
-          // Cluster members inside the group by (machine, lane) so 1-chat lanes
-          // stay 1 level deep and multi-chat lanes share a recessed lane cluster.
-          const laneClusters: Array<{ laneKey: string; laneName: string; laneAccent: string | null; items: WorkGroupMember[] }> = [];
-          const byLaneKey = new Map<string, (typeof laneClusters)[number]>();
-          for (const member of members) {
-            let cluster = byLaneKey.get(member.laneKey);
-            if (!cluster) {
-              cluster = {
-                laneKey: member.laneKey,
-                laneName: member.laneName,
-                laneAccent: member.laneAccent,
-                items: [],
-              };
-              byLaneKey.set(member.laneKey, cluster);
-              laneClusters.push(cluster);
-            }
-            cluster.items.push(member);
-          }
 
           return (
             <div
@@ -5569,13 +6649,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 type="button"
                 className="group/gh flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11.5px] font-semibold text-fg/90 transition-colors hover:bg-fg/[0.04]"
                 aria-expanded={!collapsed}
-                onClick={() => {
-                  if (workCollapsedSectionIds.includes(legacySectionKey) && legacySectionKey !== sectionKey) {
-                    toggleWorkSectionCollapsed(legacySectionKey);
-                  } else {
-                    toggleWorkSectionCollapsed(sectionKey);
-                  }
-                }}
+                onClick={() => toggleWorkGroupCollapsed(canonicalKey, group.id)}
                 onContextMenu={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
@@ -5602,7 +6676,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                   >
                     {failedCount > 0 ? (
                       <span
-                        className="inline-flex items-center gap-0.5 text-[var(--color-danger)]"
+                        className="inline-flex items-center gap-0.5 text-[var(--color-error)]"
                         title={`${failedCount} failed`}
                       >
                         <X size={9} weight="bold" aria-hidden />
@@ -5625,6 +6699,11 @@ export const SessionListPane = React.memo(function SessionListPane({
                       >
                         <CircleDashed size={11} weight="bold" aria-hidden />
                         {workingCount}
+                      </span>
+                    ) : null}
+                    {doneCount > 0 && (allFoldedBusy || workingCount > 0) ? (
+                      <span className="inline-flex items-center text-muted-fg/75">
+                        {doneCount} done
                       </span>
                     ) : null}
                   </span>
@@ -5697,8 +6776,11 @@ export const SessionListPane = React.memo(function SessionListPane({
                     const chunks: React.ReactNode[] = [];
                     let pendingClusters: Array<(typeof laneClusters)[number]> = [];
                     let pendingIds: string[] = [];
+                    let chunkIndex = 0;
                     const flushChunk = () => {
                       if (pendingClusters.length === 0) return;
+                      const index = chunkIndex;
+                      chunkIndex += 1;
                       const sliceClusters = pendingClusters;
                       const ids = pendingIds;
                       pendingClusters = [];
@@ -5712,7 +6794,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                         || ids.some((id) => id === selectedSessionId || Boolean(selectedSessionIds?.has(id)));
                       chunks.push(
                         <VirtualizedSessionChunk
-                          key={`group-chunk:${group.id}:${ids[0]}:${ids.length}`}
+                          key={`group-chunk:${canonicalKey}:${index}`}
                           sessionIds={ids}
                           forceMounted={forceMounted}
                           defaultMounted={defaultMounted}
@@ -5780,8 +6862,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     return (
       <div className={SHELF_BODY_STACK_CLASS} data-testid={testId}>
         {groups.map(({ canonicalKey, group, groupIds, snoozedMembers, settledMembers }) => {
-          const openMarker = `work-group-open:${canonicalKey}`;
-          const expanded = workCollapsedSectionIds.includes(openMarker);
+          const expanded = isQuietWorkGroupExpanded(canonicalKey);
           const allQuiet = [...snoozedMembers, ...settledMembers];
           const isDragOver = dragOverGroupId === canonicalKey;
           return shelfRow(
@@ -5796,7 +6877,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 type="button"
                 className="group/gh flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-fg/65 transition-colors hover:bg-fg/[0.03] hover:text-fg/85"
                 aria-expanded={expanded}
-                onClick={() => toggleWorkSectionCollapsed(openMarker)}
+                onClick={() => toggleQuietWorkGroupExpanded(canonicalKey)}
                 onContextMenu={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
@@ -5836,78 +6917,36 @@ export const SessionListPane = React.memo(function SessionListPane({
     );
   };
 
-  // Ungrouped lanes exclude lanes whose visible top-level active sessions are
-  // already shown inside a Workstream Group above.
-  const filterUngroupedLaneItems = useCallback(
-    (items: ReturnType<typeof buildLaneItems>) => {
-      if (workGroupBuckets.groupedSessionIds.size === 0) return items;
-      return items.filter((item) => {
-        if (item.kind === "local") {
-          const list = sessionsGroupedByLane?.get(item.lane.id) ?? [];
-          const handoffs = handoffJobsByLaneId.get(item.lane.id) ?? [];
-          if (handoffs.length > 0) return true;
-          return list.some(
-            (s) => !workNesting.excludedTopLevelIds.has(s.id) && !workGroupBuckets.groupedSessionIds.has(s.id),
-          );
-        }
-        return item.entry.row.sessions.some(
-          (s) => !item.entry.nesting.excludedTopLevelIds.has(s.id) && !workGroupBuckets.groupedSessionIds.has(s.id),
-        );
-      });
-    },
-    [handoffJobsByLaneId, sessionsGroupedByLane, workGroupBuckets.groupedSessionIds, workNesting.excludedTopLevelIds],
-  );
-
-  const ungroupedMainLaneItems = useMemo(
-    () => filterUngroupedLaneItems(mainLaneItems),
-    [filterUngroupedLaneItems, mainLaneItems],
-  );
-
-  const ungroupedWorkingLaneItems = useMemo(
-    () => filterUngroupedLaneItems(buildLaneItems(workingShelfLanes, workingShelfForeignRows)),
-    [buildLaneItems, filterUngroupedLaneItems, workingShelfForeignRows, workingShelfLanes],
-  );
-
-  const ungroupedSnoozedLaneItems = useMemo(
-    () => filterUngroupedLaneItems(buildLaneItems(snoozedShelfLanes, snoozedShelfForeignRows)),
-    [buildLaneItems, filterUngroupedLaneItems, snoozedShelfForeignRows, snoozedShelfLanes],
-  );
-
-  const ungroupedSettledLaneItems = useMemo(
-    () => filterUngroupedLaneItems(buildLaneItems(settledShelfLanes, settledShelfForeignRows)),
-    [buildLaneItems, filterUngroupedLaneItems, settledShelfForeignRows, settledShelfLanes],
-  );
-
   const effectiveSnoozedShelfCount = useMemo(() => {
-    let count = shelfThreadCount(snoozedShelfLanes, snoozedShelfForeignRows, workGroupBuckets.groupedSessionIds);
+    let count = shelfThreadCount(snoozedShelfLanes, snoozedShelfForeignRows, excludedFromLaneLists);
     for (const bucket of workGroupBuckets.snoozedList) {
       count += bucket.snoozedMembers.length + bucket.settledMembers.length;
     }
     return count;
   }, [
+    excludedFromLaneLists,
     shelfThreadCount,
     snoozedShelfForeignRows,
     snoozedShelfLanes,
-    workGroupBuckets.groupedSessionIds,
     workGroupBuckets.snoozedList,
   ]);
 
   const effectiveSettledShelfCount = useMemo(() => {
-    let count = shelfThreadCount(settledShelfLanes, settledShelfForeignRows, workGroupBuckets.groupedSessionIds);
+    let count = shelfThreadCount(settledShelfLanes, settledShelfForeignRows, excludedFromLaneLists);
     for (const bucket of workGroupBuckets.settledList) {
       count += bucket.snoozedMembers.length + bucket.settledMembers.length;
     }
     return count;
   }, [
+    excludedFromLaneLists,
     settledShelfForeignRows,
     settledShelfLanes,
     shelfThreadCount,
-    workGroupBuckets.groupedSessionIds,
     workGroupBuckets.settledList,
   ]);
 
   const effectiveWorkingShelfCount = useMemo(() => {
-    let count = shelfThreadCount(workingShelfLanes, workingShelfForeignRows, workGroupBuckets.groupedSessionIds);
+    let count = shelfThreadCount(workingShelfLanes, workingShelfForeignRows, excludedFromLaneLists);
     for (const bucket of workGroupBuckets.workingList) {
       count += bucket.members.length > 0
         ? bucket.members.length
@@ -5915,9 +6954,101 @@ export const SessionListPane = React.memo(function SessionListPane({
     }
     return count;
   }, [
+    excludedFromLaneLists,
     shelfThreadCount,
-    workGroupBuckets.groupedSessionIds,
     workGroupBuckets.workingList,
+    workingShelfForeignRows,
+    workingShelfLanes,
+  ]);
+
+  const effectiveWorkingShelfDoneCount = useMemo(() => {
+    // The done suffix is only drawn while the Working shelf is collapsed.
+    if (!workingShelfCollapsed) return 0;
+    let count = 0;
+    for (const bucket of workGroupBuckets.workingList) {
+      count += bucket.doneCount;
+    }
+    for (const lane of workingShelfLanes) {
+      const raw = sessionsGroupedByLane?.get(lane.id) ?? EMPTY_SESSIONS;
+      const visible = excludedFromLaneLists.size > 0
+        ? raw.filter((session) => !excludedFromLaneLists.has(session.id))
+        : raw;
+      if (visible.length === 0) continue;
+      const fullRoster = unfilteredSessionsByLane.get(lane.id) ?? EMPTY_SESSIONS;
+      const ownRoster = unfilteredOwnedOutsideLaneIds.size > 0
+        ? filterRosterStable(fullRoster, (session) => !unfilteredOwnedOutsideLaneIds.has(session.id))
+        : fullRoster;
+      const laneWaiting = lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, lane.id)) !== null;
+      const nestedSessionIds = unfilteredNesting.excludedTopLevelIds;
+      const laneRows = laneFocusRowsCached({
+        sessions: ownRoster,
+        filingBuckets: localEffectiveFilingBuckets,
+        laneWaiting,
+        seenAtBySessionId: workSeenAtBySessionId,
+        nestedSessionIds,
+        busySubagentParentIds,
+        nowMs: stallNowMs,
+      });
+      count += countDoneAgentSessions({
+        visibleSessions: visible,
+        rosterSessions: ownRoster,
+        filingBuckets: localEffectiveFilingBuckets,
+        laneWaiting,
+        seenAtBySessionId: workSeenAtBySessionId,
+        nestedSessionIds,
+        busySubagentParentIds,
+        nowMs: stallNowMs,
+        laneRows,
+      });
+    }
+    for (const entry of workingShelfForeignRows) {
+      const visible = excludedFromLaneLists.size > 0
+        ? entry.row.sessions.filter((session) => !excludedFromLaneLists.has(session.id))
+        : entry.row.sessions;
+      if (visible.length === 0) continue;
+      const fullRow = foreignRowByCompositeId.get(entry.compositeLaneId) ?? entry.row;
+      const ownRoster = unfilteredOwnedOutsideLaneIds.size > 0
+        ? filterRosterStable(fullRow.sessions, (session) => !unfilteredOwnedOutsideLaneIds.has(session.id))
+        : fullRow.sessions;
+      const filingBuckets = filingBucketsForForeignSessions(fullRow.sessions);
+      const nestedSessionIds = entry.fullNesting.excludedTopLevelIds;
+      const laneRows = laneFocusRowsCached({
+        sessions: ownRoster,
+        filingBuckets,
+        laneWaiting: false,
+        seenAtBySessionId: workSeenAtBySessionId,
+        nestedSessionIds,
+        busySubagentParentIds,
+        nowMs: stallNowMs,
+      });
+      count += countDoneAgentSessions({
+        visibleSessions: visible,
+        rosterSessions: ownRoster,
+        filingBuckets,
+        laneWaiting: false,
+        seenAtBySessionId: workSeenAtBySessionId,
+        nestedSessionIds,
+        busySubagentParentIds,
+        nowMs: stallNowMs,
+        laneRows,
+      });
+    }
+    return count;
+  }, [
+    busySubagentParentIds,
+    excludedFromLaneLists,
+    filingBucketsForForeignSessions,
+    foreignRowByCompositeId,
+    localEffectiveFilingBuckets,
+    prsByLaneId,
+    sessionsGroupedByLane,
+    stallNowMs,
+    unfilteredNesting.excludedTopLevelIds,
+    unfilteredOwnedOutsideLaneIds,
+    unfilteredSessionsByLane,
+    workGroupBuckets.workingList,
+    workSeenAtBySessionId,
+    workingShelfCollapsed,
     workingShelfForeignRows,
     workingShelfLanes,
   ]);
@@ -5932,20 +7063,26 @@ export const SessionListPane = React.memo(function SessionListPane({
           the lane but the lane list does not have it yet, so the group is
           named from the launch; it is a lane in the making, not an orphan.
           Sits where a brand-new lane lands once real (newest first). */}
-      {launchingLaneGroups.map(([laneId, list]) => (
-        <StickyGroupHeader
-          key={laneId}
-          sectionId={laneId}
-          icon={<LaneIcon size={12} weight="regular" className="h-3.5 w-3.5 shrink-0 text-muted-fg/55" />}
-          label={(list[0] ? sessionLaneDisplayName(list[0]).trim() : "") || laneId}
-          variant="lane"
-          count={list.length}
-          collapsed={workCollapsedLaneIds.includes(laneId)}
-          onToggleCollapsed={() => toggleWorkLaneCollapsed(laneId)}
-        >
-          {workCollapsedLaneIds.includes(laneId) ? null : renderLaneSessionLists(laneId, list)}
-        </StickyGroupHeader>
-      ))}
+      {launchingLaneGroups.map(([laneId, list]) => {
+        const ungrouped = list.filter((session) => !excludedFromLaneLists.has(session.id));
+        const visibleCount = countUnexcluded(ungrouped, workNesting.excludedTopLevelIds);
+        if (visibleCount === 0) return null;
+        const collapsed = isLaneSectionCollapsed(laneId, false);
+        return (
+          <StickyGroupHeader
+            key={laneId}
+            sectionId={laneId}
+            icon={<LaneIcon size={12} weight="regular" className="h-3.5 w-3.5 shrink-0 text-muted-fg/55" />}
+            label={(ungrouped[0] ? sessionLaneDisplayName(ungrouped[0]).trim() : "") || laneId}
+            variant="lane"
+            count={visibleCount}
+            collapsed={collapsed}
+            onToggleCollapsed={() => toggleLaneSectionCollapsed(laneId, false)}
+          >
+            {collapsed ? null : renderLaneSessionLists(laneId, ungrouped)}
+          </StickyGroupHeader>
+        );
+      })}
       <div
         className={cn(
           GROUP_STACK_CLASS,
@@ -5969,14 +7106,25 @@ export const SessionListPane = React.memo(function SessionListPane({
       >
         <WorkUngroupDropHint highlighted={dragOverGroupId === UNGROUPED_WORK_GROUP_KEY} />
         {renderSharedBranchClusters(
-          renderClusterItems(ungroupedMainLaneItems, workGroupBuckets.groupedSessionIds),
+          renderClusterItems(orderedMainClusterItems, excludedFromLaneLists),
           GROUP_STACK_CLASS,
         )}
       </div>
       {orphanLaneGroups.map(([laneId, list]) => {
+        const ungrouped = list.filter((session) => !excludedFromLaneLists.has(session.id));
+        const visibleCount = countUnexcluded(ungrouped, workNesting.excludedTopLevelIds);
         const laneHandoffJobs = handoffJobsByLaneId.get(laneId) ?? [];
-        const collapsed = workCollapsedLaneIds.includes(laneId);
-        const trimmedLaneName = (list[0] ? sessionLaneDisplayName(list[0]) : "").trim();
+        const ungroupedCount = visibleCount + laneHandoffJobs.length;
+        const totalOrphanCount = countUnexcluded(list, workNesting.excludedTopLevelIds) + laneHandoffJobs.length;
+        // Keep the orphan notice and reconciliation button reachable even when
+        // all chats on the orphaned lane are rendered inside Workstream Groups
+        // or the Leads shelf above (without duplicating any grouped cards).
+        if (totalOrphanCount === 0) return null;
+        const allRenderedElsewhere = ungroupedCount === 0;
+        const badgeCount = ungroupedCount > 0 ? ungroupedCount : totalOrphanCount;
+        const collapsed = isLaneSectionCollapsed(laneId, false);
+        const laneSample = ungrouped[0] ?? list[0];
+        const trimmedLaneName = laneSample ? sessionLaneDisplayName(laneSample).trim() : "";
         const label = trimmedLaneName.length > 0 ? trimmedLaneName : laneHandoffJobs[0]?.laneName ?? laneId;
         const canRefreshRecords = Boolean(onRefreshOrphanSessions);
         return (
@@ -5985,7 +7133,7 @@ export const SessionListPane = React.memo(function SessionListPane({
             sectionId={`orphan:${laneId}`}
             icon={<WarningCircle size={12} weight="regular" className="h-3.5 w-3.5 shrink-0 text-muted-fg/55" />}
             label={`Orphaned sessions: ${label}`}
-            count={list.length + laneHandoffJobs.length}
+            count={badgeCount}
             collapsed={collapsed}
             heading
             headerAction={(
@@ -6010,7 +7158,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 </button>
               </SmartTooltip>
             )}
-            onToggleCollapsed={() => toggleWorkLaneCollapsed(laneId)}
+            onToggleCollapsed={() => toggleLaneSectionCollapsed(laneId, false)}
           >
             {collapsed ? null : (
               <>
@@ -6020,9 +7168,10 @@ export const SessionListPane = React.memo(function SessionListPane({
                 >
                   The lane record is missing from the latest runtime snapshot. Refresh to reconcile this group with its
                   owning machine. {BRAND.NAME} will not delete sessions, Git branches, worktrees, commits, or pull requests.
+                  {allRenderedElsewhere ? " Its chats are shown in their groups above." : null}
                 </div>
-                {renderHandoffCards(laneHandoffJobs)}
-                {renderLaneSessionLists(laneId, list)}
+                {laneHandoffJobs.length > 0 ? renderHandoffCards(laneHandoffJobs) : null}
+                {visibleCount > 0 ? renderLaneSessionLists(laneId, ungrouped) : null}
               </>
             )}
           </StickyGroupHeader>
@@ -6032,9 +7181,13 @@ export const SessionListPane = React.memo(function SessionListPane({
           chat restored on its own from the Archive while its lane stays
           archived (or one a peer on an older ADE left behind). */}
       {archivedLaneGroups.map(([laneId, list]) => {
+        const ungrouped = list.filter((session) => !excludedFromLaneLists.has(session.id));
+        const visibleCount = countUnexcluded(ungrouped, workNesting.excludedTopLevelIds);
         const laneHandoffJobs = handoffJobsByLaneId.get(laneId) ?? [];
-        const collapsed = workCollapsedLaneIds.includes(laneId);
-        const trimmedLaneName = (list[0] ? sessionLaneDisplayName(list[0]) : "").trim();
+        if (visibleCount + laneHandoffJobs.length === 0) return null;
+        const collapsed = isLaneSectionCollapsed(laneId, false);
+        const laneSample = ungrouped[0] ?? list[0];
+        const trimmedLaneName = laneSample ? sessionLaneDisplayName(laneSample).trim() : "";
         const label = trimmedLaneName.length > 0 ? trimmedLaneName : laneHandoffJobs[0]?.laneName ?? laneId;
         return (
           <StickyGroupHeader
@@ -6042,10 +7195,10 @@ export const SessionListPane = React.memo(function SessionListPane({
             sectionId={`archived:${laneId}`}
             icon={<Archive size={12} weight="regular" className="h-3.5 w-3.5 shrink-0 text-muted-fg/55" />}
             label={`Archived lane: ${label}`}
-            count={list.length + laneHandoffJobs.length}
+            count={visibleCount + laneHandoffJobs.length}
             collapsed={collapsed}
             heading
-            onToggleCollapsed={() => toggleWorkLaneCollapsed(laneId)}
+            onToggleCollapsed={() => toggleLaneSectionCollapsed(laneId, false)}
           >
             {collapsed ? null : (
               <>
@@ -6057,14 +7210,14 @@ export const SessionListPane = React.memo(function SessionListPane({
                   Archived, or archive the chats.
                 </div>
                 {renderHandoffCards(laneHandoffJobs)}
-                {renderLaneSessionLists(laneId, list)}
+                {renderLaneSessionLists(laneId, ungrouped)}
               </>
             )}
           </StickyGroupHeader>
         );
       })}
       {handoffOnlyMissingLaneGroups.map(([laneId, jobs]) => {
-        const collapsed = workCollapsedLaneIds.includes(laneId);
+        const collapsed = isLaneSectionCollapsed(laneId, false);
         const label = jobs[0]?.laneName ?? laneId;
         return (
           <StickyGroupHeader
@@ -6075,7 +7228,7 @@ export const SessionListPane = React.memo(function SessionListPane({
             variant="lane"
             count={jobs.length}
             collapsed={collapsed}
-            onToggleCollapsed={() => toggleWorkLaneCollapsed(laneId)}
+            onToggleCollapsed={() => toggleLaneSectionCollapsed(laneId, false)}
           >
             {collapsed ? null : renderHandoffCards(jobs)}
           </StickyGroupHeader>
@@ -6090,8 +7243,8 @@ export const SessionListPane = React.memo(function SessionListPane({
       {renderQuietZone(
         effectiveWorkingShelfCount + effectiveSnoozedShelfCount + effectiveSettledShelfCount > 0,
         (() => {
-          const snoozedShelfCollapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "lane-shelf:snoozed");
-          const settledShelfCollapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "lane-shelf:settled");
+          const snoozedShelfCollapsed = isShelfCollapsed("lane-shelf:snoozed");
+          const settledShelfCollapsed = isShelfCollapsed("lane-shelf:settled");
           return (
             <>
               <StickyGroupHeader
@@ -6101,16 +7254,18 @@ export const SessionListPane = React.memo(function SessionListPane({
                 tone="working"
                 heading
                 count={effectiveWorkingShelfCount}
-                // Collapsed unless explicitly opened, like the quiet shelves: the point
-                // is to stop looking at busy lanes until they need you.
+                countSuffix={effectiveWorkingShelfDoneCount > 0 ? ` · ${effectiveWorkingShelfDoneCount} done` : ""}
+                // Collapsed unless explicitly opened (or transiently expanded
+                // during an active filter): the point is to stop
+                // looking at busy lanes until they need you.
                 collapsed={workingShelfCollapsed}
-                onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:working"))}
+                onToggleCollapsed={() => toggleShelfCollapsed("lane-shelf:working")}
               >
                 {workingShelfCollapsed ? null : (
                   <div className={GROUP_STACK_CLASS} data-testid="shelf-body-working">
                     {renderWorkGroups(workGroupBuckets.workingList, "work-stream-groups-working")}
                     {renderSharedBranchClusters(
-                      renderClusterItems(ungroupedWorkingLaneItems, workGroupBuckets.groupedSessionIds),
+                      renderClusterItems(orderedWorkingClusterItems, excludedFromLaneLists),
                       GROUP_STACK_CLASS,
                     )}
                   </div>
@@ -6126,7 +7281,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 count={effectiveSnoozedShelfCount}
                 // Collapsed unless explicitly opened — see `quietShelfOpenMarker`.
                 collapsed={snoozedShelfCollapsed}
-                onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:snoozed"))}
+                onToggleCollapsed={() => toggleShelfCollapsed("lane-shelf:snoozed")}
               >
                 {/* Row rhythm, not group rhythm — see `SHELF_BODY_STACK_CLASS`;
                     a collapsed shelved lane is a one-line row and only an
@@ -6136,7 +7291,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                   <div className={SHELF_BODY_STACK_CLASS} data-testid="shelf-body-snoozed">
                     {renderQuietWorkGroups(workGroupBuckets.snoozedList, "work-stream-groups-snoozed")}
                     {renderSharedBranchClusters(
-                      clusteredShelfItems(ungroupedSnoozedLaneItems, workGroupBuckets.groupedSessionIds),
+                      clusteredShelfItems(orderedSnoozedClusterItems, excludedFromLaneLists),
                       SHELF_BODY_STACK_CLASS,
                     )}
                   </div>
@@ -6151,13 +7306,13 @@ export const SessionListPane = React.memo(function SessionListPane({
                 heading
                 count={effectiveSettledShelfCount}
                 collapsed={settledShelfCollapsed}
-                onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:settled"))}
+                onToggleCollapsed={() => toggleShelfCollapsed("lane-shelf:settled")}
               >
                 {settledShelfCollapsed ? null : (
                   <div className={SHELF_BODY_STACK_CLASS} data-testid="shelf-body-settled">
                     {renderQuietWorkGroups(workGroupBuckets.settledList, "work-stream-groups-settled")}
                     {renderSharedBranchClusters(
-                      clusteredShelfItems(ungroupedSettledLaneItems, workGroupBuckets.groupedSessionIds),
+                      clusteredShelfItems(orderedSettledClusterItems, excludedFromLaneLists),
                       SHELF_BODY_STACK_CLASS,
                     )}
                   </div>
@@ -6171,9 +7326,9 @@ export const SessionListPane = React.memo(function SessionListPane({
   );
 
   const renderByTimeList = () => {
-    const todayCollapsed = workCollapsedSectionIds.includes("time:today");
-    const yesterdayCollapsed = workCollapsedSectionIds.includes("time:yesterday");
-    const olderCollapsed = workCollapsedSectionIds.includes("time:older");
+    const todayCollapsed = isRegularSectionCollapsed("time:today");
+    const yesterdayCollapsed = isRegularSectionCollapsed("time:yesterday");
+    const olderCollapsed = isRegularSectionCollapsed("time:older");
     return (
       <div className={cn(GROUP_STACK_CLASS, SESSION_LIST_BLEED_CLASS, "px-1 pb-2")}>
         {renderPinnedStatusSection()}
@@ -6183,7 +7338,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           label="Today"
           count={timeBuckets.today.length + handoffTimeBuckets.today.length}
           collapsed={todayCollapsed}
-          onToggleCollapsed={() => toggleWorkSectionCollapsed("time:today")}
+          onToggleCollapsed={() => toggleRegularSectionCollapsed("time:today")}
         >
           {todayCollapsed ? null : (
             <>
@@ -6198,7 +7353,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           label="Yesterday"
           count={timeBuckets.yesterday.length + handoffTimeBuckets.yesterday.length}
           collapsed={yesterdayCollapsed}
-          onToggleCollapsed={() => toggleWorkSectionCollapsed("time:yesterday")}
+          onToggleCollapsed={() => toggleRegularSectionCollapsed("time:yesterday")}
         >
           {yesterdayCollapsed ? null : (
             <>
@@ -6213,7 +7368,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           label="Older"
           count={timeBuckets.older.length + handoffTimeBuckets.older.length}
           collapsed={olderCollapsed}
-          onToggleCollapsed={() => toggleWorkSectionCollapsed("time:older")}
+          onToggleCollapsed={() => toggleRegularSectionCollapsed("time:older")}
         >
           {olderCollapsed ? null : (
             <>
@@ -6765,6 +7920,47 @@ export const SessionListPane = React.memo(function SessionListPane({
                 ) : null}
               </div>
             ) : null}
+            <WorkLeadsShelf
+              items={activeLeadShelfItems}
+              selectedSessionId={selectedSessionId}
+              selectedSessionIds={selectedSessionIds}
+              onNewLead={onNewLead ? () => {
+                showHeldPage?.();
+                openDraftAndFocusWorkInput(() => {
+                  if (isBoard) setWorkViewMode?.("list");
+                  if (workFocusGrid) setWorkFocusGrid?.(false);
+                  onNewLead();
+                });
+              } : undefined}
+              onSelectLead={(item, event) => {
+                showHeldPage?.();
+                const rangeIds = event?.shiftKey && !boardReplacesList ? onScreenSessionIds() : null;
+                onSelectSession(item.session.id, event, rangeIds ?? renderedSessionIds, item.binding ?? undefined);
+              }}
+              onContextMenuLead={(item, event) => {
+                event.preventDefault();
+                const foreignRow = item.machineId ? foreignRowBySessionId.get(item.session.id) : undefined;
+                const lane = foreignRow?.lane
+                  ?? (item.machineId ? null : laneById.get(item.session.laneId) ?? null);
+                const openIn = resolveOpenInTarget({
+                  worktreePath: lane?.worktreePath,
+                  binding: foreignRow?.binding ?? item.binding ?? projectBinding,
+                });
+                const { cloudAtRest, readOnlyReason } = resolveSessionMenuState(item.session, foreignRow);
+                onContextMenu(
+                  item.session,
+                  event,
+                  foreignRow?.binding ?? item.binding ?? undefined,
+                  foreignRow?.machineName ?? item.machineName ?? undefined,
+                  cloudAtRest && foreignRow ? foreignSingletonLaneActions(foreignRow) : null,
+                  openIn ?? null,
+                  lane?.laneType ?? null,
+                  boardUnion.waitingReasons.get(item.session.id) ?? workBoardWaitingReasons.get(item.session.id) ?? null,
+                  readOnlyReason,
+                  foreignRow?.machineId ?? item.machineId ?? null,
+                );
+              }}
+            />
             {isByTime
               ? renderByTimeList()
               : isByLane
@@ -6784,6 +7980,7 @@ export const SessionListPane = React.memo(function SessionListPane({
               variant="quiet-shelf"
               heading
               count={guestShelfCount}
+              // Guest shares are not filtered by search/chip/lane filters, so they stay on persisted collapse state.
               collapsed={isQuietShelfCollapsed(workCollapsedSectionIds, "lane-shelf:shared-with-me")}
               onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:shared-with-me"))}
             >

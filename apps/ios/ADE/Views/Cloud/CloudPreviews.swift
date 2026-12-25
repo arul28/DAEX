@@ -14,7 +14,8 @@ import SwiftUI
 /// - `duo-providers-cloud`: Settings › Providers with ADE Cloud as the place;
 /// - `duo-provider-signin`: the sign-in sheet at its approve step;
 /// - `duo-cloud-tier-request`: an agent's size request in its chat, with its buttons;
-/// - `duo-cloud-idle`: a computer that is deleted soon because nobody uses it.
+/// - `duo-cloud-idle[-scout]`: a computer that is deleted soon because nobody
+///   uses it; `-scout`: a scout's own computer beside it.
 /// - `duo-cloud-held-<kind>[-why|-nolane|-machine|-old]`: a computer the idle
 ///   cleanup kept (ADE-223), see `idleHeldView`.
 /// - `duo-cloud-mac`: the page with the DAEX Cloud Mac offered and a Mac lane in
@@ -55,6 +56,7 @@ enum CloudPreviews {
     if name.hasPrefix("duo-cloud-v3-") { return pricingV3View(name) }
     if name.hasPrefix("duo-cloud-held-") { return idleHeldView(name) }
     if name == "duo-cloud-idle" { return idleDeletingView() }
+    if name == "duo-cloud-idle-scout" { return idleDeletingView(withScout: true) }
     if name.hasPrefix("duo-cloud-promo-") { return promoView(name) }
     guard names.contains(name) else { return nil }
     let sync = SyncService.shared ?? SyncService()
@@ -360,8 +362,10 @@ enum CloudPreviews {
       })
     }
     let named = name.dropFirst("duo-cloud-v3-".count).split(separator: "-").map(String.init)
-    let withMac = named.dropFirst(2).contains("mac")
-    let parts = named.filter { $0 != "mac" }
+    // `borrowed`: the Mac that is on was borrowed by a chat instead of having its own lane.
+    let borrowed = named.contains("borrowed")
+    let withMac = borrowed || named.dropFirst(2).contains("mac")
+    let parts = named.filter { $0 != "mac" && $0 != "borrowed" }
     guard parts.count >= 2 else { return nil }
     let plan = parts[0], state = parts[1], surface = parts.count > 2 ? parts[2] : "page"
     let free = plan == "free"
@@ -379,6 +383,13 @@ enum CloudPreviews {
       json = withMacJSON(json)
         .replacingOccurrences(of: #""creditMilliPerMinute":500,"#, with: #""creditMilliPerMinute":500,"adCreditMilliPerMinute":\#(state == "zero" ? 500 : 400),"#)
     }
+    if borrowed {
+      json = json.replacingOccurrences(
+        of: #""lane":{"laneId":"l-mac0running","laneName":"ios-snapshot-tests","projectOrigin":"github.com/arul/ade"}"#,
+        with: #""runnerChatId":"preview-borrowing-chat","runnerProjectOrigin":"github.com/arul/ade""#
+      )
+      CloudBorrowedPreviews.seed(chatId: "preview-borrowing-chat", laneId: "l-borrowing")
+    }
     let included = ["free": 50_000, "plus": 100_000, "pro": 600_000, "max": 2_000_000][plan] ?? 600_000
     json = json
       .replacingOccurrences(of: #""plan":"paid","planId":"pro","rules":"paid""#, with: free ? #""plan":"free","planId":"free","rules":"free""# : #""plan":"paid","planId":"\#(plan)","rules":"paid""#)
@@ -394,11 +405,14 @@ enum CloudPreviews {
     let reason: String? = !available ? "no_ads_here" : state == "adtime" ? nil : !on ? "ads_off" : reasons[state]
     let ad = reason == nil
     let medium = CloudPricingState.Price(now: ad ? "ad" : "full", reason: reason, rateMilli: ad ? (pct == 0 ? 1000 : 800) : 1000, otherRateMilli: !available ? 1000 : (pct == 0 ? 1000 : (ad ? 1000 : 800)), instanceId: "zodqsue74s")
+    // The On Mac's row, an hour (its minute rate times 60), as the server sends it. No ad pays for a borrowed one.
+    let macPrice = borrowed
+      ? CloudPricingState.Price(now: "full", reason: "not_in_use", rateMilli: 30_000, otherRateMilli: 24_000, instanceId: "mac0running")
+      : CloudPricingState.Price(now: medium.now, reason: medium.reason, rateMilli: medium.rateMilli * 30, otherRateMilli: medium.otherRateMilli * 30, instanceId: "mac0running")
     account.pricing = CloudPricingState(
       creditScale: 10,
       ads: .init(available: available, on: on, startsOn: state != "asked" && !adsOffAnswer, noticeSeen: noticeSeen, discountPct: pct, windowMinutes: 60),
-      // The On Mac's row, an hour (its minute rate times 60), as the server sends it.
-      computers: [medium] + (withMac ? [CloudPricingState.Price(now: medium.now, reason: medium.reason, rateMilli: medium.rateMilli * 30, otherRateMilli: medium.otherRateMilli * 30, instanceId: "mac0running")] : []),
+      computers: [medium] + (withMac ? [macPrice] : []),
       phone: nil
     )
     if !available { account.sponsored = nil }
@@ -449,15 +463,19 @@ enum CloudPreviews {
   }
 
   /// The DAEX Cloud page with one Free computer the idle cleanup deletes tomorrow.
-  @MainActor private static func idleDeletingView() -> AnyView? {
+  @MainActor private static func idleDeletingView(withScout: Bool = false) -> AnyView? {
     let entry: [String: Any] = [
       "instanceId": "a9x7c6v5b4", "name": "\(Brand.cloudName) computer", "laneName": "perf-pass-lanes-tab",
       "deletesAt": nowMs + 23 * 3_600_000, "idleDays": 3, "timersDontCount": true,
       "ignoredFiles": ["paths": [".env", ".env.local", "prisma/dev.db"], "more": 2, "rebuildable": 1, "incomplete": false] as [String: Any],
     ]
-    guard let entryData = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]),
-          let entryJSON = String(data: entryData, encoding: .utf8) else { return nil }
-    let json = listJSON().replacingOccurrences(of: #""dueForDeletion":[]"#, with: #""dueForDeletion":[\#(entryJSON)]"#)
+    let scout: [String: Any] = [
+      "instanceId": "n8o7v6a5s4", "name": "Nova · \(Brand.name) Scouts", "scout": ["name": "Nova"],
+      "deletesAt": nowMs + 5 * 3_600_000, "idleDays": 3, "timersDontCount": true,
+    ]
+    guard let entryData = try? JSONSerialization.data(withJSONObject: withScout ? [entry, scout] : [entry], options: [.sortedKeys]),
+          let entriesJSON = String(data: entryData, encoding: .utf8) else { return nil }
+    let json = listJSON().replacingOccurrences(of: #""dueForDeletion":[]"#, with: #""dueForDeletion":\#(entriesJSON)"#)
     guard let list = try? JSONDecoder().decode(CloudPhoneList.self, from: Data(json.utf8)) else { return nil }
     let store = CloudPaneStore(syncService: SyncService.shared ?? SyncService(), fixtureList: list, alwaysAllow: [], signIns: signInsFixture(), now: fixtureNow)
     return AnyView(NavigationStack {

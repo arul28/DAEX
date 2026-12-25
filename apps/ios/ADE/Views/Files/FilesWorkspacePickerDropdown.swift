@@ -6,6 +6,8 @@ struct FilesWorkspacePickerDropdown: View {
   let workspaces: [FilesWorkspace]
   let lanes: [LaneSummary]
   @Binding var selectedWorkspaceId: String
+  /// The open computer: its other checkouts are listed with its own lanes.
+  var focusedMachineKey: String?
   /// The other computers that are off: listed, and not to pick.
   var offlineMachineKeys: Set<String> = []
   /// The DAEX Cloud lanes while none of their computers is awake. Asked only
@@ -48,6 +50,7 @@ struct FilesWorkspacePickerDropdown: View {
         cloudAtRest: matching(atRest.map(\.workspace)),
         allWorkspacesEmpty: workspaces.isEmpty && atRest.isEmpty,
         lanes: lanes + atRest.map(\.lane),
+        focusedMachineKey: focusedMachineKey,
         offlineMachineKeys: offlineMachineKeys,
         selectedWorkspaceId: selectedWorkspaceId,
         searchQuery: $searchQuery,
@@ -156,6 +159,7 @@ private struct FilesWorkspacePickerSheet: View {
   var cloudAtRest: [FilesWorkspace] = []
   let allWorkspacesEmpty: Bool
   let lanes: [LaneSummary]
+  var focusedMachineKey: String?
   var offlineMachineKeys: Set<String> = []
   let selectedWorkspaceId: String
   @Binding var searchQuery: String
@@ -178,7 +182,7 @@ private struct FilesWorkspacePickerSheet: View {
     var local: [FilesWorkspace] = []
     var remote: [String: (name: String, items: [FilesWorkspace])] = [:]
     for workspace in workspaces {
-      guard let key = workParseRemoteLaneId(workspace.id)?.machineKey else {
+      guard let key = workParseRemoteLaneId(workspace.id)?.machineKey, key != focusedMachineKey else {
         local.append(workspace)
         continue
       }

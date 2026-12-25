@@ -273,6 +273,28 @@ enum WorkNewSessionMode: String, CaseIterable, Identifiable {
   }
 }
 
+/// What a new start can be picked as. A Lead is an in-app chat that runs other
+/// chats, so it keeps every chat rule (`WorkNewSessionMode.chat`) and only adds
+/// its Lead config. It is one start's choice, never the project's remembered mode.
+enum WorkStartChoice: String, Identifiable {
+  case chat
+  case cli
+  case lead
+
+  init(mode: WorkNewSessionMode, isLead: Bool) {
+    self = mode == .cli ? .cli : isLead ? .lead : .chat
+  }
+
+  /// Lead only where the computer can take one.
+  static func offered(lead: Bool) -> [WorkStartChoice] { lead ? [.chat, .cli, .lead] : [.chat, .cli] }
+
+  var id: String { rawValue }
+  var mode: WorkNewSessionMode { self == .cli ? .cli : .chat }
+  var title: String { self == .lead ? "Lead" : mode.title }
+  var systemImage: String { self == .lead ? "person.2" : mode.systemImage }
+  var accessibilityDescription: String { self == .lead ? "Runs other chats for you" : mode.accessibilityDescription }
+}
+
 func workQueuedNewSessionConsumesOpeningDraft(_ mode: WorkNewSessionMode) -> Bool {
   // CLI start is atomic: its queued payload already contains initialInput.
   // Chat creation queues only the empty session, so its separate opener must
@@ -342,27 +364,27 @@ enum WorkNewSessionModePreferences {
   }
 }
 
-/// Desktop `ModeSwitcherPills` parity: compact Chat/CLI toggle for the nav bar.
+/// Desktop `ModeSwitcherPills` parity: compact Chat/CLI/Lead toggle for the nav bar.
 struct WorkSessionTypeSwitcher: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Binding var selection: WorkNewSessionMode
+  let selection: WorkStartChoice
+  let leadAvailable: Bool
   /// Fired only on an explicit user tap that changes the selection (never on a
   /// programmatic seed/restore), so callers can persist the choice without a
   /// restore or availability fallback overwriting the stored preference.
-  var onUserSelect: ((WorkNewSessionMode) -> Void)? = nil
+  let onSelect: (WorkStartChoice) -> Void
 
   var body: some View {
     // Desktop's start-mode switch (`ModeSwitcherPills`): a capsule track with
     // a capsule thumb under the selection.
     HStack(spacing: 4) {
-      ForEach(WorkNewSessionMode.allCases) { mode in
+      ForEach(WorkStartChoice.offered(lead: leadAvailable)) { mode in
         let isSelected = selection == mode
         Button {
           guard !isSelected else { return }
           withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) {
-            selection = mode
+            onSelect(mode)
           }
-          onUserSelect?(mode)
         } label: {
           HStack(spacing: 6) {
             Image(systemName: mode.systemImage)
@@ -407,10 +429,11 @@ struct WorkStartModeMenu: View {
     let action: () -> Void
   }
 
-  let mode: WorkNewSessionMode
+  let mode: WorkStartChoice
+  let leadAvailable: Bool
   let disabled: Bool
   /// Only an explicit pick calls this, so the caller can keep the choice.
-  let onSelect: (WorkNewSessionMode) -> Void
+  let onSelect: (WorkStartChoice) -> Void
   let shell: Start
   let importSession: Start
   private(set) var showsTitle = true
@@ -425,13 +448,15 @@ struct WorkStartModeMenu: View {
   }
 
   init(
-    mode: WorkNewSessionMode,
+    mode: WorkStartChoice,
+    leadAvailable: Bool,
     disabled: Bool,
-    onSelect: @escaping (WorkNewSessionMode) -> Void,
+    onSelect: @escaping (WorkStartChoice) -> Void,
     shell: Start,
     importSession: Start
   ) {
     self.mode = mode
+    self.leadAvailable = leadAvailable
     self.disabled = disabled
     self.onSelect = onSelect
     self.shell = shell
@@ -444,7 +469,7 @@ struct WorkStartModeMenu: View {
         get: { mode },
         set: { if $0 != mode { onSelect($0) } }
       )) {
-        ForEach(WorkNewSessionMode.allCases) { mode in
+        ForEach(WorkStartChoice.offered(lead: leadAvailable)) { mode in
           Label(mode.title, systemImage: mode.systemImage).tag(mode)
         }
       }
@@ -874,6 +899,8 @@ struct WorkNewChatScreen: View {
   /// to the machine's default sign-in.
   @State private var restoredPresetId: String?
   @State var sessionMode: WorkNewSessionMode = .chat
+  /// The person picked Lead for this start (`startChoice` says whether it holds).
+  @State var picksLead = false
   /// Pricing v3's CLI start notice while it is up, and the launch waiting on its answer.
   @State var cliPriceNotice: String?
   @State var cliPriceChoice: CheckedContinuation<WorkNewSessionMode?, Never>?
@@ -1061,6 +1088,23 @@ struct WorkNewChatScreen: View {
   /// accepted yet.
   var isSending: Bool { busy || pendingSubmission.isSubmitting }
 
+  /// The start's computer can take a Lead. A start through DAEX Cloud's
+  /// account and a project still to be copied can't.
+  var leadStartAvailable: Bool {
+    !isCloudSelected && copyFirst == nil && syncService.supportsLeadStart(machineKey: selectedMachineKey)
+  }
+
+  /// Chat, CLI or Lead, as Send starts it now.
+  var startChoice: WorkStartChoice {
+    WorkStartChoice(mode: sessionMode, isLead: picksLead && leadStartAvailable)
+  }
+
+  private func pickStart(_ choice: WorkStartChoice) {
+    sessionMode = choice.mode
+    picksLead = choice == .lead
+    if choice != .lead { WorkNewSessionModePreferences.save(choice.mode, projectId: activeProjectId) }
+  }
+
   /// Whether the chat starts on ADE Cloud (through the account server).
   var isCloudSelected: Bool { selectedMachineKey == ADECloudMachine.id }
 
@@ -1191,9 +1235,16 @@ struct WorkNewChatScreen: View {
     return options.first { $0.machineKey == selectedMachineKey } ?? options[0]
   }
 
-  /// The chosen machine's checkout of the focused repository (nil = primary).
+  /// The chosen machine's checkout of the focused repository (nil = primary):
+  /// the one that holds the picked lane, else the main one.
   var selectedRemoteRepo: WorkRemoteMachineRepo? {
-    selectedMachineKey.flatMap { syncService.remoteLaneRepo(machineKey: $0) }
+    selectedMachineKey.flatMap(remoteRepo(machineKey:))
+  }
+
+  private func remoteRepo(machineKey: String) -> WorkRemoteMachineRepo? {
+    workParseRemoteLaneId(selectedLaneId)?.machineKey == machineKey
+      ? syncService.remoteLaneRepo(laneId: selectedLaneId)
+      : syncService.remoteLaneRepo(machineKey: machineKey)
   }
 
   /// ADE Cloud takes files through the account server, so it needs no
@@ -1416,10 +1467,11 @@ struct WorkNewChatScreen: View {
     .adeInteractiveSwipeBack()
     .modifier(WorkNewChatTopBackButton(shown: duoLayout.hasEdgeRail) { dismiss() })
     .modifier(WorkNewChatTopSwitcher(
-      selection: $sessionMode,
+      selection: startChoice,
+      leadAvailable: leadStartAvailable,
       busy: isSending,
       disabled: isSending || shellLaunchBusy,
-      onUserSelect: { mode in WorkNewSessionModePreferences.save(mode, projectId: activeProjectId) }
+      onSelect: pickStart
     ))
     // First: the page a fold or an unfold just built again keeps its picks.
     .onChange(of: poseCarry, initial: true) { _, next in
@@ -1916,8 +1968,16 @@ struct WorkNewChatScreen: View {
       .accessibilityHidden(true)
   }
 
+  private var newChatHeadlineText: String {
+    switch startChoice {
+    case .chat: return "What would you like to work on?"
+    case .cli: return "Start a CLI session"
+    case .lead: return "What should your Lead run?"
+    }
+  }
+
   private var newChatHeadline: some View {
-    Text(sessionMode == .chat ? "What would you like to work on?" : "Start a CLI session")
+    Text(newChatHeadlineText)
       .font(brandingIsCompact ? .headline : .title3.weight(.semibold))
       .foregroundStyle(ADEColor.textPrimary)
       .multilineTextAlignment(.center)
@@ -2012,6 +2072,7 @@ struct WorkNewChatScreen: View {
     WorkNewChatPoseCarry.Picks(
       machineKey: selectedMachineKey,
       laneId: selectedLaneId,
+      picksLead: picksLead,
       cloudMac: cloudMac,
       cloudSizeId: cloudSizeId,
       cloudSizePicked: cloudSizePicked,
@@ -2032,6 +2093,7 @@ struct WorkNewChatScreen: View {
 
   /// Puts back what the page showed before the pose changed.
   private func restore(_ kept: WorkNewChatPoseCarry.Picks) {
+    picksLead = kept.picksLead
     if kept.machineKey == ADECloudMachine.id {
       selectMachine(workNewChatCloudOption())
     } else if let key = kept.machineKey {
@@ -2193,7 +2255,7 @@ struct WorkNewChatScreen: View {
     // A machine that is not connected is connected now (reading its lanes never wakes a cloud computer).
     let live = await machineFleet.connect(machineKey: key, wake: false)
     guard isCurrent() else { return }
-    guard let repo = syncService.remoteLaneRepo(machineKey: key) else {
+    guard let repo = remoteRepo(machineKey: key) else {
       errorMessage = "That machine has no checkout of this project."
       return
     }
@@ -2962,12 +3024,10 @@ struct WorkNewChatScreen: View {
 
   private var startModeMenu: WorkStartModeMenu {
     WorkStartModeMenu(
-      mode: sessionMode,
+      mode: startChoice,
+      leadAvailable: leadStartAvailable,
       disabled: isSending || shellLaunchBusy,
-      onSelect: { mode in
-        sessionMode = mode
-        WorkNewSessionModePreferences.save(mode, projectId: activeProjectId)
-      },
+      onSelect: pickStart,
       shell: .init(
         blocked: shellBlocked,
         action: { if let lane = shellLane { Task { await launchShell(in: lane) } } }
@@ -3574,14 +3634,15 @@ private struct WorkNewChatTopBackButton: ViewModifier {
   }
 }
 
-/// Chat or CLI, centered in the page's top row. On a display with a vertical
+/// Chat, CLI or Lead, centered in the page's top row. On a display with a vertical
 /// edge bar it stays there too, beside Back: the bar down the edge has no room
 /// for words.
 private struct WorkNewChatTopSwitcher: ViewModifier {
-  @Binding var selection: WorkNewSessionMode
+  let selection: WorkStartChoice
+  let leadAvailable: Bool
   let busy: Bool
   let disabled: Bool
-  let onUserSelect: (WorkNewSessionMode) -> Void
+  let onSelect: (WorkStartChoice) -> Void
 
   func body(content: Content) -> some View {
     #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
@@ -3605,7 +3666,7 @@ private struct WorkNewChatTopSwitcher: ViewModifier {
   // The busy spinner is in the same item: a trailing item of its own left an
   // empty glass circle over the composer when it went away.
   private var switcher: some View {
-    WorkSessionTypeSwitcher(selection: $selection, onUserSelect: onUserSelect)
+    WorkSessionTypeSwitcher(selection: selection, leadAvailable: leadAvailable, onSelect: onSelect)
       .disabled(disabled)
       .overlay(alignment: .trailing) {
         if busy {
@@ -3689,6 +3750,7 @@ final class WorkNewChatPoseCarry {
   struct Picks: Equatable {
     var machineKey: String?
     var laneId: String
+    var picksLead: Bool
     var cloudMac: Bool
     var cloudSizeId: String
     var cloudSizePicked: Bool

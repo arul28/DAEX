@@ -83,13 +83,14 @@ You start lanes on DAEX Cloud; each new lane gets its own computer at the size y
 
 ## 2. Start a lane
 
-`daex chat create --machine cloud --launch-id <a new UUID> --provider <p> --model <id> --prompt "<task>"` starts a lane with a chat (the model is required, as for every launch).
+`daex new chat --machine cloud --provider <p> --model <id> --prompt "<task>"` starts a lane with a chat (the model is required, as for every launch). `daex chat create --machine cloud` is the same command. Both take `--size`, `--os mac`, `--lane-name <name>`, `--no-wait` and `--launch-id <a new UUID>` (without one, DAEX makes the id and prints it).
 `daex lanes create --machine cloud --launch-id <a new UUID> --name "<name>"` makes the lane alone, with no chat.
 Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `size` (`small`/`medium`/`large`/`xlarge`), `os` (`mac`), and `launch_id`, and the `daex` tool takes `--machine cloud` on `chat create`, `lanes create`, `chat launch-status`, `chat launch`, and `chat launch-cancel` (plus machine-agnostic `daex cloud …` commands). Terminal CLI calls outside a DAEX chat and DAEX MCP calls both ask the person on native approval cards (below).
 
-- Size: leave out `--size` to use the person's saved size (`defaultSize`). Small uses no credits, so prefer it; Medium when Small is too slow. Large or X-Large (full computers) only for Android, Docker or a Windows VM: pass `--size large` (or `xlarge`) when you start the lane. With no `--size`, a Small whose setup runs out of memory moves to Medium once by itself (the launch says so), and that repository starts at Medium after that; a size you pass stays, so passing `--size small` turns this off.
+- Several at once: add `--no-wait` (also on `lanes create`). The command still waits for an approval card, then returns `launchId`, `sessionId` (the chat's id, the same as the launch id) and `phase` while the computer starts. Start the next one right away; each chat reports back to you when it is done.
+- Size: leave out `--size` to use the person's saved size (`defaultSize`). Read the offered `sizes` and credit rates from `daex cloud status` and pick the smallest shape that fits the repository and task — use the free/lightweight tier for light repositories, docs, research, or small fixes; step up for heavier TypeScript or monorepo builds and test suites; and pick a VM shape only for Android, Docker, or a Windows VM. With no `--size`, a computer whose setup runs out of memory moves up by itself, Small to Medium, then to a standard 16 GB computer (the launch says so), and that repository may start there after that; a size you pass stays, so passing `--size small` turns this off.
 - macOS (`--os mac`): when `mac` is present in `daex cloud status`, `daex chat create --machine cloud --os mac --launch-id <a new UUID> --provider <p> --model <id> --prompt "<task>"` (or `daex lanes create --machine cloud --os mac ...`, or `chat_start`/`lanes_create` over MCP with `machine: "cloud"`, `os: "mac"`) starts a DAEX Cloud Mac (one shape, no `--size`). DAEX asks the person on an approval card, a full-auto chat too, unless they always allowed Macs for this chat, scout, project or all agents. Read its per-minute credit rate and idle-stop minutes from `status.mac` (or `pricing` in `status`).
-- Push the branch first. The lane starts from the pushed copy; uncommitted changes stay here.
+- Push the branch first. The lane starts from the pushed copy; uncommitted changes and unpushed commits stay here. The command warns you (stderr, and `warning` in the JSON) when your folder has some; it starts all the same.
 - The approval card asks the person in your chat, with the size and its credits rate. An expired card means no. The command waits for the answer: keep it running (or keep polling it) until it prints the outcome. A card that closed before anyone answered (your turn stopped, or the computer restarted or moved) is not a no: nothing was done, and you can ask again.
 - A new computer always asks the person, in a full-auto chat too. It starts without asking only when they picked an always-allow option on an earlier card (`daex cloud always-allowed --text` lists them) and credits are left. An automation run never asks: it and its agent start what they need (Linux, a Mac, the iPhone) while there are credits and computers left. So save an automation only when the person asked for one.
 - Where the person is asked (a new lane, a size change, deleting a computer): in a DAEX chat the card appears in that chat; from a terminal CLI or DAEX MCP call, DAEX opens a native approval card in the DAEX desktop app and sends an actionable push notification to signed-in phones, waiting up to 5 minutes for the answer (and printing `--launch-id` so the call can be resumed). DAEX MCP and a Mac from a terminal always ask. An automation run has nobody watching, so its size changes and its deletes of a computer it didn't make are refused.
@@ -101,11 +102,12 @@ Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `s
 
 ## 3. Follow, retry, cancel
 
-- The command prints the launch id first, then waits until the agent starts there (the lane alone: until it is set up). If the join waits, give the person the approval link it prints.
+- The command prints the launch id first, then waits until the agent starts there (the lane alone: until it is set up), or only until the launch started with `--no-wait`. If the join waits, give the person the approval link it prints.
 - Follow: `daex chat launch-status <id> --machine cloud`.
 - Retry after a failure: the same command with the same `--launch-id`. It goes on from the failed step, on the same computer.
 - Cancel, which deletes its computer: `daex chat launch-cancel <id> --machine cloud`. Allowed for the chat, terminal CLI, or DAEX MCP caller that started it (with native approval if needed), or the person.
-- The new chat doesn't report back. Read it: `daex chat read <chat id>` (DAEX locates cloud chats by chat id without naming per-lane computers). Over DAEX MCP, call `chat_read` with the chat id; it finds the chat's machine itself.
+- A chat you start from your chat is your subagent, as on this computer: it reports back and wakes you when a turn ends, and its report waits for you if your computer sleeps. If the launch fails before the agent starts, you hear that too. So don't poll: end your turn. `--no-report` keeps the link without the reports. A question or approval it needs shows in your chat when you are a Lead or a Scout. A computer still on an older DAEX starts its chat without reporting back.
+- Read the chat any time: `daex chat read <chat id>` (DAEX locates cloud chats by chat id without naming per-lane computers). Over DAEX MCP, call `chat_read` with the chat id; it finds the chat's machine itself.
 
 ## 4. What a refusal means, and the one next step
 
@@ -191,15 +193,18 @@ restarts of the same phone; DAEX asks again only when the price goes up.
   (`references/cloud-iphone.md`). Stop the phone you started with
   `daex apple stop --machine cloud`. Repeat its `--slot` if used.
 
-## 6b. Borrowed DAEX Cloud compute (keep the agent local)
+## 6b. Borrowed DAEX Cloud compute (the agent stays where it is)
 
-When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a private DAEX Cloud runner owned by this chat:
+When a chat runs on the person's local machine (for instance a busy Mac) and needs to offload heavy work — an Electron app (`app-control`), a desktop screen (`screen`), an Android emulator (`android`), a heavy build (`shell`), or a Cloud Mac (`--os mac`) — the agent stays local and borrows a private DAEX Cloud runner owned by this chat.
+
+A chat that already runs on a DAEX Cloud computer borrows only the other system: on Linux, a Mac (`--os mac`, for Xcode, the iOS Simulator or a macOS app); on a Mac, Linux. The same system is refused: run it here. The borrowed computer is a second one: it takes one more of the plan's computers and runs at full price, because the chat's ads cover the chat's own computer.
 
 ```bash
 daex devices use app@cloud --size medium          # or screen@cloud, android@cloud, ios@cloud --os mac
 daex app-control launch --command "npm run dev"   # now runs on this chat's DAEX Cloud runner
 daex shell start --machine cloud --wait -- npm test  # reuses this chat's Linux runner (or pass --size large in a chat with no Linux runner yet)
 daex app-control launch --machine cloud --os mac --command "npm run dev"
+daex shell start --machine cloud --os mac --wait -- xcodebuild -version  # from a chat on cloud Linux too
 daex cloud runner status --text                   # inspect this chat's runner
 daex cloud runner stop --text                     # put it to sleep when done
 daex cloud runner delete --text                   # remove it when no longer needed
@@ -208,6 +213,7 @@ daex cloud runner delete --text                   # remove it when no longer nee
 - **Never start paid cloud compute automatically.** Start a borrowed runner only when the person asks directly or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`). If the local machine is under heavy load, **offer in the chat thread** (naming the size/OS and credit rate from `daex cloud status`) instead of auto-starting or popping unsolicited approval cards.
 - **OS & size:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Linux runners reuse warm per-repo snapshots when present.
 - **Isolation & limits:** Each borrowing chat gets its own private runner (counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
+- **It goes with the chat:** deleting the chat or its lane deletes what it borrowed; archiving puts it to sleep. Push or copy back anything you need from it first.
 - **Visibility & ads:** The runner streams live into this chat's Work tools pane, appears in the chat header's DAEX Cloud card, and follows the standard Pricing v3 ad and idle-sleep lifecycle.
 
 ## 7. Recommendations (DAEX Cloud Free)
@@ -274,8 +280,8 @@ sign-in, so it takes no work and a wake does not help. Run `daex cloud sign-in
 that runs on it stops.
 `daex cloud work-state` lists the lanes with work not pushed yet. Freeing a computer (keeping its lane) is refused while the agent works: stop it or wait.
 With nobody there you cannot change a size: ask with `daex cloud resize --request`, as in Never.
-Out of memory on a Linux cloud computer (a DAEX note says its memory guard stopped a process; "Killed" or exit 137 alone can be a timeout): don't narrow the check; run `daex cloud resize --request --size <next size> --reason "<what ran out of memory>"` (Small → Medium; 8 GB → X-Large).
-On X-Large there is no bigger size: use less memory and tell the person.
+Out of memory on a Linux cloud computer (a DAEX note says its memory guard stopped a process; "Killed" or exit 137 alone can be a timeout): don't narrow the check; run `daex cloud resize --request --size <next size> --reason "<what ran out of memory>"` (Small → Medium; Large → X-Large; Medium → X-Large, a full computer at several times the credits, so say that). The DAEX note names the size.
+When the note names no size (X-Large, or a standard 16 GB computer) there is none to ask for: use less memory and tell the person.
 A cloud Mac has one fixed size: use less memory and tell the person.
 `daex cloud invite --text` shows the person's invite link, friends joined and credits earned. Only the person enters a friend's invite or a promo code (one per account), in Settings › Account.
 

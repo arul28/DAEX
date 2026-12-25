@@ -208,6 +208,10 @@ struct WorkChatMessage: Identifiable, Equatable {
   /// Set for a message a scout wrote (its answer, or its ask): drawn with
   /// that scout's face and name.
   var botAuthor: WorkBotAuthor? = nil
+  /// True on events emitted during a Lead's quiet background wake.
+  var leadInternal = false
+  /// True on explicit user-facing updates emitted by a Lead.
+  var leadUserUpdate = false
   /// Who sent it, when another scout, chat, agent or the CTO did, named on
   /// its own row (`WorkProvenanceMessageRow`).
   var provenance: WorkChatProvenance? = nil
@@ -2048,11 +2052,29 @@ func workLatestTurnEndTurnId(in timeline: [WorkTimelineEntry]) -> String? {
 /// question every collapsible card asks — "is my turn still going?" — and it
 /// answers "no" for the whole transcript when nothing is streaming, which is
 /// what makes a reopened chat render entirely collapsed.
-func workEntryIdsAfterLatestTurnEnd(in timeline: [WorkTimelineEntry]) -> Set<String> {
+func workEntryIdsAfterLatestTurnEnd(
+  in timeline: [WorkTimelineEntry],
+  endedTurnIds: Set<String> = []
+) -> Set<String> {
   var ids = Set<String>()
   for entry in timeline.reversed() {
     if case .turnEndMarker = entry.payload {
       return ids
+    }
+    if !endedTurnIds.isEmpty {
+      if let turnId = normalizedWorkTurnId(entry.turnId), endedTurnIds.contains(turnId) {
+        return ids
+      }
+      if case .message(let message) = entry.payload,
+         let turnId = normalizedWorkTurnId(message.turnId),
+         endedTurnIds.contains(turnId) {
+        return ids
+      }
+    }
+    // `leadUserUpdate` is always a finished user-facing status update, never a
+    // live streaming turn body — even when `endedTurnIds` is empty.
+    if case .message(let message) = entry.payload, message.leadUserUpdate {
+      continue
     }
     ids.insert(entry.id)
   }
@@ -2244,7 +2266,7 @@ func workCanPromoteChatToSubagent(
 }
 
 /// The menu labels for the reporting switch, named after the parent chat:
-/// "Stop reports to <parent>" and "Report back to <parent>". A long title is
+/// "Release from <parent>" and "Report back to <parent>". A long title is
 /// cut in the middle; with no title the label says "parent".
 enum WorkReportingMenuAction {
   case stopReports
@@ -2252,7 +2274,7 @@ enum WorkReportingMenuAction {
 
   var prefix: String {
     switch self {
-    case .stopReports: return "Stop reports to"
+    case .stopReports: return "Release from"
     case .reportBack: return "Report back to"
     }
   }
@@ -2918,6 +2940,10 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var statusOpenPendingInputItemIds: [String]? = nil
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet = false
+  /// True on events emitted during a Lead's quiet background wake.
+  var leadInternal = false
+  /// True on explicit user-facing updates emitted by a Lead.
+  var leadUserUpdate = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil

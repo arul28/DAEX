@@ -15,10 +15,11 @@ import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
-import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
+import { nextScheduledWakeDeadlineMs, nextTurnStallDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -51,7 +52,6 @@ import {
   invalidateSessionListCache,
   listSessionsCached,
   patchSessionListCacheRow,
-  patchSessionListCacheWorkGroups,
   removeSessionListCacheRow,
   setSessionWorkGroups,
   withSessionWorkGroups,
@@ -132,6 +132,7 @@ import {
   applyHeldWorkGroup,
   createWorkGroupWriter,
   holdWorkGroups,
+  keepWorkGroups,
   machineOutsideTab,
   workGroupWriteOrigin,
   type HeldWorkGroup,
@@ -141,6 +142,8 @@ import {
 } from "../../state/workGroupWrites";
 import { assignSessionWorkGroup } from "./WorkGroupUi";
 import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
+import { machineOnline } from "../../state/cloudSavedChatsSync";
+import { isSavedTerminalSession, savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
@@ -150,13 +153,19 @@ import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
 import {
   chatLaunchAwaitingHostRowOn,
   chatLaunchBindingKey,
+  claimChatLaunchWorkGroupFlush,
+  getChatLaunchEntry,
+  getChatLaunchPendingWorkGroup,
   noteChatLaunchSourceRead,
   retireChatLaunchBridges,
+  setChatLaunchPendingWorkGroup,
+  settleChatLaunchWorkGroupFlush,
   useChatLaunchRowSources,
 } from "../../state/chatLaunchStore";
 import {
   mergeChatLaunchRows,
   selectKnownLaunchSessionIds,
+  selectProjectChatLaunches,
   selectRosterChatLaunches,
 } from "../chat/launch/chatLaunchSynthetic";
 import { matchesChatLaunchProjectScope, subscribeChatLaunchClosed } from "../chat/launch/chatLaunchDraftRestore";
@@ -374,7 +383,7 @@ export type WorkBoardBuckets = Record<WorkBoardColumn, TerminalSessionSummary[]>
 import type { WorkBoardWaitingReason } from "../../../shared/types/chat";
 import { lanePrWaitingReason } from "../../../shared/sessionCanonicalState";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { accountReadStamp } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { isReadStillOwned, useAccountOwnedReadEpoch, useOnAccountOwnedDrop } from "../../state/accountOwnedCaches";
 import { useRemoteTargetPhase } from "../../state/projectMachines";
 import { noChatMachineError } from "../chat/chatMachinePin";
@@ -1041,7 +1050,7 @@ function refreshForeignWorkGroups(
   chats: ReadonlyArray<WorkGroupChat>,
   ownerBindings: ReadonlyArray<OpenProjectBinding | null> = [],
 ): void {
-  const machines = new Map<string, { machine: OpenProjectBinding; ids: string[] }>();
+  const machines = new BindingKeyMap<{ machine: OpenProjectBinding; ids: string[] }>();
   const idsOn = (binding: OpenProjectBinding | null): string[] | null => {
     const machine = machineOutsideTab(origin, binding);
     if (!machine) return null;
@@ -1052,6 +1061,21 @@ function refreshForeignWorkGroups(
   for (const { sessionId, binding } of chats) idsOn(binding)?.push(sessionId);
   for (const binding of ownerBindings) idsOn(binding);
   for (const { machine, ids } of machines.values()) refreshCrossMachineSessionsForBinding(machine, ids);
+}
+
+/**
+ * The sessions this tab's copy runs, as a set that changes only when an id
+ * does: the roster is replaced by every poll. A saved copy of another
+ * computer's chat is not one of them.
+ */
+function useOwnSessionIds(rows: readonly TerminalSessionSummary[]): ReadonlySet<string> {
+  const held = useRef<ReadonlySet<string>>(new Set());
+  return useMemo(() => {
+    const next = new Set(rows.filter((row) => row.cloudSavedCopy !== true).map((row) => row.id));
+    if (next.size === held.current.size && [...next].every((id) => held.current.has(id))) return held.current;
+    held.current = next;
+    return next;
+  }, [rows]);
 }
 
 export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSessionsOptions = {}) {
@@ -1097,21 +1121,27 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const launchPins = useMemo(() => {
     const pins = new Map<string, OpenProjectBinding>();
     for (const { snapshot, binding, bridgeRetired } of chatLaunchRowSources) {
-      if (!binding || !snapshot.sessionId || binding.key === activeBindingKey) continue;
+      if (!binding || !snapshot.sessionId || sameBindingKey(binding.key, activeBindingKey)) continue;
       if (bridgeRetired && !isChatLaunchPending(snapshot)) continue;
       pins.set(snapshot.sessionId, binding);
     }
     return pins.size > 0 ? pins : null;
   }, [activeBindingKey, chatLaunchRowSources]);
-  // The router reads bindings only, so it takes the raw slices and does not
-  // re-derive for a pending settle or snooze.
-  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins);
-
   // `hostSessions` is exactly what the active binding's runtime reported (plus
   // the usual optimistic PTY/chat rows); `sessions` below also lists chats whose
   // new-lane launch is still being set up, so they can be opened and grouped
   // before the host has created them.
   const [hostSessions, setHostSessions] = useState<TerminalSessionSummary[]>([]);
+  /** The project whose rows `hostSessions` holds (set where they are seeded). */
+  const hostSessionsKeyRef = useRef<string | null>(null);
+  const hostSessionIds = useOwnSessionIds(hostSessions);
+  // Right after a project switch the rows are still the last project's, and
+  // none of them is this tab's own.
+  const ownSessionIds = hostSessionsKeyRef.current === projectStateKey ? hostSessionIds : null;
+  // The router reads bindings only, so it takes the raw slices and does not
+  // re-derive for a pending settle or snooze.
+  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins, ownSessionIds);
+
   const activeChatLaunchBindingKey = chatLaunchBindingKey(projectBinding);
   const activeChatLaunchBindingKeyRef = useRef(activeChatLaunchBindingKey);
   useEffect(() => {
@@ -1302,8 +1332,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // The project the rows belong to by its state key: the binding key on a tab
   // on another machine, so two copies of one repository never share rows.
   const projectStateKeyRef = useRef<string | null>(projectStateKey);
-  /** The project whose rows `hostSessions` holds (set where they are seeded). */
-  const hostSessionsKeyRef = useRef<string | null>(null);
   const laneRecoveryRefreshKeyRef = useRef<string | null>(null);
   const isWorkRoute = active && (location.pathname === "/work" || location.pathname.startsWith("/work/"));
   // Read by a request that answers later (`hiddenChatRedirect`).
@@ -2009,7 +2037,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         const expiresAtMs = Date.now() + PENDING_PIN_TTL_MS;
         const foreignByPinKey = new Map<string, { pin: OpenProjectBinding; ids: Set<string> }>();
         for (const { session, pin } of rows) {
-          if (!pin || pin.key === tabPinKey) {
+          if (!pin || sameBindingKey(pin.key, tabPinKey)) {
             // This tab's machine: held over the host roster's reads below.
             pendingPinsRef.current.set(session.id, { pinned: value, expiresAtMs });
             const hydratedRow = hydratedLocalSessionsRef.current.get(session.id);
@@ -2092,19 +2120,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   appStoreRef.current = appStore;
   const [workGroupWriter] = useState(() => createWorkGroupWriter({
     tab: () => workGroupWriteOrigin(appStoreRef.current.getState()),
-    keepTabRows: (changes, { projectStateKey: key, binding }) => {
-      patchSessionListCacheWorkGroups(binding, key, changes);
-      // The root store keeps the list of a tab that was dropped from memory.
-      for (const store of new Set([appStoreRef.current, rootAppStoreApi])) {
-        store.setState((prev) => {
-          const rows = key ? prev.sessionsCacheByProject[key] : undefined;
-          const next = rows && withSessionWorkGroups(rows, changes);
-          return !key || !next || next === rows
-            ? prev
-            : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
-        });
-      }
-    },
+    keepTabRows: (changes, owner) => keepWorkGroups(appStoreRef.current, changes, owner),
     showTabRows: (changes, state) => {
       holdWorkGroups(pendingWorkGroupsRef.current, changes, state, Date.now());
       setSessionWorkGroups(hydratedLocalSessionsRef.current, changes);
@@ -2146,15 +2162,48 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     [],
   );
 
+  /** A launch whose real chat row is not listed in the roster yet (still booting or awaiting first listing). */
+  const unlistedLaunchForSession = useCallback(
+    (sessionId: string) => {
+      if (listedChatSessionIds.has(sessionId)) return null;
+      const entry = getChatLaunchEntry(sessionId);
+      return entry && entry.snapshot.phase !== "cancelled" ? entry : null;
+    },
+    [listedChatSessionIds],
+  );
+
+  const writeWorkGroupAssignments = useCallback(
+    async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<boolean> => {
+      if (members.length === 0) return false;
+      const origin = workGroupWriteOrigin(appStore.getState());
+      const targets = workGroupTargets(origin, members, () => nextGroup);
+      let landedAny = false;
+      await workGroupWriter.write(origin, targets, async ({ landed }) => {
+        await setWorkGroupOnEach(origin, targets, nextGroup, landed);
+        landedAny = landed.size > 0;
+      });
+      refreshForeignWorkGroups(origin, targets);
+      return landedAny;
+    },
+    [appStore, workGroupTargets, workGroupWriter],
+  );
+
   const assignWorkGroupSessions = useCallback(
     async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<void> => {
       if (members.length === 0) return;
-      const origin = workGroupWriteOrigin(appStore.getState());
-      const targets = workGroupTargets(origin, members, () => nextGroup);
-      await workGroupWriter.write(origin, targets, ({ landed }) => setWorkGroupOnEach(origin, targets, nextGroup, landed));
-      refreshForeignWorkGroups(origin, targets);
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, nextGroup);
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0) return;
+      await writeWorkGroupAssignments(persistedMembers, nextGroup);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [unlistedLaunchForSession, writeWorkGroupAssignments],
   );
 
   const dissolveWorkGroupSessions = useCallback(
@@ -2166,7 +2215,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const groupIds = Array.from(new Set(args.groupIds.filter((id) => id.trim().length > 0)));
       if (groupIds.length === 0) return;
       const origin = workGroupWriteOrigin(appStore.getState());
-      const targets = workGroupTargets(origin, args.members, () => null);
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of args.members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, null);
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
+      const targets = workGroupTargets(origin, persistedMembers, () => null);
       const api = window.ade?.sessions?.dissolveWorkGroup;
       await workGroupWriter.write(origin, targets, ({ confirmed, landed }) => changeWorkGroupsOnMachines({
         origin,
@@ -2188,7 +2247,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }));
       refreshForeignWorkGroups(origin, targets, args.ownerBindings);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [appStore, unlistedLaunchForSession, workGroupTargets, workGroupWriter],
   );
 
   const updateWorkGroupSessions = useCallback(
@@ -2204,9 +2263,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const origin = workGroupWriteOrigin(appStore.getState());
       const { updated } = args;
       const patch = { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null };
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of args.members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          const current = member.currentGroup === undefined
+            ? (getChatLaunchPendingWorkGroup(pendingLaunch.launchId)?.workGroup ?? pendingLaunch.snapshot.workGroup ?? null)
+            : member.currentGroup;
+          const nextId = args.selfHealSplitIds ? updated.id : (current?.id ?? updated.id);
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, { id: nextId, ...patch });
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
       // Each chat keeps showing the id it has: an ungroup made before this lands
       // names the ids on screen.
-      const targets = workGroupTargets(origin, args.members, (current) => ({ id: current?.id ?? updated.id, ...patch }));
+      const targets = workGroupTargets(origin, persistedMembers, (current) => ({ id: current?.id ?? updated.id, ...patch }));
       const api = window.ade?.sessions?.updateWorkGroup;
       await workGroupWriter.write(origin, targets, async ({ confirmed, landed, signal }) => {
         await changeWorkGroupsOnMachines({
@@ -2234,8 +2307,51 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       });
       refreshForeignWorkGroups(origin, targets, args.ownerBindings);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [appStore, unlistedLaunchForSession, workGroupTargets, workGroupWriter],
   );
+
+  // Flush any Workstream Group edit queued while a launch was booting as soon
+  // as its real chat row appears in the local roster, a cross-machine slice, or
+  // an off-page lookup. Every open project tab runs this, so each sends only its
+  // own project's launches, and one tab at a time sends an edit.
+  useEffect(() => {
+    for (const source of selectProjectChatLaunches(chatLaunchRowSources, activeChatLaunchBindingKey, crossMachineBindingKeys)) {
+      const { launchId, sessionId } = source.snapshot;
+      if (!source.pendingWorkGroup || !sessionId) continue;
+      let realRow = hostSessions.find((row) => row.id === sessionId) ?? null;
+      let targetBinding: OpenProjectBinding | null = null;
+      if (!realRow) {
+        for (const machine of retainedCrossMachineSlices) {
+          const laneIds = new Set(machine.lanes.map((lane) => lane.id));
+          const found = machine.sessions.find((row) => row.id === sessionId && laneIds.has(row.laneId)) ?? null;
+          if (found) {
+            realRow = found;
+            targetBinding = machine.binding ?? source.binding;
+            break;
+          }
+        }
+      }
+      if (!realRow && source.hostRow) {
+        realRow = source.hostRow;
+        targetBinding = source.binding;
+      }
+      if (!realRow) continue;
+      const currentGroup = realRow.workGroup ?? null;
+      const flush = claimChatLaunchWorkGroupFlush(launchId, currentGroup);
+      if (!flush) continue;
+      void writeWorkGroupAssignments([{ sessionId, binding: targetBinding, currentGroup }], flush.workGroup).then(
+        (landed) => settleChatLaunchWorkGroupFlush(flush, landed),
+        () => settleChatLaunchWorkGroupFlush(flush, false),
+      );
+    }
+  }, [
+    activeChatLaunchBindingKey,
+    chatLaunchRowSources,
+    crossMachineBindingKeys,
+    hostSessions,
+    retainedCrossMachineSlices,
+    writeWorkGroupAssignments,
+  ]);
   const togglePinnedSession = useCallback(
     (sessionId: string) => {
       const session = sessionsById.get(sessionId);
@@ -2901,7 +3017,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null });
     const targetPin = resolvedHintPin ?? activePin;
     if (!targetPin) return Promise.resolve(null);
-    const isForeignTarget = targetPin.key !== activePin?.key;
+    const isForeignTarget = !sameBindingKey(targetPin.key, activePin?.key);
     // When no explicit binding or lane hint resolved the owner, fall back to
     // probing online foreign machines if the active checkout returns null.
     const shouldProbeForeignFallback = !resolvedHintPin;
@@ -2935,7 +3051,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         }
         const foreignBindings = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
           .filter((slice): slice is typeof slice & { binding: OpenProjectBinding } =>
-            slice.online === true && slice.binding != null && slice.binding.key !== targetPin.key,
+            slice.online === true && slice.binding != null && !sameBindingKey(slice.binding.key, targetPin.key),
           )
           .map((slice) => slice.binding);
         const candidates: Array<{ pin: OpenProjectBinding; foreign: boolean }> = [
@@ -3083,6 +3199,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -3097,6 +3214,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
   }, [appStore, projectStateKey]);
+
+  // After the reset above, which drops the last project's holds.
+  useEffect(() => workGroupWriter.attach(), [workGroupWriter, projectStateKey]);
 
   useLayoutEffect(() => {
     if (pendingProjectSwitchRef.current !== projectStateKey) return;
@@ -3159,6 +3279,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -3843,25 +3964,31 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     ],
   );
 
-  // Exactly one timer, armed only while something is snoozed or parked on a
-  // scheduled wake, firing at the soonest deadline (clamped so a 100-year
-  // "until I'm asked" snooze can't overflow setTimeout). A wake's deadline is
-  // when it turns overdue, which moves its card out of Waiting. No polling and
-  // no document-level listener.
+  // Exactly one timer, armed only while something is snoozed, parked on a
+  // scheduled wake, or mid-turn with a turn-stall deadline, firing at the
+  // soonest deadline (clamped so a 100-year "until I'm asked" snooze can't
+  // overflow setTimeout). A wake's deadline is when it turns overdue and a
+  // subagent's turn-stall deadline is when it stops keeping a resting parent
+  // in Waiting; both move the affected card out of Waiting. No polling and no
+  // document-level listener.
   //
   // Reads the complete Work roster, NOT a filtered view, on purpose: a snoozed
-  // row hidden by search, lane, status chips, or a foreign-machine slice must
-  // still schedule its own wake so its filing bucket is fresh when visible.
+  // row or stalled subagent hidden by search, lane, status chips, or a
+  // foreign-machine slice must still schedule its own wake so its filing
+  // bucket and Board Waiting column stay fresh when visible.
   useEffect(() => {
     if (!isWorkRoute) return undefined;
-    const deadlines = [nextSnoozeDeadlineMs(allKnownSessions), nextScheduledWakeDeadlineMs(allKnownSessions)]
-      .filter((value): value is number => value != null);
+    const deadlines = [
+      nextSnoozeDeadlineMs(allKnownSessions, filingNowMs),
+      nextScheduledWakeDeadlineMs(allKnownSessions, filingNowMs),
+      nextTurnStallDeadlineMs(allKnownSessions, filingNowMs),
+    ].filter((value): value is number => value != null);
     if (deadlines.length === 0) return undefined;
     const deadlineMs = Math.min(...deadlines);
-    const delay = Math.min(Math.max(deadlineMs - Date.now(), 250), SNOOZE_TICK_MAX_DELAY_MS);
+    const delay = Math.min(Math.max(deadlineMs - Date.now() + 50, 250), SNOOZE_TICK_MAX_DELAY_MS);
     const timer = window.setTimeout(() => setSnoozeEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [allKnownSessions, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, filingNowMs, isWorkRoute, snoozeEpoch]);
 
   const sessionsGroupedByLane = useMemo(() => {
     if (sessionListOrganization !== "by-lane") return null;
@@ -3900,10 +4027,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const timer = window.setTimeout(() => setUnseenOpenRowGraceOver(true), UNSEEN_OPEN_ROW_GRACE_MS);
     return () => window.clearTimeout(timer);
   }, [projectStateKey]);
+  const wakeCarryPendingRef = useRef(false);
   const canPruneSessionIndex = useCallback(
-    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current,
+    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current && !wakeCarryPendingRef.current,
     [],
   );
+
+  const boundRestingRowsRef = useRef<{
+    projectStateKey: string;
+    targetId: string;
+    accountStamp: ReturnType<typeof accountReadStamp>;
+    rows: Map<string, TerminalSessionSummary>;
+  } | null>(null);
+  const boundRemoteTargetId = projectBinding?.kind === "remote" ? projectBinding.targetId : null;
 
   useEffect(() => {
     if (!projectStateKey) return;
@@ -3911,12 +4047,133 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // this project. On remount or warm cache hydration, `sessions` can briefly
     // reflect the previous project — pruning then drops the destination tabs.
     if (pendingProjectSwitchRef.current != null) return;
+    // When the active remote cloud tab wakes up, `crossMachineLanes.ts` drops
+    // its resting saved-copy slice so live RPCs take over immediately. Carry any
+    // open/active/grid saved chat from that dropped slice into local hydrated rows
+    // (and remap open/grid saved terminal tabs to their live session ID) and
+    // revalidate against the woken computer so older settled rows outside
+    // page 1 are never closed on wake.
+    wakeCarryPendingRef.current = false;
+    const wakeProtectedIds = new Set<string>();
+    const wakeSwaps = new Map<string, string>();
+    const boundRestingSlice = boundRemoteTargetId
+      ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
+      : null;
+    if (boundRemoteTargetId && boundRestingSlice && boundRestingSlice.computerGone !== true) {
+      boundRestingRowsRef.current = {
+        projectStateKey,
+        targetId: boundRemoteTargetId,
+        accountStamp: accountReadStamp(),
+        rows: new Map(boundRestingSlice.sessions.map((row) => [row.id, row])),
+      };
+    } else if (
+      boundRemoteTargetId
+      && !boundRestingSlice
+      && boundRestingRowsRef.current?.projectStateKey === projectStateKey
+      && boundRestingRowsRef.current.targetId === boundRemoteTargetId
+      && isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      && machineOnline(boundRemoteTargetId)
+    ) {
+      const droppedRows = boundRestingRowsRef.current.rows;
+      boundRestingRowsRef.current = null;
+      const openState = appStore.getState().workViewByProject[projectStateKey];
+      if (openState && droppedRows.size > 0) {
+        // Add selected/active tabs last so LRU eviction keeps them protected.
+        const seenCandidateIds = new Set<string>();
+        const orderedOpenIds: string[] = [];
+        const addCandidate = (id: string | null | undefined) => {
+          if (!id || seenCandidateIds.has(id)) return;
+          seenCandidateIds.add(id);
+          orderedOpenIds.push(id);
+        };
+        for (const id of openState.openItemIds) {
+          if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+        }
+        for (const set of openState.gridSets ?? []) {
+          for (const id of set.sessionIds) {
+            if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+          }
+        }
+        if (openState.selectedItemId && openState.selectedItemId !== openState.activeItemId) {
+          addCandidate(openState.selectedItemId);
+        }
+        addCandidate(openState.activeItemId);
+        const carriedRows: TerminalSessionSummary[] = [];
+        for (const id of orderedOpenIds) {
+          if (sessionsById.has(id)) continue;
+          const dropped = droppedRows.get(id);
+          if (!dropped || dropped.archivedAt) continue;
+          const savedTerminal = isSavedTerminalSession(dropped) ? savedTerminalAddress(id) : null;
+          const targetId = savedTerminal?.sessionId ?? id;
+          if (savedTerminal) wakeSwaps.set(id, targetId);
+          wakeProtectedIds.add(targetId);
+          if (sessionsById.has(targetId)) continue;
+          const { cloudSavedCopy: _saved, ...carriedBase } = dropped;
+          const carried = targetId === id ? carriedBase : { ...carriedBase, id: targetId };
+          touchLruMapEntry(hydratedLocalSessionsRef.current, targetId, carried, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+          pendingHydratedRevalidationIdsRef.current.add(targetId);
+          carriedRows.push(carried);
+        }
+        if (carriedRows.length > 0) {
+          // Hold downstream grid pruning in this same commit until the carried
+          // rows land in `sessionsById` on the next render (which re-runs this
+          // effect and clears the hold).
+          wakeCarryPendingRef.current = true;
+          setHostSessions((prev) => carriedRows.reduce((acc, row) => upsertSessionByStartedAt(acc, row), prev));
+          scheduleBackgroundRefresh(20);
+        }
+      }
+    } else if (
+      !boundRemoteTargetId
+      || boundRestingSlice?.computerGone === true
+      || boundRestingRowsRef.current?.projectStateKey !== projectStateKey
+      || boundRestingRowsRef.current.targetId !== boundRemoteTargetId
+      || !isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      || !boundRestingSlice
+    ) {
+      boundRestingRowsRef.current = null;
+    }
     // Record every session already observed for this project before gating on
     // the local authoritative fetch, so a foreign session that arrived first
     // and later leaves is not misclassified as an unseen row in its grace window.
     const seen = seenSessionIdsRef.current;
     for (const sessionId of sessionsById.keys()) seen.add(sessionId);
-    if (!hasAuthoritativeSessionsRef.current) return;
+    const remapGridSets = (gridSets: typeof projectViewState.gridSets) => {
+      if (!gridSets?.length || wakeSwaps.size === 0) return gridSets;
+      let changed = false;
+      const next = gridSets.map((set) => {
+        if (!set.sessionIds.some((id) => wakeSwaps.has(id))) return set;
+        changed = true;
+        return { ...set, sessionIds: Array.from(new Set(set.sessionIds.map((id) => wakeSwaps.get(id) ?? id))) };
+      });
+      return changed ? next : gridSets;
+    };
+    if (!hasAuthoritativeSessionsRef.current) {
+      if (wakeSwaps.size > 0) {
+        setProjectViewState((prev) => {
+          const nextOpen = Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)));
+          const nextActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+          const nextSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+          const nextGridSets = remapGridSets(prev.gridSets);
+          if (
+            arraysEqual(prev.openItemIds, nextOpen)
+            && prev.activeItemId === nextActive
+            && prev.selectedItemId === nextSelected
+            && nextGridSets === prev.gridSets
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            openItemIds: nextOpen,
+            activeItemId: nextActive,
+            selectedItemId: nextSelected,
+            ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
+          };
+        });
+      }
+      return;
+    }
     // Open Work tabs are the cross-machine union, not just the active
     // project's refresh result. A foreign chat can stay open while the local
     // session list refreshes, so prune against the same combined index used to
@@ -3926,6 +4183,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // with a stale sessionsById in between. Dropping those ids makes the new
     // terminal exist in the roster but never appear as a tab.
     const validIds = new Set(sessionsById.keys());
+    for (const sessionId of wakeProtectedIds) {
+      validIds.add(sessionId);
+    }
     for (const sessionId of pendingOptimisticSessionsRef.current.keys()) {
       validIds.add(sessionId);
     }
@@ -3942,29 +4202,36 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
 
     setProjectViewState((prev) => {
+      const mappedOpen = wakeSwaps.size > 0
+        ? Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)))
+        : prev.openItemIds;
+      const mappedActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+      const mappedSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+      const nextGridSets = remapGridSets(prev.gridSets);
       if (!unseenOpenRowGraceOver) {
-        for (const id of prev.openItemIds) if (!seen.has(id)) validIds.add(id);
-        if (prev.selectedItemId && !seen.has(prev.selectedItemId)) validIds.add(prev.selectedItemId);
+        for (const id of mappedOpen) if (!seen.has(id)) validIds.add(id);
+        if (mappedSelected && !seen.has(mappedSelected)) validIds.add(mappedSelected);
       }
-      const nextOpen = prev.openItemIds.filter((id) => validIds.has(id));
-      const userIsViewingDraft = prev.activeItemId == null && prev.selectedItemId == null;
+      const nextOpen = mappedOpen.filter((id) => validIds.has(id));
+      const userIsViewingDraft = mappedActive == null && mappedSelected == null;
       const nextActive =
         userIsViewingDraft
           ? null
-          : prev.activeItemId && validIds.has(prev.activeItemId) && nextOpen.includes(prev.activeItemId)
-            ? prev.activeItemId
+          : mappedActive && validIds.has(mappedActive) && nextOpen.includes(mappedActive)
+            ? mappedActive
             : nextOpen[0] ?? null;
       const nextSelected =
         userIsViewingDraft
           ? null
-          : prev.selectedItemId && validIds.has(prev.selectedItemId)
-            ? prev.selectedItemId
+          : mappedSelected && validIds.has(mappedSelected)
+            ? mappedSelected
             : nextActive;
 
       if (
         arraysEqual(prev.openItemIds, nextOpen) &&
         prev.activeItemId === nextActive &&
-        prev.selectedItemId === nextSelected
+        prev.selectedItemId === nextSelected &&
+        nextGridSets === prev.gridSets
       ) {
         return prev;
       }
@@ -3974,9 +4241,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         openItemIds: nextOpen,
         activeItemId: nextActive,
         selectedItemId: nextSelected,
+        ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
-  }, [hydratingSessionIds, knownLaunchSessionIds, projectStateKey, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;
@@ -4207,7 +4475,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       // active roster's ids as claimed, so the same row is suppressed from the
       // foreign lane group where it does belong.
       const runtimePin = args.pin ?? null;
-      const belongsToActiveBinding = !runtimePin || runtimePin.key === activeBindingKey;
+      const belongsToActiveBinding = !runtimePin || sameBindingKey(runtimePin.key, activeBindingKey);
       if (belongsToActiveBinding) {
         pendingOptimisticSessionsRef.current.set(result.sessionId, {
           session: optimisticSession,
@@ -4280,7 +4548,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         runtimePin,
       );
       if (!canMutatePinnedProjectUi(runtimePin)) return;
-      const belongsToActiveBinding = !runtimePin || runtimePin.key === activeBindingKey;
+      const belongsToActiveBinding = !runtimePin || sameBindingKey(runtimePin.key, activeBindingKey);
       invalidateSessionListCache();
       if (result.kind === "cli") {
         const startedAt = new Date().toISOString();

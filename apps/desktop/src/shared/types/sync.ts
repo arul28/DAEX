@@ -1,6 +1,7 @@
 import type { SessionToolUse } from "../sessionToolUse";
 import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
+import type { SessionLeadConfig } from "../lead";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
@@ -1392,6 +1393,8 @@ export type SyncMobileProjectSummary = {
   iconDataUrl?: string | null;
   laneCount: number;
   isAvailable: boolean;
+  /** False only for a folder that was deleted: one on a drive that is not plugged in may come back. Additive. */
+  exists?: boolean;
   isCached: boolean;
   isOpen: boolean;
   /**
@@ -1490,6 +1493,7 @@ export type SyncRosterChat = {
   settledAt?: string | null;
   statusNote?: string | null;
   workGroup?: SessionWorkGroup | null;
+  lead?: SessionLeadConfig | null;
   activityStatus?: SessionActivityReport | null;
   attentionRequestedAt?: string | null;
   attentionMessage?: string | null;
@@ -2955,6 +2959,8 @@ export type SyncMacDesktopStreamSubscribeResult = {
   liveDrag?: boolean;
   /** Actual mode of a display that accepts in-place changes from its controller. */
   displayMode?: "virtual" | "shared";
+  /** True when the requested display mode was already active and no new stream config will follow. */
+  displayUnchanged?: boolean;
   canSetCursor?: boolean;
   systemAudioEnabled?: boolean;
   ok: true;
@@ -3566,6 +3572,8 @@ export type SyncRemoteCommandAction =
   | "session.wakeSessions"
   | "session.setSettleOverride"
   | "session.setWorkGroup"
+  | "work.setLead"
+  | "work.generateLeadAvatar"
   | "session.updateWorkGroup"
   | "session.dissolveWorkGroup"
   | "session.listWorkGroups"

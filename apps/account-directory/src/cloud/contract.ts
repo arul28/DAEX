@@ -183,10 +183,13 @@ import type { CloudPlanId } from "./billingPaths";
  * `POST /cloud/instances/:id/resize` takes `{ origin: "auto" }` from the
  * computer's own disk grower, so analytics can tell it from a person's grow.
  * With `{ origin: "auto", launchId }` it is a server launch's setup moving its
- * own computer from Small to Medium (`CLOUD_AUTO_SIZE`): only for a launch
- * whose size was ADE's default, on the launch's own computer, once. 409
+ * own computer up one step of `CLOUD_AUTO_SIZE_STEPS` (Small to Medium, Medium
+ * to a standard 16 GB one): only for a launch whose size was ADE's default, on
+ * the launch's own computer, before its agent started, each step once. 409
  * `size_kept` says why not (`CloudAutoSizeRefusal` in `error.reason`); on
- * success the repository's setup is remembered as needing Medium.
+ * success the repository's setup is remembered as needing that size.
+ * 409 `computer_busy` refuses every resize, a disk grow too, and every update
+ * while the computer moves to another one or is part of a server job.
  * The checkout and portal URLs open in the person's browser and come back to
  * a plain page; read `GET /cloud/account` again to see what changed.
  * `POST /cloud/billing/checkout`, `/portal` and `/free-unlock` take an
@@ -240,6 +243,8 @@ export const CLOUD_PATHS = {
   firstAgentRun: "/cloud/first-agent-run",
   /** The server launcher (`launches.ts`): a lane on a new computer for a caller with no computer. */
   launches: "/cloud/launches",
+  /** `POST CloudRunnerChatMoveRequest`: what a chat borrowed follows it to its new chat id (`runnerComputers.ts`). Rows only; wakes nothing. */
+  runnerChat: "/cloud/runner-chat",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
   moves: "/cloud/moves",
   frees: "/cloud/frees",
@@ -400,6 +405,9 @@ export const CLOUD_PATHS = {
  * Without it the list has no free rows, as for an app released before them.
  */
 export const CLOUD_MODELS_FREE_QUERY = "freeModels";
+
+/** `DELETE /cloud/chats/:m/:chat` and `…/lanes/:lane` with `=1`: the chats end here, so the computers they borrowed go too. A move leaves it out. */
+export const CLOUD_CHATS_ENDED_QUERY = "ended";
 
 /**
  * The query field an app or a computer names the DAEX Free Models it knows in
@@ -670,6 +678,12 @@ export type CloudInstance = {
   runnerChatId?: string | null;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
+  /**
+   * On a list row of a borrowed computer: the cloud computers `runnerChatId` itself lives on, empty for a chat on the
+   * person's own machine. It goes with a delete of all of them, and that chat's ads pay for its own computer, not for
+   * this one. Absent from an older server, or when it couldn't be read.
+   */
+  runnerChatInstanceIds?: string[];
 };
 
 /* ---- The DAEX Cloud Mac ---- */
@@ -888,6 +902,8 @@ export type CloudDiskUsageReport = {
   ignored?: CloudIgnoredFiles | null;
 };
 export const CLOUD_DISK_USAGE_MAX_ITEMS = 12;
+/** Parts a computer names in its report that a move to the other kind doesn't copy; the server knows them by these names (`moveFit.ts`). */
+export const CLOUD_DISK_USAGE_NOT_MOVED = { agentPrograms: "Agent programs", browsers: "Playwright browsers" } as const;
 
 /**
  * The computer's brain on its own work (`POST .../activity`), sent when it
@@ -1067,6 +1083,8 @@ export type CloudIdleCleanupEntry = {
   usualDays?: number;
   /** A timer (a scheduled message, an automation, a routine) woke it or will, and on the account's plan that isn't use: the notice says so. */
   timersDontCount?: boolean;
+  /** A scout's own computer: it holds no lane, and its memory, skills and routines stay in the account. */
+  scout?: { name: string | null };
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -3915,9 +3933,9 @@ export type CloudLaunchAttachment = {
 /**
  * How a launch's size was chosen:
  * - `default`: nobody picked one (the person's saved size for new lanes, else
- *   Small). A Small may move to Medium when its setup needs more memory
- *   (`CLOUD_AUTO_SIZE`), and starts at Medium for a repository whose setup
- *   already needed it.
+ *   Small). A Small may move to Medium when its setup needs more memory, and
+ *   a Medium to a standard 16 GB computer (`CLOUD_AUTO_SIZE_STEPS`); a
+ *   repository whose setup already needed one of them starts there.
  * - `picked`: the person (or the agent) chose it. It stays.
  * Left out (an older ADE): `picked`. An older ADE may send `capped` (it had
  * agent limits); the server reads that as `picked`.
@@ -3925,13 +3943,56 @@ export type CloudLaunchAttachment = {
 export type CloudLaunchSizeChoice = "default" | "picked";
 
 /**
- * The one step a default-size launch takes on its own: Small (4 GB, uses no
- * hours) to Medium (8 GB, one hour an hour), never further. Medium uses
- * hours, so a launch with none left stays at Small. The server's sizes (`plans.ts`) hold the
+ * The first step a default-size launch takes on its own: Small (4 GB, uses no
+ * hours) to Medium (8 GB, one hour an hour). Medium uses hours, so a launch
+ * with none left stays at Small. The server's sizes (`plans.ts`) hold the
  * same numbers.
  */
 export const CLOUD_AUTO_SIZE = { from: "small", to: "medium", fromMemoryGb: 4, toLabel: "Medium" } as const;
-/** A repository remembered as needing Medium is started there for this long after its setup last needed it; then Small is tried again. */
+
+/** A Linux computer's kind (`default` a standard computer, `vm` a full one), CPU and memory. */
+export type CloudComputerShape = { type: string; cpu: number; memoryGb: number };
+
+/**
+ * Whether a computer of shape `has` does what one of shape `wants` would: as
+ * full (Docker, Android), with as much CPU and memory. The four tiers are in
+ * order by it; a size with no tier has no place among them, so nothing ranks
+ * by tier alone.
+ */
+export const cloudShapeHolds = (has: CloudComputerShape, wants: CloudComputerShape): boolean =>
+  (has.type === "vm" || wants.type !== "vm") && has.cpu >= wants.cpu && has.memoryGb >= wants.memoryGb;
+/** Whether only the kind is missing: a standard computer with the CPU and memory of the full one wanted. No resize changes a kind. */
+export const cloudShapeLacksKind = (has: CloudComputerShape, wants: CloudComputerShape): boolean =>
+  !cloudShapeHolds(has, wants) && cloudShapeHolds({ ...has, type: "vm" }, wants);
+
+/** One step of `CLOUD_AUTO_SIZE_STEPS`. */
+export type CloudAutoSizeStep = {
+  /** The tier a launch's computer is at before the step. */
+  from: CloudTierId;
+  /** The size after it, as one word: its tier, or its own id (`CloudCatalog.sizes[].id`) when it has none. */
+  to: string;
+  fromCpu: number;
+  fromMemoryGb: number;
+  toCpu: number;
+  toMemoryGb: number;
+  /** What the sentences call the size after it. */
+  toLabel: string;
+};
+
+/**
+ * Every step a default-size launch's setup may take on its own when it runs
+ * out of memory, each once: Small to Medium, then Medium to a standard
+ * computer with 16 GB, never further and never to a full computer. All are
+ * standard computers (`default`).
+ */
+export const CLOUD_AUTO_SIZE_STEPS: readonly CloudAutoSizeStep[] = [
+  { ...CLOUD_AUTO_SIZE, fromCpu: 2, toCpu: 4, toMemoryGb: 8 },
+  { from: "medium", to: "c-4x16", fromCpu: 4, fromMemoryGb: 8, toCpu: 4, toMemoryGb: 16, toLabel: "16 GB" },
+];
+
+/** The step that ends at a size (`CloudAutoSizeStep.to`), or null. */
+export const cloudAutoSizeStepTo = (size: unknown): CloudAutoSizeStep | null => CLOUD_AUTO_SIZE_STEPS.find((step) => step.to === size) ?? null;
+/** A repository remembered as needing a bigger size is started there for this long after its setup last needed it; then its asked size is tried again. */
 export const CLOUD_AUTO_SIZE_MEMORY_MS = 90 * 24 * 60 * 60_000;
 
 /** Why a launch's computer is bigger than the size it asked for. */
@@ -3942,31 +4003,57 @@ export type CloudLaunchAutoSize = {
   why: "remembered" | "setup_memory";
 };
 
-/** The words for `CloudLaunchAutoSize`, the same on the server, the computer, the CLI and the app. */
-export function cloudAutoSizeSentence(why: CloudLaunchAutoSize["why"] | "checking" | "moving"): string {
-  const { fromMemoryGb, toLabel } = CLOUD_AUTO_SIZE;
+/**
+ * `CloudLaunchAutoSize` for a size with no tier (the 16 GB step). A field of
+ * its own: `autoSize` holds tiers only, and a released phone words any
+ * `autoSize` as a move to Medium.
+ */
+export type CloudLaunchAutoSizeShape = {
+  /** The size's own id (`CloudCatalog.sizes[].id`). */
+  shapeId: string;
+  /** The tier nearest to it, for a field that holds only tiers. */
+  sizeId: CloudTierId;
+  why: CloudLaunchAutoSize["why"];
+  /** The reason in plain words, ready to show. */
+  note: string;
+};
+
+/**
+ * The words for a step, the same on the server, the computer, the CLI and the
+ * app. With no `step`: Small to Medium. Released apps compare that step's
+ * `setup_memory` sentence word for word to learn that setup moved the
+ * computer up, so its words never change; the stage's `autoSize` says it for
+ * newer ones (`ChatLaunchStage`).
+ */
+export function cloudAutoSizeSentence(why: CloudLaunchAutoSize["why"] | "checking" | "moving", step: CloudAutoSizeStep = CLOUD_AUTO_SIZE_STEPS[0]!): string {
+  const { fromMemoryGb, toLabel } = step;
+  const uses = step.to === CLOUD_AUTO_SIZE.to ? "uses credits" : "uses more credits";
   if (why === "remembered") return `${toLabel}: this repo's setup needed more than ${fromMemoryGb} GB before.`;
   if (why === "checking") return `Setup needed more than this computer's memory. DAEX is checking whether it can move it to ${toLabel}…`;
-  if (why === "moving") return `Setup needed more than ${fromMemoryGb} GB, so DAEX is moving this computer to ${toLabel}, which uses credits. It restarts for a moment, then setup runs again.`;
-  return `Setup needed more than ${fromMemoryGb} GB, so DAEX moved this computer to ${toLabel}, which uses credits.`;
+  if (why === "moving") return `Setup needed more than ${fromMemoryGb} GB, so DAEX is moving this computer to ${toLabel}, which ${uses}. It restarts for a moment, then setup runs again.`;
+  return `Setup needed more than ${fromMemoryGb} GB, so DAEX moved this computer to ${toLabel}, which ${uses}.`;
 }
 
 /**
  * Why a launch's computer stayed at its size when setup ran out of memory
  * (409 `size_kept` on the resize, `error.reason`):
  * - `picked`: the size was chosen for this launch.
- * - `moved`: it already moved up once, or isn't a Small.
+ * - `moved`: it already took this step, or no step starts at its size.
+ * - `started`: its agent already started, so this isn't its first setup.
  * - `not_launch`: the computer isn't this launch's.
  */
-export type CloudAutoSizeRefusal = "picked" | "moved" | "not_launch";
+export type CloudAutoSizeRefusal = "picked" | "moved" | "started" | "not_launch";
 
-export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal): string {
-  const { toLabel } = CLOUD_AUTO_SIZE;
+export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal, step: CloudAutoSizeStep = CLOUD_AUTO_SIZE_STEPS[0]!): string {
   switch (reason) {
     case "picked":
-      return `Small was picked for this launch, so DAEX didn't move it up. Start it again on ${toLabel}, which uses credits.`;
+      return step.to === CLOUD_AUTO_SIZE.to
+        ? `Small was picked for this launch, so DAEX didn't move it up. Start it again on ${step.toLabel}, which uses credits.`
+        : "The size was picked for this launch, so DAEX didn't move it up. Start it again on a bigger size, which uses more credits.";
     case "moved":
-      return "DAEX already moved this computer up once for this launch. Pick a bigger size, or make setup use less memory.";
+      return "DAEX already moved this computer up for this launch. Pick a bigger size, or make setup use less memory.";
+    case "started":
+      return "DAEX moves a computer up only while its launch sets up the lane, and this one's agent already started. Pick a bigger size, or make setup use less memory.";
     case "not_launch":
       return "DAEX moves a computer up only for the launch that made it.";
   }
@@ -4141,12 +4228,14 @@ export type CloudLaunchRecord = {
   state: CloudLaunchState;
   /** `machine`: a computer that only joins the account (`CloudMachineLaunchRequest`); its `request` is null and `machine` says what it is. */
   kind: CloudLaunchKind | null;
-  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. Null for a size with no tier: `shapeId` names it. */
+  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. For a size with no tier it is the nearest one, for an app that knows only tiers: `shapeId` names the size, and `autoSizeShape` says why it is bigger. Null for a Mac. */
   sizeId: CloudTierId | null;
-  /** The size by its own id, only when it has no tier. */
+  /** The size by its own id, only when it has no tier: it wins over `sizeId`. */
   shapeId?: string;
   /** Why the computer is bigger than the size asked for; absent or null when it isn't. */
   autoSize?: CloudLaunchAutoSize | null;
+  /** The same for a size with no tier (`autoSize` is null then); absent otherwise, and from an older server. */
+  autoSizeShape?: CloudLaunchAutoSizeShape;
   projectOrigin: string | null;
   laneId: string | null;
   laneName: string | null;
@@ -4344,6 +4433,18 @@ export type CloudRunnerLaunchFacts = {
   projectOrigin: string | null;
   name: string;
 };
+
+/**
+ * `POST /cloud/runner-chat`: a chat moved to another machine, or became a
+ * scout, and has a new id. The computers it borrowed, and those still being
+ * started for it, are the new chat's from now. One stays with the old chat
+ * when the new one already borrows a live computer of that system. Safe to
+ * repeat; nothing is ever deleted. Both ids are 1 to 160 letters, digits,
+ * `.`, `_`, `:` or `-`, and differ (else 400 `bad_request`).
+ */
+export type CloudRunnerChatMoveRequest = { fromChatId: string; toChatId: string };
+/** `moved`: how many borrowed computers (one still being started counts) changed chats; 0 on a repeat. */
+export type CloudRunnerChatMoveResponse = { ok: true; moved: number };
 
 /** Server-written metadata keys on borrowed runner computers (stripped from client metadata). */
 export const CLOUD_RUNNER_METADATA = {
@@ -6299,7 +6400,7 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_unavailable`: Gravity refused or failed.
  * - `free_models_locked`: the GitHub rule holds them (`CloudFreeModelsLock`); a card unlocks them.
  * - `free_models_no_cards`: used too long with no card on screen (`CloudFreeModelsThrottle` `paused`).
- * - `free_models_no_ads`: Gravity had no ad for this account's last ten turns, so the models only DAEX's own key
+ * - `free_models_no_ads`: Gravity had no ad for this account's last ten card requests, so the models only DAEX's own key
  *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
  * - `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day on the models only
  *   DAEX's own key runs, or its network holds too many such accounts. Connecting GitHub lifts it.

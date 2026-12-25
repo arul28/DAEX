@@ -18,42 +18,113 @@ struct WorkSpawnNestingIndex: Equatable {
   )
 }
 
-/// Root parents whose same-lane nested subagents still keep them busy.
-/// Mirrors desktop `parentsWithBusySubagents`; the nesting index owns lineage
-/// validation and grandchild flattening, while this predicate owns liveness.
-func workBusySubagentParentIds(
+/// Whether a child subagent still keeps its parent's work open: mid-turn (not
+/// stalled) or parked on a pending scheduled wake. Archived, snoozed, settled,
+/// stale, turn-stalled (without a pending wake), finished, or failed children
+/// do not — a stale or dead child must not lift a resting cross-lane or
+/// cross-machine parent into Waiting and bury the parent/group in Working.
+/// Mirrors desktop `subagentKeepsParentBusy`.
+private func workSubagentKeepsParentBusy(
+  _ child: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  archivedSessionIds: Set<String>,
+  now: Date
+) -> Bool {
+  let archivedAt = child.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  guard archivedAt.isEmpty,
+        !archivedSessionIds.contains(child.id),
+        !child.isFiledAsSnoozed(summary: summary, now: now)
+  else { return false }
+  let phase = workCanonicalSessionState(
+    session: child,
+    summary: summary,
+    now: now
+  ).phase
+  let effectiveNextWakeAt = workEffectiveNextWakeAt(session: child, summary: summary)
+  switch phase {
+  case .starting, .running:
+    let stalled = workTurnIsStalled(
+      currentTurnStartedAt: summary?.currentTurnStartedAt ?? child.currentTurnStartedAt,
+      lastActivityAt: summary?.lastActivityAt ?? child.lastActivityAt,
+      turnOpenWorkCount: workEffectiveTurnOpenWorkCount(session: child, summary: summary),
+      now: now
+    )
+    return !stalled || workScheduledWakeIsPending(effectiveNextWakeAt, now: now)
+  case .ready, .idle:
+    return workScheduledWakeIsPending(effectiveNextWakeAt, now: now)
+  case .stale, .needsYou, .failed, .stopped, .ended, .settled:
+    return false
+  }
+}
+
+/// The chat that owns or launched `session`, unwrapping cross-machine
+/// `remote:<deviceId>:<chatId>` ids. Mirrors desktop `sessionParentOrLauncherId`.
+func workUnwrappedLauncherSessionId(
+  _ session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?
+) -> String? {
+  let candidates = [
+    session.orchestrationParentSessionId,
+    session.resumeMetadata?.orchestrationParentSessionId,
+    summary?.orchestrationParentSessionId,
+    session.launchedBySessionId,
+    summary?.launchedBySessionId,
+  ]
+  for raw in candidates {
+    if let resolved = workParentChatRowId(raw) {
+      return resolved
+    }
+  }
+  return nil
+}
+
+/// Chats kept busy by at least one live `spawnKind == .subagent` across
+/// same-lane, cross-lane, OR cross-machine (`remote:<deviceId>:<chatId>`)
+/// boundaries, plus resting chats whose `awaitingOwnWorkAt` verdict is backed
+/// by a busy launched child. Mirrors desktop `parentsWithAnyBusySubagents`
+/// without altering same-lane visual nesting (`workIndexNestedSubagents`).
+func workParentsWithAnyBusySubagents(
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String> = [],
   now: Date
 ) -> Set<String> {
-  let nesting = workIndexNestedSubagents(
-    sessions: sessions,
-    chatSummaries: chatSummaries,
-    now: now,
-    visibleParentIds: Set(sessions.map(\.id))
-  )
+  guard !sessions.isEmpty else { return [] }
+  let byId = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   var parents: Set<String> = []
-  for (rootParentId, children) in nesting.childrenByRootParentId {
-    for child in children {
-      let archivedAt = child.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard archivedAt.isEmpty, !archivedSessionIds.contains(child.id),
-        !child.isFiledAsSnoozed(summary: chatSummaries[child.id], now: now)
-      else { continue }
-      let phase = workCanonicalSessionState(
-        session: child,
-        summary: chatSummaries[child.id],
-        now: now
-      ).phase
-      switch phase {
-      case .starting, .running, .stale:
-        parents.insert(rootParentId)
-      case .ready, .idle:
-        if workScheduledWakeIsPending(chatSummaries[child.id]?.nextWakeAt, now: now) {
-          parents.insert(rootParentId)
-        }
-      case .needsYou, .failed, .stopped, .ended, .settled:
-        continue
+  for session in sessions {
+    let summary = chatSummaries[session.id]
+    let directParentId = workSpawnKind(session, summary: summary) == .subagent
+      ? workParentChatRowId(workOrchestrationParentId(session, summary: summary))
+      : nil
+    let launcherId = workUnwrappedLauncherSessionId(session, summary: summary)
+    if (directParentId == nil || directParentId == session.id)
+      && (launcherId == nil || launcherId == session.id) {
+      continue
+    }
+    guard workSubagentKeepsParentBusy(
+      session,
+      summary: summary,
+      archivedSessionIds: archivedSessionIds,
+      now: now
+    ) else { continue }
+    if let directParentId, directParentId != session.id {
+      var cursor: String? = directParentId
+      var seen: Set<String> = [session.id]
+      while let currentId = cursor, seen.insert(currentId).inserted {
+        guard let parent = byId[currentId], isWorkChatToolType(parent.toolType) else { break }
+        parents.insert(parent.id)
+        let parentSummary = chatSummaries[parent.id]
+        cursor = workSpawnKind(parent, summary: parentSummary) == .subagent
+          ? workParentChatRowId(workOrchestrationParentId(parent, summary: parentSummary))
+          : nil
+      }
+    }
+    if let launcherId, launcherId != session.id,
+       let launcher = byId[launcherId],
+       isWorkChatToolType(launcher.toolType) {
+      if workEffectiveAwaitingOwnWork(session: launcher, summary: chatSummaries[launcherId]) {
+        parents.insert(launcher.id)
       }
     }
   }
@@ -278,13 +349,28 @@ private func workImmediateSubagentParentId(
   chatSummaries: [String: AgentChatSessionSummary]
 ) -> String? {
   guard workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent else { return nil }
-  guard let parentId = workOrchestrationParentId(session, summary: chatSummaries[session.id]),
-    parentId != session.id,
-    let parent = byId[parentId],
-    parent.laneId == session.laneId,
-    // Only a chat lists its subagents (Chat Info). A child of a tracked CLI or
-    // a shell stays a top-level row, or nothing would show it.
-    isWorkChatToolType(parent.toolType)
+  guard let rawParentId = workOrchestrationParentId(session, summary: chatSummaries[session.id]) else {
+    return nil
+  }
+  // Unwrap `remote:<deviceId>:<chatId>` so a Lead on one machine can tuck its
+  // managed lanes even when they carry a cross-machine parent reference.
+  // Mirrors `immediateSubagentParentId` in `apps/desktop/src/shared/sessionSpawnNesting.ts`.
+  let parentId: String
+  if byId[rawParentId] != nil {
+    parentId = rawParentId
+  } else if let unwrapped = workParentChatRowId(rawParentId) {
+    parentId = unwrapped
+  } else {
+    return nil
+  }
+  guard parentId != session.id,
+        let parent = byId[parentId],
+        // Ordinary Work chats file only same-lane subagents; a Lead also tucks
+        // its managed cross-lane children into Chat Info -> Managing.
+        (parent.laneId == session.laneId || parent.isLead),
+        // Only a chat lists its subagents (Chat Info). A child of a tracked CLI or
+        // a shell stays a top-level row, or nothing would show it.
+        isWorkChatToolType(parent.toolType)
   else { return nil }
   return parent.id
 }
@@ -364,6 +450,9 @@ func workIsTopLevelWorkSession(
 
 /// Nested status, highest first: failed > needs you > running > nothing.
 /// Declared lowest to highest so `Comparable` ranks them.
+/// Matches desktop `NESTED_SUBAGENT_STATUS_RANK` for ordinary Work rows and
+/// shell drawers. Leads apply their own `needsYou > running > failed`
+/// precedence using `WorkNestedSubagentMark.needsYouCount` and `runningCount`.
 enum WorkNestedStatus: Int, Comparable {
   case none
   case running
@@ -442,29 +531,43 @@ func workAttachedShellGroupsByParentId(
 
 /// Each root parent's one mark for the subagents the index files under it,
 /// folded with `settledSubagentCount` when a compact list omits settled
-/// subagents. Mirrors desktop `nestedSubagentMark`.
+/// subagents. Mirrors desktop `nestedSubagentMark`. Pass `onlyParentIds` to
+/// skip computing marks for parents the caller does not need (e.g. non-Lead
+/// rows outside `.byLane`).
 func workNestedSubagentMarks(
   from index: WorkSpawnNestingIndex,
   sessions: [TerminalSessionSummary] = [],
   chatSummaries: [String: AgentChatSessionSummary],
+  onlyParentIds: Set<String>? = nil,
+  excludingChildIds: Set<String> = [],
   now: Date
 ) -> [String: WorkNestedSubagentMark] {
+  if let onlyParentIds, onlyParentIds.isEmpty { return [:] }
   var hostSettledCountByParentId: [String: Int] = [:]
   for session in sessions {
+    if let onlyParentIds, !onlyParentIds.contains(session.id) { continue }
     if let count = session.settledSubagentCount, count > 0 {
       hostSettledCountByParentId[session.id] = count
     }
   }
   var parentIds = Set(index.childrenByRootParentId.keys)
   parentIds.formUnion(hostSettledCountByParentId.keys)
+  if let onlyParentIds {
+    parentIds.formIntersection(onlyParentIds)
+  }
   var marks: [String: WorkNestedSubagentMark] = [:]
   for parentId in parentIds {
-    let children = index.childrenByRootParentId[parentId] ?? []
+    let rawChildren = index.childrenByRootParentId[parentId] ?? []
+    let children = excludingChildIds.isEmpty
+      ? rawChildren
+      : rawChildren.filter { !excludingChildIds.contains($0.id) }
     let hostSettled = hostSettledCountByParentId[parentId] ?? 0
     if children.isEmpty && hostSettled == 0 { continue }
     var inListSettled = 0
     var worst = WorkNestedStatus.none
     var statusCount = 0
+    var runningCount = 0
+    var needsYouCount = 0
     for child in children {
       let row = workSessionRowPresentation(
         session: child,
@@ -480,6 +583,11 @@ func workNestedSubagentMarks(
       } else {
         status = .none
       }
+      if status == .running {
+        runningCount += 1
+      } else if status == .needsYou {
+        needsYouCount += 1
+      }
       if status > worst {
         worst = status
         statusCount = 1
@@ -493,10 +601,29 @@ func workNestedSubagentMarks(
     marks[parentId] = WorkNestedSubagentMark(
       count: totalCount,
       status: worst,
-      statusCount: statusCount
+      statusCount: statusCount,
+      runningCount: runningCount,
+      needsYouCount: needsYouCount
     )
   }
   return marks
+}
+
+/// The threads a Lead manages: every row that reports straight to it, on any
+/// machine. Its delete is about these; a thread's own subagents follow the thread.
+func workLeadThreads(
+  leadId: String,
+  sessions: [TerminalSessionSummary],
+  chatSummaries: [String: AgentChatSessionSummary]
+) -> [TerminalSessionSummary] {
+  var seen: Set<String> = [leadId]
+  return sessions.filter { session in
+    let summary = chatSummaries[session.id]
+    return session.archivedAt == nil
+      && workSpawnKind(session, summary: summary) == .subagent
+      && workParentChatRowId(workOrchestrationParentId(session, summary: summary)) == leadId
+      && seen.insert(session.id).inserted
+  }
 }
 
 private func workNestedChildSort(_ lhs: TerminalSessionSummary, _ rhs: TerminalSessionSummary) -> Bool {
@@ -512,13 +639,32 @@ private func workNestedChildSort(_ lhs: TerminalSessionSummary, _ rhs: TerminalS
 }
 
 /// The one mark a parent's Work row shows for its nested subagents: how many,
-/// and the worst state among them (failed > needs you > running). The children
-/// themselves are listed only in the parent's Chat Info.
+/// the worst state among them (`failed > needsYou > running` for ordinary Work
+/// rows), plus exact `runningCount` and `needsYouCount` so Lead surfaces can
+/// apply desktop's `needsYou > running > failed` precedence.
 struct WorkNestedSubagentMark: Hashable {
   let count: Int
   let status: WorkNestedStatus
   /// Children in `status`; 0 when `status` is `.none`.
   let statusCount: Int
+  /// Active running children count, even when another child is `.needsYou` or `.failed`.
+  let runningCount: Int
+  /// Children waiting on user input, even when another child is `.failed`.
+  let needsYouCount: Int
+
+  init(
+    count: Int,
+    status: WorkNestedStatus,
+    statusCount: Int,
+    runningCount: Int,
+    needsYouCount: Int
+  ) {
+    self.count = count
+    self.status = status
+    self.statusCount = statusCount
+    self.runningCount = runningCount
+    self.needsYouCount = needsYouCount
+  }
 
   /// "2 subagents, 1 needs you". Mirrors desktop `nestedSubagentMarkLabel`.
   var accessibilityLabel: String {
@@ -592,14 +738,20 @@ func workChatChildRoster(
   parentId: String,
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
+  focusedMachineKey: String?,
   now: Date
 ) -> WorkChatChildRoster {
   guard let parent = sessions.first(where: { $0.id == parentId }) else { return .empty }
   // Nesting stays scoped to the chat's own machine: cross-machine children stay
   // top-level rows in the Work list, while `childrenById` below still resolves
-  // them for Chat Info status, titles, and tap-to-open.
-  let machineKey = workParseRemoteLaneId(parent.laneId)?.machineKey
-  let machineSessions = sessions.filter { workParseRemoteLaneId($0.laneId)?.machineKey == machineKey }
+  // them for Chat Info status, titles, and tap-to-open. The open project's rows
+  // have plain lane ids and its machine's other checkouts carry that machine's
+  // key: both are the focused machine.
+  func machineKey(of session: TerminalSessionSummary) -> String? {
+    workParseRemoteLaneId(session.laneId)?.machineKey ?? focusedMachineKey
+  }
+  let parentMachineKey = machineKey(of: parent)
+  let machineSessions = sessions.filter { machineKey(of: $0) == parentMachineKey }
   let filed = workIndexNestedSubagents(
     sessions: machineSessions,
     chatSummaries: chatSummaries,
@@ -616,7 +768,7 @@ func workChatChildRoster(
   }
   for session in sessions where session.id != parentId
     && childrenById[session.id] == nil
-    && workParseRemoteLaneId(session.laneId)?.machineKey != machineKey
+    && machineKey(of: session) != parentMachineKey
   {
     let rawParent = workOrchestrationParentId(session, summary: chatSummaries[session.id])
     guard workParseForeignCallerSessionId(rawParent)?.chatSessionId == parentId else { continue }
@@ -750,6 +902,7 @@ func workChatInfoSubagentsWithChildChats(
   for child in roster.filed + roster.managed where !named.contains(child.id)
     && !(cloudSessionCopyRef(rowId: child.id).map { named.contains($0.sessionId) } ?? false)
   {
+    named.insert(child.id)
     let childSummary = summary(child.id)
     let childPhase = phase(child)
     let title = (childSummary?.title ?? child.title).trimmingCharacters(in: .whitespacesAndNewlines)

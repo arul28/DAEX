@@ -21,6 +21,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { LeadChildReportMode, SessionLeadConfig } from "../../../shared/lead";
 import { readPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import type { AgentChatHostContinuationReason, AgentChatRespondToInputArgs, AgentChatSpawnCompletion, PendingInputKind, PendingInputRequest } from "../../../shared/types/chat";
@@ -64,8 +65,19 @@ export type ExternalChatContext = {
   machineName: string | null;
   /** Its permission level when it asked for the child; null when unknown. */
   permissionLevel: PermissionLevel | null;
+  /** How this chat, a DAEX Lead on another machine, wants its children's reports; unset when it said nothing. */
+  childReportMode?: LeadChildReportMode;
   updatedAt: number;
 };
+
+export function readLeadChildReportMode(value: unknown): LeadChildReportMode | undefined {
+  return value === "on_milestone" || value === "immediate" ? value : undefined;
+}
+
+/** What a chat asks of its children's reports: its own choice as a DAEX Lead, else each one as it comes. */
+export function leadReportModeOf(row: { lead?: SessionLeadConfig | null } | null | undefined): LeadChildReportMode {
+  return row?.lead?.childReportMode ?? "immediate";
+}
 
 /**
  * How many chats the registry remembers. Entries from other machines are
@@ -154,11 +166,13 @@ export function configureExternalChatStore(filePath: string | null, options?: { 
 function readContext(value: unknown): ExternalChatContext | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
+  const childReportMode = readLeadChildReportMode(record.childReportMode);
   return {
     scope: readExternalChatScope(record.scope),
     machineKey: typeof record.machineKey === "string" ? record.machineKey : null,
     machineName: typeof record.machineName === "string" ? record.machineName : null,
     permissionLevel: readPermissionLevel(record.permissionLevel),
+    ...(childReportMode ? { childReportMode } : {}),
     updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : 0,
   };
 }
@@ -440,8 +454,11 @@ export function rememberExternalChat(
   if (!id) return;
   load();
   const previous = externalChats.get(id);
+  // Most callers only know where the chat is: what it said about reports stays.
+  const childReportMode = context.childReportMode ?? previous?.childReportMode;
   if (
     previous
+    && previous.childReportMode === childReportMode
     && sameExternalChatScope(previous.scope, context.scope)
     && previous.machineKey === context.machineKey
     && previous.machineName === context.machineName
@@ -450,7 +467,7 @@ export function rememberExternalChat(
     return;
   }
   externalChats.delete(id);
-  externalChats.set(id, { ...context, updatedAt: Date.now() });
+  externalChats.set(id, { ...context, ...(childReportMode ? { childReportMode } : {}), updatedAt: Date.now() });
   evictOldest();
   save();
 }
@@ -632,7 +649,10 @@ export type ExternalWakeDeliveryResult =
   | "parent_gone"
   /** The parent's machine will never take it: it did not start this child. */
   | "refused"
-  /** Not yet: the child's start has not been recorded on both ends. Retry. */
+  /**
+   * Not yet: the child's start has not been recorded on both ends, the parent
+   * is moving, or a DAEX Lead holds the report until its turn ends. Retry.
+   */
   | "pending"
   /** Not now (offline, busy, transport); try again later. */
   | "failed";
@@ -805,6 +825,7 @@ export function readExternalParentWake(
       ...(typeof completion.humanMessageCount === "number" ? { humanMessageCount: completion.humanMessageCount } : {}),
       ...(record.routeQuietly === true && status === "completed" && spawnKind === "subagent"
         && completion.quietProgress === true ? { quietProgress: true as const } : {}),
+      ...(completion.alertParent === true ? { alertParent: true } : {}),
       ...(completion.ctoQuiet === "orphan" ? { ctoQuiet: "orphan" as const } : {}),
       // Where the child ran, when a forwarding machine names a third one.
       ...(typeof completion.childMachineName === "string" && completion.childMachineName.trim()
@@ -832,6 +853,8 @@ export type ExternalChildPendingInputEvent =
       childSessionId: string;
       childProjectRoot: string;
       childItemId: string;
+      /** The child's turn that asks. `request.turnId` is null: the parent's turns never end this card. */
+      childTurnId?: string;
       eventKind: "command" | "tool_call" | "file_change";
       requestKind?: PendingInputKind;
       description: string;
@@ -918,6 +941,13 @@ export type ExternalParentRouter = {
    */
   deleteSubagentsElsewhere?(parentSessionIds: readonly string[]): void;
   /**
+   * These coordinator/scout parent chats were permanently deleted without
+   * cascading into project feature-lane chats: discards any uncommitted
+   * preflight links, prunes active mirrored cards for those parents, and
+   * cancels only still-provisioning DAEX Cloud launches (no `machineKey` yet).
+   */
+  cancelProvisioningForDeletedParents?(parentSessionIds: readonly string[]): void;
+  /**
    * The chat on this machine that started `foreignSessionId`, a chat on
    * another machine as it is named here (`remote:<device>:<chat>`), and a
    * lookup of the chats above that one, whichever open scope holds each. Null
@@ -926,7 +956,27 @@ export type ExternalParentRouter = {
   localLineageOfRemoteChild?(
     foreignSessionId: string,
   ): Promise<{ startedBy: string; parentSessionIdFor: (sessionId: string) => string | null } | null>;
+  /** How many subagents this chat started on other machines have not reported their end yet. */
+  countActiveRemoteChildren?(parentSessionId: string, exceptChildSessionId?: string): number;
 };
+
+/** The code of an error that says a mirrored card's own chat no longer waits for the answer. */
+const REMOTE_CARD_NOT_WAITING = "REMOTE_CARD_NOT_WAITING";
+
+export class ChildCardNotWaitingError extends Error {
+  readonly code = REMOTE_CARD_NOT_WAITING;
+
+  constructor() {
+    super("That child chat's request is no longer waiting.");
+    this.name = "ChildCardNotWaitingError";
+  }
+}
+
+/** Read by its code, or, from an older build or over a wire that keeps only the message, by its words. */
+export function isChildCardNotWaitingError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (error as { code?: unknown }).code === REMOTE_CARD_NOT_WAITING || /no longer waiting/i.test(error.message);
+}
 
 /**
  * A report for the old copy of a chat that moved to another machine, deleted

@@ -2,7 +2,7 @@
  * One model's detail on Settings → Usage: what it cost, how well it cached,
  * its daily trend, where its dollars went, and the price ADE bills it at —
  * with "Set price" and "Map to" for a model the public list gets wrong or
- * does not know. Prices and mappings are this machine's; saving re-prices its
+ * does not know. Prices and mappings are this computer's; saving re-prices its
  * history in the background.
  */
 import React from "react";
@@ -19,6 +19,7 @@ import { USAGE_NUMERIC_CLASS, USAGE_TEXT } from "../usage/usageDesign";
 import "../usage/usageSurfaces.css";
 import { cn } from "../ui/cn";
 import { Dialog } from "../ui/dialog";
+import { Banner, InlineErrorNotice } from "../ui/notice";
 
 function Kpi({ label, value }: { label: string; value: string }) {
   return (
@@ -124,6 +125,8 @@ export function UsageModelDetailDialog({
   const [mapTo, setMapTo] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [message, setMessage] = React.useState<string | null>(null);
+  const [saveError, setSaveError] = React.useState<string | null>(null);
+  const canReadDetail = typeof window.ade?.usage?.getModelDetail === "function";
   const canEditPrices = typeof window.ade?.usage?.setModelPriceOverride === "function";
 
   // Only the newest request may fill the dialog: switching models quickly
@@ -139,7 +142,7 @@ export function UsageModelDetailDialog({
       if (!result) setFailed(true);
       else {
         setMapTo(result.mapTo ?? "");
-        setEditing(result.price.unpriced);
+        setEditing(canEditPrices && result.price.unpriced);
         setDraft({
           input: result.price.unpriced ? "" : String(result.price.input),
           output: result.price.unpriced ? "" : String(result.price.output),
@@ -150,11 +153,12 @@ export function UsageModelDetailDialog({
     } catch {
       if (seq === loadSeq.current) setFailed(true);
     }
-  }, [preset, scope]);
+  }, [canEditPrices, preset, scope]);
 
   React.useEffect(() => {
     setDetail(null);
     setMessage(null);
+    setSaveError(null);
     if (model) void load(model);
   }, [load, model]);
 
@@ -164,6 +168,7 @@ export function UsageModelDetailDialog({
     if (!model || !window.ade.usage.setModelPriceOverride) return;
     setSaving(true);
     setMessage(null);
+    setSaveError(null);
     try {
       const ids = target ? [target] : detail?.modelIds ?? [];
       await window.ade.usage.setModelPriceOverride({ model: ids[0] ?? model.model, models: ids.slice(1), ...change });
@@ -171,7 +176,7 @@ export function UsageModelDetailDialog({
       setEditing(false);
       await load(model);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Couldn't save.");
+      setSaveError(error instanceof Error ? error.message : "Couldn't save.");
     } finally {
       setSaving(false);
     }
@@ -205,12 +210,28 @@ export function UsageModelDetailDialog({
       actions={[{ label: "Close", onClick: onClose, variant: "secondary" }]}
     >
       {failed ? (
-        <p className={cn(USAGE_TEXT.detail, "text-muted-fg")}>This host can&apos;t show model detail yet.</p>
+        canReadDetail && model ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "ade-usage-model-detail-error",
+              tone: "warning",
+              title: "Couldn't load this model.",
+              actions: [{ label: "Try again", onClick: () => void load(model) }],
+            }}
+          />
+        ) : (
+          <p className={cn(USAGE_TEXT.detail, "text-muted-fg")}>This computer can&apos;t show model detail yet.</p>
+        )
       ) : !detail ? (
-        <p className={cn(USAGE_TEXT.detail, "text-muted-fg")}>Loading…</p>
+        <div className="flex flex-col gap-4" role="status" aria-label="Loading model detail">
+          <div className="h-10 animate-pulse rounded-md bg-muted/20 motion-reduce:animate-none" />
+          <div className="h-16 animate-pulse rounded-md bg-muted/20 motion-reduce:animate-none" />
+          <div className="h-24 animate-pulse rounded-md bg-muted/20 motion-reduce:animate-none" />
+        </div>
       ) : (
         <div className="flex flex-col gap-5">
-          <div className="grid grid-cols-4 gap-4 border-b border-[color:var(--kit-rule)] pb-4">
+          <div className="grid grid-cols-2 gap-4 border-b sm:grid-cols-4 border-[color:var(--kit-rule)] pb-4">
             <Kpi label="Cost" value={formatSpend(detail.costUsd)} />
             <Kpi label="Tokens" value={formatTokens(detail.totalTokens)} />
             <Kpi label="Per 1M tokens" value={detail.costPerMillionUsd != null ? formatSpend(detail.costPerMillionUsd) : "—"} />
@@ -221,7 +242,7 @@ export function UsageModelDetailDialog({
 
           <div className="flex flex-col gap-2">
             <span className="kit-eyebrow">Price</span>
-            {!editing ? (
+            {!editing || !canEditPrices ? (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className={cn(USAGE_TEXT.detail, USAGE_NUMERIC_CLASS, "text-fg")}>
                   {price && !price.unpriced
@@ -321,6 +342,7 @@ export function UsageModelDetailDialog({
             </div>
           ) : null}
 
+          {saveError ? <InlineErrorNotice id="settings-usage-model-price" message={saveError} /> : null}
           {message ? <p className={cn(USAGE_TEXT.micro, "m-0 text-muted-fg")} role="status">{message}</p> : null}
         </div>
       )}

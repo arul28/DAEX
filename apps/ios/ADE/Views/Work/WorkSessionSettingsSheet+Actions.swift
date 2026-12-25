@@ -158,28 +158,30 @@ extension WorkSessionSettingsSheet {
 
     do {
       busy = true
-      _ = try await syncService.updateChatSession(
-        sessionId: sessionId,
-        title: titleChanged ? trimmedTitle : nil,
-        modelId: modelChanged ? selectedModelId : nil,
-        reasoningEffort: reasoningChanged ? reasoningPayload : nil,
-        codexFastMode: codexFastModeChanged ? effectiveCodexFastMode : nil,
-        permissionMode: permissionMode,
-        interactionMode: interactionMode,
-        claudePermissionMode: claudePermissionMode,
-        codexApprovalPolicy: codexApprovalPolicy,
-        codexSandbox: codexSandbox,
-        codexConfigSource: codexConfigSource,
-        opencodePermissionMode: opencodePermissionMode,
-        droidPermissionMode: droidPermissionMode,
-        musePermissionMode: musePermissionMode,
-        copilotPermissionMode: copilotPermissionMode,
-        copilotContextTier: copilotContextTier,
-        copilotAutoTier: copilotAutoTier,
-        devinPermissionMode: devinPermissionMode,
-        cursorModeId: cursorModeId,
-        manuallyNamed: titleChanged ? true : nil
-      )
+      if titleChanged || modelChanged || reasoningChanged || runtimeChanged || codexFastModeChanged {
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          title: titleChanged ? trimmedTitle : nil,
+          modelId: modelChanged ? selectedModelId : nil,
+          reasoningEffort: reasoningChanged ? reasoningPayload : nil,
+          codexFastMode: codexFastModeChanged ? effectiveCodexFastMode : nil,
+          permissionMode: permissionMode,
+          interactionMode: interactionMode,
+          claudePermissionMode: claudePermissionMode,
+          codexApprovalPolicy: codexApprovalPolicy,
+          codexSandbox: codexSandbox,
+          codexConfigSource: codexConfigSource,
+          opencodePermissionMode: opencodePermissionMode,
+          droidPermissionMode: droidPermissionMode,
+          musePermissionMode: musePermissionMode,
+          copilotPermissionMode: copilotPermissionMode,
+          copilotContextTier: copilotContextTier,
+          copilotAutoTier: copilotAutoTier,
+          devinPermissionMode: devinPermissionMode,
+          cursorModeId: cursorModeId,
+          manuallyNamed: titleChanged ? true : nil
+        )
+      }
       if titleChanged {
         try await syncService.updateSessionMeta(
           sessionId: sessionId,
@@ -205,6 +207,86 @@ extension WorkSessionSettingsSheet {
       errorMessage = error.localizedDescription
     }
     busy = false
+  }
+
+  /// The chat's Lead settings. Every one is saved as it is tapped, like the
+  /// Lead's own sheet, and none waits for this sheet's Save.
+  var leadCard: some View {
+    let seed = leadAvatarSeed(title: summary.title, sessionId: sessionId)
+    return ADEKitCard(title: "\(Brand.name) Lead") {
+      VStack(alignment: .leading, spacing: 12) {
+        if let lead = knownLead {
+          HStack(spacing: 12) {
+            LeadAvatarView(lead: lead, seed: seed, size: 44, animated: false)
+            Text("Runs other threads for you.")
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+            Spacer(minLength: 0)
+          }
+          Button {
+            ADEHaptics.light()
+            customizeLeadTarget = syncService.localSession(id: sessionId)
+              ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.asTerminalSessionSummary(laneName: laneName)
+          } label: {
+            leadButtonLabel("Customize Lead", systemImage: "paintpalette")
+          }
+          .buttonStyle(.bordered)
+          Button {
+            changeLead { try await syncService.setSessionLead(sessionId: sessionId, lead: nil, clearLead: true) }
+          } label: {
+            leadButtonLabel("Demote to chat", systemImage: "arrow.down.circle")
+          }
+          .buttonStyle(.bordered)
+        } else {
+          Text("A Lead runs other threads for you, keeps them together under one avatar, and tells you what matters.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+          Button {
+            changeLead { try await syncService.promoteToLead(sessionId: sessionId, title: summary.title) }
+          } label: {
+            leadButtonLabel("Promote to Lead", systemImage: "sparkles")
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(ADEColor.accent)
+        }
+        if let leadError {
+          Text(leadError)
+            .font(.caption)
+            .foregroundStyle(ADEColor.danger)
+        }
+      }
+      .disabled(leadBusy)
+    }
+    .sheet(item: $customizeLeadTarget) { lead in
+      WorkLeadCustomizeSheet(session: lead) {
+        knownLead = syncService.currentLead(sessionId: sessionId)
+        await onSaved()
+      }
+    }
+  }
+
+  private func leadButtonLabel(_ title: String, systemImage: String) -> some View {
+    Label(title, systemImage: systemImage)
+      .font(.subheadline.weight(.semibold))
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 8)
+  }
+
+  private func changeLead(_ change: @escaping @MainActor () async throws -> Void) {
+    ADEHaptics.light()
+    leadBusy = true
+    leadError = nil
+    Task { @MainActor in
+      do {
+        try await change()
+      } catch {
+        ADEHaptics.error()
+        leadError = error.localizedDescription
+      }
+      knownLead = syncService.currentLead(sessionId: sessionId)
+      leadBusy = false
+      await onSaved()
+    }
   }
 
   func runtimeCard(option: WorkRuntimeOption, isSelected: Bool) -> some View {

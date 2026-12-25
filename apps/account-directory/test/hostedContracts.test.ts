@@ -14,10 +14,13 @@ import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
 import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
-import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, pruneUnverifiedSpend, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { noteFreeNetwork } from "../src/cloud/freeNetworks";
 import type { GravityEnv } from "../src/cloud/gravity";
 import { blockAccount } from "../src/cloud/safety";
+import { alertSignupBurst, recordSignupIp } from "../src/cloud/abuseSignals";
+import { sendOwnerAlert } from "../src/cloud/blocks";
+import { deletedAccountKey } from "../src/cloud/accountDeletion";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
@@ -345,6 +348,23 @@ it("more than three Free accounts on one network in a week share the small bar, 
   await blockAccount(env, null, "free_1", "test", now + 1_200_000, undefined, { blockIp: true });
   expect(rows("select ip_prefix_hash from cloud_blocks where ip_prefix_hash is not null")).toEqual([{ ip_prefix_hash: await clientPrefixHash(env, from("203.0.113.50")) }]);
 
+  // Anyone can report a computer on this network, so a stranger's report changes nothing. One that joined from it does:
+  // its accounts still crowd each other, and no block covers an address that may be DAEX Cloud's own.
+  const online = (id: string, ip: string, asn: number) => loadAccount(env, id, now).then((account) =>
+    noteFreeNetwork(env as GravityEnv, Object.defineProperty(from(ip), "cf", { value: { asn } }), account, now));
+  const computer = (id: string, column: "net_asn" | "join_asn", asn: number) => exec(`insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli,
+    status, status_changed_at, created_at, ${column}) values (?, ?, 'default', 1, 2, 8, 1000, 'running', ?, ?, ?)`, `i_${id}`, id, now, now, asn);
+  computer("stranger", "net_asn", 7922);
+  computer("neighbour", "join_asn", 24940);
+  const blockedNetwork = async (id: string) => {
+    await blockAccount(env, null, id, "test", now, undefined, { blockIp: true });
+    return rows("select ip_prefix_hash from cloud_blocks where user_id = ?", id)[0]!.ip_prefix_hash != null;
+  };
+  for (const [name, ip, asn, covered] of [["home", "203.0.113.60", 7922, true], ["vpn", "203.0.113.61", 24940, false]] as const) {
+    for (let index = 1; index <= 4; index += 1) await online(`${name}_${index}`, ip, asn);
+    expect([name, await tight(`${name}_1`), await blockedNetwork(`${name}_2`)]).toEqual([name, true, covered]);
+  }
+
   // An account last seen before the upgrade keeps its network, unless it had a cloud computer by then: that address may be DAEX Cloud's own.
   const files = migrationFiles(join(__dirname, "../migrations"));
   const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0156"))());
@@ -370,6 +390,103 @@ it("more than three Free accounts on one network in a week share the small bar, 
   };
   expect([await held(), await held()]).toEqual([[false, false, false, false], [true, true, true, true]]);
   expect(older.rows("select user_id, ip_prefix_hash from cloud_blocks order by user_id")).toEqual([{ user_id: "cloud", ip_prefix_hash: null }, { user_id: "home", ip_prefix_hash: "net_home" }]);
+});
+
+it("deleting an account and making a new one never empties its network's week or a sign-up burst; what stays names no account and goes when its week ends", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, {
+    PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "test",
+    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+  });
+  const now = Date.now();
+  const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.50" } });
+  const use = async (id: string, at = now) => {
+    const account = await loadAccount(env, id, now);
+    await noteFreeNetwork(env as GravityEnv, request, account, at);
+    return unverifiedLimit(env, request, account, "free_model_turn", at);
+  };
+  const ids = Array.from({ length: 19 }, (_, index) => `user_made_${index}`);
+  const first = ids[0]!;
+  const alert = () => sendOwnerAlert(env, { key: `card_reused:${first}:c`, kind: "card_reused", userId: first, subject: "s", reason: "r" }, now);
+  await alert();
+  for (const id of ids) {
+    await recordSignupIp(env, id, "203.0.113.50", now);
+    expect((await use(id)).refusal).toBeNull();
+    expect(await eraseAccountData(env, id)).toBeNull();
+  }
+  // Once deleted, the account's own requests and a webhook sent again add no second row for it. A request already under
+  // way at the deletion can: the next run moves it to the same rows, at the later time.
+  const late = now + 2 * 3_600_000;
+  const deleted = await loadAccount(env, first, now);
+  const signupHash = (await recordSignupIp(env, first, "203.0.113.50", now))!;
+  await noteFreeNetwork(env as GravityEnv, request, deleted, late);
+  for (const table of ["cloud_free_ip_accounts", "cloud_signup_ips"]) expect(rows(`select * from ${table} where user_id not like 'deleted:%'`)).toEqual([]);
+  for (const at of [late, now]) {
+    await noteFreeNetwork(env as GravityEnv, request, { ...deleted, deleted_at: null }, at);
+    exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", first, at);
+    // Its token can claim a second computer too: the first claim is the one that stays.
+    exec("insert into cloud_free_plan_claims (computer_hash, user_id, claimed_at) values (?, ?, ?)", `computer_${at}`, first, at);
+    expect(await eraseAccountData(env, first)).toBeNull();
+  }
+  expect(rows("select computer_hash, user_id from cloud_free_plan_claims")).toEqual([{ computer_hash: `computer_${late}`, user_id: await deletedAccountKey(first) }]);
+  // An event the owner was told of before the deletion isn't told again.
+  await alert();
+  expect(rows("select user_id from cloud_owner_alerts")).toEqual([{ user_id: await deletedAccountKey(first) }]);
+  const kept = (await Promise.all(ids.map(async (id) => ({ user_id: await deletedAccountKey(id), at: id === first ? late : now })))).sort((a, b) => a.user_id.localeCompare(b.user_id));
+  const network = (table: string, at: string) => rows(`select user_id, ${at} as at from ${table} order by user_id`);
+  expect(network("cloud_free_ip_accounts", "seen_at")).toEqual(kept);
+  expect(network("cloud_unverified_ip_accounts", "created_at")).toEqual(kept);
+  expect(network("cloud_signup_ips", "signed_up_at")).toEqual(kept.map((row) => ({ ...row, at: now })));
+
+  // The twentieth account on that network in a day meets the limit, and the small bar of a crowded one.
+  expect((await use("user_again")).refusal?.status).toBe(429);
+  exec("update cloud_unverified_ip_accounts set ip_prefix_hash = user_id");
+  expect((await freeAccountLimits(env, "user_again", now)).tight).toBe(true);
+  // The owner still hears of the burst, and the address in that alert's key goes with the sign-ups.
+  await alertSignupBurst(env, "user_again", signupHash, now);
+  expect(rows("select * from cloud_owner_alerts where instr(alert_key, ?)", signupHash)).toHaveLength(1);
+
+  await use("user_again", now + day);
+  await pruneUnverifiedSpend(env, now + 7 * day + 1);
+  expect(rows("select * from cloud_owner_alerts where instr(alert_key, ?)", signupHash)).toEqual([]);
+  expect(network("cloud_free_ip_accounts", "seen_at")).toEqual([{ user_id: await deletedAccountKey(first), at: late }, { user_id: "user_again", at: now + day }]);
+  expect(rows("select * from cloud_signup_ips")).toEqual([]);
+  await pruneUnverifiedSpend(env, now + 9 * day);
+  expect([...rows("select * from cloud_free_ip_accounts"), ...rows("select * from cloud_unverified_ip_accounts")]).toEqual([]);
+});
+
+it("migration 0160 takes the ID of an account deleted before it out of what its deletion kept", async () => {
+  const files = migrationFiles(join(__dirname, "../migrations"));
+  const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0160"))());
+  const [first, second, live] = ["user_first", "user_second", "user_live"];
+  const [firstGone, secondGone] = [await deletedAccountKey(first), await deletedAccountKey(second)];
+  for (const id of [first, second, live]) {
+    await loadAccount({ DB: older.DB } as CloudEnv, id, 1);
+    if (id !== live) older.exec("update cloud_accounts set deleted_at = 1 where user_id = ?", id);
+  }
+  const alert = (key: string, user: string | null) => older.insert("cloud_owner_alerts", { alert_key: key, kind: "card_reused", user_id: user, created_at: 1 });
+  const event = (user: string, holder: string, name: string) => older.insert("cloud_abuse_events", { user_id: user, kind: "card_reused", created_at: 1,
+    detail_json: JSON.stringify({ reason: `held by ${holder}, tried by ${name}`, "Account that holds the card": holder }) });
+  alert(`card_reused:${first}:c`, firstGone);
+  alert(`card_reused:${live}:c`, live);
+  alert("free_cap:2026-12:5:50", null);
+  event(secondGone, first, second);
+  event(live, first, live);
+  event(firstGone, live, first);
+  event(live, live, live);
+  for (const [id, listed] of [[first, firstGone], [second, second], [live, live]] as const) {
+    older.exec("insert into cloud_mac_testers values (?, 'person@example.com', 1)", id);
+    older.exec("insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, cost_micros) values (?, ?, ?, 1, 7)", `s_${id}`, `i_${id}`, id);
+    older.insert("cloud_computers", { instance_id: `i_${id}`, user_id: listed, type: "default", cpu: 1, memory_gb: 2, disk_gb: 8, multiplier_milli: 1000, status: "stopped", status_changed_at: 1, created_at: 1 });
+  }
+  for (let run = 0; run < 2; run += 1) older.native.exec(readFileSync(files.find((file) => basename(file).startsWith("0160"))!, "utf8"));
+  expect(older.rows("select alert_key as key from cloud_owner_alerts order by key")).toEqual(
+    [`card_reused:${firstGone}:c`, `card_reused:${live}:c`, "free_cap:2026-12:5:50"].map((key) => ({ key })));
+  expect(older.rows("select json_extract(detail_json, '$.reason') as reason from cloud_abuse_events order by id")).toEqual(
+    [["(deleted)", secondGone], ["(deleted)", live], [live, firstGone], [live, live]].map(([holder, name]) => ({ reason: `held by ${holder}, tried by ${name}` })));
+  // A Mac whose computer still has the account's ID is left to the deletion that is still running.
+  expect(older.rows("select user_id, cost_micros from cloud_mac_sessions order by session_id")).toEqual([firstGone, live, second].map((user_id) => ({ user_id, cost_micros: 7 })));
+  expect(older.rows("select user_id from cloud_mac_testers")).toEqual([{ user_id: live }]);
 });
 
 it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {

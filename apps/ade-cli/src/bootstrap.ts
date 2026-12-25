@@ -23,6 +23,7 @@ import {
 } from "./services/projects/projectRootAccessMonitor";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
 import type { RemoteWorkChatEnded, RemoteWorkTurnRelease } from "../../desktop/src/shared/chatRemoteWork";
+import { cloudRunnerReleaser } from "../../desktop/src/main/services/adeCloud/cloudRunnerRelease";
 import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
@@ -301,6 +302,7 @@ import {
   captureAutomationRunOnChangedAnalytics,
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
+  captureLeadModeAnalytics,
   captureModelFallbackAnalytics,
   captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
@@ -4502,6 +4504,12 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.releaseRemoteWorkOfEndedChat
           ? { onRemoteWorkChatEnded: args.releaseRemoteWorkOfEndedChat }
           : {}),
+        // The brain registers one releaser (`brainCloudRunnerRelease.ts`), so project, personal and scout chats all reach it.
+        cloudRunnerChats: {
+          ended: (event) => cloudRunnerReleaser()?.chatsEnded(event),
+          reopened: (sessionId) => cloudRunnerReleaser()?.chatReopened(sessionId),
+          moved: (fromSessionId, toSessionId) => cloudRunnerReleaser()?.chatMoved(fromSessionId, toSessionId),
+        },
         onRemoteWorkStarted: (event) => captureRemoteWorkAnalytics({
           analytics: productAnalyticsService,
           projectId,
@@ -4542,6 +4550,12 @@ export async function createAdeRuntime(args: {
           analytics: productAnalyticsService,
           surface: "api",
           action: action === "set" ? "fallback_chain_set" : "fallback_chain_moved",
+          outcome,
+          provider,
+        }),
+        onLeadModeSet: ({ provider, outcome }) => captureLeadModeAnalytics({
+          analytics: productAnalyticsService,
+          surface: "api",
           outcome,
           provider,
         }),
@@ -5103,6 +5117,8 @@ export async function createAdeRuntime(args: {
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
         releaseRemoteWorkForLane: (laneId, ended) => agentChatService.releaseRemoteWorkForLane(laneId, ended),
+        prepareCloudRunnerRelease: (laneId, ended) => agentChatService.prepareCloudRunnerRelease(laneId, ended),
+        cancelCloudRunnerReleaseForSessions: (sessionIds) => agentChatService.cancelCloudRunnerReleaseForSessions(sessionIds),
       };
       lateSettle.bind(createSettleWiring({
         agentChatService,

@@ -1,3 +1,6 @@
+import { AdeExpectedError } from "./expectedError";
+import { compareTextNatural } from "./formatting";
+import { compareBySortMode, compareDescNullsLast, type WorkLaneSortMode } from "./workSort";
 import type { PrSummary } from "./types/prs";
 import type { LaneSummary } from "./types/lanes";
 import type { TerminalSessionSummary } from "./types/sessions";
@@ -202,6 +205,21 @@ export function normalizeSessionWorkGroup(raw: unknown): SessionWorkGroup | null
   };
 }
 
+/**
+ * The `workGroup` a caller sent with a new chat: a group, `null` to leave the
+ * chat ungrouped (its parent's group is not inherited), or `undefined` when the
+ * caller said nothing. A malformed value is refused, never dropped: a dropped
+ * one would put the chat in its parent's group.
+ */
+export function readRequestedWorkGroup(raw: unknown): SessionWorkGroup | null | undefined {
+  if (raw === undefined || raw === null) return raw;
+  const group = normalizeSessionWorkGroup(raw);
+  if (!group) {
+    throw new AdeExpectedError("Invalid workGroup: pass { id, name } with non-empty strings, or null to leave ungrouped.", "user");
+  }
+  return group;
+}
+
 /** The group as it leaves this machine for the account: its name without secrets, like a chat's title. */
 export function redactedWorkGroup(group: SessionWorkGroup | null | undefined, redact: (text: string) => string): SessionWorkGroup | null {
   return group ? normalizeSessionWorkGroup({ ...group, name: redact(group.name) }) : null;
@@ -261,91 +279,146 @@ export function createSessionWorkGroupId(name: string, randomSuffix?: string): s
 }
 
 export type WorkGroupMemberFocusInput = {
-  id: string;
   /** Actively running (or active PR watch without an overdue wake). */
   isRunning: boolean;
   /** Waiting on subagents, a pending scheduled wake, or own launched work. */
   isWaiting: boolean;
-  /** Needs the user right now (needs_you, unacknowledged failure, stale/stalled, overdue wake). */
+  /** Needs the user right now (needs_you, unacknowledged failure, stale/stalled, overdue wake, or pinned lane). */
   holdsOut: boolean;
-  /** Unwrapped parent/launcher session id (handles `remote:<deviceId>:<chatId>`). */
-  parentSessionId: string | null;
-};
-
-export type WorkGroupFocusDecision = {
-  /** True when the entire group should fold intact into Working under Focus mode. */
-  folds: boolean;
-  /** Count of members actively running or waiting (not merely deferred). */
-  busyCount: number;
-  /** Count of members actively running (used for collapsed-header running counter). */
-  runningCount: number;
 };
 
 /**
- * Focus-mode folding rule for a Workstream Group (Approach A1):
- * - Any member that holds out (`needs_you`, unacknowledged failure, stale/stalled,
- *   overdue wake) keeps the whole group anchored upstairs.
- * - Running and Waiting members (including coordinators lifted to Waiting by
- *   cross-lane / cross-machine subagents) count as busy.
- * - A cleanly finished member whose parent/launcher is currently Running or
- *   Waiting (`busyIds` in the group or `externalBusyIds` across the workspace)
- *   is deferred to that coordinator and does not pull the group out early.
- * - Any independent finished peer chat (no busy parent) keeps the group
- *   anchored upstairs so running one chat never hides unrelated Done siblings.
+ * Focus-mode folding rule for a Workstream Group, matching normal-lane folding
+ * (`summarizeLaneFocus`: "Done is not a request"):
+ * - Any live member that holds out (`needs_you`, unacknowledged failure,
+ *   stale/stalled, overdue wake, a nested child holding out, or membership in a
+ *   pinned lane) keeps the whole group anchored upstairs.
+ * - Running and Waiting agent members (including coordinators lifted to Waiting
+ *   by busy subagents, pending scheduled wakes, or `awaitingOwnWorkAt`) count as busy.
+ * - Cleanly finished / stopped / ended sibling chats do NOT hold a busy group
+ *   out of Working.
+ * - A group with zero busy agents (e.g. empty or all Done) stays upstairs in
+ *   Active so the user sees finished work.
  */
-export function evaluateWorkGroupFocus(
+export function workGroupFolds(
   members: readonly WorkGroupMemberFocusInput[],
-  externalBusyIds?: ReadonlySet<string>,
-): WorkGroupFocusDecision {
-  if (members.length === 0) {
-    return { folds: false, busyCount: 0, runningCount: 0 };
-  }
-  const busyIds = new Set<string>(externalBusyIds ?? []);
-  let busyCount = 0;
-  let runningCount = 0;
-  let anyHoldsOut = false;
-
+): boolean {
+  let hasBusy = false;
   for (const member of members) {
-    if (member.isRunning) runningCount += 1;
-    if (member.holdsOut) {
-      anyHoldsOut = true;
-      continue;
-    }
-    if (member.isRunning || member.isWaiting) {
-      busyCount += 1;
-      busyIds.add(member.id);
-    }
+    if (member.holdsOut) return false;
+    if (member.isRunning || member.isWaiting) hasBusy = true;
+  }
+  return hasBusy;
+}
+
+export type WorkGroupOrderInput = {
+  canonicalKey: string;
+  name: string;
+  /** True when the group contains at least one pinned lane. */
+  hasPinnedLane: boolean;
+  /** Newest valid `startedAt` timestamp (ms) across the group's members, or null if none. */
+  createdMs: number | null;
+  /** Newest valid activity timestamp (ms) across the group's members, or null if none. */
+  latestMs: number | null;
+};
+
+export type WorkGroupLaneClusterOrderInput = {
+  laneKey: string;
+  laneName: string;
+  lanePinned: boolean;
+  /** Newest valid `startedAt` timestamp (ms) in this lane cluster, or null if none. */
+  createdMs: number | null;
+  /** Newest valid activity timestamp (ms) in this lane cluster, or null if none. */
+  latestMs: number | null;
+};
+
+export type WorkGroupMemberOrderInput = {
+  id: string;
+  pinned?: boolean | null;
+  /** Parsed `startedAt` timestamp (ms), or null if absent/invalid. */
+  startedAtMs: number | null;
+};
+
+/**
+ * Total, deterministic comparator for Workstream Groups within the same shelf:
+ * 1. Groups containing a pinned lane sort above unpinned groups.
+ * 2. Active sort mode:
+ *    - `"created"` (default) and `"manual"`: `createdMs` desc (immune to live
+ *      streaming `lastActivityAt` ticks).
+ *    - `"name"`: natural case-insensitive name order (`compareTextNatural`).
+ *    - `"activity"`: `latestMs` desc (explicit opt-in only).
+ * 3. Deterministic tie-breakers: `createdMs` desc -> natural name -> `canonicalKey`.
+ */
+export function compareWorkGroupOrder(
+  a: WorkGroupOrderInput,
+  b: WorkGroupOrderInput,
+  mode: WorkLaneSortMode,
+): number {
+  if (a.hasPinnedLane !== b.hasPinnedLane) {
+    return a.hasPinnedLane ? -1 : 1;
   }
 
-  if (anyHoldsOut || busyCount === 0) {
-    return { folds: false, busyCount, runningCount };
+  const modeDelta = compareBySortMode(a, b, mode);
+  if (modeDelta !== 0) return modeDelta;
+
+  const createdDelta = compareDescNullsLast(a.createdMs, b.createdMs);
+  if (createdDelta !== 0) return createdDelta;
+
+  const nameDelta = compareTextNatural(a.name, b.name);
+  if (nameDelta !== 0) return nameDelta;
+
+  return a.canonicalKey.localeCompare(b.canonicalKey);
+}
+
+/**
+ * Total, deterministic comparator for lane clusters inside a Workstream Group
+ * so cluster order never depends on which sidebar shelf a lane currently sits in:
+ * 1. Pinned lanes first.
+ * 2. Active sort mode (`"created"`/`"manual"`: newest cluster `startedAt` desc;
+ *    `"name"`: natural lane name; `"activity"`: cluster `latestMs` desc).
+ * 3. Deterministic tie-breakers: cluster `createdMs` desc -> `laneKey` asc.
+ */
+export function compareWorkGroupLaneClusterOrder(
+  a: WorkGroupLaneClusterOrderInput,
+  b: WorkGroupLaneClusterOrderInput,
+  mode: WorkLaneSortMode,
+): number {
+  if (a.lanePinned !== b.lanePinned) {
+    return a.lanePinned ? -1 : 1;
   }
 
-  const byId = new Map<string, WorkGroupMemberFocusInput>();
-  for (const member of members) byId.set(member.id, member);
+  const modeDelta = compareBySortMode(
+    { name: a.laneName, createdMs: a.createdMs, latestMs: a.latestMs },
+    { name: b.laneName, createdMs: b.createdMs, latestMs: b.latestMs },
+    mode,
+  );
+  if (modeDelta !== 0) return modeDelta;
 
-  for (const member of members) {
-    if (member.isRunning || member.isWaiting) continue;
-    // Walk multi-hop parent chains within the group (cycle-safe) so a cleanly
-    // finished grandchild under a cleanly finished child still defers to a
-    // running/waiting root coordinator.
-    let cursor = member.parentSessionId?.trim() || null;
-    const seen = new Set<string>([member.id]);
-    let deferred = false;
-    while (cursor && !seen.has(cursor)) {
-      if (busyIds.has(cursor)) {
-        deferred = true;
-        break;
-      }
-      seen.add(cursor);
-      cursor = byId.get(cursor)?.parentSessionId?.trim() || null;
-    }
-    if (!deferred) {
-      return { folds: false, busyCount, runningCount };
-    }
-  }
+  const createdDelta = compareDescNullsLast(a.createdMs, b.createdMs);
+  if (createdDelta !== 0) return createdDelta;
 
-  return { folds: true, busyCount, runningCount };
+  return a.laneKey.localeCompare(b.laneKey);
+}
+
+/**
+ * Total, deterministic comparator for sessions inside a Workstream Group lane
+ * cluster (or flat quiet list):
+ * 1. Pinned chats first.
+ * 2. `startedAt` desc (newest created first; immune to live streaming ticks).
+ * 3. `id` asc.
+ */
+export function compareWorkGroupMemberOrder(
+  a: WorkGroupMemberOrderInput,
+  b: WorkGroupMemberOrderInput,
+): number {
+  const aPinned = Boolean(a.pinned);
+  const bPinned = Boolean(b.pinned);
+  if (aPinned !== bPinned) return aPinned ? -1 : 1;
+
+  const startedDelta = compareDescNullsLast(a.startedAtMs, b.startedAtMs);
+  if (startedDelta !== 0) return startedDelta;
+
+  return a.id.localeCompare(b.id);
 }
 
 /**

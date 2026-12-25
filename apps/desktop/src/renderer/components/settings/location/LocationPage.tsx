@@ -1,6 +1,8 @@
 import React from "react";
-import { ArrowClockwise, CaretDown, CheckCircle, FolderSimple, HardDrive, HardDrives, Robot } from "@phosphor-icons/react";
-import { ModernSection } from "../primitives";
+import { ArrowClockwise, CheckCircle, Robot } from "@phosphor-icons/react";
+import { SettingsLead, SettingsMore, SettingsMoreRow } from "../primitives";
+import { SkyWindow } from "../art/SettingsSky";
+import { ProjectHealthArt, type ProjectHealthArtState } from "../art/ProjectHealthArt";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import { ProjectLocationSection } from "../ProjectLocationSection";
 import { ProjectNameSection } from "../ProjectNameSection";
@@ -21,10 +23,9 @@ import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { BRAND } from "../../../../shared/brand";
 
 /**
- * Settings → Project → Location: where the project lives (drive, path, free
- * space), Move… and the old copy a move left, then every check about the
- * project itself — paths after a move, git links, dependencies, virtualenvs,
- * agent trust, files naming old paths, the drive — with ADE's fixes.
+ * Settings → This project: live health and drive status at the top, then
+ * display name, folder location, copies across computers, and project files /
+ * passed checks folded under More.
  *
  * Remote machines: the checks and their fixes go to the machine that owns the
  * project (`pin`). Moving runs in this computer's main process, so
@@ -32,88 +33,98 @@ import { BRAND } from "../../../../shared/brand";
  */
 export function LocationPage() {
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
+  const pinKey = pin?.key ?? null;
   const data = useHealthData(pin, isThisMachine, { report: true });
   const fix = useProjectFix(pin, data.setReport);
   const ignore = useProjectIgnore(pin, data.setReport);
   const [askOpen, setAskOpen] = React.useState(false);
+  React.useEffect(() => setAskOpen(false), [pinKey]);
   const { report, loading, checking, error, available } = data.report;
   const issues = issuesForPage(report, "location");
   const verdict = healthVerdict(issues);
   const passed = (report?.checks ?? []).filter((check) => check.ok);
   const drive = report?.drive ?? null;
   const level = drive && drive.totalBytes > 0 ? freeSpaceLevel(drive.freeBytes, drive.totalBytes) : undefined;
+  const hasProjectFiles = isAdeAvailable(window.ade.project?.getSnapshot);
+
+  let leadState: ProjectHealthArtState;
+  if (!available) leadState = "unavailable";
+  else if (!report) leadState = loading ? "loading" : "unavailable";
+  else if (verdict.tone === "crit" || level === "crit") leadState = "crit";
+  else if (verdict.tone === "warn" || level === "warn") leadState = "warn";
+  else leadState = "ok";
+
+  // Another machine calls its own disk "This Mac"; name the machine instead.
+  const driveLabel = drive ? (drive.internal && !isThisMachine ? machineName : drive.name) : null;
+  const leadFact = loading && !report
+    ? "Checking this project…"
+    : report
+      ? verdict.tone === "ok" && level === "crit"
+        ? "This drive is almost full"
+        : verdict.tone === "ok" && level === "warn"
+          ? "Drive space is low"
+          : verdict.title
+      : "Project checks";
+  const leadSub = report
+    ? [
+        driveLabel,
+        drive && drive.totalBytes > 0 ? `${formatBytes(drive.freeBytes)} free of ${formatBytes(drive.totalBytes)}` : null,
+        `Checked ${relativeWhen(report.checkedAt)}`,
+      ].filter(Boolean).join(" · ")
+    : loading
+      ? `Checking files, git links and dependencies on ${isThisMachine ? "this computer" : machineName}.`
+      : available
+        ? `What is wrong with this project, and a fix for what ${BRAND.NAME} can fix.`
+        : `Project checks need a newer ${BRAND.NAME} on this computer.`;
+
+  const ignoredEntries = report && pin ? ignore.entriesFor(report, "location") : [];
+  const showMore = hasProjectFiles || (report != null && passed.length > 0);
 
   return (
-    <div className="ade-modern-sections">
-      {report ? (
-        <div className="ade-loc-hero" role="group" aria-label="Where this project lives">
-          <span className="ade-loc-hero-icon" aria-hidden>
-            {drive ? (drive.internal ? <HardDrive size={22} weight="duotone" /> : <HardDrives size={22} weight="duotone" />) : <FolderSimple size={22} weight="duotone" />}
-          </span>
-          <div className="ade-loc-hero-body">
-            <div className="ade-loc-hero-title">
-              {/* Another machine calls its own disk "This Mac"; name the machine instead. */}
-              <span>{drive ? (drive.internal && !isThisMachine ? machineName : drive.name) : isThisMachine ? "This computer" : machineName}</span>
-              {drive ? <span className="kit-tag">{drive.internal ? "Built-in" : "External"}</span> : null}
-            </div>
-            <span className="ade-modern-muted">
-              {drive
-                ? drive.internal
-                  ? isThisMachine ? "This computer's own disk" : `${machineName}'s own disk`
-                  : isThisMachine ? "A drive plugged into this computer" : `A drive plugged into ${machineName}`
-                : "Where this project's folder is"}
-            </span>
-          </div>
+    <div className="ade-settings-stack">
+      <div id="project-health" data-settings-anchor="project-health" className="ade-loc-health">
+        <SettingsLead
+          tone="blue"
+          window={(
+            <SkyWindow at="38% 52%">
+              <ProjectHealthArt
+                driveInternal={drive?.internal ?? true}
+                hasDrive={drive != null}
+                state={leadState}
+              />
+            </SkyWindow>
+          )}
+          fact={leadFact}
+          sub={leadSub}
+          action={available ? (
+            <>
+              {report && issues.length > 0 && !askOpen ? (
+                <button type="button" className="ade-modern-btn" data-tone="primary" onClick={() => setAskOpen(true)}>
+                  <Robot size={13} />
+                  Ask an agent
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-variant="ghost"
+                disabled={checking || loading}
+                onClick={() => void data.loadReport({ force: true })}
+              >
+                <ArrowClockwise size={13} className={checking ? "animate-spin" : undefined} />
+                {checking ? "Checking" : "Check again"}
+              </button>
+            </>
+          ) : undefined}
+        >
           {drive && drive.totalBytes > 0 ? (
-            <div className="ade-loc-hero-meter">
-              <div className="ade-loc-hero-meter-label">
-                <span className="kit-num" style={level ? { color: level === "crit" ? "var(--kit-crit)" : "var(--kit-warn)" } : undefined}>
-                  {formatBytes(drive.freeBytes)}
-                </span>
-                <span className="ade-modern-muted">free of {formatBytes(drive.totalBytes)}</span>
-              </div>
+            <div className="ade-loc-lead-meter">
               <FreeSpaceMeter freeBytes={drive.freeBytes} totalBytes={drive.totalBytes} level={level} />
             </div>
           ) : null}
-        </div>
-      ) : null}
+        </SettingsLead>
 
-      <ProjectNameSection />
-      <ProjectCopiesSection />
-
-      <ProjectLocationSection />
-
-      <ModernSection
-        group="Checks"
-        anchor="project-health"
-        title={loading && !report ? "Checking this project…" : report ? verdict.title : "Project checks"}
-        hint={report
-          ? `Checked ${relativeWhen(report.checkedAt)}.`
-          : available
-            ? `What is wrong with this project, and a fix for what ${BRAND.NAME} can fix.`
-            : `Project checks need a newer ${BRAND.NAME} on this computer.`}
-        actions={available ? (
-          <>
-            <button
-              type="button"
-              className="ade-modern-btn"
-              data-variant="ghost"
-              disabled={checking || loading}
-              onClick={() => void data.loadReport({ force: true })}
-            >
-              <ArrowClockwise size={13} className={checking ? "animate-spin" : undefined} />
-              {checking ? "Checking" : "Check again"}
-            </button>
-            {report && issues.length > 0 && !askOpen ? (
-              <button type="button" className="ade-modern-btn" onClick={() => setAskOpen(true)}>
-                <Robot size={13} />
-                Ask an agent
-              </button>
-            ) : null}
-          </>
-        ) : undefined}
-      >
-        {error && !report ? (
+        {error ? (
           <Banner
             layout="inline"
             model={{
@@ -128,9 +139,11 @@ export function LocationPage() {
 
         {report && askOpen ? (
           <section className="kit-card">
-            <header className="kit-card-head">
-              <Robot size={14} />
-              Ask an agent
+            <header className="kit-card-head ade-health-card-head">
+              <span className="ade-health-card-title">
+                <Robot size={14} />
+                Ask an agent
+              </span>
               <span className="ade-health-card-hint">In the main lane. It explains and asks before changing anything.</span>
             </header>
             <div className="kit-card-body">
@@ -155,35 +168,35 @@ export function LocationPage() {
             onFix={(issue) => void fix.runFix(issue)}
             ignore={pin ? ignore.forPage(report, "location") : undefined}
           />
-        ) : report ? (
-          <>
-            <div className="ade-modern-note" data-tone="ok">
-              <CheckCircle size={14} weight="fill" />
-              <span>No problems found in this project.</span>
-            </div>
-            {pin ? <IgnoredList entries={ignore.entriesFor(report, "location")} busy={ignore.busy} /> : null}
-          </>
+        ) : report && ignoredEntries.length > 0 ? (
+          <IgnoredList entries={ignoredEntries} busy={ignore.busy} />
         ) : null}
+      </div>
 
-        {report && passed.length > 0 ? (
-          <details className="ade-health-passed">
-            <summary>
-              <CaretDown size={11} weight="bold" className="ade-health-caret" />
-              {passed.length === 1 ? "1 check passed" : `${passed.length} checks passed`}
-            </summary>
-            <ul>
-              {passed.map((check) => (
-                <li key={check.id}>
-                  <CheckCircle size={12} weight="fill" />
-                  {check.label}
-                </li>
-              ))}
-            </ul>
-          </details>
-        ) : null}
-      </ModernSection>
+      <ProjectNameSection />
+      <ProjectLocationSection />
+      <ProjectCopiesSection />
 
-      {isAdeAvailable(window.ade.project?.getSnapshot) ? <ProjectSection /> : null}
+      {showMore ? (
+        <SettingsMore>
+          {hasProjectFiles ? <ProjectSection /> : null}
+          {report && passed.length > 0 ? (
+            <SettingsMoreRow
+              title="Passed checks"
+              value={`${passed.length} passed`}
+            >
+              <ul className="ade-health-passed-list">
+                {passed.map((check) => (
+                  <li key={check.id}>
+                    <CheckCircle size={12} weight="fill" />
+                    {check.label}
+                  </li>
+                ))}
+              </ul>
+            </SettingsMoreRow>
+          ) : null}
+        </SettingsMore>
+      ) : null}
     </div>
   );
 }

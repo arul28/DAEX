@@ -295,9 +295,9 @@ final class MachineDesktopPlayerController: ObservableObject {
       hostName: name,
       machineDesktop: target
     )
-    // Windows shares the selected monitor as-is. An existing virtual
-    // monitor can still be fitted explicitly after taking control.
-    if desktop.platform == "win32" { session.wantsVirtualDisplay = false }
+    // Windows shares the selected monitor as-is. Preserve an already-fitted
+    // virtual display when joining so taking control does not tear it down.
+    if desktop.platform == "win32" { session.wantsVirtualDisplay = desktop.displayMode == "virtual" }
   }
 
   // MARK: - Lifecycle binding

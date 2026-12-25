@@ -16,6 +16,7 @@ import { trustedHttpsOrigin } from "../trustedOrigin";
 import {
   CLOUD_AUTO_SIZE,
   CLOUD_AUTO_SIZE_MEMORY_MS,
+  CLOUD_AUTO_SIZE_STEPS,
   CLOUD_INSTANCE_HEADER,
   CLOUD_LANE_METADATA,
   CLOUD_LAUNCH_ENV,
@@ -48,10 +49,14 @@ import {
   LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
   CLOUD_SIGN_IN_END_GRACE_MS,
   CLOUD_PATHS,
+  cloudAutoSizeSentence,
+  cloudAutoSizeStepTo,
+  cloudShapeHolds,
+  cloudShapeLacksKind,
   type CloudAutoSizeRefusal,
+  type CloudAutoSizeStep,
   type CloudFreeModelsState,
   type CloudLaunchAttachment,
-  type CloudLaunchAutoSize,
   type CloudLaunchList,
   type CloudLaunchRecord,
   type CloudLaunchSignIn,
@@ -81,9 +86,9 @@ import {
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
-import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isMeteredStatus, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
+import { LEGACY_SIZE_MESSAGE, WAKE_PORT, askedSize, cloudSizeFor, cloudSizeForTier, isLegacySize, isRestingStatus, launchSizeFields, launchSizeOf, sizeFactsOf, sizeKeyOf, sizeOfKey, type CloudSize } from "./plans";
 import { proofIds } from "./adProof";
-import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
+import { CloudProviderError, TRY_AGAIN_CODE, isNoRoomError, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
 import { noteComputerJoin, smallUsesNoHours } from "./sponsoredSmall";
 import { freeSmallWayOut, releaseFirstProof } from "./adPrice";
@@ -100,7 +105,7 @@ import {
   PENDING_TIMEOUT_MS,
   deleteComputer,
   deleteOwedMeterStatements,
-  freeWakeStatements,
+  endFreeWindow,
   hasNoFreePlan,
   isOutOfHoursFor,
   listComputers,
@@ -111,8 +116,6 @@ import {
   parseJsonColumn,
   readSetting,
   reportCloudFailure,
-  statusChangeStatements,
-  statusGuard,
   stripeRules,
   type CloudEnv,
   type ComputerRow,
@@ -121,7 +124,8 @@ import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome }
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
 import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
-import { afterComputerDeleted, afterDeleteOptionsFor, type AfterDeleteOptions } from "./computerDeleteAfter";
+import { finishAfterSteps, markSql, runAfterSteps, setMarkFacts, type AfterSteps } from "./computerDeleteAfter";
+import { providerCodeOf, stopOwedComputer, tryOwedDelete, type DeleteOwed } from "./owedDeletes";
 import { macReaches } from "./macSwitch";
 import { markKeepLaneStatement, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import type { ServerGitCheck } from "./accountVault";
@@ -129,7 +133,7 @@ import type { ServerGitCheck } from "./accountVault";
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
-import { liveRunnerComputerForChat, runnerHolds, runnerSizeName } from "./runnerComputers";
+import { chatHasOwnCloudComputer, isBorrowedBy, liveRunnerComputerForChat, runnerSizeName } from "./runnerComputers";
 import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
@@ -424,7 +428,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
   const kind = body.kind === "chat" || body.kind === "lane" ? body.kind : null;
   if (!kind) return "A launch is a chat or a lane.";
-  // Left out (the web, the phone): Small, ADE's default, which may move up once (`CLOUD_AUTO_SIZE`).
+  // Left out (the web, the phone): Small, ADE's default, which may move up (`CLOUD_AUTO_SIZE_STEPS`).
   const asked = askedSize(body);
   const sizeOmitted = asked === undefined;
   const size = sizeOmitted ? cloudSizeForTier(CLOUD_AUTO_SIZE.from) : asked;
@@ -581,8 +585,8 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
     kind: row.kind === "chat" || row.kind === "lane" || row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? row.kind : null,
-    ...sizeFactsOf(sizeOfKey(row.size_id)),
-    autoSize: autoSizeOf(row),
+    ...recordSizeOf(sizeOfKey(row.size_id)),
+    ...autoSizeOf(row),
     projectOrigin: row.project_origin,
     laneId: row.lane_id,
     laneName: row.lane_name,
@@ -827,12 +831,27 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
   };
 }
 
-function autoSizeOf(row: LaunchRow): CloudLaunchAutoSize | null {
-  if (row.auto_size !== "remembered" && row.auto_size !== "setup_memory") return null;
-  return { from: CLOUD_AUTO_SIZE.from, to: CLOUD_AUTO_SIZE.to, why: row.auto_size };
+/**
+ * A launch's size. One with no tier names its nearest tier beside its own
+ * shape: an app out before shapes reads no `sizeId` as "nothing new", and goes
+ * on showing the Small it asked for on a computer that uses credits.
+ */
+const recordSizeOf = (size: CloudSize | null): Pick<CloudLaunchRecord, "sizeId" | "shapeId"> =>
+  size && size.type !== "mac" ? launchSizeFields(size) : sizeFactsOf(size);
+
+/** Why a launch's computer is bigger than its asked size, in the field a released app reads right: `autoSize` for a tier only. */
+function autoSizeOf(row: LaunchRow): Pick<CloudLaunchRecord, "autoSize" | "autoSizeShape"> {
+  if (row.auto_size !== "remembered" && row.auto_size !== "setup_memory") return { autoSize: null };
+  const why = row.auto_size;
+  const step = cloudAutoSizeStepTo(row.size_id);
+  const size = sizeOfKey(row.size_id);
+  if (step && size && !size.tier) {
+    return { autoSize: null, autoSizeShape: { shapeId: size.id, sizeId: launchSizeFields(size).sizeId, why, note: cloudAutoSizeSentence(why, step) } };
+  }
+  return { autoSize: { from: CLOUD_AUTO_SIZE.from, to: CLOUD_AUTO_SIZE.to, why } };
 }
 
-/* ---- Sizing itself (CLOUD_AUTO_SIZE) ---- */
+/* ---- Sizing itself (CLOUD_AUTO_SIZE_STEPS) ---- */
 
 /** The setup a launch runs, as `cloud_repo_sizes.setup_key` keys it: its lane template's id, or '' for the project's default. */
 function setupKeyOf(request: CloudServerLaunchRequest | null): string {
@@ -842,27 +861,32 @@ function setupKeyOf(request: CloudServerLaunchRequest | null): string {
 }
 
 /**
- * The size a launch starts at: Medium for a default-size Small whose
- * repository's setup (same account, origin and lane template) needed Medium
- * within `CLOUD_AUTO_SIZE_MEMORY_MS`; otherwise the size it asked for. Medium
- * uses hours, so an account out of hours for it stays at Small (its create
- * would be refused `out_of_hours`; Small may still run). A remembered size
- * that can't be read starts at the size asked for, and the launch's setup
- * moves it up again if it needs to.
+ * The size a launch starts at: for a default-size launch, the step of
+ * `CLOUD_AUTO_SIZE_STEPS` its repository's setup (same account, origin and
+ * lane template) needed within `CLOUD_AUTO_SIZE_MEMORY_MS`, when that is
+ * bigger than the size it asked for; otherwise the size it asked for. A
+ * bigger size uses hours, so an account out of hours stays at the asked one
+ * (its create would be refused `out_of_hours`; Small may still run). A
+ * remembered size that can't be read starts at the size asked for, as does one
+ * the provider has no room for, and the launch's setup moves it up again if it
+ * needs to.
  */
 async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLaunchRequest, now: number): Promise<{ size: CloudSize; remembered: boolean }> {
   const asked = launchSizeOf(parsed);
-  if (parsed.sizeChoice !== "default" || asked.tier !== CLOUD_AUTO_SIZE.from) return { size: asked, remembered: false };
+  const first = CLOUD_AUTO_SIZE_STEPS.findIndex((step) => step.from === asked.tier);
+  if (parsed.sizeChoice !== "default" || first < 0) return { size: asked, remembered: false };
   try {
     const row = await env.DB.prepare(`
       select size_id from cloud_repo_sizes where user_id = ? and project_origin in (select value from json_each(?)) and setup_key = ? and recorded_at > ?
       order by recorded_at desc limit 1
     `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, parsed.project.origin)), setupKeyOf(parsed), now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ size_id: string }>();
-    if (row?.size_id === CLOUD_AUTO_SIZE.to) {
-      const medium = cloudSizeForTier(CLOUD_AUTO_SIZE.to)!;
+    // Only a step from the asked size up: a saved Medium is never started smaller, or again as "remembered".
+    const step = CLOUD_AUTO_SIZE_STEPS.slice(first).find((entry) => entry.to === row?.size_id);
+    const size = step ? sizeOfKey(step.to) : null;
+    if (size) {
       const account = await loadAccount(env, userId, now);
       const liveUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
-      if (!isOutOfHoursFor(account, liveUsed, medium.multiplierMilli)) return { size: medium, remembered: true };
+      if (!isOutOfHoursFor(account, liveUsed, size.multiplierMilli)) return { size, remembered: true };
     }
   } catch (error) {
     reportCloudFailure("cloud.launch_repo_size_read_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -948,46 +972,55 @@ export async function rememberLaunchSetupDisk(env: CloudEnv, computer: ComputerR
 }
 
 /**
- * Whether `computer` may move from Small to Medium for `launchId`'s setup
- * (a resize with `{ origin: "auto", launchId }`): the launch is this
- * account's, this computer is its computer, its size was ADE's default and
- * it hasn't moved up yet. On yes, the statements that record the move with
- * the resize's own batch (the launch's size, and the repository remembered),
- * so a resize the provider refused records nothing.
+ * Whether `computer` may take the next step of `CLOUD_AUTO_SIZE_STEPS` for
+ * `launchId`'s setup (a resize with `{ origin: "auto", launchId }`): the
+ * launch is this account's, this computer is its computer, its size was ADE's
+ * default, its agent hasn't started, and `to` is the step after the size it
+ * is at (so each step is taken once, in order, and none past the last). On
+ * yes, the statements that record the move with the resize's own batch (the
+ * launch's size, and the repository remembered), so a resize the provider
+ * refused records nothing.
  */
 export async function launchAutoSizeCheck(
   env: CloudEnv,
   computer: ComputerRow,
   launchId: string,
-  to: { tier: CloudTierId | null },
+  to: Pick<CloudSize, "id" | "tier">,
   now: number,
-): Promise<{ ok: true; statements: D1PreparedStatement[] } | { ok: false; reason: CloudAutoSizeRefusal }> {
+): Promise<{ ok: true; statements: D1PreparedStatement[] } | { ok: false; reason: CloudAutoSizeRefusal; step?: CloudAutoSizeStep }> {
   const row = UUID.test(launchId) ? await readLaunch(env, launchId) : null;
   if (!row || row.user_id !== computer.user_id || row.instance_id !== computer.instance_id) return { ok: false, reason: "not_launch" };
   if (row.state === "cancelled" || row.state === "retrying" || row.state === "draft") return { ok: false, reason: "not_launch" };
   const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId, column: "request_json" });
-  if (request?.sizeChoice !== "default") return { ok: false, reason: "picked" };
-  // One step, once: a launch already at Medium (moved, or started there from memory), or a computer that isn't a Small.
-  const small = cloudSizeForTier(CLOUD_AUTO_SIZE.from)!;
+  const step = CLOUD_AUTO_SIZE_STEPS.find((entry) => entry.from === row.size_id);
+  if (request?.sizeChoice !== "default") return { ok: false, reason: "picked", step };
+  // Only the launch's own setup: from its agent's start on, a bigger size is the person's to choose.
+  if (row.state === "done" || agentStartedIn(row)) return { ok: false, reason: "started" };
+  // One step at a time, each once: a launch already past this step (moved, or started there from memory), or a computer at another size.
+  const from = step ? sizeOfKey(step.from) : null;
   if (
-    row.size_id !== CLOUD_AUTO_SIZE.from
-    || to.tier !== CLOUD_AUTO_SIZE.to
-    || computer.type !== small.type || computer.cpu !== small.cpu || computer.memory_gb !== small.memoryGb
+    !step || !from
+    || sizeKeyOf(to) !== step.to
+    || computer.type !== from.type || computer.cpu !== from.cpu || computer.memory_gb !== from.memoryGb
   ) {
     return { ok: false, reason: "moved" };
   }
   const origin = row.project_origin ?? request?.project.origin ?? null;
+  // The most this repository's setup needed: a launch that started smaller than it remembers (no hours, no room)
+  // and moved up only partway keeps the bigger size, with its own date and launch, as `rememberLaunchSetupDisk` does.
+  const bigger = CLOUD_AUTO_SIZE_STEPS.slice(CLOUD_AUTO_SIZE_STEPS.indexOf(step) + 1).map((entry) => entry.to);
   return {
     ok: true,
     statements: [
-      // Only the row this check read: a second move that raced this one finds it Medium already.
+      // Only the row this check read: a second move that raced this one finds it at the next size already.
       env.DB.prepare("update cloud_launches set size_id = ?, auto_size = 'setup_memory', updated_at = ? where launch_id = ? and size_id = ?")
-        .bind(CLOUD_AUTO_SIZE.to, now, launchId, CLOUD_AUTO_SIZE.from),
+        .bind(step.to, now, launchId, step.from),
       ...(origin
         ? [env.DB.prepare(`
             insert into cloud_repo_sizes (user_id, project_origin, setup_key, size_id, launch_id, recorded_at) values (?, ?, ?, ?, ?, ?)
             on conflict (user_id, project_origin, setup_key) do update set size_id = excluded.size_id, launch_id = excluded.launch_id, recorded_at = excluded.recorded_at
-          `).bind(computer.user_id, origin, setupKeyOf(request), CLOUD_AUTO_SIZE.to, launchId, now)]
+            where cloud_repo_sizes.recorded_at <= ? or cloud_repo_sizes.size_id not in (select value from json_each(?))
+          `).bind(computer.user_id, origin, setupKeyOf(request), step.to, launchId, now, now - CLOUD_AUTO_SIZE_MEMORY_MS, JSON.stringify(bigger))]
         : []),
     ],
   };
@@ -1281,8 +1314,13 @@ export async function startServerLaunch(
   // The id finds a computer in the shared provider list, so it can only ever be one account's.
   if (existing && existing.user_id !== userId) return badRequest("That launch id can't be used.");
   if (existing && !parsed.shapeId) {
-    // An app that knows only tiers sends its Retry without the `shapeId` the record gave it: the size stays.
     const before = parseJsonColumn<CloudServerLaunchRequest | null>(existing.request_json, null, { launchId, column: "request_json" });
+    // Nobody picked a size, and the app's Retry only repeats the one the launch moved up to: the size first asked for
+    // stays, so a Retry with no hours or no room for the bigger one still starts there (`startSizeOf`).
+    if (options.retry && !options.exactSize && before?.sizeChoice === "default" && parsed.sizeChoice === "default" && parsed.sizeId === recordSizeOf(sizeOfKey(existing.size_id)).sizeId) {
+      parsed = { ...parsed, sizeId: before.sizeId };
+    }
+    // An app that knows only tiers sends its Retry without the `shapeId` the record gave it: the size stays.
     if (!options.exactSize && before?.shapeId && before.sizeId === parsed.sizeId) parsed = { ...parsed, shapeId: before.shapeId };
   }
   // The same launch again answers what it is now. A start whose create didn't
@@ -1353,7 +1391,7 @@ export async function startServerLaunch(
   }
   const requestJson = JSON.stringify(parsed);
   const expiresAt = now + CLOUD_LAUNCH_RECORD_TTL_MS;
-  // A default-size Small of a repository whose setup needed Medium starts at Medium (the request keeps what was asked).
+  // A default-size launch of a repository whose setup needed a bigger size starts there (the request keeps what was asked).
   let salt = newJoinSalt();
   const [start, initialJoinCode] = await Promise.all([
     startSizeOf(env, userId, parsed, now),
@@ -1361,6 +1399,7 @@ export async function startServerLaunch(
   ]);
   const autoSize = start.remembered ? "remembered" : null;
   let linuxSize = start.size;
+  let remembered = start.remembered;
   // The join code's salt and hash land with the claim, before the provider is
   // called, so a retry after a lost create answer works the same code out again.
   let joinCode = initialJoinCode!;
@@ -1422,6 +1461,7 @@ export async function startServerLaunch(
     } else {
       // A create still in flight, or one whose answer was lost: the computer it may have made is the size it chose.
       linuxSize = sizeOfKey(row.size_id) ?? linuxSize;
+      remembered = row.auto_size === "remembered";
     }
   }
 
@@ -1474,103 +1514,126 @@ export async function startServerLaunch(
     && (parsed.kind === "chat" || parsed.kind === "lane")
     && snapshotInstanceType != null
     && await repoSnapshotsEnabled(env);
-  const resolvedSnapshot = snapshotsEligible && snapshotInstanceType
-    ? await resolveLaunchSnapshot(env, {
-      userId,
-      repoOrigin: parsed.project.origin,
-      setupKey: setupKeyOf(parsed),
-      instanceType: snapshotInstanceType,
-      channel: effectiveChannel,
-      activeTemplateVersion,
-      maxDiskGb: size.diskMaxGb,
-      enabled: true,
-    })
-    : null;
-  const serverEnv: Record<string, string> = {
-    [CLOUD_LAUNCH_ENV.launchId]: launchId,
-    [CLOUD_LAUNCH_ENV.join]: joinCode,
-    ...(resolvedSnapshot
-      ? {
-        [CLOUD_SNAPSHOT_ENV.used]: "1",
-        ...(resolvedSnapshot.commitSha ? { [CLOUD_SNAPSHOT_ENV.commitSha]: resolvedSnapshot.commitSha } : {}),
-        ...(resolvedSnapshot.lockfileFingerprint ? { [CLOUD_SNAPSHOT_ENV.lockfileFingerprint]: resolvedSnapshot.lockfileFingerprint } : {}),
-      }
-      : {}),
+  const { provider } = deps;
+  const createAt = async (at: CloudSize): Promise<CreateComputerOutcome> => {
+    // Written with the computer: the same start sent twice can fall back to the asked size in one and get the remembered one in the other.
+    const madeAt = remembered && !isMac ? sizeKeyOf(at) : null;
+    const resolvedSnapshot = snapshotsEligible && snapshotInstanceType
+      ? await resolveLaunchSnapshot(env, {
+        userId,
+        repoOrigin: parsed.project.origin,
+        setupKey: setupKeyOf(parsed),
+        instanceType: snapshotInstanceType,
+        channel: effectiveChannel,
+        activeTemplateVersion,
+        maxDiskGb: at.diskMaxGb,
+        enabled: true,
+      })
+      : null;
+    const serverEnv: Record<string, string> = {
+      [CLOUD_LAUNCH_ENV.launchId]: launchId,
+      [CLOUD_LAUNCH_ENV.join]: joinCode,
+      ...(resolvedSnapshot
+        ? {
+          [CLOUD_SNAPSHOT_ENV.used]: "1",
+          ...(resolvedSnapshot.commitSha ? { [CLOUD_SNAPSHOT_ENV.commitSha]: resolvedSnapshot.commitSha } : {}),
+          ...(resolvedSnapshot.lockfileFingerprint ? { [CLOUD_SNAPSHOT_ENV.lockfileFingerprint]: resolvedSnapshot.lockfileFingerprint } : {}),
+        }
+        : {}),
+    };
+    return await deps.createComputer(userId, provider, {
+      ...(adProof ? { adProof } : {}),
+      // The disk this repository's setup needed before: no fill, restart and setup again.
+      setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed.project.origin, setupKeyOf(parsed), now),
+      ...(resolvedSnapshot
+        ? {
+          repoSnapshot: {
+            id: resolvedSnapshot.id,
+            snapshotName: resolvedSnapshot.snapshotName,
+            baseTemplateVersion: resolvedSnapshot.baseTemplateVersion,
+            diskGb: resolvedSnapshot.diskGb,
+            sizeBytes: resolvedSnapshot.sizeBytes,
+            region: resolvedSnapshot.region,
+          },
+        }
+        : {}),
+      snapshotEligible: snapshotsEligible,
+      body: {
+        name: computerNameOf(parsed.lane.name),
+        type: at.type,
+        resources: { cpu: at.cpu, memory: at.memoryGb },
+        metadata,
+        // A Mac has no public ports: its brain reaches the account outward, and its wake is a new Mac.
+        ...(isMac ? {} : { publicPorts: [{ port: WAKE_PORT, label: "ADE wake" }] }),
+        // A Mac's drive brings its own DAEX, so the Linux image's launch floor doesn't move it to beta.
+        channel: requestedChannel,
+      },
+      serverEnv,
+      ...(isMac ? { mac: true } : {}),
+      // A computer this call made: its join window opens with the adoption, in
+      // one batch. It holds exactly this call's code, so the hash is rewritten to
+      // match it (a start retried across a key rotation works the code out under
+      // the new key); a replay keeps the hash the first attempt wrote.
+      onMade: (instance) => {
+        const actuallyUsedSnapshot = Boolean(resolvedSnapshot && instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1");
+        const finalSnapshotInfo: CloudLaunchSnapshotInfo | null = snapshotsEligible
+          ? snapshotInfoFor(actuallyUsedSnapshot)
+          : null;
+        return [
+          env.DB.prepare(`
+            update cloud_launches
+               set instance_id = ?,
+                   size_id = coalesce(?, size_id),
+                   auto_size = case when ? then ? else auto_size end,
+                   join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+                   join_expires_at = case
+                     when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                     when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                     else ?
+                   end,
+                   join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+                   join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+                   join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
+                   snapshot_info_json = ?,
+                   state = case when state = 'making' then 'joining' else state end,
+                   updated_at = ?
+             where launch_id = ?
+          `).bind(
+            instance.id,
+            madeAt,
+            madeAt == null ? 0 : 1,
+            at === size ? "remembered" : null,
+            instance.id,
+            joinHash,
+            instance.id,
+            joinExpiresAt,
+            instance.id,
+            joinExpiresAt,
+            joinExpiresAt,
+            instance.id,
+            instance.id,
+            instance.id,
+            finalSnapshotInfo ? JSON.stringify(finalSnapshotInfo) : null,
+            now,
+            launchId,
+          ),
+        ];
+      },
+    });
   };
-  const outcome = await deps.createComputer(userId, deps.provider, {
-    ...(adProof ? { adProof } : {}),
-    // The disk this repository's setup needed before: no fill, restart and setup again.
-    setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed.project.origin, setupKeyOf(parsed), now),
-    ...(resolvedSnapshot
-      ? {
-        repoSnapshot: {
-          id: resolvedSnapshot.id,
-          snapshotName: resolvedSnapshot.snapshotName,
-          baseTemplateVersion: resolvedSnapshot.baseTemplateVersion,
-          diskGb: resolvedSnapshot.diskGb,
-          sizeBytes: resolvedSnapshot.sizeBytes,
-          region: resolvedSnapshot.region,
-        },
-      }
-      : {}),
-    snapshotEligible: snapshotsEligible,
-    body: {
-      name: computerNameOf(parsed.lane.name),
-      type: size.type,
-      resources: { cpu: size.cpu, memory: size.memoryGb },
-      metadata,
-      // A Mac has no public ports: its brain reaches the account outward, and its wake is a new Mac.
-      ...(isMac ? {} : { publicPorts: [{ port: WAKE_PORT, label: "ADE wake" }] }),
-      // A Mac's drive brings its own DAEX, so the Linux image's launch floor doesn't move it to beta.
-      channel: requestedChannel,
-    },
-    serverEnv,
-    ...(isMac ? { mac: true } : {}),
-    // A computer this call made: its join window opens with the adoption, in
-    // one batch. It holds exactly this call's code, so the hash is rewritten to
-    // match it (a start retried across a key rotation works the code out under
-    // the new key); a replay keeps the hash the first attempt wrote.
-    onMade: (instance) => {
-      const actuallyUsedSnapshot = Boolean(resolvedSnapshot && instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1");
-      const finalSnapshotInfo: CloudLaunchSnapshotInfo | null = snapshotsEligible
-        ? snapshotInfoFor(actuallyUsedSnapshot)
-        : null;
-      return [
-        env.DB.prepare(`
-          update cloud_launches
-             set instance_id = ?,
-                 join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
-                 join_expires_at = case
-                   when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
-                   when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
-                   else ?
-                 end,
-                 join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
-                 join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
-                 join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
-                 snapshot_info_json = ?,
-                 state = case when state = 'making' then 'joining' else state end,
-                 updated_at = ?
-           where launch_id = ?
-        `).bind(
-          instance.id,
-          instance.id,
-          joinHash,
-          instance.id,
-          joinExpiresAt,
-          instance.id,
-          joinExpiresAt,
-          joinExpiresAt,
-          instance.id,
-          instance.id,
-          instance.id,
-          finalSnapshotInfo ? JSON.stringify(finalSnapshotInfo) : null,
-          now,
-          launchId,
-        ),
-      ];
-    },
-  });
+  let outcome: CreateComputerOutcome;
+  try {
+    outcome = await createAt(size);
+  } catch (error) {
+    // No room at the size this repository's setup needed before: the person asked for another one, so the launch
+    // starts there, and its setup moves it up again if it needs to and there is room by then.
+    if (!remembered || isMac || !isNoRoomError(error)) throw error;
+    const asked = launchSizeOf(parsed);
+    await env.DB.prepare("update cloud_launches set size_id = ?, auto_size = null, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
+      .bind(sizeKeyOf(asked), now, launchId).run();
+    logCloud("cloud.launch_remembered_size_full", { launchId, remembered: size.id, asked: asked.id });
+    outcome = await createAt(asked);
+  }
   if (outcome.kind === "replayed") {
     // An earlier start made this computer, with the code worked out from the same salt.
     const replaySnapshotInfo: CloudLaunchSnapshotInfo | null = snapshotsEligible
@@ -1657,6 +1720,8 @@ export type MachineLaunchInput = {
   channel: CloudUpdateChannel | null;
   /** A move: the computer this one replaces. Its disk carries over, under the plan's limits as a move. */
   moveFromInstanceId?: string | null;
+  /** A server move onto a smaller disk (`CreateComputerExtras.moveDiskGb`). */
+  moveDiskGb?: number | null;
   /** More metadata for the computer (a move's lane facts, `ade_moved_from`). */
   metadata?: Record<string, string>;
 };
@@ -1737,6 +1802,7 @@ export async function startMachineLaunch(env: CloudEnv, userId: string, input: M
       channel: launchChannel(await readUpdateTargets(env), input.channel),
       ...(input.moveFromInstanceId ? { moveFromInstanceId: input.moveFromInstanceId } : {}),
     },
+    ...(input.moveDiskGb ? { moveDiskGb: input.moveDiskGb } : {}),
     // The version that knows `machine`, installed before the first brain start.
     serverEnv: { [CLOUD_LAUNCH_ENV.launchId]: launchId, [CLOUD_LAUNCH_ENV.join]: joinCode, ADE_MIN_VERSION: minVersion },
     onMade: (instance) => [
@@ -2038,6 +2104,19 @@ function runnerLaunchFactsOf(row: LaunchRow): CloudRunnerLaunchFacts | null {
 
 const RUNNER_COMPUTER_BUSY_MESSAGE = `This chat's ${BRAND.CLOUD_NAME} runner is already being started. Try again in a moment.`;
 
+/** The refusal of a runner bigger than the one the chat has, or full where it has a standard one, which no resize changes. */
+function runnerTooSmall(has: CloudSize, wanted: CloudSize, { starting = false }: { starting?: boolean } = {}): Response {
+  const [why, wayOut, next] = cloudShapeLacksKind(has, wanted)
+    ? ["isn't a full computer like", "delete it", "a full one"]
+    : ["is smaller than", starting ? "resize or delete it" : "resize it or delete it", "a larger one"];
+  const act = starting ? `Wait for it to finish, then ${wayOut}` : `${wayOut.charAt(0).toUpperCase()}${wayOut.slice(1)}`;
+  return fail(
+    "runner_too_small",
+    `This chat already has a ${runnerSizeName(has)} ${BRAND.CLOUD_NAME} runner${starting ? " starting" : ""}, which ${why} ${runnerSizeName(wanted)}. ${act} before starting ${next}.`,
+    409,
+  );
+}
+
 /**
  * Reuses a live borrowed runner (or an in-flight runner launch) for the same
  * chat + OS so repeated or concurrent tool calls share one runner per OS.
@@ -2054,12 +2133,8 @@ async function liveRunnerLaunchAnswer(
   const computer = await liveRunnerComputerForChat(env, userId, chatSessionId, { os: match.os });
   if (computer) {
     const existingSize = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-    if (match.os === "linux" && match.explicitSize && existingSize && !runnerHolds(existingSize, match.size)) {
-      return fail(
-        "runner_too_small",
-        `This chat already has a ${runnerSizeName(existingSize)} ${BRAND.CLOUD_NAME} runner, which is smaller than ${runnerSizeName(match.size)}. Resize it or delete it before starting a larger one.`,
-        409,
-      );
+    if (match.os === "linux" && match.explicitSize && existingSize && !cloudShapeHolds(existingSize, match.size)) {
+      return runnerTooSmall(existingSize, match.size);
     }
     const made = await env.DB.prepare("select * from cloud_launches where user_id = ? and instance_id = ? and kind = 'runner' order by created_at desc limit 1")
       .bind(userId, computer.instance_id).first<LaunchRow>();
@@ -2096,12 +2171,8 @@ async function liveRunnerLaunchAnswer(
     if (!facts || facts.os !== match.os) continue;
     if (match.os === "linux") {
       const liveSize = sizeOfKey(facts.shapeId ?? facts.sizeId) ?? cloudSizeForTier("small")!;
-      if (!runnerHolds(liveSize, match.size)) {
-        return fail(
-          "runner_too_small",
-          `This chat already has a ${runnerSizeName(liveSize)} ${BRAND.CLOUD_NAME} runner starting, which is smaller than ${runnerSizeName(match.size)}. Wait for it to finish, then resize or delete it before starting a larger one.`,
-          409,
-        );
+      if (!cloudShapeHolds(liveSize, match.size)) {
+        return runnerTooSmall(liveSize, match.size, { starting: true });
       }
     }
     return json(recordOf(row, now), 200);
@@ -2255,7 +2326,10 @@ async function handleRunnerStart(
   const rawAdProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const proofChatId = typeof rawAdProof?.chatId === "string" && ROW_ID.test(rawAdProof.chatId.trim()) ? rawAdProof.chatId.trim() : null;
   const proofMessageId = typeof rawAdProof?.messageId === "string" && ROW_ID.test(rawAdProof.messageId.trim()) ? rawAdProof.messageId.trim() : null;
-  const adProof = proofChatId && proofMessageId ? { request, chatId: proofChatId, messageId: proofMessageId } : undefined;
+  // One message lowers one computer's price: a chat on a cloud computer borrows at full price.
+  const adProof = proofChatId && proofMessageId && !(await chatHasOwnCloudComputer(env, userId, chatSessionId))
+    ? { request, chatId: proofChatId, messageId: proofMessageId }
+    : undefined;
 
   const serverEnv: Record<string, string> = {
     [CLOUD_LAUNCH_ENV.launchId]: launchId,
@@ -2745,30 +2819,23 @@ async function markContinuedLaneKept(env: CloudEnv, row: LaunchRow, computer: Co
   return true;
 }
 
-/** How long an owed delete's free time may run before the meter would start again: never in practice (it is reported long before). */
-const DELETE_OWED_FREE_MS = 365 * 86_400_000;
-/** Failed tries after which an owed delete is reported, then every `DELETE_OWED_REPORT_EVERY` more (one try a tick, a minute). */
-const DELETE_OWED_REPORT_AFTER = 10;
-const DELETE_OWED_REPORT_EVERY = 60;
-
-type DeleteOwed = { who: string; reason: string; owed: true; launchId: string; tries: number; code: string; triedAt: number };
-
-const providerCodeOf = (error: unknown): string => error instanceof CloudProviderError ? error.code : error instanceof Error ? error.name : "unknown";
+/** The reason of an undone move's delete of its new computer (`undoMove` in moves.ts), whose launch may have ended well. */
+export const MOVE_UNDONE_DELETE_REASON = "move_failed";
 
 /**
- * A cancel's delete the provider refused. The computer is gone for the person
+ * A cancel's (or an undone move's) delete the provider refused. The computer is gone for the person
  * from now (it holds no place and reads as deleted, as a Mac waiting on its
  * save does: `mac_delete_after_save_at` holds both kinds), it charges nothing
  * from the delete's moment (`deleteOwedMeterStatements`), and a stop is
  * tried so it doesn't run while it waits. The sweep tries the delete again.
  */
-async function markDeleteOwed(env: CloudEnv, provider: CloudProvider, row: LaunchRow, computer: ComputerRow, why: { who: string; reason: string }, now: number, error: unknown): Promise<void> {
+export async function markDeleteOwed(env: CloudEnv, provider: CloudProvider, row: Pick<LaunchRow, "launch_id" | "user_id">, computer: ComputerRow, why: { who: string; reason: string }, now: number, error: unknown): Promise<void> {
   const code = providerCodeOf(error);
   const owed: DeleteOwed = { ...why, owed: true, launchId: row.launch_id, tries: 1, code, triedAt: now };
   const fresh = computer.mac_delete_after_save_at == null;
   await env.DB.batch([
     // Only one not marked yet starts its free time: a cancel sent again finds it marked.
-    ...(fresh ? deleteOwedMeterStatements(env, computer, now, now + DELETE_OWED_FREE_MS) : []),
+    ...(fresh ? deleteOwedMeterStatements(env, computer, now) : []),
     env.DB.prepare(`
       update cloud_computers set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?), mac_delete_after_save_json = coalesce(mac_delete_after_save_json, ?)
       where instance_id = ? and user_id = ? and deleted_at is null
@@ -2778,74 +2845,52 @@ async function markDeleteOwed(env: CloudEnv, provider: CloudProvider, row: Launc
   await stopOwedComputer(env, provider, computer, now);
 }
 
-const DELETE_OWED_STOP_REASON = "delete_owed";
-
 /**
- * The server's own stop of a computer whose delete is owed, written as such:
- * its status and a `stop` power row with reason `delete_owed` (a Mac's stop
- * writes its own, with the same reason), never left for the tick to log as a
- * stop it saw (`seen_by_tick`). A stop that fails changes nothing: the
- * computer charges nothing either way, and the next tick tries again.
- */
-async function stopOwedComputer(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, now: number): Promise<void> {
-  if (!isMeteredStatus(computer.status)) return;
-  try {
-    const status = await provider.stopInstance(computer.instance_id, DELETE_OWED_STOP_REASON);
-    if (isMacRow(computer)) return;
-    const statements = statusChangeStatements(env, computer, status, now, DELETE_OWED_STOP_REASON);
-    if (statements.length) await env.DB.batch(statements);
-  } catch (error) {
-    logCloud("cloud.delete_owed_stop_failed", { instanceId: computer.instance_id, code: providerCodeOf(error) });
-  }
-}
-
-/**
- * Whether an owed delete still may go: its launch is still cancelled and was
- * never a keep, and the computer is still that launch's (a cancel's or a
- * Retry's keep clears `request_id`).
+ * Whether an owed delete still may go. For a launch: it was cancelled, or was a
+ * borrowed computer's and failed (its delete is owed as well: `handleRunnerStart`,
+ * `leftByCancel`), it was never a keep, and the computer is still that launch's
+ * (`request_id` cleared on keep); an undone move's new computer goes whatever its
+ * launch says, as it may have signed in before the move failed and nobody ever
+ * got it. For a borrowed computer whose chat went: it is still that chat's in
+ * `cloud_chat_runners`. One deleted itself (`asked`) always goes.
  */
 async function deleteStillOwed(env: CloudEnv, computer: ComputerRow, owed: DeleteOwed): Promise<boolean> {
-  if (!launchOwnsComputer(computer, owed.launchId)) return false;
-  const launch = await env.DB.prepare(`
-    select 1 as owed from cloud_launches where launch_id = ? and user_id = ? and state = 'cancelled' and coalesce(error, '') <> ?
-  `).bind(owed.launchId, computer.user_id, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT).first<{ owed: number }>();
-  return launch != null;
+  if (owed.launchId != null) {
+    if (!launchOwnsComputer(computer, owed.launchId)) return false;
+    if (owed.reason === MOVE_UNDONE_DELETE_REASON) return true;
+    const launch = await env.DB.prepare(`
+      select 1 as owed from cloud_launches where launch_id = ? and user_id = ? and (state = 'cancelled' or (state = 'failed' and kind = 'runner')) and coalesce(error, '') <> ?
+    `).bind(owed.launchId, computer.user_id, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT).first<{ owed: number }>();
+    return launch != null;
+  }
+  return owed.asked === true || owed.runnerChatId != null && await isBorrowedBy(env, computer, owed.runnerChatId);
 }
 
 /** An owed delete that may not go any more: the computer is the person's again, and its meter runs from now. */
 async function dropDeleteOwed(env: CloudEnv, computer: ComputerRow, now: number): Promise<void> {
-  const statements: D1PreparedStatement[] = [];
-  if (computer.awake_since != null && computer.awake_since > now && computer.free_wake_started_at != null) {
-    const guard = statusGuard(computer);
-    statements.push(
-      ...freeWakeStatements(env, computer, now, guard),
-      env.DB.prepare(`update cloud_computers set awake_since = ?, free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
-        .bind(now, computer.instance_id, ...guard.binds),
-    );
-  }
-  statements.push(env.DB.prepare(`
+  await endFreeWindow(env, computer, now);
+  await env.DB.prepare(`
     update cloud_computers set mac_delete_after_save_at = null, mac_delete_after_save_json = null where instance_id = ? and mac_delete_after_save_at = ?
-  `).bind(computer.instance_id, computer.mac_delete_after_save_at));
-  await env.DB.batch(statements);
+  `).bind(computer.instance_id, computer.mac_delete_after_save_at).run();
   reportCloudFailure("cloud.delete_owed_dropped", { instanceId: computer.instance_id, requestId: computer.request_id });
 }
 
 const MAC_SAVE_STUCK_MS = 60 * 60_000;
 
 /**
- * The computers whose launch delete waits: Macs a launch's delete marked
- * while their drive saved, and cancels' deletes the provider refused (owed).
- * Each is deleted now, with the reason its launch gave. A Mac still saving
- * refuses again and stays marked for the next tick; an owed one counts the
- * try, is stopped while awake, and is reported after `DELETE_OWED_REPORT_AFTER`.
+ * The computers whose delete waits: Macs marked while their drive saved, and
+ * the owed ones (`owedDeletes.ts`): cancels' deletes the provider refused, and
+ * borrowed computers deleted themselves (`deleteComputerAsAsked`) or with their
+ * chat (`releaseBorrowedComputersForChats`). Each is deleted now, with the reason
+ * its mark gives. A Mac still saving refuses again and stays marked for the
+ * next tick; an owed one is one more `tryOwedDelete`.
  */
 async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: number): Promise<void> {
   // Each kind has its own share of the tick, and owed deletes go in the order of their last try: deletes the
   // provider refuses for hours can't hide newer ones, or the Macs waiting on a save.
-  const owedSql = "case when json_valid(mac_delete_after_save_json) then json_extract(mac_delete_after_save_json, '$.owed') end";
-  const markSql = (path: string) => `case when json_valid(mac_delete_after_save_json) then json_extract(mac_delete_after_save_json, '${path}') end`;
-  // A Mac NoMac refused outright waits `MAC_DELETE_REFUSED_RETRY_MS` between tries; deleted Macs whose after-steps failed are retried.
-  await finishAfterSteps(env, now, markSql);
+  const owedSql = markSql("$.owed");
+  // A Mac NoMac refused outright waits `MAC_DELETE_REFUSED_RETRY_MS` between tries; deleted computers whose after-steps failed are retried.
+  await finishAfterSteps(env, provider, now, UNJOINED_PER_TICK);
   const [macs, owedRows] = await Promise.all([
     env.DB.prepare(`
       select * from cloud_computers where mac_delete_after_save_at is not null and deleted_at is null and coalesce(${owedSql}, 0) <> 1
@@ -2858,15 +2903,25 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
     `).bind(UNJOINED_PER_TICK).all<ComputerRow>(),
   ]);
   for (const computer of [...(macs.results ?? []), ...(owedRows.results ?? [])]) {
-    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; launchId?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
-    // A person's (or an agent's) own delete of a Mac (`handleDelete`): what it runs after the delete runs here, once.
+    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; launchId?: unknown; runnerChatId?: unknown; asked?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
+    // What the delete that marked it runs once the computer is gone (a Mac's or a borrowed computer's) runs here, once.
     const after = why?.after && typeof why.after === "object" ? why.after as AfterSteps : null;
     const args = {
       who: typeof why?.who === "string" ? why.who : after || why?.who === null ? null : "launch_cancel",
       reason: typeof why?.reason === "string" ? why.reason : "launch_cancelled",
     };
-    const owed: DeleteOwed | null = why?.owed === true && typeof why.launchId === "string"
-      ? { ...args, who: args.who ?? "launch_cancel", owed: true, launchId: why.launchId, tries: typeof why.tries === "number" ? why.tries : 1, code: "", triedAt: now }
+    const owed: DeleteOwed | null = why?.owed === true && (typeof why.launchId === "string" || typeof why.runnerChatId === "string")
+      ? {
+          ...args,
+          ...(after ? { after: after as DeleteOwed["after"] } : {}),
+          owed: true,
+          launchId: typeof why.launchId === "string" ? why.launchId : null,
+          ...(typeof why.runnerChatId === "string" ? { runnerChatId: why.runnerChatId } : {}),
+          ...(why.asked === true ? { asked: true as const } : {}),
+          tries: typeof why.tries === "number" ? why.tries : 1,
+          code: "",
+          triedAt: now,
+        }
       : null;
     if (owed && !await deleteStillOwed(env, computer, owed)) {
       await dropDeleteOwed(env, computer, now).catch((error: unknown) => {
@@ -2874,23 +2929,14 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
       });
       continue;
     }
+    if (owed) {
+      if (await tryOwedDelete(env, provider, computer, owed, now) && after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
+      continue;
+    }
     try {
       await deleteComputer(env, provider, computer, args, now);
-      if (owed) logCloud("cloud.delete_owed_done", { launchId: owed.launchId, instanceId: computer.instance_id, tries: owed.tries + 1 });
-      if (after) await runAfterSteps(env, computer, after, now, why?.reason);
+      if (after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
     } catch (error) {
-      if (owed) {
-        const tries = owed.tries + 1;
-        const code = providerCodeOf(error);
-        await env.DB.prepare("update cloud_computers set mac_delete_after_save_json = ? where instance_id = ? and deleted_at is null and mac_delete_after_save_at = ?")
-          .bind(JSON.stringify({ ...owed, tries, code, triedAt: now }), computer.instance_id, computer.mac_delete_after_save_at).run();
-        logCloud("cloud.delete_owed_try_failed", { launchId: owed.launchId, instanceId: computer.instance_id, tries, code });
-        if (tries === DELETE_OWED_REPORT_AFTER || (tries > DELETE_OWED_REPORT_AFTER && (tries - DELETE_OWED_REPORT_AFTER) % DELETE_OWED_REPORT_EVERY === 0)) {
-          reportCloudFailure("cloud.delete_owed_stuck", { launchId: owed.launchId, instanceId: computer.instance_id, tries, code });
-        }
-        await stopOwedComputer(env, provider, computer, now);
-        continue;
-      }
       if (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE) {
         // A save takes minutes; one NoMac still refuses after an hour is a drive DAEX pays for and nobody uses.
         // Reported once a Mac; it is tried every tick still.
@@ -2915,93 +2961,6 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
 
 /** How long a Mac NoMac refused to delete outright waits before the sweep tries it again. */
 const MAC_DELETE_REFUSED_RETRY_MS = 60 * 60_000;
-/** Failed tries of a deleted Mac's after-steps between reports (one a tick, after the first). */
-const AFTER_STEPS_REPORT_EVERY = 60;
-
-/** A person's delete's after-steps, as its mark keeps them (`MacDeleteAfterSave.after`), read loosely. */
-type AfterSteps = { personDeletedLane?: unknown; laneId?: unknown; machineKey?: unknown; keepChats?: unknown; keepBackups?: unknown; botDeleted?: unknown };
-
-/**
- * Records a retry mark on an already-closed computer row (`deleted_at is not null`)
- * when `afterComputerDeleted` did not finish (for example a transient D1 or R2
- * error deleting saved chats or `@` menus), so `finishAfterSteps` retries it on
- * later cron ticks without re-invoking the provider's delete.
- */
-export async function scheduleAfterDeleteRetry(
-  env: CloudEnv,
-  computer: Pick<ComputerRow, "instance_id" | "user_id">,
-  after: { personDeletedLane: boolean; laneId: string | null; machineKey: string | null } & AfterDeleteOptions,
-  now: number,
-  reason?: string,
-): Promise<void> {
-  await env.DB.prepare(`
-    update cloud_computers
-    set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?),
-        mac_delete_after_save_json = ?
-    where instance_id = ? and user_id = ? and deleted_at is not null
-  `).bind(now, JSON.stringify({ ...(reason ? { reason } : {}), after }), computer.instance_id, computer.user_id).run();
-}
-
-/** Merges facts into a marked Mac's mark (`mac_delete_after_save_json`). */
-async function setMarkFacts(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "mac_delete_after_save_at">, facts: Record<string, unknown>): Promise<void> {
-  await env.DB.prepare(`
-    update cloud_computers set mac_delete_after_save_json = json_patch(case when json_valid(mac_delete_after_save_json) then mac_delete_after_save_json else '{}' end, ?)
-    where instance_id = ? and mac_delete_after_save_at = ?
-  `).bind(JSON.stringify(facts), computer.instance_id, computer.mac_delete_after_save_at ?? null).run();
-}
-
-/**
- * What a person's delete runs once its Mac is gone (`afterComputerDeleted`), held in the closed row's mark until it
- * ran: `afterDone` then. A failure stays for the next tick (`finishAfterSteps`), reported on the first and every
- * `AFTER_STEPS_REPORT_EVERY` more. Never throws.
- */
-async function runAfterSteps(env: CloudEnv, computer: ComputerRow, after: AfterSteps, now: number, reason?: unknown): Promise<void> {
-  try {
-    // The lane and key as at the delete: the close clears the row's lane.
-    const text = (value: unknown, fallback: string | null | undefined) => (typeof value === "string" ? value : fallback ?? null);
-    // Legacy non-Mac retry marks (`scheduleAfterDeleteRetry`) stored `{ after }` without `reason`;
-    // fall back to the computer's earliest delete-log reason so pre-deploy `bot_moved`/`moved` retries keep their data.
-    let effectiveReason = typeof reason === "string" ? reason : null;
-    if (effectiveReason == null && (after.keepChats !== true || after.keepBackups !== true)) {
-      const logged = await env.DB.prepare(
-        "select reason from cloud_delete_log where user_id = ? and instance_id = ? order by created_at asc limit 1",
-      ).bind(computer.user_id, computer.instance_id).first<{ reason: string }>();
-      effectiveReason = logged?.reason ?? null;
-    }
-    const finished = await afterComputerDeleted(
-      env,
-      { ...computer, lane_id: text(after.laneId, computer.lane_id), machine_key: text(after.machineKey, computer.machine_key) },
-      after.personDeletedLane === true,
-      afterDeleteOptionsFor(effectiveReason, after),
-    );
-    // Done only when every step went: a step that failed is tried again at the next tick.
-    if (!finished) throw new Error("A step after the delete didn't finish.");
-    await setMarkFacts(env, computer, { afterDone: true });
-  } catch (error) {
-    const prior = parseJsonColumn<{ afterTries?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.instance_id, column: "mac_delete_after_save_json" });
-    const afterTries = (typeof prior?.afterTries === "number" ? prior.afterTries : 0) + 1;
-    await setMarkFacts(env, computer, { afterTries, afterTriedAt: now }).catch(() => undefined);
-    if (afterTries === 1 || afterTries % AFTER_STEPS_REPORT_EVERY === 0) {
-      reportCloudFailure("cloud.mac_delete_after_steps_failed", { instanceId: computer.instance_id, tries: afterTries, message: error instanceof Error ? error.name : "unknown" });
-    }
-  }
-}
-
-/**
- * Deleted Macs whose after-steps (`runAfterSteps`) haven't run to the end: tried again, a share of the tick, the
- * longest waiting first (by the last try, else the mark), so rows that keep failing never hold the rest back.
- */
-async function finishAfterSteps(env: CloudEnv, now: number, markSql: (path: string) => string): Promise<void> {
-  const rows = (await env.DB.prepare(`
-    select * from cloud_computers where deleted_at is not null and mac_delete_after_save_at is not null
-      and ${markSql("$.after")} is not null and ${markSql("$.afterDone")} is null
-    order by coalesce(${markSql("$.afterTriedAt")}, mac_delete_after_save_at) limit ?
-  `).bind(UNJOINED_PER_TICK).all<ComputerRow>()).results ?? [];
-  for (const computer of rows) {
-    const why = parseJsonColumn<{ after?: AfterSteps; reason?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.instance_id, column: "mac_delete_after_save_json" });
-    await runAfterSteps(env, computer, why?.after ?? {}, now, why?.reason);
-  }
-}
 
 /**
  * A cancelled launch whose computer a keep already gave to the person (a

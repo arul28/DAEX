@@ -17,7 +17,7 @@ import { Cloud } from "@phosphor-icons/react";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
-import { cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText } from "../../../shared/cloudMac";
+import { canBorrowCloudRunnerOs, cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText } from "../../../shared/cloudMac";
 import {
   cloudMentionOsLabel,
   cloudMentionSizeLabel,
@@ -44,6 +44,8 @@ export type ComposerCloudInfo = {
   macDetail: string | null;
   tiers: CloudTier[];
   sizeDetails: Partial<Record<CloudMentionSize, string>>;
+  /** When this chat already runs on a DAEX Cloud computer, its OS (same OS cannot be borrowed). */
+  hostCloudOs?: CloudMentionOs | null;
 };
 
 // Theme-safe semantic classes so the chip stays legible on both dark and light themes.
@@ -69,24 +71,29 @@ function markHtml(node: ReactElement): string {
 const CLOUD_MARK_HTML = markHtml(createElement(Cloud, { size: 12, weight: "duotone" }));
 
 /** Summarize the account's DAEX Cloud catalog for the `@DAEX Cloud` chip popovers. */
-export function composerCloudInfo(account: CloudAccountState | null | undefined): ComposerCloudInfo {
+export function composerCloudInfo(
+  account: CloudAccountState | null | undefined,
+  hostCloudOs: CloudMentionOs | null = null,
+): ComposerCloudInfo {
   const catalog = cloudCatalogOf(account ?? null);
   const tiers = cloudTiers(catalog);
   const macOffer = cloudMacOfferOf(account ?? null);
   const ads = cloudAdsViewOf(account ?? null);
   const words = cloudUnitWords(account ?? null);
+  // A chat on a cloud computer pays the full price for one it borrows: its ads cover its own.
+  const fullPriceFirst = hostCloudOs ? false : undefined;
   const sizeDetails: Partial<Record<CloudMentionSize, string>> = {
     auto: "Agent picks for the task",
   };
   for (const tier of tiers) {
-    const rate = cloudRateText(cloudTierRatePair(tier), ads, words, "hour");
+    const rate = cloudRateText(cloudTierRatePair(tier), ads, words, "hour", fullPriceFirst);
     const kind = tier.type === "vm" ? " · Docker/Android" : "";
     sizeDetails[tier.id] = `${tier.cpu} CPU · ${tier.memoryGb} GB${kind}${rate ? ` · ${rate}` : ""}`;
   }
   const macDetail = macOffer
     ? [
       cloudMacShapeText(macOffer),
-      cloudRateText(cloudMacRatePair(macOffer), ads, words, "minute"),
+      cloudRateText(cloudMacRatePair(macOffer), ads, words, "minute", fullPriceFirst),
     ].filter(Boolean).join(" · ")
     : null;
   return {
@@ -94,13 +101,30 @@ export function composerCloudInfo(account: CloudAccountState | null | undefined)
     macDetail,
     tiers,
     sizeDetails,
+    hostCloudOs,
   };
+}
+
+function isSameHostCloudOs(os: CloudMentionOs, info: ComposerCloudInfo): boolean {
+  return !canBorrowCloudRunnerOs(os, info.hostCloudOs ?? null);
 }
 
 /** Segments editable on this chip, in Tab order. Mac has one fixed spec, so no Size segment. */
 export function cloudChipSegments(mention: CloudMention, info: ComposerCloudInfo): CloudChipSegment[] {
   const normalized = normalizeCloudMention(mention);
-  if (normalized.os === "mac") return ["os"];
+  if (normalized.os === "mac") {
+    // On a cloud Linux host, Mac is the only borrowable OS (no switch to Linux).
+    if (info.hostCloudOs === "linux") return [];
+    return ["os"];
+  }
+  if (info.hostCloudOs === "linux") {
+    // Same OS as the host computer: only offer switching to Mac when available.
+    return info.macAvailable ? ["os"] : [];
+  }
+  if (info.hostCloudOs === "mac") {
+    // On a cloud Mac host, Linux is the only borrowable OS (size still editable).
+    return ["size"];
+  }
   return info.macAvailable ? ["os", "size"] : ["size"];
 }
 
@@ -111,10 +135,29 @@ export function cloudChipOptions(
   currentMention?: CloudMention | null,
 ): CloudChipOption[] {
   if (segment === "os") {
-    const options: CloudChipOption[] = [
-      { value: "linux", label: "Linux", detail: "Small to X-Large · Electron, Docker, Android" },
-    ];
-    if (info.macAvailable) {
+    const options: CloudChipOption[] = [];
+    if (info.hostCloudOs === "linux") {
+      if (currentMention?.os === "linux") {
+        options.push({
+          value: "linux",
+          label: "Linux",
+          detail: "This chat already runs on Linux",
+          disabled: true,
+        });
+      }
+    } else {
+      options.push({ value: "linux", label: "Linux", detail: "Small to X-Large · Electron, Docker, Android" });
+    }
+    if (info.hostCloudOs === "mac") {
+      if (currentMention?.os === "mac") {
+        options.push({
+          value: "mac",
+          label: "Mac",
+          detail: "This chat already runs on a Mac",
+          disabled: true,
+        });
+      }
+    } else if (info.macAvailable) {
       options.push({ value: "mac", label: "Mac", detail: info.macDetail ?? "macOS · Xcode & iOS" });
     } else if (currentMention?.os === "mac") {
       options.push({
@@ -141,7 +184,8 @@ export function cloudChipOptions(
 }
 
 /** Default mention when picking `DAEX Cloud` from the `@` menu. */
-export function initialCloudMention(): CloudMention {
+export function initialCloudMention(info?: Pick<ComposerCloudInfo, "hostCloudOs" | "macAvailable"> | null): CloudMention {
+  if (info?.hostCloudOs === "linux" && info.macAvailable) return { os: "mac", size: null };
   return { os: "linux", size: "auto" };
 }
 
@@ -164,12 +208,14 @@ export function renderCloudChip(
 ): void {
   const normalized = normalizeCloudMention(mention);
   const macUnavailable = normalized.os === "mac" && !info.macAvailable;
+  const sameOs = isSameHostCloudOs(normalized.os, info);
+  const unavailable = macUnavailable || sameOs;
   const token = formatCloudMentionToken(normalized);
   chip.dataset.composerChipText = token;
   chip.dataset.cloudOs = normalized.os;
-  if (macUnavailable) chip.dataset.cloudUnavailable = "true";
+  if (unavailable) chip.dataset.cloudUnavailable = "true";
   else delete chip.dataset.cloudUnavailable;
-  chip.className = macUnavailable ? COMPOSER_CLOUD_CHIP_UNAVAILABLE_CLASS : COMPOSER_CLOUD_CHIP_CLASS;
+  chip.className = unavailable ? COMPOSER_CLOUD_CHIP_UNAVAILABLE_CLASS : COMPOSER_CLOUD_CHIP_CLASS;
   chip.title = cloudChipHoverTitle(normalized, info);
   chip.replaceChildren();
 
@@ -177,7 +223,7 @@ export function renderCloudChip(
   name.className = NAME_CLASS;
   if (CLOUD_MARK_HTML) {
     const mark = document.createElement("span");
-    mark.className = macUnavailable ? MARK_UNAVAILABLE_CLASS : MARK_CLASS;
+    mark.className = unavailable ? MARK_UNAVAILABLE_CLASS : MARK_CLASS;
     mark.setAttribute("aria-hidden", "true");
     mark.innerHTML = CLOUD_MARK_HTML;
     name.appendChild(mark);
@@ -189,10 +235,12 @@ export function renderCloudChip(
   name.append(label);
   chip.appendChild(name);
 
+  const editableSegments = cloudChipSegments(normalized, info);
+  const osEditable = editableSegments.includes("os");
   // Always show OS segment so the chip clearly communicates Linux vs Mac,
-  // clickable whenever Mac is available (or when switching back from Mac).
+  // clickable only when another OS is actually available to switch to.
   const osPart = document.createElement("span");
-  if (info.macAvailable || normalized.os === "mac") {
+  if (osEditable) {
     osPart.dataset.cloudSegment = "os";
     osPart.tabIndex = 0;
     osPart.setAttribute("role", "button");
@@ -201,10 +249,14 @@ export function renderCloudChip(
   } else {
     osPart.className = SEGMENT_STATIC_CLASS;
   }
-  osPart.textContent = macUnavailable ? `${cloudMentionOsLabel(normalized.os)} · unavailable` : cloudMentionOsLabel(normalized.os);
+  osPart.textContent = sameOs
+    ? `${cloudMentionOsLabel(normalized.os)} · this computer`
+    : macUnavailable
+      ? `${cloudMentionOsLabel(normalized.os)} · unavailable`
+      : cloudMentionOsLabel(normalized.os);
   chip.appendChild(osPart);
 
-  if (normalized.os === "linux") {
+  if (normalized.os === "linux" && !sameOs) {
     const sizePart = document.createElement("span");
     sizePart.dataset.cloudSegment = "size";
     sizePart.tabIndex = 0;
@@ -218,6 +270,12 @@ export function renderCloudChip(
 
 export function cloudChipHoverTitle(mention: CloudMention, info: ComposerCloudInfo): string {
   const normalized = normalizeCloudMention(mention);
+  if (isSameHostCloudOs(normalized.os, info)) {
+    const other = normalized.os === "linux"
+      ? (info.macAvailable ? "click to switch to Mac" : "run commands directly here")
+      : "click to switch to Linux";
+    return `${BRAND.CLOUD_NAME} · This chat already runs on ${cloudMentionOsLabel(normalized.os)} — ${other}`;
+  }
   if (normalized.os === "mac") {
     return [
       BRAND.CLOUD_NAME,

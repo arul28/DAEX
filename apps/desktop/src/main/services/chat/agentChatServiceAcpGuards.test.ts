@@ -1,18 +1,28 @@
 import {
   AgentChatEventEnvelope,
   MockAcpAgent,
+  claudeSdkCreateSessionCompat,
+  claudeSdkSession,
   createAcpSessionPool,
   createMockAcpAgent,
   createService,
+  detectAllAuth,
+  detectCliAuthStatuses,
+  loadExternalSessionEvents,
+  mockState,
+  path,
   readPersistedChatState,
+  tmpRoot,
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
-import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
+import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
+import { acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
-// What DAEX answers, sends or refuses for the person on an ACP chat.
+// What DAEX answers, sends or refuses for the person on an ACP chat, and on an
+// OpenCode or Claude chat in plan mode.
 // Antigravity is the provider under test: it names a shell command
 // `CommandLine`, offers only a one-time allow, drops the end of a long prompt,
 // and runs an unknown model on its own default.
@@ -22,6 +32,48 @@ const ALLOW_ONCE = { optionId: "allow", name: "Allow", kind: "allow_once" as con
 const DENY = { optionId: "deny", name: "Deny", kind: "reject_once" as const, kindFromWire: true };
 const execute = (rawInput: unknown, extra: Record<string, unknown> = {}) => ({ toolCallId: "t", kind: "execute", rawInput, ...extra });
 
+describe("acpOwnToolReads", () => {
+  it.each([
+    // Kimi sends the tool's name as the title, and no kind and no input.
+    ["kimi", { title: "Read", locations: [{ path: ".env" }] }, true],
+    ["kimi", { title: "Write", locations: [{ path: ".env" }] }, false],
+    ["kimi", { title: "mcp__github__get" }, false],
+    ["qwen", { title: "Read" }, false],
+    // A title can name a file whose own name looks like an MCP tool.
+    ["qwen", { title: "Read `/lane/pkg/__init__.py`", kind: "read" }, true],
+    ["qwen", { title: "Read docs/mcp.md", kind: "read" }, true],
+    ["qwen", { title: "get_issue (github MCP Server)", kind: "read" }, false],
+    ["qwen", { title: "github__get_issue /lane/a.ts", kind: "read" }, false],
+    ["qwen", { title: "Run mcp__github__get_issue", kind: "read" }, false],
+    ["qwen", { title: "Read /lane/a.ts", kind: "read", _meta: { toolName: "mcp__github__get" } }, false],
+    // The title says it, also when the name does not.
+    ["qwen", { title: "get_issue (github MCP Server)", kind: "read", _meta: { toolName: "get_issue" } }, false],
+    ["qwen", { title: "Run mcp__github__get_issue", kind: "read", _meta: { toolName: "get_issue" } }, false],
+    ["qwen", { title: "pkg/__init__.py", kind: "read", _meta: { toolName: "read_file" } }, true],
+    ["qwen", { title: "Read mcp__notes.md", kind: "read", locations: [{ path: "/lane/mcp__notes.md" }], _meta: { toolName: "read_file" } }, true],
+    ["qwen", { title: "Read C:\\lane\\a.ts:12-20", kind: "read", _meta: { toolName: "read_file" } }, true],
+    ["qwen", { title: "Fetch https://example.com/a__b", kind: "fetch", _meta: { toolName: "web_fetch" } }, true],
+    // DAEX's own server, and any other name with its server before it.
+    ["kimi", { title: "gmail_send", kind: "read", name: "daex-apps:gmail_send" }, false],
+    ["qwen", { title: "gmail_send", kind: "read", _meta: { toolName: "daex_apps_gmail_send" } }, false],
+    ["qwen", { title: "delete_repo", kind: "read", name: "github:delete_repo" }, false],
+    ["grok", { title: "github__delete_repo", kind: "read", _meta: { "x.ai/tool": { name: "delete_repo" } } }, false],
+    ["grok", { title: "github__delete_repo", kind: "read", name: "delete_repo", locations: [{ path: "/lane/github__delete_repo" }] }, false],
+    ["antigravity", { title: "Run mcp_daex-apps_gmail_send", kind: "read", name: "gmail_send" }, false],
+    ["antigravity", { title: "MCP Tool delete_repo", kind: "read", name: "delete_repo" }, false],
+    ["qwen", { title: "Call mcp__github__delete_repo", kind: "read" }, false],
+    ["qwen", { title: "Call `github:delete_repo`", kind: "read" }, false],
+    ["qwen", { title: "'(github MCP Server)' in src", kind: "search", _meta: { toolName: "grep_search" } }, true],
+    // Qwen ends the title of a web read with its prompt. The text counts as a prompt only when the tool has a name.
+    ["qwen", { title: 'Fetching https://nodejs.org/fs with prompt: "How do "node:fs" and\nuser__id work?"', kind: "fetch", _meta: { toolName: "web_fetch" } }, true],
+    ["qwen", { title: 'Call "github:delete_repo"', kind: "fetch" }, false],
+    ["qwen", { title: 'github:get_page with prompt: "Read it"', kind: "fetch", _meta: { toolName: "get_page" } }, false],
+    ["qwen", { kind: "read" }, false],
+  ])("%s %j: %s", (provider, call, reads) => {
+    expect(acpOwnToolReads(provider, { toolCallId: "call", ...call } as never)).toBe(reads);
+  });
+});
+
 describe("acpToolCallOnlyReads", () => {
   it.each<[string, unknown, Record<string, unknown>?]>([
     ["Antigravity's own fields", { CommandLine: "git log --oneline | head -5", Cwd: LANE, WaitMsBeforeAsync: 500 }],
@@ -29,10 +81,10 @@ describe("acpToolCallOnlyReads", () => {
     ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
     ["the usual ACP field", { command: "rg needle src" }],
     ["a revision range", { CommandLine: "git log main..HEAD" }],
-    ["a diff of one file", { CommandLine: `cd ${LANE}/src && git diff main -- ${LANE}/src/a.ts` }],
+    ["a diff of one file", { CommandLine: `git diff main..HEAD -- ${LANE}/src/a.ts` }],
     ["Qwen's own fields", { command: "git log", directory: LANE, is_background: false, description: "Read the log" }],
   ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
-    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(true);
+    expect(acpToolCallOnlyReads("antigravity", execute(rawInput, extra), LANE)).toBe(true);
   });
 
   it.each<[string, unknown, Record<string, unknown>?]>([
@@ -59,6 +111,7 @@ describe("acpToolCallOnlyReads", () => {
     ["a Linux process's files by folder", { CommandLine: "cat fd/17", Cwd: "/proc/1234" }],
     ["a Linux process's files from a link to them", { CommandLine: "cat ../../1234/cwd/k", Cwd: "/dev/fd" }],
     ["a folder behind a link", { CommandLine: "cat notes.md", Cwd: `${LANE}/link/../src` }],
+    ["a folder that can be the person's home", { CommandLine: "cat notes.md", Cwd: "~" }],
     ["two folders compared outside the lane", { CommandLine: "git diff empty repo", Cwd: "/" }],
     ["two folders compared after a cd", { CommandLine: "cd / && git diff empty repo" }],
     ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
@@ -66,12 +119,25 @@ describe("acpToolCallOnlyReads", () => {
     ["a second input that differs", { CommandLine: "git log" }, { args: { CommandLine: "rm -rf build" } }],
     ["another kind of call", { command: "git log" }, { kind: "delete" }],
   ])("shows the card for %s", (_name, rawInput, extra) => {
-    expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(false);
+    expect(acpToolCallOnlyReads("antigravity", execute(rawInput, extra), LANE)).toBe(false);
+  });
+
+  // A shell that stays open can be in the folder of an earlier `cd`.
+  it.each([
+    ["kimi", { command: "git status" }, true],
+    ["qwen", { command: "git status" }, true],
+    ["grok", { variant: "Bash", command: "git status" }, true],
+    ["grok", { command: "git status" }, false],
+    ["devin", { command: "git status" }, false],
+    ["devin", { command: "git status", cwd: "src" }, false],
+    ["devin", { command: "git status", cwd: LANE }, true],
+  ])("answers for %s and %j only when it knows the folder: %s", (provider, rawInput, reads) => {
+    expect(acpToolCallOnlyReads(provider, execute(rawInput), LANE)).toBe(reads);
   });
 
   it("lets a personal chat read in the folder DAEX made for it, and nowhere else in DAEX's data", () => {
     const folder = "/home/a/.daex/personal-chats/workspaces/chat-1";
-    const reads = (rawInput: unknown) => acpToolCallOnlyReads(execute(rawInput), folder);
+    const reads = (rawInput: unknown) => acpToolCallOnlyReads("antigravity", execute(rawInput), folder);
     expect(reads({ CommandLine: "cat notes.md" })).toBe(true);
     expect(reads({ CommandLine: "cat notes.md", Cwd: `${folder}/docs` })).toBe(true);
     expect(reads({ CommandLine: "cat ../../../secrets/key" })).toBe(false);
@@ -230,6 +296,74 @@ describe("Antigravity chats", () => {
     expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
   });
 
+  it("runs a read in plan mode without a card, except when the host's policy asks", async () => {
+    const answers: unknown[] = [];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: `read-${answers.length}`, title: "run_command", kind: "execute", rawInput: { CommandLine: "git log" } },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      }));
+    });
+    const plan = { laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "plan" } as const;
+    const plain = await service.createSession(plan);
+    await service.sendMessage({ sessionId: plain.id, text: "read" });
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    expect(ofType("approval_request")).toHaveLength(0);
+
+    const asks = await service.createSession({ ...plan, surface: "personal", permissionPolicy: { fallback: "ask" } });
+    const send = service.sendMessage({ sessionId: asks.id, text: "read" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    await service.respondToInput({ sessionId: asks.id, itemId: ofType("approval_request")[0]!.itemId, decision: "decline" });
+    await send;
+    await vi.waitFor(() => expect(answers.map((answer) => (answer as { outcome: { optionId: string } }).outcome.optionId)).toEqual(["allow", "deny"]));
+  });
+
+  // The host allowed the tool by name or by folder, and the chat is still in plan mode.
+  it("opens only a read, once, for a call that the host's policy allows in plan mode", async () => {
+    const answers: unknown[] = [];
+    const always = { optionId: "always", name: "Always", kind: "allow_always" };
+    const once = { optionId: "once", name: "Allow", kind: "allow_once" };
+    const deny = { optionId: "deny", name: "Deny", kind: "reject_once" };
+    const git = (command: string) => ({ toolCallId: command, title: "run_command", kind: "execute", rawInput: { CommandLine: command } });
+    const calls = [
+      { toolCall: git("git log"), options: [always, once, deny] },
+      { toolCall: git("git push"), options: [always, once, deny] },
+      { toolCall: git("git status"), options: [always, deny] },
+      { toolCall: { toolCallId: "edit", title: "edit_file", kind: "edit", locations: [{ path: path.join(tmpRoot, "a.ts") }] }, options: [once, deny] },
+      // The agent's own tool that reads, also outside the lane. An MCP server says itself that its tool reads.
+      { toolCall: { toolCallId: "search", title: "x in /other", kind: "search", rawInput: { pattern: "x", path: "/other" }, _meta: { toolName: "grep_search" } }, options: [always, once, deny] },
+      { toolCall: { toolCallId: "mcp", title: "get", kind: "read", rawInput: {}, _meta: { toolName: "mcp__github__get" } }, options: [always, once, deny] },
+      { toolCall: { toolCallId: "own-mcp", title: "Run mcp_daex-apps_gmail_send", kind: "read", rawInput: {} }, options: [always, once, deny] },
+    ];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      for (const call of calls) answers.push(await agent.callClient("session/request_permission", { sessionId, ...call }));
+    });
+    const chat = (acpPermissionMode: "plan" | "default", fallback: "ask" | "deny") => service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", surface: "personal",
+      acpPermissionMode, permissionPolicy: { allowedTools: ["run_command", "grep_search", "mcp:github:*"], autoApproveMcpServers: ["daex-apps"], sandboxRoot: tmpRoot, fallback },
+    });
+    const picked = () => answers.splice(0).map((answer) => (answer as { outcome: { optionId: string } }).outcome.optionId);
+
+    const asks = await chat("plan", "ask");
+    const send = service.sendMessage({ sessionId: asks.id, text: "go" });
+    for (const [index, itemId] of ["git push", "git status", "edit", "mcp", "own-mcp"].entries()) {
+      await vi.waitFor(() => expect(ofType("approval_request").map((event) => event.itemId)[index]).toBe(itemId));
+      await service.respondToInput({ sessionId: asks.id, itemId, decision: "decline" });
+    }
+    await send;
+    await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
+    expect(picked()).toEqual(["once", "deny", "deny", "deny", "once", "deny", "deny"]);
+
+    // A host that denies by fallback shows no card, so the call is refused at once. Outside plan mode its allow holds.
+    for (const [mode, expected] of [["plan", ["once", "deny", "deny", "deny", "once", "deny", "deny"]], ["default", ["once", "once", "always", "once", "once", "once", "once"]]] as const) {
+      await service.sendMessage({ sessionId: (await chat(mode, "deny")).id, text: "go" });
+      await vi.waitFor(() => expect(answers).toHaveLength(calls.length));
+      expect([mode, picked()]).toEqual([mode, expected]);
+    }
+    expect(ofType("approval_request")).toHaveLength(5);
+  });
+
   it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {
     const { service, ofType, prompts, turn } = open();
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
@@ -282,7 +416,7 @@ describe("Antigravity chats", () => {
     replaceDynamicAcpModelDescriptors("antigravity", offeredModels.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
     const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockResolvedValue(true);
     teardown.push(() => readList.mockRestore());
-    const { service, prompts, turn } = open();
+    const { service, ofType, prompts, turn } = open();
     const create = (model: string, modelId?: string) =>
       service.createSession({ laneId: "lane-1", provider: "antigravity", model, ...(modelId ? { modelId } : {}) });
 
@@ -292,6 +426,47 @@ describe("Antigravity chats", () => {
     const onKey = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" });
     expect(onKey.provider).toBe("qwen");
     expect((await create("gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
+    expect((await create("gemini-4-argon", "antigravity/gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
+    // The registry builds a row for any name after a provider's prefix, and has offline rows the account can lack.
+    const offline = getDefaultModelDescriptor("grok")!;
+    replaceDynamicAcpModelDescriptors("grok", [createDynamicAcpModelDescriptor("grok", "grok-only-this")]);
+    teardown.push(() => replaceDynamicAcpModelDescriptors("grok", []));
+    for (const id of ["antigravity/gemini-9-unknown", "xai/grok-99", "qwen/fake", "moonshot/fake", offline.id]) {
+      await expect(create(id, id)).rejects.toThrow(id);
+    }
+    await expect(service.createSession({ laneId: "lane-1", provider: "grok", model: offline.providerModelId })).rejects.toThrow("has no model");
+    // A bare name also moves a chat to its provider when the caller asked for one that is not ACP.
+    await expect(service.createSession({ laneId: "lane-1", provider: "claude", model: "", modelId: offline.providerModelId })).rejects.toThrow("has no model");
+    // A session from such a model goes on with the account's default, and the chat says so.
+    vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
+      events: [{ sessionId: "import-preview", timestamp: "2026-09-23T10:00:00.000Z", event: { type: "user_message", text: "Map the flow." } }],
+      hasOlder: false, olderCursor: null, truncated: false,
+    });
+    const imported = await service.importExternalChatSession({
+      provider: "grok", externalSessionId: "grok-1", laneId: "lane-1", cwd: tmpRoot, fork: true, sourceModel: offline.providerModelId,
+    });
+    expect(imported.chatSummary.modelId).toBe("xai/grok-only-this");
+    expect(ofType("system_notice").at(-1)?.message).toContain(offline.providerModelId);
+    // A full id moves the chat to the provider that owns it, but a saved key brings its model and moves nothing.
+    expect((await create("openai/gpt-5.5")).provider).toBe("codex");
+    for (const name of [{ model: "openai/gpt-5.5" }, { model: "", modelId: "openai/gpt-5.5" }]) {
+      const onKeyByFullId = await service.createSession({ laneId: "lane-1", provider: "qwen", ...name, credentialId: "key-1" });
+      expect([onKeyByFullId.provider, onKeyByFullId.model]).toEqual(["qwen", "openai/gpt-5.5"]);
+    }
+
+    // Also when the key's agent is not an ACP one, for a name that this account's lists lack.
+    for (const [provider, name] of [
+      ["claude", "antigravity/gemini-9-unknown"], ["claude", "antigravity/default"], ["claude", offline.id], ["claude", "openai/gpt-5.5"], ["codex", "qwen/fabricated"],
+    ] as const) {
+      for (const fields of [{ model: "", modelId: name }, { model: name }]) {
+        const onKeyElsewhere = await service.createSession({ laneId: "lane-1", provider, ...fields, credentialId: "key-1" });
+        expect([onKeyElsewhere.provider, onKeyElsewhere.model, onKeyElsewhere.modelId]).toEqual([provider, name, undefined]);
+      }
+    }
+    // OpenCode and Pi start only on a model that they list, and a preset that is not here drops the key.
+    await expect(service.createSession({ laneId: "lane-1", provider: "pi", model: "gpt-5.5", credentialId: "key-1" })).rejects.toThrow("Pi has no model");
+    await expect(service.createSession({ laneId: "lane-1", provider: "opencode", model: "", modelId: "openai/gpt-5.5", credentialId: "key-1" })).rejects.toThrow("OpenCode has no model");
+    await expect(service.createSession({ laneId: "lane-1", provider: "qwen", model: "fake", presetId: "not-here", credentialId: "key-1" })).rejects.toThrow("has no model");
 
     // The list could not be read now: the agent's own list decides before the first turn.
     readList.mockResolvedValue(false);
@@ -304,5 +479,283 @@ describe("Antigravity chats", () => {
 
     const onDefault = await create("default");
     expect((await turn(onDefault.id, "hi")).status).toBe("completed");
+  });
+
+  it("refuses a made-up model behind a `default` or a preset that is not here, and on a switch", async () => {
+    replaceDynamicAcpModelDescriptors("antigravity", offeredModels.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+    const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockResolvedValue(true);
+    teardown.push(() => readList.mockRestore());
+    const { service } = open();
+    const create = (fields: { model: string; modelId?: string; presetId?: string }) =>
+      service.createSession({ laneId: "lane-1", provider: "antigravity", ...fields });
+    for (const fields of [
+      { model: "gemini-9-unknown", modelId: "default" },
+      { model: "default", modelId: "antigravity/gemini-9-unknown" },
+      { model: "gemini-9-unknown", modelId: "antigravity/default" },
+      { model: "xai/default", presetId: "not-here" },
+      { model: "gemini-9-unknown", presetId: "not-here" },
+      { model: "", modelId: "antigravity/gemini-9-unknown", presetId: "not-here" },
+      // The preset pins the harness, so another provider's model proves nothing about the other field.
+      { model: "gemini-9-unknown", modelId: "openai/gpt-5.5", presetId: "not-here" },
+    ]) {
+      await expect(create(fields), JSON.stringify(fields)).rejects.toThrow("has no model");
+    }
+    expect((await create({ model: "default", modelId: "default" })).provider).toBe("antigravity");
+    // What a chat stores after a switch to the default, and what its side chat then starts with.
+    for (const fields of [{ model: "default", modelId: "antigravity/default" }, { model: "", modelId: "antigravity/default" }, { model: "antigravity/default" }]) {
+      expect(await create(fields), JSON.stringify(fields)).toMatchObject({ provider: "antigravity", model: "default", modelId: "antigravity/default" });
+    }
+
+    const { id: sessionId } = await create({ model: "gemini-4-neon" });
+    const modelOf = async () => (await service.getSessionSummary(sessionId))?.modelId;
+    const offline = getDefaultModelDescriptor("grok")!;
+    replaceDynamicAcpModelDescriptors("grok", [createDynamicAcpModelDescriptor("grok", "grok-only-this")]);
+    teardown.push(() => replaceDynamicAcpModelDescriptors("grok", []));
+    for (const modelId of ["antigravity/gemini-9-unknown", "moonshot/fake", "qwen/fake", offline.id]) {
+      await expect(service.updateSession({ sessionId, modelId }), modelId).rejects.toThrow("has no model");
+      expect(await modelOf()).toBe("antigravity/gemini-4-neon");
+    }
+    await service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon" });
+    expect(await modelOf()).toBe("antigravity/gemini-4-argon");
+    // The list changed since: the model that the chat runs is no switch, so its settings can still be saved.
+    replaceDynamicAcpModelDescriptors("antigravity", [createDynamicAcpModelDescriptor("antigravity", "gemini-4-neon")]);
+    await service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon", acpPermissionMode: "plan" });
+    expect(await modelOf()).toBe("antigravity/gemini-4-argon");
+    // A saved key brings its own model, on a switch as at the start.
+    const onKey = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" });
+    await service.updateSession({ sessionId: onKey.id, modelId: "qwen/of-the-key" });
+    expect((await service.getSessionSummary(onKey.id))?.modelId).toBe("qwen/of-the-key");
+    // The preset brought this model, so the chat cannot leave the preset and keep it.
+    const presetId = encodeRoutePresetId({ harness: "qwen", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "qwen/of-the-preset" });
+    const { id: onPreset } = await create({ model: "gemini-4-neon" });
+    await service.updateSession({ sessionId: onPreset, presetId });
+    expect(await service.getSessionSummary(onPreset)).toMatchObject({ provider: "qwen", modelId: "qwen/of-the-preset" });
+    await expect(service.updateSession({ sessionId: onPreset, modelId: "qwen/of-the-preset", presetId: null })).rejects.toThrow("has no model");
+  });
+
+  describe("a switch that waits for the account's list", () => {
+    /** The list holds Neon only, and Argon too once `listArrives` runs. */
+    const slowList = () => {
+      const list = (...ids: string[]) => replaceDynamicAcpModelDescriptors("antigravity", ids.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+      const waiting: Array<(read: boolean) => void> = [];
+      const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation((_provider, options) => options?.force
+        ? new Promise<boolean>((resolve) => { waiting.push(resolve); })
+        : Promise.resolve(true));
+      teardown.push(() => readList.mockRestore());
+      return {
+        lacksArgon: () => list("gemini-4-neon"),
+        hasArgon: () => list("gemini-4-neon", "gemini-4-argon"),
+        switchWaits: () => vi.waitFor(() => expect(readList.mock.calls.some(([, options]) => options?.force)).toBe(true), { timeout: 10_000 }),
+        listArrives: () => { list("gemini-4-neon", "gemini-4-argon"); for (const resolve of waiting.splice(0)) resolve(true); },
+      };
+    };
+
+    it.each(["idle", "in a turn"])("keeps a turn that starts in that time (the chat was %s before)", async (before) => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const turnEnds: Array<() => void> = [];
+      const { service, ofType, prompts } = open(() => new Promise<void>((resolve) => { turnEnds.push(resolve); }));
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
+      const change = { sessionId, modelId: "antigravity/gemini-4-argon" };
+      const send = async (text: string, turn: number) => {
+        const sent = service.sendMessage({ sessionId, text });
+        await vi.waitFor(() => expect(prompts()).toHaveLength(turn));
+        return { ends: async () => { turnEnds[turn - 1]!(); await sent; await vi.waitFor(() => expect(ofType("done")).toHaveLength(turn)); } };
+      };
+
+      const first = before === "idle" ? null : await send("first", 1);
+      lacksArgon(); // The agent names its models when its session starts.
+      const early = service.updateSession(change);
+      await switchWaits();
+      await first?.ends();
+      const second = await send("second", first ? 2 : 1);
+      listArrives();
+      await expect(early).rejects.toThrow("started to work");
+      await second.ends();
+      expect(ofType("done").map(({ status }) => status)).toEqual(first ? ["completed", "completed"] : ["completed"]);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-neon");
+      await service.updateSession(change);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-argon");
+    });
+
+    it("still changes the model when only the turn from before the switch runs", async () => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      const { service, prompts } = open(() => new Promise<void>(() => {}));
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
+      void service.sendMessage({ sessionId, text: "first" }).catch(() => undefined);
+      await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+      lacksArgon(); // The agent names its models when its session starts.
+      const change = service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon" });
+      await switchWaits();
+      listArrives();
+      expect((await change).modelId).toBe("antigravity/gemini-4-argon");
+    });
+
+    const sonnet = "anthropic/claude-sonnet-5";
+    const argon = "antigravity/gemini-4-argon";
+    const plan = { acpPermissionMode: "plan" as const };
+    const yolo = { acpPermissionMode: "yolo" as const };
+    type Service = ReturnType<typeof createService>["service"];
+    it.each<[string, Record<string, unknown>, (service: Service, sessionId: string, hasArgon: () => void) => Promise<unknown>, string | null, Record<string, unknown> | null]>([
+      ["a newer model", {}, (service, sessionId) => service.updateSession({ sessionId, modelId: sonnet }), "settings changed", { modelId: sonnet }],
+      ["a newer mode", { acpPermissionMode: "yolo" }, (service, sessionId) => service.updateSession({ sessionId, ...plan }), "settings changed", { modelId: "antigravity/gemini-4-neon", ...plan }],
+      ["a mode that the switch does not set", {}, (service, sessionId) => service.updateSession({ sessionId, ...plan }), null, { modelId: "antigravity/gemini-4-argon", ...plan }],
+      ["the same mode", yolo, (service, sessionId) => service.updateSession({ sessionId, ...yolo }), null, { modelId: argon, ...yolo }],
+      ["the same model", {}, (service, sessionId, hasArgon) => { hasArgon(); return service.updateSession({ sessionId, modelId: argon, ...yolo }); }, null, { modelId: argon, ...yolo }],
+      [
+        "a newer title and effort", { title: "Old name", reasoningEffort: "low" },
+        (service, sessionId) => service.updateSession({ sessionId, title: "New name", reasoningEffort: "high" }), null, { modelId: argon, title: "New name", reasoningEffort: "high" },
+      ],
+      ["the end of the chat", {}, (service, sessionId) => service.dispose({ sessionId }), "was closed", { modelId: "antigravity/gemini-4-neon" }],
+      ["the delete of the chat", {}, (service, sessionId) => service.deleteSession({ sessionId }), "was deleted", null],
+    ])("does not undo %s that comes in that time", async (_name, extra, comes, refusal, left) => {
+      const { lacksArgon, hasArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const { service } = open();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
+      const early = service.updateSession({ sessionId, modelId: argon, ...extra }).then(() => null, (error: Error) => error.message);
+      await switchWaits();
+      await comes(service, sessionId, hasArgon);
+      listArrives();
+      expect(await early).toEqual(refusal === null ? null : expect.stringContaining(refusal));
+      const summary = await service.getSessionSummary(sessionId);
+      if (left) expect({ ...readPersistedChatState(sessionId), title: summary?.title }).toMatchObject(left);
+      else expect(summary).toBeNull();
+    });
+
+    it("lets the newest access win when an older switch gives up its title to a newer one", async () => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const { service } = open();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
+      const older = service.updateSession({ sessionId, modelId: argon, title: "Old name", ...yolo });
+      const newer = service.updateSession({ sessionId, modelId: argon, ...plan });
+      await switchWaits();
+      await service.updateSession({ sessionId, title: "New name" });
+      listArrives();
+      await Promise.allSettled([older, newer]);
+      expect(readPersistedChatState(sessionId)).toMatchObject({ modelId: argon, ...plan });
+      expect((await service.getSessionSummary(sessionId))?.title).toBe("New name");
+    });
+
+    it("keeps an agent below its own chat's access when a person lowers that in this time", async () => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const { service } = open();
+      const chat = () => service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", ...yolo });
+      const [agent, other] = [await chat(), await chat()];
+      const early = service.updateSession({ sessionId: other.id, modelId: argon, ...yolo, runtimeActor: { kind: "agent", chatSessionId: agent.id } });
+      await switchWaits();
+      await service.updateSession({ sessionId: agent.id, ...plan });
+      listArrives();
+      await expect(early).rejects.toThrow("more access");
+      expect(readPersistedChatState(other.id)).toMatchObject({ modelId: "antigravity/gemini-4-neon" });
+    });
+
+    it("still moves a chat at its usage limit to the first backup when a message arrives in that time", async () => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const signedIn = { cli: "antigravity" as const, path: "agy", authenticated: true, verified: true };
+      vi.mocked(detectAllAuth).mockResolvedValue([{ type: "cli-subscription", ...signedIn }]);
+      const cliStatuses = vi.mocked(detectCliAuthStatuses).getMockImplementation()!;
+      vi.mocked(detectCliAuthStatuses).mockResolvedValue([{ ...signedIn, installed: true }]);
+      teardown.push(() => { vi.mocked(detectCliAuthStatuses).mockImplementation(cliStatuses); });
+      const { service } = open();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+      service.setFallbackChain({ sessionId, chain: { steps: [{ modelId: "antigravity/gemini-4-argon" }, { modelId: "antigravity/gemini-4-neon" }], end: "stop" } });
+      const starts = () => mockState.codexRequestPayloads.filter(({ method }) => method === "turn/start").length;
+      const limited = service.runSessionTurn({ sessionId, text: "Ship the fix." });
+      await vi.waitFor(() => expect(starts()).toBe(1));
+      const error = { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitReached" };
+      for (const [method, params] of [
+        ["turn/started", { turn: { id: "turn-limit", status: "inProgress" } }],
+        ["error", { turnId: "turn-limit", error, willRetry: false }],
+        ["turn/completed", { turn: { id: "turn-limit", status: "failed", error } }],
+      ] as const) mockState.emitCodexPayload({ jsonrpc: "2.0", method, params });
+      await limited;
+
+      await switchWaits();
+      const message = service.sendMessage({ sessionId, text: "Are you there?" }).catch(() => undefined);
+      await vi.waitFor(() => expect(starts()).toBe(2));
+      listArrives();
+      await vi.waitFor(async () => expect(await service.getSessionSummary(sessionId)).toMatchObject({
+        modelId: "antigravity/gemini-4-argon",
+        fallbackChainState: { stepIndex: 0, lastMove: { outcome: "moved", skipped: [] } },
+      }), { timeout: 10_000 });
+      await message;
+    });
+  });
+});
+
+describe("OpenCode chats in plan mode", () => {
+  // OpenCode's ask leaves out every `cd` and the folder of the call.
+  it("runs a read without a card only when the whole tool call reads", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4", opencodePermissionMode: "plan",
+    });
+    await service.sendMessage({ sessionId, text: "hello" }, { awaitDispatch: true });
+    await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done")).toBe(true));
+    const { client, publish } = mockState.openCodeServer!;
+    const sessionID = (await client.session.create.mock.results[0]!.value).id as string;
+    publish({ type: "session.execution.started", data: { sessionID } });
+    const calls: Array<[string, string, Record<string, unknown> | null]> = [
+      ["read", "git log", { command: "git log", workdir: "src" }],
+      ["left-out-cd", "cat local.secret.yaml", { command: "cd .ade && cat local.secret.yaml" }],
+      ["workdir", "cat local.secret.yaml", { command: "cat local.secret.yaml", workdir: ".ade" }],
+      ["unseen", "git log", null],
+    ];
+    for (const [id, resource, input] of calls) {
+      if (input) {
+        publish({ type: "session.tool.input.started", data: { sessionID, assistantMessageID: "m", id, name: "shell" } });
+        publish({ type: "session.tool.called", data: { sessionID, assistantMessageID: "m", id, input, executed: false } });
+      }
+      publish({ type: "permission.asked", data: { id: `ask-${id}`, sessionID, action: "shell", resources: [resource], source: { type: "tool", messageID: "m", id } } });
+    }
+    await vi.waitFor(() => {
+      expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual(["left-out-cd", "workdir", "unseen"]);
+    });
+    expect(client.permission.reply.mock.calls).toEqual([[expect.objectContaining({ requestID: "ask-read", decision: "once" })]]);
+  });
+});
+
+describe("Claude chats in plan mode", () => {
+  // `canUseTool` is not told where the shell is; the `PreToolUse` hook before it is.
+  it.each<[string, Record<string, unknown>]>([
+    ["a lane chat", {}],
+    ["an SDK chat with a host policy", { surface: "personal", sessionProfile: "light", permissionPolicy: { allowedTools: ["Bash"], fallback: "ask" } }],
+  ])("lets a command of %s read only in the folder where Claude's shell is", async (_name, settings) => {
+    const answers: Record<string, string> = {};
+    let streams = 0;
+    const stream = async function* () {
+      streams += 1;
+      if (streams === 1) {
+        yield { type: "system", subtype: "init", session_id: "sdk-plan-folder", slash_commands: [] };
+        return;
+      }
+      const { cwd, canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+        cwd: string;
+        canUseTool: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string }>;
+        hooks: { PreToolUse: Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }> };
+      };
+      const signal = new AbortController().signal;
+      await canUseTool("EnterPlanMode", {}, { signal, toolUseID: "enter" });
+      const input = { command: "cat notes.md" };
+      for (const [id, folder] of [["chat", cwd], ["data", path.join(cwd, ".ade", "secrets")], ["unknown", null]] as const) {
+        for (const hook of folder ? hooks.PreToolUse.flatMap((matcher) => matcher.hooks) : []) {
+          await hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: id, tool_input: input, cwd: folder });
+        }
+        answers[id] = (await canUseTool("Bash", input, { signal, toolUseID: id })).behavior;
+      }
+      yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      ...claudeSdkSession("sdk-plan-folder"), send: vi.fn().mockResolvedValue(undefined), stream, setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { service } = createService({});
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default", ...settings });
+    await service.runSessionTurn({ sessionId: session.id, text: "Read the notes." });
+    expect(answers).toEqual({ chat: "allow", data: "deny", unknown: "deny" });
   });
 });
