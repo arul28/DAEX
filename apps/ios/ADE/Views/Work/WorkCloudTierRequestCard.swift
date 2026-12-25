@@ -80,6 +80,8 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   @Published private(set) var computers: [String: CloudServerInstance] = [:]
   /// The computers a change of this phone runs on: one change of a computer at a time.
   private var changing: Set<String> = []
+  /// How often the person answered each request here: a report of an older answer stops at a newer one.
+  private var answerCounts: [String: Int] = [:]
 
   /// A chat the phone couldn't tell how its change ended is tried again after
   /// these waits: its computer restarts, or (a move) the chat shows up on the
@@ -104,6 +106,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   /// Keep the size: the agent is told, on the chat's own machine.
   func keepSize(_ facts: WorkCloudTierRequestFacts, sessionId: String) async {
     guard !isWorking(facts.requestId), let sync = SyncService.shared else { return }
+    answerCounts[facts.requestId, default: 0] += 1
     runs[facts.requestId] = .working("Telling the agent…")
     do {
       try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "dismiss")
@@ -122,10 +125,11 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   /// change: the card's yes stands, and the new end is told. `said` is what the
   /// card called the change when it was tapped: a move it didn't announce never starts.
   func changeNow(_ facts: WorkCloudTierRequestFacts, sessionId: String, said: CloudSizeChange?) async {
-    guard !isWorking(facts.requestId), !changing.contains(facts.instanceId), let sync = SyncService.shared else { return }
-    changing.insert(facts.instanceId)
-    defer { changing.remove(facts.instanceId) }
-    runs[facts.requestId] = .working("Starting the change…")
+    guard !isWorking(facts.requestId), let sync = SyncService.shared else { return }
+    guard !changing.contains(facts.instanceId) else {
+      runs[facts.requestId] = .failed("Another change of this computer is already running. Follow it on the \(Brand.cloudName) page.")
+      return
+    }
     var background = UIBackgroundTaskIdentifier.invalid
     background = UIApplication.shared.beginBackgroundTask(withName: "ade.cloud.tier-request") {
       UIApplication.shared.endBackgroundTask(background)
@@ -134,9 +138,25 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     defer {
       if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
     }
-    func refuse(_ sentence: String) {
+    changing.insert(facts.instanceId)
+    let ended = await runChange(facts, sessionId: sessionId, said: said, sync: sync)
+    // Free for another try at once: the report below can take minutes.
+    changing.remove(facts.instanceId)
+    guard let ended else { return }
+    let answerCount = answerCounts[facts.requestId]
+    await tellEnd(sync: sync, facts: facts, sessionId: sessionId, end: ended) { [weak self] in
+      self?.answerCounts[facts.requestId] == answerCount
+    }
+  }
+
+  /// The change itself, and what the card says of it. Nil when there is no end to tell the chat:
+  /// nothing started, or the server still works on it.
+  private func runChange(_ facts: WorkCloudTierRequestFacts, sessionId: String, said: CloudSizeChange?, sync: SyncService) async -> CloudTierRequestEnd? {
+    runs[facts.requestId] = .working("Starting the change…")
+    func refuse(_ sentence: String) -> CloudTierRequestEnd? {
       runs[facts.requestId] = .failed(sentence)
       ADEHaptics.error()
+      return nil
     }
 
     guard let client = await sync.cloudServerClient() else { return refuse("Sign in to \(Brand.name), then try again.") }
@@ -167,6 +187,8 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     let from = box.resources.map { CloudComputerShape(type: box.type, cpu: $0.cpu, memoryGb: $0.memory) }
     if let refusal = cloudSizeDiskRefusal(tier, diskGb: box.resources?.disk, from: from) { return refuse(refusal) }
 
+    // Only now: a try that is refused above leaves the report of the one before it running.
+    answerCounts[facts.requestId, default: 0] += 1
     // The yes first, while the chat's computer is still up: a resize restarts it.
     do {
       try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now")
@@ -193,7 +215,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     guard let end = ended else {
       // Nothing to tell yet; whoever follows it there tells the chat.
       runs[facts.requestId] = .done("The move is still running. Follow it on the \(Brand.cloudName) page.")
-      return
+      return nil
     }
     switch end.outcome {
     case "online":
@@ -207,7 +229,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
       runs[facts.requestId] = end.keptTarget ? .done("\(stopped) \(facts.computerName) is on the new computer now.") : .failed(stopped)
       ADEHaptics.error()
     }
-    await tellEnd(sync: sync, facts: facts, sessionId: sessionId, end: end)
+    return end
   }
 
   /// A resize the server took, followed until the computer reads the new CPU
@@ -257,10 +279,17 @@ final class WorkCloudTierRequestRuns: ObservableObject {
 
   /// How the change ended, to the chat's own machine, tried again while that
   /// computer comes back from its restart (or the chat shows up on the new
-  /// computer after a move: the route is read again on every try).
-  private func tellEnd(sync: SyncService, facts: WorkCloudTierRequestFacts, sessionId: String, end: CloudTierRequestEnd) async {
+  /// computer after a move: the route is read again on every try). It stops when
+  /// `isNewest` says that the person answered again: that answer tells its own end.
+  private func tellEnd(
+    sync: SyncService,
+    facts: WorkCloudTierRequestFacts,
+    sessionId: String,
+    end: CloudTierRequestEnd,
+    isNewest: () -> Bool
+  ) async {
     var attempt = 0
-    while true {
+    while isNewest() {
       do {
         try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now", end: end)
         return
@@ -287,6 +316,7 @@ struct WorkCloudTierRequestCard: View {
   var canAct: Bool = true
   @ObservedObject private var runs = WorkCloudTierRequestRuns.shared
   @ObservedObject private var accountCloud = AccountCloudStore.shared
+  /// Who borrowed the computer can come after the card, and changes its prices.
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
 
   var body: some View {

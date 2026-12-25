@@ -381,11 +381,15 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// nothing of one (`saysWorkGroup`): an older computer or server.
   var workGroup: SessionWorkGroup?
   var saysWorkGroup: Bool
+  /// The chat's Lead role, so it stays a Lead at rest. Nil for none, and when
+  /// the row says nothing of one (`saysLead`): an older computer or server.
+  let lead: SessionLeadConfig?
+  let saysLead: Bool
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
-    case pinned, snoozedUntil, workGroup
+    case pinned, snoozedUntil, workGroup, lead
   }
 
   init(from decoder: Decoder) throws {
@@ -417,6 +421,9 @@ struct CloudSavedChatRow: Decodable, Equatable {
     snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
     workGroup = c.lenient(SessionWorkGroup.self, forKey: .workGroup)
     saysWorkGroup = c.contains(.workGroup)
+    lead = c.lenient(SessionLeadConfig.self, forKey: .lead)
+    // A role this version can't read says nothing: it is not "no Lead".
+    saysLead = lead != nil || ((try? c.decodeNil(forKey: .lead)) ?? false)
   }
 }
 
