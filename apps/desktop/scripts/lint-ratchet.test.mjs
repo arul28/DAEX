@@ -2,23 +2,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
-import { pathToFileURL } from "node:url";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadESLint } from "eslint";
+import eslintConfig from "../eslint.config.mjs";
+import { toOxlintConfig } from "../eslint-rules/to-oxlint.mjs";
+import lintConfig from "../lint.config.mjs";
 import {
-  DEFAULT_MAX_WORKERS,
-  MAX_WORKERS,
-  SMALL_BATCH_FILE_THRESHOLD,
   compareCounts,
-  computeLintWorkerCount,
   countRatchetViolations,
   isEntryScript,
-  loadLintCache,
+  lintDesktop,
   parseArgs,
   parseBaseline,
-  parseLinuxMemAvailableMb,
-  partitionCachedFiles,
   resolveCacheConfig,
-  saveLintCache,
   serializeBaseline,
 } from "./lint-ratchet.mjs";
 
@@ -48,20 +45,6 @@ describe("lint ratchet", () => {
       "apps/desktop/src/renderer/b.tsx": { "ade-ui/no-raw-z-index": 2 },
     });
     assert.deepEqual(Object.keys(counts), ["apps/desktop/src/renderer/a.tsx", "apps/desktop/src/renderer/b.tsx"]);
-  });
-
-  it("counts eslint-disabled ade-ui violations, so a disable comment cannot shrink the count", () => {
-    const counts = countRatchetViolations(
-      [
-        {
-          filePath: file("apps/desktop/src/renderer/a.tsx"),
-          messages: [],
-          suppressedMessages: [{ ruleId: "ade-ui/no-raw-z-index" }, { ruleId: "react-hooks/exhaustive-deps" }],
-        },
-      ],
-      root,
-    );
-    assert.deepEqual(counts, { "apps/desktop/src/renderer/a.tsx": { "ade-ui/no-raw-z-index": 1 } });
   });
 
   it("recognizes itself as the entry script through a symlinked path", (t) => {
@@ -114,82 +97,6 @@ describe("lint ratchet", () => {
     assert.equal(dropped, 1);
   });
 
-  it("reuses cached lint results by content hash and invalidates edited files", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-cache-"));
-    try {
-      const a = path.join(dir, "a.ts");
-      const b = path.join(dir, "b.ts");
-      const cacheFile = path.join(dir, "cache", "lint.json");
-      fs.writeFileSync(a, "export const a = 1;\n");
-      fs.writeFileSync(b, "export const b = 2;\n");
-
-      const first = partitionCachedFiles([a, b], loadLintCache(cacheFile), dir);
-      assert.equal(first.cachedResults.length, 0);
-      assert.deepEqual(first.uncachedFiles, [a, b]);
-
-      saveLintCache(
-        cacheFile,
-        [
-          { filePath: a, errorCount: 0, fatalErrorCount: 0, warningCount: 1, messages: [{ ruleId: "ade-ui/x" }], suppressedMessages: [] },
-          { filePath: b, errorCount: 0, fatalErrorCount: 0, warningCount: 0, messages: [], suppressedMessages: [] },
-        ],
-        first.hashes,
-        dir,
-        "fp-v1",
-      );
-
-      // Edit b, leave a untouched: a hits cache, b must be re-linted.
-      fs.writeFileSync(b, "export const b = 3;\n");
-      const second = partitionCachedFiles([a, b], loadLintCache(cacheFile, "fp-v1"), dir);
-      assert.equal(second.cachedResults.length, 1);
-      assert.equal(second.cachedResults[0].filePath, a);
-      assert.deepEqual(second.cachedResults[0].messages, [{ ruleId: "ade-ui/x" }]);
-      assert.deepEqual(second.uncachedFiles, [b]);
-
-      // Changing the ESLint config/rules fingerprint invalidates all entries.
-      assert.deepEqual(loadLintCache(cacheFile, "fp-v2"), {});
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("writes cache atomically without leaving temp files behind, including on failure", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ratchet-atomic-"));
-    try {
-      const a = path.join(dir, "a.ts");
-      const cacheDir = path.join(dir, "cache");
-      const cacheFile = path.join(cacheDir, "lint.json");
-      fs.writeFileSync(a, "export const a = 1;\n");
-
-      const { hashes } = partitionCachedFiles([a], {}, dir);
-      const result = {
-        filePath: a,
-        errorCount: 0,
-        fatalErrorCount: 0,
-        warningCount: 0,
-        messages: [],
-        suppressedMessages: [],
-      };
-
-      saveLintCache(cacheFile, [result], hashes, dir, "fp-1");
-      saveLintCache(cacheFile, [result], hashes, dir, "fp-2");
-      assert.deepEqual(fs.readdirSync(cacheDir), ["lint.json"]);
-      assert.ok(loadLintCache(cacheFile, "fp-2")["a.ts"]);
-
-      // Simulate rename failure by pointing cacheFile at an existing directory;
-      // saveLintCache must throw and remove its temporary file.
-      const dirAsTarget = path.join(cacheDir, "occupied-dir");
-      fs.mkdirSync(dirAsTarget);
-      assert.throws(() => saveLintCache(dirAsTarget, [result], hashes, dir, "fp-2"));
-      assert.deepEqual(
-        fs.readdirSync(cacheDir).filter((name) => name.endsWith(".tmp")),
-        [],
-      );
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("resolves default local cache, --no-cache, --cache-file, and CI env cleanly", () => {
     const localDefault = resolveCacheConfig(parseArgs([]), {}, root);
     assert.deepEqual(localDefault, {
@@ -217,147 +124,144 @@ describe("lint ratchet", () => {
       isDefault: false,
     });
   });
+});
 
-  it("sizes workers across macOS load, Linux MemAvailable/cgroups, Windows freemem, small batches, and ADE_LINT_WORKERS", () => {
-    assert.equal(computeLintWorkerCount({ fileCount: 0, platform: "darwin", cpuCount: 14, totalMemMb: 36864, envWorkers: "" }), 0);
+const desktopDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CHAT = "src/renderer/components/chat";
+const UI = "src/renderer/components/lanes";
+const MAIN = "src/main/services";
 
-    // Small batches always run in-process (1 worker) regardless of core/RAM count.
-    assert.equal(
-      computeLintWorkerCount({
-        fileCount: SMALL_BATCH_FILE_THRESHOLD,
-        platform: "darwin",
-        cpuCount: 14,
-        totalMemMb: 36864,
-        swapMemMb: 0,
-        loadAvg1m: 1,
-        envWorkers: "",
-      }),
-      1,
+// Every rule in lint.config.mjs needs a violation here. Each file also shows
+// where a rule applies: the exempt files hold the same code and must be clean.
+const TAB_READ = "export const useLanes = () => useAppStore((s: any) => s.lanes);";
+const TAB_ROOT = 'import { selectActiveProjectRoot } from "../../state/appStore";\nexport const root = selectActiveProjectRoot;';
+const CLOUD = 'import { provider } from "./adeCloud/cloudServerProvider";\nexport const p = provider;';
+const STALE_DEPS = "export function useThing(id: string) {\n  useEffect(() => { console.log(id); }, []);\n}";
+const FIXED = 'export const Box = () => <div className="fixed z-[90]" />;';
+const PROBES = {
+  [`${UI}/hooks.ts`]: "export function useA(on: boolean) {\n  if (on) {\n    useState(1);\n  }\n}",
+  [`${UI}/deps.ts`]: STALE_DEPS,
+  [`${CHAT}/AgentChatComposer.tsx`]: STALE_DEPS,
+  [`${UI}/unused.ts`]:
+    'import { a, _b } from "./x";\nexport function f(first: string, last: string) {\n  const dead = 1;\n  try { return first; } catch (error) { return null; }\n}',
+  [`${UI}/typeOnly.ts`]: 'import { Lane } from "./x";\nexport type L = Lane;',
+  [`${CHAT}/tabReads.ts`]: `${TAB_READ}\nexport const r = () => useRootAppStore((s: any) => s.project.rootPath);\nexport const b = () => store.getState().projectBinding;`,
+  [`${CHAT}/tabRoot.ts`]: TAB_ROOT,
+  [`${CHAT}/codex/tabRoot.ts`]: TAB_ROOT.replace("../../", "../../../"),
+  [`${CHAT}/AgentChatPane.tsx`]: `${TAB_ROOT}\n${TAB_READ}`,
+  [`${CHAT}/tabReads.test.ts`]: `${TAB_ROOT}\n${TAB_READ}`,
+  [`${UI}/tabReads.ts`]: TAB_READ,
+  [`${MAIN}/cloud.ts`]: CLOUD,
+  [`${MAIN}/cloud.test.ts`]: CLOUD,
+  [`${MAIN}/adeCloud/cloudAccess.ts`]: CLOUD.replace("adeCloud/", ""),
+  [`${UI}/primitives.tsx`]:
+    'import { toast } from "sonner";\nexport const go = () => { window.confirm("x"); toast("y"); };\nexport function LaneBanner() { return <div style={{ position: "fixed", zIndex: 99 }} />; }\nfunction confirm(x: string) { return x; }\nexport const ok = confirm("x");',
+  [`${UI}/box.tsx`]: FIXED,
+  [`${UI}/box.test.tsx`]: FIXED,
+  "src/renderer/components/ui/dialog/box.tsx": FIXED,
+  [`${UI}/copy.tsx`]:
+    'export const C = ({ lane, pin }: any) => {\n  useMemo(() => pin?.key, [pin]);\n  return <p title="Open ADE">Primary lane {lane.name}</p>;\n};',
+  [`${MAIN}/windows.ts`]:
+    'import { spawn } from "node:child_process";\nimport { x } from "../../../../ade-cli/src/x";\nexport const p = process.env.PATH;\nexport const k = (key: string) => key.toLowerCase() === "path";\nexport const run = () => spawn("git", [x]);',
+  "src/shared/sort.ts": 'export const s = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });',
+  // Comments: they silence every rule but the ratcheted ones.
+  [`${UI}/comments.tsx`]:
+    "// eslint-disable-next-line @typescript-eslint/no-unused-vars -- reason\nconst dead = 1;\nexport function useThing(id: string) {\n  // eslint-disable-next-line react-hooks/exhaustive-deps\n  useEffect(() => { console.log(id); }, []);\n  // eslint-disable-next-line ade-ui/no-fixed-overlay, ade-ui/no-raw-z-index\n  return cn(\"fixed z-50\");\n}",
+  [`${UI}/blanket.tsx`]: `/* eslint-disable */\nconst dead = 1;\n${FIXED}`,
+  [`${CHAT}/comments.ts`]: `// eslint-disable-next-line chat-scope/no-tab-store-read -- reason\n${TAB_READ}\n// eslint-disable-next-line no-restricted-imports\n${TAB_ROOT}`,
+  "src/shared/text.ts": 'export const example = "oxlint-disable";',
+  "src/renderer/generated/skipped.tsx": FIXED,
+};
+
+const finding = (dir, filePath, m) => `${path.relative(dir, filePath).split(path.sep).join("/")}:${m.line} ${m.ruleId} ${m.severity}`;
+
+describe("oxlint on lint.config.mjs", () => {
+  let dir;
+  const write = (rel, code) => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), `${code}\n`);
+  };
+  before(() => {
+    dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "lint-parity-")));
+    for (const name of ["lint.config.mjs", "oxlint.config.mjs", "oxlint.ratchet.config.mjs", "eslint-rules"]) {
+      fs.cpSync(path.join(desktopDir, name), path.join(dir, name), { recursive: true });
+    }
+    for (const [rel, code] of Object.entries(PROBES)) write(rel, code);
+  });
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it("reports what ESLint reports, for every configured rule, and counts disabled ade-ui violations", async () => {
+    const ESLint = await loadESLint({ useFlatConfig: true });
+    const eslint = new ESLint({ cwd: dir, overrideConfigFile: true, overrideConfig: eslintConfig });
+    const expected = (await eslint.lintFiles(["src"])).flatMap((r) =>
+      [...r.messages, ...r.suppressedMessages.filter((m) => m.ruleId.startsWith("ade-ui/"))].map((m) => finding(dir, r.filePath, m)),
     );
-    assert.equal(
-      computeLintWorkerCount({
-        fileCount: 90,
-        platform: "darwin",
-        cpuCount: 14,
-        totalMemMb: 36864,
-        swapMemMb: 0,
-        loadAvg1m: 1,
-        envWorkers: "",
-      }),
-      2,
-    );
+    const { results } = await lintDesktop({ root: dir });
+    const actual = results.flatMap((r) => r.messages.map((m) => finding(dir, r.filePath, m)));
+    assert.deepEqual(actual.sort(), expected.sort());
 
-    // macOS: caps at DEFAULT_MAX_WORKERS (4), ignores low availableMemMb (os.freemem quirk),
-    // and scales down smoothly under high live load.
-    const macBase = {
-      fileCount: 500,
-      platform: "darwin",
-      cpuCount: 14,
-      totalMemMb: 36864,
-      swapMemMb: 0,
-      availableMemMb: 200,
-      envWorkers: "",
+    const configured = new Set(lintConfig.flatMap((block) => Object.keys(block.rules ?? {})));
+    const hit = new Set(actual.map((line) => line.split(" ")[1]));
+    assert.deepEqual([...configured].filter((rule) => !hit.has(rule)), []);
+  });
+
+  it("reuses results only for unchanged files under the same rules", async () => {
+    const cacheFile = path.join(dir, "cache", "lint.json");
+    const run = async () => {
+      const { lintedCount, results } = await lintDesktop({ root: dir, cacheFile });
+      return { lintedCount, found: results.flatMap((r) => r.messages.map((m) => finding(dir, r.filePath, m))) };
     };
-    assert.equal(computeLintWorkerCount({ ...macBase, loadAvg1m: 4 }), DEFAULT_MAX_WORKERS);
-    assert.equal(computeLintWorkerCount({ ...macBase, loadAvg1m: 11 }), 3);
-    assert.equal(computeLintWorkerCount({ ...macBase, loadAvg1m: 14 }), 2);
-    assert.equal(computeLintWorkerCount({ ...macBase, loadAvg1m: 22 }), 1);
+    const first = await run();
+    assert.ok(first.lintedCount > 1);
+    assert.deepEqual(await run(), { lintedCount: 0, found: first.found });
 
-    // Linux: honors MemAvailable, low-RAM cgroup totalMemMb, and live load.
-    assert.equal(
-      parseLinuxMemAvailableMb("MemTotal:       16384000 kB\nMemFree:         1024000 kB\nMemAvailable:    6291456 kB\n"),
-      6144,
-    );
-    assert.equal(parseLinuxMemAvailableMb("MemTotal: 16384000 kB\n"), null);
-    assert.equal(
-      computeLintWorkerCount({
-        fileCount: 500,
-        platform: "linux",
-        cpuCount: 8,
-        totalMemMb: 16384,
-        swapMemMb: 0,
-        availableMemMb: 3072,
-        loadAvg1m: 1,
-        envWorkers: "",
-      }),
-      1,
-    );
-    assert.equal(
-      computeLintWorkerCount({
-        fileCount: 500,
-        platform: "linux",
-        cpuCount: 8,
-        totalMemMb: 16384,
-        swapMemMb: 0,
-        availableMemMb: 6144,
-        loadAvg1m: 1,
-        envWorkers: "",
-      }),
-      2,
-    );
-    // Low-RAM 4 GB cgroup Cloud box stays at 1 worker even if host MemAvailable were larger.
-    assert.equal(
-      computeLintWorkerCount({
-        fileCount: 500,
-        platform: "linux",
-        cpuCount: 4,
-        totalMemMb: 4096,
-        swapMemMb: 0,
-        availableMemMb: 12000,
-        loadAvg1m: 0.5,
-        envWorkers: "",
-      }),
-      1,
-    );
+    const sort = "src/shared/sort.ts";
+    write(sort, `${PROBES[sort]}\n${PROBES[sort].replace("const s ", "const t ")}`);
+    const edited = await run();
+    assert.equal(edited.lintedCount, 1);
+    assert.deepEqual(edited.found.filter((line) => !first.found.includes(line)), [
+      `${sort}:2 ade-ui/no-locale-compare-with-options 1`,
+    ]);
+    write(sort, PROBES[sort]);
 
-    // Windows: uses os.freemem() (availableMemMb) and is never penalized by os.loadavg() = [0, 0, 0].
-    assert.equal(
-      computeLintWorkerCount({
-        fileCount: 500,
-        platform: "win32",
-        cpuCount: 8,
-        totalMemMb: 16384,
-        swapMemMb: 0,
-        availableMemMb: 12288,
-        loadAvg1m: 0,
-        envWorkers: "",
-      }),
-      DEFAULT_MAX_WORKERS,
-    );
-    assert.equal(
-      computeLintWorkerCount({
-        fileCount: 500,
-        platform: "win32",
-        cpuCount: 8,
-        totalMemMb: 16384,
-        swapMemMb: 0,
-        availableMemMb: 3200,
-        loadAvg1m: 0,
-        envWorkers: "",
-      }),
-      1,
-    );
+    // A file that changes during the run is linted again by the next one.
+    const during = lintDesktop({ root: dir, cacheFile: path.join(dir, "cache2", "lint.json") });
+    write(sort, "export const s = 1;");
+    await during;
+    const next = await lintDesktop({ root: dir, cacheFile: path.join(dir, "cache2", "lint.json") });
+    assert.equal(next.lintedCount, 1);
+    assert.deepEqual(next.results.find((r) => r.filePath.endsWith("sort.ts")).messages, []);
+    write(sort, PROBES[sort]);
 
-    // Explicit ADE_LINT_WORKERS override raises up to MAX_WORKERS and clamps cleanly.
-    assert.equal(
-      computeLintWorkerCount({ ...macBase, loadAvg1m: 25, envWorkers: "8" }),
-      MAX_WORKERS,
+    const cache = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    fs.writeFileSync(cacheFile, JSON.stringify({ ...cache, configFingerprint: "other rules" }));
+    assert.deepEqual(await run(), first);
+    assert.deepEqual(fs.readdirSync(path.dirname(cacheFile)), ["lint.json"]);
+  });
+
+  it("fails on a syntax error and on an oxlint-disable comment", async () => {
+    write(`${UI}/zz-broken.ts`, "export const = 1;");
+    write(`${UI}/zz-dodge.tsx`, `/* oxlint-disable */\n${FIXED}`);
+    const { results } = await lintDesktop({ root: dir });
+    for (const name of ["zz-broken.ts", "zz-dodge.tsx"]) {
+      const result = results.find((r) => path.basename(r.filePath) === name);
+      assert.ok(result?.messages.some((m) => m.severity === 2), name);
+      fs.rmSync(result.filePath);
+    }
+  });
+
+  it("refuses a rule it cannot run and a run that skipped a file", async () => {
+    assert.throws(
+      () => toOxlintConfig([{ files: ["src/**/*.ts"], rules: { "no-var": "error" } }], { ratchet: false }),
+      /does not map to oxlint/,
     );
-    assert.equal(
-      computeLintWorkerCount({ ...macBase, envWorkers: "99" }),
-      MAX_WORKERS,
-    );
-    assert.equal(
-      computeLintWorkerCount({ ...macBase, cpuCount: 3, envWorkers: "8" }),
-      3,
-    );
-    assert.equal(
-      computeLintWorkerCount({ ...macBase, fileCount: 2, envWorkers: "8" }),
-      2,
-    );
-    assert.equal(
-      computeLintWorkerCount({ ...macBase, loadAvg1m: 4, envWorkers: "not-a-number" }),
-      DEFAULT_MAX_WORKERS,
-    );
+    const config = path.join(dir, "oxlint.ratchet.config.mjs");
+    const original = fs.readFileSync(config, "utf8");
+    fs.writeFileSync(config, original.replace("export default toOxlintConfig(", "export default ((c) => ({ ...c, ignorePatterns: [...c.ignorePatterns, 'src/shared/**'] }))(toOxlintConfig(").replace(/;\s*$/, ");\n"));
+    try {
+      await assert.rejects(lintDesktop({ root: dir }), /linted \d+ files, but there are \d+ to lint/);
+    } finally {
+      fs.writeFileSync(config, original);
+    }
   });
 });
