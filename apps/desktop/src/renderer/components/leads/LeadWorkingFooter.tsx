@@ -55,7 +55,7 @@ function crewLine(subagentLabels: readonly string[], threadTitles: readonly stri
   }
   const named = labels.slice(0, 2).map((label) => crewLabel(label, 28)).join(", ");
   const more = labels.length > 2 ? ` +${labels.length - 2} more` : "";
-  return `${crewCount(labels.length)} · ${named}${more}`;
+  return `${crewCount(labels.length)} working · ${named}${more}`;
 }
 
 /** The clearest plain words for what goes on now: never a raw tool name, never a finished note. */
@@ -72,7 +72,7 @@ function workingLine({
   const step = liveStep(toolEntries);
   const crew = subagentLabels.length + threadTitles.length;
   if (step && !VAGUE_STEPS.has(step)) {
-    return crew > 0 ? `${step} · ${crewCount(crew)}` : step;
+    return crew > 0 ? `${step} · ${crewCount(crew)} working` : step;
   }
   if (crew > 0) return crewLine(subagentLabels, threadTitles);
   const note = statusNote?.trim();
@@ -101,7 +101,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
 }) {
   const stillWorking = work.subagentLabels.length + work.threadTitles.length;
   const line = waitingThread
-    ? `${crewLabel(waitingThread.title, 42)} needs you${stillWorking > 0 ? ` · ${stillWorking} still working` : ""}`
+    ? `${crewLabel(waitingThread.title, 42)} needs you${stillWorking > 0 ? ` · ${crewCount(stillWorking)} still working` : ""}`
     : workingLine(work);
   const title = waitingThread
     ? `Open ${waitingThread.title}`
@@ -115,10 +115,10 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
       // The padding is the ring's room: the transcript clips at its edge.
       className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
     >
-      <LeadAvatar lead={lead} seed={seed} size={28} state="working" />
+      <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : "working"} />
       <span
         role="status"
-        className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*13/14)] text-fg/65 transition-colors group-hover:text-fg/90"
+        className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
       >
         {line}
       </span>

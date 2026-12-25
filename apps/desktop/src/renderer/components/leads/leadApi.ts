@@ -1,10 +1,12 @@
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   createDefaultLeadConfig,
   type GenerateLeadAvatarArgs,
   type SessionLeadConfig,
   type SetSessionLeadArgs,
 } from "../../../shared/lead";
+import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
 import { subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
@@ -21,6 +23,13 @@ import {
   sessionNeedsYou,
   sessionStatusBucket,
 } from "../../lib/terminalAttention";
+import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import {
+  localProjectBindingForRoot,
+  projectStateKeyForBinding,
+  rootAppStoreApi,
+  useAppStore,
+} from "../../state/appStore";
 import { showToast } from "../app/toast/toastStore";
 
 export type LeadCrossMachineSlice = {
@@ -60,12 +69,16 @@ export function isLeadApiAvailable(): boolean {
  */
 
 type OptimisticEntry = {
-  lead: SessionLeadConfig | null;
-  /** The saved config when the overlay was first read; `undefined` until then. */
-  baseline: SessionLeadConfig | null | undefined;
+  readonly lead: SessionLeadConfig | null;
+  /**
+   * Immutable pre-write saved value(s) recorded when the optimistic write
+   * started (plus any superseded optimistic value). `null` only when no
+   * pre-write value was known at write time. Never mutated during render.
+   */
+  readonly baselines: readonly (SessionLeadConfig | null)[] | null;
   /** A write is on its way: what the push says may still be the change before it. */
-  writing: boolean;
-  expiresAtMs: number;
+  readonly writing: boolean;
+  readonly expiresAtMs: number;
 };
 
 const OPTIMISTIC_TTL_MS = 15_000;
@@ -108,14 +121,97 @@ function getOptimisticVersion(): number {
   return optimisticVersion;
 }
 
+function readKnownPersistedLead(
+  sessionId: string,
+): { found: true; lead: SessionLeadConfig | null } | { found: false } {
+  try {
+    const state = rootAppStoreApi.getState();
+    for (const sessions of Object.values(state.sessionsCacheByProject)) {
+      const match = sessions?.find((session) => session.id === sessionId);
+      if (match) return { found: true, lead: match.lead ?? null };
+    }
+    for (const slice of Object.values(state.crossMachineLanesByMachineId)) {
+      const match = slice?.sessions?.find((session) => session.id === sessionId);
+      if (match) return { found: true, lead: match.lead ?? null };
+    }
+  } catch {
+    // Store unavailable in minimal environments.
+  }
+  return { found: false };
+}
+
+function appendUniqueBaseline(
+  list: (SessionLeadConfig | null)[],
+  candidate: SessionLeadConfig | null,
+): void {
+  if (!list.some((existing) => isStructurallyEqual(existing, candidate))) {
+    list.push(candidate);
+  }
+}
+
+function buildOptimisticBaselines(
+  sessionId: string,
+  nextLead: SessionLeadConfig | null,
+  explicitBaseline?: SessionLeadConfig | null,
+  previousEntry?: OptimisticEntry | null,
+): readonly (SessionLeadConfig | null)[] | null {
+  const now = Date.now();
+  const prev = previousEntry ?? optimisticLeads.get(sessionId) ?? null;
+  const activePrev = prev && prev.expiresAtMs > now ? prev : null;
+  const collected: (SessionLeadConfig | null)[] = [];
+  let known = false;
+
+  if (activePrev) {
+    if (activePrev.baselines !== null) {
+      known = true;
+      for (const baseline of activePrev.baselines) appendUniqueBaseline(collected, baseline);
+    }
+    // An earlier optimistic write could still arrive out-of-order after a newer edit.
+    if (!isStructurallyEqual(activePrev.lead, nextLead)) {
+      known = true;
+      appendUniqueBaseline(collected, activePrev.lead);
+    }
+  }
+
+  if (explicitBaseline !== undefined) {
+    known = true;
+    appendUniqueBaseline(collected, explicitBaseline);
+  } else if (!known) {
+    const stored = readKnownPersistedLead(sessionId);
+    if (stored.found) {
+      known = true;
+      appendUniqueBaseline(collected, stored.lead);
+    }
+  }
+
+  if (!known) return null;
+  return collected.filter((baseline) => !isStructurallyEqual(baseline, nextLead));
+}
+
+function isStrictlyNewerLead(
+  persisted: SessionLeadConfig | null,
+  target: SessionLeadConfig | null,
+): boolean {
+  if (!persisted || !target) return false;
+  if (persisted.promotedAt > target.promotedAt) return true;
+  const persistedUpgraded = persisted.avatar.autoUpgradedAt ?? null;
+  const targetUpgraded = target.avatar.autoUpgradedAt ?? null;
+  return Boolean(persistedUpgraded && (!targetUpgraded || persistedUpgraded > targetUpgraded));
+}
+
 function putOptimisticLead(
   sessionId: string,
   lead: SessionLeadConfig | null,
-  options: { ttlMs?: number; writing?: boolean } = {},
+  options: {
+    ttlMs?: number;
+    writing?: boolean;
+    baseline?: SessionLeadConfig | null;
+    previousEntry?: OptimisticEntry | null;
+  } = {},
 ): OptimisticEntry {
   const entry: OptimisticEntry = {
     lead,
-    baseline: undefined,
+    baselines: buildOptimisticBaselines(sessionId, lead, options.baseline, options.previousEntry),
     writing: options.writing === true,
     expiresAtMs: Date.now() + (options.ttlMs ?? OPTIMISTIC_TTL_MS),
   };
@@ -126,7 +222,7 @@ function putOptimisticLead(
 
 /** Shows a chat as a Lead from the moment it is sent until its own row says so. */
 export function showLaunchedLead(sessionId: string, lead: SessionLeadConfig, ttlMs = OPTIMISTIC_TTL_MS): void {
-  if (sessionId) putOptimisticLead(sessionId, lead, { ttlMs });
+  if (sessionId) putOptimisticLead(sessionId, lead, { ttlMs, baseline: null });
 }
 
 /** What a call answered replaces its own overlay, never the one of a later change. */
@@ -137,7 +233,7 @@ function settleOptimisticLead(
 ): void {
   if (entry && optimisticLeads.get(sessionId) !== entry) return;
   if (updated) {
-    putOptimisticLead(sessionId, updated.lead ?? null);
+    putOptimisticLead(sessionId, updated.lead ?? null, { previousEntry: entry });
   } else if (optimisticLeads.delete(sessionId)) {
     emitOptimisticLeads();
   }
@@ -150,9 +246,13 @@ export function resolveEffectiveLead(
   const persisted = persistedLead ?? null;
   const entry = sessionId ? optimisticLeads.get(sessionId) : undefined;
   if (!entry || entry.expiresAtMs <= Date.now()) return persisted;
-  if (entry.baseline === undefined) entry.baseline = persisted;
   if (entry.writing) return entry.lead;
-  return isStructurallyEqual(persisted, entry.baseline) ? entry.lead : persisted;
+  if (isStructurallyEqual(persisted, entry.lead)) return persisted;
+  if (isStrictlyNewerLead(persisted, entry.lead)) return persisted;
+  if (entry.baselines === null) return entry.lead;
+  return entry.baselines.some((baseline) => isStructurallyEqual(persisted, baseline))
+    ? entry.lead
+    : persisted;
 }
 
 /** Subscribe to optimistic Lead updates for React components. */
@@ -171,12 +271,16 @@ export function useEffectiveSessionLead(
 export async function setSessionLead(
   args: SetSessionLeadArgs,
   pin?: OpenProjectBinding | null,
+  currentLead?: SessionLeadConfig | null,
 ): Promise<TerminalSessionSummary | null> {
   const api = getSessionsLeadApi();
   if (typeof api?.setLead !== "function") {
     throw new Error("This version of DAEX doesn't support Leads yet.");
   }
-  const entry = putOptimisticLead(args.sessionId, args.lead, { writing: true });
+  const entry = putOptimisticLead(args.sessionId, args.lead, {
+    writing: true,
+    ...(currentLead !== undefined ? { baseline: currentLead } : {}),
+  });
   try {
     const updated = await api.setLead(args, pin ?? null);
     settleOptimisticLead(args.sessionId, entry, updated ?? null);
@@ -200,6 +304,7 @@ export async function promoteSessionToLead(
         generateAvatar: true,
       },
       pin,
+      session.lead ?? null,
     );
     return true;
   } catch (error) {
@@ -232,7 +337,7 @@ export async function generateSessionLeadAvatar(
         ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
         generating: true,
       },
-    }, { ttlMs: OPTIMISTIC_GENERATING_TTL_MS })
+    }, { ttlMs: OPTIMISTIC_GENERATING_TTL_MS, baseline: currentLead })
     : null;
   try {
     const updated = await api.generateLeadAvatar(args, pin ?? null);
@@ -265,7 +370,55 @@ export function managedChildrenByParent(
 }
 
 const NO_CHILDREN: readonly TerminalSessionSummary[] = [];
+const NO_LANES: readonly LaneSummary[] = [];
 const childrenBySlices = new WeakMap<object, ReadonlyMap<string, readonly TerminalSessionSummary[]>>();
+
+/**
+ * The active tab's bound machine as a `LeadCrossMachineSlice`, only when `enabled`
+ * (viewing a remote/Cloud Lead whose machine is NOT the active tab's bound machine).
+ * `crossMachineLanesByMachineId` excludes the active tab's bound machine, so without
+ * this slice any managed children living on the bound machine vanish from Managing.
+ */
+export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachineSlice | null {
+  const tabBound = useAppStore(useShallow((state) => {
+    if (!enabled) {
+      return {
+        binding: null as OpenProjectBinding | null,
+        projectRoot: null as string | null,
+        projectName: null as string | null,
+        lanes: NO_LANES,
+        sessions: null as readonly TerminalSessionSummary[] | null,
+      };
+    }
+    const key = projectStateKeyForBinding(state.projectBinding, state.project?.rootPath ?? null);
+    return {
+      binding: state.projectBinding,
+      projectRoot: state.project?.rootPath ?? null,
+      projectName: state.project?.displayName ?? null,
+      lanes: state.lanes,
+      sessions: key ? state.sessionsCacheByProject[key] ?? null : null,
+    };
+  }));
+  const binding = useMemo<OpenProjectBinding | null>(() => {
+    if (!enabled) return null;
+    if (tabBound.binding) return tabBound.binding;
+    if (tabBound.projectRoot) {
+      return localProjectBindingForRoot(tabBound.projectRoot, tabBound.projectName || tabBound.projectRoot);
+    }
+    return null;
+  }, [enabled, tabBound.binding, tabBound.projectName, tabBound.projectRoot]);
+  const machineName = useMachineLabelForBinding(binding);
+  return useMemo<LeadCrossMachineSlice | null>(() => {
+    if (!enabled || !tabBound.sessions?.length) return null;
+    return {
+      machineId: machineIdForBinding(binding),
+      machineName,
+      binding,
+      lanes: tabBound.lanes,
+      sessions: tabBound.sessions,
+    };
+  }, [binding, enabled, machineName, tabBound.lanes, tabBound.sessions]);
+}
 
 /** A chat's managed children on other machines. Every open chat asks, so each store update is indexed once. */
 export function managedChildrenOnOtherMachines(

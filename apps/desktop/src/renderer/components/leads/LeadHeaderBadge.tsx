@@ -3,7 +3,13 @@ import { useShallow } from "zustand/react/shallow";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
-import { projectStateKeyForBinding, useAppStore, useRootAppStore } from "../../state/appStore";
+import {
+  localProjectBindingForRoot,
+  projectStateKeyForBinding,
+  useAppStore,
+  useRootAppStore,
+} from "../../state/appStore";
+import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import { LeadAvatar, deriveLeadAvatarState, useFreshlyDone } from "./LeadAvatar";
 import { LeadCustomizePopover } from "./LeadCustomizePopover";
@@ -22,6 +28,8 @@ export type LeadHeaderStatus = LeadCrewSummary & {
   activeManagedTitles: readonly string[];
   /** Child chats outside this chat's own lane. */
   managedCount: number;
+  /** Known machine binding for `waitingThread` when it lives on the Lead's or active tab's machine. */
+  waitingThreadBinding: OpenProjectBinding | null;
 };
 
 /**
@@ -39,12 +47,17 @@ export function useChatLeadStatus(args: {
 }): LeadHeaderStatus {
   const { sessionId, binding, rootPath, isLeadTurnRunning, leadNeedsInput, nativeSubagentCount } = args;
   const pinnedSessions = useSessionsForPin(binding ?? null);
-  const boundSessions = useAppStore((state) => {
-    if (binding) return null;
-    const key = projectStateKeyForBinding(null, rootPath ?? null);
-    return key ? state.sessionsCacheByProject[key] ?? null : null;
-  });
-  const localSessions = pinnedSessions ?? boundSessions;
+  const tabBound = useAppStore(useShallow((state) => {
+    const key = projectStateKeyForBinding(state.projectBinding, state.project?.rootPath ?? rootPath ?? null);
+    return {
+      binding: state.projectBinding,
+      projectRoot: state.project?.rootPath ?? null,
+      projectName: state.project?.displayName ?? null,
+      stateKey: key || null,
+      sessions: key ? state.sessionsCacheByProject[key] ?? null : null,
+    };
+  }));
+  const localSessions = pinnedSessions ?? tabBound.sessions;
 
   const sessionSummary = useMemo(() => {
     if (!sessionId || !localSessions?.length) return null;
@@ -57,13 +70,60 @@ export function useChatLeadStatus(args: {
 
   return useMemo<LeadHeaderStatus>(() => {
     const local = sessionId ? managedChildrenByParent(localSessions ?? []).get(sessionId) ?? [] : [];
-    const localIds = new Set(local.map((child) => child.id));
-    const foreign = foreignChildren.filter((child) => !localIds.has(child.id));
+    const seenIds = new Set<string>();
+    const localIds = new Set<string>();
+    for (const child of local) {
+      seenIds.add(child.id);
+      localIds.add(child.id);
+      const rawId = savedTerminalAddress(child.id)?.sessionId;
+      if (rawId) {
+        seenIds.add(rawId);
+        localIds.add(rawId);
+      }
+    }
+    const isLeadOnBoundMachine = !binding
+      || (tabBound.binding != null && binding.key === tabBound.binding.key)
+      || (tabBound.stateKey != null && projectStateKeyForBinding(binding) === tabBound.stateKey);
+    const boundForeign = !isLeadOnBoundMachine && sessionId && tabBound.sessions?.length
+      ? managedChildrenByParent(tabBound.sessions).get(sessionId) ?? []
+      : [];
+    const boundForeignIds = new Set<string>();
+    const foreign: TerminalSessionSummary[] = [];
+    for (const child of boundForeign) {
+      const rawId = savedTerminalAddress(child.id)?.sessionId;
+      if (seenIds.has(child.id) || (rawId && seenIds.has(rawId))) continue;
+      seenIds.add(child.id);
+      boundForeignIds.add(child.id);
+      if (rawId) {
+        seenIds.add(rawId);
+        boundForeignIds.add(rawId);
+      }
+      foreign.push(child);
+    }
+    for (const child of foreignChildren) {
+      const rawId = savedTerminalAddress(child.id)?.sessionId;
+      if (seenIds.has(child.id) || (rawId && seenIds.has(rawId))) continue;
+      seenIds.add(child.id);
+      if (rawId) seenIds.add(rawId);
+      foreign.push(child);
+    }
     const crew = summarizeLeadCrew(sessionSummary, [...local, ...foreign], Date.now(), {
       isTurnRunning: isLeadTurnRunning,
       needsInput: leadNeedsInput,
       nativeSubagentCount,
     });
+    const tabEffectiveBinding = tabBound.binding
+      ?? (tabBound.projectRoot
+        ? localProjectBindingForRoot(tabBound.projectRoot, tabBound.projectName || tabBound.projectRoot)
+        : null);
+    const waitingId = crew.waitingThread?.id ?? null;
+    const waitingThreadBinding = waitingId
+      ? localIds.has(waitingId)
+        ? (binding ?? tabEffectiveBinding)
+        : boundForeignIds.has(waitingId)
+          ? tabEffectiveBinding
+          : null
+      : null;
     return {
       ...crew,
       lead,
@@ -71,8 +131,10 @@ export function useChatLeadStatus(args: {
       activeManagedTitles: crew.activeThreads.map(primarySessionLabel),
       managedCount: foreign.length
         + local.filter((child) => sessionSummary?.laneId && child.laneId !== sessionSummary.laneId).length,
+      waitingThreadBinding,
     };
   }, [
+    binding,
     foreignChildren,
     isLeadTurnRunning,
     lead,
@@ -81,6 +143,11 @@ export function useChatLeadStatus(args: {
     nativeSubagentCount,
     sessionId,
     sessionSummary,
+    tabBound.binding,
+    tabBound.projectName,
+    tabBound.projectRoot,
+    tabBound.sessions,
+    tabBound.stateKey,
   ]);
 }
 

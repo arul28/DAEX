@@ -154,13 +154,25 @@ export function MenuSubmenu({
     }, SUBMENU_OPEN_DELAY_MS);
   }, [clearTimers, disabled, open, openNow]);
 
+  const hasFocusedFieldInPanel = useCallback((): boolean => {
+    const panel = panelRef.current;
+    if (!panel || typeof document === "undefined") return false;
+    const active = document.activeElement;
+    return Boolean(active && panel.contains(active) && isEditableField(active));
+  }, []);
+
   const scheduleClose = useCallback(() => {
+    // Keep the panel open while an inline text field inside it (e.g. Rename or
+    // Set tag) has focus; moving the pointer away while typing would otherwise
+    // blur the field, commit half-typed text, and close the menu.
+    if (hasFocusedFieldInPanel()) return;
     clearTimers();
     closeTimer.current = setTimeout(() => {
       closeTimer.current = null;
+      if (hasFocusedFieldInPanel()) return;
       closeNow();
     }, SUBMENU_CLOSE_DELAY_MS);
-  }, [clearTimers, closeNow]);
+  }, [clearTimers, closeNow, hasFocusedFieldInPanel]);
 
   // Place after the panel has a measurable size, then reveal it. Measuring in a
   // layout effect keeps the flip decision in the same frame as the paint, so a
@@ -269,12 +281,26 @@ export function MenuSubmenu({
             ...panelStyle,
           }}
           onPointerEnter={clearTimers}
-          onPointerLeave={scheduleClose}
+          onPointerLeave={() => {
+            if (!hasFocusedFieldInPanel()) scheduleClose();
+          }}
           onKeyDown={(event) => {
             // A nested submenu's panel sits inside this one and handles its
             // own keys; they bubble here but are not ours.
             if (event.target instanceof Element && event.target.closest("[role='menu']") !== panelRef.current) return;
-            if (event.key === "Escape" || event.key === "ArrowLeft") {
+            const inField = isEditableField(event.target);
+            if (event.key === "Escape") {
+              if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              returnFocusAndClose();
+              return;
+            }
+            // An inline editable field (input, textarea, contenteditable) owns
+            // caret-navigation keys so typing/editing never blurs or closes the
+            // submenu mid-edit.
+            if (inField) return;
+            if (event.key === "ArrowLeft") {
               event.preventDefault();
               event.stopPropagation();
               returnFocusAndClose();
@@ -285,9 +311,7 @@ export function MenuSubmenu({
               moveFocus(panelRef.current, event.key === "ArrowDown" ? 1 : -1);
               return;
             }
-            // A field inside the submenu keeps Home and End for its caret.
-            const inField = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
-            if ((event.key === "Home" || event.key === "End") && !inField) {
+            if (event.key === "Home" || event.key === "End") {
               event.preventDefault();
               const items = focusableItems(panelRef.current);
               items[event.key === "Home" ? 0 : items.length - 1]?.focus();
@@ -299,6 +323,13 @@ export function MenuSubmenu({
       ) : null}
     </>
   );
+}
+
+function isEditableField(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return true;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
+  return target.closest("[contenteditable]:not([contenteditable='false'])") !== null;
 }
 
 /** The panel's own enabled rows; a nested submenu's rows are its own. */

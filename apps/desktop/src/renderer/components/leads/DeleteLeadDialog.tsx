@@ -172,16 +172,30 @@ export function DeleteLeadDialog({
   const [basePreset, setBasePreset] = useState<Exclude<DeleteLeadPreset, "individual">>("cleanup_finished");
   const [chosen, setChosen] = useState<Readonly<Record<string, LeadCleanupAction>>>({});
   const [showRows, setShowRows] = useState(false);
-  /** The rows as confirmed: their threads leave the live list one by one while it works. */
+  /** The rows as confirmed (and any rows still pending/failed after a partial failure). */
   const [runningRows, setRunningRows] = useState<readonly LeadCleanupRow[] | null>(null);
+  const [executing, setExecuting] = useState(false);
+  const executingRef = useRef(false);
   const [progressText, setProgressText] = useState<string | null>(null);
   const [failures, setFailures] = useState<readonly string[]>([]);
   /** What an earlier try finished, as `row:action`: Retry never does it twice. */
   const doneKeysRef = useRef(new Set<string>());
+  /** Rows whose full action already succeeded: never re-added from a lagging live store. */
+  const completedRowKeysRef = useRef(new Set<string>());
+  /** Threads already released/deleted before a later step failed: Retry skips them. */
+  const releasedThreadIdsRef = useRef(new Set<string>());
+  const deletedThreadIdsRef = useRef(new Set<string>());
+  const handledThreadIdsRef = useRef(new Set<string>());
 
-  const executing = runningRows != null;
   const rows = runningRows ?? liveRows;
   const threadCount = rows.reduce((count, row) => count + row.threads.length, 0);
+  const cloudRowCount = rows.filter((row) => row.cloud != null).length;
+  const laneRowCount = rows.length - cloudRowCount;
+  const summaryCountsText = [
+    ...(laneRowCount > 0 ? [plural(laneRowCount, "lane")] : []),
+    ...(cloudRowCount > 0 ? [plural(cloudRowCount, "Cloud computer")] : []),
+    plural(threadCount, "chat"),
+  ].join(", ");
 
   const actionFor = (row: LeadCleanupRow): LeadCleanupAction => {
     const picked = chosen[row.key];
@@ -202,11 +216,13 @@ export function DeleteLeadDialog({
 
   const releaseThreads = async (row: LeadCleanupRow) => {
     for (const thread of row.threads) {
+      if (releasedThreadIdsRef.current.has(thread.id)) continue;
       // A sleeping computer of its own keeps its chats as they are, and nothing
       // here deletes them: waking it to say so could use credits.
       const rests = row.binding != null && cloudMachineKeyAtRest(row.binding) != null;
       if (rests && row.binding?.key !== (binding ?? projectBinding)?.key) continue;
       await releaseChatFromParentOrThrow(thread.id, row.binding);
+      releasedThreadIdsRef.current.add(thread.id);
     }
   };
 
@@ -217,7 +233,9 @@ export function DeleteLeadDialog({
         return;
       case "delete_chats":
         for (const thread of row.threads) {
+          if (deletedThreadIdsRef.current.has(thread.id)) continue;
           await deleteChatOrThrow(thread.id, row.binding, { permanent: cloudComputerGone(row.binding) });
+          deletedThreadIdsRef.current.add(thread.id);
         }
         return;
       case "archive_lane":
@@ -258,49 +276,79 @@ export function DeleteLeadDialog({
   };
 
   const handleConfirm = async () => {
-    if (executing) return;
-    const plan = liveRows
-      .map((row) => ({ row, action: actionFor(row) }))
-      .filter(({ row, action }) => !doneKeysRef.current.has(`${row.key}:${action}`));
-    setRunningRows(liveRows);
-    setFailures([]);
-    const failed: string[] = [];
+    if (executingRef.current) return;
+    executingRef.current = true;
+    setExecuting(true);
+    try {
+      const baseRows = runningRows ?? liveRows;
+      const baseKeys = new Set(baseRows.map((row) => row.key));
+      const mergedRows = runningRows
+        ? [
+            ...runningRows,
+            ...liveRows.filter((row) => !baseKeys.has(row.key) && !completedRowKeysRef.current.has(row.key)),
+          ]
+        : liveRows;
+      const plan = mergedRows
+        .map((row) => ({ row, action: actionFor(row) }))
+        .filter(({ row, action }) => !doneKeysRef.current.has(`${row.key}:${action}`));
 
-    for (const [index, { row, action }] of plan.entries()) {
-      setProgressText(`${row.laneName} (${index + 1}/${plan.length})…`);
-      try {
-        await runRow(row, action);
-        doneKeysRef.current.add(`${row.key}:${action}`);
-      } catch (error) {
-        failed.push(`${row.laneName}: ${plainErrorText(error, "it didn't answer")}`);
-      }
-    }
-
-    if (failed.length === 0) {
-      setProgressText("Deleting Lead…");
       const leadPin = binding ?? projectBinding ?? null;
       const gone = cloudComputerGone(leadPin);
       const keptOnGone = gone && plan.some(({ row, action }) => action === "release" && row.binding?.key === leadPin?.key);
-      try {
-        if (keptOnGone) {
-          throw new Error("its computer was deleted, so its saved threads can't be kept without it. Choose to delete those chats too");
-        }
-        await releaseUnlistedThreads(new Set(plan.flatMap(({ row }) => row.threads.map((thread) => thread.id))));
-        // On a deleted computer only saved copies are left, and none of them was kept.
-        await onDeleteLeadChat(session, binding, { keepSubagents: !gone });
-      } catch (error) {
-        failed.push(`${title}: ${plainErrorText(error, "it didn't answer")}`);
+      if (keptOnGone) {
+        setFailures([
+          `${title}: its computer was deleted, so its saved threads can't be kept without it. Choose to delete those chats too`,
+        ]);
+        setProgressText(null);
+        setShowRows(true);
+        return;
       }
-    }
 
-    if (failed.length === 0) {
-      onClose();
-      return;
+      setRunningRows(mergedRows);
+      setFailures([]);
+      const failed: string[] = [];
+      const succeededRowKeys = new Set<string>();
+
+      for (const [index, { row, action }] of plan.entries()) {
+        for (const thread of row.threads) handledThreadIdsRef.current.add(thread.id);
+        setProgressText(`${row.laneName} (${index + 1}/${plan.length})…`);
+        try {
+          await runRow(row, action);
+          doneKeysRef.current.add(`${row.key}:${action}`);
+          completedRowKeysRef.current.add(row.key);
+          succeededRowKeys.add(row.key);
+        } catch (error) {
+          failed.push(`${row.laneName}: ${plainErrorText(error, "it didn't answer")}`);
+        }
+      }
+
+      // Keep failed/pending rows frozen (even if step 1 released their threads
+      // and removed them from `liveRows`), dropping only rows whose full action succeeded.
+      const remainingRows = mergedRows.filter((row) => !succeededRowKeys.has(row.key));
+      setRunningRows(remainingRows);
+
+      if (failed.length === 0) {
+        setProgressText("Deleting Lead…");
+        try {
+          await releaseUnlistedThreads(handledThreadIdsRef.current);
+          // On a deleted computer only saved copies are left, and none of them was kept.
+          await onDeleteLeadChat(session, binding, { keepSubagents: !gone });
+        } catch (error) {
+          failed.push(`${title}: ${plainErrorText(error, "it didn't answer")}`);
+        }
+      }
+
+      if (failed.length === 0) {
+        onClose();
+        return;
+      }
+      setFailures(failed);
+      setProgressText(null);
+      setShowRows(true);
+    } finally {
+      executingRef.current = false;
+      setExecuting(false);
     }
-    setFailures(failed);
-    setProgressText(null);
-    setRunningRows(null);
-    setShowRows(true);
   };
 
   const handleClose = () => {
@@ -384,7 +432,7 @@ export function DeleteLeadDialog({
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block text-[12px] font-medium text-fg">{option.title}</span>
-                      <span className="mt-0.5 block text-[10.5px] leading-snug text-muted-fg/75">{option.hint}</span>
+                      <span className="mt-0.5 block text-[11.5px] leading-snug text-muted-fg">{option.hint}</span>
                     </span>
                   </button>
                 );
@@ -392,7 +440,7 @@ export function DeleteLeadDialog({
             </div>
 
             {awakeKept > 0 ? (
-              <div className="px-1 text-[11px] text-[color:var(--color-warning)]" data-testid="delete-lead-cloud-awake">
+              <div className="px-1 text-[11.5px] text-[color:var(--color-warning)]" data-testid="delete-lead-cloud-awake">
                 {awakeKept === 1
                   ? "1 Cloud computer stays awake until you put it to sleep or delete it."
                   : `${awakeKept} Cloud computers stay awake until you put them to sleep or delete them.`}
@@ -404,13 +452,13 @@ export function DeleteLeadDialog({
                 type="button"
                 onClick={() => setShowRows((v) => !v)}
                 aria-expanded={showRows}
-                className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] font-medium text-fg/80 hover:text-fg"
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11.5px] font-medium text-fg/90 hover:text-fg"
               >
-                <span className="inline-flex items-center gap-1.5">
-                  {showRows ? <CaretDown size={11} weight="bold" /> : <CaretRight size={11} weight="bold" />}
-                  What happens to each lane ({rows.length})
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  {showRows ? <CaretDown size={11} weight="bold" className="shrink-0" /> : <CaretRight size={11} weight="bold" className="shrink-0" />}
+                  <span className="truncate">What happens to each lane ({summaryCountsText})</span>
                 </span>
-                <span className="text-[10px] text-muted-fg/65">{showRows ? "Hide" : "Show"}</span>
+                <span className="shrink-0 text-[11.5px] font-medium text-muted-fg">{showRows ? "Hide" : "Show"}</span>
               </button>
 
               {showRows ? (
@@ -426,18 +474,18 @@ export function DeleteLeadDialog({
                             {row.cloud ? (
                               <Cloud size={12} weight="fill" className="shrink-0 text-[color:var(--color-accent)]" aria-hidden />
                             ) : (
-                              <GitBranch size={12} className="shrink-0 text-muted-fg/65" aria-hidden />
+                              <GitBranch size={12} className="shrink-0 text-muted-fg" aria-hidden />
                             )}
-                            <span className="truncate text-[11.5px] font-medium text-fg" title={row.laneName}>
+                            <span className="truncate text-[12px] font-medium text-fg" title={row.laneName}>
                               {row.laneName}
                             </span>
                             {row.machineName && !row.cloud ? (
-                              <span className="shrink-0 text-[10px] text-muted-fg/65">on {row.machineName}</span>
+                              <span className="shrink-0 text-[11.5px] text-muted-fg">on {row.machineName}</span>
                             ) : null}
                           </div>
                           <ul className="mt-0.5 space-y-px">
                             {row.threads.map((thread) => (
-                              <li key={thread.id} className="truncate text-[10.5px] text-muted-fg/75" title={primarySessionLabel(thread)}>
+                              <li key={thread.id} className="truncate text-[11.5px] text-muted-fg" title={primarySessionLabel(thread)}>
                                 {primarySessionLabel(thread)}
                               </li>
                             ))}
@@ -458,7 +506,7 @@ export function DeleteLeadDialog({
                               setPreset("individual");
                               setChosen((prev) => ({ ...prev, [row.key]: event.target.value as LeadCleanupAction }));
                             }}
-                            className="kit-input shrink-0 text-[11px]"
+                            className="kit-input shrink-0 text-[11.5px]"
                             data-size="sm"
                           >
                             {options.map((option) => (
@@ -485,11 +533,11 @@ export function DeleteLeadDialog({
               title: `Lead not deleted: ${plural(failures.length, "problem")}`,
               detail: "Try again, or choose something else above.",
               extra: (
-                <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                <ul className="list-disc space-y-0.5 pl-4 text-[11.5px]">
                   {failures.map((failure) => <li key={failure}>{failure}</li>)}
                 </ul>
               ),
-              actions: [{ label: "Retry", onClick: () => void handleConfirm() }],
+              actions: [{ label: "Retry", onClick: () => void handleConfirm(), disabled: executing }],
               dismiss: { onDismiss: () => setFailures([]) },
             }}
           />

@@ -72,6 +72,7 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
       <button
         type="button"
         data-session-row={item.session.id}
+        data-session-id={item.session.id}
         data-lead-tile={item.session.id}
         data-selected={selected ? "true" : undefined}
         aria-pressed={selected}
@@ -113,8 +114,8 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
         </div>
         <span
           className={cn(
-            "max-w-full truncate rounded-full px-2 py-0.5 text-[11.5px] leading-tight transition-colors",
-            selected ? "bg-fg/[0.10] font-semibold text-fg" : "font-medium text-fg/80 group-hover:text-fg",
+            "line-clamp-2 max-w-full break-words rounded-md px-1.5 py-0.5 text-center text-[11px] font-medium leading-[1.25] transition-colors",
+            selected ? "bg-fg/[0.10] text-fg" : "text-fg/80 group-hover:text-fg",
           )}
         >
           {title}
@@ -154,6 +155,27 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
     ? items
     : open && !first.includes(open) ? [...first.slice(0, -1), open] : first;
 
+  const hiddenCount = items.length - SHELF_COLLAPSED_COUNT;
+  let hiddenNeedsYouCount = 0;
+  let hiddenFailedCount = 0;
+  if (collapsible && !expanded) {
+    const shownIds = new Set(shown.map((item) => item.session.id));
+    for (const item of items) {
+      if (shownIds.has(item.session.id)) continue;
+      if (item.hasFailed) hiddenFailedCount += 1;
+      else if (item.needsYou) hiddenNeedsYouCount += 1;
+    }
+  }
+  const hiddenUrgentCount = hiddenFailedCount + hiddenNeedsYouCount;
+  const moreAriaLabel = expanded
+    ? "Show less"
+    : hiddenUrgentCount > 0
+      ? `Show ${hiddenCount} more (${[
+          hiddenNeedsYouCount > 0 ? `${hiddenNeedsYouCount} ${hiddenNeedsYouCount === 1 ? "needs" : "need"} you` : null,
+          hiddenFailedCount > 0 ? `${hiddenFailedCount} failed` : null,
+        ].filter(Boolean).join(", ")})`
+      : `Show ${hiddenCount} more`;
+
   return (
     <section
       aria-label="Leads"
@@ -178,7 +200,7 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
           </SmartTooltip>
         ) : null}
       </div>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(74px,1fr))] gap-2">
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(74px,1fr))] items-start gap-2">
         {shown.map((item) => (
           <LeadShelfTile
             key={item.session.id}
@@ -194,10 +216,36 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
           type="button"
           onClick={() => setExpanded(!expanded)}
           aria-expanded={expanded}
+          aria-label={moreAriaLabel}
           data-testid="work-leads-shelf-more"
-          className="mt-1.5 w-full rounded-md py-1 text-center text-[11px] text-muted-fg/70 transition-colors hover:bg-fg/[0.05] hover:text-fg"
+          className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-md px-2 py-1 text-center text-[11px] text-muted-fg/70 transition-colors hover:bg-fg/[0.05] hover:text-fg"
         >
-          {expanded ? "Show less" : `Show ${items.length - SHELF_COLLAPSED_COUNT} more`}
+          <span>{expanded ? "Show less" : `Show ${hiddenCount} more`}</span>
+          {!expanded && hiddenUrgentCount > 0 ? (
+            <span
+              data-testid="work-leads-shelf-more-attention"
+              className="inline-flex items-center gap-1.5 rounded-full bg-fg/[0.06] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums leading-none"
+            >
+              {hiddenNeedsYouCount > 0 ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[var(--color-warning)]"
+                  title={`${hiddenNeedsYouCount} hidden Lead${hiddenNeedsYouCount === 1 ? " needs" : "s need"} you`}
+                >
+                  <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  {hiddenNeedsYouCount}
+                </span>
+              ) : null}
+              {hiddenFailedCount > 0 ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[var(--color-danger)]"
+                  title={`${hiddenFailedCount} hidden Lead${hiddenFailedCount === 1 ? "" : "s"} failed`}
+                >
+                  <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-rose-400" />
+                  {hiddenFailedCount}
+                </span>
+              ) : null}
+            </span>
+          ) : null}
         </button>
       ) : null}
     </section>
