@@ -26444,6 +26444,7 @@ function AgentChatPaneContent({
     activeCrewCount: chatLeadCrewCount,
     waitingThread: chatLeadWaitingThread,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
+    onlyThreadNote: chatLeadOnlyThreadNote,
   } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   const showsLeadWorking = chatLead != null
@@ -26459,6 +26460,7 @@ function AgentChatPaneContent({
     statusNote: chatLeadStatusNote,
     subagentLabels: runningNativeSubagents,
     threadTitles: activeManagedTitles,
+    onlyThreadNote: chatLeadOnlyThreadNote,
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
@@ -26472,7 +26474,7 @@ function AgentChatPaneContent({
         }
       : null,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;

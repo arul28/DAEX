@@ -110,7 +110,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   in the Work sidebar's top **Leads** shelf (`WorkLeadsShelf`) as unboxed floating
   `open-bot-avatar` characters (default `"fluffy"` finish, pointer-following when visible,
   calm orbital ribbon glide while generating, reactive `blocked` / `working` / `waiting` /
-  happy-`idle` states; native SwiftUI `Canvas` + `SvgPathParser` on iOS). The new-chat
+  happy-`idle` states; native SwiftUI `Canvas` + `SvgPathParser` on iOS). A ring turns round an
+  avatar only while it is generated; a tile's corner mark uses the Work status icons, with the
+  active crew count inside the working one. The new-chat
   start switch offers **Chat · CLI · Lead** (`StartModeSwitch`), adapting the Lead pill's
   avatar live via `matchLeadPresetLocally` + Jev (`lead_avatar`) across 45 validated presets
   (`LEAD_AVATAR_CATALOG`). Cross-lane managed subagents (`spawnKind: "subagent"`) fold out
@@ -122,10 +124,13 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   notices, inline subagent spawn cards, and silent `done.quiet` / `leadInternal` wakes while
   keeping user messages, clean Lead answers, questions, errors, and proof visible. The header
   shows only avatar + title; active Lead or crew work displays a compact animated working
-  footer above the composer (`LeadWorkingFooter`).
+  footer above the composer (`LeadWorkingFooter`): one short phrase from the Lead's concrete
+  step, its `statusNote`, its only thread's note, or "Working on N threads", never a list of
+  titles. A Lead gets an automatic status line after its opening turn too.
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
-  switch the Lead's avatar to `blocked`.
+  switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
+  (DAEX's pose on both platforms, not the engine's `!`).
 - **Reporting, anti-splice queuing & silent wakes:** With `childReportMode: "on_milestone"`
   (default), intermediate child turns with an active continuation (PR watch, scheduled
   wake, or running background tasks) stay quiet unless the child runs

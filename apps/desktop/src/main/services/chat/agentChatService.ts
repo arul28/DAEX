@@ -7365,8 +7365,8 @@ type ManagedChatSession = {
   /**
    * The chat's first message started its title (a `session_title` task), so
    * the end of that turn writes no status line: a second model call for the
-   * same opening turn. One naming call per chat start, every provider. Cleared
-   * at the next turn end. In memory only.
+   * same opening turn. One naming call per chat start, every provider; a Lead
+   * writes its status line anyway. Cleared at the next turn end. In memory only.
    */
   statusLineCoveredByTitle?: boolean;
   /**
@@ -7454,6 +7454,8 @@ type ManagedChatSession = {
   sessionMetadataGenerationVersion: number;
   /** Revision of any persisted title write, including same-text user edits. */
   sessionMetadataTitleRevision: number;
+  /** Counts the person's messages that opened a Lead's turn: a status line written for an earlier one is dropped. */
+  leadAskRevision?: number;
   runtimeTitleAdopted: boolean;
   /** Set on a lane share move's chat until its first send (`withLaneShareMoveFirstSend`). */
   laneShareMoveFirstSend?: LaneShareMoveFirstSend | null;
@@ -31265,10 +31267,11 @@ export function createAgentChatService(args: {
     if (!turnStartedAt) return;
     if (managed.deleted) return;
     // The opening turn's title is its naming call (`statusLineCoveredByTitle`).
-    if (managed.statusLineCoveredByTitle === true) {
-      managed.statusLineCoveredByTitle = false;
-      return;
-    }
+    // Not for a Lead: that turn usually starts its crew, and the footer shows
+    // this line for as long as the crew works.
+    const coveredByTitle = managed.statusLineCoveredByTitle === true;
+    managed.statusLineCoveredByTitle = false;
+    if (coveredByTitle && !getSessionLead(managed.session.id)) return;
     // A chat on a self-hosted model gets no status call: the agent's own note
     // stands, and the row shows the reply's tail without one.
     if (sessionRunsOnSelfHostedModel(managed)) return;
@@ -33979,8 +33982,9 @@ export function createAgentChatService(args: {
             && isPersonAuthoredUserMessage(decoratedEvent.metadata)
             && getSessionLead(managed.session.id)
           ) {
+            managed.leadAskRevision = (managed.leadAskRevision ?? 0) + 1;
             storageOwed.run(() => {
-              if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null);
+              if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null, { recordUpdatedAt: false });
             });
           }
         } else if (personTyped) {

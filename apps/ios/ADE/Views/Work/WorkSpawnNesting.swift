@@ -703,6 +703,17 @@ struct WorkChatChildRoster: Equatable {
   var managedIds: Set<String> = []
 
   static let empty = WorkChatChildRoster(filed: [], childrenById: [:], summaries: [:])
+
+  /// This roster with newer rows laid over it. A row it does not have yet is
+  /// only looked up by id: the transcript names that child.
+  func withLiveRows(_ rows: [String: TerminalSessionSummary]) -> WorkChatChildRoster {
+    guard !rows.isEmpty else { return self }
+    var next = self
+    next.filed = filed.map { rows[$0.id] ?? $0 }
+    next.managed = managed.map { rows[$0.id] ?? $0 }
+    next.childrenById.merge(rows) { _, live in live }
+    return next
+  }
 }
 
 /// Parses a cross-machine parent id (`remote:<deviceId>:<chatId | "terminal">`),
@@ -889,6 +900,7 @@ func workChatInfoSubagentsWithChildChats(
     }
     let childPhase = phase(child)
     next.needsInput = childPhase == .needsYou
+    next.childStatusNote = child.statusNote
     // The row says what the child chat's card and Work row say. A row the
     // transcript left "running" (a child that never got a prompt, or whose
     // turn ended without a report) follows the child, which is idle. A child
@@ -924,7 +936,8 @@ func workChatInfoSubagentsWithChildChats(
       startedAt: child.startedAt.isEmpty ? nil : child.startedAt,
       updatedAt: child.lastActivityAt,
       spawnKind: .subagent,
-      needsInput: childPhase == .needsYou
+      needsInput: childPhase == .needsYou,
+      childStatusNote: child.statusNote
     ))
   }
   return result
