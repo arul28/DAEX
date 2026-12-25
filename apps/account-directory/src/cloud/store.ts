@@ -1151,11 +1151,15 @@ export function statusGuard(computer: Pick<ComputerRow, "instance_id" | "status"
  * provider bills ADE: a stretch that closes (a stop, a delete) rounds up to
  * the next minute, and one that only settles part of itself (a restart at a
  * rate change or a period's turn, `partial`) charges the whole minutes so far
- * and leaves the rest open. Every other computer is charged to the ms.
+ * and leaves the rest open. Every other computer is charged to the ms. One
+ * whose delete waits is never charged past that delete's moment, whoever closes
+ * the stretch: one that finished its start after it is charged nothing.
  */
-export function stretchChargeEnd(computer: Pick<ComputerRow, "awake_since" | "provider">, upTo: number, partial: boolean): number {
+export function stretchChargeEnd(computer: Pick<ComputerRow, "awake_since" | "provider" | "mac_delete_after_save_at">, upTo: number, partial: boolean): number {
   const start = computer.awake_since;
-  if (start == null || computer.provider !== "nomac" || upTo <= start) return upTo;
+  if (start == null || upTo <= start) return upTo;
+  if (computer.mac_delete_after_save_at != null) upTo = Math.min(upTo, Math.max(start, computer.mac_delete_after_save_at));
+  if (computer.provider !== "nomac") return upTo;
   const minutes = (upTo - start) / 60_000;
   return start + (partial ? Math.floor(minutes) : Math.ceil(minutes)) * 60_000;
 }
@@ -1297,8 +1301,8 @@ const DELETE_OWED_FREE_MS = 365 * 86_400_000;
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and
- * the reconcile agree. Empty when nothing is metered: one still starting opens
- * its stretch free (`statusChangeStatements`).
+ * the reconcile agree. Empty when nothing is metered: a stretch one still
+ * starting opens later charges nothing (`stretchChargeEnd`).
  */
 export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, at: number): D1PreparedStatement[] {
   if (computer.awake_since == null) return [];
@@ -1318,7 +1322,7 @@ export function deleteOwedMeterStatements(env: CloudDb, computer: ComputerRow, a
 }
 
 /** What the computer's open stretch has used up to `now`, in milli (0 while nothing is open). */
-export function liveMilli(computer: Pick<ComputerRow, "awake_since" | "multiplier_milli" | "provider">, now: number): number {
+export function liveMilli(computer: Pick<ComputerRow, "awake_since" | "multiplier_milli" | "provider" | "mac_delete_after_save_at">, now: number): number {
   // A running Mac counts its minute so far as whole, as its stop will charge it.
   return computer.awake_since == null ? 0 : hoursMilliFor(stretchChargeEnd(computer, now, false) - computer.awake_since, computer.multiplier_milli);
 }
@@ -1415,12 +1419,6 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     if (!freeWakeNotUse) computer.last_awake_at = now;
   } else if (!wasMetered && nextMetered) {
     computer.awake_since = now;
-    if (computer.mac_delete_after_save_at != null) {
-      // Deleted for the person while it started: it charges nothing until its delete closes it.
-      computer.awake_since = now + DELETE_OWED_FREE_MS;
-      computer.free_wake_started_at = now;
-      computer.free_wake_until = computer.awake_since;
-    }
     computer.last_awake_at = now;
     computer.delete_warned_7d_at = null;
     computer.delete_warned_1d_at = null;

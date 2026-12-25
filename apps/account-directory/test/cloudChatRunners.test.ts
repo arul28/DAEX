@@ -364,8 +364,21 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       sizeId: "medium",
     });
     expect(replaced.status).toBe(201);
-    expect(((await replaced.json()) as { instanceId: string }).instanceId).not.toBe(settled.instanceId);
+    const replacement = ((await replaced.json()) as { instanceId: string }).instanceId;
+    expect(replacement).not.toBe(settled.instanceId);
     expect(creates).toHaveLength(2);
+
+    // So is one whose launch failed before it joined: it still runs, but the sweep deletes it.
+    await db.DB.prepare("update cloud_launches set state = 'failed' where instance_id = ?").bind(replacement).run();
+    const again = await send("POST", "/cloud/launches", {
+      launchId: "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+      kind: "runner",
+      chatSessionId: CHAT,
+      os: "linux",
+      sizeId: "medium",
+    });
+    expect(again.status).toBe(201);
+    expect(creates).toHaveLength(3);
   });
 
   it("deletes a cloud lane's chat's borrowed Mac (saved copy, unsaved launch session_id, and in-flight runner launch) without blocking the delete response", async () => {
@@ -726,8 +739,14 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect((await row())?.marked_at).toBe(NOW);
     expect(stops).toContain(id);
 
-    // It comes up all the same, and runs for an hour.
-    for (const minutes of [1, 2, 60]) {
+    // It comes up all the same, and rests again before the sweep looks: the minute job closes that stretch.
+    for (const [status, minutes] of [["running", 1], ["stopped", 30]] as const) {
+      inst.status = status;
+      clock.mockReturnValue(NOW + minutes * 60_000);
+      await runCloudMinuteCron(env, { now: NOW + minutes * 60_000, provider: createComputerProvider(env)! });
+    }
+    // Then it runs for half an hour.
+    for (const minutes of [31, 32, 60]) {
       inst.status = "running";
       await tick(NOW + minutes * 60_000);
       expect(await row()).toEqual({ deleted_at: null, marked_at: NOW });

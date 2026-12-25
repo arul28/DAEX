@@ -43,14 +43,21 @@ export type CloudRunnerFacts = {
 export const RUNNER_HAS_COMPUTER_MESSAGE = `This chat already has a ${BRAND.CLOUD_NAME} runner for that OS.`;
 
 /**
+ * A runner whose own launch failed before it ever joined: the sweep deletes it (`leftByCancel` in `launches.ts`), so
+ * the chat's next start never gets it and isn't refused for it. `c`: the `cloud_computers` name or alias.
+ */
+const leftByFailedLaunchSql = (c: string): string => `(${c}.machine_key is null and exists (select 1 from cloud_launches fl
+  where fl.launch_id = ${c}.request_id and fl.user_id = ${c}.user_id and fl.kind = 'runner' and fl.state = 'failed' and fl.join_used_at is null))`;
+
+/**
  * `exists (a live runner computer owned by this chat for this OS)`: not deleted,
- * not failed/deleting, not a launch's Mac waiting only for its delete, and made
- * or an active reservation. Binds: userId, chatId, except (or ""), os, os, cutoff.
+ * not failed/deleting, not a launch's Mac waiting only for its delete nor what a
+ * failed launch left, and made or an active reservation. Binds: userId, chatId, except (or ""), os, os, cutoff.
  */
 const liveRunnerSql = (chatIdSql: string): string => `exists (select 1 from cloud_chat_runners rr join cloud_computers cr on cr.instance_id = rr.instance_id
   where rr.user_id = ? and rr.chat_id = ${chatIdSql} and cr.instance_id <> ? and cr.user_id = rr.user_id
   and cr.deleted_at is null and cr.mac_delete_after_save_at is null
-  and coalesce(cr.status, '') not in ('failed', 'error', 'deleting', 'deleted')
+  and coalesce(cr.status, '') not in ('failed', 'error', 'deleting', 'deleted') and not ${leftByFailedLaunchSql("cr")}
   and ((? = 'mac' and cr.type = 'mac') or (? = 'linux' and cr.type <> 'mac'))
   and (cr.instance_id not like 'pending:%' or cr.created_at > ?))`;
 export const LIVE_RUNNER_COMPUTER_SQL = liveRunnerSql("?");
@@ -111,7 +118,7 @@ export async function liveRunnerComputerForChat(
       where instance_id in (select instance_id from cloud_chat_runners where user_id = ? and chat_id = ?)
         and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
         and coalesce(status, '') not in ('failed', 'error', 'deleting', 'deleted')
-        and instance_id not like 'pending:%'
+        and instance_id not like 'pending:%' and not ${leftByFailedLaunchSql("cloud_computers")}
       order by
         case
           when status = 'running' then 0
