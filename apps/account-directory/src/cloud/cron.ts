@@ -72,6 +72,7 @@ import {
   serverMoveToSql,
   tookPlaceStatement,
   writeSetting,
+  RESIZE_UNANSWERED_ACTION,
   type AccountRow,
   type CloudEnv,
   type ComputerRow,
@@ -99,6 +100,13 @@ const ASK_WHY_AWAKE_TIMEOUT_MS = 15_000;
 const ASK_WHY_AWAKE_PER_RUN = 8;
 /** A grow the provider hasn't reported yet is left alone this long, so the tick can't give its room away. */
 const DISK_GROW_SETTLE_MS = 10 * 60_000;
+/**
+ * SQL: the row's claim is of a resize that went over an unanswered one (`handleResize`) and has its own answer to come.
+ * What the provider shows may be the earlier one landing after all, so it doesn't end this claim.
+ */
+const OVER_UNANSWERED_RESIZE_SQL = `(exists (select 1 from cloud_power_log pl where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_UNANSWERED_ACTION}'
+    and pl.created_at < cloud_computers.disk_reserved_at and pl.created_at >= cloud_computers.disk_reserved_at - ${2 * DISK_GROW_SETTLE_MS})
+  and not exists (select 1 from cloud_power_log pl where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_UNANSWERED_ACTION}' and pl.created_at = cloud_computers.disk_reserved_at))`;
 /** Exec gets this long; the command gives itself 40 s. */
 const PREPARE_STOP_TIMEOUT_MS = 45_000;
 /** `ade brain update` puts the newer ADE on the disk (`$ADE_HOME/bin`), which the image's PATH doesn't reach. */
@@ -253,12 +261,15 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     const pending = computer.disk_reserved_at != null;
     // A size change claims the computer the same way with its disk as it was (`handleResize`): the disk says nothing about it.
     const grows = computer.disk_confirmed_gb !== computer.disk_gb;
+    const expired = pending && now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS;
     const settles = pending
-      ? disk != null && disk > 0 && (grows && disk >= computer.disk_gb || now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS)
+      ? disk != null && disk > 0 && (grows && disk >= computer.disk_gb || expired)
       : disk != null && disk > 0 && disk !== computer.disk_gb && isRestingStatus(instance.status);
     if (settles && disk) {
-      statements.push(env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_gb = ? and disk_reserved_at is ?")
-        .bind(disk, computer.instance_id, computer.disk_gb, computer.disk_reserved_at));
+      const heldOn = expired ? "0" : OVER_UNANSWERED_RESIZE_SQL;
+      statements.push(env.DB.prepare(`update cloud_computers set disk_gb = ?, disk_confirmed_gb = case when ${heldOn} then ? end, disk_reserved_at = case when ${heldOn} then disk_reserved_at end
+        where instance_id = ? and disk_gb = ? and disk_reserved_at is ?`)
+        .bind(disk, disk, computer.instance_id, computer.disk_gb, computer.disk_reserved_at));
       if (pending) diskConfirmed.set(computer.user_id, true);
       computer.disk_gb = disk;
       computer.disk_reserved_at = null;
@@ -322,7 +333,7 @@ function shapeFromProviderStatements(env: CloudEnv, computer: TickComputer, inst
   computer.ad_full_milli = null;
   // The size change this claim was for is done. A grow's stays until the disk shows it (`disk_confirmed_gb`).
   if (computer.disk_reserved_at != null && computer.disk_confirmed_gb === computer.disk_gb) {
-    statements.push(env.DB.prepare("update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_reserved_at = ?")
+    statements.push(env.DB.prepare(`update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_reserved_at = ? and not ${OVER_UNANSWERED_RESIZE_SQL}`)
       .bind(computer.instance_id, computer.disk_reserved_at));
     computer.disk_reserved_at = null;
     computer.disk_confirmed_gb = null;

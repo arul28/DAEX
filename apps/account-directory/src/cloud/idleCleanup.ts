@@ -864,8 +864,8 @@ async function freshDue(env: CloudEnv, instanceId: string, now: number): Promise
     withBotLinks(env, ownedRows),
     withEventWakes(env, [computer], now),
   ]);
-  // A move, a copy or a free may have begun since the tick read them.
-  if (inMoveOrUpdate(computer, movingSourcesOf(ownedRows)) || await computerJobBusy(env, instanceId)) return null;
+  // A move, a copy, a free or a resize may have begun since the tick read them.
+  if (computer.disk_reserved_at != null || inMoveOrUpdate(computer, movingSourcesOf(ownedRows)) || await computerJobBusy(env, instanceId)) return null;
   const state = idleStateOf(computer, account, liveUsedMilli(account, ownedRows, now), now, scheduled);
   if (!state?.saveDue) return null;
   return { computer, account, state };
@@ -921,8 +921,8 @@ async function cameBack(env: CloudEnv, fresh: Fresh, now: number): Promise<CameB
 /**
  * The run's claim to delete: one write that holds only while the row and the
  * account still read as this run read them (not used, kept, given hours back,
- * or booked a timed wake since), no move or other job works on it, and the
- * run still holds the save. The same
+ * or booked a timed wake since), no move, resize or other job works on it,
+ * and the run still holds the save. The same
  * facts `cameBack` reads, closed in one statement so nothing slips between.
  * One due sooner for its disk also has no event that can wake it, which would
  * give it back its plan's days.
@@ -932,7 +932,7 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
   if (!state.emailedForDelete || computer.backup_rest_at == null || computer.backup_report_state !== "current") return false;
   const claimed = await env.DB.prepare(`
     update cloud_computers set idle_deleting_at = ?
-    where instance_id = ? and deleted_at is null and idle_claimed_at = ? and ${NOT_DELETING_SQL} and ${notInJobSql("cloud_computers")}
+    where instance_id = ? and deleted_at is null and idle_claimed_at = ? and disk_reserved_at is null and ${NOT_DELETING_SQL} and ${notInJobSql("cloud_computers")}
       and last_awake_at is ? and idle_kept_at is ? and ${timerIdleSql("cloud_computers")} is ?
       and (last_active_at is null or last_active_at <= idle_claimed_at)
       and backup_rest_at = ? and backup_report_state = 'current'

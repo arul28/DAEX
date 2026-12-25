@@ -2991,8 +2991,10 @@ never a pin.
     holds, answers 409. One that ended with no answer from the provider
     (`resize_unanswered` in `cloud_power_log`) can be tried again at once; its
     claim ends once the provider's list shows it done, or after 10 minutes
-    (`cron.ts`). A move in turn doesn't start on a computer in a job, being
-    updated or rolled back, resized or held by a delete (`moveCollision`, and
+    (`cron.ts`). The one that went over it keeps its own claim until its own
+    answer, also when the first one lands late. A move in turn doesn't start on
+    a computer in a job, being updated or rolled back, resized or held by a
+    delete (`moveCollision`, and
     again in the write that starts it, `jobMayStartSql`); nor does Free computer,
     and a copy only waits out an update. A failed update rolls back only once no
     job works on the computer.
@@ -3003,7 +3005,8 @@ never a pin.
     a Sleep or Stop of either end of its move, answer the same 409
     (`serverJobHolds`), also while a failed move's undo still runs: the files may
     be half on each. The computer's own idle sleep, the idle cleanup and a
-    cheaper plan's pick wait for the job too. Every delete claims the
+    cheaper plan's pick wait for the job too, and the idle cleanup for a resize;
+    a person's Delete doesn't wait for one. Every delete claims the
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
     and a delete never run on one computer at once, nor two deletes (409

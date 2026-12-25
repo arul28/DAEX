@@ -1568,6 +1568,8 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
  * delete, a real failure or a start or wake.
  */
 export const DELETE_POWER_ACTION = "delete";
+/** `cloud_power_log`: a resize ended with no answer from the provider, which may still do it. `created_at` is its claim (`disk_reserved_at`). */
+export const RESIZE_UNANSWERED_ACTION = "resize_unanswered";
 export const DELETE_FAILED_POWER_ACTION = "delete_failed";
 export const DELETE_WAITING_POWER_ACTION = "delete_waiting";
 

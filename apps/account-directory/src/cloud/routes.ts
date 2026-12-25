@@ -220,6 +220,7 @@ import {
   takeRequest,
   isSignedOut,
   withBotLinks,
+  RESIZE_UNANSWERED_ACTION,
   type AccountRow,
   type CloudEnv,
   type CloudRequestBucket,
@@ -2034,9 +2035,6 @@ async function resizeAwake(
     return { status: await provider.resizeInstance(computer.instance_id, resize) };
   }
 }
-
-/** `cloud_power_log`: a resize ended with no answer from the provider, which may still do it. `created_at` is its claim (`disk_reserved_at`). */
-const RESIZE_UNANSWERED_ACTION = "resize_unanswered";
 
 async function handleResize(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now, waitUntil }: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);

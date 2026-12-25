@@ -17,7 +17,7 @@ import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, nam
 import { IDLE_BUSY_RECENT_MS, type IdleBusyCause } from "./idleSleep";
 import { isMacRow } from "./macProvider";
 import { CloudProviderError } from "./provider";
-import { deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
+import { ComputerCloseError, deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
 import { CloudUpdateInProgressError, isUpdateOrRollbackInFlight } from "./updates";
 
 /**
@@ -304,8 +304,8 @@ async function remove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Step
     await markKeepLaneStatement(env, computer, lane, "freed").run();
     await deleteComputer(env, ctx.provider, computer, { who: "free", reason: "freed" }, ctx.now);
   } catch (error) {
-    // The step runs again, with a claim of its own.
-    await unclaimComputerDelete(env, computer.instance_id, ctx.now);
+    // The step runs again, with a claim of its own. Deleted with only its row still open: held until the tick closes it.
+    if (!(error instanceof ComputerCloseError)) await unclaimComputerDelete(env, computer.instance_id, ctx.now);
     throw error;
   }
   return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1, facts_json: withFacts(job, { laneMarked: true }) } };
@@ -471,6 +471,11 @@ export async function handleFreeStart(request: Request, env: CloudEnv, computer:
   const wake = await deps.wakeRefusal?.();
   if (wake) return wake;
   const { now } = deps;
+  /** The same id got in first: its record. */
+  const winnerRecord = async (): Promise<Response | null> => {
+    const winner = await readJob(env, freeId);
+    return winner && winner.user_id === computer.user_id ? json(freeRecordOf(winner), 200) : null;
+  };
   try {
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, params_json, state, step, message,
@@ -481,18 +486,16 @@ export async function handleFreeStart(request: Request, env: CloudEnv, computer:
       `Checking ${computer.name ?? "the computer"}…`, JSON.stringify(facts), now, now, now, now + JOB_RECORD_TTL_MS, computer.instance_id, deleteClaimCutoff(now),
     ).run();
     if (started.meta.changes !== 1) {
+      const winner = await winnerRecord();
+      if (winner) return winner;
       const why = await jobStartRefusal(env, computer.instance_id, now);
       if (why) return fail(why.code, why.message, 409);
       const since = await ownedComputer(env, computer.user_id, computer.instance_id);
       return since && isUpdateOrRollbackInFlight(since) ? fail("update_in_progress", new CloudUpdateInProgressError().message, 409) : fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
     }
   } catch (error) {
-    // Another job for this computer got in first (one live job per computer), or the same id did.
-    const winner = await readJob(env, freeId);
-    if (winner && winner.user_id === computer.user_id) return json(freeRecordOf(winner), 200);
-    if (/UNIQUE/i.test(error instanceof Error ? error.message : "")) {
-      return fail("computer_busy", "Something else is changing this computer. Wait for it to finish, then try again.", 409);
-    }
+    const winner = await winnerRecord();
+    if (winner) return winner;
     throw error;
   }
   logCloud("cloud.free_started", { userId: computer.user_id, jobId: freeId, instanceId: computer.instance_id });

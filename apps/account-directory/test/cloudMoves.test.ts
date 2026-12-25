@@ -760,6 +760,26 @@ describe("one thing at a time on a computer", () => {
     expect(computer(harness)).toMatchObject(left);
   });
 
+  it.each<[string, Row, Row, Row]>([
+    ["a disk grow under a size change", GROW, SIXTEEN, { cpu: 4, memory: 8, disk: 20 }],
+    ["a size change under the same one, tried again", SIXTEEN, SIXTEEN, { cpu: 4, memory: 16, disk: 16 }],
+  ])("an unanswered resize that lands late never ends the claim of the one that runs: %s", async (_label, first, second, landed) => {
+    seedMedium();
+    harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code: "upstream_timeout" } }, 504) });
+    expect((await ask("resize", first)).status).toBe(504);
+    clock += 1_000;
+    let claimDuring: unknown;
+    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => {
+      harness.net.instances.get(INSTANCE)!.resources = landed as { cpu: number; memory: number; disk: number };
+      await harness.tick();
+      claimDuring = computer(harness).disk_reserved_at;
+    } });
+
+    expect((await ask("resize", second)).status).toBe(200);
+
+    expect(claimDuring).toBe(NOW + 1_000);
+  });
+
   const updating = (): void => harness.exec("update cloud_computers set update_state = 'updating', update_started_at = ? where instance_id = ?", NOW, INSTANCE);
   const rollingBack = (): void => harness.exec("update cloud_computers set update_state = 'failed', update_reason = 'rollback', update_started_at = ? where instance_id = ?", NOW, INSTANCE);
   /** Runs `other` just before the first write that starts with `write`; the answer says whether it did. */
@@ -824,24 +844,33 @@ describe("one thing at a time on a computer", () => {
     expect(providerCalls(harness, /(POST .*\/(resize|update|instances)|DELETE .*)$/)).toEqual([]);
   });
 
-  it.each<[string, () => Promise<void>]>([
-    ["the idle cleanup", () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock)],
-    ["a cheaper plan's pick", () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock)],
-  ])("%s deletes no computer that a copy began on since it looked", async (_label, clean) => {
+  it.each(["copy", "free"] as const)("a %s asked for twice at once answers the one that began", async (action) => {
+    seedLarge(10);
+    const raced = race("insert into cloud_jobs", () => live(action, { ...SOURCE, job_id: MOVE.replace(/^./, "7") }));
+
+    expect([(await laneJob(action)).status, raced()]).toEqual([200, true]);
+  });
+
+  const cleanIdle = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock);
+  it.each<[string, () => Promise<void>, () => void, string]>([
+    ["the idle cleanup deletes no computer that a copy", cleanIdle, () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
+    ["the idle cleanup deletes no computer that a resize", cleanIdle, () => claim(), "update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null"],
+    ["a cheaper plan's pick deletes no computer that a copy", () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock), () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
+  ])("%s began on since it looked", async (_label, clean, begins, over) => {
     harness.exec("update cloud_accounts set plan = 'free', paid_plan = 'plus', plan_cleanup_choice_json = ? where user_id = ?", JSON.stringify({ planId: "free", push: true, instanceIds: [INSTANCE], at: NOW - HOUR }), OWNER);
     seedMedium({
       status: "sleeping", awake_since: null, last_awake_at: NOW - 4 * DAY, created_at: NOW - 40 * DAY, lane_id: "lane-1", backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: NOW - 4 * DAY,
       idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR,
     });
     harness.net.instances.get(INSTANCE)!.status = "sleeping";
-    const raced = race("update cloud_computers set idle_deleting_at", () => live("copy", SOURCE));
+    const raced = race("update cloud_computers set idle_deleting_at", begins);
     const deletes = () => providerCalls(harness, /DELETE .*\/instances\//).length;
 
     await clean();
     expect([raced(), deletes(), computer(harness).idle_deleting_at]).toEqual([true, 0, null]);
 
-    // It was due: once the copy is over, the next run deletes it.
-    harness.exec("update cloud_jobs set state = 'done', step = 'end'");
+    // It was due: once that is over, the next run deletes it.
+    harness.exec(over);
     clock += HOUR;
     await clean();
     expect(deletes()).toBe(1);
