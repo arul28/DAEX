@@ -866,9 +866,11 @@ const ABANDONED_TEMP_FILE_PATTERN = /^\..+\.tmp-\d+-[A-Za-z0-9_-]+$/;
 
 export function cleanupAbandonedTempFiles(
   dir: string,
-  opts: { maxAgeMs?: number } = {},
+  opts: { maxAgeMs?: number; stillInPlace?: () => boolean } = {},
 ): number {
   const maxAgeMs = opts.maxAgeMs ?? 60 * 60 * 1_000;
+  const stillInPlace = opts.stillInPlace;
+  if (stillInPlace && !stillInPlace()) return 0;
   let names: string[];
   try {
     names = fs.readdirSync(dir);
@@ -880,10 +882,12 @@ export function cleanupAbandonedTempFiles(
   const now = Date.now();
   for (const name of names) {
     if (!ABANDONED_TEMP_FILE_PATTERN.test(name)) continue;
+    if (stillInPlace && !stillInPlace()) break;
     const candidate = path.join(dir, name);
     try {
       const stat = fs.lstatSync(candidate);
       if (!stat.isFile() || now - stat.mtimeMs <= maxAgeMs) continue;
+      if (stillInPlace && !stillInPlace()) break;
       fs.unlinkSync(candidate);
       removed += 1;
     } catch {
