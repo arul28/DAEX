@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
+import { isAdeRuntimeNamedPipePath } from "../../desktop/src/shared/adeRuntimeIpc";
 import { ADE_DIR_NAMES, projectAdeDirHoldsState } from "../../desktop/src/shared/adeDirNames";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
@@ -23,7 +25,12 @@ import { formatBrainStatus, omitIosPreview } from "./cliObservationFormat";
 import { formatLocalCuaText, isFastPathCuaArgv, localCuaCall } from "./lib/cliCua";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { canDefaultRoleServeRequestedRole, normalizeAdeRuntimeRole, resolveAdeDefaultRole } from "./runtimeRoles";
-import { resolveMachineAdeDir, resolveReachableMachineRuntimeSocketPath } from "./services/projects/machineLayout";
+import {
+  isMachineEndpointName,
+  resolveMachineAdeDir,
+  resolveMachineAdeLayout,
+  resolveReachableMachineRuntimeSocketPath,
+} from "./services/projects/machineLayout";
 import { linkedWorktreeParentRoot, readGitDirPointer } from "./services/projects/projectRoots";
 import { computeRuntimeBuildHash } from "./services/runtime/runtimeBuildIdentity";
 
@@ -376,17 +383,51 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
   }
 }
 
+const WINDOWS_PIPE_CONNECT_TIMEOUT_MS = 1_000;
+
+/**
+ * Windows waits up to 30 s for a free instance of a busy pipe. The full CLI
+ * bounds its own connect and words the failure, so give up early and let it.
+ */
+function connectWindowsPipe(pipePath: string): Promise<JsonRpcClient> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(pipePath);
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("Timed out connecting to the runtime pipe."));
+    }, WINDOWS_PIPE_CONNECT_TIMEOUT_MS);
+    const onError = (error: Error): void => {
+      clearTimeout(timer);
+      reject(error);
+    };
+    socket.once("error", onError);
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.off("error", onError);
+      resolve(new JsonRpcClient(socket));
+    });
+  });
+}
+
 // Only the ordinary local success case. The full CLI owns remote
 // targeting, Windows pipe diagnostics and all startup/recovery messages.
 async function readRuntimeStatus(text: boolean): Promise<CliFastPathResult> {
   const env = process.env;
-  if (process.platform === "win32" || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) {
+  if (env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) {
     return { handled: false };
   }
-  const socket = env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
+  const explicitSocket = env.ADE_RUNTIME_SOCKET_PATH?.trim();
+  const socket = explicitSocket || resolveReachableMachineRuntimeSocketPath();
   if (!path.isAbsolute(socket)) return { handled: false };
+  const windows = process.platform === "win32";
+  if (windows) {
+    if (!isAdeRuntimeNamedPipePath(socket)) return { handled: false };
+    // A brain on an older pipe name gets an `endpointNote` only cli.ts words
+    // (`describeMachineEndpointName`).
+    if (!explicitSocket && !isMachineEndpointName(socket, [resolveMachineAdeLayout().socketPath])) return { handled: false };
+  }
   const role = resolveAdeDefaultRole(env.ADE_DEFAULT_ROLE, "agent");
-  const client = await JsonRpcClient.connect(socket);
+  const client = windows ? await connectWindowsPipe(socket) : await JsonRpcClient.connect(socket);
   try {
     const response = await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy"), { timeoutMs: 3000 });
     const status = runningRuntimeStatus(readMachineRuntimeInfo(response), socket);
