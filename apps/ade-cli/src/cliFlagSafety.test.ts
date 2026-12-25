@@ -183,21 +183,51 @@ describe("apple tap", () => {
       expect(localCuaCall(["apple", "tap", ...argv], "lane-1", "chat-1")).toMatchObject({ text: true, call: point });
       expect(readers.cloud(...argv).args.steps).toEqual(["tap @120,420"]);
     }
-    expect(parseCliArgs(["apple", "tap", "--text", "5"])).toMatchObject({ command: ["apple", "tap", "--text", "5"], options: { text: false } });
-    const element = { action: "tapElement", args: { query: { text: "5" } } };
-    expect(readers.mac("--text", "5")).toMatchObject(element);
-    expect(readers.fast("--text", "5")).toMatchObject(element);
-    expect(readers.cloud("--text", "5").args.steps).toEqual(['tap "5"']);
+    for (const [argv, text] of [[["--text", "5"], false], [["--text", "5", "--text"], true], [["--text", "--text", "5"], true]] as const) {
+      const element = { action: "tapElement", args: { query: { text: "5" } } };
+      expect(parseCliArgs(["apple", "tap", ...argv]), argv.join(" ")).toMatchObject({ command: ["apple", "tap", "--text", "5"], options: { text } });
+      expect(readers.mac(...argv)).toMatchObject(element);
+      expect(localCuaCall(["apple", "tap", ...argv], "lane-1", "chat-1")).toMatchObject({ text, call: element });
+      expect(readers.cloud(...argv).args.steps).toEqual(['tap "5"']);
+    }
+  });
+
+  it("never reads a flag's number as half of a point", () => {
+    for (const flag of ["--chat-session", "--chat-session-id", "--chat", "--machine-project", "--timeout"]) {
+      expect(readers.mac("--text", "5", flag, "7"), flag).toMatchObject({ action: "tapElement", args: { query: { text: "5" } } });
+      expect(readers.fast("--text", "5", flag, "7")).toBeUndefined();
+      expect(readers.cloud("--text", "5", flag, "7").args.steps).toEqual(['tap "5"']);
+    }
+    expect(readers.mac("10", "20", "--simulator", "7")).toMatchObject({ action: "tap", args: { x: 10, y: 20, deviceUdid: "7" } });
+    for (const argv of [["--text", "5", "--foo", "7"], ["10", "--foo", "20"]]) {
+      for (const read of [readers.mac, readers.cloud]) expect(() => read(...argv), argv.join(" ")).toThrow("unknown option --foo");
+      expect(readers.fast(...argv)).toBeUndefined();
+    }
   });
 
   it("refuses a second target instead of dropping one", () => {
     const element = (...argv: string[]) => plan("apple", "tap-element", ...argv);
     const cloudElement = (...argv: string[]) => cloudAppleCall("tap-element", argv, () => dir);
-    for (const argv of [["--label", "Save", "--label", "Delete"], ["--identifier", "a", "--identifier", "b"], ["--text", "Save", "--text", "Delete"]]) {
+    for (const argv of [["--label", "Save", "--label", "Delete"], ["--identifier", "a", "--identifier", "b"], ["--text", "Save", "--text", "Delete"], ["--text", "5", "--text", "6"], ["--text", "120", "--text", "420"]]) {
       for (const read of [readers.mac, readers.cloud, element, cloudElement]) expect(() => read(...argv), argv.join(" ")).toThrow(/once/);
       expect(readers.fast(...argv)).toBeUndefined();
     }
-    for (const read of [readers.mac, readers.cloud]) expect(() => read("--x", "10", "--x", "20", "--y", "30")).toThrow(/once/);
+    for (const read of [readers.mac, readers.cloud]) {
+      for (const [argv, why] of [
+        [["--x", "10", "--x", "20", "--y", "30"], "pass --x once."],
+        [["--device", "A", "--device", "B", "50", "60"], "pass --device once."],
+        [["--device", "A", "--udid", "B", "50", "60"], "pass --device or --udid, not both."],
+        [["10", "20", "--count", "1", "--count", "1"], "pass --count once."],
+        [["--label", "--label", "Delete"], "--label needs a value."],
+        [["10", "20", "--x", "30", "--y", "40"], "<x> <y>"],
+        [["10", "20", "30"], "one point"],
+        [["10", "20", "--", "30"], "nothing goes after --"],
+      ] as const) expect(() => read(...argv), argv.join(" ")).toThrow(why);
+    }
+    for (const argv of [["--label", "Back", "50", "80"], ["--text", "120", "420"], ["--label", "Sign", "in"]]) {
+      for (const read of [element, cloudElement]) expect(() => read(...argv), argv.join(" ")).toThrow(/not both/);
+      expect(localCuaCall(["apple", "tap-element", ...argv], "lane-1", "chat-1")).toBeNull();
+    }
     for (const read of [element, cloudElement]) expect(() => read("--label", "Back", "--x", "50", "--y", "80")).toThrow(/point/);
     expect(() => cloudElement("Back", "--x", "50", "--y", "80")).toThrow(/taps an element, not a point/);
     expect(cloudElement("Back").args.steps).toEqual(['tap "Back"']);

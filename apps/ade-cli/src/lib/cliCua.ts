@@ -54,11 +54,22 @@ const VALUE_CARRIER_FLAGS = new Set([
   "--right-lines", "--dialog-prompt",
 ]);
 
-/** Every flag of `apple tap` whose next word is its value, on a Mac's simulator and on the cloud iPhone. */
-const APPLE_TAP_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  ...VALUE_CARRIER_FLAGS, "--element-ref", "--hold", "--long-press-ms", "--device", "--udid", "--slot",
-  "--lane", "--lane-id", "--machine", "--project", "--project-root", "--workspace-root",
-]);
+/**
+ * Every flag of `apple tap` and `tap-element` that takes a value, on a Mac's
+ * simulator and on the cloud iPhone: one row per thing it sets, every spelling.
+ */
+const APPLE_TAP_VALUE_FLAGS: readonly (readonly string[])[] = [
+  ["--x"], ["--y"], ["--count"], ["--hold-ms", "--hold", "--long-press-ms"],
+  ["--label"], ["--identifier", "--id", "--accessibility-id"], ["--text", "--text-match", "--contains"],
+  ["--ref", "--element-ref"], ["--role"], ["--index", "--nth"],
+  ["--device", "--udid", "--simulator"], ["--slot"], ["--machine"], ["--machine-project"], ["--socket"],
+  ["--lane", "--lane-id"], ["--session", "--session-id", "--chat-session", "--chat-session-id"], ["--chat"],
+  ["--project"], ["--project-root", "--root"], ["--workspace-root"], ["--timeout-ms", "--timeout"],
+];
+/** The generic arguments any `daex apple` call on a Mac takes; the only ones that repeat. */
+export const APPLE_TAP_GENERIC_FLAGS: readonly string[] = ["--arg", "--set", "--arg-json", "--set-json", "--input", "--input-json", "--json-input"];
+const APPLE_TAP_SWITCHES: ReadonlySet<string> = new Set(["--no-record", "--no-wake", "--json", "--compact", "--pretty"]);
+const APPLE_TAP_VALUE_FLAG_NAMES: ReadonlySet<string> = new Set([...APPLE_TAP_VALUE_FLAGS.flat(), ...APPLE_TAP_GENERIC_FLAGS]);
 
 /**
  * Whether the bare `--text` at `index` of an `apple tap` is the output switch
@@ -75,10 +86,53 @@ export function appleTapTextIsOutput(tokens: readonly string[], index: number): 
   if (!isNumber(next)) return false;
   let numbers = 0;
   for (let at = 0; at < tokens.length && tokens[at] !== "--"; at += 1) {
-    if (APPLE_TAP_VALUE_FLAGS.has(tokens[at]!)) at += 1;
-    else if (isNumber(tokens[at]!)) numbers += 1;
+    const token = tokens[at]!;
+    // Another `--text 6` keeps its own word: two texts are no point.
+    const takesNext = token === "--text"
+      ? at !== index && Boolean(tokens[at + 1]?.trim()) && !tokens[at + 1]!.startsWith("-")
+      : APPLE_TAP_VALUE_FLAG_NAMES.has(token);
+    if (takesNext) at += 1;
+    else if (isNumber(token)) numbers += 1;
   }
   return numbers === 2;
+}
+
+/**
+ * The words of an `apple tap` or `tap-element`, as the full CLI and the cloud
+ * iPhone both read them: each value flag joined to its value (`--x=5`), and a
+ * `--text` that is the output switch taken out. A flag the tap does not know,
+ * one with no value and one given twice are refused, so nothing typed is
+ * dropped in silence and a number after a flag is never a coordinate.
+ */
+export function readAppleTapTokens(verb: string, tokens: readonly string[], createUsageError: (message: string) => Error): string[] {
+  const refused = (why: string): Error => createUsageError(`daex apple ${verb}: ${why}`);
+  const kept: string[] = [];
+  const given = new Map<readonly string[], string>();
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token === "--") {
+      if (index + 1 < tokens.length) throw refused("nothing goes after --.");
+      break;
+    }
+    const eq = token.indexOf("=");
+    const name = eq > 0 ? token.slice(0, eq) : token;
+    if (!token.startsWith("--") || APPLE_TAP_SWITCHES.has(name)) {
+      kept.push(token);
+      continue;
+    }
+    if (!APPLE_TAP_VALUE_FLAG_NAMES.has(name)) throw refused(`unknown option ${name}. Run \`daex help apple ${verb}\` for its flags.`);
+    const value = eq > 0 ? token.slice(eq + 1) : tokens[index + 1];
+    if (token === "--text" && (verb === "tap" ? appleTapTextIsOutput(tokens, index) : !value?.trim() || value.startsWith("-"))) continue;
+    // A value that starts with `--` is the next flag, unless it was joined with `=`.
+    if (!value?.trim() || (eq <= 0 && value.startsWith("--"))) throw refused(`${name} needs a value.`);
+    const row = APPLE_TAP_VALUE_FLAGS.find((names) => names.includes(name));
+    const before = row && given.get(row);
+    if (before) throw refused(before === name ? `pass ${name} once.` : `pass ${before} or ${name}, not both.`);
+    if (row) given.set(row, name);
+    kept.push(`${name}=${value}`);
+    if (eq <= 0) index += 1;
+  }
+  return kept;
 }
 
 function isValueCarrierFlag(surface: string, verb: string, token: string): boolean {

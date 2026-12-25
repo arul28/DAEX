@@ -23,7 +23,7 @@ import {
 import { BRAND } from "../../desktop/src/shared/brand";
 import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
 import { parseStrictFlags, type StrictFlagSpec } from "./cliStrictFlags";
-import { appleTapTextIsOutput } from "./lib/cliCua";
+import { APPLE_TAP_GENERIC_FLAGS, readAppleTapTokens } from "./lib/cliCua";
 import { cloudReleaseDryRunResult, cloudReleaseTeamRefusal, formatAppleReleaseText, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 import { detectAppleAppFact } from "../../desktop/src/main/services/apple/applePlanAppDetect";
 import { CLOUD_RELEASE_ARGS } from "../../account-directory/src/cloud/contract";
@@ -103,45 +103,9 @@ const VALUE_FLAG_SET: ReadonlySet<string> = new Set(VALUE_FLAGS);
 const TAP_TEXT_FLAGS: readonly string[] = ["--text", "--text-match", "--contains"];
 const TAP_ELEMENT_FLAGS: readonly string[] = ["--label", "--id", "--identifier", "--accessibility-id", ...TAP_TEXT_FLAGS];
 /** What only a Mac's simulator can pick by: refused by name, never dropped. */
-const TAP_MAC_FLAGS: readonly string[] = ["--ref", "--element-ref", "--role", "--index", "--nth", "--udid"];
+const TAP_MAC_FLAGS: readonly string[] = ["--ref", "--element-ref", "--role", "--index", "--nth", "--udid", "--simulator", ...APPLE_TAP_GENERIC_FLAGS];
 const TAP_HOLD_FLAGS: readonly string[] = ["--hold-ms", "--hold", "--long-press-ms"];
-/**
- * Every flag of a tap that takes a value, so a missing one is an error and a
- * number after one is never a coordinate. Only for a tap: `--text` is no such
- * flag elsewhere (`type --text hello` types the word).
- */
-const TAP_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  ...VALUE_FLAGS, ...TAP_ELEMENT_FLAGS, ...TAP_MAC_FLAGS, ...TAP_HOLD_FLAGS, "--count", "--session", "--session-id",
-]);
 const TAP_VERBS: ReadonlySet<string> = new Set(["tap", "tap-element"]);
-
-/** A tap's words, with each value flag's value checked, none given twice, and a `--text` that is the output switch taken out. */
-function tapTokens(verb: string, tokens: readonly string[]): string[] {
-  const kept: string[] = [];
-  const seen = new Set<string>();
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (token === "--") return [...kept, ...tokens.slice(index)];
-    const [, inlineName, inlineValue] = /^(--[^=]+)=(.*)$/s.exec(token) ?? [];
-    const name = inlineName ?? token;
-    if (!TAP_VALUE_FLAGS.has(name)) {
-      kept.push(token);
-      continue;
-    }
-    const value = inlineValue ?? tokens[index + 1];
-    if (token === "--text" && (verb === "tap" ? appleTapTextIsOutput(tokens, index) : !value?.trim() || value.startsWith("-"))) continue;
-    // A value that starts with `--` is the next flag, unless it was joined with `=`.
-    if (!value?.trim() || (inlineName === undefined && value.startsWith("--"))) {
-      throw new CliUsageError(`daex apple ${verb}: ${name} needs a value.`);
-    }
-    // The last one would win in silence, and tap something the first did not name.
-    if (seen.has(name)) throw new CliUsageError(`daex apple ${verb}: pass ${name} once.`);
-    seen.add(name);
-    kept.push(`${name}=${value}`);
-    if (inlineName === undefined) index += 1;
-  }
-  return kept;
-}
 
 const flag = (args: Args, name: ValueFlag): string | null => {
   const value = args.flags.get(name);
@@ -402,9 +366,7 @@ function tapCall(args: Args, verb: string): Call {
     at = point(args, verb);
   }
 
-  const holds = given(TAP_HOLD_FLAGS);
-  if (holds.length > 1) throw new CliUsageError(`daex apple ${verb}: pass only one of ${holds.join(", ")}.`);
-  const holdFlag = holds[0];
+  const holdFlag = given(TAP_HOLD_FLAGS)[0];
   const hold = holdFlag ? Number(args.flags.get(holdFlag)) : 0;
   if (!Number.isFinite(hold) || hold < 0) throw new CliUsageError(`daex apple ${verb}: ${holdFlag} takes milliseconds.`);
   return act([hold > 0 ? `hold ${at} ${Math.min(10, Math.max(0.1, hold / 1000))}` : `tap ${at}`], "tap");
@@ -997,7 +959,8 @@ export function cloudAppleCall(verb: string, tokens: string[], root: () => strin
       helpTopic: "expo",
     });
   }
-  const parsedArgs = TAP_VERBS.has(verb) ? readArgs(tapTokens(verb, tokens), TAP_VALUE_FLAGS, root) : readArgs(tokens, VALUE_FLAG_SET, root);
+  const own = TAP_VERBS.has(verb) ? readAppleTapTokens(verb, tokens, (message) => new CliUsageError(message)) : tokens;
+  const parsedArgs = readArgs(own, VALUE_FLAG_SET, root);
   const slot = slotFromArgs(parsedArgs);
   const call = handler(parsedArgs, verb);
   if (slot && SLOT_ACTIONS.has(call.action)) {

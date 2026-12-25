@@ -247,7 +247,7 @@ import { isProjectNotRegisteredError } from "./services/projects/projectRegistra
 import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
 import { formatBrainStatus } from "./cliObservationFormat";
-import { appleTapTextIsOutput, formatCuaChanges, parseCuaGoal } from "./lib/cliCua";
+import { appleTapTextIsOutput, formatCuaChanges, parseCuaGoal, readAppleTapTokens } from "./lib/cliCua";
 export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
@@ -20170,26 +20170,25 @@ const APPLE_ELEMENT_QUERY_FLAGS = {
 const APPLE_ELEMENT_HOLD_FLAGS = ["--hold-ms", "--hold", "--long-press-ms"];
 
 /**
- * Whether `daex apple tap` names an element rather than a point, refusing a
- * command that names both. A `--text` that is the output switch is taken out.
+ * Whether `daex apple tap` or `tap-element` names an element rather than a
+ * point. One that names both, or has a word it would drop, is refused. `args`
+ * come from `readAppleTapTokens`, so every flag in them holds its own value.
  */
-function appleTapNamesElement(args: string[]): boolean {
-  const textAt = args.indexOf("--text");
-  if (textAt >= 0 && appleTapTextIsOutput(args, textAt)) args.splice(textAt, 1);
-  const queryFlags = Object.values(APPLE_ELEMENT_QUERY_FLAGS).flat();
-  if (findFlagName(args, [...queryFlags, "--text"]) === null) return false;
-  const points = standalonePositionals([...args], new Set([...VALUE_CARRIER_FLAGS, ...queryFlags, ...APPLE_ELEMENT_HOLD_FLAGS, "--text"]))
-    .filter((value) => /^\d+(\.\d+)?$/.test(value));
-  if (points.length) throw new CliUsageError(APPLE_TAP_POINT_AND_ELEMENT);
+function appleTapNamesElement(verb: string, args: readonly string[]): boolean {
+  const words = args.filter((arg) => !arg.startsWith("--"));
+  const pointFlag = findFlagName(args, ["--x", "--y"]);
+  const element = findFlagName(args, [...Object.values(APPLE_ELEMENT_QUERY_FLAGS).flat(), "--text"]);
+  const extra = [...(pointFlag ? [pointFlag] : []), ...words].join(" ");
+  if (element === null && verb === "tap") {
+    if (words.length > (pointFlag ? 0 : 2)) throw new CliUsageError(`apple tap takes one point, <x> <y> or --x and --y, not ${extra} too.`);
+    return false;
+  }
+  if (pointFlag || (element && words.length)) {
+    throw new CliUsageError(
+      `apple ${verb} takes an element (--label, --identifier, --text, --role, --ref) or a point (daex apple tap <x> <y>), not both: ${extra} is left over. Quote text with spaces (--label "Sign in").`,
+    );
+  }
   return true;
-}
-const APPLE_TAP_POINT_AND_ELEMENT =
-  "apple tap takes a point (<x> <y>, or --x and --y) or an element (--label, --identifier, --text, --role, --ref), not both.";
-
-/** Refuses a flag left in `args` once a tap has read its target: a second one, which would be dropped in silence. */
-function assertTapFlagsRead(args: string[], flags: readonly string[]): void {
-  const left = findFlagName(args, flags) ?? (readCommandTextValue([...args], ["--text"]) === null ? null : "--text");
-  if (left) throw new CliUsageError(`${APPLE_TAP_POINT_AND_ELEMENT} Pass each flag once: ${left} is one too many.`);
 }
 
 /**
@@ -20390,6 +20389,11 @@ function buildIosSimulatorPlan(
   const sub = firstPositional(args) ?? "status";
   if (sub === "help")
     return { kind: "help", text: buildIosSimulatorHelp(args) };
+  if (sub === "tap" || sub === "tap-element") {
+    // `--simulator` is `--device` here, as `device-attach` takes it.
+    const own = readAppleTapTokens(sub, args, (message) => new CliUsageError(message)).map((token) => token.replace(/^--simulator=/, "--device="));
+    args.splice(0, args.length, ...own);
+  }
   // `apple launch|relaunch … -- <app args>`: everything after the fence is the
   // app's, split off before any flag reader can take a token from it.
   // `--launch-arg=<value>` adds one at a time (the `=` lets a value start with
@@ -21189,15 +21193,13 @@ function buildIosSimulatorPlan(
       query: readIosSimulatorElementQuery(args),
     };
   };
-  if (sub === "tap-element" || (sub === "tap" && appleTapNamesElement(args))) {
+  if ((sub === "tap" || sub === "tap-element") && appleTapNamesElement(sub, args)) {
     // `--hold-ms` holds the finger on the element: a long press; `--count 2` double-taps in one helper call.
     const holdMs = readNumberOption(args, APPLE_ELEMENT_HOLD_FLAGS);
     const count = readNumberOption(args, ["--count"]);
-    const target = elementTargetArgs();
-    assertTapFlagsRead(args, ["--x", "--y", ...Object.values(APPLE_ELEMENT_QUERY_FLAGS).flat(), ...APPLE_ELEMENT_HOLD_FLAGS, "--count"]);
     return {
       ...iosAction("iOS simulator tap element", "tapElement", {
-        ...target,
+        ...elementTargetArgs(),
         ...(holdMs == null ? {} : { holdMs }),
         ...(count == null ? {} : { count }),
       }),
@@ -21209,11 +21211,10 @@ function buildIosSimulatorPlan(
     // device, so the service takes no root and sending one only invents a
     // contract the CLI cannot keep.
     const count = readNumberOption(args, ["--count"]);
-    const point = { x: readCoordinate("--x", 0), y: readCoordinate("--y", 1) };
-    assertTapFlagsRead(args, ["--x", "--y", "--count"]);
     return iosAction("iOS simulator tap", "tap", {
       deviceUdid: readIosSimulatorDevice(args),
-      ...point,
+      x: readCoordinate("--x", 0),
+      y: readCoordinate("--y", 1),
       ...(count == null ? {} : { count }),
     });
   }

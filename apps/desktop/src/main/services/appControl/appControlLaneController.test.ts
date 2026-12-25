@@ -109,6 +109,7 @@ describe("an agent's scroll", () => {
       tagName: "DIV", id, className: "", isConnected: true, parentElement: null,
       scrollTop: 0, scrollLeft: 0, clientHeight: 100, clientWidth: 100, scrollHeight: 900, scrollWidth: 100,
       scrollBy({ top }: { top: number }) { this.scrollTop += top; },
+      contains(other: unknown) { return other === this; },
     });
     const left = panel("left");
     const right = panel("right");
@@ -126,14 +127,14 @@ describe("an agent's scroll", () => {
       for (const listener of listeners) listener(wheel);
       wheel.defaultPrevented = canceled;
     };
-    // Two scrolls at once: the page takes the wheel over the right panel, and drops the left one's.
-    for (const x of [5, 205]) expect(probe("begin", x)).toMatchObject({ found: true });
-    turnWheel(5, true, -600);
-    turnWheel(5, false);
-    turnWheel(205, true);
-    expect(probe("script", 5)).toMatchObject({ label: "div#left", movedY: 600 });
-    expect(probe("script", 205)).toMatchObject({ label: "div#right", movedY: 0 });
-    for (const x of [5, 205]) probe("end", x);
+    // Two scrolls at once, a pixel apart where the panels meet: the page takes the wheel over the right one, and drops the left one's.
+    for (const x of [99, 100]) expect(probe("begin", x)).toMatchObject({ found: true });
+    turnWheel(99, true, -600);
+    turnWheel(99, false);
+    turnWheel(100, true);
+    expect(probe("script", 99)).toMatchObject({ label: "div#left", movedY: 600 });
+    expect(probe("script", 100)).toMatchObject({ label: "div#right", movedY: 0 });
+    for (const x of [99, 100]) probe("end", x);
     expect(listeners.size).toBe(0);
   });
 
