@@ -6611,8 +6611,8 @@ enum WorkRemoteRosterLeadSnapshot: Equatable {
 }
 
 /// Converts a roster lookup into a Lead snapshot without letting a sleeping
-/// DAEX Cloud computer's saved-copy roster (which omits `lead`) look like an
-/// explicit demotion.
+/// DAEX Cloud computer's saved-copy roster (which has no `lead` when its
+/// computer or the server is older) look like an explicit demotion.
 func workRemoteRosterLeadSnapshot(
   rosterLead: SessionLeadConfig?,
   fromSavedCloudCopy: Bool

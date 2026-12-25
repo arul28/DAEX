@@ -18371,10 +18371,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let localRowBefore = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
     // Distinguish "SQLite row absent" from "SQLite row exists with authoritative
     // CRDT `lead_json = NULL`" so a remotely demoted Lead never coalesces to a
-    // stale `rosterChat.lead` and resurrects in `rosterProjects`.
+    // stale `rosterChat.lead` and resurrects in `rosterProjects`. Made a Lead by
+    // another device while its computer slept: only the account's edit says so yet.
     let baselineLead = syncEffectiveLeadForGeneration(
       localRowExists: localRowBefore != nil,
-      localLead: localRowBefore?.lead,
+      localLead: localRowBefore.flatMap { accountSessionEdits.apply(to: $0).lead },
       rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
     )
     var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
@@ -18403,7 +18404,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let localRowNow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
     let currentLead = syncEffectiveLeadForGeneration(
       localRowExists: localRowNow != nil,
-      localLead: localRowNow?.lead,
+      localLead: localRowNow.flatMap { accountSessionEdits.apply(to: $0).lead },
       rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
     )
     guard let currentLead else {
@@ -18417,11 +18418,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     var dbChanged = false
     var dbFailed = false
     do {
-      // Made a Lead by another device while its computer slept: only the account's edit says so yet.
-      if owner.keepsPhoneRow, let row = database.fetchSession(id: trimmedId), accountSessionEdits.apply(to: row).lead != nil {
-        try database.updateSessionMeta(sessionId: trimmedId, lead: decoded, clearLead: false)
-        replaceAccountEdit(.lead, for: trimmedId)
-        dbChanged = true
+      if let localRowNow {
+        // `currentLead` is set and the row has none: the account's edit alone says so.
+        if localRowNow.lead == nil {
+          try database.updateSessionMeta(sessionId: trimmedId, lead: decoded, clearLead: false)
+          dbChanged = true
+        } else {
+          dbChanged = try database.updateSessionLeadIfNonNil(sessionId: trimmedId, to: decoded)
+        }
+        if dbChanged { replaceAccountEdit(.lead, for: trimmedId) }
       }
     } catch {
       dbFailed = true
