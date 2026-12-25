@@ -656,13 +656,14 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!lane.computer) {
         // The lane's chats are all that is left of it: deleting the lane deletes them (the server does it with its record).
         const saved = lane.backup ? ` and the work ${BRAND.NAME} saved for it (${workLine({ ahead: lane.backup.commits, dirty: lane.backup.files > 0, files: lane.backup.files })})` : "";
+        const counted = chatsComplete && lane.chats > 0;
         await deps.approve(approval, {
           action: "delete",
           title: `Delete lane "${lane.name}"`,
           question: `Delete ${lane.name}?`,
           body: async () => withBorrowedLead(
             await borrowedLeadOfComputer({ machineKey: null, laneId: lane.laneId }, async () => ({ chats: chatRows, complete: chatsComplete })),
-            `The lane's ${lane.chats > 0 ? plural(lane.chats, "saved chat") : "saved chats"}${saved} ${lane.chats === 1 && !saved ? "goes" : "go"} for good. Its computer is already gone.`,
+            `The lane's ${counted ? plural(lane.chats, "saved chat") : "saved chats"}${saved} ${counted && lane.chats === 1 && !saved ? "goes" : "go"} for good. Its computer is already gone.`,
           ),
           confirm: "Delete lane",
           confirmDetail: branchLine(lane.branch),
