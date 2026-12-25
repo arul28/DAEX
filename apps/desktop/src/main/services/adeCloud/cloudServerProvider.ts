@@ -119,7 +119,6 @@ export type CloudDeleteContext = {
   onlyIfRestedAt?: number;
 };
 
-const cancelled = () => new CloudProviderError("Cancelled.", "cancelled", 0);
 const BAD_RESPONSE = `${BRAND.CLOUD_NAME} answered with something ${BRAND.NAME} could not read.`;
 
 function instancePath(id: string, action?: string): string {
@@ -224,6 +223,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       signal?: AbortSignal;
       conditional?: boolean;
       coalesce?: boolean;
+      /** Aborts when the caller stops counting on a shared read: nobody joins it after that. */
+      overdue?: AbortSignal;
       validate?: (body: unknown) => boolean;
     } = {},
   ): Promise<unknown> {
@@ -242,20 +243,19 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const conditionalLookup: ConditionalEtagLookup<unknown> | null = etagCache && conditionalSubject
       ? etagCache.lookup(conditionalSubject, url)
       : null;
-    // `signal`: the caller's own, or for a shared read the one that aborts once every caller gave up.
-    const execute = async (signal = init.signal): Promise<unknown> => {
+    const execute = async (): Promise<unknown> => {
       // Cached after the first read: one OS probe per process. Not on the access
       // check, which every signed-in account polls: the id goes only to an
       // account ADE Cloud lets in.
       const computer = path === CLOUD_PATHS.access ? null : await deps.computer?.().catch(() => null) ?? null;
       const controller = new AbortController();
-      const timedOut = () => signal?.aborted
-        ? cancelled()
+      const timedOut = () => init.signal?.aborted
+        ? new CloudProviderError("Cancelled.", "cancelled", 0)
         : markExpected(new CloudProviderError(`${BRAND.CLOUD_NAME} did not answer in time. Try again.`, "timeout", 0), "network");
       // The caller's signal (a cancelled create) stops the request too.
       const onCallerAbort = () => controller.abort();
-      if (signal?.aborted) controller.abort();
-      else signal?.addEventListener("abort", onCallerAbort, { once: true });
+      if (init.signal?.aborted) controller.abort();
+      else init.signal?.addEventListener("abort", onCallerAbort, { once: true });
       // The timer covers the body too: a server that sends headers and then
       // stalls would otherwise hang the read with no timeout at all.
       const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? REQUEST_TIMEOUT_MS);
@@ -302,7 +302,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         if (method === "GET") assertSameAccount();
       } finally {
         clearTimeout(timer);
-        signal?.removeEventListener("abort", onCallerAbort);
+        init.signal?.removeEventListener("abort", onCallerAbort);
       }
       if (!response.ok) {
         const { code, message, reason, computerLimit } = readError(body);
@@ -334,7 +334,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       }
       return body;
     };
-    const coalesceKey = method === "GET" && init.coalesce
+    const coalesceKey = method === "GET" && init.coalesce && !init.signal
       ? `${deps.account}\0${url}`
       : null;
     if (!coalesceKey) {
@@ -351,10 +351,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       coalesceKey,
       { etagEpoch: sharedEtag.currentEpoch(), writeEpoch: combinedWriteEpoch() },
       execute,
-      { afterReuse: assertSameAccount, signal: init.signal },
-    ).catch((error: unknown) => {
-      throw init.signal?.aborted ? cancelled() : error;
-    });
+      { afterReuse: assertSameAccount, overdue: init.overdue },
+    );
   }
 
   return {
@@ -383,7 +381,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return account as CloudAccountState;
     },
 
-    async listInstances(options?: { maxAgeMs?: number; signal?: AbortSignal }): Promise<CloudInstance[]> {
+    async listInstances(options?: { maxAgeMs?: number; overdue?: AbortSignal }): Promise<CloudInstance[]> {
       assertSameAccount();
       const maxAgeMs = typeof options?.maxAgeMs === "number" && Number.isFinite(options.maxAgeMs)
         ? Math.max(0, options.maxAgeMs)
@@ -400,7 +398,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       const data = record(await request("GET", INSTANCES, {
         conditional: true,
         coalesce: true,
-        signal: options?.signal,
+        overdue: options?.overdue,
         validate: (candidate) => Array.isArray(record(candidate)?.data),
       }))?.data;
       // An unreadable reply is a failed read, never "no computers": a caller
@@ -417,8 +415,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return instances;
     },
 
-    async listCloudMachineKeys(options?: { signal?: AbortSignal }): Promise<Set<string>> {
-      const body = record(await request("GET", `${CLOUD_PATHS.bootstrap}?instances=0`, { coalesce: true, signal: options?.signal }));
+    async listCloudMachineKeys(options?: { overdue?: AbortSignal }): Promise<Set<string>> {
+      const body = record(await request("GET", `${CLOUD_PATHS.bootstrap}?instances=0`, { coalesce: true, overdue: options?.overdue }));
       const machines = record(body?.machines)?.machines;
       if (!Array.isArray(machines)) {
         throw new Error(`${BRAND.CLOUD_NAME} sent a machine list ${BRAND.NAME} couldn't read.`);

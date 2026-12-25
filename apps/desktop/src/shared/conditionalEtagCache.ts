@@ -148,6 +148,12 @@ export class ConditionalEtagCache<T> {
   }
 }
 
+interface InFlightGet {
+  promise: Promise<unknown>;
+  etagEpoch: number;
+  writeEpoch: number;
+}
+
 /**
  * Coalesces concurrent in-flight GET requests keyed by `(account/subject, url)`,
  * fenced by both the ETag cache's clear epoch and a local monotonic write epoch.
@@ -155,31 +161,6 @@ export class ConditionalEtagCache<T> {
  * share mutable DTOs; mutations call `invalidateWrites()` so post-write reads
  * never join pre-write GETs.
  */
-interface InFlightGet {
-  promise: Promise<unknown>;
-  etagEpoch: number;
-  writeEpoch: number;
-  /** Aborts the read once every caller that waited for it gave up. */
-  abandon: AbortController;
-  waiting: number;
-}
-
-/** `promise`, or a rejection as soon as `signal` aborts. */
-async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return await promise;
-  let onAbort!: () => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason);
-  });
-  if (signal.aborted) onAbort();
-  else signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    return await Promise.race([promise, aborted]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
-}
-
 export class InFlightGetCoalescer {
   private writeEpoch = 0;
   private readonly inFlight = new Map<string, InFlightGet>();
@@ -210,18 +191,15 @@ export class InFlightGetCoalescer {
     if (this.inFlight.get(key) === entry) this.inFlight.delete(key);
   }
 
-  private begin<T>(
+  private begin(
     key: string,
     epochs: { etagEpoch: number; writeEpoch: number },
-    execute: (abandoned: AbortSignal) => Promise<T>,
+    execute: () => Promise<unknown>,
   ): InFlightGet {
-    const abandon = new AbortController();
     const entry: InFlightGet = {
-      promise: execute(abandon.signal).finally(() => this.drop(key, entry)),
+      promise: execute().finally(() => this.drop(key, entry)),
       etagEpoch: epochs.etagEpoch,
       writeEpoch: epochs.writeEpoch,
-      abandon,
-      waiting: 0,
     };
     this.inFlight.set(key, entry);
     return entry;
@@ -236,32 +214,29 @@ export class InFlightGetCoalescer {
   }
 
   /**
-   * Joins the read in flight, or starts one. A caller whose `signal` aborts
-   * stops waiting, and nobody joins that read any more: its own retry must not
-   * wait on the read that just hung. Callers still waiting keep it; the last
-   * one to give up aborts it.
+   * Joins the read in flight, or starts one. Once a caller's `overdue` aborts,
+   * nobody joins that read any more, so a retry sends a request of its own.
+   * Everyone who already waits for it still gets its answer.
    */
   async run<T>(
     key: string,
     epochs: { etagEpoch: number; writeEpoch: number },
-    execute: (abandoned: AbortSignal) => Promise<T>,
-    options: { afterReuse?: () => void; signal?: AbortSignal } = {},
+    execute: () => Promise<T>,
+    options: { afterReuse?: () => void; overdue?: AbortSignal } = {},
   ): Promise<T> {
-    const { afterReuse, signal } = options;
+    const { afterReuse, overdue } = options;
     const existing = this.joinable(key, epochs);
     const entry = existing ?? this.begin(key, epochs, execute);
-    entry.waiting += 1;
+    const retire = () => this.drop(key, entry);
+    // Never fires for a caller already late when it gets here: that says nothing about this read.
+    overdue?.addEventListener("abort", retire, { once: true });
     try {
-      const value = await untilAborted(entry.promise, signal);
+      const value = await entry.promise;
       if (!existing) return value as T;
       afterReuse?.();
       return cloneConditionalCacheValue(value) as T;
     } finally {
-      entry.waiting -= 1;
-      if (signal?.aborted) {
-        this.drop(key, entry);
-        if (entry.waiting === 0) entry.abandon.abort();
-      }
+      overdue?.removeEventListener("abort", retire);
     }
   }
 }

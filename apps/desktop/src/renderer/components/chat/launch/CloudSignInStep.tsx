@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Clock } from "@phosphor-icons/react";
 import { useStreamerMode } from "../../../lib/streamerMode";
-import { CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignInStepWords, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
+import { CLOUD_SIGN_IN_ZEN_MODEL_NOTE, cloudSignInStepWords, isCloudSignInRestart, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
 import { extractError } from "../../../lib/format";
 import { useTicker } from "../../../lib/ticker";
 import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
@@ -16,7 +16,7 @@ const CLOUD_MAC_SIGN_IN_WAIT_MS = 10 * 60_000;
 export const CLOUD_SIGN_IN_NUDGE_AFTER_MS = 4 * 60_000;
 export const CLOUD_MAC_SIGN_IN_NUDGE_AFTER_MS = 3 * 60_000;
 /**
- * The computer reads a model switch within about 30 s, then starts the chat or
+ * The computer reads a model switch within about 40 s, then starts the chat or
  * shows the new sign-in. After this long with neither, the step comes back: the
  * computer never read it, or the new model needs this same provider's key.
  */
@@ -43,6 +43,27 @@ export type CloudSignInStepProps = {
 
 /** A model switch the server took. `label` null: a free model whose name isn't known here. */
 type ModelSwitch = { label: string | null; note: string | null; free: boolean };
+/** `from`: the sign-in it left. `over`: the computer read it, or never did. */
+type SwitchRecord = ModelSwitch & { atMs: number; from: CloudSignInStepFacts; over: boolean };
+
+/** By launch, so leaving the chat and coming back doesn't bring the old sign-in back. */
+const pendingSwitches = new Map<string, SwitchRecord>();
+
+function pendingSwitchOf(launchId: string | null): SwitchRecord | null {
+  const record = launchId ? pendingSwitches.get(launchId) : undefined;
+  return record && Date.now() - record.atMs < SWITCH_PICKUP_MS ? record : null;
+}
+
+/**
+ * Whether the step still shows the sign-in the person switched away from. The
+ * job id alone can't tell: Claude's never changes. A restart of the old sign-in
+ * (a code that expired) also brings a new link or code, but says why.
+ */
+function isStillOldSignIn(from: CloudSignInStepFacts, now: CloudSignInStepFacts): boolean {
+  if (from.provider !== now.provider) return false;
+  const changed = (["jobId", "url", "userCode"] as const).some((key) => from[key] && now[key] && from[key] !== now[key]);
+  return !changed || isCloudSignInRestart(now.reason ?? null);
+}
 
 /**
  * A cloud start's provider sign-in step: what to do, what changed, the time
@@ -55,15 +76,66 @@ type ModelSwitch = { label: string | null; note: string | null; free: boolean };
  * instance id, model switching by the launch id. No pin.
  */
 export function CloudSignInStep(props: CloudSignInStepProps) {
+  const { launchId, signIn, testId, className, metaClassName, onChanged } = props;
+  const [switched, setSwitched] = useState(() => pendingSwitchOf(launchId));
+  const waiting = switched !== null && !switched.over && isStillOldSignIn(switched.from, signIn);
+
+  useEffect(() => {
+    if (!launchId || !switched || switched.over) return;
+    const finish = () => {
+      pendingSwitches.delete(launchId);
+      setSwitched({ ...switched, over: true });
+    };
+    if (!waiting) {
+      finish();
+      return;
+    }
+    const timer = setTimeout(finish, Math.max(0, switched.atMs + SWITCH_PICKUP_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [launchId, switched, waiting]);
+
+  if (waiting) return <SwitchedNotice switched={switched} testId={testId} className={className} metaClassName={metaClassName} />;
+
   // One sign-in on one launch. Not the model: the launch shows a switch seconds
-  // after the click, long before the computer reads it, and a new key then
-  // would drop the confirmation and bring the old sign-in back.
-  const { launchId, signIn } = props;
+  // after the click, long before the computer reads it.
   const stepKey = `${launchId ?? ""}:${signIn.provider}:${signIn.jobId ?? ""}`;
-  // Kept across steps: a sign-in that follows a switch keeps the launch's end
-  // time, and only this says it is a new one.
-  const [switchedAtMs, setSwitchedAtMs] = useState<number | null>(null);
-  return <CloudSignInStepBody key={stepKey} {...props} switchedAtMs={switchedAtMs} onSwitchedAt={setSwitchedAtMs} />;
+  return (
+    <CloudSignInStepBody
+      key={stepKey}
+      {...props}
+      switchedAtMs={switched?.atMs ?? null}
+      onSwitched={(next) => {
+        const record: SwitchRecord = { ...next, atMs: Date.now(), from: signIn, over: false };
+        if (launchId) pendingSwitches.set(launchId, record);
+        setSwitched(record);
+        onChanged?.();
+      }}
+    />
+  );
+}
+
+/** While the computer picks up a switch: the old sign-in is gone, and only what happens next shows. */
+function SwitchedNotice({ switched, testId, className, metaClassName }: {
+  switched: ModelSwitch;
+} & Pick<CloudSignInStepProps, "testId" | "className" | "metaClassName">) {
+  return (
+    <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>
+      <Banner
+        layout="inline"
+        testId="cloud-sign-in-switched"
+        model={{
+          id: `${testId ?? "cloud-sign-in"}-switched`,
+          tone: "info",
+          busy: true,
+          title: `Switched to ${switched.label ?? "a free model"}`,
+          detail: switched.free
+            ? "The chat starts in a moment, with the same prompt on this cloud computer."
+            : "The chat starts in a moment, with the same prompt on this cloud computer. If this model needs a sign-in, it shows here.",
+        }}
+      />
+      {switched.note ? <p className={cn("text-muted-fg", metaClassName)}>{switched.note}</p> : null}
+    </div>
+  );
 }
 
 function CloudSignInStepBody({
@@ -78,11 +150,11 @@ function CloudSignInStepBody({
   metaClassName,
   onChanged,
   switchedAtMs,
-  onSwitchedAt,
+  onSwitched,
 }: CloudSignInStepProps & {
-  /** When the person last switched the model on this step or the one before it. */
+  /** When the person last switched the model: a new sign-in keeps the launch's end time, so only this says when it began. */
   switchedAtMs: number | null;
-  onSwitchedAt: (atMs: number) => void;
+  onSwitched: (next: ModelSwitch) => void;
 }) {
   // Keep ticking on the shared minute channel while waiting on a launch so the
   // countdown AND the 3-5 minute nudge both update with zero extra timers.
@@ -94,7 +166,6 @@ function CloudSignInStepBody({
 
   const [mountedAt] = useState(() => Date.now());
   const [codeActive, setCodeActive] = useState(false);
-  const [switched, setSwitched] = useState<ModelSwitch | null>(null);
   const [nudgeDismissed, setNudgeDismissed] = useState(false);
 
   const totalWaitMs = cloudOs === "mac" ? CLOUD_MAC_SIGN_IN_WAIT_MS : CLOUD_LINUX_SIGN_IN_WAIT_MS;
@@ -104,34 +175,6 @@ function CloudSignInStepBody({
     : mountedAt);
   const elapsedMs = Math.max(0, now - waitStartedAt);
   const showWaitNudge = Boolean(launchId) && !codeActive && !nudgeDismissed && elapsedMs >= thresholdMs;
-
-  if (switched && switchedAtMs != null && now - switchedAtMs < SWITCH_PICKUP_MS) {
-    // The old sign-in is not what the chat waits for any more: only what happens next shows.
-    return (
-      <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>
-        <Banner
-          layout="inline"
-          testId="cloud-sign-in-switched"
-          model={{
-            id: `${testId ?? "cloud-sign-in"}-switched`,
-            tone: "info",
-            busy: true,
-            title: `Switched to ${switched.label ?? "a free model"}`,
-            detail: switched.free
-              ? "The chat starts in a moment, with the same prompt on this cloud computer."
-              : "The chat starts in a moment, with the same prompt on this cloud computer. If this model needs a sign-in, it shows here.",
-          }}
-        />
-        {switched.note ? <p className={cn("text-muted-fg", metaClassName)}>{switched.note}</p> : null}
-      </div>
-    );
-  }
-
-  const onSwitched = (next: ModelSwitch) => {
-    setSwitched(next);
-    onSwitchedAt(Date.now());
-    onChanged?.();
-  };
 
   return (
     <div className={cn("flex flex-col gap-2 pb-1", className)} data-testid={testId}>

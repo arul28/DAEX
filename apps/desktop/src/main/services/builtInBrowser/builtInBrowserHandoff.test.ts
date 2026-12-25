@@ -485,6 +485,7 @@ describe("built-in browser — agents beside the person", () => {
       // A sign-in it asked for is not begun again in a second tab, and it goes on there after.
       service.startHandoff({ ...app, tabId: first.targetTabId, reason: "sign in" });
       service.keepTab({ tabId: first.targetTabId! });
+      await service.navigate({ tabId: first.targetTabId, url: "https://sign-in.test" });
       await expect(service.navigate({ ...app, url: "https://app.test/2" })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
       service.endHandoff({ tabId: first.targetTabId! });
       expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
@@ -540,6 +541,10 @@ describe("built-in browser — agents beside the person", () => {
     ["gave it to a chat that asked them to sign in there", (service, tabId) => {
       service.handTabToChat({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
       service.startHandoff({ tabId, laneId: "lane-9", chatSessionId: "chat-9", reason: "sign in" });
+    }],
+    ["left it to a chat that claimed it, whose lane is gone since", (service, tabId) => {
+      service.claim({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.releaseLaneTabs({ laneId: "lane-9" });
     }],
     ["signs in there for a chat that claimed it", (service, tabId) => {
       service.claim({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });

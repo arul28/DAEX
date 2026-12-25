@@ -600,24 +600,26 @@ describe("a push on a Mac it just started", () => {
     }
   });
 
-  it("sends one fresh request for every waiting check when the list read hangs, and stops the hung one", async () => {
+  it.each<[string, { firstAfterMs: number | null; secondAfterMs: number | null }]>([
+    ["never answers", { firstAfterMs: null, secondAfterMs: 0 }],
+    ["answers slowly and the retry hangs", { firstAfterMs: 7_000, secondAfterMs: null }],
+  ])("lets every waiting check pass with one more request when the first list read %s", async (_how, { firstAfterMs, secondAfterMs }) => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    const lists: AbortSignal[] = [];
-    vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    let lists = 0;
+    vi.stubGlobal("fetch", async (input: string | URL): Promise<Response> => {
       const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
       if (!String(input).endsWith("/cloud/instances")) return json({ enabled: true, readOnly: false });
-      const signal = init!.signal!;
-      lists.push(signal);
-      if (lists.length > 1) return json({ data: [] });
-      return await new Promise((_resolve, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      lists += 1;
+      const afterMs = lists === 1 ? firstAfterMs : secondAfterMs;
+      return await new Promise((resolve) => {
+        if (afterMs !== null) setTimeout(() => resolve(json({ data: [] })), afterMs);
       });
     });
     try {
       const access = createCloudBrainAccess(cloudAccessDepsFor({
         account: () => ({
-          getStatus: () => ({ signedIn: true, userId: "user-hung", email: null, name: null, expiresAt: null }),
-          getAccessToken: async () => "tok-hung",
+          getStatus: () => ({ signedIn: true, userId: `user-slow-${firstAfterMs}`, email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-slow",
         }),
         directoryBaseUrl: () => "https://directory.invalid",
         logger: quiet,
@@ -626,17 +628,14 @@ describe("a push on a Mac it just started", () => {
       expect(await access.client()).not.toBeNull();
       const check = () => access.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1");
       const checks = [check(), check()];
-      while (lists.length === 0) await new Promise(setImmediate);
+      while (lists === 0) await new Promise(setImmediate);
       await vi.advanceTimersByTimeAsync(2_000);
       checks.push(check());
       const settled = Promise.allSettled(checks);
-      // The first two give up at 5 s; the third still waits on the hung read.
-      await vi.advanceTimersByTimeAsync(3_100);
-      expect(lists.map((signal) => signal.aborted)).toEqual([false]);
       // Past every retry's own limit.
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(13_000);
       expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false } })));
-      expect(lists.map((signal) => signal.aborted)).toEqual([true, false]);
+      expect(lists).toBe(2);
     } finally {
       vi.unstubAllGlobals();
     }

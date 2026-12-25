@@ -3707,6 +3707,7 @@ function createBuiltInBrowserWindowService(args: {
     const chatSessionId = stringOrNull(input.chatSessionId);
     if (!laneId && !chatSessionId) return false;
     assertTabLeaseAvailable(tab, input);
+    takeFromOutsideApp(tab);
     // What a person gave to one chat is not the next one's to replace.
     if (!tabMatchesOwnerInput(tab, input)) tab.ownerMayReplace = isAgentWorkTab(tab);
     let changed = false;
@@ -3838,7 +3839,8 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
-    takeFromOutsideApp(tab);
+    // During a sign-in the app asked for, it still goes on there after.
+    if (!tab.handoff) takeFromOutsideApp(tab);
     tab.keptByPerson = true;
     tab.ownerMayReplace = false;
     tab.autoCloseAtMs = null;
@@ -8030,6 +8032,7 @@ function createBuiltInBrowserWindowService(args: {
       waiters: new Set(),
     };
     tab.handoff = handoff;
+    if (!isHeldByNoAgent(tab)) takeFromOutsideApp(tab);
     // Suspend the lease rather than leave it in place: the pane's owner text has
     // to read "you own this tab", and a lapsed-lease sweep must not hand the tab
     // to a different agent while the human is mid-login.
