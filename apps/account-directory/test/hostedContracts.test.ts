@@ -562,12 +562,12 @@ async function deletionCosts() {
   const now = Date.now();
   vi.spyOn(Date, "now").mockReturnValue(now);
   Object.assign(env, relay, { AGENT37_API_KEY: "test", NOMAC_API_KEY: "test", NOMAC_WEBHOOK_SECRET: "whsec_test", REVYL_PARTNER_API_KEY: "test", STRIPE_SECRET_KEY: "test" });
-  const providers: { broken: RegExp | null } = { broken: null };
+  const providers: { broken: RegExp | null; buildSeconds: number } = { broken: null, buildSeconds: 100 };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (providers.broken?.test(`${init?.method} ${url}`)) return Response.json({}, { status: 500 });
-    // 100 seconds of iPhone builds a day, at $0.001.
-    return Response.json({ meters: [{ meter: "ios_build_seconds", unit_price_usd: 0.001 }], usage: [{ feature: "ios_build_seconds", seconds: 100 }] });
+    // Seconds of iPhone builds a day, at $0.001.
+    return Response.json({ meters: [{ meter: "ios_build_seconds", unit_price_usd: 0.001 }], usage: [{ feature: "ios_build_seconds", seconds: providers.buildSeconds }] });
   });
   const start = now - 2 * 3_600_000;
   const add = async (id: string, change = "plan = 'free'") => {
@@ -617,13 +617,16 @@ it("deleting an account doesn't hide what it cost from the spending backstop, wh
   // A call on DAEX Free Models that stopped without its cost: the cron asks for that later.
   exec("insert into cloud_free_model_holds (id, day, user_id, micros, created_at, alias, stopped_at) values ('hold', '2026-12-25', 'user_builder', 1, ?, 'model', ?)", now, now);
   providers.broken = /DELETE .*revyl/;
-  for (let run = 0; run < 2; run += 1) expect(await erase("user_builder")).toMatchObject({ error: "cloud_delete_failed" });
+  for (const seconds of [100, 120]) {
+    providers.buildSeconds = seconds;
+    expect(await erase("user_builder")).toMatchObject({ error: "cloud_delete_failed" });
+  }
   providers.broken = null;
   expect(await erase("user_builder")).toBeNull();
   await bill("user_builder", 9);
   const [hold] = await takeParkedHolds(env as GravityEnv, now, 1);
   await settleHold(env as GravityEnv, hold!, "model", 250_000, await readCloudSettings(env), now, () => undefined);
-  expect(await counted()).toMatchObject({ compute: 3 * compute, nomac: 140_010, revyl: 400_000, free_models: 250_000 });
+  expect(await counted()).toMatchObject({ compute: 3 * compute, nomac: 140_010, revyl: 480_000, free_models: 250_000 });
 
   // The deletion lands while a bill is being written.
   await add("user_crossing");
