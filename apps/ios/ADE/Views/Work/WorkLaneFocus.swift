@@ -47,6 +47,10 @@ struct WorkRowFocus: Equatable {
   /// may be lifted to Waiting by work it is waiting on: a failed or stopped
   /// chat still needs the user. Mirrors desktop `resting`.
   var resting = false
+  /// The row's last turn failed (files under `.done`, but Workstream Groups
+  /// hold out unseen failures while allowing unseen clean finishes to fold).
+  /// Mirrors desktop `WorkRowFocus.failed`.
+  var failed = false
 }
 
 /// Has the user left this row since it last finished?
@@ -109,7 +113,7 @@ func workRowFocus(
     // filed as running, but like a stale run it holds its lane out of the
     // fold, so the user sees it instead of trusting a dead "Working".
     if workTurnIsStalled(
-      currentTurnStartedAt: summary?.currentTurnStartedAt,
+      currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
       // Same clock as the stale check: the chat summary moves on every event.
       lastActivityAt: summary?.lastActivityAt ?? session.lastActivityAt,
       turnOpenWorkCount: summary?.turnOpenWorkCount,
@@ -133,7 +137,9 @@ func workRowFocus(
       return WorkRowFocus(status: .done, holdsOut: true, missedWake: true)
     }
     return WorkRowFocus(status: .done, holdsOut: !seen, missedWake: false, resting: true)
-  case .failed, .stopped, .ended:
+  case .failed:
+    return WorkRowFocus(status: .done, holdsOut: !seen, missedWake: false, failed: true)
+  case .stopped, .ended:
     return WorkRowFocus(status: .done, holdsOut: !seen, missedWake: false)
   }
 }

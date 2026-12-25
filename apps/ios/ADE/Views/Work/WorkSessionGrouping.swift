@@ -273,8 +273,10 @@ struct WorkRootSessionPresentation: Equatable {
   private(set) var sessionGroups: [WorkSessionGroup]
   /// Every Workstream Group in the roster, for the row menu's assignment list.
   let workGroupsForAssignment: [SessionWorkGroup]
-  /// Workstream Groups above the lane folders (by-lane only). Their members are
-  /// lifted out of `sessionGroups`, so no chat renders twice.
+  /// Workstream Groups across the four by-lane shelves (`active`, `working`,
+  /// `snoozed`, `settled`). Active groups render above the lane folders and
+  /// shelved groups render inside their shelf; all members are lifted out of
+  /// `sessionGroups`, so no chat renders twice.
   private(set) var workStreamGroups: [WorkStreamGroupBucket]
   let workOrderedLanes: [LaneSummary]
   let laneById: [String: LaneSummary]
@@ -350,12 +352,16 @@ struct WorkRootSessionPresentation: Equatable {
     guard !hasSamePlaces(as: shown) else { return self }
     var kept = self
     let headers = Dictionary(sessionGroups.map { ($0.listId, $0) }, uniquingKeysWith: { first, _ in first })
+    let freshBuckets = Dictionary(workStreamGroups.map { ($0.canonicalKey, $0) }, uniquingKeysWith: { first, _ in first })
     kept.displaySessions = shown.displaySessions
     kept.displaySessionIds = shown.displaySessionIds
     kept.topLevelDisplaySessionIds = shown.topLevelDisplaySessionIds
     kept.shellDrawerByParentId = shown.shellDrawerByParentId
     kept.leadSessions = shown.leadSessions
-    kept.workStreamGroups = shown.workStreamGroups
+    kept.workStreamGroups = shown.workStreamGroups.map { bucket in
+      guard let fresh = freshBuckets[bucket.canonicalKey] else { return bucket }
+      return bucket.updatingDisplayMetadata(from: fresh)
+    }
     kept.sessionGroups = shown.sessionGroups.map { group in
       guard let fresh = headers[group.listId] else { return group }
       var group = group
@@ -411,6 +417,8 @@ private func workListPlacesSignature(
   }
   for bucket in buckets {
     hasher.combine(bucket.canonicalKey)
+    hasher.combine(bucket.shelf)
+    hasher.combine(bucket.isQuiet)
     for cluster in bucket.laneClusters {
       hasher.combine(cluster.laneId)
       hasher.combine(cluster.sessions.map(\.id))
@@ -487,10 +495,17 @@ func buildWorkRootSessionPresentation(
     pullRequests: pullRequests
   )
   let mergedSessions = workListSortedSessions(sessions + draftValues, chatSummaries: chatSummaries)
+  let unfilteredNesting = workIndexNestedSubagents(
+    sessions: mergedSessions,
+    chatSummaries: chatSummaries,
+    now: now,
+    visibleParentIds: Set(mergedSessions.map(\.id))
+  )
   let busySubagentParentIds = workBusySubagentParentIds(
     sessions: mergedSessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
+    nesting: unfilteredNesting,
     now: now
   )
 
@@ -557,6 +572,7 @@ func buildWorkRootSessionPresentation(
       pinnedLaneIds: pinnedLaneIds,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
+      nesting: unfilteredNesting,
       now: now
     ),
     sortMode: laneSortMode
@@ -564,39 +580,73 @@ func buildWorkRootSessionPresentation(
 
   // Active Leads render in the dedicated top Leads shelf and are excluded from
   // regular lane/group rows below so they never duplicate. Archived, snoozed, or
-  // settled Leads stay in their normal quiet/archived buckets.
-  let activeLeads: [TerminalSessionSummary] = selectedStatus == .archived
+  // settled Leads stay in their normal quiet/archived buckets. Read from the
+  // unfiltered roster: a Lead that search hides must not decide its group's
+  // shelf or place either.
+  let shelfLeadIds: Set<String> = selectedStatus == .archived
     ? []
-    : displaySessions.filter { session in
+    : Set(mergedSessions.compactMap { session -> String? in
       guard session.isLead,
-            topLevelDisplaySessionIds.contains(session.id),
             !archivedSessionIds.contains(session.id),
             !session.isFiledAsSnoozed(summary: chatSummaries[session.id], now: now)
-      else { return false }
+      else { return nil }
       let phase = workCanonicalSessionState(
         session: session,
         summary: chatSummaries[session.id],
         now: now
       ).phase
-      return phase != .settled
-    }
-  let leadSessions = workSortedLeadShelf(activeLeads)
+      return phase == .settled ? nil : session.id
+    })
+  let leadSessions = workSortedLeadShelf(displaySessions.filter {
+    shelfLeadIds.contains($0.id) && topLevelDisplaySessionIds.contains($0.id)
+  })
   let leadSessionIds = Set(leadSessions.map(\.id))
 
-  let workStreamGroups = organization == .byLane
-    ? buildWorkStreamGroupBuckets(
-      // Only rows the list draws at the top level (excluding active Leads on the top shelf):
-      // a nested subagent or an attached shell renders under its parent, so a group must not
-      // count it. Edit and dissolve still reach every member (`allSessions`).
+  let hasByLaneWorkGroups = organization == .byLane
+    && mergedSessions.contains(where: { $0.workGroup != nil })
+  let unfilteredShells: WorkAttachedShellFiling? = hasByLaneWorkGroups
+    ? workAttachedShellGroupsByParentId(
+      sessions: mergedSessions,
+      nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
+      chatSummaries: chatSummaries,
+      now: now
+    )
+    : nil
+  let workStreamGroups: [WorkStreamGroupBucket]
+  if hasByLaneWorkGroups, let unfilteredShells {
+    let anyBusySubagentParentIds = workParentsWithAnyBusySubagents(
+      sessions: mergedSessions,
+      chatSummaries: chatSummaries,
+      archivedSessionIds: archivedSessionIds,
+      now: now
+    )
+    workStreamGroups = buildWorkStreamGroupBuckets(
+      // Only rows the list draws at the top level (excluding active Leads on
+      // the top shelf): a nested subagent or an attached shell renders under
+      // its parent, so a group must not count it. Focus evaluation, shelf
+      // assignment, edit and dissolve read the full unfiltered roster
+      // (`allSessions`).
       sessions: displaySessions.filter {
         topLevelDisplaySessionIds.contains($0.id) && !leadSessionIds.contains($0.id)
       },
       allSessions: mergedSessions,
       chatSummaries: chatSummaries,
       archivedSessionIds: archivedSessionIds,
+      lanesById: laneById,
+      showingArchived: selectedStatus == .archived,
+      foldBusyLanes: foldBusyLanes,
+      busySubagentParentIds: anyBusySubagentParentIds,
+      seenAtBySessionId: seenAtBySessionId,
+      pinnedLaneIds: pinnedLaneIds,
+      unfilteredNesting: unfilteredNesting,
+      unfilteredShells: unfilteredShells,
+      shelfLeadIds: shelfLeadIds,
+      sortMode: laneSortMode,
       now: now
     )
-    : []
+  } else {
+    workStreamGroups = []
+  }
   let workGroupsForAssignment = collectWorkGroups(mergedSessions)
   let workStreamGroupedIds = Set(workStreamGroups.flatMap { $0.members.map(\.id) })
   let excludedFromRegularListIds = (organization == .byLane ? workStreamGroupedIds : Set<String>())
@@ -604,9 +654,32 @@ func buildWorkRootSessionPresentation(
   let laneDisplaySessions = !excludedFromRegularListIds.isEmpty
     ? displaySessions.filter { !excludedFromRegularListIds.contains($0.id) }
     : displaySessions
-  let laneQuietReferenceSessions = !excludedFromRegularListIds.isEmpty
-    ? mergedSessions.filter { !excludedFromRegularListIds.contains($0.id) }
-    : mergedSessions
+  let laneQuietReferenceSessions: [TerminalSessionSummary]
+  if hasByLaneWorkGroups, let unfilteredShells {
+    let unfilteredChildIds = unfilteredNesting.nestedChildIds.union(unfilteredShells.filedShellIds)
+    let topLevelGroupedIds = Set(
+      mergedSessions.compactMap { session -> String? in
+        guard session.workGroup != nil, !unfilteredChildIds.contains(session.id) else { return nil }
+        return session.id
+      }
+    )
+    var ownedIds = topLevelGroupedIds.union(workStreamGroupedIds)
+    for (childId, rootParentId) in unfilteredNesting.nestedChildToRootParentId
+    where topLevelGroupedIds.contains(rootParentId) {
+      ownedIds.insert(childId)
+    }
+    for (parentId, drawer) in unfilteredShells.groupsByParentId
+    where topLevelGroupedIds.contains(parentId) {
+      for child in drawer.children { ownedIds.insert(child.id) }
+    }
+    laneQuietReferenceSessions = mergedSessions.filter {
+      !ownedIds.contains($0.id) && !shelfLeadIds.contains($0.id)
+    }
+  } else if !shelfLeadIds.isEmpty {
+    laneQuietReferenceSessions = mergedSessions.filter { !shelfLeadIds.contains($0.id) }
+  } else {
+    laneQuietReferenceSessions = mergedSessions
+  }
 
   let groupedSessions = workSessionGroups(
     organization: organization,
@@ -624,6 +697,7 @@ func buildWorkRootSessionPresentation(
     foldBusyLanes: foldBusyLanes,
     seenAtBySessionId: seenAtBySessionId,
     pinnedLaneIds: pinnedLaneIds,
+    workStreamGroups: workStreamGroups,
     now: now
   )
   // Lanes that just came back out of the Working shelf lead the active lanes,
@@ -780,10 +854,16 @@ private func workRootSessionPresentationRenderSignature(
   }
   for bucket in workStreamGroups {
     hasher.combine(bucket.canonicalKey)
+    hasher.combine(bucket.shelf)
     hasher.combine(bucket.group.name)
     hasher.combine(bucket.group.icon)
     hasher.combine(bucket.group.color)
     hasher.combine(bucket.members.map(\.id))
+    for cluster in bucket.laneClusters {
+      hasher.combine(cluster.laneId)
+      hasher.combine(cluster.laneName)
+      hasher.combine(cluster.sessions.map(\.id))
+    }
     // Edit and dissolve act on these, and a chat a filter hides can change
     // group without changing anything on screen.
     hasher.combine(bucket.allMemberIds)
@@ -895,10 +975,11 @@ func workHeaderlessLaneInputs(
   pinnedLaneIds: Set<String>,
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String> = [],
+  nesting: WorkSpawnNestingIndex? = nil,
   now: Date
 ) -> [WorkHeaderlessLaneInput] {
   let rosterById = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-  let nesting = workIndexNestedSubagents(
+  let resolvedNesting = nesting ?? workIndexNestedSubagents(
     sessions: sessions,
     chatSummaries: chatSummaries,
     now: now,
@@ -909,7 +990,7 @@ func workHeaderlessLaneInputs(
     if !workIsTopLevelWorkSession(
       session: session,
       rosterById: rosterById,
-      nesting: nesting,
+      nesting: resolvedNesting,
       chatSummaries: chatSummaries,
       now: now
     ) {
@@ -979,6 +1060,7 @@ func workSessionGroups(
   foldBusyLanes: Bool = false,
   seenAtBySessionId: [String: Date] = [:],
   pinnedLaneIds: Set<String> = [],
+  workStreamGroups: [WorkStreamGroupBucket] = [],
   now: Date = Date()
 ) -> [WorkSessionGroup] {
   // The quiet zone is a shelf pair built for every organization; see
@@ -1074,19 +1156,21 @@ func workSessionGroups(
     // The Working shelf sits after every lane still in the inbox and above the
     // quiet zone: this work is live, just not waiting on you.
     let folded = laneGroups.filter(\.inWorkingShelf)
+    let workingWorkGroups = workStreamGroups.filter { $0.shelf == .working }
+    let workingWorkGroupCount = workingWorkGroups.reduce(0) { $0 + $1.displayCount }
     groups = laneGroups.filter { !$0.inWorkingShelf }
-    if !folded.isEmpty {
+    if !folded.isEmpty || !workingWorkGroups.isEmpty {
       groups.append(WorkSessionGroup(
         id: workWorkingSectionId,
         label: "Working",
         icon: .working,
         tint: ADEColor.info,
-        // No rows of its own: its lanes follow it as their own sections, so
-        // each keeps its header and nothing renders twice.
+        // No rows of its own: its Workstream Groups and lanes follow it as
+        // their own sections, so each keeps its header and nothing renders twice.
         sessions: [],
         isQuiet: true,
         isShelf: true,
-        countOverride: folded.reduce(0) { $0 + $1.sessions.count }
+        countOverride: folded.reduce(0) { $0 + $1.sessions.count } + workingWorkGroupCount
       ))
       groups.append(contentsOf: folded)
     }
@@ -1098,7 +1182,11 @@ func workSessionGroups(
   // until explicitly opened. Ordering matters — snoozed work is dated (it comes
   // back), settled work is finished, so the shelf nearer the live rows is the
   // one that will re-enter them.
-  if !snoozed.isEmpty {
+  let snoozedWorkGroups = organization == .byLane
+    ? workStreamGroups.filter { $0.shelf == .snoozed }
+    : []
+  let snoozedWorkGroupCount = snoozedWorkGroups.reduce(0) { $0 + $1.displayCount }
+  if !snoozed.isEmpty || !snoozedWorkGroups.isEmpty {
     // Neutral, with a moon: blue is Working's colour, and a blue dot here read
     // as "running". The detail says when the first of these comes back.
     groups.append(WorkSessionGroup(
@@ -1109,10 +1197,18 @@ func workSessionGroups(
       sessions: snoozed,
       isQuiet: true,
       isShelf: true,
-      shelfDetail: workSnoozedShelfDetail(snoozed, now: now)
+      shelfDetail: workSnoozedShelfDetail(
+        snoozed + snoozedWorkGroups.flatMap(\.snoozedMembers),
+        now: now
+      ),
+      countOverride: snoozedWorkGroups.isEmpty ? nil : snoozed.count + snoozedWorkGroupCount
     ))
   }
-  if !settled.isEmpty {
+  let settledWorkGroups = organization == .byLane
+    ? workStreamGroups.filter { $0.shelf == .settled }
+    : []
+  let settledWorkGroupCount = settledWorkGroups.reduce(0) { $0 + $1.displayCount }
+  if !settled.isEmpty || !settledWorkGroups.isEmpty {
     groups.append(WorkSessionGroup(
       id: workSettledSectionId,
       label: "Settled",
@@ -1120,7 +1216,8 @@ func workSessionGroups(
       tint: ADEColor.textMuted,
       sessions: settled,
       isQuiet: true,
-      isShelf: true
+      isShelf: true,
+      countOverride: settledWorkGroups.isEmpty ? nil : settled.count + settledWorkGroupCount
     ))
   }
   return groups

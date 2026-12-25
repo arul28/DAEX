@@ -790,6 +790,140 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     titleChanged.remoteRosterMeta?.title = "Renamed Chat"
     XCTAssertNotEqual(base, titleChanged)
   }
+
+  // MARK: - Workstream Group Cross-Device & Shelf Visibility Contracts
+
+  func testWorkStreamGroupCrossDeviceFocusAndShelfVisibilityContracts() {
+    let now = workParsedDate("2026-12-09T12:00:00.000Z")!
+    let laneA = makeLane(id: "lane-a", name: "Alpha")
+    let lanePr = makeLane(id: "lane-pr", name: "Pending PR")
+    let remoteLaneId = "fleet|mac2|lane-b"
+
+    func groupChat(
+      _ id: String,
+      laneId: String = laneA.id,
+      title: String? = nil,
+      group: SessionWorkGroup? = nil,
+      status: String = "running",
+      runtimeState: String = "idle",
+      pinned: Bool = false,
+      configure: (inout TerminalSessionSummary) -> Void = { _ in }
+    ) -> TerminalSessionSummary {
+      var session = makeSession(
+        id: id,
+        laneId: laneId,
+        title: title ?? id,
+        status: status,
+        runtimeState: runtimeState
+      )
+      session.toolType = "claude-chat"
+      session.chatSessionId = nil
+      session.pinned = pinned
+      session.workGroup = group
+      configure(&session)
+      return session
+    }
+
+    let remoteGroup = SessionWorkGroup(id: createSessionWorkGroupId("Remote Coord"), name: "Remote Coord")
+    let prGroup = SessionWorkGroup(id: createSessionWorkGroupId("PR Resting"), name: "PR Resting")
+    let pinnedGroup = SessionWorkGroup(id: createSessionWorkGroupId("Pinned Settled"), name: "Pinned Settled")
+    let quietGroup = SessionWorkGroup(id: createSessionWorkGroupId("Quiet Majority"), name: "Quiet Majority")
+    let archivedGroup = SessionWorkGroup(id: createSessionWorkGroupId("Archived Group"), name: "Archived Group")
+
+    // 1. Cross-machine `remote:<device>:<chat>` busy subagent folds resting coordinator into Working without awaitingOwnWorkAt.
+    let coord = groupChat("coord-1", group: remoteGroup)
+    let remoteChild = groupChat("remote-child", laneId: remoteLaneId, runtimeState: "running") {
+      $0.spawnKind = .subagent
+      $0.orchestrationParentSessionId = "remote:mac1:\(coord.id)"
+    }
+
+    // 2. Resting chat on a lane with a pending-CI PR does NOT fold its group into Working.
+    let prResting = groupChat("pr-rest", laneId: lanePr.id, group: prGroup)
+    let pendingPr = PullRequestListItem(
+      id: "pr-1", laneId: lanePr.id, laneName: lanePr.name, projectId: "proj-1",
+      repoOwner: "arul", repoName: "ade", githubPrNumber: 42,
+      githubUrl: "https://github.com/arul/ade/pull/42", title: "Pending CI",
+      state: "open", baseBranch: lanePr.baseRef, headBranch: lanePr.branchRef,
+      checksStatus: "pending", reviewStatus: "none", additions: 1, deletions: 0,
+      lastSyncedAt: nil, createdAt: "2026-12-09T10:00:00.000Z", updatedAt: "2026-12-09T11:00:00.000Z",
+      adeKind: "single", linkedGroupId: nil, linkedGroupType: nil, linkedGroupName: nil,
+      linkedGroupPosition: nil, linkedGroupCount: 0, workflowDisplayState: nil, cleanupState: nil
+    )
+    XCTAssertEqual(workLaneWaitingReasonByLaneId(lanes: [lanePr], pullRequests: [pendingPr])[lanePr.id], .ci)
+
+    // 3. Pinned settled chat stays live in Active instead of moving to Settled.
+    let pinnedSettled = groupChat("pin-settled", group: pinnedGroup, pinned: true) {
+      $0.settledAt = "2026-12-09T11:00:00.000Z"
+    }
+
+    // 4. Unfiltered dominant quiet shelf (2 settled > 1 snoozed) stays Settled even when search matches only the snoozed row.
+    let st1 = groupChat("st-1", group: quietGroup) { $0.settledAt = "2026-12-09T11:00:00.000Z" }
+    let st2 = groupChat("st-2", group: quietGroup) { $0.settledAt = "2026-12-09T11:05:00.000Z" }
+    let sn1 = groupChat("sn-1", title: "needle-snooze", group: quietGroup) {
+      $0.snoozedUntil = "2026-12-09T15:00:00.000Z"
+      $0.snoozedAt = "2026-12-09T11:00:00.000Z"
+    }
+
+    // 4b. An idle Lead of that group sits on the Leads shelf, so it must not wake the group up, also while search hides it.
+    let quietLead = groupChat("quiet-lead", group: quietGroup) {
+      $0.lead = createDefaultLeadConfig(seed: "quiet-lead", promotedAt: "2026-12-09T09:00:00Z")
+    }
+
+    // 4c. A search that hides a lane's newest chat keeps the lane's place inside its group.
+    let orderGroup = SessionWorkGroup(id: createSessionWorkGroupId("Lane Order"), name: "Lane Order")
+    let orderNewest = groupChat("order-a-new", group: orderGroup) { $0.startedAt = "2026-12-09T11:00:00.000Z" }
+    let orderOldest = groupChat("order-a-old", title: "needle-snooze a", group: orderGroup) { $0.startedAt = "2026-12-09T09:00:00.000Z" }
+    let orderMiddle = groupChat("order-b", laneId: lanePr.id, title: "needle-snooze b", group: orderGroup) { $0.startedAt = "2026-12-09T10:00:00.000Z" }
+
+    // 5. Grouped archived chat stays visible in `.active` under `selectedStatus == .archived`.
+    let archRow = groupChat("arch-1", group: archivedGroup) {
+      $0.archivedAt = "2026-12-09T11:30:00.000Z"
+      $0.settledAt = "2026-12-09T11:00:00.000Z"
+    }
+
+    let allRows = [coord, remoteChild, prResting, pinnedSettled, st1, st2, sn1, quietLead, orderNewest, orderOldest, orderMiddle, archRow]
+    let mainPres = buildWorkRootSessionPresentation(
+      sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
+      searchText: "", organization: .byLane, orderedLanes: [laneA, lanePr],
+      pullRequests: [pendingPr], foldBusyLanes: true, now: now
+    )
+    let bucketsByName = Dictionary(uniqueKeysWithValues: mainPres.workStreamGroups.map { ($0.group.name, $0) })
+    XCTAssertEqual(bucketsByName["Remote Coord"]?.shelf, .working)
+    XCTAssertEqual(bucketsByName["PR Resting"]?.shelf, .active)
+    XCTAssertEqual(bucketsByName["Pinned Settled"]?.shelf, .active)
+    XCTAssertEqual(bucketsByName["Pinned Settled"]?.liveMemberCount, 1)
+    XCTAssertEqual(bucketsByName["Quiet Majority"]?.shelf, .settled)
+    XCTAssertEqual(mainPres.leadSessions.map(\.id), ["quiet-lead"])
+    XCTAssertEqual(bucketsByName["Quiet Majority"]?.members.contains { $0.id == "quiet-lead" }, false)
+    XCTAssertEqual(bucketsByName["Quiet Majority"]?.allMemberIds.contains("quiet-lead"), true)
+
+    let searchPres = buildWorkRootSessionPresentation(
+      sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
+      searchText: "needle-snooze", organization: .byLane, orderedLanes: [laneA, lanePr],
+      pullRequests: [pendingPr], foldBusyLanes: true, now: now
+    )
+    let searchedQuiet = searchPres.workStreamGroups.first { $0.group.name == "Quiet Majority" }
+    XCTAssertEqual(searchedQuiet?.shelf, .settled)
+    XCTAssertEqual(searchedQuiet?.snoozedMembers.map(\.id), ["sn-1"])
+    XCTAssertEqual(searchedQuiet?.displayCount, 1)
+    XCTAssertEqual(bucketsByName["Lane Order"]?.laneClusters.map(\.laneId), [laneA.id, lanePr.id])
+    let searchedOrder = searchPres.workStreamGroups.first { $0.group.name == "Lane Order" }
+    XCTAssertEqual(searchedOrder?.laneClusters.map(\.laneId), [laneA.id, lanePr.id])
+    XCTAssertEqual(searchedOrder?.members.map(\.id), ["order-a-old", "order-b"])
+
+    let archivedPres = buildWorkRootSessionPresentation(
+      sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
+      archivedSessionIds: [archRow.id], selectedStatus: .archived, selectedLaneId: "all",
+      searchText: "", organization: .byLane, orderedLanes: [laneA, lanePr],
+      foldBusyLanes: true, now: now
+    )
+    let archivedBucket = archivedPres.workStreamGroups.first { $0.group.name == "Archived Group" }
+    XCTAssertEqual(archivedBucket?.shelf, .active)
+    XCTAssertEqual(archivedBucket?.laneClusters.flatMap(\.sessions).map(\.id), ["arch-1"])
+    XCTAssertFalse(archivedPres.sessionGroups.contains { $0.id == workSettledSectionId })
+  }
 }
 
 private final class LockedIntBox: @unchecked Sendable {

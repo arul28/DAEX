@@ -19,7 +19,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `workLaneFocus.ts`, `useTurnStallClock.ts` (`renderer/lib/`) | `summarizeLaneFocus` / `workFocusQueueBuckets`: the one Focus rule; stall re-render clock. |
 | `useWorkFocusGrid.ts`, `useWorkFocusQueueReport.ts`, `WorkFocusGrid.tsx` | The Focus grid. |
 | `WorkKanbanBoard.tsx`, `sessionBoardMoveUi.ts` | The board view and board moves with undo. |
-| `workLaneOrder.ts`, `useWorkLaneReorder.ts`, `workSessionFilters.ts`, `WorkFilterPanel.tsx` | Lane tiers and sort; chip filters. |
+| `workLaneOrder.ts`, `shared/workSort.ts`, `shared/workGroups.ts`, `useWorkLaneReorder.ts`, `workSessionFilters.ts`, `WorkFilterPanel.tsx` | Lane tiers, Workstream Group folding/order (`workGroupFolds`, `compareWorkGroupOrder`), shared sort helpers, and chip filters. |
 | `workLaneBranchClusters.ts` | Same-branch lanes grouped in a dashed cluster. |
 | `useWorkLaneContextMenu.tsx`, `WorkManageLaneDialogHost.tsx`, `useWorkLaneDeleteProgress.ts`, `ForeignLaneContextMenu.tsx` | Lane menus, Manage lane, delete progress. |
 | `SessionContextMenu.tsx`, `SessionInfoPopover.tsx`, `LaneActionsSubmenu.tsx`, `AutoHandoffModal.tsx` | Row menu, info overlay, lane submenu, auto-handoff rules. |
@@ -74,7 +74,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | File | Owns |
 |---|---|
 | `apps/ios/ADE/Views/Work/WorkRootScreen.swift` (+ extensions, `WorkRootComponents.swift`) | The phone's Work list; same visibility rule as desktop. |
-| `WorkSessionRowCard.swift`, `WorkSessionGrouping.swift`, `WorkSpawnNesting.swift`, `WorkLaneFocus.swift` | Rows, grouping and quiet zone, nesting, Focus rule. |
+| `WorkSessionRowCard.swift`, `WorkSessionGrouping.swift`, `WorkStreamGroupBuckets.swift`, `WorkSpawnNesting.swift`, `WorkLaneFocus.swift` | Rows, grouping, four-shelf Workstream Groups, quiet zone, nesting, Focus rule. |
 | `TerminalSessionScreen.swift`, `SwiftTermSessionView.swift` | SwiftTerm terminal: `sinceOffset` subscribe, gap recovery, ordered input. |
 | `WorkChatSessionView.swift`, `WorkNewChatScreen.swift` and composer/card views | Chat and new-chat (DAEX chat or CLI session via `work.startCliSession`). |
 | `WorkImportSessionScreen.swift`, `WorkExternalSessionAffordances.swift` | Import flow and the Swift port of the import policy. |
@@ -114,10 +114,11 @@ Settled) or time. Board mode is `WorkKanbanBoard`; see
 
 ### Focus: the Working shelf
 
-The **Focus** pill (`workFoldBusyLanes`, on by default) folds each lane with
-live work and nothing waiting onto a collapsed **Working** shelf.
-`summarizeLaneFocus` (`workLaneFocus.ts`) is the one rule for the shelf,
-headers, board, Focus grid, palette and iOS.
+The **Focus** pill (`workFoldBusyLanes`, on by default) folds each lane and
+Workstream Group with live work and nothing waiting onto a collapsed **Working**
+shelf. `summarizeLaneFocus` (`workLaneFocus.ts`) and `workGroupFolds`
+(`shared/workGroups.ts`, mirrored in `WorkStreamGroupBuckets.swift`) define the
+one rule for the shelf, headers, board, Focus grid, palette and iOS.
 
 - A lane folds only when a live agent row (chat or tracked agent CLI) is busy; a plain shell never counts. Pinned lanes never fold.
 - A lane is held out for a raised hand, a stale run, a stalled turn, a scheduled wake that came due and never started, or a failure the user has not left. A clean finish never holds a lane.
