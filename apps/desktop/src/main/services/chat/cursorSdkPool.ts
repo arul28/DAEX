@@ -597,6 +597,7 @@ export async function acquireCursorSdkConnection(args: {
   agentName?: string | null;
   sessionId: string;
   policy: CursorSdkPermissionPolicy;
+  hasHostPermissionPolicy?: boolean;
   mcpServers?: Record<string, unknown>;
   /**
    * Extra Cursor workspace roots carrying ADE's bundled agent skills. The
@@ -1091,6 +1092,7 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     agentId: args.agentId ?? null,
     agentName: args.agentName ?? null,
     policy: args.policy,
+    ...(args.hasHostPermissionPolicy ? { hasHostPermissionPolicy: true } : {}),
     ...(args.mcpServers ? { mcpServers: args.mcpServers } : {}),
     ...(args.agentSkillDirs?.length ? { agentSkillDirs: [...args.agentSkillDirs] } : {}),
   };

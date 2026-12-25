@@ -94,7 +94,8 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   const endWord = (): boolean => {
     if (!wordStarted) return true;
     if (pendingRedirect) {
-      if (!NULL_TARGETS[dialect].has(word)) return false;
+      // To PowerShell `'$null'` is a file with that name.
+      if (!NULL_TARGETS[dialect].has(word) || (dialect === "powershell" && wordQuoted)) return false;
       pendingRedirect = false;
     } else {
       if (dialect === "powershell" && POWERSHELL_RESPLIT_WORD.test(word)) return false;
@@ -267,6 +268,9 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   return segments;
 }
 
+/** `cmd.exe` expands no `$`. The mark on a program that starts with one only lets `programName` know the CLI of a line for another shell. */
+const wordForCmd = (text: string, index: number): Word => ({ text, unsafe: index === 0 && text.startsWith("$") });
+
 /** `2>&1`: it writes no file. */
 const STREAM_REDIRECT = /[12]?>&[12](?=[\s&|;]|$)/g;
 
@@ -282,7 +286,7 @@ export function splitForCmd(command: string): Segment[] | null {
   const line = command.replace(/["'^]/g, "").replace(STREAM_REDIRECT, " ").replace(/;/g, " ; ");
   if (/[<>]/.test(line)) return null;
   return line.split(/[&|\r\n]+/).filter((part) => part.trim()).map((part) => {
-    const words: Segment = part.trim().split(/\s+/).map((text) => ({ text, unsafe: false }));
+    const words: Segment = part.trim().split(/\s+/).map(wordForCmd);
     // The rest of a `cd` line is the folder's name.
     return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") ? words.slice(0, 2) : words;
   });
@@ -349,7 +353,7 @@ export function argumentsFromCmd(command: string): Segment[][] {
     lines[lines.length - 1] += char;
   }
   const read = (quotes: string, escaped: boolean): Segment[] => lines.filter((line) => line.trim()).map((line) => {
-    const words: Segment = splitArguments(escaped ? line.replace(/"/g, "") : line, quotes).map((word) => ({ text: word, unsafe: false }));
+    const words: Segment = splitArguments(escaped ? line.replace(/"/g, "") : line, quotes).map(wordForCmd);
     // The rest of a `cd` line is the folder's name.
     const folder = /^\s*\S+[\s,;=]+(.*?)\s*$/s.exec(line)?.[1]?.replace(/"/g, "");
     return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") && folder ? [words[0]!, { text: folder, unsafe: false }] : words;
@@ -357,21 +361,32 @@ export function argumentsFromCmd(command: string): Segment[][] {
   return ['"', "\"'"].flatMap((quotes) => [false, true].map((escaped) => read(quotes, escaped)));
 }
 
-/** The CLI path variable in a shell's spelling: `$DAEX_CLI_PATH`, `${env:DAEX_CLI_PATH}` (and the `ADE_` names). */
-const CLI_PATH_VARIABLE = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_PATH(\})?$`, "i");
-/** The CLI under its bin-dir variable: `$DAEX_CLI_BIN_DIR/daex.cmd` (either variable name, either command name). */
-const CLI_BIN_DIR_COMMAND = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_BIN_DIR(\})?[\\/]${ADE_CLI_NAME_SOURCE}(\.cmd|\.exe|\.ps1)?$`, "i");
+const cliVariable = (name: string): string => String.raw`\$(?:(?:env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_${name}|\{(?:env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_${name}\})`;
+/**
+ * The CLI in a shell's spelling: its path variable (`$DAEX_CLI_PATH`, `${env:DAEX_CLI_PATH}`)
+ * or its name under the bin-dir variable (`$DAEX_CLI_BIN_DIR/daex.cmd`), each with either variable name.
+ */
+const CLI_VARIABLE_COMMAND = new RegExp(String.raw`^(${cliVariable("PATH")}$|${cliVariable("BIN_DIR")}(?=[\\/]${ADE_CLI_NAME_SOURCE}(\.cmd|\.exe|\.ps1)?$))`, "i");
 const POSIX_CLI_VARIABLE = new RegExp(String.raw`^\$(${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)|\{${ENV_NAME_PREFIX_SOURCE}_CLI_(PATH|BIN_DIR)\})(?=[\\/]|$)`);
+
+/**
+ * Whether the shell puts a value in the place of the variable that a word starts
+ * with. In single quotes or after a `\` the `$` is a letter in the name of a file,
+ * and a quote ends the variable's name early: `$env:DAEX_CLI_BIN"_DIR/daex"` starts
+ * `_DIR/daex` of the project in PowerShell too.
+ */
+function expandsVariable(word: Word, variable: RegExp): boolean {
+  const name = variable.exec(word.text)?.[0];
+  return word.unsafe && name !== undefined && (word.cut ?? Infinity) >= name.length;
+}
 
 /**
  * Whether a POSIX shell puts a path in the place of a first word that
  * `programName` takes for the CLI. It has no `$daex_cli_path` and no
- * `$env:DAEX_CLI_PATH`, so there the next word is the program. A `$` that is
- * quoted or escaped is a letter in the name of a file.
+ * `$env:DAEX_CLI_PATH`, so there the next word is the program.
  */
 export function posixShellRunsCli(first: Word): boolean {
-  const variable = POSIX_CLI_VARIABLE.exec(first.text)?.[0];
-  return first.unsafe && variable !== undefined && (first.cut ?? Infinity) >= variable.length;
+  return expandsVariable(first, POSIX_CLI_VARIABLE);
 }
 
 /**
@@ -384,8 +399,7 @@ export function posixShellRunsCli(first: Word): boolean {
 export function programName(word: Word | undefined, trustedPath?: RegExp): string | null {
   if (!word) return null;
   const raw = word.text;
-  if (CLI_PATH_VARIABLE.test(raw)) return "ade";
-  if (CLI_BIN_DIR_COMMAND.test(raw)) return "ade";
+  if (expandsVariable(word, CLI_VARIABLE_COMMAND)) return "ade";
   if (word.unsafe) return null;
   if (/[\\/]/.test(raw) && !trustedPath?.test(raw)) return null;
   const base = raw.split(/[\\/]/).pop() ?? raw;
@@ -400,10 +414,11 @@ export function programName(word: Word | undefined, trustedPath?: RegExp): strin
  * is a variable of the script, which a cmdlet before it can set. Without the
  * `&` the line is an expression: `$env:DAEX_CLI_PATH = node x.js` runs `node`.
  * Only a plain word after the variable is safe there, as a syntax error (the
- * line is for bash, `"$DAEX_CLI_PATH" linear issue`).
+ * line is for bash, `"$DAEX_CLI_PATH" linear issue`). In single quotes PowerShell
+ * expands nothing, so there the `&` starts a file with that name.
  */
 export function powerShellMayRunOther(words: Segment): boolean {
   const first = words[0]?.text ?? "";
   if (!first.startsWith("$")) return false;
-  return words.called ? !/^\$\{?env:/i.test(first) : !/^[a-z]/i.test(words[1]?.text ?? "");
+  return words.called ? !words[0]!.unsafe || !/^\$\{?env:/i.test(first) : !/^[a-z]/i.test(words[1]?.text ?? "");
 }

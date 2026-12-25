@@ -60,7 +60,7 @@ import {
   cursorSdkSettingSources,
   denyCursorHook,
   evaluateCursorSdkHook,
-  isDaexOwnCursorMcpHook,
+  hostDecidesCursorHook,
   summarizeCursorHook,
 } from "./cursorSdkPolicy";
 import { ensureCursorSdkUserHook } from "./cursorSdkHooks";
@@ -717,10 +717,10 @@ async function handleHookSocketLine(init: CursorSdkWorkerInit, socket: net.Socke
   }
   const request = summarizeCursorHook(raw, init.laneRoot);
   request.id = randomUUID();
-  // DAEX-owned MCP servers (`daex-cto`, `daex-apps`) need host-side session
-  // provenance and `hostPermissionPolicy` checks that this worker does not
-  // hold, so delegate them directly to the host `onHookRequest` handler.
-  if (!isDaexOwnCursorMcpHook(request)) {
+  // Some MCP calls need host-side session provenance or `hostPermissionPolicy`
+  // checks that this worker does not hold, so delegate them directly to the
+  // host `onHookRequest` handler.
+  if (!hostDecidesCursorHook(request, init.hasHostPermissionPolicy === true)) {
     const localDecision = evaluateCursorSdkHook({
       request,
       policy: init.policy,

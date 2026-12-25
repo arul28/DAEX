@@ -21,6 +21,9 @@ export const DATA_FOLDER_NAMES = [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, ADE_ALPHA_H
 /** The files that `rg` reads for its rules without a word about them in the command. */
 const IGNORE_FILES = [".ignore", ".rgignore", ".gitignore"];
 
+/** The endings that Windows adds to a program's name when it looks for the file. */
+const programEndings = (): string[] => (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC").toLowerCase().split(";");
+
 /** One command names more places than DAEX looks at, so it is not judged. */
 export class TooManyPlacesError extends Error {}
 
@@ -161,7 +164,7 @@ export class ShellFolders {
     const key = `${folder}\0${name}`;
     let found = this.programs.get(key);
     if (found === undefined) {
-      const endings = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC").toLowerCase().split(";");
+      const endings = programEndings();
       const [top = ""] = name.split(/[\\/]/);
       found = this.hasName(folder, top, (rest) => top !== name || (rest ? /^[\s\uf000-\uf0ff]/.test(rest) || endings.includes(rest) : name.includes(".")));
       this.programs.set(key, found);
@@ -197,10 +200,13 @@ export class ShellFolders {
   /**
    * Whether git runs a file of the checkout when a read such as `git status`
    * writes the index: `core.hooksPath` can name a folder of the project, or of
-   * the checkout that a lane comes from.
+   * the checkout that a lane comes from. Git runs only the exact name, so the
+   * `post-index-change.sample` of a new repository does not count. The disk is
+   * asked too: macOS can take another spelling for the same name.
    */
   hasIndexHook(top: string): boolean {
-    return this.settingsOf(top).hooks.some((folder) => this.hasName(folder, "post-index-change"));
+    const isHook = (rest: string): boolean => rest === "" || (process.platform === "win32" && programEndings().includes(rest));
+    return this.settingsOf(top).hooks.some((folder) => this.hasName(folder, "post-index-change", isHook) || this.realPlaces(folder, "post-index-change").length > 0);
   }
 
   private settingsOf(top: string): GitPathSettings {

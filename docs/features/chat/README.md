@@ -769,7 +769,13 @@ ignored and logged once.
   becomes a one-shot allow.
 - **Codex:** the sandbox decides first; the policy governs only sandbox
   escapes; `sandboxRoot` replaces the lane as the containment root. Codex raises
-  no approval for plain MCP calls.
+  no approval for plain MCP calls. In plan mode a `daex` or `gh` read leaves the
+  sandbox without a card only when the policy names a `sandboxRoot`.
+- **Cursor:** the worker does not hold the policy, so it sends every MCP call of
+  such a chat to the host (`hostDecidesCursorHook`), also with full access.
+- **Plan mode and side chats:** an "allow" of the policy opens only a call that
+  reads. On an ACP agent the answer is `allow_once`, never "always". Any other call
+  gets the `fallback` (`policyVerdictInPosture`).
 - `PERMISSION_POLICY_SUPPORT` in `shared/hostSessionConfig.ts` is the source of
   truth. See [DAEX SDK](../sdk/README.md#permission-policy-and-approvals).
 

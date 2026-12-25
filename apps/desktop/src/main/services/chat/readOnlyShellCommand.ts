@@ -142,6 +142,12 @@ const READ_ONLY_ADE: ReadonlySet<string> = new Set([
   "passwords list", "passwords status",
   "secrets list",
 ]);
+/**
+ * The groups that are no program on any system DAEX knows. Only these may follow
+ * `$DAEX_CLI_PATH` without quotes: when it is not set, the shell runs the next word.
+ * `git`, `diff`, `prs`, `linear` and `jira` are programs, so those need `"$DAEX_CLI_PATH"`.
+ */
+const ADE_GROUPS_OF_NO_PROGRAM: ReadonlySet<string> = new Set(["lanes", "machines", "projects", "operations", "integrations", "automations", "work-tools"]);
 /** ADE commands that read whatever follows them (`ade search "x"`, `ade help linear`). */
 const ADE_READ_ANY_ARGS: ReadonlySet<string> = new Set(["help", "search"]);
 /** ADE commands that read only on their own (`ade devices`, not `ade devices use ...`). */
@@ -214,11 +220,12 @@ const READING_OPTIONS = {
 const GH_TOKEN_OPTIONS = /^(-[^-]*t|--show-token)/;
 /**
  * jq words that read the environment, where tokens are, or a file named inside
- * the filter (`import ".ade/secrets/x" as $x`). The field `.env` is not one.
+ * the filter (`import ".ade/secrets/x" as $x`, and `"x" | modulemeta`, which shows
+ * a part of the file in its error). The field `.env` is not one.
  */
-const JQ_READING_WORDS = /(?<!(?:^|[^.])\.)\b(env|ENV|import|include)\b/;
-/** jq options that take the filter, or tests that hold filters, from a file this check cannot see. */
-const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*f|--from-file|--run-tests)/;
+const JQ_READING_WORDS = /(?<!(?:^|[^.])\.)\b(env|ENV|import|include|modulemeta)\b/;
+/** jq options that take the filter, tests that hold filters, or the folder of modules from a place this check cannot see. */
+const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*[fL]|--from-file|--library-path|--run-tests)/;
 /** `gh`'s own jq filter (`--jq env`, `-q env`). */
 const GH_JQ_OPTIONS = /^(--jq|-[^-]*q)/;
 /**
@@ -436,8 +443,9 @@ const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/]
 
 /** `mayVanish`: the CLI is a variable without quotes, so when it is not set, the first of `args` is the program. */
 function adeCommandIsReadOnly(args: string[], mayVanish: boolean): boolean {
-  if (mayVanish && args[0] === "git") return false;
-  if (argvAlwaysShowsHelp(args) && !(mayVanish && !args[0]!.startsWith("-"))) return true;
+  // zsh runs the word after a `-`, so only an option with a name can stand there.
+  if (mayVanish && args.length > 0 && !ADE_GROUPS_OF_NO_PROGRAM.has(args[0]!) && !/^--?[a-z]/.test(args[0]!)) return false;
+  if (argvAlwaysShowsHelp(args)) return true;
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
@@ -879,7 +887,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (mayBeBatchFile && args.some((word) => /[&|<>^%"()\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
-  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args, dialect === "bash" && isVariable && !words[0]!.quoted);
+  if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args, dialect === "bash" && isVariable && !words[0]!.quoted && !/[\\/]/.test(words[0]!.text));
   // `-o` is "or" here.
   if (program === "find") return operandsWithReadingOptions("find", args) !== null;
   if (args.some((word) => WRITING_OPTIONS.test(word))) return false;
@@ -1009,6 +1017,23 @@ export function shellCommandIsReadOnlyOnPlatform(
 
 const POSIX_SHELLS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash"]);
 const POWERSHELLS: ReadonlySet<string> = new Set(["powershell", "pwsh"]);
+
+/**
+ * The same check for a shell that a setting names (Pi's `shellPath`). A POSIX
+ * shell is judged as one. Any other name can be PowerShell or `cmd.exe`, on a
+ * POSIX host too, and with no name the provider picks the shell itself.
+ */
+export function shellCommandIsReadOnlyInShell(
+  command: unknown,
+  shellPath: string | null,
+  platform: NodeJS.Platform,
+  options: ReadOnlyShellOptions,
+): boolean {
+  const name = (shellPath?.split(/[\\/]/).pop() ?? "").replace(/\.exe$/i, "").toLowerCase();
+  if (POSIX_SHELLS.has(name)) return shellCommandIsReadOnly(command, "bash", options, platform);
+  return shellCommandIsReadOnlyOnPlatform(command, platform, options)
+    && (!shellPath || shellCommandIsReadOnly(command, "powershell", options));
+}
 
 /** `-c`, `-lc`, `-l -c`: flags only, one of them `c`. */
 function posixShellRunsScript(options: string[]): boolean {

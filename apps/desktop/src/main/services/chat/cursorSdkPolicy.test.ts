@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   allowCursorCall,
+  hostDecidesCursorHook,
   allowCursorHook,
   buildCursorSdkLocalRunOptions,
   cursorProjectSlugForPath,
@@ -119,6 +120,12 @@ describe("Cursor SDK policy", () => {
     expect(answer("plan", { command: "git status", cwd: "" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE) } });
     expect(answer("ask", { command: "git status", cwd: "src" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE, "src") } });
     expect(answer("agent", { command: "git status" })).toEqual({ permission: "allow" });
+    // Every spelling of the folder is judged, and only the judged one goes back.
+    for (const key of ["workingDirectory", "working_directory", "CWD"]) {
+      expect(answer("plan", { command: "git status", [key]: "src" })).toEqual({ permission: "allow", updated_input: { command: "git status", cwd: path.resolve(LANE, "src") } });
+      expect(decide("plan", "shell", { command: "cat local.secret.yaml", [key]: ".ade" }).decision).toBe("deny");
+      expect(decide("plan", "shell", { command: "git status", cwd: "src", [key]: "docs" }).decision).toBe("deny");
+    }
   });
 
   it("formats hook decisions for Cursor hooks", () => {
@@ -437,6 +444,20 @@ describe("Cursor SDK policy", () => {
     expect(
       evalRaw("agent", ctoCall, new Set(["daex-cto"]), { autoApproveMcpServers: ["daex-cto"], fallback: "ask" }).decision,
     ).toBe("allow");
+
+    // The worker sees no policy, so the host decides every MCP call of a chat that has one.
+    const hook = (raw: Record<string, unknown>) => summarizeCursorHook(raw, LANE);
+    const github = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { title: "hi" } };
+    const unnamed = { tool_name: "MCP:create_issue", tool_input: { title: "hi" } };
+    expect([ctoCall, github, unnamed, { tool_name: "shell", tool_input: { command: "ls" } }].map((raw) => [hostDecidesCursorHook(hook(raw), false), hostDecidesCursorHook(hook(raw), true)]))
+      .toEqual([[true, true], [false, true], [false, true], [false, false]]);
+    expect(evalRaw("full-auto", github, undefined, { deniedTools: ["mcp:github:*"], fallback: "ask" }).decision).toBe("deny");
+    expect(evalRaw("full-auto", github, undefined, { fallback: "ask" }).decision).toBe("ask");
+    expect(evalRaw("full-auto", github, undefined, { allowedTools: ["mcp:github:create_issue"], fallback: "deny" }).decision).toBe("allow");
+    // A call that names no server matches no rule.
+    expect(evalRaw("full-auto", unnamed, undefined, { deniedTools: ["mcp:github:*"], fallback: "ask" }).decision).toBe("ask");
+    expect(evalRaw("full-auto", unnamed, undefined, { fallback: "deny" }).decision).toBe("deny");
+    expect(evalRaw("full-auto", unnamed).decision).toBe("allow");
 
     // Third-party MCP servers keep pathGuardReason denials, approval prompts, and plan denials.
     const thirdPartyOutside = { mcp_server_name: "github", tool_name: "MCP:create_issue", tool_input: { path: "/etc/passwd" } };

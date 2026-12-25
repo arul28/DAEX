@@ -2558,6 +2558,7 @@ import {
   policyAllowedMcpServers,
   policyRefusesMcpServer,
   policyToClaudeToolLists,
+  type PermissionPolicyDecision,
 } from "../../../shared/permissionPolicy";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, shellInvocationIsReadOnly, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import {
@@ -16086,6 +16087,37 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * A host policy's verdict in the chat's posture. The host allowed a tool, not a
+   * way out of plan mode or of a side chat: there an "allow" opens only a call that
+   * `reads`. Any other call gets the policy's fallback, because a host that denies
+   * by fallback shows no card that a person could answer.
+   */
+  const policyVerdictInPosture = (
+    managed: ManagedChatSession,
+    policy: AgentChatPermissionPolicy,
+    verdict: PermissionPolicyDecision,
+    call: { planMode: boolean; reads: () => boolean },
+  ): PermissionPolicyDecision => {
+    const readOnly = call.planMode || Boolean(managed.session.sideChatParentSessionId);
+    if (verdict !== "allow" || !readOnly || call.reads()) return verdict;
+    return policy.fallback === "deny" ? "deny" : "ask";
+  };
+
+  /** The same for an MCP tool, where only what DAEX itself runs without a card counts as a read. */
+  const mcpPolicyVerdictInPosture = (
+    managed: ManagedChatSession,
+    policy: AgentChatPermissionPolicy,
+    call: { server: string; tool: string | null },
+    planMode: boolean,
+  ): PermissionPolicyDecision => policyVerdictInPosture(managed, policy, evaluateMcpToolApprovalPolicy(policy, call.server, call.tool), {
+    planMode,
+    reads: () => {
+      const own = normalizeDaexOwnMcpServerName(call.server);
+      return own !== null && canAutoApproveDaexOwnMcpServer(managed, own, { readOnly: true });
+    },
+  });
+
+  /**
    * Thread-level Codex config for one session. A session keeps the user's Codex
    * config untouched unless an external embedder injected servers or asked for
    * strict mode.
@@ -26190,7 +26222,7 @@ export function createAgentChatService(args: {
       if (daexOwnMcp) {
         const hostPolicy = managed.session.permissionPolicy ?? null;
         if (hostPolicy) {
-          const verdict = evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool);
+          const verdict = mcpPolicyVerdictInPosture(managed, hostPolicy, daexOwnMcp, managed.session.permissionMode === "plan" || managed.session.interactionMode === "plan");
           if (verdict === "deny") {
             runtime.sdk.respondToUi(requestId, { ok: false });
             return;
@@ -48493,26 +48525,33 @@ export function createAgentChatService(args: {
     const daexOwnMcp = matchAcpDaexOwnMcpTool(pending.toolCall);
     const hostPolicy = managed.session.permissionPolicy ?? null;
     let hostPolicyRequiresAsk = false;
+    // The chat's mode now, or the one its runtime opened with.
+    const readOnlyPosture = runtime.permissionMode === "plan"
+      || resolveAcpPermissionMode(managed.session) === "plan"
+      || Boolean(managed.session.sideChatParentSessionId);
+    const refuse = (): void => {
+      const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
+      if (reject) pending.select(reject.id);
+      else pending.cancel();
+    };
+    /** Answers the request as the policy says. False when a person has to. */
+    const answeredByPolicy = (policy: AgentChatPermissionPolicy, verdict: PermissionPolicyDecision): boolean => {
+      const options = acpProviderOptions(pending);
+      // An "always" would outlive the plan, so a read-only chat only ever allows once.
+      const allow = readOnlyPosture ? options.find((option) => option.kind === "allow_once") : fullAccessAllowOption(options);
+      if (verdict === "allow" && allow) pending.select(allow.id);
+      // A host that denies by fallback shows no card, also for an "allow" that has no option.
+      else if (verdict === "deny" || policy.fallback === "deny") refuse();
+      else return false;
+      return true;
+    };
     if (daexOwnMcp) {
       if (hostPolicy) {
-        const mcpPolicyVerdict = evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool);
-        if (mcpPolicyVerdict === "deny") {
-          const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
-          if (reject) pending.select(reject.id);
-          else pending.cancel();
-          return;
-        }
-        if (mcpPolicyVerdict === "allow") {
-          const allowOwn = fullAccessAllowOption(acpProviderOptions(pending));
-          if (allowOwn) {
-            pending.select(allowOwn.id);
-            return;
-          }
-        }
+        if (answeredByPolicy(hostPolicy, mcpPolicyVerdictInPosture(managed, hostPolicy, daexOwnMcp, readOnlyPosture))) return;
         hostPolicyRequiresAsk = true;
       } else if (
         canAutoApproveDaexOwnMcpServer(managed, daexOwnMcp.server, {
-          readOnly: runtime.permissionMode === "plan",
+          readOnly: readOnlyPosture,
         })
       ) {
         const allowOwn = fullAccessAllowOption(acpProviderOptions(pending));
@@ -48528,11 +48567,12 @@ export function createAgentChatService(args: {
         || (typeof metaRecord?.toolName === "string" ? metaRecord.toolName.trim() : "")
         || (typeof xaiMeta?.name === "string" ? xaiMeta.name.trim() : "")
         || String(pending.toolCall.title ?? "").trim();
-      if (policyToolName) {
-        const paths = (pending.toolCall.locations ?? [])
-          .map((loc) => loc?.path?.trim() ?? "")
-          .filter(Boolean);
-        const verdict = evaluatePermissionPolicy(hostPolicy, {
+      const paths = (pending.toolCall.locations ?? [])
+        .map((loc) => loc?.path?.trim() ?? "")
+        .filter(Boolean);
+      const policyVerdict: PermissionPolicyDecision = !policyToolName
+        ? hostPolicy.fallback === "deny" ? "deny" : "ask"
+        : evaluatePermissionPolicy(hostPolicy, {
           toolName: policyToolName,
           provider: runtime.provider,
           paths,
@@ -48547,28 +48587,12 @@ export function createAgentChatService(args: {
             return codexApprovalPathStaysWithinRoot(root, resolved);
           },
         });
-        if (verdict === "deny") {
-          const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
-          if (reject) pending.select(reject.id);
-          else pending.cancel();
-          return;
-        }
-        if (verdict === "allow") {
-          const allowPolicy = fullAccessAllowOption(acpProviderOptions(pending));
-          if (allowPolicy) {
-            pending.select(allowPolicy.id);
-            return;
-          }
-        }
-        hostPolicyRequiresAsk = true;
-      } else if (hostPolicy.fallback === "deny") {
-        const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
-        if (reject) pending.select(reject.id);
-        else pending.cancel();
-        return;
-      } else {
-        hostPolicyRequiresAsk = true;
-      }
+      const verdict = policyVerdictInPosture(managed, hostPolicy, policyVerdict, {
+        planMode: readOnlyPosture,
+        reads: () => acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd),
+      });
+      if (answeredByPolicy(hostPolicy, verdict)) return;
+      hostPolicyRequiresAsk = true;
     }
 
     // ── Read-only commands in plan or a side chat ──
@@ -48578,7 +48602,7 @@ export function createAgentChatService(args: {
     // the host wins.
     if (
       !hostPolicyRequiresAsk
-      && (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
+      && readOnlyPosture
       && !permissionPolicyDeniesByFallback(managed.session)
       && acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd)
     ) {
@@ -50351,7 +50375,7 @@ export function createAgentChatService(args: {
     const hostPolicy = managed.session.permissionPolicy ?? null;
     if (daexOwnMcp) {
       const mcpPolicyVerdict = hostPolicy
-        ? evaluateMcpToolApprovalPolicy(hostPolicy, daexOwnMcp.server, daexOwnMcp.tool)
+        ? mcpPolicyVerdictInPosture(managed, hostPolicy, daexOwnMcp, museSessionInPlanMode(managed.session))
         : null;
       if (mcpPolicyVerdict === "deny") {
         const declineChoice = museChoiceForAnswer(request.availableChoices, { decision: "decline" });
@@ -52561,10 +52585,9 @@ export function createAgentChatService(args: {
     })();
     if (daexMcpMatches.length > 0) {
       const hostPolicy = managed.session.permissionPolicy ?? null;
+      const planMode = adeOpenCodeMode(runtime.permissionMode) === "plan";
       if (hostPolicy) {
-        const verdicts = daexMcpMatches.map((entry) =>
-          evaluateMcpToolApprovalPolicy(hostPolicy, entry.server, entry.tool),
-        );
+        const verdicts = daexMcpMatches.map((entry) => mcpPolicyVerdictInPosture(managed, hostPolicy, entry, planMode));
         if (verdicts.some((verdict) => verdict === "deny")) {
           void replyToOpenCodePendingApproval(
             runtime.handle,
@@ -52597,7 +52620,6 @@ export function createAgentChatService(args: {
         raiseCard();
         return;
       }
-      const planMode = adeOpenCodeMode(runtime.permissionMode) === "plan";
       if (daexMcpMatches.every((entry) => canAutoApproveDaexOwnMcpServer(managed, entry.server, { readOnly: planMode }))) {
         void replyToOpenCodePendingApproval(
           runtime.handle,
@@ -54082,7 +54104,7 @@ export function createAgentChatService(args: {
       // a host that renders no card has no one to answer it either.
       const policy = managed.session.permissionPolicy ?? null;
       if (policy && toolApproval) {
-        const verdict = evaluateMcpToolApprovalPolicy(policy, serverName, toolApproval.toolName);
+        const verdict = mcpPolicyVerdictInPosture(managed, policy, { server: serverName, tool: toolApproval.toolName }, isPlanningApprovalGuarded(managed, runtime, requestTurnId));
         if (verdict === "allow") {
           runtime.sendResponse(id, {
             action: "accept",
@@ -54141,7 +54163,8 @@ export function createAgentChatService(args: {
         additionalPermissions?: Record<string, unknown> | null;
       } | null) ?? {};
       const requestTurnId = normalizeCodexTurnId(params.turnId, runtime.activeTurnId ?? runtime.startedTurnId ?? null);
-      if (isPlanningApprovalGuarded(managed, runtime, requestTurnId)) {
+      const planGuarded = isPlanningApprovalGuarded(managed, runtime, requestTurnId);
+      if (planGuarded) {
         // A plan still reads. Codex asks to leave its sandbox for a command
         // the sandbox blocks — on Windows that is every `ade` command, since
         // the sandbox user cannot open the brain's pipe — so an `ade` or `gh`
@@ -54149,13 +54172,13 @@ export function createAgentChatService(args: {
         // already run inside the sandbox; one that asks to leave it was
         // refused by the sandbox itself (a managed `deny_read`, say), so it is
         // not answered here. Anything else is refused, unless a host policy
-        // says no, and the read keeps to the containment root.
+        // says no, and the read keeps to the containment root. A host policy
+        // that names no root approved no folder, so its read gets a card.
         const planReadCwd = typeof params.cwd === "string" && params.cwd.trim().length
           ? params.cwd
           : managed.laneWorktreePath;
         const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
-        if (
-          shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS, cwd: planReadCwd, root: managed.laneWorktreePath, joinedArguments: true })
+        const planMayRun = shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS, cwd: planReadCwd, root: managed.laneWorktreePath, joinedArguments: true })
           && !permissionPolicyDeniesByFallback(managed.session)
           && codexCommandApprovalStaysWithinRoot(
             codexContainmentRoot(managed),
@@ -54163,25 +54186,28 @@ export function createAgentChatService(args: {
             params.additionalPermissions,
             hasPolicySandboxRoot ? params.command : null,
             { allowNonFileSystem: !hasPolicySandboxRoot },
-          )
-        ) {
+          );
+        if (planMayRun && (!managed.session.permissionPolicy || hasPolicySandboxRoot)) {
           runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
           return;
         }
-        emitChatEvent(managed, {
-          type: "error",
-          message: buildPlanningApprovalViolation(params.command?.trim() || "command"),
-          turnId: requestTurnId ?? undefined,
-        });
-        runtime.sendResponse(id, { decision: "decline" });
-        return;
+        if (!planMayRun) {
+          emitChatEvent(managed, {
+            type: "error",
+            message: buildPlanningApprovalViolation(params.command?.trim() || "command"),
+            turnId: requestTurnId ?? undefined,
+          });
+          runtime.sendResponse(id, { decision: "decline" });
+          return;
+        }
       }
       const commandCwd = typeof params.cwd === "string" && params.cwd.trim().length
         ? params.cwd
         : managed.laneWorktreePath;
       const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
       if (
-        codexSessionAutoAccepts(managed)
+        !planGuarded
+        && codexSessionAutoAccepts(managed)
         && codexCommandApprovalStaysWithinRoot(
           codexContainmentRoot(managed),
           commandCwd,
@@ -69468,16 +69494,21 @@ export function createAgentChatService(args: {
     }
     // An ACP agent answers an unknown model on its own default with no error.
     // `default` asks for that, and a preset brings its own model. A saved key
-    // can too, so its name is not refused, and it moves the chat nowhere.
-    const requestedName = (rawModelId || normalizedInputModel).trim();
-    if (!trimmedPresetId && requestedName.toLowerCase() !== "default") {
+    // can too, so its name is not refused, and it moves the chat nowhere. A
+    // `default` in one of the two fields does not hide a name in the other, and
+    // a preset that this machine cannot read vouches for no name.
+    const requestedName = [rawModelId, rawModel.trim(), normalizedInputModel.trim()]
+      .find((name) => name && name.toLowerCase() !== "default");
+    let checkedAcpModel: ModelDescriptor | undefined;
+    if (!presetSuppliesModel && requestedName) {
       const keyBringsModel = Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
       const listed = isAcpChatProvider(launchingProvider) ? listedAcpModel(launchingProvider, requestedName) : null;
       // Other providers register some of the same names. For an ACP provider
       // only a full id (`openai/gpt-5.5`) moves the chat to the provider that
       // owns it. Any other provider also moves for a bare one (`grok-4.6`).
       const found = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
-      const moves = !listed && !keyBringsModel && found && (requestedName.includes("/") || !isAcpChatProvider(launchingProvider));
+      // A preset pins its harness, so there the name never moves the chat.
+      const moves = !trimmedPresetId && !listed && !keyBringsModel && found && (requestedName.includes("/") || !isAcpChatProvider(launchingProvider));
       const owner = moves ? resolveProviderGroupForModel(found) : launchingProvider;
       if (isAcpChatProvider(owner)) {
         const row = listed ?? (keyBringsModel ? null : await resolveAcpModelByName(owner, requestedName));
@@ -69487,7 +69518,7 @@ export function createAgentChatService(args: {
             "user",
           );
         }
-        requestedModelDescriptor = row ?? undefined;
+        requestedModelDescriptor = checkedAcpModel = row ?? undefined;
         resolvedModelId = row?.id;
       }
     }
@@ -69513,6 +69544,9 @@ export function createAgentChatService(args: {
     const presetPinsHarness = Boolean(trimmedPresetId)
       && Boolean(resolvedDescriptor)
       && resolveProviderGroupForModel(resolvedDescriptor!) !== provider;
+    if (presetPinsHarness && checkedAcpModel) {
+      normalizedModel = checkedAcpModel.isCliWrapped ? checkedAcpModel.providerModelId : checkedAcpModel.id;
+    }
 
     if (resolvedDescriptor && !presetPinsHarness) {
       const resolved = resolveProviderGroupForModel(resolvedDescriptor);
@@ -71458,7 +71492,7 @@ export function createAgentChatService(args: {
     instanceIdOf: (managed) => resolveSessionInstance(managed)?.id,
     resolveSideChatModel: async (parent, modelId) => {
       if (parent.session.presetId) throw unsupportedError(SIDE_CHAT_PRESET_MODEL_MESSAGE);
-      const { descriptor, nextProvider, nextModel } = await resolveRequestedModelSwitch(modelId);
+      const { descriptor, nextProvider, nextModel } = await resolveRequestedModelSwitch(parent, modelId);
       if (nextProvider !== parent.session.provider) throw unsupportedError(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
       return { model: nextModel, modelId: descriptor.id };
     },
@@ -79640,10 +79674,12 @@ export function createAgentChatService(args: {
       const allDaexParsed = parsedDaexBatch.length > 0
         && parsedDaexBatch.every((entry): entry is { server: DaexOwnMcpServerName; tool: string } => entry !== null);
       if (allDaexParsed) {
+        const droidReadOnly = droidSessionInPlanMode(
+          managed.session,
+          resolveSessionDroidPermissionModeOrNull(managed.session),
+        );
         if (hostPolicy) {
-          const verdicts = parsedDaexBatch.map((entry) =>
-            evaluateMcpToolApprovalPolicy(hostPolicy, entry.server, entry.tool),
-          );
+          const verdicts = parsedDaexBatch.map((entry) => mcpPolicyVerdictInPosture(managed, hostPolicy, entry, droidReadOnly));
           if (verdicts.some((verdict) => verdict === "deny")) {
             const decline = chooseProviderOption(droidOptions, "decline");
             return { selectedOption: decline?.id ?? "cancel", comment: "Denied by the host permission policy." };
@@ -79654,10 +79690,6 @@ export function createAgentChatService(args: {
           }
           hostPolicyRequiresAsk = true;
         } else {
-          const droidReadOnly = droidSessionInPlanMode(
-            managed.session,
-            resolveSessionDroidPermissionModeOrNull(managed.session),
-          );
           if (parsedDaexBatch.every((entry) => canAutoApproveDaexOwnMcpServer(managed, entry.server, { readOnly: droidReadOnly }))) {
             const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
             if (allow) return { selectedOption: allow.id };
@@ -80200,6 +80232,7 @@ export function createAgentChatService(args: {
       agentName: manualSessionTitleForRuntime(managed),
       sessionId: managed.session.id,
       policy,
+      hasHostPermissionPolicy: Boolean(managed.session.permissionPolicy),
       ...(cursorActivityRuntime
         ? { activityRuntimeSocketPath: cursorActivityRuntime.runtimeSocketPath }
         : {}),
@@ -105334,8 +105367,17 @@ export function createAgentChatService(args: {
     acpPermissionMode: undefined,
   });
 
-  /** The model a switch names, checked: known here, and (Cursor) runnable on its SDK. Throws when not. */
-  const resolveRequestedModelSwitch = async (modelId: AgentChatUpdateSessionArgs["modelId"] | null): Promise<{
+  /**
+   * The model a switch names, checked: known here, on the account's own list
+   * (an ACP provider), and (Cursor) runnable on its SDK. Throws when not.
+   * `credential` is the saved key that the switch brings, or null when it drops
+   * the chat's own.
+   */
+  const resolveRequestedModelSwitch = async (
+    managed: ManagedChatSession,
+    modelId: AgentChatUpdateSessionArgs["modelId"] | null,
+    credential?: string | null,
+  ): Promise<{
     descriptor: ModelDescriptor;
     nextProvider: AgentChatProvider;
     nextModel: string;
@@ -105344,11 +105386,30 @@ export function createAgentChatService(args: {
     if (!nextModelId.length) {
       throw new Error("A modelId is required when updating a chat session model.");
     }
-    const descriptor = getModelById(nextModelId) ?? resolveModelAlias(nextModelId);
+    let descriptor = getModelById(nextModelId) ?? resolveModelAlias(nextModelId);
     if (!descriptor) {
       throw new Error(`Unknown model '${nextModelId}'. ${unknownModelHint()}`);
     }
     const nextProvider: AgentChatProvider = resolveProviderGroupForModel(descriptor);
+    // The registry makes a row for any `moonshot/<name>`, and the agent runs an
+    // unknown one on its own default with no error. As when a chat starts, only
+    // `default` and a saved key's model are not on the list. The model that the
+    // chat already runs is no switch (a settings save sends it again).
+    if (isAcpChatProvider(nextProvider)) {
+      const keptCredential = credential === undefined && nextProvider === managed.session.provider ? managed.session.credentialId : credential;
+      const keyBringsModel = Boolean(keptCredential?.trim()) && isHarnessPresetBody(nextProvider);
+      const runsAlready = nextProvider === managed.session.provider && descriptor.id === managed.session.modelId;
+      if (!keyBringsModel && !runsAlready && acpModelName(nextProvider, nextModelId).toLowerCase() !== "default") {
+        const row = await resolveAcpModelByName(nextProvider, nextModelId);
+        if (!row) {
+          throw new AdeExpectedError(
+            `${handoffProviderLabel(nextProvider)} has no model '${nextModelId}' for this account. ${unknownModelHint(nextProvider)}`,
+            "user",
+          );
+        }
+        descriptor = row;
+      }
+    }
     if (nextProvider === "cursor") {
       await assertCursorChatModelCanUseSdk({
         modelRef: descriptor.providerModelId,
@@ -105401,7 +105462,7 @@ export function createAgentChatService(args: {
    */
   const assertModelSwitchAllowed = async (managed: ManagedChatSession, modelId: string): Promise<void> => {
     assertNoRerunInFlight(managed);
-    const { nextProvider } = await resolveRequestedModelSwitch(modelId);
+    const { nextProvider } = await resolveRequestedModelSwitch(managed, modelId);
     assertCallerMcpSuitsProvider(managed, nextProvider);
   };
 
@@ -105625,7 +105686,7 @@ export function createAgentChatService(args: {
         presetId: requestedPresetId,
       };
     } else if (modelId !== undefined) {
-      requestedModel = await resolveRequestedModelSwitch(modelId);
+      requestedModel = await resolveRequestedModelSwitch(managed, modelId, policy.clearCredential === true ? null : policy.credentialId);
     }
     if (requestedModel && managed.session.sideChatParentSessionId && requestedModel.nextProvider !== managed.session.provider) {
       throw new Error(SIDE_CHAT_SAME_PROVIDER_MESSAGE);
