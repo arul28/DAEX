@@ -516,10 +516,12 @@ export function createClaudeSubprocessReaper(args: {
     writeRegistry(readRegistry().filter((record) => record.pid !== pid));
   };
 
+  const isSameRecord = (a: ClaudeSubprocessRecord, b: ClaudeSubprocessRecord): boolean =>
+    a.pid === b.pid && a.ownerPid === b.ownerPid && a.createdAt === b.createdAt;
+
   const removeMatchingRegistryRecord = (target: ClaudeSubprocessRecord): void => {
     if (!registryPath) return;
-    writeRegistry(readRegistry().filter((entry) =>
-      !(entry.pid === target.pid && entry.ownerPid === target.ownerPid && entry.createdAt === target.createdAt)));
+    writeRegistry(readRegistry().filter((entry) => !isSameRecord(entry, target)));
   };
 
   const upsertRegistryRecord = (record: ClaudeSubprocessRecord): void => {
@@ -618,9 +620,10 @@ export function createClaudeSubprocessReaper(args: {
                 reason,
               });
             }
-            removeMatchingRegistryRecord(record);
-            const kept = keptGoneRecord(record);
-            if (kept) writeRegistry([...readRegistry(), kept]);
+            // Each open project has a reaper: another one can have marked this
+            // record for the orphan cleanup, or taken it, since the probe began.
+            writeRegistry(readRegistry().flatMap((entry) =>
+              isSameRecord(entry, record) ? keptGoneRecord(entry) ?? [] : entry));
             return;
           }
           logger.warn("agent_chat.claude_subprocess_terminate", {

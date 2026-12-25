@@ -872,10 +872,11 @@ describe("createClaudeSubprocessReaper", () => {
   ])("on Windows %s", async (_label, startedAfterMs, killed, tasklistError: Error | null = null) => {
     const createdAt = Date.parse("2026-12-24T10:00:00.000Z");
     const registryPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-")), "registry.json");
-    fs.writeFileSync(registryPath, JSON.stringify([{
+    const record = {
       pid: 7300, ownerPid: 999_001, sessionId: "chat-1", laneId: "lane-1", cwd: "C:\\lane",
       command: "claude.exe", args: [], createdAt: new Date(createdAt).toISOString(),
-    }]));
+    };
+    fs.writeFileSync(registryPath, JSON.stringify([record]));
     windowsProcesses.rows = startedAfterMs == null ? [] : [{ pid: 7300, ppid: 1, started: createdAt + startedAfterMs }];
     taskkill.capture = [];
     vi.useFakeTimers();
@@ -889,10 +890,14 @@ describe("createClaudeSubprocessReaper", () => {
           return true;
         },
       });
+      // Meanwhile the reaper of another open project marks the record for the orphan cleanup.
+      const marked = { ...record, goneSinceMs: Date.now(), ownerAliveUntilMs: createdAt + 60_000 };
+      fs.writeFileSync(registryPath, JSON.stringify([marked]));
       // `node.exe` proves nothing: a shim's Claude and the person's own program both run as it.
       taskkill.capture.shift()!.done(tasklistError, '"node.exe","7300","Console","1","12,345 K"');
       await vi.advanceTimersByTimeAsync(0);
       expect(taskkill.capture.map(({ args }) => args)).toEqual(killed);
+      expect(JSON.parse(fs.readFileSync(registryPath, "utf8"))).toEqual(killed.length > 0 ? [] : [marked]);
     } finally {
       taskkill.capture = null;
     }
