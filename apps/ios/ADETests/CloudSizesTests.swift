@@ -129,10 +129,13 @@ final class CloudSizesTests: XCTestCase {
   }
 
   /// A Cloud Mac is no Standard computer: read as one, a size change would stop its work and try to resize or delete it.
-  func testAMacIsNeverChangedAsALinuxComputer() {
+  func testAMacIsNeverChangedAsALinuxComputer() throws {
     XCTAssertEqual(["vm", "default", "box"].map(cloudSizeKind(computerType:)), [.full, .standard, .standard])
+    let sizes = try Self.today()
+    XCTAssertEqual(cloudPhoneTier(type: "box", cpu: 4, memoryGb: 8, in: sizes)?.id, "medium")
     for type in ["mac", "performance"] {
       XCTAssertNil(cloudSizeKind(computerType: type))
+      XCTAssertNil(cloudPhoneTier(type: type, cpu: 4, memoryGb: 8, in: sizes), "\(type): a Linux size would give it that size's price and changes")
       for to in CloudSizeKind.allCases {
         XCTAssertNil(cloudSizeChange(to: to, computerType: type, fromKey: "medium"), "\(type): the size a request names doesn't make it Linux")
       }
@@ -215,6 +218,75 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertNil(CloudTierRequestEnd(undoing), "nothing to tell while the server still undoes it")
     XCTAssertNil(CloudTierRequestEnd(try move("copying", deleted: "null", step: "copy")))
   }
+
+  /// The server's reason reaches the phone's card: one that asks for a purchase breaks App Store 3.1.1.
+  func testAFailedMoveNeverAsksForAPurchase() throws {
+    func reason(_ error: String, message: String) throws -> String? {
+      let json = #"{"moveId":"m1","sourceInstanceId":"old","to":"full","state":"failed","step":"done","error":"\#(error)","message":"\#(message)"}"#
+      return CloudTierRequestEnd(try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8)))?.error
+    }
+    XCTAssertEqual(try reason("No full computer is free. Upgrade to Pro to skip the line.", message: ""), "No full computer is free.")
+    XCTAssertEqual(try reason("Add a card to keep going.", message: "The move stopped."), "The move stopped.")
+    XCTAssertNil(try reason("Add a card to keep going.", message: "Pick a bigger plan first."))
+  }
+
+  /// A locked phone suspends the app past the whole wait: a restart that worked meanwhile was told to
+  /// the agent as failed.
+  @MainActor
+  func testARestartThatEndedWhileThePhoneSleptIsNotFailed() async throws {
+    let large = try XCTUnwrap(Self.today().first { $0.id == "large" })
+    func box(_ status: String, memory: Int) throws -> CloudServerInstance {
+      try JSONDecoder().decode(CloudServerInstance.self, from: Data(#"{"id":"box","status":"\#(status)","type":"vm","resources":{"cpu":4,"memory":\#(memory),"disk":20}}"#.utf8))
+    }
+    func outcome(_ reads: [CloudServerInstance?]) async -> String {
+      var clock = Date(timeIntervalSince1970: 0)
+      var left = reads
+      return await cloudWaitForSize(large, wasAwake: true, now: { clock }, pause: { clock += 11 * 60 }, read: { left.isEmpty ? nil : left.removeFirst() }).outcome
+    }
+    let before = try box("restarting", memory: 16), after = try box("running", memory: 8)
+    let slept = await outcome([before, after])
+    XCTAssertEqual(slept, "online")
+    let restedAgain = await outcome([before, try box("sleeping", memory: 8)])
+    XCTAssertEqual(restedAgain, "online", "an unused computer sleeps after a few minutes")
+    let unlocked = await outcome([before, nil, nil, after])
+    XCTAssertEqual(unlocked, "online", "a read that couldn't connect says nothing about the computer")
+    let stuck = await outcome([before, before])
+    XCTAssertEqual(stuck, "failed")
+    let offline = await outcome([before])
+    XCTAssertEqual(offline, "failed", "it ends without an answer too")
+  }
+
+  // MARK: Deleting
+
+  /// A scout's computer holds no lane. Deleted on its own, everything saved only there is gone, so the
+  /// phone offers it only once the scouts were read and none lives there.
+  @MainActor
+  func testAComputerThatMayBeAScoutsIsNeverDeletedOnItsOwn() async throws {
+    func machine(_ botId: String) throws -> CloudPhoneMachine {
+      let json = #"{"id":"box","status":"running","type":"default","resources":{"cpu":2,"memory":4,"disk":12},"botId":\#(botId)}"#
+      return try XCTUnwrap(cloudPhoneMachine(from: JSONDecoder().decode(CloudServerInstance.self, from: Data(json.utf8))))
+    }
+    func mayDelete(_ machine: CloudPhoneMachine, _ store: BotsStore) -> Bool {
+      store.surelyNoScout(instanceId: machine.instanceId, machineKey: machine.machineKey, botId: machine.botId)
+    }
+    let scouts = try machine(#""bot_aaaaaaaaaaaaaaaaaaaaaaaaaa""#), nobodys = try machine("null")
+    XCTAssertTrue(scouts.noLane && nobodys.noLane)
+
+    let unread = BotsStore(testingOwner: "owner")
+    XCTAssertFalse(mayDelete(nobodys, unread))
+    // The tests have no sign-in, so the read fails.
+    await unread.reload()
+    XCTAssertNotNil(unread.lastError)
+    XCTAssertFalse(unread.loaded)
+    XCTAssertFalse(mayDelete(nobodys, unread), "an unread list has no scouts in it, whoever lives there")
+
+    let read = BotsStore(testingOwner: "owner")
+    read.loadFixtureRows([])
+    XCTAssertTrue(mayDelete(nobodys, read))
+    XCTAssertFalse(mayDelete(scouts, read), "the server says it is a scout's, before its scout is read")
+  }
+
+  // MARK: Where the answer goes
 
   /// The end of a move is told to the asking chat on the new computer: the old one is deleted, so an
   /// answer sent there never arrives and the agent waits for it.

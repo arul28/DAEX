@@ -406,6 +406,15 @@ final class CloudPaneStore: ObservableObject {
 
   func reload() async {
     if isFixture { return }
+    await readPage()
+    // A computer with no lane may be one a scout just moved to: until the scouts say so, it reads as nobody's.
+    let scouts = BotsStore.shared
+    if machines.contains(where: { $0.noLane && scouts.cloudScout(instanceId: $0.instanceId, machineKey: $0.machineKey) == nil }) {
+      await scouts.reload()
+    }
+  }
+
+  private func readPage() async {
     if Self.readsDirect(syncService) {
       await reloadDirect()
       return
@@ -620,6 +629,11 @@ final class CloudPaneStore: ObservableObject {
     serverInstances[instanceId] ?? syncService.cloudServerInstances.first { $0.id == instanceId }
   }
 
+  /// The scout a computer was made for: an older machine's list doesn't say, the phone's own does.
+  func botId(of machine: CloudPhoneMachine) -> String? {
+    machine.botId ?? serverInstance(machine.instanceId)?.botId
+  }
+
   /// Macs this phone stopped (its own Stop now), for the stop's words.
   @Published private(set) var stoppedByYou: Set<String> = []
 
@@ -652,6 +666,16 @@ final class CloudPaneStore: ObservableObject {
 
   /// Deletes a computer that holds no lane, and takes it off the account's machines.
   func deleteComputer(_ machine: CloudPhoneMachine) async {
+    if !machine.isBorrowed {
+      busy.insert(machine.instanceId)
+      let refusal = await cloudScoutDeleteRefusal(instanceId: machine.instanceId, machineKey: machine.machineKey, botId: botId(of: machine))
+      busy.remove(machine.instanceId)
+      if let refusal {
+        actionError = refusal
+        ADEHaptics.error()
+        return
+      }
+    }
     if writesThroughComputer {
       await run("delete", on: machine)
       if actionError == nil { CloudLaneActions.shared.deleted(instanceId: machine.instanceId) }
@@ -1104,6 +1128,7 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   if let runnerChatId = instance.runnerChatId { object["runnerChatId"] = runnerChatId }
   if let runnerProjectOrigin = instance.runnerProjectOrigin { object["runnerProjectOrigin"] = runnerProjectOrigin }
   if let runnerChatInstanceIds = instance.runnerChatInstanceIds { object["runnerChatInstanceIds"] = runnerChatInstanceIds }
+  if let botId = instance.botId { object["botId"] = botId }
   guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
   return try? JSONDecoder().decode(CloudPhoneMachine.self, from: data)
 }

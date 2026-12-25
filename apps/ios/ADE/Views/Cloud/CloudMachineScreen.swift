@@ -68,8 +68,16 @@ struct CloudMachineScreen: View {
     .navigationTitle(store.machine(shownId).map { store.displayName(for: $0) } ?? "Computer")
     .navigationBarTitleDisplayMode(.inline)
     .onChange(of: instanceId) { _, _ in movedTo = nil }
-    // Which computers are a scout's: opened from a link, nothing read the scouts yet.
-    .task { await BotsStore.shared.loadOnce() }
+    // Which computers are a scout's: opened from a link, nothing read the scouts yet. One that
+    // reads as nobody's asks again: a scout may have moved there since.
+    .task(id: shownId) {
+      let scouts = BotsStore.shared
+      if let machine = store.machine(shownId), machine.noLane, scouts.cloudScout(instanceId: shownId, machineKey: machine.machineKey) == nil {
+        await scouts.reload()
+      } else {
+        await scouts.loadOnce()
+      }
+    }
     // A Mac on its way up or down (queued, starting, stopping) says when it
     // settles only to a new read: read again while the page is open, a few
     // seconds apart at first, then slower, never past the bound.
@@ -229,7 +237,7 @@ struct CloudMachineSizeCard: View {
   @State private var ask: CloudPhoneTier?
 
   private var isScout: Bool {
-    botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey) != nil
+    store.botId(of: machine) != nil || botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey) != nil
   }
 
   private var shape: CloudComputerShape? {
@@ -277,7 +285,7 @@ struct CloudMachineSizeCard: View {
         Button("Cancel", role: .cancel) {}
       } message: { size in
         if size.kind == current.kind {
-          Text((["It restarts, so running chats and terminals stop. Chats are saved first.", memoryDown(size), rates(current: current, tier: size)] as [String?]).compactMap { $0 }.joined(separator: "\n\n"))
+          Text(cloudRestartQuestion(then: [memoryDown(size), rates(current: current, tier: size)]))
         } else {
           Text(cloudMoveQuestion(carries: carries, from: current.kind, then: [memoryDown(size), rates(current: current, tier: size)]))
         }
@@ -310,7 +318,7 @@ struct CloudMachineSizeCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Button("\(moving ? "Move" : "Change") to \(size.shortLabel)") { ask = size }
-        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: !moving, tone: moving ? .warn : .neutral, wide: true, adaptive: true))
         .disabled(busy || blocked != nil)
         .adeInspectable("Cloud.ChangeSize", metadata: ["size": size.id])
     }
@@ -369,6 +377,12 @@ struct CloudMachineControls: View {
 
   private var scout: BotSummary? {
     botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey)
+  }
+  /// Also one whose scout this phone hasn't read: the account server says it is a scout's.
+  private var isScouts: Bool { scout != nil || store.botId(of: machine) != nil }
+  /// It holds no lane and is surely no scout's.
+  private var isNobodys: Bool {
+    machine.noLane && botsStore.surelyNoScout(instanceId: machine.instanceId, machineKey: machine.machineKey, botId: store.botId(of: machine))
   }
 
   /// An action runs on it now, from this page or from the lane's status sheet.
@@ -477,7 +491,7 @@ struct CloudMachineControls: View {
               .disabled(busy)
           }
           // A scout's computer goes with the scout, in its settings.
-          if machine.isBorrowed || (machine.noLane && scout == nil && botsStore.loaded) {
+          if machine.isBorrowed || isNobodys {
             let label = machine.isBorrowed ? CloudBorrowedDeleteWords.button(mac: machine.isMac) : "Delete computer"
             Button(role: .destructive) { confirmDelete = true } label: { Label(label, systemImage: "trash") }
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
@@ -513,9 +527,9 @@ struct CloudMachineControls: View {
         CloudSavedWorkRow(syncService: store.syncService, laneId: lane.laneId, machineKey: machine.machineKey)
       }
       // The note explains Free computer or Delete computer, so it shows only with that button.
-      if let scout {
+      if isScouts {
         if store.canManage {
-          Text("To remove \(scout.name)'s computer, move or delete \(scout.name) in its settings.")
+          Text("To remove \(scout.map { "\($0.name)'s" } ?? "this") computer, move or delete \(scout?.name ?? "its \(Brand.botNoun)") in \(scout == nil ? "the \(Brand.botNoun)'s" : "its") settings.")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -527,7 +541,14 @@ struct CloudMachineControls: View {
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
-      } else if machine.noLane ? botsStore.loaded : store.canManage {
+      } else if machine.noLane, botsStore.lastError != nil {
+        if store.canManage {
+          Text("\(Brand.name) couldn't check whether a \(Brand.botNoun) lives on this computer, so you can't delete it yet. Pull down to try again.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else if machine.noLane ? isNobodys : store.canManage {
         Text(machine.noLane
           ? "Deleting it removes everything on its disk for good."
           : machine.isMac

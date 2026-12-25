@@ -235,13 +235,15 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   let runnerProjectOrigin: String?
   /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
   let runnerChatInstanceIds: [String]?
+  /// The scout this computer was made for (`CloudMachine.botId`): it goes with that scout, never on its own. Nil for any other, and from an older machine.
+  let botId: String?
   /// The chat that borrowed it runs on a cloud computer itself, so no ad pays for this one.
   var borrowedByCloudChat: Bool { runnerChatInstanceIds?.isEmpty == false }
 
   private enum CodingKeys: String, CodingKey {
     case instanceId, name, machineKey, state, type, size, shape, shapeId, hoursRate, sleep, pastDue
     case resources, lane, lastActiveAtMs, createdAtMs, diskUsage, laneWork, diskFull
-    case os, mac, unsupported, unavailable, signedOut, usedMilli, updating, runnerChatId, runnerProjectOrigin, runnerChatInstanceIds
+    case os, mac, unsupported, unavailable, signedOut, usedMilli, updating, runnerChatId, runnerProjectOrigin, runnerChatInstanceIds, botId
   }
 
   init(from decoder: Decoder) throws {
@@ -275,6 +277,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
     runnerChatId = c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) }
     runnerProjectOrigin = c.lenient(String.self, forKey: .runnerProjectOrigin).flatMap { nonEmptyTrimmed($0)?.lowercased() }
     runnerChatInstanceIds = c.lenient([String].self, forKey: .runnerChatInstanceIds)
+    botId = c.lenient(String.self, forKey: .botId).flatMap { nonEmptyTrimmed($0) }
   }
 
   var id: String { instanceId }
@@ -332,7 +335,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
       && lhs.signedOut == rhs.signedOut
       && lhs.usedMilli == rhs.usedMilli && lhs.updating == rhs.updating
       && lhs.runnerChatId == rhs.runnerChatId && lhs.runnerProjectOrigin == rhs.runnerProjectOrigin
-      && lhs.runnerChatInstanceIds == rhs.runnerChatInstanceIds
+      && lhs.runnerChatInstanceIds == rhs.runnerChatInstanceIds && lhs.botId == rhs.botId
   }
 
   func hash(into hasher: inout Hasher) { hasher.combine(instanceId) }
@@ -1019,6 +1022,8 @@ extension SyncService {
       timeoutNanoseconds: 30 * 1_000_000_000,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath,
+      // A moved personal chat has no project: never the one open here.
+      fallbackToActiveProjectScope: moved == nil,
       // `cloud.write` is machine-wide, but the card is read from the chat's project there.
       keepsProjectForRuntimeAction: true,
       as: CloudPhoneAck.self

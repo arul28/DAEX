@@ -127,11 +127,9 @@ func cloudPhoneTier(of machine: CloudPhoneMachine, in sizes: [CloudPhoneTier]) -
   return cloudPhoneTier(type: machine.type, cpu: resources.cpu, memoryGb: resources.memoryGb, in: sizes)
 }
 
-/// The size of a computer of this kind (`vm` full, anything else standard)
-/// and shape; nil for a `performance` computer or a shape no size has.
+/// The size of a computer of this kind and shape; nil for a kind (`cloudSizeKind`) or a shape no size has.
 func cloudPhoneTier(type: String?, cpu: Int, memoryGb: Double, in sizes: [CloudPhoneTier]) -> CloudPhoneTier? {
-  guard type != "performance" else { return nil }
-  let kind = type == "vm" ? "vm" : "default"
+  guard let kind = cloudSizeKind(computerType: type)?.rawValue else { return nil }
   return sizes.first { $0.type == kind && $0.cpu == cpu && $0.memoryGb == memoryGb }
 }
 
@@ -252,14 +250,20 @@ func cloudMoveLeavesSentence(from kind: CloudSizeKind?) -> String {
     : "Docker images, containers and volumes, and files outside its home folder, aren't copied."
 }
 
+/// What a restart's question says, wherever one can start: what stops, then the lines after it (less memory, the rates).
+func cloudRestartQuestion(then lines: [String?]) -> String {
+  (["It restarts, so running chats and terminals stop. Chats are saved first."] + lines.compactMap { $0 }).joined(separator: "\n\n")
+}
+
 /// What a move's question says, wherever a move can start: what comes along
-/// (`carries`, the start of a sentence), what stops and what is lost, then the
-/// lines after it (less memory, the rates).
+/// (`carries`, the start of a sentence), what stops and what is lost, what a
+/// Standard computer can't run, then the lines after it (less memory, the rates).
 func cloudMoveQuestion(carries: String, from kind: CloudSizeKind?, then lines: [String?]) -> String {
   ([
     "\(carries) to a new computer, and this one is deleted. The copy takes a few minutes.",
     "Running chats and terminals stop right away. \(cloudMoveLeavesSentence(from: kind))",
-  ] + lines.compactMap { $0 }).joined(separator: "\n\n")
+    kind == .full ? "The new one is Standard: it can't run Docker, Android or Windows VMs." : nil,
+  ] + lines).compactMap { $0 }.joined(separator: "\n\n")
 }
 
 /// What a move brings along, as the start of a sentence.

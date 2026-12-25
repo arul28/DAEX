@@ -1748,9 +1748,49 @@ extension CloudTierRequestEnd {
     guard move.isSettled else { return nil }
     self.init(
       outcome: move.state == "done" ? "online" : move.state,
-      error: move.state == "failed" ? move.error ?? cloudPhoneWords(move.message) : nil,
+      // Both are the server's words: never a purchase on the phone (App Store 3.1.1).
+      error: move.state == "failed" ? cloudPhoneWords(move.error) ?? cloudPhoneWords(move.message) : nil,
       keptTarget: move.keptTargetId != nil
     )
+  }
+}
+
+extension CloudServerInstance {
+  /// It has this size's CPU and memory now.
+  func hasSize(_ tier: CloudPhoneTier) -> Bool {
+    resources.map { $0.cpu == tier.cpu && $0.memory == tier.memoryGb } ?? false
+  }
+}
+
+/// A resize the server took, followed until the computer has the new CPU and memory (and runs again,
+/// when it was awake): then it is online. The system can suspend the app for longer than the whole
+/// wait, so it failed only by a read made after the time was up, and one that answered: the first
+/// ones after an unlock often can't connect. By then a restarted computer may have gone to sleep again.
+@MainActor
+func cloudWaitForSize(
+  _ tier: CloudPhoneTier,
+  wasAwake: Bool,
+  maxSeconds: Double = 10 * 60,
+  now: () -> Date = { Date() },
+  pause: () async -> Void,
+  read: () async -> CloudServerInstance?
+) async -> CloudTierRequestEnd {
+  let since = now()
+  var lateUnanswered = 0
+  while true {
+    let late = now().timeIntervalSince(since) >= maxSeconds
+    let box = await read()
+    if let box, box.hasSize(tier),
+       !wasAwake || box.status == "running" || (late && (box.status == "sleeping" || box.status == "stopped")) {
+      return CloudTierRequestEnd(outcome: "online")
+    }
+    if late {
+      if box == nil { lateUnanswered += 1 }
+      if box != nil || lateUnanswered > 5 {
+        return CloudTierRequestEnd(outcome: "failed", error: "It isn't back on \(tier.label) after \(Int(maxSeconds / 60)) minutes. Check it on the \(Brand.cloudName) page")
+      }
+    }
+    await pause()
   }
 }
 

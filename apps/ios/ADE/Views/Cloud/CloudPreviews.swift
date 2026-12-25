@@ -1226,9 +1226,9 @@ private struct CloudTierRequestChatFixture: View {
       "subtitle": "You said do it now. The change failed: DAEX Cloud has no full computer free right now.",
       "rows": [
         ["key": "tier_request_computer", "icon": "info", "text": "fix-login-redirect", "detail": "zodqsue74s"],
-        ["key": "tier_request_size", "icon": "info", "text": "4 credits an hour on X-Large (1 now)", "detail": "xlarge"],
+        ["key": "tier_request_size", "icon": "info", "text": "4 credits an hour on X-Large (2.5 now)", "detail": "xlarge"],
         ["key": "tier_request_to_label", "icon": "info", "text": "X-Large"],
-        ["key": "tier_request_from", "icon": "info", "text": "Now Medium", "detail": "medium"],
+        ["key": "tier_request_from", "icon": "info", "text": "Now Large", "detail": "large"],
         ["key": "tier_request_answer", "icon": "info", "text": "Do it now", "detail": "now"],
         ["key": "tier_request_outcome", "icon": "info", "text": "Failed", "detail": "failed"],
       ],
