@@ -349,6 +349,7 @@ describe("the record of a lane whose setup copies packages itself", () => {
     const lanes = [LANE_ID];
     // Later, so it is not the age of the files that keeps them.
     await tenMinutesLater(() => poolFor(() => {
+      if (lanes.includes("new")) return lanes;
       write(manifestsDir, "new.meta.json", "{}");
       write(manifestsDir, "new.dep-manifest.json", "{}");
       // What this read of the database says, and what the next one does.
