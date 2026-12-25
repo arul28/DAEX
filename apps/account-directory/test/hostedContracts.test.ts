@@ -18,7 +18,8 @@ import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, p
 import { noteFreeNetwork } from "../src/cloud/freeNetworks";
 import type { GravityEnv } from "../src/cloud/gravity";
 import { blockAccount } from "../src/cloud/safety";
-import { pruneSignupIps, recordSignupIp } from "../src/cloud/abuseSignals";
+import { alertSignupBurst, recordSignupIp } from "../src/cloud/abuseSignals";
+import { sendOwnerAlert } from "../src/cloud/blocks";
 import { deletedAccountKey } from "../src/cloud/accountDeletion";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
@@ -405,18 +406,32 @@ it("deleting an account and making a new one never empties its network's week or
     return unverifiedLimit(env, request, account, "free_model_turn", at);
   };
   const ids = Array.from({ length: 19 }, (_, index) => `user_made_${index}`);
+  const first = ids[0]!;
+  const alert = () => sendOwnerAlert(env, { key: `card_reused:${first}:c`, kind: "card_reused", userId: first, subject: "s", reason: "r" }, now);
+  await alert();
   for (const id of ids) {
     await recordSignupIp(env, id, "203.0.113.50", now);
     expect((await use(id)).refusal).toBeNull();
     expect(await eraseAccountData(env, id)).toBeNull();
   }
-  // A request and a webhook that land after the deletion go to the same rows on its next run, at the later time.
+  // Once deleted, the account's own requests and a webhook sent again add no second row for it. A request already under
+  // way at the deletion can: the next run moves it to the same rows, at the later time.
   const late = now + 2 * 3_600_000;
-  const first = ids[0]!;
-  await noteFreeNetwork(env as GravityEnv, request, await loadAccount(env, first, now), late);
-  exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", first, late);
-  await recordSignupIp(env, first, "203.0.113.50", now);
-  for (let run = 0; run < 2; run += 1) expect(await eraseAccountData(env, first)).toBeNull();
+  const deleted = await loadAccount(env, first, now);
+  const signupHash = (await recordSignupIp(env, first, "203.0.113.50", now))!;
+  await noteFreeNetwork(env as GravityEnv, request, deleted, late);
+  for (const table of ["cloud_free_ip_accounts", "cloud_signup_ips"]) expect(rows(`select * from ${table} where user_id not like 'deleted:%'`)).toEqual([]);
+  for (const at of [late, now]) {
+    await noteFreeNetwork(env as GravityEnv, request, { ...deleted, deleted_at: null }, at);
+    exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", first, at);
+    // Its token can claim a second computer too: the first claim is the one that stays.
+    exec("insert into cloud_free_plan_claims (computer_hash, user_id, claimed_at) values (?, ?, ?)", `computer_${at}`, first, at);
+    expect(await eraseAccountData(env, first)).toBeNull();
+  }
+  expect(rows("select computer_hash, user_id from cloud_free_plan_claims")).toEqual([{ computer_hash: `computer_${late}`, user_id: await deletedAccountKey(first) }]);
+  // An event the owner was told of before the deletion isn't told again.
+  await alert();
+  expect(rows("select user_id from cloud_owner_alerts")).toEqual([{ user_id: await deletedAccountKey(first) }]);
   const kept = (await Promise.all(ids.map(async (id) => ({ user_id: await deletedAccountKey(id), at: id === first ? late : now })))).sort((a, b) => a.user_id.localeCompare(b.user_id));
   const network = (table: string, at: string) => rows(`select user_id, ${at} as at from ${table} order by user_id`);
   expect(network("cloud_free_ip_accounts", "seen_at")).toEqual(kept);
@@ -425,16 +440,53 @@ it("deleting an account and making a new one never empties its network's week or
 
   // The twentieth account on that network in a day meets the limit, and the small bar of a crowded one.
   expect((await use("user_again")).refusal?.status).toBe(429);
-  exec("delete from cloud_unverified_ip_accounts");
+  exec("update cloud_unverified_ip_accounts set ip_prefix_hash = user_id");
   expect((await freeAccountLimits(env, "user_again", now)).tight).toBe(true);
+  // The owner still hears of the burst, and the address in that alert's key goes with the sign-ups.
+  await alertSignupBurst(env, "user_again", signupHash, now);
+  expect(rows("select * from cloud_owner_alerts where instr(alert_key, ?)", signupHash)).toHaveLength(1);
 
   await use("user_again", now + day);
   await pruneUnverifiedSpend(env, now + 7 * day + 1);
-  await pruneSignupIps(env, now + 7 * day + 1);
+  expect(rows("select * from cloud_owner_alerts where instr(alert_key, ?)", signupHash)).toEqual([]);
   expect(network("cloud_free_ip_accounts", "seen_at")).toEqual([{ user_id: await deletedAccountKey(first), at: late }, { user_id: "user_again", at: now + day }]);
   expect(rows("select * from cloud_signup_ips")).toEqual([]);
   await pruneUnverifiedSpend(env, now + 9 * day);
   expect([...rows("select * from cloud_free_ip_accounts"), ...rows("select * from cloud_unverified_ip_accounts")]).toEqual([]);
+});
+
+it("migration 0160 takes the ID of an account deleted before it out of what its deletion kept", async () => {
+  const files = migrationFiles(join(__dirname, "../migrations"));
+  const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0160"))());
+  const [first, second, live] = ["user_first", "user_second", "user_live"];
+  const [firstGone, secondGone] = [await deletedAccountKey(first), await deletedAccountKey(second)];
+  for (const id of [first, second, live]) {
+    await loadAccount({ DB: older.DB } as CloudEnv, id, 1);
+    if (id !== live) older.exec("update cloud_accounts set deleted_at = 1 where user_id = ?", id);
+  }
+  const alert = (key: string, user: string | null) => older.insert("cloud_owner_alerts", { alert_key: key, kind: "card_reused", user_id: user, created_at: 1 });
+  const event = (user: string, holder: string, name: string) => older.insert("cloud_abuse_events", { user_id: user, kind: "card_reused", created_at: 1,
+    detail_json: JSON.stringify({ reason: `held by ${holder}, tried by ${name}`, "Account that holds the card": holder }) });
+  alert(`card_reused:${first}:c`, firstGone);
+  alert(`card_reused:${live}:c`, live);
+  alert("free_cap:2026-12:5:50", null);
+  event(secondGone, first, second);
+  event(live, first, live);
+  event(firstGone, live, first);
+  event(live, live, live);
+  for (const [id, listed] of [[first, firstGone], [second, second], [live, live]] as const) {
+    older.exec("insert into cloud_mac_testers values (?, 'person@example.com', 1)", id);
+    older.exec("insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, cost_micros) values (?, ?, ?, 1, 7)", `s_${id}`, `i_${id}`, id);
+    older.insert("cloud_computers", { instance_id: `i_${id}`, user_id: listed, type: "default", cpu: 1, memory_gb: 2, disk_gb: 8, multiplier_milli: 1000, status: "stopped", status_changed_at: 1, created_at: 1 });
+  }
+  for (let run = 0; run < 2; run += 1) older.native.exec(readFileSync(files.find((file) => basename(file).startsWith("0160"))!, "utf8"));
+  expect(older.rows("select alert_key as key from cloud_owner_alerts order by key")).toEqual(
+    [`card_reused:${firstGone}:c`, `card_reused:${live}:c`, "free_cap:2026-12:5:50"].map((key) => ({ key })));
+  expect(older.rows("select json_extract(detail_json, '$.reason') as reason from cloud_abuse_events order by id")).toEqual(
+    [["(deleted)", secondGone], ["(deleted)", live], [live, firstGone], [live, live]].map(([holder, name]) => ({ reason: `held by ${holder}, tried by ${name}` })));
+  // A Mac whose computer still has the account's ID is left to the deletion that is still running.
+  expect(older.rows("select user_id, cost_micros from cloud_mac_sessions order by session_id")).toEqual([firstGone, live, second].map((user_id) => ({ user_id, cost_micros: 7 })));
+  expect(older.rows("select user_id from cloud_mac_testers")).toEqual([{ user_id: live }]);
 });
 
 it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {
