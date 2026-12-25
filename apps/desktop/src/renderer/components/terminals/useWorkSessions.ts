@@ -150,6 +150,7 @@ import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
 import {
   chatLaunchAwaitingHostRowOn,
   chatLaunchBindingKey,
+  getChatLaunchEntry,
   noteChatLaunchSourceRead,
   retireChatLaunchBridges,
   useChatLaunchRowSources,
@@ -2166,7 +2167,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const groupIds = Array.from(new Set(args.groupIds.filter((id) => id.trim().length > 0)));
       if (groupIds.length === 0) return;
       const origin = workGroupWriteOrigin(appStore.getState());
-      const targets = workGroupTargets(origin, args.members, () => null);
+      const persistedMembers = args.members.filter((member) => {
+        const launch = getChatLaunchEntry(member.sessionId);
+        return !(launch && !launch.snapshot.sessionCreated);
+      });
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
+      const targets = workGroupTargets(origin, persistedMembers, () => null);
       const api = window.ade?.sessions?.dissolveWorkGroup;
       await workGroupWriter.write(origin, targets, ({ confirmed, landed }) => changeWorkGroupsOnMachines({
         origin,
@@ -2204,9 +2210,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const origin = workGroupWriteOrigin(appStore.getState());
       const { updated } = args;
       const patch = { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null };
+      const persistedMembers = args.members.filter((member) => {
+        const launch = getChatLaunchEntry(member.sessionId);
+        return !(launch && !launch.snapshot.sessionCreated);
+      });
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
       // Each chat keeps showing the id it has: an ungroup made before this lands
       // names the ids on screen.
-      const targets = workGroupTargets(origin, args.members, (current) => ({ id: current?.id ?? updated.id, ...patch }));
+      const targets = workGroupTargets(origin, persistedMembers, (current) => ({ id: current?.id ?? updated.id, ...patch }));
       const api = window.ade?.sessions?.updateWorkGroup;
       await workGroupWriter.write(origin, targets, async ({ confirmed, landed, signal }) => {
         await changeWorkGroupsOnMachines({

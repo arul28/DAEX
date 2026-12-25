@@ -3,6 +3,7 @@ import type { CloudAccountState, CloudAgentAlwaysAllowRule } from "../../../shar
 import { CLOUD_LANE_APPROVAL_METADATA_KEY, type CloudLaneApprovalCardMetadata } from "../../../shared/cloudLaneApprovalCard";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
 import type { PermissionLevel } from "../../../shared/permissionLadder";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
 import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { buildCloudAgentActionsBundle, type CloudAgentActionDeps, type CloudApproval, type CloudCallerIdentity } from "./cloudAgentActions";
 import { createCloudExternalApprovalBroker } from "./cloudExternalApprovalBroker";
@@ -32,6 +33,12 @@ describe("ADE Cloud agent actions: approvals", () => {
     alwaysAllow?: readonly CloudAgentAlwaysAllowRule[];
     /** Caller identity resolver (e.g. a scout with a canonical botId). */
     callerIdentity?: (chatSessionId: string) => CloudCallerIdentity | null;
+    /** Workstream Group planned for a cloud child launch. */
+    plannedWorkGroup?: { group: SessionWorkGroup; createdForParent: boolean } | null;
+    /** Override the phase returned by `host.start` (e.g. "failed"). */
+    startPhase?: "running" | "failed" | "cancelled";
+    /** Override `created` returned by `host.start` (e.g. race with an earlier start). */
+    startCreated?: boolean;
     spendUnreadable?: boolean;
     /** A lane launch this brain holds, already in this phase. */
     launchPhase?: "failed" | "running";
@@ -59,7 +66,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     const notices: string[] = [];
     /** Lane work checks: each may wake an asleep computer, which uses hours. */
     const checks: string[] = [];
-    const starts: Array<{ args: { cloud?: unknown } }> = [];
+    const starts: Array<{ args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } } }> = [];
+    const parentWorkGroupsSet: Array<{ chatSessionId: string; group: SessionWorkGroup }> = [];
+    const workGroupPlanCalls: Array<{ chatSessionId: string; originUrl: string | null }> = [];
     let rules: CloudAgentAlwaysAllowRule[] = [...(options.alwaysAllow ?? [])];
     const box = {
       instanceId: "inst_1",
@@ -113,10 +122,13 @@ describe("ADE Cloud agent actions: approvals", () => {
         status: async (launchId: string) => (options.launchPhase
           ? { launch: { launchId, kind: "chat", phase: options.launchPhase, cloud: { handedOff: false, sizeId: options.savedSize ?? "small", sizeChoice: options.savedChoice, ...(options.savedOs ? { os: options.savedOs } : {}) } }, madeByChat: "chat_1" }
           : null),
-        start: async (input: { args: { cloud?: unknown } }) => {
+        start: async (input: { args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } } }) => {
           starts.push(input);
           ran.push("lane_launch");
-          return { status: { launch: { phase: "running" } }, created: !options.launchPhase };
+          return {
+            status: { launch: { phase: options.startPhase ?? "running" } },
+            created: options.startCreated ?? !options.launchPhase,
+          };
         },
       }),
       // The computer's grower: an 8 GB disk growing to 16 GB.
@@ -158,6 +170,13 @@ describe("ADE Cloud agent actions: approvals", () => {
         permissionLevel: () => options.level ?? null,
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
         isAutomationRun: async () => options.automation ?? false,
+        planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
+          workGroupPlanCalls.push({ chatSessionId, originUrl: opts.originUrl });
+          return options.plannedWorkGroup ?? null;
+        },
+        setParentWorkGroup: async (chatSessionId: string, group: SessionWorkGroup) => {
+          parentWorkGroupsSet.push({ chatSessionId, group });
+        },
         notice: (_chatSessionId: string, message: string) => {
           notices.push(message);
         },
@@ -176,6 +195,8 @@ describe("ADE Cloud agent actions: approvals", () => {
       notices,
       starts,
       checks,
+      parentWorkGroupsSet,
+      workGroupPlanCalls,
       getRules: () => rules,
       externalApprovals,
       externalPushes,
@@ -289,6 +310,91 @@ describe("ADE Cloud agent actions: approvals", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("cloud lane launch Workstream Group propagation", () => {
+    const inheritedGroup: SessionWorkGroup = { id: "grp_cloud_perf", name: "Cloud & Repo Perf", icon: "layers" };
+    const mintedGroup: SessionWorkGroup = { id: "grp_auto_parent", name: "Parent Chat", icon: "layers" };
+    const explicitGroup: SessionWorkGroup = { id: "grp_explicit", name: "Explicit Group" };
+    const chatLaunchWith = (createExtra: Record<string, unknown> = {}, extraLaunch: Record<string, unknown> = {}) => ({
+      ...laneLaunchArgs,
+      launch: {
+        ...laneLaunchArgs.launch,
+        kind: "chat",
+        prompt: "Audit cloud",
+        ...extraLaunch,
+        chat: {
+          create: { provider: "claude", model: "claude-opus-5-6", ...createExtra },
+          message: { text: "Audit cloud" },
+        },
+      },
+    });
+
+    it("propagates the caller's Workstream Group on Linux and Mac launches and persists newly minted groups only after start succeeds", async () => {
+      // Existing group on parent: propagates to cloud launch without rewriting parent.
+      const existing = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await existing.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(existing.starts[0]!.args.chat?.create?.workGroup).toEqual(inheritedGroup);
+      expect(existing.parentWorkGroupsSet).toEqual([]);
+      expect(existing.workGroupPlanCalls).toEqual([{ chatSessionId: "chat_1", originUrl: "https://github.com/acme/widgets.git" }]);
+
+      // Auto-minted group on Mac launch: propagates and persists on parent once created.
+      const macAuto = setup({ level: "full-auto", answer: "yes", macOffered: true, plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await macAuto.actions.lane_launch!({ ...chatLaunchWith({}, { cloud: { os: "mac" } }), approval: agent } as never);
+      expect(macAuto.starts[0]!.args.chat?.create?.workGroup).toEqual(mintedGroup);
+      expect(macAuto.parentWorkGroupsSet).toEqual([{ chatSessionId: "chat_1", group: mintedGroup }]);
+
+      // Declined approval or failed/raced start never mutates the parent chat.
+      const declined = setup({ level: "full-auto", answer: "no", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await expect(declined.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(declined.workGroupPlanCalls).toEqual([]);
+      expect(declined.parentWorkGroupsSet).toEqual([]);
+
+      const failedStart = setup({ level: "full-auto", answer: "yes", startPhase: "failed", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await failedStart.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(failedStart.parentWorkGroupsSet).toEqual([]);
+
+      const racedStart = setup({ level: "full-auto", answer: "yes", startCreated: false, plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await racedStart.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(racedStart.parentWorkGroupsSet).toEqual([]);
+    });
+
+    it("honors --no-parent, explicit workGroup overrides, explicit ungrouping, retries, automations, and lane-only launches", async () => {
+      // --no-parent strips the control flag and skips Workstream Group inheritance.
+      const noParent = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await noParent.actions.lane_launch!({ ...chatLaunchWith({ noParent: true }), approval: agent } as never);
+      expect(noParent.starts[0]!.args.chat?.create?.workGroup).toBeUndefined();
+      expect(noParent.starts[0]!.args.chat?.create?.noParent).toBeUndefined();
+      expect(noParent.workGroupPlanCalls).toEqual([]);
+
+      // Explicit workGroup wins and does not call planWorkGroup.
+      const explicit = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: true } });
+      await explicit.actions.lane_launch!({ ...chatLaunchWith({ workGroup: { id: " grp_explicit ", name: " Explicit Group " } }), approval: agent } as never);
+      expect(explicit.starts[0]!.args.chat?.create?.workGroup).toEqual(explicitGroup);
+      expect(explicit.workGroupPlanCalls).toEqual([]);
+      expect(explicit.parentWorkGroupsSet).toEqual([]);
+
+      // Explicit workGroup: null opts out of inheritance.
+      const ungrouped = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await ungrouped.actions.lane_launch!({ ...chatLaunchWith({ workGroup: null }), approval: agent } as never);
+      expect(ungrouped.starts[0]!.args.chat?.create?.workGroup).toBeUndefined();
+      expect(ungrouped.workGroupPlanCalls).toEqual([]);
+
+      // Retries of existing failed launches and automation runs do not re-plan or mutate parent.
+      const retry = setup({ level: "full-auto", answer: "yes", launchPhase: "failed", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await retry.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(retry.workGroupPlanCalls).toEqual([]);
+      expect(retry.parentWorkGroupsSet).toEqual([]);
+
+      const autoRun = setup({ level: "full-auto", automation: true, plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await autoRun.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(autoRun.starts[0]!.args.chat?.create?.workGroup).toBeUndefined();
+      expect(autoRun.workGroupPlanCalls).toEqual([]);
+
+      const laneOnly = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await laneOnly.actions.lane_launch!({ ...laneLaunchArgs, launch: { ...laneLaunchArgs.launch, kind: "lane" }, approval: agent } as never);
+      expect(laneOnly.workGroupPlanCalls).toEqual([]);
+    });
   });
 
   describe("always-allow options on cloud lane approval cards", () => {

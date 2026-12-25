@@ -122,6 +122,7 @@ export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): Termina
     resumeMetadata: null,
     chatSessionId: null,
     ...(snapshot.modelId ? { modelId: snapshot.modelId as TerminalSessionSummary["modelId"] } : {}),
+    ...(snapshot.workGroup ? { workGroup: snapshot.workGroup } : {}),
   };
 }
 

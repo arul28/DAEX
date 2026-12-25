@@ -26,6 +26,8 @@ import {
   useChatLaunchStatusLine,
 } from "./chatLaunchStore";
 import { createChatLaunchEventCoalescer } from "./useChatLaunchSync";
+import { foundLaunchSnapshot } from "../../shared/cloudChatLaunchFound";
+import { adoptBrainLaunchSnapshot } from "../../shared/cloudLaunchCard";
 import {
   buildChatLaunchThreadEvents,
   mergeChatLaunchRows,
@@ -201,6 +203,48 @@ describe("chat launch stand-ins", () => {
     const startedAtMs = Date.parse("2026-09-22T10:00:00.000Z");
     const bridging = [{ snapshot: started, binding: BINDING_A, bindingKey: BINDING_A.key, pendingEndedAtMs: startedAtMs }];
     expect(selectRosterChatLaunches(bridging, BINDING_A.key, new Set())).toHaveLength(1);
+  });
+
+  it("carries workGroup from a cloud launch record through stand-in rows and older-brain handoff", () => {
+    const group = { id: "grp_cloud_perf", name: "Cloud & Repo Perf", icon: "layers" as const };
+    const found = foundLaunchSnapshot({
+      launchId: "launch-wg",
+      kind: "chat",
+      state: "making",
+      sizeId: "medium",
+      laneId: "lane-wg",
+      laneName: "b1-cloud-resize-moves",
+      projectOrigin: "github.com/acme/widgets",
+      createdAt: Date.parse("2026-09-22T10:00:00.000Z"),
+      stages: [],
+      request: {
+        launchId: "launch-wg",
+        kind: "chat",
+        sizeId: "medium",
+        project: { origin: "github.com/acme/widgets" },
+        lane: { id: "lane-wg", name: "b1-cloud-resize-moves" },
+        chat: { provider: "claude", modelId: "anthropic/claude-opus-5-6", permissions: "full-auto", prompt: "Ship B1" },
+        madeBy: { kind: "agent", agent: "chat", chatSessionId: "parent-chat" },
+        launch: {
+          kind: "chat",
+          mode: "background",
+          launchId: "launch-wg",
+          chat: {
+            create: { provider: "claude", model: "anthropic/claude-opus-5-6", workGroup: group },
+            message: { text: "" },
+          },
+        },
+      },
+    } as never);
+    expect(found?.workGroup).toEqual(group);
+
+    // Older remote brain snapshot omits `workGroup`: handoff preserves the local launch's group.
+    const olderBrain = { ...optimistic("launch-wg", { sequence: 2 }), workGroup: undefined };
+    const adopted = adoptBrainLaunchSnapshot(found!, olderBrain, { sequenceBase: found!.sequence, stillHere: [] });
+    expect(adopted.workGroup).toEqual(group);
+
+    const [row] = mergeChatLaunchRows([], [{ snapshot: adopted }]);
+    expect(row?.workGroup).toEqual(group);
   });
 
   it("keeps a started chat outside the Work page until its host confirms it is gone", async () => {

@@ -1361,6 +1361,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.laneName,
     s.title,
     s.modelId ?? "",
+    s.workGroup ? `${s.workGroup.id}\u0002${s.workGroup.name}\u0002${s.workGroup.icon ?? ""}\u0002${s.workGroup.color ?? ""}` : "",
     s.startedAt,
     // What decides whether the roster lists a stand-in row (`shouldListChatLaunchRow`,
     // `chatLaunchAwaitsHostRow`).

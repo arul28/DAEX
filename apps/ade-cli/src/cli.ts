@@ -39179,6 +39179,7 @@ async function runServe(
       const { deviceWorkFor } = await import("../../desktop/src/main/services/adeActions/registry");
       return {
         chat,
+        sessions: located.runtime.sessionService ?? null,
         devicePicks: () => deviceWorkFor(located.runtime).picks,
         projectRoot: located.runtime.projectRoot ?? null,
         projectScoutId: located.runtime.projectScoutId ?? null,
