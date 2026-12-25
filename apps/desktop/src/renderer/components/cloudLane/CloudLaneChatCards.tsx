@@ -238,12 +238,16 @@ function useTierRequestAnswer(input: {
     rememberDismissed(request.requestId);
     setError(null);
   };
-  /** The change started: the card says so for every surface; the agent hears when it ends from what runs it. */
-  const started = (job: CloudLaneJobSnapshot) => {
-    if (!cloudTierRequestAnswersAvailable()) return;
-    void send(job.timing).catch((startError: unknown) => {
+  /** The change started: the card says so for every surface; the agent hears when it ends from what runs it. False when it could not. */
+  const started = async (job: CloudLaneJobSnapshot): Promise<boolean> => {
+    if (!cloudTierRequestAnswersAvailable()) return false;
+    try {
+      await send(job.timing);
+      return true;
+    } catch (startError) {
       console.warn("[cloud] marking the size request answered failed", ipcErrorMessage(startError));
-    });
+      return false;
+    }
   };
   /** What the change card needs so the chat hears how the change ended. */
   const changeRequest = request ? { requestId: request.requestId, chatSessionId: request.chatSessionId, chatPin: binding } : null;
@@ -339,7 +343,7 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
         request={answer.changeRequest}
         onStarted={(next) => {
           setStarted(next);
-          answer.started(next);
+          void answer.started(next);
         }}
         notNowLabel="Keep the size"
         notNowBusy={answer.busy}
@@ -457,7 +461,10 @@ function PinnedTierRequest({
             request={answer.changeRequest}
             onStarted={(job) => {
               setStarted(true);
-              answer.started(job);
+              // Not marked: this window's jobs close the card. If they don't have it, it takes an answer again.
+              void answer.started(job).then((marked) => {
+                if (!marked) setStarted(false);
+              });
             }}
             onStartingChange={setStarting}
             notNowLabel="Keep the size"

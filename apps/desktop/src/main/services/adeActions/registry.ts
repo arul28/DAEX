@@ -6312,8 +6312,9 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
     chatResumedSince: async (chatSessionId: string, requestId: string, askedAt: string | null) => {
       const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
       // This computer runs since before the agent asked, so it did not restart for the change: that was one of another
-      // computer, and a message they wrote here meanwhile tells the agent nothing about its end.
-      if (askedAt && Date.parse(askedAt) >= hostBootMs) return false;
+      // computer, and a message they wrote here meanwhile tells the agent nothing about its end. Nor is it known for a
+      // card with no time: hearing it twice is better than never.
+      if (!(Date.parse(askedAt ?? "") < hostBootMs)) return false;
       const holder = await chatHolding(chatSessionId);
       if (!holder || typeof holder.chat.getChatEventHistory !== "function") return false;
       // Host-local clock & transcript sequence only (zero cross-machine clock skew):
