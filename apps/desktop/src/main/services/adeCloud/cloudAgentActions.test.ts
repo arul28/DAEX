@@ -1319,9 +1319,13 @@ describe("ADE Cloud agent actions: approvals", () => {
         notice: () => undefined,
         readCards: async () => [...transcript.values()],
         postCard,
-        tellAgent: async (_chatId, message) => { told.push(message); },
+        tellAgent: async (_chatId, message) => {
+          if (chatUnreachable) throw new Error("The chat can't be reached.");
+          told.push(message);
+        },
       },
     });
+    let chatUnreachable = false;
     const open = () => [...transcript.values()].filter(({ card }) => !cloudTierRequestAnswerOfCard(card)).map(({ card }) => card.cardId);
     const ask = (size: string, reason = "Ran out of memory") => actions.tier_request({ size, reason, approval: agent });
 
@@ -1358,7 +1362,19 @@ describe("ADE Cloud agent actions: approvals", () => {
     await expect(ask("xlarge")).resolves.toMatchObject({ requested: false, requestId: bigger.requestId, message: told[0] });
     expect(open()).toEqual([]);
     for (const read of transcript.values()) read.personWroteSince = true;
-    await expect(ask("xlarge")).resolves.toMatchObject({ requested: true });
-    expect(open()).toHaveLength(1);
+    const last = await ask("xlarge");
+    expect(last.requested).toBe(true);
+    expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
+
+    // A no the agent never heard asks again. After a yes, a no from a screen that still shows the card changes nothing.
+    const answerLast = (answer: string) => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: last.requestId, answer });
+    chatUnreachable = true;
+    await expect(answerLast("dismiss")).rejects.toThrow(/reached/);
+    expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
+    chatUnreachable = false;
+    await answerLast("now");
+    await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: false });
+    expect(cloudTierRequestAnswerOfCard(transcript.get(cloudTierRequestCardId(last.requestId))!.card)).toMatchObject({ answer: "now" });
+    expect(told).toHaveLength(1);
   });
 });

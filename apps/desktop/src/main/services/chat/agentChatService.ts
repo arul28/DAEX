@@ -114393,10 +114393,15 @@ ${schedule.prompt}`
         if (!row || !isChatToolType(row.toolType)) return [];
       }
       const byId = new Map<string, AdeCardRead>();
+      // A steer writes one row per state: only its first is the person writing.
+      const steersSeen = new Set<string>();
       try {
         for (const { event } of readTranscriptEnvelopes(ensureManagedSession(sessionId), { includeBuffered: true })) {
-          if (event.type === "user_message" && isPersonAuthoredUserMessage(event.metadata)) {
-            for (const read of byId.values()) read.personWroteSince = true;
+          if (event.type === "user_message" && isPersonTypedMessage(event.metadata) && !event.metadata?.boardMove) {
+            if (!event.steerId || !steersSeen.has(event.steerId)) {
+              for (const read of byId.values()) read.personWroteSince = true;
+            }
+            if (event.steerId) steersSeen.add(event.steerId);
           }
           if (event.type !== "ade_card" || event.variant !== args.variant) continue;
           const { type: _type, ...card } = event;

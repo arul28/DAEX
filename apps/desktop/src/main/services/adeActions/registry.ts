@@ -176,6 +176,8 @@ import type {
 import type { AutomationRule } from "../../../shared/types/config";
 import { collectAcpProviderDiagnostics, requireAcpProvider } from "../ai/acpProviderDiagnostics";
 import { stripHostOnlyChatMetadata } from "../../../shared/chatAutoResume";
+import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
+import { isDroppedSteerDeliveryState } from "../../../shared/chatTranscript";
 import { areAutomationsEnabledForPackagedState } from "../../../shared/automationAvailability";
 import type { LinearIngressStatus } from "../automations/linearIngressService";
 import type { AutomationWebhookTriggerConfig } from "../../../shared/types/config";
@@ -6385,8 +6387,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
         const ts = Date.parse(entry.timestamp);
         if (!Number.isFinite(ts) || ts < anchorMs) return false;
         if (entry.event.type === "user_message") {
-          const meta = (entry.event as { metadata?: { hostContinuation?: unknown } }).metadata;
-          return !meta?.hostContinuation;
+          return isPersonAuthoredUserMessage(entry.event.metadata) && !isDroppedSteerDeliveryState(entry.event.deliveryState);
         }
         // If even after bounded paging the card scrolled off and a turn completed
         // after this container booted without a hostContinuation marker, treat as resumed.

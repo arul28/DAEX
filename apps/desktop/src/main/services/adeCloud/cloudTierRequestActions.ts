@@ -214,6 +214,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           const answeredBefore = cloudTierRequestAnswerOfCard(card);
           // The yes that arrives after its change already ended changes nothing.
           if (!outcome && answer !== "dismiss" && answeredBefore?.outcome) return null;
+          // Nor does a "keep the size" from a screen that still shows the card after a yes: that change is on its way.
+          if (answer === "dismiss" && answeredBefore && answeredBefore.answer !== "dismiss") return null;
           const told = cloudTierRequestToldKey(answer, outcome);
           const toldBefore = cloudTierRequestToldOfCard(card);
           if (toldBefore === told) return null;
@@ -241,7 +243,9 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           // Shown at once, and marked told before the send: a report of the same end meanwhile is a no-op.
           await mark(deliver ? told : toldBefore);
           await closeOthers();
-          return deliver ? { deliver, message, unmark: () => oneAtATime(chatSessionId, () => mark(toldBefore)) } : null;
+          // Not told: a first "keep the size" asks again, so the person can retry it; a yes stays, untold.
+          const unmark = () => oneAtATime(chatSessionId, () => (answer === "dismiss" && !answeredBefore ? postCard(chatSessionId, card) : mark(toldBefore)));
+          return deliver ? { deliver, message, unmark } : null;
         });
         if (!telling) return { answered: true, toldAgent: false };
         const { deliver, message, unmark } = telling;
