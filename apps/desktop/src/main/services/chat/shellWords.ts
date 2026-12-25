@@ -32,8 +32,8 @@ export const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location
  * text that such a name starts with, for a look at the disk.
  */
 export type Word = { text: string; unsafe: boolean; globStart?: string };
-/** One command; `piped` when a `|` feeds it, `called` when PowerShell's `&` runs it. */
-export type Segment = Word[] & { piped?: boolean; called?: boolean };
+/** One command; `piped` when a `|` feeds it, `joined` when the one before it decides whether it runs, `called` when PowerShell's `&` runs it. */
+export type Segment = Word[] & { piped?: boolean; joined?: "&&" | "||"; called?: boolean };
 /** Longer than any read a person or an agent writes, and short enough for every pattern in this file and in `readOnlyShellCommand.ts`. */
 const MAX_COMMAND_LENGTH = 8_000;
 
@@ -69,6 +69,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   const segments: Segment[] = [];
   let words: Segment = [];
   let piped = false;
+  let joined: Segment["joined"];
   let word = "";
   let wordStarted = false;
   let wordUnsafe = false;
@@ -90,6 +91,8 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       if (dialect === "powershell" && POWERSHELL_RESPLIT_WORD.test(word)) return false;
       // After a `--`, PowerShell cuts `-M:x` too.
       if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
+      // `cd '~/x'` looks for a folder named `~`.
+      if (dialect === "bash" && wordQuoted && word.startsWith("~") && FOLDER_PROGRAMS.has(words[0]?.text ?? "")) return false;
       words.push({ text: word, unsafe: wordUnsafe, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
     }
     word = "";
@@ -111,7 +114,9 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
     // After a comma, PowerShell reads the next line as more of the same command.
     if (dialect === "powershell" && words[words.length - 1]!.text.endsWith(",")) return false;
     if (piped) words.piped = true;
+    if (joined) words.joined = joined;
     piped = false;
+    joined = undefined;
     segments.push(words);
     words = [];
     return true;
@@ -184,13 +189,15 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       const or = command[i + 1] === "|";
       if (or) i += 1;
       if (!endSegment()) return null;
-      piped = !or;
+      if (or) joined = "||";
+      else piped = true;
       continue;
     }
     if (char === "&") {
       if (command[i + 1] === "&") {
         i += 1;
         if (!endSegment()) return null;
+        joined = "&&";
         continue;
       }
       // PowerShell's call operator, `& "$env:DAEX_CLI_PATH" linear issue`.

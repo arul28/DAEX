@@ -112,12 +112,18 @@ describe("ade skill (bundled agent skills)", () => {
     try {
       fs.symlinkSync(path.join(root, "outside.md"), path.join(skillDir, "references", "leak.md"));
       expect(refusal("references/leak.md")).toContain("is not a Markdown file inside the guide skill");
-      // Nor can `SKILL.md` itself be a link to a secret.
-      const planted = path.join(path.dirname(skillDir), "planted");
-      fs.mkdirSync(planted);
-      fs.writeFileSync(path.join(root, "secret.json"), "TOKEN");
-      fs.symlinkSync(path.join(root, "secret.json"), path.join(planted, "SKILL.md"));
-      expect(readAgentSkill("planted", { cwd: root, includeUser: false, env: process.env })).toBeNull();
+      // Nor can `SKILL.md` itself be a link to a secret, or to a note in DAEX's data. That data has a folder for skills.
+      const targets = { json: "secret.json", note: ".ade/cto/note.md", shared: ".ade/skills/shared/SKILL.md" };
+      for (const [name, target] of Object.entries(targets)) {
+        const file = path.join(root, "project", target);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, "TOKEN");
+        fs.mkdirSync(path.join(path.dirname(skillDir), `linked-${name}`));
+        fs.symlinkSync(file, path.join(path.dirname(skillDir), `linked-${name}`, "SKILL.md"));
+      }
+      // The catalog of `project` is in the memo from before the links.
+      const found = listAgentSkills({ cwd: skillDir, includeUser: false, env: process.env }).map((entry) => entry.name);
+      expect(found.filter((name) => name.startsWith("linked-"))).toEqual(["linked-shared"]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

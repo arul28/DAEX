@@ -733,13 +733,20 @@ that leads into the data folder (also as `~/x`, or straight after an option's le
 although it is an ordinary folder of the project (its `config` can name a program that
 `git status` runs). For git it looks from each `-C` folder and from the top of the
 checkout, where `git blame` opens the files that its options name. An unquoted `^` or `#`
-(`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`),
-and so is a `cd` to a folder that does not exist, because `CDPATH` can name another one.
+(`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`).
+A `cd` in a POSIX shell must name a real folder from where the shell then is, because
+`CDPATH` can name another one. After `ls && cd a; cd b` the shell can be in two folders, and
+`b` must be in both.
 `rg` opens `.ignore`, `.rgignore` and `.gitignore` on its own and prints each line that is
 no pattern, so `rg` is refused when such a file is a link into the data folder: in or above
 the searched folder, or tracked by git in the checkout (`linkedIgnoreFiles` asks git).
+`git blame` does the same with the files of the setting `blame.ignoreRevsFile`
+(`skippedRevisionFiles`). DAEX starts git from its own folder for these questions, because
+Windows looks for `git.exe` in the folder of the call first, and the project can hold one.
 The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
-a link themselves, because they do not start in the shell's folder.
+a link themselves, because they do not start in the shell's folder. For a link, the
+file and diff services refuse all of DAEX's own state (`linkLeadsToAdeState`), also the logs
+that a direct path can open.
 It looks at 2,000 places at most and refuses a command with more. On Windows a path to
 another computer (`\\host\share`), another name of a file (`x::$DATA`) and a start folder
 whose name ends in a dot or a space are refused.

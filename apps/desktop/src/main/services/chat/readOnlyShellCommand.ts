@@ -690,7 +690,7 @@ function placesIn(words: string[]): string[] {
  * command shows that `cat ../../secrets/x` is a path into that data. Or a link
  * of the project leads to that data (`docs -> ../../secrets`) or a process's.
  */
-function reachesPastItsText(start: string, root: string, segments: Segment[], disk: ShellFolders): boolean {
+function reachesPastItsText(start: string, root: string, segments: Segment[], dialect: ReadOnlyShellDialect, disk: ShellFolders): boolean {
   const [realRoot = root] = disk.realPlaces(root, "");
   const leadsIntoData = (folder: string, place: string): boolean =>
     disk.realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
@@ -700,22 +700,36 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
   const outsideData = !namesData(start);
   if (refused(start)) return true;
   let folders = [start];
-  for (const words of segments) {
+  // Where the shell is when no `cd` fails, and where it is when a list of `&&` and `||` stopped early.
+  let current = [start];
+  let stopped: string[] = [];
+  for (const [index, words] of segments.entries()) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
     const places = placesIn(args);
+    if (words.joined) stopped = [...stopped, ...current];
+    if (words.joined !== "&&" && !words.piped) current = [...new Set([...current, ...stopped])];
+    if (!words.joined && !words.piped) stopped = [];
     // Only a shell knows `~+`, `~-` and `~name`.
     if (places.some((place) => /^~[^\\/]/.test(place))) return true;
     // zsh can put a matching name in the place of `HEAD^` or `a#b`.
     if (words.some(({ globStart }) => globStart !== undefined && folders.some((folder) => disk.hasName(folder, globStart)))) return true;
     const movesShell = FOLDER_PROGRAMS.has(program);
-    // The shell can find a folder that is not here in another place (`CDPATH`, zsh's `CDABLE_VARS`).
-    if (movesShell && args[0] !== undefined && folders.every((folder) => disk.realPlaces(folder, args[0]!).length === 0)) return true;
+    // A POSIX shell looks for a folder that is not here in other places (`CDPATH`, zsh's `CDABLE_VARS`).
+    if (movesShell && dialect === "bash") {
+      if (args[0] !== undefined && !current.every((folder) => disk.isFolder(folder, args[0]!))) return true;
+      // Bash runs each part of a pipe in a shell of its own, and macOS has a program `CD` that moves no shell.
+      const surelyMoves = args[0] !== undefined && words[0]!.text === "cd" && !words.piped && !segments[index + 1]?.piped;
+      const next = surelyMoves ? disk.from(current, args[0]!) : disk.afterCd(current, args[0]);
+      if (!next) return true;
+      current = next.filter((folder) => disk.isFolder(folder, "."));
+    }
     const entered = movesShell ? disk.afterCd(folders, args[0]) : program === "git" ? foldersOfGit(folders, args, disk) : folders;
     if (!entered || entered.some(refused)) return true;
     // Git reads the files that its options name from the folder of its last `-C`, and `git blame` from the top of the checkout.
     const tops = program === "git" ? entered.flatMap((folder) => disk.repository(folder).top ?? []) : [];
     if ([...new Set([...folders, ...entered, ...tops])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    if (gitSubcommand(args).rest[0] === "blame" && tops.some((top) => disk.skippedRevisionFiles(top)?.some((file) => leadsIntoData(file, "")) ?? true)) return true;
     if (program === "rg") {
       const searched = new Set(folders.flatMap((folder) => ["", ...places].flatMap((place) => disk.realPlaces(folder, place))));
       if ([...searched].some((folder) => disk.linkedIgnoreFiles(folder)?.some((file) => leadsIntoData(file, "")) ?? true)) return true;
@@ -872,7 +886,7 @@ function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellD
   if (!segments.every((words) => segmentIsReadOnly(words, dialect, options))) return false;
   const disk = new ShellFolders();
   try {
-    return !reachesPastItsText(cwd, root, segments, disk) && !gitDiffWalksFolders(segments, options, disk);
+    return !reachesPastItsText(cwd, root, segments, dialect, disk) && !gitDiffWalksFolders(segments, options, disk);
   } catch (error) {
     if (error instanceof TooManyPlacesError) return false;
     throw error;

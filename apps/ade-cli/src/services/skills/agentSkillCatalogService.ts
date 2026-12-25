@@ -10,6 +10,7 @@ import {
   resolveLayerRuntime,
   type VerifiedLayerReader,
 } from "../../../../desktop/src/main/services/shared/layers";
+import { ADE_DIR_NAME_PATTERN } from "../../../../desktop/src/shared/adeDirNames";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
 
 import {
@@ -125,6 +126,21 @@ function isInside(root: string, target: string): boolean {
   const normTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
   const relative = path.relative(normRoot, normTarget);
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** DAEX's data folder, except its skills and the checkouts of lanes. */
+const ADE_DATA = new RegExp(String.raw`(^|[\\/])${ADE_DIR_NAME_PATTERN}(-[a-z]+)?[\\/](?!(layers[\\/])?skills[\\/]|worktrees[\\/][^\\/]+[\\/])`, "i");
+
+/**
+ * Whether a repo can use this `SKILL.md` to show a file that is no skill: a
+ * link of the repo leads to a file that is no Markdown, or into DAEX's data. A
+ * file below the folder that holds the skills is judged by its path from there.
+ */
+function isPlantedLink(skillPath: string, skillsRoot: string): boolean {
+  const real = realpathOrNull(skillPath);
+  if (!real) return false;
+  const checkout = realpathOrNull(path.dirname(path.dirname(skillsRoot)));
+  return !/\.md$/i.test(real) || ADE_DATA.test(checkout && isInside(checkout, real) ? path.relative(checkout, real) : real);
 }
 
 function isPackagedSkillsCatalogRuntime(): boolean {
@@ -303,8 +319,7 @@ function buildCatalog(
       if (!skillDirectoryExists(candidate.root, dirent)) continue;
       if (isPersonal(path.join(candidate.root, dirent.name))) continue;
       const skillPath = path.join(candidate.root, dirent.name, "SKILL.md");
-      // A link that a repo plants to a file that is no Markdown (a secret) is not a skill.
-      if (!/\.md$/i.test(realpathOrNull(skillPath) ?? skillPath)) continue;
+      if (candidate.source === "project" && isPlantedLink(skillPath, candidate.root)) continue;
       let content: string;
       try {
         content = fs.readFileSync(skillPath, "utf8");

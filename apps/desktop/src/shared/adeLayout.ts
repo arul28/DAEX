@@ -255,3 +255,13 @@ export function isVolatileAdeRuntimePath(relPath: string, scope: VolatileAdePath
   if (scope === "watcher") return inner === "ade.db" || inner === "ade.sock" || inner.startsWith("ade.db-");
   return (VOLATILE_ADE_FILES as readonly string[]).includes(inner);
 }
+
+/**
+ * Whether a link of the project leads from one project-relative path to DAEX's
+ * own state (`docs/x` to `.daex/logs/x`). The two names of the data folder are
+ * one place, and so are two letter cases of a name.
+ */
+export function linkLeadsToAdeState(named: string, real: string): boolean {
+  const place = (relPath: string): string => withCurrentAdeDirName(relPath.replace(/\\/g, "/")).toLowerCase();
+  return place(named) !== place(real) && isVolatileAdeRuntimePath(place(real), "live");
+}

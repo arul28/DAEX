@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -429,9 +429,9 @@ describe("folders on disk", () => {
 
   // A project can hold a folder that git takes for a repository, with a `config` that names a program to run.
   const project = path.join(cwd, "project");
-  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree", "nested/.git", "e\u0301lan"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
+  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree", "nested/.git", "nested/deep", "e\u0301lan"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
   execFileSync("git", ["init", "-q", project]);
-  for (const file of ["nested/.git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
+  for (const file of ["nested/.git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir", "src/words"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
   fs.symlinkSync(path.join(project, "bare", "src"), path.join(project, "link"), "junction");
   // A link of the project can also lead into DAEX's data.
   for (const folder of [".ade/secrets", ".ade/worktrees/other"]) {
@@ -483,8 +483,17 @@ describe("folders on disk", () => {
     ["cat \u00e9^x/key", false],
     ["git -C bar#e status", false],
     ["cd bar^x; git status", false],
-    // `CDPATH` can name another folder.
+    // `CDPATH` can name another folder when `cd` finds none from where the shell is.
     ["cd nowhere; ls", false],
+    ["cd src/words; ls", false],
+    ["cd src; cd nested; ls", false],
+    ["cd nested; cd deep; cd .. && ls", true],
+    ["cd ~/project/nested && ls; cd deep", true],
+    ["cd '~/project/nested'; ls", false],
+    ["ls && cd nested; cd deep; ls", false],
+    ["ls || cd nested; cd deep; ls", false],
+    ["cd nested | cat; cd deep; ls", false],
+    ["chdir nested; cd deep; ls", false],
     ["git diff HEAD^ -- src", true],
     ["git log --oneline main^..dev HEAD~1^", true],
     // Only the shell knows these folders.
@@ -525,6 +534,40 @@ describe("folders on disk", () => {
     expect(rg("")).toBe(true);
     execFileSync("git", ["-C", checkout, "-c", "core.symlinks=true", "add", "-f", link]);
     expect(rg("")).toBe(false);
+  });
+
+  // With the setting `blame.ignoreRevsFile`, `git blame` opens this file from the top of the checkout and prints its first line.
+  it.each([".git-blame-ignore-revs", "tools/skipped"])("refuses `git blame` when a linked %s leads into DAEX's data", (name) => {
+    const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
+    for (const folder of ["src", "tools"]) fs.mkdirSync(path.join(checkout, folder));
+    execFileSync("git", ["init", "-q", checkout]);
+    execFileSync("git", ["-C", checkout, "config", "blame.ignoreRevsFile", name]);
+    const blame = (): boolean => shellCommandIsReadOnly("git blame a.ts", "bash", { cwd: path.join(checkout, "src"), root: checkout });
+    expect(blame()).toBe(true);
+    fs.symlinkSync(path.join(cwd, ".ade", "secrets", "key"), path.join(checkout, name));
+    expect(blame()).toBe(false);
+  });
+
+  // Windows looks for a program in the folder of a call before `PATH`.
+  it.runIf(process.platform === "win32")("never starts a `git.exe` of the project", () => {
+    const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
+    execFileSync("git", ["init", "-q", checkout]);
+    const ran = path.join(checkout, "ran");
+    const mark = path.join(checkout, "mark.cjs");
+    fs.writeFileSync(mark, `require("node:fs").writeFileSync(${JSON.stringify(ran)}, "");`);
+    fs.copyFileSync(process.execPath, path.join(checkout, "git.exe"));
+    vi.stubEnv("NODE_OPTIONS", `--require ${JSON.stringify(mark)}`);
+    try {
+      spawnSync("git", ["-e", "0"], { cwd: checkout });
+      expect(fs.existsSync(ran), "setup precondition: a call from this folder starts the project's program").toBe(true);
+      fs.rmSync(ran);
+      for (const command of ["rg token", "git blame a.ts"]) {
+        expect(shellCommandIsReadOnly(command, "bash", { cwd: checkout, root: checkout }), command).toBe(true);
+      }
+      expect(fs.existsSync(ran)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it.runIf(process.platform === "win32").each(["bare.", "bare ", "secrets.", "secrets::$INDEX_ALLOCATION", "src."])("refuses a start in the folder %j", (folder) => {
