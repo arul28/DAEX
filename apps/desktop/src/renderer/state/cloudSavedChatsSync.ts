@@ -447,20 +447,32 @@ async function paginateSavedChats(
  */
 export function hydrateSavedChatRowInUnion(
   row: CloudSavedChatRow,
-  options?: { accountGeneration?: number; computerGone?: boolean },
+  options?: { accountGeneration?: number; startDeleteTick?: number; computerGone?: boolean },
 ): TerminalSessionSummary | null {
   if (options?.accountGeneration !== undefined && options.accountGeneration !== hydratedAccountGeneration) {
     return null;
   }
-  const machineKey = row.machineKey?.trim();
-  if (!machineKey) return null;
+  if (isNativeSubagentCopy(row)) return null;
+  if (options?.startDeleteTick !== undefined && deletedAfter(options.startDeleteTick, row.laneId, row.chatId)) {
+    return null;
+  }
+  const routed = routeSavedChatsToLaneComputers([row])[0];
+  const machineKey = routed?.machineKey?.trim();
+  if (!routed || !machineKey) return null;
   const store = rootAppStoreApi.getState();
   const machineId = `${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`;
   const previous = store.crossMachineLanesByMachineId[machineId] ?? null;
   const machineName = previous?.machineName ?? ADE_CLOUD_NAME;
-  const routed: RoutedSavedChatRow = { ...row };
   const binding = previous?.binding ?? savedBinding(machineId, routed, machineName);
-  const computerGone = options?.computerGone === true || previous?.computerGone === true || goneMachineKeys.has(machineKey);
+  const cloud = watchedCloudMachines();
+  const cloudBoxes = cloud?.state === "ok" && !cloud.computersUnread ? cloud.machines : null;
+  const box = cloudBoxes ? cloudBoxForMachine(cloudBoxes, { machineKey, hostname: routed.instanceId }) : null;
+  const told = !routed.savedOnMachineKey ? (routed.computer ?? null) : null;
+  const computerGone = (!routed.savedOnMachineKey && options?.computerGone === true)
+    || previous?.computerGone === true
+    || goneMachineKeys.has(machineKey.toLowerCase())
+    || (told?.state === "deleted" && !box)
+    || (told?.state !== "exists" && cloudBoxes != null && !box);
   const session = savedChatSession(routed, computerGone, true);
   const lane = savedChatLane(routed);
   const existingLanes = previous?.lanes ?? [];
@@ -474,12 +486,12 @@ export function hydrateSavedChatRowInUnion(
   const location: SavedChatLocation = {
     machineKey,
     readMachineKey: routed.savedOnMachineKey ?? machineKey,
-    chatId: row.chatId,
+    chatId: routed.chatId,
     machineId,
     computerGone,
     row,
   };
-  const hydratedKey = `${machineId}\u0000${row.chatId}`;
+  const hydratedKey = `${machineId}\u0000${routed.chatId}`;
   hydratedSavedChatRows.delete(hydratedKey);
   hydratedSavedChatRows.set(hydratedKey, {
     pinKey: binding.key,

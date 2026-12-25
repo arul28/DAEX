@@ -38,11 +38,12 @@ const SAVED_CHAT_LOOKUP_MAX_PAGES = 200;
 
 async function findSavedChatById(
   listSaved: (args: CloudSavedChatsListArgs) => Promise<CloudSavedChatList | null>,
-  query: { chatId: string; machineKey?: string | null; projectKey?: string | null },
+  query: { chatId: string; machineKey?: string | null; projectKey?: string | null; signal?: AbortSignal },
 ): Promise<CloudSavedChatRow | null> {
   let cursor: string | null = null;
   const seenCursors = new Set<string>();
   for (let page = 0; page < SAVED_CHAT_LOOKUP_MAX_PAGES; page += 1) {
+    if (query.signal?.aborted) return null;
     const args: CloudSavedChatsListArgs = {
       ...(query.machineKey ? { machineKey: query.machineKey } : {}),
       ...(query.projectKey ? { projectKey: query.projectKey } : {}),
@@ -50,7 +51,7 @@ async function findSavedChatById(
       ...(cursor ? { cursor } : {}),
     };
     const listed = await listSaved(args);
-    if (!listed) return null;
+    if (query.signal?.aborted || !listed) return null;
     // A provider's own subagent is no chat of its own: every list skips it, and so does a link to it.
     const match = listed.chats?.find((entry) => entry.chatId === query.chatId && !isNativeSubagentCopy(entry)) ?? null;
     if (match) return match;
@@ -66,7 +67,7 @@ async function findSavedChatById(
  * live lookup on a connected machine still does not find an archived/resting chat.
  */
 export async function lookupSavedCopyForSession(
-  query: { sessionId: string; accountMachineKey?: string | null; repoOrigin?: string | null },
+  query: { sessionId: string; accountMachineKey?: string | null; repoOrigin?: string | null; signal?: AbortSignal },
   listSaved?: (args: CloudSavedChatsListArgs) => Promise<CloudSavedChatList | null>,
 ): Promise<{ sessionId: string; laneId: string | null; machineKey: string | null; row: CloudSavedChatRow } | null> {
   const fetcher = listSaved
@@ -76,6 +77,7 @@ export async function lookupSavedCopyForSession(
   const row = await findSavedChatById(fetcher, {
     chatId: query.sessionId,
     ...(explicitKey ? { machineKey: explicitKey } : repoKey ? { projectKey: repoKey } : {}),
+    signal: query.signal,
   });
   if (!row) return null;
   return { sessionId: query.sessionId, laneId: row.laneId ?? null, machineKey: row.machineKey?.trim() || explicitKey, row };

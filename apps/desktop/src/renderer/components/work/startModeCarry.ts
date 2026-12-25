@@ -170,10 +170,8 @@ export function rehearseStartModeSwitch(root: Element | null): void {
   try {
     transition = document.startViewTransition({ update: () => {}, types: ["ade-start-rehearsal"] });
   } catch {
-    if (playing === run) {
-      nameParts(run.parts, false);
-      playing = null;
-    }
+    nameParts(run.parts, false);
+    playing = null;
     return;
   }
   transition.ready.then(() => {

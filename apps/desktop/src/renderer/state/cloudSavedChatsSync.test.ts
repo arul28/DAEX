@@ -7,11 +7,13 @@ import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
 import {
   cloudMachineKeyAtRest,
+  hydrateSavedChatRowInUnion,
   machineOnline,
   markCloudWakeForSend,
   noteCloudConnectionStates,
   noteCloudSavedChatsDeleted,
   refreshCloudSavedChats,
+  savedChatsDeleteTick,
   sendWithCloudWakeMark,
   shouldHoldThreadCommentOnDevice,
 } from "./cloudSavedChatsSync";
@@ -791,5 +793,69 @@ describe("settling a saved cloud chat with no live computer", () => {
       updatedAt: Date.parse("2026-12-24T10:01:00.000Z"),
     });
     expect(interruptedCli.status).toBe("disposed");
+  });
+
+  it("hydrates deleted-computer rows as computerGone, routes moved lanes, and skips rows deleted mid-lookup", () => {
+    const baseRow = {
+      machineKey: "key-del-hydrate",
+      chatId: "chat-del-1",
+      instanceId: "inst-del-1",
+      lastSeq: 3,
+      updatedAt: Date.parse("2026-12-25T10:00:00.000Z"),
+      title: "Deleted box chat",
+      laneId: "lane-del-1",
+      laneName: "Lane Del",
+      status: "waiting",
+      toolType: "claude-chat",
+      provider: "claude",
+      model: null,
+      projectKey: "github.com/acme/repo",
+      projectId: "proj-1",
+      projectRoot: "/repo",
+      lastActivityAt: "2026-12-25T10:00:00.000Z",
+      computer: { state: "deleted" as const, deletedAt: Date.parse("2026-12-25T10:01:00.000Z"), reason: "you" as const },
+    };
+
+    // 1. Deleted computer answer on a fresh lookup hydrates with computerGone: true (status disposed, not waiting).
+    const hydratedDeleted = hydrateSavedChatRowInUnion(baseRow);
+    expect(hydratedDeleted).not.toBeNull();
+    expect(hydratedDeleted?.status).toBe("disposed");
+    const deletedSlice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-del-hydrate`];
+    expect(deletedSlice?.computerGone).toBe(true);
+
+    // 2. A chat deleted while lookup was in flight must not be revived.
+    const tickBeforeDelete = savedChatsDeleteTick();
+    noteCloudSavedChatsDeleted({ chatIds: ["chat-del-race"] });
+    const revived = hydrateSavedChatRowInUnion(
+      { ...baseRow, chatId: "chat-del-race", computer: { state: "exists" } },
+      { startDeleteTick: tickBeforeDelete },
+    );
+    expect(revived).toBeNull();
+
+    // 3. A chat whose lane moved to a new computer routes to the new computer and is NOT marked computerGone by the old box's deleted answer.
+    noteCloudLaneMachines([{
+      instanceId: "inst-new-box",
+      machineKey: "key-new-box",
+      state: "stopped",
+      lane: {
+        laneId: "lane-moved-1",
+        laneName: "Moved Lane",
+        projectOrigin: "github.com/acme/repo",
+      },
+    } as never]);
+    const hydratedMoved = hydrateSavedChatRowInUnion(
+      {
+        ...baseRow,
+        machineKey: "key-old-box",
+        chatId: "chat-moved-1",
+        laneId: "lane-moved-1",
+      },
+      { computerGone: true },
+    );
+    expect(hydratedMoved?.status).toBe("completed");
+    const movedSlice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-new-box`];
+    expect(movedSlice?.computerGone).not.toBe(true);
+    expect(movedSlice?.sessions.some((s) => s.id === "chat-moved-1")).toBe(true);
+    noteCloudLaneMachines([]);
   });
 });

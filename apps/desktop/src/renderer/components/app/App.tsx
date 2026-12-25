@@ -700,7 +700,9 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
         const root = workSurfaceRef.current?.querySelector("[data-work-draft-surface]") ?? null;
         void import("../work/startModeCarry").then((m) => {
           if (root?.isConnected && !isInParkedSurface(root)) m.rehearseStartModeSwitch(root);
-        }).catch(() => {});
+        }).catch(() => {
+          // Optional GPU warmup; ignore chunk-load or runtime failures.
+        });
       }
     }, ctoWarm ? 1_000 : 1_500);
     return () => window.clearTimeout(timer);
