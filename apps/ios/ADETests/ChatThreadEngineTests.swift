@@ -823,17 +823,23 @@ final class ChatThreadEngineTests: XCTestCase {
     _ = await first.flush()
     await first.flushPersistence()
 
-    // Reopening from disk before the host snapshot arrives defers with `.awaitingHostSnapshot`.
+    // Reopening from disk before the host snapshot arrives defers with `.awaitingHostSnapshot`,
+    // even if a live event lands first and flips `cacheOrigin` to `.mixed`.
     let reopened = makeEngine(store: store)
     await reopened.loadCache()
     _ = await reopened.flush()
+    await reopened.ingest(.live([text(101, "live delta", turn: "t1")]))
+    let mixedPreSnapshot = await reopened.flush()
+    XCTAssertEqual(mixedPreSnapshot?.cacheOrigin, .mixed)
+    XCTAssertEqual(mixedPreSnapshot?.hostSnapshotReceived, false)
     let awaiting = await reopened.beginOlderHostRequest()
     XCTAssertEqual(awaiting, .deferred(.awaitingHostSnapshot))
 
-    // Once the live host snapshot lands, the first call reserves the page and a
-    // concurrent second call reports `.alreadyLoading` (never `.noCursor`).
+    // Once the live host snapshot lands, `hostSnapshotReceived` becomes true,
+    // the first call reserves the page, and a concurrent second call reports `.alreadyLoading`.
     await reopened.ingest(snapshot([], generation: 1, resumed: true, resumeKind: "sequence", hasOlder: true))
-    _ = await reopened.flush()
+    let postSnapshot = await reopened.flush()
+    XCTAssertEqual(postSnapshot?.hostSnapshotReceived, true)
     let started = await reopened.beginOlderHostRequest()
     XCTAssertEqual(started, .request(.beforeSequence(100)))
     let concurrent = await reopened.beginOlderHostRequest()
@@ -1166,6 +1172,91 @@ extension ChatThreadEngineTests {
     XCTAssertEqual(remaining, 0)
     let survived = await store.loadTail(other.logKey, maxEvents: 10, maxBytes: 1_000_000).events.count
     XCTAssertEqual(survived, 1)
+  }
+
+  /// A legacy `.needsBoundaryPage` fetch is tracked in `olderLoads` so a
+  /// concurrent `loadOlder` joins it instead of leaking a held boundary frame
+  /// or returning a spurious failure.
+  func testRegistryTracksBoundaryPageLoadWithoutLeakingHeldFrame() async {
+    let store = makeStore()
+    let registry = ChatThreadRegistry(store: store)
+    var fetchEntered: CheckedContinuation<Void, Never>?
+    var fetchFinish: CheckedContinuation<ChatThreadOlderPageInput, Error>?
+    let transport = StubChatThreadOlderTransport { _, _ in
+      try await withCheckedThrowingContinuation { cont in
+        fetchFinish = cont
+        fetchEntered?.resume()
+        fetchEntered = nil
+      }
+    }
+    registry.transport = transport
+
+    let model = registry.model(for: key)
+    registry.routeSnapshot(
+      ChatThreadSnapshotInput(
+        sessionId: sessionId,
+        events: [text(10, "mid-turn reply", turn: "t1")],
+        pinnedEvents: [],
+        pinnedEventsAuthoritative: false,
+        resumed: false,
+        resumeKind: nil,
+        gap: false,
+        historyGeneration: nil,
+        hasOlderHistory: true,
+        tailStartOffset: 5_000,
+        cursorKind: "byte",
+        turnActive: nil,
+        truncated: true,
+        sessionFound: true,
+        capturedAt: timestamp(0),
+        hostSupportsChatLogV2: false
+      ),
+      key: key
+    )
+
+    // Wait until `.needsBoundaryPage` triggers the transport fetch.
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      if fetchFinish != nil {
+        cont.resume()
+      } else {
+        fetchEntered = cont
+      }
+    }
+    // While the boundary page is still in flight, the held frame must not leak
+    // onto `model.frame` and a concurrent `loadOlder` must join the same fetch.
+    XCTAssertNil(model.frame)
+    let joinedLoad = Task { await registry.loadOlder(key) }
+    fetchFinish?.resume(returning: ChatThreadOlderPageInput(
+      sessionId: sessionId,
+      events: [user(9, "the question", turn: "t1")],
+      hasMore: false,
+      startOffset: 0
+    ))
+    fetchFinish = nil
+    let result = await joinedLoad.value
+    XCTAssertTrue(result.succeeded)
+    XCTAssertNil(result.deferralReason)
+    XCTAssertEqual(transport.fetchCount, 1)
+    XCTAssertEqual(texts(model.frame).first, "user:the question")
+  }
+}
+
+private final class StubChatThreadOlderTransport: ChatThreadTransport {
+  private let fetch: (ChatThreadKey, ChatThreadOlderRequest) async throws -> ChatThreadOlderPageInput
+  private(set) var fetchCount = 0
+
+  init(fetch: @escaping (ChatThreadKey, ChatThreadOlderRequest) async throws -> ChatThreadOlderPageInput) {
+    self.fetch = fetch
+  }
+
+  func chatThreadRequestSnapshot(_ key: ChatThreadKey, reason: String) {}
+
+  func chatThreadFetchOlderPage(
+    _ key: ChatThreadKey,
+    request: ChatThreadOlderRequest
+  ) async throws -> ChatThreadOlderPageInput {
+    fetchCount += 1
+    return try await fetch(key, request)
   }
 }
 

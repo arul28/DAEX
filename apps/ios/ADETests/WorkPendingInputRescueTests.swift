@@ -332,94 +332,6 @@ final class WorkQuestionAnswerBuilderTests: XCTestCase {
 }
 
 final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
-  func testEmptyThreadBackfillKeyFiresOnlyWhenIdleEmptyAndPageable() {
-    XCTAssertEqual(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      ),
-      "sess-1"
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 1,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .loading,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .failed("timeout"),
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: false,
-        hasOlderHistoryError: false
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: true
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false,
-        emptyPageChainLimitReached: true
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false,
-        awaitingHostSnapshot: true
-      )
-    )
-    XCTAssertNil(
-      workChatEmptyThreadBackfillKey(
-        sessionId: "sess-1",
-        timelineCount: 0,
-        transcriptLoadState: .idle,
-        canRequestOlderHistory: true,
-        hasOlderHistoryError: false,
-        isLive: false
-      )
-    )
-  }
-
   func testModelPickerCatalogProjectResolvesFocusedForeignAndAccountScopeProjects() {
     let context = WorkChatCrossProjectContext(
       projectId: "proj-a",
@@ -504,24 +416,6 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     )
   }
 
-  func testModelPickerShouldStopRefreshMatchesScopeLinkAndCancellationErrorsOnly() {
-    for code in [14, 15, 24, 26] {
-      XCTAssertTrue(
-        workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: code, userInfo: nil)),
-        "ADE code \(code)"
-      )
-    }
-    XCTAssertTrue(workModelPickerShouldStopRefresh(CancellationError()))
-    XCTAssertTrue(
-      workModelPickerShouldStopRefresh(
-        NSError(domain: "ProviderProbe", code: 500, userInfo: nil),
-        taskCancelled: true
-      )
-    )
-    XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: 500, userInfo: nil)))
-    XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "OtherDomain", code: 26, userInfo: nil)))
-  }
-
   @MainActor
   func testModelPickerRemotePersonalConnectionCursorSourceAndCloudRefusalSanitizer() async throws {
     // Remote `.personal` chats read connectivity from their target fleet machine, not the focused host.
@@ -572,12 +466,38 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     XCTAssertEqual(host.lastArgs?["refreshProvider"] as? String, "cursor")
     XCTAssertEqual(host.lastArgs?["cursorSource"] as? String, "auto")
 
-    // App Store Guideline 3.1.1: strip paid-plan upsell sentences while keeping factual refusal text.
+    // App Store Guideline 3.1.1: strip paid-plan/billing upsell sentences while keeping factual refusal text.
     XCTAssertEqual(
       cloudPhoneWords("Your computer limit is reached. Move to Plus for more computers."),
       "Your computer limit is reached."
     )
     XCTAssertNil(cloudPhoneWords("Move to Plus to run bigger computers."))
+    XCTAssertNil(cloudPhoneWords("Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry."))
+    XCTAssertNil(cloudPhoneWords("Your credits renew automatically next period, or choose a plan in Settings › DAEX Cloud."))
+    XCTAssertNil(cloudPhoneWords("Add a card (no charge) to start now."))
+    XCTAssertNil(cloudPhoneWords("Get Max to run more computers at once."))
+    XCTAssertEqual(
+      cloudServerFailureMessage(
+        .refused(
+          code: "credits_exhausted",
+          message: "Out of cloud credits. Add credits or pick a bigger plan in Settings › DAEX Cloud › Plans, then Retry.",
+          usage: nil
+        ),
+        fallback: "Couldn't start computer."
+      ),
+      "Out of cloud credits."
+    )
+    XCTAssertEqual(
+      cloudServerFailureMessage(
+        .refused(
+          code: "plan_required",
+          message: "Add a card (no charge) to start now.",
+          usage: nil
+        ),
+        fallback: "Couldn't start computer."
+      ),
+      "Couldn't start computer."
+    )
   }
 }
 

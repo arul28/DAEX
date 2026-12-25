@@ -478,6 +478,25 @@ struct WorkModelPickerSheet: View {
     }
   }
 
+  /// True when the active catalog target reads from a remote `MachineFleet`
+  /// connection rather than the focused primary `SyncService` link or a static
+  /// saved cloud catalog.
+  private var catalogObservesFleet: Bool {
+    guard cloudCatalog == nil else { return false }
+    if catalogOffPrimary { return true }
+    if commandScope == .personal {
+      let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return !key.isEmpty && key != syncService.focusedMachineKey
+    }
+    return false
+  }
+
+  private var catalogFleetWatchKey: String {
+    guard catalogObservesFleet else { return "none" }
+    let fleetId = syncService.machineFleet.map { String(describing: ObjectIdentifier($0)) } ?? "nil"
+    return "\(catalogMachineKey)|\(fleetId)"
+  }
+
   /// Whether the host serving the main catalog currently has a live link.
   private var catalogHostConnected: Bool {
     let _ = fleetHostLinkTick
@@ -740,9 +759,14 @@ struct WorkModelPickerSheet: View {
     // re-scope it. Both are `let`s the parent can replace while this `@State`
     // survives, so neither can be assumed constant for the sheet's lifetime.
     // The computer is back: read its models without a tap on Retry.
-    .task(id: "\(catalogMachineKey)|\(syncService.machineFleet == nil)") {
-      guard let fleet = syncService.machineFleet else { return }
+    .task(id: catalogFleetWatchKey) {
+      guard catalogObservesFleet, let fleet = syncService.machineFleet else { return }
+      // Catch a link flip that happened between initial render and task start.
       var last = catalogHostConnected
+      if last && machineCatalogError != nil && catalog.isEmpty {
+        fleetHostLinkTick &+= 1
+        retryCatalog()
+      }
       for await _ in fleet.$machines.values {
         let now = catalogHostConnected
         if now != last {
@@ -1257,7 +1281,7 @@ struct WorkModelPickerSheet: View {
       return true
     } catch {
       guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
-      CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": String(describing: error)])
+      CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
       machineCatalogError = error.localizedDescription
       return false
     }

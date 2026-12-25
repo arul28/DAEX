@@ -345,16 +345,23 @@ func cloudTimedWakesCancelledSentence(_ notice: CloudPhoneAccount.TimedWakesCanc
 func cloudPhoneWords(_ message: String?) -> String? {
   guard let message else { return nil }
   let purchase = [
-    "get plus", "get pro", "get a paid plan", "paid plan", "pick a plan",
+    "get plus", "get pro", "get max", "get a paid plan", "paid plan",
+    "pick a plan", "pick a bigger plan", "bigger plan", "choose a plan",
     "move to plus", "move to pro", "move to max",
     "switch to plus", "switch to pro", "switch to max",
-    "upgrade", "add hours", "buy", "extra hours", "extra credits", "extra disk",
+    "upgrade", "add hours", "add credits", "add a card", "payment card",
+    "buy", "subscribe", "manage billing",
+    "extra hours", "extra credits", "extra disk",
+    "settings › daex cloud › plans", "settings › ade cloud › plans", "› plans",
   ]
+  let planPromptPattern = #"\b(pick|choose|get|move to|switch to)\b[^.!?]*\bplan\b"#
   var kept: [String] = []
   message.enumerateSubstrings(in: message.startIndex..., options: .bySentences) { sentence, _, _, _ in
     guard let sentence = sentence?.trimmingCharacters(in: .whitespacesAndNewlines), !sentence.isEmpty else { return }
     let lower = sentence.lowercased()
-    if !purchase.contains(where: lower.contains) { kept.append(sentence) }
+    let hasPurchasePhrase = purchase.contains(where: lower.contains)
+      || lower.range(of: planPromptPattern, options: .regularExpression) != nil
+    if !hasPurchasePhrase { kept.append(sentence) }
   }
   return kept.isEmpty ? nil : kept.joined(separator: " ")
 }
@@ -1222,7 +1229,7 @@ enum CloudMacWords {
   }
 
   /// `CLOUD_MAC_DRIVE_FILLING_NEXT`: what happens as a running Mac's drive fills, shown from 80% used.
-  static let driveFillingNext = "When only 15% of it is free, DAEX removes download caches by itself, and at 10% also the Xcode build data when Xcode is not running. New agent work pauses when only 5% of it is free."
+  static let driveFillingNext = "When only 15% of it is free, \(Brand.name) removes download caches by itself, and at 10% also the Xcode build data when Xcode is not running. New agent work pauses when only 5% of it is free."
 
   /// "6 CPU · 8 GB · 20 GB drive".
   static func shapeText(_ offer: CloudMacOffer) -> String {

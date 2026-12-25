@@ -1222,7 +1222,8 @@ final class GitHubDirectClient {
   private func fetch(_ url: URL, token: String, scope: String, repo: GitHubDirectRepoRef?, epoch: Int) async throws -> Page {
     guard epoch == signInEpoch else { throw CancellationError() }
     let key = "\(scope)\n\(url.absoluteString)"
-    let flightKey = "\(epoch)\n\(key)"
+    let tokenFingerprint = String(GitHubAccountConnection.sha256Hex(token).prefix(16))
+    let flightKey = "\(epoch)\n\(tokenFingerprint)\n\(key)"
     let task: Task<Result<Page, GitHubDirectError>, Never>
     if let joined = inFlight[flightKey] {
       task = joined

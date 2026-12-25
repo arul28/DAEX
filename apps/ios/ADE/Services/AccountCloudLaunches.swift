@@ -825,7 +825,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         // The step is over: the launch as it is now.
         await refresh(launchId, using: sync)
         return .started
-      default: return .failed(message)
+      default: return .failed(cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now.")
       }
     } catch {
       return .failed(cloudServerFailureMessage(error))

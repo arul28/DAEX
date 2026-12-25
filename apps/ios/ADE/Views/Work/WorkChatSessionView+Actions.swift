@@ -101,7 +101,10 @@ extension WorkChatSessionView {
   }
 
   @MainActor
-  func requestEarlierTimelineEntries(automatically: Bool = false) {
+  func requestEarlierTimelineEntries(
+    automatically: Bool = false,
+    allowImmediateHostSnapshotRetry: Bool = true
+  ) {
     guard !olderHistoryLoadInFlight else { return }
     olderHistoryAutomaticContinuationPending = false
     olderHistoryLoadError = nil
@@ -113,8 +116,9 @@ extension WorkChatSessionView {
       // revealed rows, and they land above the viewport where the collection
       // view's anchor keeps the reader's row still.
       let nextVisibleCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + workTimelinePageSize
+      let currentEntries = ctoLive != nil ? visibleTimelineRenderEntries : timelinePresentation.renderEntries
       // Re-armed in `handleFrameApplied` once the revealed rows are on screen.
-      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, before: timelinePresentation)
+      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, renderEntries: currentEntries)
       thread.updateOverlays { $0.visibleTimelineCount = nextVisibleCount }
     }
     // Once the locally-buffered timeline is nearly exhausted, pull the next
@@ -155,14 +159,26 @@ extension WorkChatSessionView {
           olderHistoryTriggerArmed = false
           switch deferralReason {
           case .awaitingHostSnapshot:
-            if frame?.cacheOrigin == .host || frame?.cacheOrigin == .mixed {
+            if frame?.hostSnapshotReceived == true {
               olderHistoryAwaitingHostSnapshot = false
-              requestEarlierTimelineEntries(automatically: automatically)
+              if allowImmediateHostSnapshotRetry {
+                requestEarlierTimelineEntries(
+                  automatically: automatically,
+                  allowImmediateHostSnapshotRetry: false
+                )
+              } else {
+                olderHistoryEmptyPageChain = 0
+                olderHistoryEmptyPageChainLimitReached = true
+              }
             } else {
               olderHistoryAwaitingHostSnapshot = true
             }
           case .alreadyLoading:
-            break
+            olderHistoryTriggerArmed = true
+            if visibleTranscriptRowCount == 0 {
+              olderHistoryEmptyPageChain = 0
+              olderHistoryEmptyPageChainLimitReached = true
+            }
           case .noCursor:
             olderHistoryEmptyPageChain = 0
             olderHistoryEmptyPageChainLimitReached = true

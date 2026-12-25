@@ -359,11 +359,8 @@ enum CrashReporting {
     if let date = rawStart as? Date {
       startDate = date
     } else if let text = rawStart as? String {
-      let fractional = ISO8601DateFormatter()
-      fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-      let plain = ISO8601DateFormatter()
-      plain.formatOptions = [.withInternetDateTime]
-      startDate = fractional.date(from: text) ?? plain.date(from: text)
+      startDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
+        ?? (try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(text))
     } else if let number = rawStart as? NSNumber {
       startDate = Date(timeIntervalSince1970: number.doubleValue)
     } else {
@@ -910,21 +907,34 @@ final class ADEHangContext {
   private static let reported = 10
 
   private let lock = NSLock()
+  /// Matched pair captured together at init so `hangUptime` stays aligned with
+  /// `ProcessInfo.processInfo.systemUptime` even across device sleep or iOS
+  /// prewarming (never breaking publish-bucket mapping).
   private let startedAt: TimeInterval
   private let startedDate: Date
+  /// Launch-age anchor: prefers kernel `p_starttime` only on a non-prewarmed
+  /// cold launch when the gap to `startedDate` is within the launch window.
+  private let launchStartDate: Date
   private var counts: [String: [Int]] = [:]
   private var newestSecond: [String: Int] = [:]
 
   init() {
     let nowUptime = ProcessInfo.processInfo.systemUptime
     let nowDate = Date()
-    if let procStart = Self.processStartDate(), procStart <= nowDate {
-      let elapsed = nowDate.timeIntervalSince(procStart)
-      self.startedDate = procStart
-      self.startedAt = max(0, nowUptime - elapsed)
+    self.startedDate = nowDate
+    self.startedAt = nowUptime
+    let isPrewarmed = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1"
+    if !isPrewarmed,
+       let procStart = Self.processStartDate(),
+       procStart <= nowDate {
+      let gap = nowDate.timeIntervalSince(procStart)
+      if gap >= 0, gap <= Double(CrashReporting.launchHangWindowSeconds), gap <= nowUptime {
+        self.launchStartDate = procStart
+      } else {
+        self.launchStartDate = nowDate
+      }
     } else {
-      self.startedDate = nowDate
-      self.startedAt = nowUptime
+      self.launchStartDate = nowDate
     }
   }
 
@@ -938,8 +948,8 @@ final class ADEHangContext {
     let status = sysctl(&mib, u_int(mib.count), &info, &size, nil, 0)
     guard status == 0, size == MemoryLayout<kinfo_proc>.stride else { return nil }
     let tv = info.kp_proc.p_starttime
+    guard tv.tv_sec > 0, (0..<1_000_000).contains(tv.tv_usec) else { return nil }
     let seconds = Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000.0
-    guard seconds > 0 else { return nil }
     return Date(timeIntervalSince1970: seconds)
   }
 
@@ -960,9 +970,11 @@ final class ADEHangContext {
     guard hangUptime >= startedAt else { return nil }
     let hangSecond = Int(hangUptime)
     let nowSecond = max(Int(uptime), hangSecond)
+    let eventDate = date ?? Date()
+    let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
     lock.lock()
     defer { lock.unlock() }
-    var result: [String: Any] = ["seconds_since_launch": Int(hangUptime - startedAt)]
+    var result: [String: Any] = ["seconds_since_launch": launchAgeSeconds]
     // A hang so long that its start has left the ring: the counts are gone.
     guard nowSecond - hangSecond <= Self.kept - Self.reported else { return result }
     var publishes: [String: Any] = [:]

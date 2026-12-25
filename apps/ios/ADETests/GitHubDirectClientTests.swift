@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import ADE
 
@@ -97,9 +98,9 @@ final class GitHubDirectClientTests: XCTestCase {
       GitHubDirectEpochStubURLProtocol.reset()
     }
 
-    var requestCount = 0
+    let requestCount = OSAllocatedUnfairLock(initialState: 0)
     GitHubDirectEpochStubURLProtocol.handler = { request in
-      requestCount += 1
+      requestCount.withLock { $0 += 1 }
       let body = #"{"number":7,"title":"Secret PR","state":"open","draft":false,"merged":false,"head":{"ref":"feat","sha":"abcdef1"},"base":{"ref":"main"},"html_url":"https://github.com/o/r/pull/7"}"#
       let response = HTTPURLResponse(
         url: request.url!,
@@ -145,7 +146,11 @@ final class GitHubDirectClientTests: XCTestCase {
     } else {
       XCTFail("Expected stale-epoch read to fail, got \(readResult)")
     }
-    XCTAssertEqual(requestCount, 0, "Stale GitHub token must never reach URLSession after clear()")
+    XCTAssertEqual(
+      requestCount.withLock { $0 },
+      0,
+      "Stale GitHub token must never reach URLSession after clear()"
+    )
 
     // 2. `clear()` cancels in-flight `restingPull` tasks and never returns stale pull data.
     let restingTask = Task { await client.restingPull(repo, number: 7, force: true) }
@@ -165,7 +170,7 @@ final class GitHubDirectClientTests: XCTestCase {
     } else {
       XCTFail("Expected cleared restingPull to fail, got \(restingResult)")
     }
-    XCTAssertEqual(requestCount, 0)
+    XCTAssertEqual(requestCount.withLock { $0 }, 0)
   }
 }
 

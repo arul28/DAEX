@@ -638,6 +638,12 @@ actor ChatThreadEngine {
     return sequenced.count - before
   }
 
+  /// Whether this engine is still holding host frames until a legacy boundary
+  /// page lands.
+  func isAwaitingBoundaryPage() -> Bool {
+    awaitingBoundaryPage
+  }
+
   /// Reserve the next host page, reporting explicitly why no request could be
   /// issued when older history is still expected so callers do not guess from
   /// mutable frame state after an `await`.
@@ -1131,6 +1137,8 @@ actor ChatThreadEngine {
       metadataRevision: metadataRevision,
       catchUpCount: catchUpCount,
       diskLoadFinished: diskLoadFinished,
+      hostSnapshotReceived: hostSnapshotReceived,
+      diskHoldsOlderRows: diskHoldsOlderRows,
       lostPlace: lostPlace
     )
   }

@@ -2235,12 +2235,9 @@ struct WorkStructuredQuestionCard: View {
 }
 
 struct WorkModelSelectionPendingCard: View {
-  /// Not `@EnvironmentObject`: renders inside a transcript cell (see
-  /// `WorkSyncServiceReference`); only the picker sheet needs the object.
-  @Environment(\.workSyncService) private var syncReference
-
   let request: WorkPendingModelSelectionModel
   let busy: Bool
+  let fastModeAllowed: Bool
   let commandScope: WorkModelPickerScope
   let personalMachineKey: String?
   let catalogMachine: WorkFreeModelsMachine
@@ -2260,6 +2257,7 @@ struct WorkModelSelectionPendingCard: View {
   init(
     request: WorkPendingModelSelectionModel,
     busy: Bool,
+    fastModeAllowed: Bool = true,
     commandScope: WorkModelPickerScope = .project,
     personalMachineKey: String? = nil,
     catalogMachine: WorkFreeModelsMachine = .automatic,
@@ -2271,6 +2269,7 @@ struct WorkModelSelectionPendingCard: View {
   ) {
     self.request = request
     self.busy = busy
+    self.fastModeAllowed = fastModeAllowed
     self.commandScope = commandScope
     self.personalMachineKey = personalMachineKey
     self.catalogMachine = catalogMachine
@@ -2284,18 +2283,6 @@ struct WorkModelSelectionPendingCard: View {
     _selectedReasoningEffort = State(initialValue: "")
     _selectedCodexFastMode = State(initialValue: false)
     _selectedModel = State(initialValue: nil)
-  }
-
-  private var requestResetKey: String {
-    [
-      request.id,
-      request.role,
-      request.tag,
-      request.workDescription ?? "",
-      request.filesHint.joined(separator: "\u{1F}"),
-      request.dependsOn.joined(separator: "\u{1F}"),
-      request.availableModelIds?.joined(separator: "\u{1F}") ?? ""
-    ].joined(separator: "\u{1E}")
   }
 
   private func resetSelectionState() {
@@ -2315,38 +2302,36 @@ struct WorkModelSelectionPendingCard: View {
     }
     .workPromptCard()
     .sheet(isPresented: $pickerPresented) {
-      if let syncService = syncReference.service {
-        WorkModelPickerSheet(
-          currentModelId: selectedModelId,
-          currentProvider: selectedProvider,
-          currentReasoningEffort: selectedReasoningEffort,
-          currentCodexFastMode: selectedCodexFastMode,
-          availableModelIds: request.availableModelIds,
-          commandScope: commandScope,
-          personalMachineKey: personalMachineKey,
-          catalogProject: catalogProject,
-          isBusy: busy,
-          cloudCatalog: cloudCatalog,
-          restingCloudChatId: restingCloudChatId,
-          freeModelsMachine: catalogMachine,
-          catalogMachine: catalogMachine,
-          onSelect: { option, pickedReasoning, provider, pickedFastMode in
-            selectedModel = option
-            selectedModelId = option.id
-            selectedProvider = provider
-            let nextReasoning = pickedReasoning ?? ""
-            if nextReasoning != selectedReasoningEffort {
-              selectedReasoningEffort = nextReasoning
-            }
-            if pickedFastMode != selectedCodexFastMode {
-              selectedCodexFastMode = pickedFastMode
-            }
+      WorkModelPickerSheet(
+        currentModelId: selectedModelId,
+        currentProvider: selectedProvider,
+        currentReasoningEffort: selectedReasoningEffort,
+        currentCodexFastMode: selectedCodexFastMode,
+        fastModeAllowed: fastModeAllowed,
+        availableModelIds: request.availableModelIds,
+        commandScope: commandScope,
+        personalMachineKey: personalMachineKey,
+        catalogProject: catalogProject,
+        isBusy: busy,
+        cloudCatalog: cloudCatalog,
+        restingCloudChatId: restingCloudChatId,
+        freeModelsMachine: catalogMachine,
+        catalogMachine: catalogMachine,
+        onSelect: { option, pickedReasoning, provider, pickedFastMode in
+          selectedModel = option
+          selectedModelId = option.id
+          selectedProvider = provider
+          let nextReasoning = pickedReasoning ?? ""
+          if nextReasoning != selectedReasoningEffort {
+            selectedReasoningEffort = nextReasoning
           }
-        )
-        .environmentObject(syncService)
-      }
+          if pickedFastMode != selectedCodexFastMode {
+            selectedCodexFastMode = pickedFastMode
+          }
+        }
+      )
     }
-    .onChange(of: requestResetKey) { _, _ in
+    .onChange(of: request) { _, _ in
       resetSelectionState()
     }
   }

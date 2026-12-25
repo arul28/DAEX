@@ -4791,6 +4791,7 @@ struct WorkSessionDestinationContent: View {
     actions.onOpenSideChat = openSideChatAction
     actions.onReactToAssistantMessage = assistantReactionAction
     actions.onWakeCloudComputer = sessionCloudWakeAction
+    actions.onMakeLead = makeLead
 
     var chatView = WorkChatSessionView(
       session: WorkChatSessionRenderContext(session),
@@ -4867,7 +4868,7 @@ struct WorkSessionDestinationContent: View {
     chatView.leadConfig = chatLead
     chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
     chatView.leadPromotion = leadPromotion
-    chatView.onMakeLead = makeLead
+    chatView.canPageOlderHistoryWhileOffline = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
     chatView.livePillStore = livePillStore
     // The stand-in for an unread row has no lane to ask about.
     chatView.workToolsEnabled = canUseWorkTools && canComposeChatMessages
