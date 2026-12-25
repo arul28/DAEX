@@ -2162,12 +2162,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   );
 
   const writeWorkGroupAssignments = useCallback(
-    async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<void> => {
-      if (members.length === 0) return;
+    async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<boolean> => {
+      if (members.length === 0) return false;
       const origin = workGroupWriteOrigin(appStore.getState());
       const targets = workGroupTargets(origin, members, () => nextGroup);
-      await workGroupWriter.write(origin, targets, ({ landed }) => setWorkGroupOnEach(origin, targets, nextGroup, landed));
+      let landedAny = false;
+      await workGroupWriter.write(origin, targets, async ({ landed }) => {
+        await setWorkGroupOnEach(origin, targets, nextGroup, landed);
+        landedAny = landed.size > 0;
+      });
       refreshForeignWorkGroups(origin, targets);
+      return landedAny;
     },
     [appStore, workGroupTargets, workGroupWriter],
   );
@@ -2331,23 +2336,33 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
       if (!realRow) continue;
       const desired = source.pendingWorkGroup.workGroup;
-      if (sameSessionWorkGroupValue(realRow.workGroup ?? null, desired)) {
+      const priorFlush = flushingLaunchWorkGroupsRef.current.get(launchId);
+      if (sameSessionWorkGroupValue(realRow.workGroup ?? null, desired) && !(fromLookup && priorFlush)) {
         clearChatLaunchPendingWorkGroup(launchId);
         flushingLaunchWorkGroupsRef.current.delete(launchId);
         continue;
       }
       const desiredJson = JSON.stringify(desired ?? null);
       const flushKey = `${fromLookup ? "lookup" : "listed"}:${desiredJson}`;
-      if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) continue;
+      if (priorFlush === flushKey) continue;
       flushingLaunchWorkGroupsRef.current.set(launchId, flushKey);
       void writeWorkGroupAssignments(
         [{ sessionId, binding: targetBinding, currentGroup: realRow.workGroup ?? null }],
         desired,
-      ).finally(() => {
-        // When found only via a single off-page lookup (`hostRow`), keep the
-        // pending overlay and lookup dedupe key until the real row is listed so
-        // the stale `hostRow` does not briefly jump back to the old group.
-        if (fromLookup) return;
+      ).then((landed) => {
+        // After a confirmed write on a single off-page lookup (`hostRow`), keep
+        // the pending overlay and lookup dedupe key until the real row is listed
+        // so the stale `hostRow` does not briefly jump back to the old group.
+        // If the write failed, clear the pending overlay so the UI reverts.
+        if (fromLookup && landed) return;
+        const currentPending = getChatLaunchPendingWorkGroup(launchId);
+        if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredJson) {
+          clearChatLaunchPendingWorkGroup(launchId);
+        }
+        if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) {
+          flushingLaunchWorkGroupsRef.current.delete(launchId);
+        }
+      }, () => {
         const currentPending = getChatLaunchPendingWorkGroup(launchId);
         if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredJson) {
           clearChatLaunchPendingWorkGroup(launchId);

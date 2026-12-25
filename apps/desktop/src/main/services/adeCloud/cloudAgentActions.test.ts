@@ -461,9 +461,8 @@ describe("ADE Cloud agent actions: approvals", () => {
         ...chatLaunchWith({}, { launchId: "22222222-2222-4222-8222-222222222222" }),
         approval: agent,
       } as never);
-      // Let the second launch reach the queue before releasing the first start.
-      await Promise.resolve();
-      await Promise.resolve();
+      // Let the second launch finish approval and block on the queue before releasing the first start.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       releaseFirstStart();
       await Promise.all([first, second]);
 
