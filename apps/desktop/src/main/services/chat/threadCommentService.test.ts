@@ -208,6 +208,12 @@ describe("createThreadCommentService", () => {
       { author: { kind: "guest", userId: "user_guest", name: "Pat" } },
     )).toThrow("already sent or deleted");
     expect(service.create({ ...args, clientId: "client-guest-1" }).clientId).toBe("client-guest-1");
+    // However many a guest deletes, the owner's deleted comment stays gone.
+    const busyGuest = { author: { kind: "guest" as const, userId: "user_busy", name: "Sam" } };
+    for (let i = 0; i < 201; i += 1) {
+      service.delete({ sessionId: "s1", commentId: service.create({ ...args, clientId: `busy-${i}` }, busyGuest).id });
+    }
+    expect(() => service.create({ ...args, clientId: "client-b" })).toThrow("already sent or deleted");
     const taken = service.takeForSend("s1");
     expect(() => service.create({ ...args, clientId: "client-a" })).toThrow("already sent or deleted");
     // A host restart (a new service over the same files) still refuses both.

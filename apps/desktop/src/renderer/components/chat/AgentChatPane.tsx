@@ -22846,6 +22846,16 @@ function AgentChatPaneContent({
         includeThreadComments && threadCommentsSessionAtSend ? shownThreadComments(threadCommentsSessionAtSend) : [],
       );
       if (guestCommentChanged) throw new Error(GUEST_COMMENT_CHANGED_NOT_SENT);
+      // The hand-over can find them gone. The host takes an empty message without a word, so nothing goes.
+      if (
+        includeThreadComments
+        && threadCommentsSessionAtSend
+        && !finalText.trim().length
+        && !attachmentsSnapshot.length
+        && !threadCommentsReadyToSend(threadCommentsSessionAtSend, sendingComments).length
+      ) {
+        throw new Error("Not sent. Your comments were sent or removed on another device.");
+      }
       const excludedThreadComments = includeThreadComments && threadCommentsSessionAtSend
         ? threadCommentClientIdsToExclude(threadCommentsSessionAtSend, sendingComments)
         : [];

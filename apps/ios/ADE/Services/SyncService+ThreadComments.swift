@@ -462,7 +462,11 @@ extension SyncService {
     timeoutSeconds: TimeInterval = 12.0
   ) async throws {
     let sessionId = sending.sessionId
-    guard hasPendingThreadCommentSync(sessionId: sessionId) else { return }
+    let intendedIds = Set(sending.comments.map(\.id))
+    // One the host refused since the tap is no longer pending, and still stops the send below.
+    guard hasPendingThreadCommentSync(sessionId: sessionId)
+      || threadCommentSession(sessionId).locals.contains(where: { intendedIds.contains($0.comment.id) })
+    else { return }
     if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // A deleted computer took its comments with it; its chat still queues the text.
       if cloudServerInstance(fleetKey: key.machineKey)?.isGone == true { return }
@@ -490,7 +494,6 @@ extension SyncService {
     // `excludeThreadCommentClientIds`. Any other change to a comment the host
     // would send must land first.
     let session = threadCommentSession(sessionId)
-    let intendedIds = Set(sending.comments.map(\.id))
     let hasBlockingChange = session.changes.values.contains { change in
       let host = session.host.first { $0.id == change.commentId }
       // Before the host's list arrives (a restart), it may send the comment.

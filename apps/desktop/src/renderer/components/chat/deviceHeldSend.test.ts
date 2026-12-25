@@ -593,6 +593,24 @@ describe("prepareDeviceHeldForSend", () => {
       failDelete = false;
       setThreadComments(sessionId, host.list({ sessionId }));
       await vi.waitFor(() => expect(host.list({ sessionId }).some((c) => c.id === existing.id)).toBe(false));
+
+      // An older host keeps no client id, so a send can't name this comment to
+      // leave it out: its untick must land before anything goes.
+      let answerCreate: (() => void) | null = null;
+      calls.create.mockImplementationOnce(async (args) => {
+        const saved = host.create({ ...args, clientId: undefined });
+        await new Promise<void>((resolve) => { answerCreate = resolve; });
+        return saved;
+      });
+      calls.update.mockRejectedValue(Object.assign(new Error("disconnected"), { code: "disconnected" }));
+      createThreadComment(sessionId, { messageKey: "m3", messageExcerpt: "Reply", anchor, body: "Taken out" }, reach);
+      changeThreadComment(sessionId, visibleThreadComments(sessionId).at(-1)!.id, { includeInNextSend: false }, reach);
+      await vi.waitFor(() => expect(answerCreate).not.toBeNull());
+      answerCreate!();
+      await vi.waitFor(() => expect(threadCommentWorkInFlight(sessionId).size).toBe(0));
+      const intended = threadCommentsIntendedForSend(sessionId);
+      expect(intended.map((comment) => comment.body)).toEqual(["New L2"]);
+      expect(await flushThreadCommentsForSend(sessionId, reach, intended, 1_000)).toBe(false);
     } finally {
       resetThreadCommentsForTests(sessionId);
       window.localStorage.removeItem("ade.threadComments.pendingSync.v1");
