@@ -867,6 +867,48 @@ describe("Claude chats in plan mode", () => {
     expect(answers).toEqual({ chat: "allow", data: "deny", unknown: "deny" });
   });
 
+  // Claude can be in plan mode while the session says it is not; the hook's mode is the one that counts.
+  it("shows the plan and refuses an edit with no id when only Claude says it is in plan mode", async () => {
+    const answers: Array<string | undefined> = [];
+    let streams = 0;
+    const stream = async function* () {
+      streams += 1;
+      if (streams === 1) {
+        yield { type: "system", subtype: "init", session_id: "sdk-plan-skew", slash_commands: [] };
+        return;
+      }
+      const { cwd, canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+        cwd: string;
+        canUseTool: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string; message?: string }>;
+        hooks: { PreToolUse: Array<{ hooks: Array<(input: unknown, id: string | undefined, options: unknown) => Promise<{ hookSpecificOutput?: { permissionDecision?: string } }>> }> };
+      };
+      const { signal } = new AbortController();
+      const before = async (tool: string, id: string | undefined, input: unknown) => {
+        const decisions = await Promise.all(hooks.PreToolUse.flatMap((matcher) => matcher.hooks).map((hook) => hook({
+          hook_event_name: "PreToolUse", tool_name: tool, tool_use_id: id, tool_input: input, cwd, permission_mode: "plan",
+        }, id, { signal })));
+        return decisions.map((answer) => answer.hookSpecificOutput?.permissionDecision).find(Boolean);
+      };
+      answers.push(await before("Write", undefined, { file_path: path.join(cwd, "a.ts"), content: "" }));
+      answers.push(await before("ExitPlanMode", "exit", { plan: "Build it" }));
+      const exit = () => canUseTool("ExitPlanMode", { plan: "Build it" }, { signal, toolUseID: "exit" });
+      answers.push((await exit()).behavior);
+      // Once approved, the same call again is a repeat, not a second plan.
+      answers.push((await exit()).message);
+      yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      ...claudeSdkSession("sdk-plan-skew"), send: vi.fn().mockResolvedValue(undefined), stream, setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { service } = createService({});
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default" });
+    const turn = service.runSessionTurn({ sessionId, text: "Plan it." });
+    await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests).toHaveLength(1));
+    await service.respondToInput({ sessionId, itemId: service.listPendingInputs({ sessionId }).requests[0]!.itemId!, decision: "accept" } as never);
+    await turn;
+    expect(answers).toEqual(["deny", undefined, "allow", expect.stringContaining("already been exited")]);
+  });
+
   // The CLI runs a call that one of the user's allow rules covers without `canUseTool`, so the hooks hold plan mode.
   it.each<[string, Record<string, unknown>]>([
     ["a lane chat", {}],

@@ -1949,7 +1949,7 @@ describe("calls from another machine's agents", () => {
         method: "personalChats.call",
         params: { action: "respondToInput", args: { itemId: "item-1" } },
       });
-      expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" });
+      expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" }, { callerSessionId: "scout-chat-1" });
       await agent({ jsonrpc: "2.0", id: 5, method: "bots.call", params: cardAnswer });
       expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, expect.objectContaining({ userClient: false, thisDesktop: false }));
       agent.dispose();

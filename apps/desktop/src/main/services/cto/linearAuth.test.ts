@@ -1139,7 +1139,8 @@ describe("linearCredentialService OAuth token refresh", () => {
       });
     }
     if (during === "the account sync") await service.hydrateFromVault();
-    else await service.ensureFreshToken().catch((error: Error) => expect(error.message).toContain("isn't there"));
+    // The renewal of a connection that is gone ends without an error, also while the drive is away.
+    else await service.ensureFreshToken();
     expect(service.getToken()).toBeNull();
     if (during === "the exchange, with the drive away") fs.renameSync(`${root}-away`, root);
     expect([service.getToken(), start().getToken()]).toEqual([null, null]);

@@ -94,17 +94,23 @@ export function ProjectScopePicker({
   };
 
   const isTicked = (proj: ProjectScopeOption): boolean => {
-    if (draftMode === "all") return value !== null;
+    // Still to choose: an empty "All but" list is not yet a choice of every project.
+    if (value === null && draftProjects.length === 0) return false;
+    if (draftMode === "all") return true;
     const hit = projectMatches(proj, draftProjects);
     return draftMode === "only" ? hit : !hit;
   };
 
   const switchMode = (nextMode: ProjectsScopeMode) => {
     if (nextMode === draftMode && value !== null) return;
+    // "Only" starts with personal chats off (below). Before anything is saved
+    // that is not the person's choice, so the other modes start from the default.
+    const personal = value === null ? projectsScopeAllowsPersonalChats(normalized) : draftPersonal;
     if (nextMode === "all") {
       setDraftMode("all");
       setDraftProjects([]);
-      commit("all", [], draftPersonal);
+      setDraftPersonal(personal);
+      commit("all", [], personal);
       return;
     }
     if (nextMode === "only" && value === null) {
@@ -129,7 +135,8 @@ export function ProjectScopePicker({
     const unticked = value === null ? [] : projects.filter((p) => !isTicked(p)).map((p) => p.key.toLowerCase());
     setDraftMode("except");
     setDraftProjects(unticked);
-    if (unticked.length > 0) commit("except", unticked, draftPersonal);
+    setDraftPersonal(personal);
+    if (unticked.length > 0) commit("except", unticked, personal);
   };
 
   const toggleProject = (proj: ProjectScopeOption) => {
@@ -228,7 +235,7 @@ export function ProjectScopePicker({
         </div>
       ) : emptyExcept ? (
         <div className="ade-scope-footer-hint">
-          <span>Untick any project to leave it out.</span>
+          <span>{value === null ? "Pick a project to leave out." : "Untick any project to leave it out."}</span>
         </div>
       ) : null}
     >

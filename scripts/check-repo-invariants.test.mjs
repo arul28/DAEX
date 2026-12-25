@@ -9,6 +9,7 @@ import {
   checkAppVersionReads,
   checkBrainServicesWithoutElectron,
   checkD1MigrationNumbers,
+  checkDeployWebPaths,
   checkDevHarnessGuards,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
@@ -53,6 +54,19 @@ describe("check-repo-invariants", () => {
       mainWith(`${turnsOn}\nif (${guard} && devHarnessActive) skip();`);
       const inShim = `if (${guard} && !app.isPackaged\n  && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")) check();`;
       write("src/main/bootShimEntry.ts", `declare const __ADE_DEV_HARNESS__: boolean | undefined;\n${inShim}\n`);
+      write("src/preload/preload.ts", [
+        'import {',
+        '  DEV_HARNESS_ARGV,',
+        '} from "../shared/packageChannel";',
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        `const app = { ...(${guard} && process.argv.includes(DEV_HARNESS_ARGV)\n  ? { devHarness: true }\n  : {}) };`,
+        "",
+      ].join("\n"));
+      write("src/renderer/Page.tsx", [
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        `const shown = open && !(${guard} && window.ade?.app?.devHarness);`,
+        "",
+      ].join("\n"));
       assert.deepEqual(checkDevHarnessGuards(dir), []);
 
       for (const broken of [
@@ -62,6 +76,18 @@ describe("check-repo-invariants", () => {
         "if (__ADE_DEV_HARNESS__) skip();",
         `const harness = ${guard};`,
         `const isHarness = () => ${guard};`,
+        // The guard is written out, but the build keeps the code after it.
+        `if (${guard} && devHarnessActive || true) skip();`,
+        `if (${guard} || devHarnessActive) skip();`,
+        `if (${guard} && devHarnessActive) skip(); else logDevHarness("off");`,
+        `run(${guard} && devHarnessActive);`,
+        `const options = { on: ${guard} && devHarnessActive };`,
+        // Another name of the mode, with no guard at all.
+        "devHarnessActive = true;",
+        'if (process.env.DAEX_DEV_HARNESS === "1") skip();',
+        "if (process.argv.includes(DEV_HARNESS_ARGV)) skip();",
+        "if (window.ade?.app?.devHarness) skip();",
+        'import { DEV_HARNESS_ARGV as flag } from "../shared/packageChannel";',
       ]) {
         mainWith(broken);
         assert.ok(checkDevHarnessGuards(dir).length > 0, broken);
@@ -431,6 +457,55 @@ describe("check-repo-invariants", () => {
       const errors = checkD1MigrationNumbers(dir, onMain);
       assert.equal(errors.length, 5);
       assert.match(errors[1], /0154_b\.sql: 0154_a\.sql has the same number/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a web surface whose deploy filter or trigger misses a file that it bundles", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      const workflow = (triggers, webclient) => write(".github/workflows/deploy-web.yml", [
+        "on:", "  push:", "    paths:", ...triggers.map((glob) => `      - "${glob}"`),
+        "          filters: |",
+        "            website:", '              - "apps/web/**"',
+        "            webclient:", ...webclient.map((glob) => `              - "${glob}"`), "",
+        "            relay:", '              - "apps/relay/**"', "  website:", "",
+      ].join("\r\n"));
+      const triggers = ["apps/web/**", "apps/relay/**", "apps/desktop/src/renderer/**", "apps/desktop/gate.config.cjs", "apps/shared/*.ts"];
+      const webclient = ["apps/desktop/src/renderer/**", "apps/desktop/gate.config.cjs", "apps/shared/*.ts"];
+      write("apps/web/src/main.tsx", "export {};\n");
+      write("apps/web/src/entry-server.tsx", "export {};\n");
+      write("apps/relay/wrangler.jsonc", '{\n  "main": "src/index.ts"\n}\n');
+      write("apps/relay/src/index.ts", 'import type { A } from "../../shared/types";\nimport { type B } from "../../shared/types";\nexport const text = `\nimport "../../gone";\n`;\n');
+      write("apps/desktop/src/renderer/webclient/linkStatus/main.ts", "export {};\n");
+      write("apps/desktop/src/renderer/webclient/main.tsx", 'import "./gate.css";\nconst plans = import("../../../../shared/plans");\n');
+      write("apps/desktop/src/renderer/webclient/gate.css", '@config "../../../gate.config.cjs";\n');
+      write("apps/desktop/gate.config.cjs", "module.exports = {};\n");
+      write("apps/shared/plans.ts", "export {};\n");
+      write("apps/shared/types.ts", "export type A = 1;\nexport type B = 2;\n");
+      workflow(triggers, webclient);
+      assert.deepEqual(checkDeployWebPaths(dir), []);
+
+      for (const missing of ["apps/desktop/gate.config.cjs", "apps/shared/*.ts"]) {
+        workflow(triggers, webclient.filter((glob) => glob !== missing));
+        assert.equal(checkDeployWebPaths(dir).length, 1, `filter without ${missing}`);
+        workflow(triggers.filter((glob) => glob !== missing), webclient);
+        assert.equal(checkDeployWebPaths(dir).length, 1, `trigger without ${missing}`);
+      }
+      // One folder level is less than the whole folder.
+      workflow(["apps/relay/*", ...triggers.filter((glob) => glob !== "apps/relay/**")], webclient);
+      assert.equal(checkDeployWebPaths(dir).length, 1);
+
+      // An import that the check cannot follow is an error, not silence.
+      workflow(triggers, webclient);
+      write("apps/relay/src/index.ts", 'import "./gone";\n');
+      assert.equal(checkDeployWebPaths(dir).length, 1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

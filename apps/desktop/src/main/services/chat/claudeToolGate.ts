@@ -184,6 +184,7 @@ export const CLAUDE_PLAN_MODE_REFUSAL = "Plan mode is inspect-only. Present the 
 export const CLAUDE_PINNED_PLAN_MODE_REFUSAL = "This session is pinned to full access and cannot enter plan mode. Continue directly using your operator tools.";
 const CLAUDE_PLAN_CARD_SKEW_REFUSAL = "This chat is in plan mode, but Claude Code has not switched to it yet, so the user would not see this card. Write the plan or question as your reply and end your turn.";
 const CLAUDE_PLAN_SUBAGENT_MODE_REFUSAL = "Plan mode is inspect-only, so a subagent cannot be started with a mode that makes changes. Start it again without `mode`.";
+const CLAUDE_PLAN_SUBAGENT_ISOLATION_REFUSAL = "Plan mode is inspect-only, so a subagent cannot get its own worktree or remote machine, where plan mode would not hold it. Start it again without `isolation`.";
 /** The `mode` a subagent may name in plan mode. Any other lets it change something without asking. */
 const CLAUDE_PLAN_SUBAGENT_MODES: ReadonlySet<string> = new Set(["plan", "default"]);
 
@@ -236,9 +237,11 @@ export function claudePlanModeFence(call: ClaudePlanFenceCall): { inPlanMode: bo
     if ((tool === "exitplanmode" || tool === "askuserquestion") && call.sessionInPlanMode && call.cliMode === "bypassPermissions") {
       return verdict(CLAUDE_PLAN_CARD_SKEW_REFUSAL);
     }
-    const mode = call.input?.mode;
-    if ((tool === "agent" || tool === "task") && mode != null && !CLAUDE_PLAN_SUBAGENT_MODES.has(String(mode))) {
-      return verdict(CLAUDE_PLAN_SUBAGENT_MODE_REFUSAL);
+    if (tool === "agent" || tool === "task") {
+      const mode = call.input?.mode;
+      if (mode != null && !CLAUDE_PLAN_SUBAGENT_MODES.has(String(mode))) return verdict(CLAUDE_PLAN_SUBAGENT_MODE_REFUSAL);
+      const isolation = call.input?.isolation;
+      if (isolation != null && String(isolation).trim()) return verdict(CLAUDE_PLAN_SUBAGENT_ISOLATION_REFUSAL);
     }
   }
   return verdict(claudeToolCallAllowedInPlanMode(call.toolName, call.input, call.folder) ? null : CLAUDE_PLAN_MODE_REFUSAL);

@@ -529,9 +529,12 @@ Code that more than one Worker needs lives in `apps/worker-common/src/`: the
 Sentry options and scrubber, the PostHog Logs sender, the check for transient
 Cloudflare errors, the guest relay token, and the hash, secret compare and
 display text helpers. It has no package: a Worker imports it by a relative path
-and Wrangler bundles it. A Worker that imports it must list
-`apps/worker-common/**` in its `deploy-web.yml` filter
-(`check-repo-invariants.mjs` checks this).
+and Wrangler bundles it.
+
+`deploy-web.yml` deploys a Worker, the public site or the web client only when
+a path in its filter changed. Each filter must list every file that the surface
+bundles, also the ones from another app (`check-repo-invariants.mjs` follows
+the imports and checks this).
 
 Worker tests run their SQL on `apps/worker-common/test/sqliteD1.ts`: D1 over
 `node:sqlite` with the Worker's real migrations, which each Worker binds in its

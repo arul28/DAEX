@@ -95,19 +95,34 @@ export async function encodeDisplayCopy(
 /** The longest side a JPEG header can state. */
 export const MAX_JPEG_EDGE_PX = 65_535;
 
+/** The second try for a PNG over the reader's limit, when the first copy is over it too. */
+const OVER_LIMIT_JPEG_QUALITY = 65;
+
 /**
  * A JPEG of a PNG the caller has already checked, at its own pixel size, so a
  * point in the copy is the same point in the picture. Transparent parts go
  * onto white. Null when the copy saves less than a fifth of the bytes (a flat
- * screenshot is often smaller as PNG). Throws when the codec fails.
+ * screenshot is often smaller as PNG). A PNG over `maxBytes`, the most the
+ * reader takes, cannot go as it is: then any copy within `maxBytes` will do,
+ * and null means none fits. Throws when the codec fails.
  */
-export async function encodeFullSizeJpeg(bytes: Buffer, quality: number, pause: CodecPause): Promise<CodecDisplayResult> {
+export async function encodeFullSizeJpeg(
+  bytes: Buffer,
+  quality: number,
+  pause: CodecPause,
+  maxBytes: number = Number.POSITIVE_INFINITY,
+): Promise<CodecDisplayResult> {
   await pause();
   const decoded = decodePng(bytes);
-  await pause();
-  const data = encodeJpegRgba(decoded, quality);
-  if (data.byteLength > bytes.byteLength * 0.8) return null;
-  return { data, width: decoded.width, height: decoded.height };
+  const overLimit = bytes.byteLength > maxBytes;
+  const largest = overLimit ? maxBytes : bytes.byteLength * 0.8;
+  const qualities = overLimit && quality > OVER_LIMIT_JPEG_QUALITY ? [quality, OVER_LIMIT_JPEG_QUALITY] : [quality];
+  for (const attempt of qualities) {
+    await pause();
+    const data = encodeJpegRgba(decoded, attempt);
+    if (data.byteLength <= largest) return { data, width: decoded.width, height: decoded.height };
+  }
+  return null;
 }
 
 function decodePng(bytes: Buffer): Rgba {

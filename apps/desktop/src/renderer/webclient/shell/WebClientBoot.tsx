@@ -19,7 +19,7 @@ import {
   webSignupEntry,
   webSignupSource,
 } from "../preConnectAnalytics";
-import { isAppRoute, WELCOME_PATH } from "./appRoutes";
+import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingPage, readPendingTarget, stashPendingPage, stashPendingTarget } from "./pendingTarget";
@@ -232,8 +232,10 @@ export function WebClientBoot() {
       if (signInRoute) window.history.replaceState(null, "", WELCOME_PATH);
       // A link in this URL replaces any stored one. A stored link keeps its own
       // age, so revisiting DAEX Web does not keep an abandoned link alive.
-      const linkInUrl = path === "/open" || isAppRoute(path);
+      // A plain start is no link: a reload of the sign-in page, or of the page
+      // the sign-in came back to, keeps the stored one.
       const searchAtBoot = window.location.search;
+      const linkInUrl = path === "/open" || (isAppRoute(path) && !isPlainStart(path, searchAtBoot));
       const wasCallback = path === "/account/callback";
       let signInGatePreload: Promise<unknown> | null = null;
       if (!wasCallback) {

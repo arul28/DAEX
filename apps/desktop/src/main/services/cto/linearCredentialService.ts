@@ -18,6 +18,7 @@ import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/cr
 import { findProjectHome } from "../projects/projectHome";
 import { createLinearTokenRefresher } from "./linearTokenRefresher";
 import { createLinearUnsavedChange } from "./linearUnsavedChange";
+import { createLinearUnsavedDisconnect } from "./linearHomeFile";
 import { writeFileAtomic } from "../state/durableFile";
 import { BRAND } from "../../../shared/brand";
 
@@ -474,6 +475,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   ): void => {
     tokenRefresher.forgetOtherOwner();
     assertProjectIsThere();
+    if (!record) deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY);
     if (credentialStore) {
       persistMachineTokenLocally(record, source, refreshSource);
       unlinkIfExists(tokenPath);
@@ -668,6 +670,12 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       return toAccountCredential(readLocalStoredToken());
     },
     storeIsUnreadable,
+    disconnect: createLinearUnsavedDisconnect({
+      projectRoot,
+      store: "desktop",
+      onFailure: (operation, error) => args.logger?.warn("linear_sync.unsaved_disconnect_failed", { operation, error: getErrorMessage(error) }),
+    }),
+    writeDisconnect: () => persistTokenLocally(null),
   });
 
   /** A sign-out counts at once. If the store refuses it, it stays in use and is saved later. */
@@ -719,6 +727,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
   const accountSync = createLinearAccountSync({
     projectRoot,
+    store: "desktop",
     getAccountVault: args.getAccountVault,
     getAccountUserId: args.getAccountUserId,
     getAbsentAccountUserId: args.getAbsentAccountUserId,
@@ -731,6 +740,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       return toAccountCredential(readLocalStoredToken());
     },
     localAccountUserId: () => getCredentialProvenance(MACHINE_TOKEN_KEY).accountUserId,
+    holdsAccountCredential: () => [MACHINE_TOKEN_KEY, MACHINE_REFRESH_TOKEN_KEY].some((key) => getCredentialProvenance(key).source === "account"),
     sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
     setSharedWith: (accountUserId) => accountUserId
       ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))

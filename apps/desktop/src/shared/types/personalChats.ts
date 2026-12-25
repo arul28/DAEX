@@ -312,6 +312,8 @@ export type PersonalChatCallOptions = {
   signal?: AbortSignal;
   /** True only when the person's own desktop, web or phone client made the call. */
   userClient?: boolean;
+  /** The chat the calling connection runs in. A row report (`setSessionStatusNote`, …) may name only that chat. */
+  callerSessionId?: string | null;
 };
 
 export type PersonalChatScopeContract = {

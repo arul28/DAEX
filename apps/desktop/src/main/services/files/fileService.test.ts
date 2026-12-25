@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
+import { decode as decodeJpeg } from "jpeg-js";
+import { PNG } from "pngjs";
 import * as git from "../git/git";
 import * as exchange from "../shared/replaceKeepingOriginal";
 import { createDiffService } from "../diffs/diffService";
@@ -315,6 +317,30 @@ describe("fileService", () => {
       }
     } finally {
       removeTestTree(projectRoot);
+      removeTestTree(laneRoot);
+    }
+  });
+
+  it("sends a screenshot over the picture limit as a JPEG of the same size, only when asked and never to a guest", async () => {
+    const laneRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-screenshot-")));
+    const service = createFileService({ laneService: createLaneServiceStub(laneRoot) });
+    try {
+      const png = new PNG({ width: 1500, height: 1000 });
+      for (let at = 0; at < png.data.length; at += 4) png.data.set([(at >> 9) & 255, (at >> 14) & 255, 90, 255], at);
+      const bytes = PNG.sync.write(png, { deflateLevel: 0 });
+      expect(bytes.byteLength).toBeGreaterThan(2_500_000);
+      fs.writeFileSync(path.join(laneRoot, "shot.png"), bytes);
+      const read = (more: Record<string, unknown>) => service.readFile({ workspaceId: "workspace-1", path: "shot.png", maxImageBytes: 2_500_000, ...more });
+
+      const copy = await read({ compressPngForInline: true });
+      expect(copy).toMatchObject({ mimeType: "image/jpeg", size: bytes.byteLength, jpegCopyOf: { mimeType: "image/png", width: 1500, height: 1000 } });
+      const shown = decodeJpeg(Buffer.from(copy.content, "base64"), { useTArray: true });
+      expect([shown.width, shown.height]).toEqual([1500, 1000]);
+      for (const refused of [{}, { compressPngForInline: true, refuseIgnored: true }]) {
+        expect(await read(refused)).toMatchObject({ content: "" });
+      }
+      expect(fs.readFileSync(path.join(laneRoot, "shot.png")).equals(bytes)).toBe(true);
+    } finally {
       removeTestTree(laneRoot);
     }
   });

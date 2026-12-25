@@ -23,9 +23,9 @@ import type { WebMachineEntry } from "../workspace/webWorkspaceModel";
 import { WebMachineSessionManager } from "../workspace/WebMachineSessionManager";
 import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from "../workspace/webWorkspaceModel";
 import { machineCatalogKey } from "../workspace/machineIdentity";
-import { isAppRoute, WELCOME_PATH } from "./appRoutes";
+import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
 import { isActivityRoute } from "../../lib/legacyRoutes";
-import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
+import { forgetPendingLinkSavedBy, pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
 import { WEB_CLOUD_SETTINGS_PATH, peekCloudLink, takeCloudLink } from "./cloudPlanLink";
 import { hasGithubCloudConnectIntent, peekGithubReturn } from "../../lib/githubCloudReturn";
 import {
@@ -259,12 +259,18 @@ export function WebClientRoot({
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
-  useEffect(() => accountClient.onSessionCleared(() => {
+  useEffect(() => accountClient.onSessionCleared((signedOut) => {
     // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
     // account switch). Initial anonymous -> signed-in bootstrap also clears
     // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
     if (browserAccountIsSignedIn(accountRef.current.state)) {
       resetWebClientAnalyticsIdentity();
+      // A link this account left waiting must not open for the next one. After
+      // an expiry, another tab may already hold a newer link for its sign-in.
+      ownedLinkRunRef.current += 1;
+      setOwnedLink(null);
+      pendingTargetRef.current = null;
+      forgetPendingLinkSavedBy(signedOut ? Number.POSITIVE_INFINITY : pendingTargetHeldAtRef.current);
     }
   }), [accountClient]);
   useEffect(() => {
@@ -778,6 +784,7 @@ export function WebClientRoot({
       claimWindowStripForAccount(snapshot.userId);
       const linkTarget = readHeldTarget();
       const linkSavedAtMs = readHeldTargetSavedAtMs();
+      const runId = ++ownedLinkRunRef.current;
       const ownedLinkTarget = isOwnedOrAccountLink(linkTarget) ? linkTarget : null;
       const targetPathsLoad = loadTargetPaths();
       // Awaited below; a failure there reaches the error screen with Retry.
@@ -797,14 +804,13 @@ export function WebClientRoot({
       // card. A connect started anywhere else (a chat's draft, Settings) comes back
       // there through the usual restore, with its toast.
       const githubCloudReturn = githubReturn?.status === "ok" && hasGithubCloudConnectIntent()
-        && (path === "/" || path === WELCOME_PATH) && !window.location.search;
+        && isPlainStart(path, window.location.search);
       if (githubCloudReturn) {
         clearPendingTarget();
         initialPath = WELCOME_PATH;
       } else if (ownedLinkTarget) {
         // A chat, lane or PR link names its machine and project: go there, not
         // to whatever this browser had open last.
-        const runId = ++ownedLinkRunRef.current;
         // Each step stays on screen, ticked, so a slow one is plain to see.
         const steps: string[] = [];
         const result = await resolveOwnedTarget(ownedLinkTarget, installed.adapter, (message) => {
@@ -814,7 +820,8 @@ export function WebClientRoot({
           setPhase({ kind: "booting", title: "Opening your link", message, done });
         });
         if (disposed) return;
-        const landing = result ? settleOwnedLink(result, linkSavedAtMs) : null;
+        // A session that ended while the link was opening already dropped it.
+        const landing = result && ownedLinkRunRef.current === runId ? settleOwnedLink(result, linkSavedAtMs) : null;
         if (landing) {
           initialPath = landing;
         } else {
@@ -841,7 +848,7 @@ export function WebClientRoot({
         // After a sign-in, the page the person first asked for waits in storage.
         // It opens only from the plain start address: any other address is where
         // this tab was, and goes first.
-        const plainStart = (path === "/" || path === WELCOME_PATH) && !window.location.search;
+        const plainStart = isPlainStart(path, window.location.search);
         const accountPage = restoredTarget
           ? null
           : isUpstreamRoute(path) || isActivityRoute(path) ? path : plainStart ? readPendingPage() : null;
@@ -1035,6 +1042,7 @@ export function WebClientRoot({
       signIn,
       async signOut() {
         resetWebClientAnalyticsIdentity();
+        dismissOwnedLink();
         clearDpopSecretHashCache();
         const snapshot = await accountClient.signOut();
         setAccount(snapshot);

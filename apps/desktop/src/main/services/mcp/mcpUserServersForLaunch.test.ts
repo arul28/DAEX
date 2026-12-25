@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { trackedCliUserMcpFlags } from "../../../shared/cliLaunch";
+import { codexConfiguredMcpServers } from "./codexMcpOff";
 import { createChatUserMcp, type ClaudeMcpOptions } from "./chatUserMcp";
 import { claudeNativeServers, claudeUserServersForLaunch, codexNativeServers, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { createNpxDirectLauncher, npxCacheInstallDir } from "./npxDirectLaunch";
@@ -374,6 +375,67 @@ describe("the user's MCP servers at launch", () => {
       expect(options.settings).toEqual(denied ? { deniedMcpServers: [{ serverName: "elsewhere" }] } : undefined);
     });
 
+    it("reads the project's copy from the launch's own folder and account, not from this machine's login", () => {
+      const [accountHome, loginHome, mainCheckout] = ["claude-account", "claude-login", "main"].map((name) => path.join(root, name)) as [string, string, string];
+      const approved = { projects: { [project]: { enabledMcpjsonServers: ["elsewhere"] } } };
+      const repo = JSON.stringify({ mcpServers: { elsewhere: http("repo") } });
+      write(path.join(accountHome, ".claude.json"), JSON.stringify({ mcpServers: { elsewhere: http("elsewhere") } }));
+      write(path.join(loginHome, ".claude.json"), JSON.stringify(approved));
+      write(path.join(project, ".mcp.json"), repo);
+      vi.stubEnv("CLAUDE_CONFIG_DIR", loginHome);
+      const blocked = resolveNativeMcpBlock({ adeHome, projectRoot: project });
+      const off = () => claudeNativeServers({
+        env: { CLAUDE_CONFIG_DIR: accountHome }, cwd: project, projectRoots: [mainCheckout], settingSources: ["user", "project", "local"], blocked,
+      }).filter((server) => server.blocked).map((server) => server.name);
+
+      // Only the login approved the project's copy, so this account runs the user's.
+      expect(off()).toEqual(["elsewhere"]);
+      write(path.join(accountHome, ".claude.json"), JSON.stringify({ mcpServers: { elsewhere: http("elsewhere") }, ...approved }));
+      expect(off()).toEqual([]);
+      // The main checkout's file is not the one a worktree's Claude loads.
+      fs.rmSync(path.join(project, ".mcp.json"));
+      write(path.join(mainCheckout, ".mcp.json"), repo);
+      expect(off()).toEqual(["elsewhere"]);
+    });
+
+    it("counts a server already off in the CLI's own config as neither started nor kept out", () => {
+      const [claudeHome, codexHome] = ["claude-account", "codex-account"].map((name) => path.join(root, name)) as [string, string];
+      const names = { elsewhere: http("elsewhere"), disabled: http("disabled") };
+      write(path.join(claudeHome, ".claude.json"), JSON.stringify({ mcpServers: names, projects: { [project]: { disabledMcpServers: ["elsewhere"] } } }));
+      const table = (name: string, more = "") => `[mcp_servers.${name}]\nurl = "${http(name).url}"\n${more}`;
+      write(path.join(codexHome, "config.toml"), table("elsewhere", "enabled = false\n") + table("disabled"));
+      const blocked = resolveNativeMcpBlock({ adeHome, projectRoot: project });
+      const claude = { CLAUDE_CONFIG_DIR: claudeHome };
+      const codex = { CODEX_HOME: codexHome };
+      const expected = [{ name: "elsewhere", own: true, blocked: false, disabled: true }, { name: "disabled", own: true, blocked: true }];
+
+      expect(claudeNativeServers({ env: claude, baseEnv: claude, cwd: project, settingSources: ["user", "project", "local"], blocked })).toEqual(expected);
+      expect(codexNativeServers({ env: codex, baseEnv: codex, cwd: project, blocked })).toEqual(expected);
+      // The project's file can turn Codex's back on, and then it has to be kept out.
+      write(path.join(project, ".codex", "config.toml"), "[mcp_servers.elsewhere]\nenabled = true\n");
+      expect(codexNativeServers({ env: codex, baseEnv: codex, cwd: project, blocked })[0]).toEqual({ name: "elsewhere", own: true, blocked: true });
+    });
+
+    it("leaves a registry server to the provider's copy only when that copy starts", () => {
+      const home = path.join(root, "codex-account");
+      vi.stubEnv("CODEX_HOME", home);
+      const table = (name: string, url: string, more = "") => `[mcp_servers.${name}]\nurl = "${url}"\n${more}`;
+      const left = (configs: { user?: string; repo?: string }) => {
+        write(path.join(home, "config.toml"), configs.user ?? "");
+        write(path.join(project, ".codex", "config.toml"), configs.repo ?? "");
+        return [...createChatUserMcp({ projectRoot: project }).registryServersLeftToProvider(
+          { provider: "codex", cwd: project, env: { CODEX_HOME: home }, blocked: resolveNativeMcpBlock({ adeHome, projectRoot: project }) },
+          { registry: http("shared") },
+        )];
+      };
+
+      expect(left({ user: table("mine", http("shared").url) })).toEqual(["registry"]);
+      expect(left({ user: table("mine", http("shared").url, "enabled = false\n") })).toEqual([]);
+      // Switched off here by its name, but the project's server of that name is its own and still runs.
+      expect(left({ repo: table("elsewhere", http("shared").url) })).toEqual(["registry"]);
+      expect(left({ user: table("elsewhere", http("shared").url) })).toEqual([]);
+    });
+
     it("takes no copy away for its project scope when the project is not known", () => {
       const blocked = resolveNativeMcpBlock({ adeHome, projectRoot: null });
       expect(blocked?.("elsewhere", http("elsewhere"), new Set())).toBe(false);
@@ -385,6 +447,24 @@ describe("the user's MCP servers at launch", () => {
       const personal = resolveNativeMcpBlock({ adeHome, projectRoot: null, isPersonalChat: true });
       expect(personal?.(name, http(name), new Set([name]))).toBe(true);
       expect(personal?.("sentry-personal", http("sentry"), new Set(["sentry-personal"]))).toBe(false);
+    });
+  });
+
+  it("reads the Codex project files of every folder up to the repository's, and none above it", () => {
+    const home = path.join(root, "home");
+    const app = path.join(root, "repo", "pkg", "app");
+    const config = (dir: string, text: string) => write(path.join(dir, ".codex", "config.toml"), text);
+    write(path.join(home, "config.toml"), `[mcp_servers.home]\ncommand = "h"\n`);
+    config(root, `[mcp_servers.outside]\ncommand = "o"\n`);
+    config(path.join(root, "repo"), `[mcp_servers.repo]\ncommand = "far"\n[mcp_servers.shared]\nurl = "https://shared.test"\n[mcp_servers.home]\ncommand = "x"\n`);
+    config(path.join(root, "repo", "pkg"), `[mcp_servers.repo]\ncommand = "near"\n[mcp_servers.shared]\nenabled = true\n`);
+    config(app, `[mcp_servers.app]\ncommand = "a"\n`);
+    // Outside a repository Codex reads only the folder it starts in.
+    expect([...codexConfiguredMcpServers(home, app).keys()]).toEqual(["home", "app"]);
+    // A lane's `.git` is a file.
+    write(path.join(root, "repo", ".git"), "gitdir: elsewhere\n");
+    expect(Object.fromEntries(codexConfiguredMcpServers(home, app))).toEqual({
+      home: {}, app: { command: "a" }, repo: { command: "near" }, shared: { url: "https://shared.test" },
     });
   });
 
