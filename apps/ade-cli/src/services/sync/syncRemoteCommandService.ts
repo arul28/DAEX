@@ -7544,7 +7544,7 @@ function registerMacDesktopRemoteCommands({
         ? Math.round(payload.limit)
         : null;
       const limit = Math.max(1, Math.min(200, requestedLimit ?? 200));
-      const observation = await macDesktopService.observe({ laneId, limit, map: false });
+      const observation = await macDesktopService.observe({ laneId, limit, map: false, includeScreenshot: true });
       const status = await macDesktopService.getStatus({ laneId });
       const origin = status.display?.origin ?? { x: 0, y: 0 };
       return {
