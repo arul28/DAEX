@@ -2808,7 +2808,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       return { ...files, host: "bots" };
     }
     const memoryDir = path.join(resolveAdeLayout(project.rootPath).adeDir, "cto");
-    // Looked at first: opening the project makes the folder.
+    // Looked at first: opening the project makes the folder. One that is open already has it anyway: the server counted the
+    // files that came, and what the account copy has and this folder lacks comes from there (`noteFilesMoved`).
     const arrived = fs.existsSync(memoryDir);
     const host = await localHost(botId, { kind: "local", host: "project", projectId: project.projectId, bot: registry.get(botId) });
     return {

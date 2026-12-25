@@ -40652,6 +40652,16 @@ async function runServe(
         arriving: () => cloudScoutsArriving(layout.adeDir),
         clearArriving: () => clearCloudScoutsArriving(layout.adeDir),
         leftAskFile: cloudScoutsToTakeFile(layout.adeDir),
+        computerThere: async (instanceId) => {
+          const api = await accountCloudApi();
+          if (!api) throw new Error("the account server couldn't be asked");
+          const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
+          // Its own read, not the list: a kept or partial list may leave out a computer that is there.
+          return await api.computer(instanceId).then(({ status }) => status !== "deleted" && status !== "deleting", (error: unknown) => {
+            if (error instanceof CloudApiError && error.status === 404) return false;
+            throw error;
+          });
+        },
         holdAwake: async (work) => (holdCloudWork ? await holdCloudWork("move", 10 * 60_000, work, { noteUse: false }) : await work()),
         logger: headlessProjectLogger,
       });

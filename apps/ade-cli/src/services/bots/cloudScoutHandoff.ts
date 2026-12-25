@@ -29,7 +29,8 @@
  * that ask on this computer's disk too (`CLOUD_SCOUTS_TO_TAKE_FILE`): however
  * long the account can't be reached, and after a restart, this computer goes on
  * with it by itself (`finishLeft`). Nothing else would: the Scouts' homes name a
- * computer that is gone.
+ * computer that is gone. It asks the account first whether that is so: an old
+ * computer that is there after all keeps its Scouts.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -90,6 +91,8 @@ export type CloudScoutHandoffDeps = {
   clearArriving: () => void;
   /** The ask the server left here (`cloudScoutsToTakeFile`). */
   leftAskFile: string;
+  /** Whether this DAEX Cloud computer is there. Throws when nobody can say. */
+  computerThere: (instanceId: string) => Promise<boolean>;
   /** Keeps this computer awake while the work runs. */
   holdAwake: <T>(work: () => Promise<T>) => Promise<T>;
   logger: { info: (event: string, meta?: Record<string, unknown>) => void; warn: (event: string, meta?: Record<string, unknown>) => void };
@@ -103,6 +106,8 @@ class NotWhole extends Error {}
 
 /** Between two tries of an ask the server left here; the last goes on. Each try keeps the computer awake for a while, and an account that can't be reached may stay so for hours. */
 const LEFT_ASK_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
+/** An old computer that is still there this long after the ask was left never went: the ask is dropped. */
+const LEFT_ASK_KEPT_MS = 24 * 60 * 60_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -363,15 +368,38 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
   let nextTry: ReturnType<typeof setTimeout> | null = null;
   let tries = 0;
 
-  /** Goes on with an ask the server left here, until it is done. Nothing without one. */
+  const finishLeftLater = (): void => {
+    if (nextTry || !fs.existsSync(deps.leftAskFile)) return;
+    nextTry = setTimeout(() => { nextTry = null; finishLeft(); }, LEFT_ASK_RETRY_MS[Math.min(tries, LEFT_ASK_RETRY_MS.length - 1)]);
+    tries += 1;
+    nextTry.unref?.();
+  };
+
+  /**
+   * Goes on with an ask the server left here, until it is done. Nothing
+   * without one. The server takes the ask back when the old computer is there
+   * after all, but it can't on a computer that rests or doesn't answer then.
+   */
   const finishLeft = (): void => {
     let ask: CloudScoutHandoffAsk | null = null;
+    let leftAt = 0;
     try {
       ask = readCloudScoutHandoffAsk(JSON.parse(fs.readFileSync(deps.leftAskFile, "utf8")) as Record<string, unknown>);
+      leftAt = fs.statSync(deps.leftAskFile).mtimeMs;
     } catch {
       // None (the usual case).
     }
-    if (ask) void adopt(ask);
+    if (!ask) return;
+    const { from } = ask;
+    void deps.computerThere(from.instanceId).then((there) => {
+      if (!there) return void adopt(ask);
+      logger.info("bots.cloud_handoff_old_computer_there", { from: from.instanceId });
+      if (now().getTime() - leftAt > LEFT_ASK_KEPT_MS) deps.clearArriving();
+      else finishLeftLater();
+    }).catch((error: unknown) => {
+      logger.warn("bots.cloud_handoff_old_computer_unread", { from: from.instanceId, error: errorText(error) });
+      finishLeftLater();
+    });
   };
 
   /** Takes the old computer's Scouts over. One run at a time: a call meanwhile gets that run's answer. */
@@ -385,10 +413,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
       .finally(() => {
         running = null;
         // Still there: the run didn't get to its end (`clearArriving`).
-        if (nextTry || !fs.existsSync(deps.leftAskFile)) return;
-        nextTry = setTimeout(() => { nextTry = null; finishLeft(); }, LEFT_ASK_RETRY_MS[Math.min(tries, LEFT_ASK_RETRY_MS.length - 1)]);
-        tries += 1;
-        nextTry.unref?.();
+        finishLeftLater();
       });
     return running;
   };

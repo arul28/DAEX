@@ -2930,7 +2930,9 @@ no answer starts no move.
   (`--source-gone`), its projects first. The ask also stays on its disk
   (`$ADE_HOME/cloud/scouts-to-take.json`): when the server stops asking after an
   hour, its DAEX goes on by itself, also after a restart, until the scouts live
-  there, after 1, 5 and then every 15 minutes. **It can't be deleted:** it is no
+  there, after 1, 5 and then every 15 minutes. It first asks the account whether
+  the old computer is gone: one that is there keeps its scouts, and the ask is
+  dropped after a day. **It can't be deleted:** it is no
   longer the scout's computer (`cloud_bot_computers.unlinked_at`; the row stays, or
   the provider's metadata would link it again), so nothing starts it as one, and its
   DAEX refuses to host a scout whose home is elsewhere.

@@ -82,7 +82,7 @@ const CANDIDATES_SQL = `
  * scouts that went along live on that one, and their saved chats and waiting
  * messages keep the old computer's key. One that a move left behind
  * (`unlinked_at`) was a computer like any other after it: with a lane backed up
- * there since, it has work of its own, and keeps all of it. Once purged, none of the `exists` checks match so it is
+ * or a chat worked on there since, it has work of its own, and keeps all of it. Once purged, none of the `exists` checks match so it is
  * never read again. Binds: the check cutoff, the limit.
  */
 const KEPT_DATA_CANDIDATES_SQL = `
@@ -90,8 +90,10 @@ const KEPT_DATA_CANDIDATES_SQL = `
   join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
   where b.launched = 1 and (b.release_checked_at is null or b.release_checked_at < ?)
     and c.deleted_at is not null and c.machine_key is not null
-    and (b.unlinked_at is null or not exists (
-      select 1 from cloud_lane_backups x where x.user_id = c.user_id and x.machine_key = c.machine_key and x.updated_at > b.unlinked_at
+    and (b.unlinked_at is null or not (
+      exists (select 1 from cloud_lane_backups x where x.user_id = c.user_id and x.machine_key = c.machine_key and x.updated_at > b.unlinked_at)
+      or exists (select 1 from cloud_chat_copies x where x.user_id = c.user_id and x.machine_key = c.machine_key and coalesce(x.last_activity_at, x.updated_at) > b.unlinked_at)
+      or exists (select 1 from cloud_session_copies x where x.user_id = c.user_id and x.machine_key = c.machine_key and coalesce(x.last_activity_at, x.updated_at) > b.unlinked_at)
     ))
     and not exists (
       select 1 from cloud_computers o

@@ -158,9 +158,17 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
 
     cloudHomes = [];
     harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, MADE);
-    // A lane backed up there after the move is the person's own work: nothing of that computer goes with the scout.
+    // A lane backed up there after the move, or a chat, is the person's own work: nothing of that computer goes with the scout.
     expect(await kept()).toBe(1);
     harness.exec("update cloud_lane_backups set updated_at = ?", NOW - 2 * DAY);
+    const mine = { user_id: OWNER, machine_key: "key-scout", r2_key: "chats/own", updated_at: NOW };
+    harness.insert("cloud_chat_copies", { ...mine, chat_id: "own-chat", last_activity_at: NOW - HOUR });
+    expect(await kept()).toBe(1);
+    harness.exec("delete from cloud_chat_copies");
+    harness.insert("cloud_session_copies", { ...mine, session_id: "own-cli", kind: "cli", last_activity_at: NOW - HOUR });
+    expect(await kept()).toBe(1);
+    // Saved again since without any work: a chat from before the move.
+    harness.exec("update cloud_session_copies set last_activity_at = ?", NOW - 2 * DAY);
     expect(await kept()).toBe(0);
   });
 

@@ -48,6 +48,8 @@ function computer(homes: Partial<Record<BotId, BotHome>> = { [OWN]: onOld }) {
   const rows = new Map<string, { scope: string; key: string; value: unknown; updatedAt: string }>();
   let revision = 0;
   const account = { online: true, confirms: true, takesWrites: true };
+  /** Whether the account still has the old computer; an error: it can't be asked. */
+  const old: { there: boolean | Error } = { there: false };
   /** Runs before each read of the account's settings answers. */
   const onSync = { run: () => {} };
   const put = (key: string, value: unknown) => {
@@ -126,12 +128,16 @@ function computer(homes: Partial<Record<BotId, BotHome>> = { [OWN]: onOld }) {
     arriving: () => cloudScoutsArriving(root),
     clearArriving: deps.clearArriving,
     leftAskFile: cloudScoutsToTakeFile(root),
+    computerThere: async (instanceId) => {
+      if (old.there instanceof Error) throw old.there;
+      return old.there && instanceId === OLD.instanceId;
+    },
     holdAwake: async (work) => await work(),
     logger,
     now: () => new Date(NOW),
   });
   return {
-    ...deps, account, arrive, chats, dbPath, handoff, log, memoryDir, noteFilesMoved, onSync, openProjects, put, root, setHome, setRunOn, stateDir,
+    ...deps, account, old, arrive, chats, dbPath, handoff, log, memoryDir, noteFilesMoved, onSync, openProjects, put, root, setHome, setRunOn, stateDir,
     home: (botId: BotId) => rows.get(botSettingKey("home", botId))!.value as BotHome,
     status: (botId: BotId) => rows.get(botSettingKey("status", botId))!.value as BotStatus,
   };
@@ -353,6 +359,25 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
         await until(() => reads > before);
       }
       await until(() => vi.getTimerCount() === 1);
+    });
+
+    it("takes nothing from an old computer that is there after all, or while nobody can say, and stops asking after a day", async () => {
+      const c = computer();
+      leaveAsk(c);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const waits = async () => { await until(() => vi.getTimerCount() === 1); expect([c.home(OWN), c.log]).toEqual([onOld, []]); };
+      c.old.there = new Error("offline");
+      c.handoff().finishLeft();
+      await waits();
+      c.old.there = true;
+      vi.advanceTimersByTime(60_000);
+      await waits();
+
+      const yesterday = new Date(Date.parse(NOW) - 25 * 60 * 60_000);
+      fs.utimesSync(cloudScoutsToTakeFile(c.root), yesterday, yesterday);
+      vi.advanceTimersByTime(5 * 60_000);
+      await until(() => !cloudScoutsArriving(c.root));
+      expect([c.home(OWN), vi.getTimerCount()]).toEqual([onOld, 0]);
     });
 
     it.each([["once the account answers", false], ["after a restart", true]])("finishes by itself %s", async (_label, restarts) => {
