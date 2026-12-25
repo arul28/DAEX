@@ -270,6 +270,11 @@ class StdioRpcProcess {
     this.child.stdout.destroy();
   }
 
+  /** Closes only the end that reads the answers. */
+  closeOutput(): void {
+    this.child.stdout.destroy();
+  }
+
   /** The next bytes on stdout, whatever they are. */
   nextOutput(): Promise<string> {
     return new Promise((resolve) => this.child.stdout.once("data", (chunk) => resolve(String(chunk))));
@@ -329,13 +334,16 @@ class StdioRpcProcess {
 
 /**
  * A brain that takes connections and answers a request only when the test does,
- * with the desktop's own flags for the relay to it.
+ * with the desktop's own flags for the relay to it. `onMachineSocket`: it holds
+ * the machine's own endpoint instead, where a relay may replace a brain.
  */
-async function startHeldBrain() {
+async function startHeldBrain(onMachineSocket = false) {
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-held-"));
-  const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(adeHome)}` : path.join(adeHome, "held.sock");
-  type Held = { method: string; answer: (result: unknown) => void };
+  const heldSocketPath = process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(adeHome)}` : path.join(adeHome, "held.sock");
+  const socketPath = onMachineSocket ? machineRuntimeSocketPath(adeHome) : heldSocketPath;
+  if (process.platform !== "win32") fs.mkdirSync(path.dirname(socketPath), { recursive: true });
+  type Held = { method: string; params?: Record<string, unknown>; answer: (result: unknown) => void };
   const held: Held[] = [];
   const waiters: Array<(request: Held) => void> = [];
   const sockets = new Set<net.Socket>();
@@ -346,11 +354,12 @@ async function startHeldBrain() {
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
-        const message = JSON.parse(buffer.slice(0, index)) as { id?: number; method: string };
+        const message = JSON.parse(buffer.slice(0, index)) as { id?: number; method: string; params?: Record<string, unknown> };
         buffer = buffer.slice(index + 1);
         if (message.id === undefined) continue;
         const request: Held = {
           method: message.method,
+          params: message.params,
           answer: (result) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`),
         };
         const waiter = waiters.shift();
@@ -364,8 +373,14 @@ async function startHeldBrain() {
     relay: () => StdioRpcProcess.start({
       cliPath: path.join(packageRoot, "src", "cli.ts"),
       cwd: packageRoot,
-      env: { ...environmentWithoutAde(), ADE_HOME: adeHome, ADE_RUNTIME_SOCKET_PATH: socketPath, NODE_OPTIONS: withTsxNodeOptions(process.env.NODE_OPTIONS) },
-      flags: ["--socket", socketPath, "--timeout-ms", "7500000"],
+      env: {
+        ...environmentWithoutAde(),
+        ADE_HOME: adeHome,
+        // No real service is touched, whatever the relay decides about the brain on the machine's endpoint.
+        ...(onMachineSocket ? { ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "1" } : { ADE_RUNTIME_SOCKET_PATH: socketPath }),
+        NODE_OPTIONS: withTsxNodeOptions(process.env.NODE_OPTIONS),
+      },
+      flags: [...(onMachineSocket ? [] : ["--socket", socketPath]), "--timeout-ms", "7500000"],
     }),
     /** The next request `relay` sends; fails at once when it exits instead. */
     nextRequest: (relay: StdioRpcProcess): Promise<Held> => {
@@ -410,14 +425,42 @@ describe("ade rpc --stdio daemon bridge", () => {
 
   // The desktop writes `ade/initialize` as soon as the relay starts, so its
   // input holds a request when its SSH channel ends.
-  it.concurrent("leaves with a caller that disconnects after it sent a request", () => withDaemonSlot(async () => {
+  it.concurrent.each([
+    ["while the brain is being reached", false],
+    ["while the brain works on it", true],
+  ])("leaves with a caller that disconnects after it sent a request: %s", (_label, reached) => withDaemonSlot(async () => {
     const brain = await startHeldBrain();
     const relay = brain.relay();
     try {
       relay.request("ade/initialize").catch(() => undefined);
-      expect((await brain.nextRequest(relay)).method).toBe("ade/initialize");
+      const handshake = await brain.nextRequest(relay);
+      expect(handshake.method).toBe("ade/initialize");
+      if (reached) {
+        handshake.answer({ runtimeInfo: { defaultRole: "cto" } });
+        expect((await brain.nextRequest(relay)).method).toBe("ade/initialize");
+      }
       relay.disconnect();
       await expect(relay.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
+    } finally {
+      relay.kill();
+      brain.close();
+    }
+  }), DAEMON_TEST_TIMEOUT_MS);
+
+  // Its output is gone and its input is still open, as when the two ends of a
+  // closing channel arrive apart: no brain is stopped for it.
+  it.concurrent("leaves an outdated brain running for a caller that is gone", () => withDaemonSlot(async () => {
+    const brain = await startHeldBrain(true);
+    const relay = brain.relay();
+    try {
+      relay.request("ade/initialize").catch(() => undefined);
+      const handshake = await brain.nextRequest(relay);
+      relay.closeOutput();
+      // This CLI's own build, but older: the one mismatch a relay repairs by itself.
+      const cliEntryPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "cli.ts");
+      handshake.answer({ runtimeInfo: { defaultRole: "cto", buildHash: "0".repeat(64), cliEntryPath, pid: 1 } });
+      // A relay that goes on to replace the brain asks it to `shutdown` here.
+      await expect(brain.nextRequest(relay)).rejects.toThrow("The relay exited (0)");
     } finally {
       relay.kill();
       brain.close();
@@ -431,7 +474,8 @@ describe("ade rpc --stdio daemon bridge", () => {
       const initialized = relay.request("ade/initialize");
       initialized.catch(() => undefined);
       // Longer than the relay keeps in memory: the rest waits in the pipe.
-      const answered = relay.request("projects.list", { padding: "x".repeat(9 * 1024 * 1024) });
+      const padding = `é${"x".repeat(9 * 1024 * 1024)}é`;
+      const answered = relay.request("projects.list", { padding });
       answered.catch(() => undefined);
       relay.closeInput();
       const handshake = await brain.nextRequest(relay);
@@ -445,6 +489,7 @@ describe("ade rpc --stdio daemon bridge", () => {
       first.answer({ runtimeInfo });
       const forwarded = await brain.nextRequest(relay);
       expect(forwarded.method).toBe("projects.list");
+      expect(forwarded.params?.padding === padding).toBe(true);
       forwarded.answer(["project-1"]);
       await expect(initialized).resolves.toEqual({ runtimeInfo });
       await expect(answered).resolves.toEqual(["project-1"]);

@@ -32,7 +32,7 @@ export async function connectWhileServiceStarts<T>(args: {
     try {
       return await args.connect();
     } catch (error) {
-      if (args.signal?.aborted) throw error;
+      args.signal?.throwIfAborted();
       if (Date.now() >= deadline) {
         // A `starting` install left a live, supervised brain behind. Even if it
         // outlasted our wait, the supervisor still owns that endpoint, so
@@ -48,7 +48,7 @@ export async function connectWhileServiceStarts<T>(args: {
         throw error;
       }
       await delay(pollMs, undefined, { signal: args.signal }).catch(() => undefined);
-      if (args.signal?.aborted) throw error;
+      args.signal?.throwIfAborted();
     }
   }
 }

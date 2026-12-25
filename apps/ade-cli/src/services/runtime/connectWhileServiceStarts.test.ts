@@ -24,8 +24,8 @@ function onDial(dial: () => net.Socket) {
   return vi.spyOn(net, "createConnection").mockImplementation(dial);
 }
 
-function connectForRelay(signal: AbortSignal) {
-  return SocketJsonRpcClient.connect(SOCKET_PATH, LONG_WAIT_MS, "test endpoint", { connectWindowMs: LONG_WAIT_MS, signal });
+function connectForRelay(signal: AbortSignal, reportMissing = false) {
+  return SocketJsonRpcClient.connect(SOCKET_PATH, LONG_WAIT_MS, "test endpoint", { connectWindowMs: LONG_WAIT_MS, signal, reportMissing });
 }
 
 // A relay whose caller left must stop at once: these waits run for up to 90 s.
@@ -34,20 +34,26 @@ describe("reaching a brain for a caller that leaves", () => {
     vi.restoreAllMocks();
   });
 
-  it("ends a dial that got no answer, and closes its socket", async () => {
+  it.each([
+    ["the first contact still says so", true],
+    ["a later one just stops", false],
+  ])("ends a dial that got no answer, and closes its socket: %s", async (_label, reportMissing) => {
     const caller = startCaller();
     const stalled = new net.Socket();
     onDial(() => stalled);
 
-    const connecting = connectForRelay(caller.signal);
+    const connecting = connectForRelay(caller.signal, reportMissing);
     caller.leave();
 
-    await expect(connecting).rejects.toBe(caller.left);
+    await expect(connecting).rejects.toThrow(reportMissing ? "test endpoint had not answered yet" : caller.left.message);
     expect(stalled.destroyed).toBe(true);
     expect(caller.listeners()).toBe(0);
   });
 
-  it("does not dial again when it leaves between two dials", async () => {
+  it.each([
+    ["the first contact still says there is no brain", true],
+    ["a brain that is only starting is no failure to report", false],
+  ])("does not dial again when it leaves between two dials: %s", async (_label, reportMissing) => {
     const caller = startCaller();
     const missing = Object.assign(new Error("connect ENOENT"), { code: "ENOENT" });
     const dials = onDial(() => {
@@ -57,8 +63,7 @@ describe("reaching a brain for a caller that leaves", () => {
       return socket.destroy(missing);
     });
 
-    // What the last dial found is still said.
-    await expect(connectForRelay(caller.signal)).rejects.toBe(missing);
+    await expect(connectForRelay(caller.signal, reportMissing)).rejects.toBe(reportMissing ? missing : caller.left);
     expect(dials).toHaveBeenCalledTimes(1);
     expect(caller.listeners()).toBe(0);
 
@@ -68,10 +73,9 @@ describe("reaching a brain for a caller that leaves", () => {
 
   it("ends the wait for a service that is starting, without one more dial", async () => {
     const caller = startCaller();
-    const missing = new Error("connect ENOENT");
     const connect = vi.fn(async () => {
       setImmediate(caller.leave);
-      throw missing;
+      throw new Error("connect ENOENT");
     });
     const wait = () => connectWhileServiceStarts({
       install: { starting: true, message: "starting" },
@@ -82,7 +86,7 @@ describe("reaching a brain for a caller that leaves", () => {
       pollMs: LONG_WAIT_MS,
     });
 
-    await expect(wait()).rejects.toBe(missing);
+    await expect(wait()).rejects.toBe(caller.left);
     expect(caller.listeners()).toBe(0);
     await expect(wait()).rejects.toBe(caller.left);
     expect(connect).toHaveBeenCalledTimes(1);
