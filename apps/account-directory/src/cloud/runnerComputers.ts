@@ -296,7 +296,8 @@ type RunnerReleaseOptions = RunnerReleaseRuntime & {
  * deleted): saved copies on this computer or its machine key (unless another
  * live computer shares the key), its lane's saved copies when the person
  * deleted the lane (unless another live computer or kept lane holds it), and
- * launches on this computer for a chat not saved yet.
+ * launches on this computer for a chat not saved yet. After a size change a
+ * chat's copy can still name the computer before this one, so those count too.
  */
 async function chatIdsForDeletedComputer(
   env: CloudEnv,
@@ -304,12 +305,13 @@ async function chatIdsForDeletedComputer(
   personDeletedLane: boolean,
 ): Promise<string[]> {
   const parts: string[] = [
-    `select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and instance_id = ?`,
-    `select chat_id from ${LAUNCHED_CHATS_SQL} where user_id = ? and instance_id = ?`,
+    `select chat_id from ${SAVED_RUNNER_OWNERS_SQL} where user_id = ? and instance_id in (select instance_id from was)`,
+    `select chat_id from ${LAUNCHED_CHATS_SQL} where user_id = ? and instance_id in (select instance_id from was)`,
   ];
   const binds: unknown[] = [
-    computer.user_id, computer.instance_id,
-    computer.user_id, computer.instance_id,
+    computer.instance_id, computer.user_id,
+    computer.user_id,
+    computer.user_id,
   ];
   if (computer.machine_key) {
     const liveOtherMachine = await env.DB.prepare(
@@ -334,7 +336,15 @@ async function chatIdsForDeletedComputer(
       binds.push(computer.user_id, computer.lane_id);
     }
   }
-  const rows = (await env.DB.prepare(parts.join(" union ")).bind(...binds).all<{ chat_id: string }>()).results ?? [];
+  const rows = (await env.DB.prepare(`
+    with recursive was(instance_id) as (
+      select ?
+      union
+      select m.source_instance_id from was
+      join cloud_computer_moves m on m.target_instance_id = was.instance_id and m.user_id = ?
+    )
+    ${parts.join(" union ")}
+  `).bind(...binds).all<{ chat_id: string }>()).results ?? [];
   return rows.map((row) => row.chat_id);
 }
 

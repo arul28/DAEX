@@ -13,6 +13,7 @@ create table if not exists cloud_computer_moves (
   primary key (source_instance_id, target_instance_id)
 );
 create index if not exists cloud_computer_moves_user on cloud_computer_moves (user_id);
+create index if not exists cloud_computer_moves_target on cloud_computer_moves (target_instance_id);
 
 -- The moves that run now.
 insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)

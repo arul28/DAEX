@@ -566,6 +566,18 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     await saveCli("lane-moved");
     expect((await send("DELETE", "/cloud/sessions/mk-moved/chat-moved?ended=1")).status).toBe(200);
     expect(await isGone(b.macId)).toBe(true);
+
+    // The size change's new computer is deleted: a chat whose copy still names the old one ends with it.
+    await db.DB.batch([
+      db.DB.prepare("update cloud_computers set deleted_at = null where instance_id = ?").bind(movedToId),
+      db.DB.prepare(`
+        insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, updated_at)
+        values (?, 'mk-moved', 'chat-keep-lane', ?, 'chats/u/keep-lane', ?)
+      `).bind(OWNER, b.laneId, NOW),
+    ]);
+    expect(await isGone(a.macId)).toBe(false);
+    expect((await send("DELETE", `/cloud/instances/${movedToId}`, { reason: "user" })).status).toBe(200);
+    expect(await isGone(a.macId)).toBe(true);
   });
 
   it("never touches another account's runner or a borrowed Mac whose chat lives on another live computer or on the person's own machine", async () => {
@@ -798,13 +810,20 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     if (which === "deleted before its computer was freed") {
       // While what it borrowed can't be read, a delete says so: an app reads "nothing deleted" as "already gone".
       const prepare = db.DB.prepare.bind(db.DB);
+      // One chat of two is enough: the other one is deleted.
+      await db.DB.prepare("insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, updated_at) values (?, 'mk-earlier', 'other-chat', ?, 'chats/u/other', ?)")
+        .bind(OWNER, earlier, NOW).run();
+      let busy = true;
       const failing = vi.spyOn(db.DB, "prepare").mockImplementation((sql: string) => {
-        if (sql.includes("from cloud_chat_runners r")) throw new Error("database busy");
+        if (busy && sql.includes("from cloud_chat_runners r")) {
+          busy = false;
+          throw new Error("database busy");
+        }
         return prepare(sql);
       });
-      expect((await send("POST", "/cloud/chats/mk-earlier/edits", { sessionIds: ["gone-chat"], edit: { deleted: true, permanent: true } })).status).toBe(503);
+      expect((await send("POST", "/cloud/chats/mk-earlier/edits", { sessionIds: ["gone-chat", "other-chat"], edit: { deleted: true, permanent: true } })).status).toBe(503);
       failing.mockRestore();
-      expect((await db.DB.prepare("select 1 from cloud_chat_copies where chat_id = 'gone-chat'").all()).results).toHaveLength(1);
+      expect((await db.DB.prepare("select chat_id from cloud_chat_copies").all()).results).toEqual([{ chat_id: "gone-chat" }]);
       await db.DB.prepare("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, updated_at) values (?, 'mk-earlier', 'gone-chat', ?, ?)")
         .bind(OWNER, at - 4 * DAY, at - 4 * DAY).run();
       await runCloudMinuteCron(env, { now: at, provider: createComputerProvider(env)! });

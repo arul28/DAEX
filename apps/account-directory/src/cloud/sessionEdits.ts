@@ -241,9 +241,9 @@ async function handleEdit(
     } else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now));
     if (computer && edit.deleted !== false) nudge(computer);
   }
-  // An app reads a delete that names nothing as "already gone".
-  if (notReleased && !changed.length) return borrowedNotReleased();
   logCloud("cloud.sessions_edited", { userId, machineKey, fields: Object.keys(edit).join(","), requested: sessionIds.length, changed: changed.length, moved: moved.size });
+  // An app reads a session that the answer leaves out as "already gone". The next try deletes what is left.
+  if (notReleased) return borrowedNotReleased();
   return json({ ok: true, sessionIds: changed } satisfies CloudSessionEditResponse);
 }
 
