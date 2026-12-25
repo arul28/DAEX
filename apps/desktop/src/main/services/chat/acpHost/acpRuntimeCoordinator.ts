@@ -17,7 +17,7 @@ import type {
 } from "../../../../shared/types";
 import type { Logger } from "../../logging/logger";
 import { getErrorMessage } from "../../shared/utils";
-import { markExpected } from "../../../../shared/expectedError";
+import { AdeExpectedError, markExpected } from "../../../../shared/expectedError";
 import type { ChatRuntimeBudget } from "../chatRuntimeBudget";
 import { AcpRpcError } from "./acpConnection";
 import { ACP_RPC_INVALID_PARAMS } from "./acpProtocolTypes";
@@ -84,6 +84,11 @@ export type AcpRuntimeState<TSteer = unknown> = {
   slashCommands: AcpSlashCommand[];
   /** Config options the agent last reported, folded into the session snapshot. */
   configOptions: AcpSessionConfigOption[];
+  /**
+   * The chat's model when the agent would not take it, so the session runs on
+   * the agent's own. Read through {@link acpModelRefusal} before a turn.
+   */
+  refusedModel?: string | null;
   /**
    * Each model's effort levels, from the entry call's own model catalog (see
    * `AcpDialect.modelEfforts`). The catalog recorder uses it so every model
@@ -497,8 +502,9 @@ export async function setAcpReasoningEffort<TSteer>(
  * session comes back on the model it last ran, whatever the spawn flag says
  * (Grok 1.0.40), so this runs after
  * every entry, not only after `session/new`. A model the agent does not offer
- * is logged and the session keeps its own model; the turn still runs, and the
- * served-model notice tells the user which model answered. A model the agent
+ * is never sent. The session stays open on the agent's own model and
+ * `runtime.refusedModel` names the one it refused, so the chat service can
+ * refuse the turn ({@link acpModelRefusal}). A model the agent
  * accepted becomes the session's current model, so a turn whose provider
  * names no served model does not fall back to the model the entry reported.
  */
@@ -514,15 +520,27 @@ async function applyAcpModel<TSteer>(
     && dialect.sessionConfig.declared
     && dialect.configOptionIds.includes(modelOptionId);
   if (!modelBehavior && !viaConfigOption) return;
+  runtime.refusedModel = null;
+  const refuse = (): void => {
+    // Devin's list proves nothing about a missing id. `default` asks for the
+    // agent's own model, which is what the session runs.
+    if (dialect.modelChoicesIncomplete || modelToken.trim().toLowerCase() === "default") return;
+    runtime.refusedModel = modelToken;
+  };
 
   const resolution = resolveAcpConfigValue(runtime.configOptions, modelOptionId, modelToken, dialect.modelIdFromAgent);
   if (resolution.kind === "not_offered") {
+    // The session already runs it, and the agent only leaves it out of its choices.
+    const running = runtime.configOptions.find((option) => option.id === modelOptionId)?.value;
+    const plain = dialect.modelIdFromAgent ?? ((id: string) => id);
+    if (typeof running === "string" && plain(running) === plain(modelToken)) return;
     args.logger.warn("agent_chat.acp_model_not_offered", {
       sessionId: args.sessionId,
       provider: runtime.provider,
       model: modelToken,
       offered: resolution.offered,
     });
+    refuse();
     return;
   }
   if (resolution.kind === "advertised" && resolution.current) return;
@@ -545,7 +563,45 @@ async function applyAcpModel<TSteer>(
       model: resolution.value,
       error: getErrorMessage(error),
     });
+    // Invalid params is the agent's answer about this model when it listed the
+    // model or names it. An agent with no `model` option answers the same. Any
+    // other failure says nothing either: the turn runs, and the served-model
+    // notice covers it.
+    const aboutModel = resolution.kind === "advertised"
+      || getErrorMessage(error).toLowerCase().includes(resolution.value.toLowerCase());
+    if (error instanceof AcpRpcError && error.code === ACP_RPC_INVALID_PARAMS && aboutModel) refuse();
   }
+}
+
+/** The most model ids a refusal names. */
+const REFUSED_MODEL_CHOICES_SHOWN = 12;
+
+/**
+ * Why a turn must not run on this session: the agent does not take the chat's
+ * model, and an answer from the agent's own model would pass for the model the
+ * person picked. Null when the model is on the session. A model that was
+ * refused is tried again first, since the agent can change its list while the
+ * session is open.
+ */
+export async function acpModelRefusal<TSteer>(
+  runtime: AcpRuntimeState<TSteer>,
+  args: { sessionId: string; logger: Logger },
+): Promise<AdeExpectedError | null> {
+  if (!runtime.refusedModel) return null;
+  await applyAcpModel(runtime, runtime.refusedModel, args);
+  const refused = runtime.refusedModel;
+  if (!refused) return null;
+  const { dialect } = runtime;
+  const plain = dialect.modelIdFromAgent ?? ((id: string) => id);
+  const option = runtime.configOptions.find((entry) => entry.id === (dialect.modelConfigOptionId ?? "model"));
+  const offered = [...new Set((option?.options ?? []).map((entry) => plain(entry.id)))].filter((id) => id !== refused);
+  const shown = offered.slice(0, REFUSED_MODEL_CHOICES_SHOWN).join(", ");
+  const more = offered.length > REFUSED_MODEL_CHOICES_SHOWN ? `, and ${offered.length - REFUSED_MODEL_CHOICES_SHOWN} more` : "";
+  return new AdeExpectedError(
+    `${dialect.displayName} does not offer the model '${refused}' to this account, so your message was not sent. `
+      + `Pick another model for this chat and send it again.${shown ? ` ${dialect.displayName} offers: ${shown}${more}.` : ""}`,
+    "user",
+  );
 }
 
 export async function createAcpRuntime<TSteer>(

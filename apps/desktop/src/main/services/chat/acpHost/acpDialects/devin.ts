@@ -460,6 +460,7 @@ export const devinDialect = defineAcpDialect({
   sessionConfig: capability(standardSetConfigOption),
   // The model is the `model` config option; `session/set_model` is -32601.
   modelSelection: capabilityAbsent,
+  modelChoicesIncomplete: true,
   mcpInjection: capability(transportGatedMcpInjection),
   imagePrompts: capability(inlineImagePrompt),
   configOptionIds: ["mode", "model"],

@@ -1206,7 +1206,9 @@ chat, with the parent's pin. DAEX child chats keep their own cards.
   grants per chat (`sessionApprovalGrants.ts`) and answers matches itself.
   Claude, Cursor and Pi remember a shell call by its exact command and any
   other tool by name (`toolSessionApprovalKey`); their button says so ("Allow
-  this command for this chat", "Allow `<tool>` for this chat").
+  this command for this chat", "Allow `<tool>` for this chat"). For an ACP agent
+  that offers only a one-time allow (Antigravity), DAEX remembers the exact call
+  (`acpSessionGrantFor`); the button is missing when neither can remember it.
 - A subagent ending closes its cards; an answer after a restart is not sent but
   held in a `subagent_answer_unsent` notice.
 

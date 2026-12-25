@@ -113,5 +113,7 @@ export const devinCloudDialect = defineAcpDialect({
   imagePrompts: capability(inlineImagePrompt),
   configOptionIds: [...DEVIN_CLOUD_CONFIG_OPTION_IDS],
   modelConfigOptionId: "devin_version",
+  // Not verified on the live relay (see above), so a missing version is logged, not refused.
+  modelChoicesIncomplete: true,
   echoRemoteUserMessages: true,
 });
