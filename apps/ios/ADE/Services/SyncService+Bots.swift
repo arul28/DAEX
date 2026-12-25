@@ -1726,6 +1726,7 @@ final class BotsStore: ObservableObject {
   }
   /// False while `init` restores the cache: nothing may reach `shared` then.
   private var isMade = false
+  /// The account's scouts were read this launch. A read that failed leaves it as it was: `lastError` says why.
   @Published private(set) var loaded = false
   @Published private(set) var loading = false
   @Published private(set) var lastError: String?
@@ -1744,6 +1745,8 @@ final class BotsStore: ObservableObject {
   private var rows: [BotRegistryRowInput] = []
   private var generation = 0
   private var readTask: Task<Void, Never>?
+  /// Counts the reads that ended, well or not (`loadOnce`).
+  private var readsEnded = 0
   private var cacheSaveTask: Task<Void, Never>?
   private let client = BotRegistryClient()
   /// When set (unit tests only), overrides the signed-in account id and keeps
@@ -1805,6 +1808,13 @@ final class BotsStore: ObservableObject {
       }
       return false
     }
+  }
+
+  /// Whether a computer is surely no scout's, so it may be deleted on its own: a scout's goes with
+  /// its scout. No until the account's scouts are read, and after a read that failed. `botId` is
+  /// the scout the account server says it was made for.
+  func surelyNoScout(instanceId: String, machineKey: String?, botId: String?) -> Bool {
+    botId == nil && loaded && lastError == nil && cloudScout(instanceId: instanceId, machineKey: machineKey) == nil
   }
 
   /// Short note when a person is about to remove a computer that hosts one or
@@ -1900,6 +1910,7 @@ final class BotsStore: ObservableObject {
     if !loaded || lastError != nil { loading = true }
     let task = Task { @MainActor in
       defer {
+        readsEnded += 1
         if loading { loading = false }
         // Cleared before anyone awaiting it resumes, so a read asked for
         // after this one ends always starts a new one.
@@ -1910,12 +1921,12 @@ final class BotsStore: ObservableObject {
         guard started == generation else { return }
         apply(rows: BotRegistry.keepingNewestStatus(held: rows, next: fresh))
         if lastError != nil { lastError = nil }
+        if !loaded { loaded = true }
       } catch {
         guard started == generation else { return }
         let message = error.localizedDescription
         if lastError != message { lastError = message }
       }
-      if !loaded { loaded = true }
     }
     readTask = task
     await task.value
@@ -1928,13 +1939,15 @@ final class BotsStore: ObservableObject {
   }
 
   /// Reads the registry when this launch has not yet (events keep it current
-  /// after that). Waits a short time: a slow account must not hold up the caller.
+  /// after that). Waits a short time: a slow account must not hold up the caller,
+  /// and a read that failed ends the wait.
   func loadOnce() async {
     guard !loaded else { return }
+    let ended = readsEnded
     Task { await reload() }
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: .seconds(3))
-    while !loaded, clock.now < deadline, !Task.isCancelled {
+    while !loaded, readsEnded == ended, clock.now < deadline, !Task.isCancelled {
       try? await Task.sleep(for: .milliseconds(100))
     }
   }
@@ -1953,7 +1966,7 @@ final class BotsStore: ObservableObject {
     if fixtureMode { return }
     #endif
     // Never read yet (the Scouts tab was not opened): its first read covers it.
-    guard loaded || readTask != nil || restoredFromCache else { return }
+    guard loaded || lastError != nil || readTask != nil || restoredFromCache else { return }
     if kind == "status",
        let botId = event["botId"] as? String,
        let status = event["status"] as? [String: Any],

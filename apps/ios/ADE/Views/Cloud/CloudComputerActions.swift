@@ -86,6 +86,21 @@ func cloudReadAfterMove(sync: SyncService) async {
   await BotsStore.shared.reloadAfterChange()
 }
 
+/// Why a computer that holds no lane isn't deleted on its own: it is a scout's, or the phone can't
+/// tell. The scouts are read again first: one may have moved there since the page was drawn.
+@MainActor
+func cloudScoutDeleteRefusal(instanceId: String, machineKey: String?, botId: String?) async -> String? {
+  let scouts = BotsStore.shared
+  await scouts.reloadAfterChange()
+  if scouts.surelyNoScout(instanceId: instanceId, machineKey: machineKey, botId: botId) { return nil }
+  if let scout = scouts.cloudScout(instanceId: instanceId, machineKey: machineKey) {
+    return "This is \(scout.name)'s computer. To remove it, move or delete \(scout.name) in its settings."
+  }
+  return botId == nil
+    ? "\(Brand.name) couldn't check whether this is a \(Brand.botNoun)'s computer, so nothing was deleted. Try again in a moment."
+    : "This is a \(Brand.botNoun)'s computer. To remove it, move or delete the \(Brand.botNoun) in its settings."
+}
+
 /// Deletes one computer on the account and waits until the server says it is gone.
 @MainActor
 func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bool, client: CloudServerClient) async throws -> CloudComputerOutcome {

@@ -2636,7 +2636,7 @@ final class WorkComposerSuggestionController: ObservableObject {
     let parsed = WorkComposerSuggestionSection.parseAtQuery(query)
     atFilter = parsed.filter
     atRest = parsed.rest
-    if !BotsStore.shared.loaded, !BotsStore.shared.loading, parsed.filter == nil || parsed.filter == .bots {
+    if !BotsStore.shared.loaded, !BotsStore.shared.loading, BotsStore.shared.lastError == nil, parsed.filter == nil || parsed.filter == .bots {
       // One account read the first time the menu wants scouts.
       Task { [weak self] in
         await BotsStore.shared.reload()

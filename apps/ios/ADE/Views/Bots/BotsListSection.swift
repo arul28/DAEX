@@ -577,7 +577,7 @@ struct BotsListSection: View {
           }
         }
       }
-      if let line = store.pinError ?? (store.loaded && !store.bots.isEmpty ? store.lastError : nil) {
+      if let line = store.pinError ?? (store.bots.isEmpty ? nil : store.lastError) {
         Text(line)
           .font(.caption)
           .foregroundStyle(ADEColor.warning)

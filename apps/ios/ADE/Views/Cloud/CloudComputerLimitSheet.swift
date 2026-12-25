@@ -30,6 +30,8 @@ struct CloudComputerLimit: Equatable, Identifiable {
     var borrowed = false
     /// The chat that borrowed it, when this phone knows its title.
     var borrowedBy: String?
+    /// A scout lives on it: it goes with the scout, never from here.
+    var isScouts = false
     var id: String { instanceId }
   }
 
@@ -170,7 +172,14 @@ extension CloudLaneActions {
         toast = ADEToastMessage(text: "Couldn't delete the computer", kind: .failure, detail: "Sign in to \(Brand.name), then try again.")
         return
       }
-      let machineKey = sync.cloudServerInstances.first { $0.id == lane.instanceId }?.machineKey
+      let instance = sync.cloudServerInstances.first { $0.id == lane.instanceId }
+      let machineKey = instance?.machineKey
+      // The server's list names no scout, and the row may be one the phone hasn't read.
+      if !lane.borrowed, let refusal = await cloudScoutDeleteRefusal(instanceId: lane.instanceId, machineKey: machineKey, botId: instance?.botId) {
+        ADEHaptics.error()
+        toast = ADEToastMessage(text: "Couldn't delete the computer", kind: .failure, detail: refusal)
+        return
+      }
       do {
         guard try await client.deleteInstanceConfirmed(lane.instanceId) else {
           ADEHaptics.error()
@@ -218,6 +227,7 @@ struct CloudComputerLimitSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var actions = CloudLaneActions.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @ObservedObject private var botsStore = BotsStore.shared
   @State private var way: Way?
   @State private var freeId: String?
   @State private var deleteId: String?
@@ -233,12 +243,12 @@ struct CloudComputerLimitSheet: View {
   /// The account's computers, least recently used first.
   private var lanes: [CloudComputerLimit.Lane] {
     // The refusal names them and says which hold a lane; the account's list can lag a new lane.
-    if !limit.lanes.isEmpty { return limit.lanes.map(namingBorrowed) }
+    if !limit.lanes.isEmpty { return limit.lanes.map(named) }
     return syncService.cloudServerInstances
       .filter { !$0.isGone }
       .sorted { ($0.lastActiveAt ?? 0) < ($1.lastActiveAt ?? 0) }
       .map { instance in
-        namingBorrowed(CloudComputerLimit.Lane(
+        named(CloudComputerLimit.Lane(
           instanceId: instance.id,
           laneName: instance.laneName ?? instance.name.flatMap { nonEmptyTrimmed($0) } ?? "Computer \(instance.id.prefix(6))",
           awake: instance.isAwake,
@@ -248,10 +258,15 @@ struct CloudComputerLimitSheet: View {
       }
   }
 
-  /// A borrowed computer by what it is, with the chat that borrowed it; any other as it came, and one that holds a lane too: that lane's work is checked first.
-  private func namingBorrowed(_ lane: CloudComputerLimit.Lane) -> CloudComputerLimit.Lane {
-    guard !lane.hasLane, let instance = syncService.cloudServerInstances.first(where: { $0.id == lane.instanceId }), instance.isBorrowed else { return lane }
+  /// A borrowed computer by what it is, with the chat that borrowed it, and a scout's marked as one; any other as it came, and one that holds a lane too: that lane's work is checked first.
+  private func named(_ lane: CloudComputerLimit.Lane) -> CloudComputerLimit.Lane {
+    guard !lane.hasLane else { return lane }
+    let instance = syncService.cloudServerInstances.first { $0.id == lane.instanceId }
     var named = lane
+    guard let instance, instance.isBorrowed else {
+      named.isScouts = instance?.botId != nil || botsStore.cloudScout(instanceId: lane.instanceId, machineKey: instance?.machineKey) != nil
+      return named
+    }
     named.laneName = CloudBorrowedDeleteWords.name(mac: instance.isMac)
     named.borrowed = true
     named.borrowedBy = instance.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
@@ -465,7 +480,8 @@ struct CloudComputerLimitSheet: View {
     lanes.first { $0.instanceId == (freeId ?? withLane.first?.instanceId) && $0.hasLane }
   }
   private var deleteLane: CloudComputerLimit.Lane? {
-    lanes.first { $0.instanceId == (deleteId ?? lanes.first?.instanceId) }
+    let own = lanes.filter { !$0.isScouts }
+    return own.first { $0.instanceId == deleteId } ?? own.first
   }
 
   @ViewBuilder
@@ -573,7 +589,7 @@ struct CloudComputerLimitSheet: View {
     VStack(spacing: 0) {
       ForEach(Array(lanes.enumerated()), id: \.element.id) { index, lane in
         if index > 0 { ADESettingsHairline() }
-        let disabled = freeOnly && !lane.hasLane
+        let disabled = lane.isScouts || (freeOnly && !lane.hasLane)
         let selected = chosen == lane.instanceId && !disabled
         Button { onChoose(lane.instanceId) } label: {
           HStack(spacing: 10) {
@@ -586,7 +602,7 @@ struct CloudComputerLimitSheet: View {
                 .foregroundStyle(ADEColor.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-              Text(actions.freeing.contains(lane.instanceId) ? "Working on it…" : disabled ? "\(lane.borrowed ? "Borrowed" : "No lane") · delete only" : stateLine(lane))
+              Text(actions.freeing.contains(lane.instanceId) ? "Working on it…" : lane.isScouts ? "A \(Brand.botNoun)'s · move or delete the \(Brand.botNoun) instead" : disabled ? "\(lane.borrowed ? "Borrowed" : "No lane") · delete only" : stateLine(lane))
                 .font(.system(size: 12))
                 .foregroundStyle(ADEColor.textSecondary)
                 .lineLimit(1)

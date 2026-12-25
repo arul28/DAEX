@@ -162,7 +162,7 @@ struct PersonalChatsScreen: View {
   private var legacyCtoProjectName: String? {
     let sync = syncService
     guard !sync.supportsRemoteAction("bots.call"), sync.supportsRemoteAction("cto.getState"),
-          bots.loaded, let project = sync.activeProject else { return nil }
+          bots.loaded || bots.lastError != nil, let project = sync.activeProject else { return nil }
     if let id = sync.activeProjectCtoBotId, bots.bot(id) != nil { return nil }
     if bots.registry.isDeleted(sync.activeProjectCtoBotId ?? "") { return nil }
     return project.displayName
