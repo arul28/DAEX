@@ -693,13 +693,23 @@ function isConfirmedOriginless(config: CheckoutGitConfig, inspection: GitConfigI
 }
 
 /**
+ * Whether `git config --get` answered: 0 with the value, 1 for "not set". Any
+ * other exit (128: an included file it can't parse or read) or none (a timeout,
+ * a git that would not start) says nothing about the origin.
+ */
+function gitConfigAnswered(exitCode: number | null | undefined): boolean {
+  return exitCode === 0 || exitCode === 1;
+}
+
+/**
  * The origin URL from the checkout's git config file, or from `git config`
  * when the file alone cannot settle it; null when there is none. The brain's
  * project registration takes this path: starting `git` there blocked its event
  * loop for 50-160 ms per new project.
  *
- * git timing out or not starting is null too, unless `throwOnTransient`: a
- * caller that decides access must not read that as "no origin".
+ * git timing out, not starting or failing on the config is null too, unless
+ * `throwOnTransient`: a caller that decides access must not read that as "no
+ * origin".
  */
 export function readGitOriginUrlFromConfigOrGit(
   projectRoot: string,
@@ -730,9 +740,9 @@ export function readGitOriginUrlFromConfigOrGit(
     timeout: 5_000,
     windowsHide: true,
   });
-  // A timeout or a git that would not start is no answer: ask again soon, not
-  // on the next call, which would block for another timeout.
-  if (result.error || result.status == null) {
+  // No answer: ask again soon, not on the next call, which would block for
+  // another timeout.
+  if (result.error || !gitConfigAnswered(result.status)) {
     rememberGitOriginAnswer(projectRoot, inspection, { url: null, failed: true });
     return unanswered(result.error);
   }
@@ -766,10 +776,10 @@ export async function readGitOriginUrlAsync(
       encoding: "utf8",
       timeoutMs: 5_000,
     });
-    if (result.error || result.exitCode == null) {
+    if (result.error || !gitConfigAnswered(result.exitCode)) {
       rememberGitOriginAnswer(projectRoot, inspection, { url: null, failed: true });
       if (options?.throwOnTransient) {
-        throw result.error ?? new Error("git config exited without status");
+        throw result.error ?? new Error("git config gave no answer");
       }
       return null;
     }

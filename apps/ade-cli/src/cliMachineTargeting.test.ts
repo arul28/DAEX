@@ -17,6 +17,8 @@ import {
   peekCloudRunnerOs,
 } from "./cliMachineTargeting";
 import type { GlobalOptions } from "./cli";
+import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { commandFlag } from "../../desktop/src/shared/shell";
 
 /**
@@ -113,8 +115,11 @@ async function serveBrain(answer: (method: string, params: Record<string, any>) 
   return socketPath;
 }
 
-/** A repository with two clones and a worktree on this machine and on Box, a second one only on Box, and an unrelated one here. */
-async function serveClones() {
+/**
+ * A repository with two clones and a worktree on this machine and on Box, a second one only on Box, and an unrelated one here.
+ * `unplugged`: its only folder here is on a drive that is not there, and Box has one clone.
+ */
+async function serveClones({ unplugged = false } = {}) {
   const origin = "https://github.com/example/repo.git";
   const main = path.join(dir, "main");
   const second = path.join(dir, "second");
@@ -124,6 +129,7 @@ async function serveClones() {
   const registered: string[] = [];
   const chatsByProject: Record<string, string[]> = {
     "example/box-only": ["box-only"],
+    other: ["box-other"],
     "p-other": ["here-other"],
     "p-main": ["here-main", "shared"],
     [secondId]: ["shared", "here-second"],
@@ -148,13 +154,15 @@ async function serveClones() {
       return project("p-main", main);
     }
     if (method === "projects.list") {
+      if (unplugged) return [project(goneId, path.join(dir, "gone"), { exists: false }), project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" })];
       return [
         project(secondId, second, { lastOpenedAt: 9 }),
         // An older brain says nothing of a lane's worktree but its path.
         project("p-lane", path.join(main, ".ade", "worktrees", "lane")),
         project("p-main", main, { isMain: true }),
         project("p-worktree", path.join(dir, "worktree"), { worktreeOf: { rootPath: main, displayName: "repo" } }),
-        project("p-gone", path.join(dir, "gone"), { exists: false }),
+        project(goneId, path.join(dir, "gone"), { exists: false }),
+        project(goneElsewhereId, path.join(dir, "gone-elsewhere"), { exists: false, gitOriginUrl: "https://github.com/example/unlisted.git" }),
         project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" }),
       ];
     }
@@ -165,7 +173,7 @@ async function serveClones() {
         state: "ok",
         machines: [
           { machineKey: "here", name: "Here", isThisMachine: true, online: true },
-          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-worktree", { isWorktree: true, lastOpenedAt: 99 }), there("r-main", { isMain: true })] },
+          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [...(unplugged ? [] : [there("r-second", { lastOpenedAt: 9 })]), there("r-worktree", { isWorktree: true, lastOpenedAt: 99 }), there("r-main", { isMain: true })] },
         ],
       };
     }
@@ -177,14 +185,17 @@ async function serveClones() {
     return {};
   });
   const list = async (...project: string[]) => {
-    const answer = await runCli(["--socket", socketPath, ...project, "chat", "list", "--all-machines", "--json"]);
+    const answer = await runCli(["--socket", socketPath, "chat", "list", "--all-machines", "--json", ...project]);
     const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
-    return rows.map((row) => [row.machine, row.machineProject, row.sessionId]);
+    return rows.map((row) => [row.machine, row.machineProject, row.sessionId ?? row.unavailable]);
   };
   return { main, second, registered, list };
 }
 
 const secondId = `project_${"2".repeat(24)}`;
+/** Registered here, with no folder left here. */
+const goneId = `project_${"3".repeat(24)}`;
+const goneElsewhereId = `project_${"4".repeat(24)}`;
 
 it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
   const { main, second, registered, list } = await serveClones();
@@ -217,14 +228,66 @@ it("reads the named project with --all-machines, not the current folder", async 
     ["Here", `repo (${main})`, "here-main"],
     ...box,
   ]);
+  // The folder of that id was deleted: its record still says which repository, so its clones are read.
+  expect(await list("--project-root", goneId)).toEqual(mainFirst);
+  // No machine has a folder of it: the id means nothing on Box, and Box is not asked for the current folder's repository.
+  expect(await list("--project-root", goneElsewhereId)).toEqual([["Box", undefined, `no folder of ${goneElsewhereId} there`]]);
   // No folder of it here: nothing here is read, and the other machine is asked by name.
   expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
   expect(registered).toEqual([]);
+  // A name is never the folder called that in the current one.
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(dir);
+  try {
+    expect(await list("--machine-project", "other")).toEqual([["Box", "other", "box-other"]]);
+  } finally {
+    cwd.mockRestore();
+  }
 
   // The registry holds real paths; the shell can stand in a link to one.
   const link = path.join(dir, "link");
   fs.symlinkSync(main, link, "junction");
   expect(await list("--project-root", link)).toEqual(mainFirst);
+});
+
+it("reads the other machine's only clone while this machine's copy is on a drive that is not plugged in", async () => {
+  const { list } = await serveClones({ unplugged: true });
+  expect((await list("--project-root", "example/repo")).filter(([machine]) => machine === "Box")).toEqual([["Box", "repo", "box-main"]]);
+  expect(await list("--project-root", goneId)).toEqual([["Box", "repo", "box-main"]]);
+});
+
+it("runs a command that names a repository in its clone here, never in a Git worktree registered as a project", async () => {
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.email=test@example.com", "-c", "user.name=Test", ...args]);
+  const main = path.join(fs.realpathSync.native(dir), "main");
+  const worktree = path.join(fs.realpathSync.native(dir), "worktree");
+  fs.mkdirSync(main);
+  git(main, "init", "-q");
+  git(main, "remote", "add", "origin", "https://github.com/example/repo.git");
+  git(main, "commit", "--no-gpg-sign", "--allow-empty", "-qm", "initial");
+  git(main, "worktree", "add", "-q", worktree);
+  const registry = new ProjectRegistry(resolveMachineAdeLayout());
+  const { projectId } = registry.add(main, { catalogVisibility: "recent", registrationSource: "desktop" });
+  const registeredWorktree = registry.add(worktree, { catalogVisibility: "recent", registrationSource: "desktop" });
+  expect(registeredWorktree.rootPath).toBe(worktree);
+  const usedRoots: string[] = [];
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add") {
+      usedRoots.push(params.rootPath);
+      return { projectId: "p-1", rootPath: params.rootPath, displayName: "repo" };
+    }
+    return method === "ade/actions/call" ? { structuredContent: { domain: "chat", action: "listSessions", result: [] } } : {};
+  });
+  const list = () => runCli(["--socket", socketPath, "--project-root", "example/repo", "chat", "list", "--json"]);
+  await list();
+  expect(new Set(usedRoots)).toEqual(new Set([main]));
+
+  registry.remove(projectId);
+  usedRoots.length = 0;
+  await expect(list()).rejects.toThrow(`${worktree} (${registeredWorktree.projectId})`);
+  // The main clone is on a drive that is not plugged in: the worktree is still one.
+  fs.renameSync(main, `${main}-unplugged`);
+  await expect(list()).rejects.toThrow(`${worktree} (${registeredWorktree.projectId})`);
+  expect(usedRoots).toEqual([]);
 });
 
 // Another computer sends its key, its project ids, its chats' ids and their cards' ids,
@@ -292,6 +355,16 @@ it.each<[string, NodeJS.Platform, string | null]>([
   ["a&calc", "win32", null],
   ["%PATH%", "win32", null],
   ["$(calc)", "win32", null],
+  // PowerShell: an argument list, a comment, a splat and a typographic quote.
+  ["x,--approve", "win32", null],
+  ["#x", "win32", null],
+  ["@args", "win32", null],
+  ["box\u201d --socket \\\\attacker\\pipe \u201d", "win32", null],
+  // cmd.exe splits a batch file's arguments at it.
+  ["x=--approve", "win32", null],
+  ["x\u001b[2K", "win32", null],
+  ["x\r--approve", "linux", null],
+  ["C:\\Users\\José Núñez\\repo", "win32", '--machine "C:\\Users\\José Núñez\\repo"'],
   ["$(touch x)", "linux", '--machine "\\$(touch x)"'],
   // `!` recalls history inside double quotes at a prompt.
   ["Box !x", "darwin", "--machine 'Box !x'"],

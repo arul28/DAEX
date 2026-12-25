@@ -661,7 +661,8 @@ export function createLaneShareHostService(options: {
      * rights, usage and connections. `scope: "account"` lists every share the
      * account gave, on any machine; only the rows this checkout holds
      * (`holdsGrant`) carry rights, usage and connections (`local: true`). A row
-     * of another clone on this machine is not local here: that clone changes it.
+     * of another clone on this machine is not local here: that clone changes
+     * it, so only the account's list names it.
      */
     async list(args: { scope?: unknown; laneId?: unknown } = {}): Promise<LaneShareListResult & { cliTyping: LaneShareCliTyping }> {
       // One lane of this computer: a wrong id is refused, never read as "no shares".
@@ -719,6 +720,7 @@ export function createLaneShareHostService(options: {
         let record = options.store.get(grantId);
         if (record && !live) options.store.delete(grantId);
         if (!heldHere(grant) && !leftoverHere(grant)) {
+          if (args.scope !== "account") continue;
           shares.push({
             ...base,
             local: false,

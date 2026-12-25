@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
-import { findLinkedLaneWorktreeRoot, isRegisteredLinkedLanePath } from "./projectRoots";
+import { findLinkedLaneWorktreeRoot, isRegisteredLinkedLanePath, linkedWorktreeParentRoot, readLinkedWorktreeParentRoot } from "./projectRoots";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as {
@@ -90,6 +90,36 @@ describe("linked lane project roots", () => {
 
     expect(findLinkedLaneWorktreeRoot(fixture.nested)).toBeNull();
     expect(isRegisteredLinkedLanePath(fixture.nested)).toBe(false);
+  });
+
+  it("says a worktree replaced by a plain folder is none, and nothing of a folder that is gone", async () => {
+    const { parent, worktree } = makeLinkedWorktree();
+    expect(await readLinkedWorktreeParentRoot(worktree)).toBe(fs.realpathSync.native(parent));
+
+    fs.rmSync(path.join(worktree, ".git"));
+    expect(await readLinkedWorktreeParentRoot(worktree)).toBeNull();
+    // An unplugged drive reads the same, and must not clear what is known of it.
+    fs.rmSync(worktree, { recursive: true });
+    expect(await readLinkedWorktreeParentRoot(worktree)).toBeUndefined();
+  });
+
+  // With the main checkout on an unplugged drive only the `.git` file can be
+  // read. Taken for a clone, the folder would run commands and be published.
+  it.each<[string, (root: string) => string, ((root: string) => string) | null]>([
+    ["a worktree of a main checkout that is not there", (root) => path.join(root, "drive", "app", ".git", "worktrees", "feature"), (root) => path.join(root, "drive", "app")],
+    ["the same through a relative pointer", () => "../drive/app/.git/worktrees/feature", (root) => path.join(root, "drive", "app")],
+    ["the same through a relative Windows pointer", () => "..\\drive\\app\\.git\\worktrees\\feature", (root) => path.join(root, "drive", "app")],
+    ["a worktree Git for Windows made on another drive", () => "Q:/app/.git/worktrees/feature", () => "Q:\\app"],
+    ["a worktree of a bare repository, which has no main checkout", () => "../app.git/worktrees/feature", null],
+    ["a submodule", () => "../drive/app/.git/modules/feature", null],
+  ])("reads the pointer alone of %s", async (_label, pointer, main) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-worktree-pointer-"));
+    roots.push(root);
+    const folder = path.join(root, "feature");
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, ".git"), `gitdir: ${pointer(root)}\n`);
+    expect(linkedWorktreeParentRoot(folder)).toBe(main?.(root) ?? null);
+    expect(await readLinkedWorktreeParentRoot(folder) ?? null).toBe(main?.(root) ?? null);
   });
 
   it("sees newly registered lanes immediately when ade.db changes within the same tick", () => {

@@ -69,17 +69,28 @@ export function isCommandId(value: string): boolean {
   return COMMAND_ID.test(value);
 }
 
-/** Characters cmd.exe or PowerShell acts on, even inside quotes of the other one. */
-const WINDOWS_SHELL_SYNTAX = /[&|<>^%$`"'();!{}\r\n]/;
+/**
+ * The values cmd.exe and PowerShell both read as they are, bare or (with a
+ * space) in double quotes: letters and digits of any script, and the marks of
+ * ids, names and paths. The list names what is safe, because what is not goes
+ * on: PowerShell splits a bare `a,b` in two arguments, starts a comment at `#`
+ * and a splat at `@`, and ends a string at the typographic quotes “ ” „; cmd.exe
+ * splits a batch file's arguments at `=`.
+ */
+const WINDOWS_PLAIN_VALUE = /^[\p{L}\p{N}_.\\/][\p{L}\p{M}\p{N}_.:@+~\\/ -]*$/u;
+
+/** A terminal acts on these before any shell quoting counts. */
+const CONTROL_CHARACTER = /\p{Cc}/u;
 
 /**
  * `flag value` for a command a person or an agent runs, or null when nothing
- * makes the value safe: it would read as a flag, or it needs quotes on Windows,
- * where the shell is not known and cmd.exe and PowerShell quote in different ways.
+ * makes the value safe: it would read as a flag, it holds a control character,
+ * or it is no plain value on Windows, where the shell is not known and cmd.exe
+ * and PowerShell quote in different ways.
  */
 export function commandFlag(flag: string, value: string, platform: ShellPlatform = currentShellPlatform()): string | null {
-  if (!value || value.startsWith("-")) return null;
-  if (isWindowsPlatform(platform) && WINDOWS_SHELL_SYNTAX.test(value)) return null;
+  if (!value || value.startsWith("-") || CONTROL_CHARACTER.test(value)) return null;
+  if (isWindowsPlatform(platform) && !WINDOWS_PLAIN_VALUE.test(value)) return null;
   return `${flag} ${isWindowsPlatform(platform) ? quoteWindowsArg(value) : quoteTypedPosixArg(value)}`;
 }
 

@@ -19,8 +19,13 @@ const MAX_QUESTION_CHARS = 600;
 const MAX_OPTION_CHARS = 200;
 const MAX_OPTIONS = 12;
 
+/** Text of a card on one line, without the control characters that move a cursor or color a terminal. */
+function oneLine(text: string): string {
+  return text.replace(/[\s\p{Cc}]+/gu, " ").trim();
+}
+
 function clip(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = oneLine(text);
   return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
 }
 
@@ -52,7 +57,7 @@ export function describePendingInputForAgent(sessionId: string, request: Pending
   const item = isCommandId(sessionId) ? commandFlag("--item", itemId) : null;
   const base = `ade chat respond ${sessionId} ${item}`;
   const heading = clip(request.title?.trim() || request.description?.trim() || "Input requested", MAX_QUESTION_CHARS);
-  const lines: string[] = [`Item ${itemId} (${request.kind}): ${heading}`];
+  const lines: string[] = [`Item ${oneLine(itemId)} (${oneLine(request.kind)}): ${heading}`];
   const answerable = pendingInputIsAnswerable(request);
   const questions = request.questions ?? [];
 
@@ -186,14 +191,14 @@ export function resolvePendingInputResponse(
   } else if (requests.length > 1) {
     throw new Error(
       `Chat ${sessionId} has ${requests.length} pending inputs; pick one with --item <id>:\n`
-      + requests.map((entry) => `  ${pendingInputItemId(entry)}  ${entry.kind}  ${entry.title ?? entry.description ?? ""}`.trimEnd()).join("\n"),
+      + requests.map((entry) => `  ${[pendingInputItemId(entry), entry.kind, entry.title ?? entry.description ?? ""].map(oneLine).join("  ")}`.trimEnd()).join("\n"),
     );
   } else {
     request = requests[0] ?? null;
   }
   if (requestedItemId && !request && listed && requests.length > 0) {
     throw new Error(
-      `Chat ${sessionId} has no pending input ${requestedItemId}. Pending: ${requests.map(pendingInputItemId).join(", ")}`,
+      `Chat ${sessionId} has no pending input ${requestedItemId}. Pending: ${requests.map((entry) => oneLine(pendingInputItemId(entry))).join(", ")}`,
     );
   }
   const itemId = request ? pendingInputItemId(request) : requestedItemId!;

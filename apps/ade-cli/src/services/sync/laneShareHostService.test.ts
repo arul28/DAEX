@@ -322,6 +322,8 @@ describe("lane share host service, a share made by an agent", () => {
       await expect(service.revoke({ grantId }, caller)).rejects.toMatchObject({ code: "not_found" });
     }
     expect((await service.list({ scope: "account" })).shares).toMatchObject([{ grantId, local: false, needsRights: false }]);
+    // This project's own list never names it, nor its invite link.
+    expect((await service.list()).shares).toEqual([]);
     expect(posts()).toEqual([]);
   });
 
@@ -349,7 +351,7 @@ describe("lane share host service, a share made by an agent", () => {
     expect(await service.endLane(laneId)).toBe(0);
     down = false;
 
-    expect((await service.list()).shares).toMatchObject([
+    expect((await service.list({ scope: "account" })).shares).toMatchObject([
       { grantId, local: true, laneState: "missing", rights: null },
       { grantId: otherGrant, local: false },
     ]);

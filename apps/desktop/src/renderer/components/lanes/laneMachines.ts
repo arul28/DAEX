@@ -491,10 +491,10 @@ function thisMachineOption(input: LaneMachineDerivationInput): LaneMachineOption
     const matches = (input.localProjects ?? []).filter((candidate) =>
       candidate.kind !== "remote"
       && candidate.exists !== false
+      // A Git worktree opened as a project is no copy of the repository.
+      && !isLinkedWorktree(candidate)
       && sameRepositoryNow(cachedGitRemoteIdentity(candidate.gitOriginUrl), repoIdentity));
-    const matched = matches.find((candidate) => candidate.isMain)
-      ?? matches.find((candidate) => !candidate.worktreeOf)
-      ?? matches[0];
+    const matched = matches.find((candidate) => candidate.isMain) ?? matches[0];
     if (matched) {
       project = {
         projectId: null,

@@ -613,6 +613,7 @@ import {
 } from "./services/projects/projectIconResolver";
 import type { ProjectRecord } from "./services/projects/projectRegistry";
 import {
+  linkedWorktreeParentRoot,
   findAdeManagedWorktreeRoot,
   findLinkedLaneWorktreeRoot,
   isAdeInstallHome,
@@ -638,7 +639,7 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import { readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -33020,7 +33021,7 @@ function accountAddLine(answer: unknown): string | null {
     : answer.copy === "pending"
     ? " This folder joins it as this computer's copy at the next heartbeat."
     : answer.copy === "not_a_copy"
-    ? " This folder is a lane, tool or temp folder, so the account does not list it as a copy."
+    ? " This folder is a Git worktree, or a lane, tool or temp folder, so the account does not list it as a copy."
     : "";
   return `${head}${copy}`;
 }
@@ -41646,7 +41647,7 @@ async function runServe(
             return accountProjectGithubRequest;
           },
         }),
-        readFolderStates: (records) => readProjectFolderStates(records),
+        readFolderMarks: readProjectFolderMarks,
         isDevTestMachine: () => isDevTestMachineProcess() || isDevTestMachineHome(layout.adeDir),
         logger: headlessProjectLogger,
         onListChanged: () => noteAccountProjectListChanged(),
@@ -52330,13 +52331,26 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     if (options.allMachines) options.accountProject = resolved;
     return;
   }
-  const { ProjectRegistry } = await import("./services/projects/projectRegistry");
+  const [{ ProjectRegistry }, { pickLiveCheckout }] = await Promise.all([
+    import("./services/projects/projectRegistry"),
+    import("../../desktop/src/shared/crossMachineHandoff"),
+  ]);
   const records = new ProjectRegistry(layout).list().filter((record) => recordMatchesAccountProject(record, resolved));
   const mainIds = new Set((resolved.project?.copies ?? []).filter((copy) => copy.isMain).map((copy) => copy.checkoutId));
-  const ordered = [...records].sort((left, right) =>
-    Number(mainIds.has(right.projectId)) - Number(mainIds.has(left.projectId))
-    || (right.lastOpenedAt ?? 0) - (left.lastOpenedAt ?? 0));
-  const copy = ordered.find((record) => fs.existsSync(record.rootPath)) ?? null;
+  const present = records
+    .filter((record) => fs.existsSync(record.rootPath))
+    .map((record) => ({ ...record, isMain: mainIds.has(record.projectId) }));
+  // A Git worktree registered as a project is not the repository's folder: a
+  // command that names the repository never runs in one unasked.
+  const worktrees = present.filter((record) => linkedWorktreeParentRoot(record.rootPath) !== null);
+  const copy = pickLiveCheckout(present.filter((record) => !worktrees.includes(record)));
+  if (!copy && worktrees.length > 0) {
+    throw new CliUsageError(
+      `${resolved.name} has only ${worktrees.length === 1 ? "a Git worktree" : "Git worktrees"} on this computer: `
+      + `${worktrees.map((record) => `${record.rootPath} (${record.projectId})`).join(", ")}. `
+      + "To run there, pass that path or id to --project-root.",
+    );
+  }
   if (!copy) {
     const elsewhere = resolved.project?.copies.length ?? 0;
     throw new CliUsageError(

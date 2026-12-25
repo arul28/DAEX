@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAccountProjectSync, readAccountProjectState, type AccountProjectHeartbeat } from "./accountProjectSync";
+import { readProjectFolderMarks } from "./projectFolderPresence";
 import { ProjectRegistry, type ProjectRecord } from "./projectRegistry";
 import { publicAccountProjectFields, publicProjectRecord } from "./publicProjectRecord";
 
@@ -13,6 +14,9 @@ function tokenFor(sub: string): string {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   return `${encode({ alg: "none" })}.${encode({ sub })}.signature`;
 }
+
+/** A folder that is there and was read: a checkout of its own. */
+const ownCheckout = { exists: true, worktreeOf: null };
 
 let adeDir = "";
 
@@ -57,7 +61,7 @@ describe("account project sync", () => {
       adeDir, registry, onOriginMigrated,
       onListChanged: () => { if (cursor === 2) originWhenListChanged.push(registry.list()[0]?.gitOriginUrl); },
       getAccountUserId: () => "account-a", isDevTestMachine: () => false, watchChanges: true,
-      lookupRepo: async () => ({ kind: "not_found" }), readFolderStates: async (list) => list.map(() => "present" as const),
+      lookupRepo: async () => ({ kind: "not_found" }), readFolderMarks: async (list) => list.map(() => ownCheckout),
       fetchImpl: async (url, init) => {
         if (init?.method === "PUT") return Response.json({ cursor, copies: [{ checkoutId: projectId, status: "linked", projectId: id }] });
         if (String(url).includes("/changes")) {
@@ -110,9 +114,9 @@ describe("account project sync", () => {
       getAccountUserId: () => signedInAs,
       lookupRepo: vi.fn(async () => ({ kind: "not_found" as const })),
       // The person switches account while the folder check is in flight.
-      readFolderStates: vi.fn(async (records: readonly unknown[]) => {
+      readFolderMarks: vi.fn(async (records: readonly unknown[]) => {
         signedInAs = "account-b";
-        return records.map(() => "present" as const);
+        return records.map(() => ownCheckout);
       }),
       isDevTestMachine: () => false,
       fetchImpl: fetchImpl as unknown as typeof fetch,
@@ -168,7 +172,7 @@ describe("account project sync", () => {
       registry,
       getAccountUserId: () => "account-a",
       lookupRepo: vi.fn(async () => ({ kind: "not_found" as const })),
-      readFolderStates: vi.fn(async (list: readonly unknown[]) => list.map(() => "present" as const)),
+      readFolderMarks: vi.fn(async (list: readonly unknown[]) => list.map(() => ownCheckout)),
       isDevTestMachine: () => false,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       now: () => now,
@@ -235,7 +239,7 @@ describe("account project sync", () => {
       registry,
       getAccountUserId: () => "account-a",
       lookupRepo: vi.fn(async () => ({ kind: "not_found" as const })),
-      readFolderStates: vi.fn(async (list: readonly unknown[]) => list.map(() => "present" as const)),
+      readFolderMarks: vi.fn(async (list: readonly unknown[]) => list.map(() => ownCheckout)),
       isDevTestMachine: () => false,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       now: () => 1_000_000,
@@ -251,6 +255,86 @@ describe("account project sync", () => {
       ["C:\\Users\\dev\\.config\\nvim", "none"],
       ["/home/dev/scratch/tool", "none"],
     ]);
+  });
+
+  // Published, it would be a copy other computers open and send new lanes to,
+  // and main when it was opened last.
+  it("never publishes a Git worktree of a repository as a copy, wherever its folder is", async () => {
+    vi.spyOn(folderPolicy, "isInsideTempFolder").mockReturnValue(false);
+    const clone = path.join(adeDir, "app");
+    const worktree = path.join(adeDir, "app-wt");
+    const git = (...args: string[]) => execFileSync("git", ["-C", clone, "-c", "user.email=test@example.com", "-c", "user.name=Test", ...args]);
+    fs.mkdirSync(clone);
+    git("init", "-q");
+    git("commit", "--no-gpg-sign", "--allow-empty", "-qm", "initial");
+    git("worktree", "add", "-q", worktree);
+    // A bare repository has no main checkout, so its worktree is the person's copy.
+    const bareWorktree = path.join(adeDir, "lib");
+    execFileSync("git", ["clone", "-q", "--bare", clone, path.join(adeDir, "lib.git")]);
+    execFileSync("git", ["-C", path.join(adeDir, "lib.git"), "worktree", "add", "-q", bareWorktree]);
+    const record = (projectId: string, rootPath: string, lastOpenedAt: number, repo = "app") => ({
+      projectId, rootPath, lastOpenedAt, gitOriginUrl: `https://github.com/octo/${repo}.git`, catalogVisibility: "recent", registrationSource: "desktop",
+    }) as unknown as ProjectRecord;
+    const published: Array<{ checkoutId: string; isMain: boolean }> = [];
+    const sync = createAccountProjectSync({
+      adeDir,
+      registry: {
+        path: path.join(adeDir, "projects.json"),
+        list: () => [record("worktree", worktree, 2), record("clone", clone, 1), record("bare-worktree", bareWorktree, 0, "lib")],
+        setAccountLinks: () => 0,
+        resolveMovedProjectId: () => null,
+      } as unknown as Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">,
+      getAccountUserId: () => "account-a",
+      lookupRepo: async () => ({ kind: "not_found" }),
+      readFolderMarks: readProjectFolderMarks,
+      isDevTestMachine: () => false,
+      fetchImpl: async (_url, init) => {
+        if (init?.method === "PUT") published.push(...JSON.parse(String(init.body)).copies);
+        return Response.json({ projects: [], cursor: 0, reset: true, copies: [] });
+      },
+    });
+    sync.afterHeartbeat({ baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "machine-1", accountOwnerId: null, accountProjectsCursor: 0 });
+    await sync.idle();
+
+    expect(published.map((copy) => [copy.checkoutId, copy.isMain])).toEqual([["clone", true], ["bare-worktree", true]]);
+    await expect(sync.setMainCheckout("worktree")).resolves.toMatchObject({ ok: false, code: "not_a_copy" });
+  });
+
+  // After a restart nothing is known of a folder on a drive that is not plugged
+  // in, and it may be a worktree. A copy the account already has is the person's.
+  it("publishes a folder it can't read only when this account already has it, and never picks a new one as main", async () => {
+    const record = (projectId: string, repo: string, lastOpenedAt: number, extra: Partial<ProjectRecord> = {}) => ({
+      projectId, rootPath: `/Volumes/ade-unplugged/${projectId}`, lastOpenedAt, gitOriginUrl: `https://github.com/octo/${repo}.git`,
+      catalogVisibility: "recent", registrationSource: "desktop", ...extra,
+    }) as unknown as ProjectRecord;
+    const known = { accountProjectId: `ap_${"a".repeat(32)}`, accountProjectUserId: "account-a" };
+    const published: Array<{ checkoutId: string; isMain: boolean }> = [];
+    const sync = createAccountProjectSync({
+      adeDir,
+      registry: {
+        path: path.join(adeDir, "projects.json"),
+        list: () => [
+          record("maybe-worktree", "app", 5), record("slow", "app", 4),
+          record("another-account", "app", 3, { ...known, accountProjectUserId: "account-b" }),
+          record("known", "app", 2, known), record("only", "tool", 1),
+        ],
+        setAccountLinks: () => 0,
+        resolveMovedProjectId: () => null,
+      } as unknown as Pick<ProjectRegistry, "list" | "setAccountLinks" | "resolveMovedProjectId" | "path">,
+      getAccountUserId: () => "account-a",
+      lookupRepo: async () => ({ kind: "not_found" }),
+      // `slow` is there, and its Git files did not answer in time; the others are on a drive that is not.
+      readFolderMarks: async (list) => list.map(({ rootPath }) => (rootPath.endsWith("slow") ? { exists: true } : {})),
+      isDevTestMachine: () => false,
+      fetchImpl: async (_url, init) => {
+        if (init?.method === "PUT") published.push(...JSON.parse(String(init.body)).copies);
+        return Response.json({ projects: [], cursor: 0, reset: true, copies: [] });
+      },
+    });
+    sync.afterHeartbeat({ baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "machine-1", accountOwnerId: null, accountProjectsCursor: 0 });
+    await sync.idle();
+
+    expect(published.map((copy) => [copy.checkoutId, copy.isMain])).toEqual([["known", true]]);
   });
 
   // What a phone or another computer receives for a linked folder: the link
@@ -307,7 +391,7 @@ describe("account project sync", () => {
       registry,
       getAccountUserId: () => "account-a",
       lookupRepo: vi.fn(async () => ({ kind: "not_found" as const })),
-      readFolderStates: vi.fn(async (list: readonly unknown[]) => list.map(() => "present" as const)),
+      readFolderMarks: vi.fn(async (list: readonly unknown[]) => list.map(() => ownCheckout)),
       isDevTestMachine: () => false,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       now: () => now,
@@ -391,7 +475,7 @@ describe("account project sync", () => {
       registry,
       getAccountUserId: () => "account-a",
       lookupRepo,
-      readFolderStates: vi.fn(async (list: readonly unknown[]) => list.map(() => "present" as const)),
+      readFolderMarks: vi.fn(async (list: readonly unknown[]) => list.map(() => ownCheckout)),
       isDevTestMachine: () => false,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       now: () => now,

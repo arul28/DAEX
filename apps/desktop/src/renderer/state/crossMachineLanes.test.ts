@@ -3,7 +3,7 @@
 import { createElement, type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import type { LaneSummary, OpenProjectBinding, RecentProjectSummary, TerminalSessionSummary } from "../../shared/types";
 import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
@@ -25,6 +25,7 @@ import {
   useCloudViewOnScreen,
   useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
+  resolveThisMachineBindingForOrigin,
 } from "./crossMachineLanes";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { publishAccountStatus } from "../lib/account";
@@ -255,6 +256,16 @@ function pinnedMachineReads(read: (request: MachineReadRequest, binding: unknown
 }
 
 describe("this computer's other checkouts of the tab's repository", () => {
+  it("never answers with a Git worktree for the repository, also one marked main", () => {
+    const origin = "git@github.com:acme/repo-a.git";
+    const folder = (rootPath: string, extra: Partial<RecentProjectSummary> = {}): RecentProjectSummary =>
+      ({ rootPath, displayName: "Repo A", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: origin, ...extra });
+    const worktree = folder("/work/wt", { isMain: true, worktreeOf: { rootPath: "/work/repo-a", displayName: "repo-a" } });
+    const clone = folder("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree, clone], origin)?.rootPath).toBe("/work/repo-a");
+    expect(resolveThisMachineBindingForOrigin([worktree], origin, new Set([worktree.rootPath]))).toBeNull();
+  });
+
   it("lists the chats of a clone only the brain registers, read from that clone, once the brain connects", async () => {
     const origin = "git@github.com:acme/repo-a.git";
     const folder = (rootPath: string, extra: Record<string, unknown> = {}) => ({

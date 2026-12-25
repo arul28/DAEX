@@ -71,6 +71,7 @@ import {
   THIS_MACHINE_NAME,
 } from "../../shared/machineIdentity";
 import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
+import { isLinkedWorktree } from "../../shared/linkedWorktree";
 import {
   EMPTY_MACHINE_BRANCH_STATES,
   toMachineBranchState,
@@ -428,7 +429,7 @@ const NO_LINKED_ROOTS: ReadonlySet<string> = new Set();
  * on this computer (`linkedRoots`). A repository renamed on its host has two
  * origins, and this computer's checkouts can hold either; the account project
  * joins them, as it joins other machines' copies (`otherMatchedCheckouts`).
- * A linked folder must be a checkout of its own, never a worktree.
+ * A Git worktree opened as a project is no checkout of its own, whatever it says.
  * `linkedRoots` holds `localPathKey` keys: the account list and
  * the folder catalog can spell one Windows path in two ways.
  */
@@ -437,9 +438,9 @@ function isCheckoutOfRepository(
   originIdentity: string | null,
   linkedRoots: ReadonlySet<string>,
 ): boolean {
-  if (candidate.kind === "remote" || candidate.exists === false) return false;
+  if (candidate.kind === "remote" || candidate.exists === false || isLinkedWorktree(candidate)) return false;
   if (originIdentity && normalizeGitRemoteIdentity(candidate.gitOriginUrl) === originIdentity) return true;
-  return linkedRoots.has(localPathKey(candidate.rootPath)) && !candidate.worktreeOf;
+  return linkedRoots.has(localPathKey(candidate.rootPath));
 }
 
 export function resolveThisMachineBindingForOrigin(
@@ -451,15 +452,13 @@ export function resolveThisMachineBindingForOrigin(
   if (!originIdentity && linkedRoots.size === 0) return null;
   // The repository's main folder first, under any of its addresses. Else a
   // checkout with the tab's own origin, which main accepts on the origin
-  // alone; a linked checkout on the other origin only when there is none. A
-  // worktree is the last choice, as in `thisMachineOption`.
+  // alone; a linked checkout on the other origin only when there is none.
   const checkouts = projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots));
   const ownOrigin = originIdentity
     ? checkouts.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
     : [];
   const localProject = checkouts.find((candidate) => candidate.isMain)
-    ?? ownOrigin.find((candidate) => !candidate.worktreeOf)
-    ?? checkouts.find((candidate) => !candidate.worktreeOf)
+    ?? ownOrigin[0]
     ?? checkouts[0];
   if (!localProject) return null;
   return {
@@ -503,8 +502,7 @@ function resolveThisMachineCheckoutsForOrigin(
   if (!originIdentity && linkedRoots.size === 0) return [];
   return projects
     .filter((candidate) =>
-      !candidate.worktreeOf
-      && !sameLocalPath(candidate.rootPath, exceptRootPath)
+      !sameLocalPath(candidate.rootPath, exceptRootPath)
       && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
     .map((candidate) => ({
       kind: "local" as const,
@@ -5348,7 +5346,7 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
       const first = resolveThisMachineBindingForOrigin(projects, originUrl, linkedRoots);
       return {
         thisMachineBinding: first,
-        thisMachineOtherBindings: checkouts.filter((checkout) => checkout.key !== first?.key),
+        thisMachineOtherBindings: checkouts.filter((checkout) => !sameBindingKey(checkout.key, first?.key)),
       };
     };
     const applySnapshotIdentity = (

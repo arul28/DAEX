@@ -97,6 +97,8 @@ type LocalSide = {
   repository: ListedRepository;
   /** The command named one folder of each machine (a name or a path), not a repository. */
   oneFolder: boolean;
+  /** The command named a folder this machine no longer has, by an id no other machine can read. */
+  goneId?: boolean;
 };
 
 /**
@@ -106,42 +108,50 @@ type LocalSide = {
  * repository.
  */
 function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalSide {
+  // A call there is routed by the origin as written (`peerGitRemoteIdentity`);
+  // this machine's canonical form (an ssh alias resolved) names it as well.
+  const repositoryOf = (origin: string | null, registered: JsonObject | null | undefined): ListedRepository => {
+    const accountProjectId = asString(registered?.accountProjectId);
+    return {
+      identities: new Set([gitRemoteIdentity(origin), peerGitRemoteIdentity(origin)]
+        .filter((identity): identity is string => identity !== null)),
+      accountProjectIds: new Set(accountProjectId ? [accountProjectId] : []),
+    };
+  };
   const ofFolder = (rootPath: string, projectId: string | null): LocalSide => {
     const registered = findSameFolder(registeredHere, (project) => asString(project.rootPath), rootPath);
     const origin = getGitRemote(rootPath) ?? asString(registered?.gitOriginUrl);
-    const accountProjectId = asString(registered?.accountProjectId);
-    return {
-      folder: { rootPath, projectId },
-      // A call there is routed by the origin as written (`peerGitRemoteIdentity`);
-      // this machine's canonical form (an ssh alias resolved) names it as well.
-      repository: {
-        identities: new Set([gitRemoteIdentity(origin), peerGitRemoteIdentity(origin)]
-          .filter((identity): identity is string => identity !== null)),
-        accountProjectIds: new Set(accountProjectId ? [accountProjectId] : []),
-      },
-      oneFolder: false,
-    };
+    return { folder: { rootPath, projectId }, repository: repositoryOf(origin, registered), oneFolder: false };
   };
-  const named = options.machineProject?.trim();
-  if (!named) return ofFolder(resolveRoots(options).projectRoot, null);
-  if (options.accountProject) {
-    const { ids, repoKeys } = options.accountProject;
-    const repository = { identities: new Set([...repoKeys].map((key) => key.replace(/^repo:/, ""))), accountProjectIds: ids };
-    const [routed] = repositoryCheckouts(registeredHere, repository);
+  /** The repository through the clone a call here is routed to, when `folders` has one. */
+  const ofRepository = (repository: ListedRepository, folders = registeredHere): LocalSide => {
+    const [routed] = repositoryCheckouts(folders, repository);
     if (!routed) return { folder: null, repository, oneFolder: false };
     const side = ofFolder(routed.rootPath, routed.projectId);
     return {
       ...side,
       repository: {
         identities: new Set([...repository.identities, ...side.repository.identities]),
-        accountProjectIds: new Set([...ids, ...side.repository.accountProjectIds]),
+        accountProjectIds: new Set([...repository.accountProjectIds, ...side.repository.accountProjectIds]),
       },
     };
+  };
+  const named = options.machineProject?.trim();
+  if (!named) return ofFolder(resolveRoots(options).projectRoot, null);
+  if (options.accountProject) {
+    const { ids, repoKeys } = options.accountProject;
+    return ofRepository({ identities: new Set([...repoKeys].map((key) => key.replace(/^repo:/, ""))), accountProjectIds: ids });
   }
   const registered = registeredHere.filter((project) => project.exists !== false && asString(project.rootPath) && asString(project.projectId));
   const byId = registered.find((project) => project.projectId === named);
   if (byId) return ofFolder(byId.rootPath as string, byId.projectId as string);
-  const byPath = findSameFolder(registered, (project) => asString(project.rootPath), named);
+  // Its folder was deleted, or is on a drive that is not here: the record still
+  // says which repository. Only a folder that is there can stand for it.
+  const gone = registeredHere.find((project) => project.projectId === named);
+  if (gone) return { ...ofRepository(repositoryOf(asString(gone.gitOriginUrl), gone), registered), goneId: true };
+  // A bare name is a name: it never means the folder of that name in the current one.
+  const isPath = path.isAbsolute(named) || /[\\/]/.test(named) || named === "." || named === "..";
+  const byPath = isPath ? findSameFolder(registered, (project) => asString(project.rootPath), named) : null;
   const byName = registered.filter((project) => asString(project.displayName)?.toLowerCase() === named.toLowerCase());
   if (!byPath && byName.length > 1) {
     throw new CliUsageError(`"${named}" names ${byName.length} projects on this machine. Pass a project id: ${byName.map((project) => `${String(project.projectId)} (${String(project.rootPath)})`).join(", ")}.`);
@@ -227,13 +237,14 @@ export async function executePlanOnAllMachines(
   const named = perProject ? options.machineProject?.trim() || null : null;
   const isThisFolder = (rootPath: unknown): boolean => here.folder !== null && sameFolder(asString(rootPath), here.folder.rootPath);
   const projectHere = here.folder ? findSameFolder(registeredHere, (project) => asString(project.rootPath), here.folder.rootPath) : null;
-  // A folder here stands for the project the command names, so another machine
-  // is asked for the same repository. With none here, it gets the name itself.
+  // The name as another machine can read it. This machine's own project id
+  // means nothing there: a folder here stands for it, by its repository.
+  const namedThere = named && here.folder && !here.oneFolder && !options.accountProject ? null : named;
   const single: GlobalOptions = {
     ...options,
     allMachines: false,
     machine: null,
-    ...(named && here.folder && !here.oneFolder ? { machineProject: null } : {}),
+    machineProject: null,
     ...(named && here.folder
       ? { projectRoot: here.folder.rootPath, workspaceRoot: here.folder.rootPath, registeredProjectId: here.folder.projectId }
       : {}),
@@ -338,25 +349,29 @@ export async function executePlanOnAllMachines(
         const selector = key ?? name;
         const checkouts = checkoutsOn(machine.projects);
         const [routed, ...others] = checkouts;
+        // Nothing here can say which repository it means: the id is this machine's, and the current folder can be another one.
+        if (!routed && here.goneId && !here.folder) {
+          return [{ [MACHINE_ROW_KEY]: name, unavailable: `no folder of ${named} there` }];
+        }
         const nameThere = !perProject ? null : routed?.name ?? named;
-        // One folder there: the call is routed as any other. Several: each is
-        // named by its id, so every one is read and none twice.
-        const reads: Array<{ label: string | null; projectId: string | null }> = others.length === 0
-          ? [{ label: nameThere, projectId: null }]
-          : [
-            { label: nameThere, projectId: routed!.projectId },
-            ...others.map((checkout) => ({ label: projectLabel(checkout, nameThere), projectId: checkout.projectId })),
-          ];
+        // Each folder there is named by its id, so every one is read and none
+        // twice, and nothing is asked of the folder here, which can be on a
+        // drive that is not plugged in. A machine that lists none gets the
+        // name, or with no name the origin of the folder here.
+        const reads: Array<{ label: string | null; projectId: string | null }> = [
+          { label: nameThere, projectId: routed?.projectId ?? namedThere },
+          ...others.map((checkout) => ({ label: projectLabel(checkout, nameThere), projectId: checkout.projectId })),
+        ];
         return mergeCheckoutRows(kind, await Promise.all(reads.map(async ({ label, projectId }): Promise<JsonObject[]> => {
           try {
-            const value = await executePlan(plan, { ...single, machine: selector, ...(projectId ? { machineProject: projectId } : {}) });
+            const value = await executePlan(plan, { ...single, machine: selector, machineProject: projectId });
             keepReportExtras(value, name, false);
             // `--machine` gets the key: two computers can share a display name.
             // A named project stays named: the answer runs in this folder, which can be another repository's.
-            const projectThere = projectId ?? (named || folderNamed ? routed?.projectId ?? named : null);
+            const projectThere = named || folderNamed || others.length > 0 ? projectId : null;
             const target = [commandFlag("--machine", selector), ...(projectThere ? [commandFlag("--machine-project", projectThere)] : [])];
             // It answered, but its roster row names no folder: this machine's folder routes the answer too.
-            const throughHere = !projectThere && folderNamed && here.folder ? throughProject(here.folder.rootPath) : null;
+            const throughHere = !projectThere && (named || folderNamed) && here.folder ? throughProject(here.folder.rootPath) : null;
             return tag(rowsOfListValue(kind, value), name, label, (command) => {
               const routedCommand = throughHere ? throughHere(command) : command;
               return routedCommand === null || target.includes(null) ? null : [routedCommand, ...target].join(" ");

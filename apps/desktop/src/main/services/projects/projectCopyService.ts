@@ -242,7 +242,7 @@ export function createProjectCopyService(deps: {
         if (await matches(record.rootPath, aliases).catch(() => false)) return finish("registered", record.rootPath);
         // A Git worktree is no copy to use, and its main folder may be a project nobody opened: look beside that.
         const main = await readLinkedWorktreeParentRoot(record.rootPath);
-        if (!main) unavailable = true;
+        if (!main || !(await stat(main).catch(() => null))?.isDirectory()) unavailable = true;
         else if (parents.size < 21) parents.add(path.dirname(main));
       }
       if (parents.size < 21 && (await stat(record.rootPath).catch(() => {
