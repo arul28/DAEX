@@ -387,10 +387,20 @@ func resolveFilesWorkspace(for request: FilesNavigationRequest, in workspaces: [
   if let exact = workspaces.first(where: { $0.id == request.workspaceId }) {
     return exact
   }
-  if let laneId = request.laneId {
-    return workspaces.first(where: { $0.laneId == laneId })
+  return request.laneId.flatMap { filesWorkspace(ofLane: $0, in: workspaces) }
+}
+
+/// The lane's workspace. A lane id that does not name its copy of the project
+/// finds one that does (`SyncService.laneId(_:in:)`), unless two copies on the
+/// machine have that lane: then nothing says which.
+func filesWorkspace(ofLane laneId: String, in workspaces: [FilesWorkspace]) -> FilesWorkspace? {
+  if let exact = workspaces.first(where: { $0.laneId == laneId }) { return exact }
+  guard let lane = workParseRemoteLaneId(laneId), workRemoteLaneCheckoutProjectId(laneId) == nil else { return nil }
+  let matches = workspaces.filter { workspace in
+    guard let other = workspace.laneId.flatMap(workParseRemoteLaneId) else { return false }
+    return other.machineKey == lane.machineKey && other.laneId == lane.laneId
   }
-  return nil
+  return matches.count == 1 ? matches.first : nil
 }
 
 /// Copy for the unified file-search prompt / unavailable states. The new search

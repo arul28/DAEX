@@ -143,7 +143,7 @@ extension FilesRootContent {
           syncService.machineFleet?.machine(for: repo.machineKey)?.answeredRecently() == true,
           !shown.remoteLanes.contains(where: { $0.machineKey == repo.machineKey })
         else { continue }
-        answers[repo.machineKey] = repos.filter { $0.machineKey == repo.machineKey }.flatMap(filesRosterLanes)
+        answers[repo.machineKey] = repos.filter { $0.machineKey == repo.machineKey }.flatMap { filesRosterLanes($0, sync: syncService) }
       }
       shown.takeRemote(answers, listed: listed, inUse: browser.workspacesInUse)
     }
@@ -152,9 +152,7 @@ extension FilesRootContent {
     let merged = shown.workspaces
     // A pane opens on the chat's own lane workspace; every other caller keeps
     // the first workspace (or the one the user already chose).
-    let preferredLaneWorkspaceId = preferredLaneId.flatMap { laneId in
-      merged.first(where: { $0.laneId == laneId })?.id
-    }
+    let preferredLaneWorkspaceId = preferredLaneId.flatMap { filesWorkspace(ofLane: $0, in: merged)?.id }
     let current = shown.selectedWorkspaceId.flatMap { candidate in
       let mayCome = !final || (!localIsSent && workParseRemoteLaneId(candidate) == nil)
       return mayCome || merged.contains(where: { $0.id == candidate }) ? candidate : nil
@@ -198,7 +196,7 @@ extension FilesRootContent {
         && !syncService.cloudComputerLeftAccount(fleetKey: repo.machineKey)
     }
     guard !repos.contains(where: { isAwakeCloudMachine($0.machineKey) }) else { return [] }
-    let lanes = repos.flatMap(filesRosterLanes)
+    let lanes = repos.flatMap { filesRosterLanes($0, sync: syncService) }
     let listed = Set(lanes.map(\.lane.id))
     let machineKeys = Set(repos.map(\.machineKey))
     // One with an open file is listed on its own account.
@@ -308,9 +306,19 @@ extension FilesRootContent {
 }
 
 /// A computer's lanes as its roster names them, for one that cannot be asked.
-private func filesRosterLanes(_ repo: WorkRemoteMachineRepo) -> [FilesRemoteLane] {
-  laneRemoteRosterSnapshots(repo).map(\.lane).filter { $0.archivedAt == nil }.map {
-    FilesRemoteLane(lane: $0, machineName: repo.machineName)
+@MainActor
+private func filesRosterLanes(_ repo: WorkRemoteMachineRepo, sync: SyncService) -> [FilesRemoteLane] {
+  filesRemoteLanes(laneRemoteRosterSnapshots(repo), in: repo, sync: sync)
+}
+
+/// The lanes of one copy of the project. Two copies on one machine can hold a
+/// lane with one id: each is a workspace of its own, and is read in its copy.
+@MainActor
+private func filesRemoteLanes(_ snapshots: [LaneListSnapshot], in repo: WorkRemoteMachineRepo, sync: SyncService) -> [FilesRemoteLane] {
+  snapshots.map(\.lane).filter { $0.archivedAt == nil }.map { lane in
+    var lane = lane
+    lane.id = sync.laneId(lane.id, in: repo)
+    return FilesRemoteLane(lane: lane, machineName: repo.machineName)
   }
 }
 
@@ -337,13 +345,11 @@ func filesRemoteMachineLanes(syncService: SyncService) async -> [String: [FilesR
       }
     }
     for await (repo, snapshots) in group {
-      read[repo.id] = snapshots?.map(\.lane).filter { $0.archivedAt == nil }.map {
-        FilesRemoteLane(lane: $0, machineName: repo.machineName)
-      }
+      read[repo.id] = snapshots.map { filesRemoteLanes($0, in: repo, sync: syncService) }
     }
   }
   return Dictionary(grouping: repos, by: \.machineKey).compactMapValues { checkouts in
     guard checkouts.contains(where: { read[$0.id] != nil }) else { return nil }
-    return checkouts.flatMap { read[$0.id] ?? filesRosterLanes($0) }
+    return checkouts.flatMap { read[$0.id] ?? filesRosterLanes($0, sync: syncService) }
   }
 }

@@ -341,6 +341,9 @@ func resolvedWorkNavigationLaneId(for session: TerminalSessionSummary, lanes: [L
   if lanes.contains(where: { $0.id == session.laneId }) {
     return session.laneId
   }
+  // A lane of another checkout: a lane of the open project with the same name
+  // ("Primary") or branch is not it.
+  if isWorkRemoteLaneId(session.laneId) { return session.laneId }
 
   let sessionLaneName = normalizedWorkLaneLookupValue(session.laneName)
   if sessionLaneName == "primary",
@@ -365,7 +368,7 @@ func resolvedWorkNavigationLaneId(for session: TerminalSessionSummary, lanes: [L
 /// list keeps the session's own name.
 func workSessionLaneDisplayName(_ session: TerminalSessionSummary, lanes: [LaneSummary]) -> String {
   let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
-  return lanes.first(where: { $0.id == laneId })?.displayName ?? session.laneName
+  return lanes.first(where: { $0.id == laneId })?.displayName ?? laneShareDisplayLaneName(session.laneName)
 }
 
 private func normalizedWorkLaneLookupValue(_ value: String) -> String {

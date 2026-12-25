@@ -82,14 +82,30 @@ extension SyncService {
   /// checkout. A missed answer here would hide the main-checkout warning.
   func laneShareLaneIsPrimary(laneId: String, laneName: String?, loaded: LaneSummary?) -> Bool {
     if let loaded { return loaded.laneType == "primary" }
-    let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    for project in rosterProjects {
-      if let lane = project.lanes.first(where: { $0.id == plain }), let type = lane.laneType {
-        return type == "primary"
+    if let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) {
+      // Its own checkout says. When two list the lane, either one counts.
+      let types = (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+        .filter { $0.machineKey == remote.machineKey }
+        .compactMap { repo in repo.lanes.first { $0.id == remote.laneId }?.laneType }
+      if !types.isEmpty { return types.contains("primary") }
+    } else {
+      let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+      for project in rosterProjects {
+        if let lane = project.lanes.first(where: { $0.id == plain }), let type = lane.laneType {
+          return type == "primary"
+        }
       }
     }
     let name = (laneName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return name == "primary" || name == "main checkout"
+  }
+
+  /// `laneId`'s row in `lanes`. The open project's row with the same plain id
+  /// answers only for a lane of the open project, never for another checkout's.
+  func laneShareLoadedLane(_ laneId: String, in lanes: [LaneSummary]) -> LaneSummary? {
+    if let exact = lanes.first(where: { $0.id == laneId }) { return exact }
+    guard let remote = workParseRemoteLaneId(laneId), !isLaneOfOtherCheckout(laneId) else { return nil }
+    return lanes.first { $0.id == remote.laneId }
   }
 
   /// Convenience target builder from a `LaneSummary`, carrying `isPrimary`.

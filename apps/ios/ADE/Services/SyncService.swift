@@ -18071,9 +18071,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return machineFleet?.connection(for: machineKey)?.supportsAction("work.setLead") == true
   }
 
-  /// The Lead as it is now: this phone's row, else the roster of the machine that holds it.
+  /// The Lead as it is now: this phone's row, else the roster that lists the
+  /// chat. The phone's rows are the open project's, so a chat routed to another
+  /// checkout is never answered from one with the same id.
   func currentLead(sessionId: String) -> SessionLeadConfig? {
-    localSession(id: sessionId)?.lead ?? remoteMachineRosterChat(sessionId: sessionId)?.lead
+    if chatCommandScope(for: sessionId).projectId != nil, let chat = remoteMachineRosterChat(sessionId: sessionId) {
+      return chat.lead
+    }
+    return localSession(id: sessionId)?.lead ?? remoteMachineRosterChat(sessionId: sessionId)?.lead
   }
 
   /// Whether the host holding `sessionId` can generate a custom `open-bot-avatar` for a Lead.
@@ -38413,11 +38418,17 @@ extension SyncService {
     let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedSessionId.isEmpty else { return }
     if machineKey == focusedMachineKey {
-      remoteMachineChatsBySession.removeValue(forKey: trimmedSessionId)
       setCrossProjectChatScope(sessionId: trimmedSessionId, projectId: projectId, projectRootPath: projectRootPath)
-      return
+      guard case .foreignProject = chatCommandScopeBySession[trimmedSessionId] else {
+        viewOwnedRemoteChatIds.remove(trimmedSessionId)
+        remoteMachineChatsBySession.removeValue(forKey: trimmedSessionId)
+        return
+      }
+      // A chat of another checkout here keeps its entry, as the Work list's
+      // rows do: it still names this computer when the focus moves away.
+    } else {
+      chatCommandScopeBySession.removeValue(forKey: trimmedSessionId)
     }
-    chatCommandScopeBySession.removeValue(forKey: trimmedSessionId)
     viewOwnedRemoteChatIds.insert(trimmedSessionId)
     remoteMachineChatsBySession[trimmedSessionId] = SyncRemoteMachineChat(
       machineKey: machineKey,
@@ -38444,13 +38455,19 @@ extension SyncService {
     workListRemoteChats = next
   }
 
-  /// The roster row of a chat that lives on another connected machine: the
-  /// machine its routing names first, else any connected machine listing it.
-  /// Chats there never fetch a host summary, so this row is what names their
-  /// provider and model.
+  /// The roster row of a chat that is not the open project's: in the project
+  /// its routing names first (another machine's, or another one on the focused
+  /// computer), else in the focused computer's other checkouts, else on any
+  /// connected machine listing it. The open project's own rows have no answer
+  /// here; for the others this row names the provider, the model and the Lead.
   func remoteMachineRosterChat(sessionId: String) -> RemoteRosterChat? {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, let fleet = machineFleet else { return nil }
+    guard !trimmed.isEmpty else { return nil }
+    func focusedRow(projectId: String?, rootPath: String?) -> RemoteRosterChat? {
+      rosterProjectsIncludingOlderChats.first { project in
+        projectId.map { $0 == project.projectId } ?? (rootPath != nil && project.rootPath == rootPath)
+      }?.chats.first { $0.id == trimmed }
+    }
     func find(in machine: MachineFleet.Machine) -> RemoteRosterChat? {
       for project in machine.projects {
         if let chat = project.chats.first(where: { $0.id == trimmed }) { return chat }
@@ -38459,13 +38476,14 @@ extension SyncService {
     }
     if let entry = remoteMachineChatsBySession[trimmed] {
       // The focused computer's other checkout: its rows are in the focused roster.
-      if entry.machineKey == focusedMachineKey {
-        return rosterProjectsIncludingOlderChats.first { $0.projectId == entry.projectId }?
-          .chats.first { $0.id == trimmed }
-      }
-      if let machine = fleet.machine(for: entry.machineKey), let chat = find(in: machine) { return chat }
+      if entry.machineKey == focusedMachineKey { return focusedRow(projectId: entry.projectId, rootPath: nil) }
+      if let machine = machineFleet?.machine(for: entry.machineKey), let chat = find(in: machine) { return chat }
+    } else if case let .foreignProject(projectId, projectRootPath) = chatCommandScopeBySession[trimmed] {
+      return focusedRow(projectId: projectId, rootPath: projectRootPath)
+    } else if let chat = focusedOtherCheckoutChat(["sessionId": trimmed]) {
+      return focusedRow(projectId: chat.projectId, rootPath: nil)
     }
-    for machine in fleet.machines where machine.machineKey != focusedMachineKey {
+    for machine in machineFleet?.machines ?? [] where machine.machineKey != focusedMachineKey {
       if let chat = find(in: machine) { return chat }
     }
     return nil
@@ -38714,11 +38732,13 @@ extension SyncService {
         targetProjectRootPath = workCopyProject.rootPath
       } else {
         let marked = syncFleetParseMarkedProjectId(targetProjectId)
-        // A caller that names no project still names the chat, and with it the
-        // checkout: two clones can hold a lane with the same id.
-        let named = marked.flatMap { $0.machineKey == laneTarget.machineKey ? $0.projectId : nil }
-          ?? (targetProjectId == nil && laneTarget.machineKey == focusedMachineKey
-            ? focusedOtherCheckoutChat(args)?.projectId : nil)
+        // Two clones can hold a lane with the same id: the project the caller
+        // names says which. Without a marker it is one of the focused
+        // computer's (`chatCommandScope`). A caller that names none still names
+        // the chat, and with it the checkout.
+        let named = marked.map { $0.machineKey == laneTarget.machineKey ? $0.projectId : nil }
+          ?? (laneTarget.machineKey == focusedMachineKey
+            ? targetProjectId ?? focusedOtherCheckoutChat(args)?.projectId : nil)
         if let checkout = try laneCheckout(for: laneTarget, namedProjectId: named) {
           targetProjectId = checkout.markedProjectId
           targetProjectRootPath = checkout.rootPath

@@ -809,19 +809,7 @@ private struct LaneDetailContent: View, Equatable {
     let machineKey = workParseRemoteLaneId(laneId)?.machineKey
     var lanes = allLaneSnapshots.map(\.lane).filter { workParseRemoteLaneId($0.id)?.machineKey == machineKey }
     if let machineKey, let checkout = sync.remoteLaneRepo(laneId: laneId) {
-      let checkouts = (sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject())
-        .filter { $0.machineKey == machineKey }
-      // A machine with one checkout has no other one to leave out.
-      if checkouts.count > 1 {
-        lanes = lanes.filter { lane in
-          let holder = workCheckout(
-            holdingLane: workParseRemoteLaneId(lane.id)?.laneId ?? lane.id,
-            in: checkouts,
-            answeredBy: SyncLaneCheckouts.shared.projectId(laneId: lane.id)
-          )
-          return (holder ?? checkouts.first)?.id == checkout.id
-        }
-      }
+      lanes = sync.lanes(lanes, ofCheckout: checkout.projectId, machineKey: machineKey)
     }
     if !lanes.contains(where: { $0.id == laneId }) {
       lanes.append(currentSnapshot.lane)

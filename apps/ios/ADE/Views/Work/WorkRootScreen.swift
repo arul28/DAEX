@@ -1179,8 +1179,10 @@ struct WorkRootListScreen: View, Equatable {
     if workViewStateScopeKey != nil { persistWorkViewState() }
     workViewStateScopeKey = nextScope
     if handsOver, let machineKey = syncService.focusedMachineKey {
-      workViewStateBeforeDeeplink = workViewStateBeforeDeeplink?.rekeyed(forFocusedMachine: machineKey)
-      showWorkViewState(currentWorkViewState.rekeyed(forFocusedMachine: machineKey))
+      let isOther = syncService.isLaneOfOtherCheckout
+      workViewStateBeforeDeeplink = workViewStateBeforeDeeplink?
+        .rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther)
+      showWorkViewState(currentWorkViewState.rekeyed(forFocusedMachine: machineKey, isLaneOfOtherCheckout: isOther))
       persistWorkViewState()
       return
     }

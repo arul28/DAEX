@@ -1180,8 +1180,9 @@ extension LanesTabView {
     if laneSnapshots.contains(where: { $0.lane.id == requestedId }) || remoteRows.contains(requestedId) {
       return requestedId
     }
-    // This computer's own copy, unless the request names another computer.
-    if remoteRequest == nil || remoteRequest?.machineKey == syncService.focusedMachineKey,
+    // This computer's own copy, unless the request names another computer, or
+    // another folder on this one.
+    if !syncService.isLaneOfOtherCheckout(requestedId),
        laneSnapshots.contains(where: { $0.lane.id == plainId }) {
       return plainId
     }

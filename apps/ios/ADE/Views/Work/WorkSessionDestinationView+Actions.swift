@@ -665,11 +665,8 @@ extension WorkSessionDestinationContent {
     syncService.routedRemoteMachineChat(sessionId)?.machineKey ?? syncService.focusedMachineKey ?? "focused"
   }
 
-  /// The sign-in card may run here: a same-machine quick look at another
-  /// project's chat stays read-only until it activates, like its composer.
-  var providerSignInAllowed: Bool {
-    !(isCrossProject && !isRemoteMachineChat)
-  }
+  /// The sign-in card may run here.
+  var providerSignInAllowed: Bool { !isReadOnlyQuickLook }
 
   /// The chat machine's connection, where a signed-out agent signs in again;
   /// nil for a chat on a machine the phone has no connection to, which must
@@ -728,9 +725,7 @@ extension WorkSessionDestinationContent {
 
   /// The account row's switch, when this device may move the chat.
   var chatAccountSwitchAction: (@MainActor (String) async -> String?)? {
-    // A same-machine quick look at another project's chat stays read-only
-    // until it activates, like its composer.
-    if isCrossProject && !isRemoteMachineChat { return nil }
+    if isReadOnlyQuickLook { return nil }
     guard syncService.canInvokeChatRemoteAction("chat.switchAccount", sessionId: sessionId) else { return nil }
     return { instanceId in await switchChatAccount(to: instanceId) }
   }
@@ -1726,7 +1721,9 @@ extension WorkSessionDestinationContent {
 
     do {
       let workspaces = try await syncService.listWorkspaces()
-      guard let workspace = workFilesWorkspace(for: session.laneId, in: workspaces) else {
+      // As the header names it: never the open project's lane for a chat of
+      // another checkout that carries the same plain id.
+      guard let workspace = workFilesWorkspace(for: isCrossProject ? headerMenuLaneId : session.laneId, in: workspaces) else {
         errorMessage = "This lane does not have a matching Files workspace on this phone yet. Refresh Files and try again."
         return
       }
@@ -2104,9 +2101,7 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func copyCurrentSessionDeepLink() {
-    let laneId = (session ?? initialSession).map {
-      resolvedWorkNavigationLaneId(for: $0, lanes: lanes)
-    }
+    let laneId = nonEmptyTrimmed(headerMenuLaneId)
     let lane = laneId.flatMap { id in lanes.first(where: { $0.id == id }) }
     // A personal chat belongs to a machine, not a project: no owner pair.
     let ownership = personalChat

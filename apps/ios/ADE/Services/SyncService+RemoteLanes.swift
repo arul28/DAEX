@@ -28,6 +28,8 @@ struct SyncRemoteLaneTarget {
   let args: [String: Any]
   /// The plain ids of the tagged lanes, which name the checkout.
   let laneIds: [String]
+  /// The checkout the lane ids themselves name (`workRemoteLaneCheckoutProjectId`).
+  var checkoutProjectId: String? = nil
 }
 
 /// Keys whose values are lane ids, in command args and in host replies.
@@ -38,9 +40,10 @@ private let syncLaneIdListKeys: Set<String> = ["laneIds"]
 
 /// The machine a command's lane ids name, with the tags taken off. Nil when no
 /// arg is a namespaced lane id. Throws when the args name lanes of two
-/// machines: no host can serve that.
+/// machines, or of two checkouts: no host can serve that.
 func syncRemoteLaneTarget(args: [String: Any]) throws -> SyncRemoteLaneTarget? {
   var machineKey: String?
+  var checkoutProjectId: String?
   var laneIds: [String] = []
   var replacements: [String: Any] = [:]
   func take(_ value: String) throws -> String {
@@ -49,6 +52,10 @@ func syncRemoteLaneTarget(args: [String: Any]) throws -> SyncRemoteLaneTarget? {
       throw NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "These lanes are on different machines."])
     }
     machineKey = parsed.machineKey
+    if let named = workRemoteLaneCheckoutProjectId(value) {
+      if let checkoutProjectId, checkoutProjectId != named { throw syncLanesInTwoCheckouts }
+      checkoutProjectId = named
+    }
     laneIds.append(parsed.laneId)
     return parsed.laneId
   }
@@ -71,7 +78,7 @@ func syncRemoteLaneTarget(args: [String: Any]) throws -> SyncRemoteLaneTarget? {
   guard let machineKey else { return nil }
   var stripped = args
   for (key, value) in replacements { stripped[key] = value }
-  return SyncRemoteLaneTarget(machineKey: machineKey, args: stripped, laneIds: laneIds)
+  return SyncRemoteLaneTarget(machineKey: machineKey, args: stripped, laneIds: laneIds, checkoutProjectId: checkoutProjectId)
 }
 
 /// A host reply with every lane id of `machineKey` namespaced: the lane-id
@@ -652,9 +659,43 @@ extension SyncService {
     }
   }
 
+  /// `laneId`, a namespaced lane of `repo`, as an id that leads back to `repo`:
+  /// the same one, or with the checkout in it when another copy on that machine
+  /// has a lane with this id. For a list that shows the lanes of every copy.
+  func laneId(_ laneId: String, in repo: WorkRemoteMachineRepo) -> String {
+    guard let remote = workParseRemoteLaneId(laneId), remoteLaneRepo(laneId: laneId)?.id != repo.id else { return laneId }
+    return workRemoteLaneId(machineKey: remote.machineKey, laneId: remote.laneId, checkoutProjectId: repo.projectId)
+  }
+
+  /// The lanes among `lanes` (namespaced ids of one machine) that are in
+  /// `checkout`. A lane no checkout is known to hold is the main one's.
+  func lanes(_ lanes: [LaneSummary], ofCheckout projectId: String, machineKey: String) -> [LaneSummary] {
+    let checkouts = (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+      .filter { $0.machineKey == machineKey }
+    // A machine with one checkout has no other one to leave out.
+    guard checkouts.count > 1 else { return lanes }
+    return lanes.filter { lane in
+      let holder = workCheckout(
+        holdingLane: workParseRemoteLaneId(lane.id)?.laneId ?? lane.id,
+        in: checkouts,
+        answeredBy: SyncLaneCheckouts.shared.projectId(laneId: lane.id)
+      )
+      return (holder ?? checkouts.first)?.projectId == projectId
+    }
+  }
+
   /// `syncLaneCheckout` over the checkouts this phone knows. Throws when
   /// another machine no longer lists the repository.
   func laneCheckout(for target: SyncRemoteLaneTarget, namedProjectId: String?) throws -> WorkRemoteMachineRepo? {
+    if let projectId = target.checkoutProjectId {
+      // The lane id says which copy. With that copy gone, no other one stands in.
+      let isFocused = target.machineKey == focusedMachineKey
+      if isFocused, isActiveProject(id: projectId, rootPath: nil) { return nil }
+      guard let checkout = (isFocused ? focusedMachineOtherCheckouts() : remoteReposForActiveProject())
+        .first(where: { $0.machineKey == target.machineKey && $0.projectId == projectId })
+      else { throw syncLaneMachineListsNoCheckout }
+      return checkout
+    }
     let answeredBy = { SyncLaneCheckouts.shared.projectId(laneId: $0) }
     if target.machineKey == focusedMachineKey {
       let others = focusedMachineOtherCheckouts()

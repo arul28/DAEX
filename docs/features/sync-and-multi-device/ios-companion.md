@@ -776,6 +776,10 @@ tabs or a tab gets new content.
   (`fleet|<machineKey>|<laneId>`, the focused one's key too).
   `remoteLaneRepo(laneId:)` finds the checkout that holds a lane, and every
   command, file read and chat route uses that checkout's project id and root.
+  A lane id that two copies on one machine list (a folder copied with its
+  `.ade`) is refused, unless the caller names the project or the id names it:
+  `laneId(_:in:)` adds the project to such an id, for the Files list and the PR
+  lane picker, which show both.
   `remoteLaneRepo(machineKey:)`, the main copy, is only for new work. The
   Machine filter shows a machine once. A CLI or shell row of the focused
   machine's second checkout opens that project first.

@@ -174,8 +174,12 @@ struct WorkImportSessionScreen: View {
     return options.first { $0.machineKey == sourceKey } ?? options[0]
   }
 
+  /// The other machine's checkout the scan reads: the one with the lane it is
+  /// asked about, and the main one until a lane is known.
   private var remoteRepo: WorkRemoteMachineRepo? {
-    sourceKey.flatMap { syncService.remoteLaneRepo(machineKey: $0) }
+    guard let sourceKey else { return nil }
+    guard let originLaneId else { return syncService.remoteLaneRepo(machineKey: sourceKey) }
+    return syncService.remoteLaneRepo(laneId: originLaneId)
   }
 
   private var source: WorkImportSource {
@@ -1021,10 +1025,9 @@ struct WorkImportSessionScreen: View {
 
   // MARK: - Import
 
-  /// The chat lives on the machine it was imported on: its reads, sends and
+  /// The chat lives in the checkout it was imported into: its reads, sends and
   /// stream go there.
-  private func adoptChatScope(sessionId: String) {
-    guard let repo = remoteRepo else { return }
+  private func adoptChatScope(sessionId: String, in repo: WorkRemoteMachineRepo) {
     syncService.setRemoteMachineChatScope(
       sessionId: sessionId,
       machineKey: repo.machineKey,
@@ -1044,6 +1047,9 @@ struct WorkImportSessionScreen: View {
     importError = nil
     defer { importingSessionId = nil }
     do {
+      // The checkout the import goes to, which holds the lane. A lane two
+      // copies list is refused here, before anything is sent.
+      let repo = try syncService.laneRepo(laneId: laneId)
       let result = try await syncService.importExternalSession(
         provider: session.provider,
         sessionId: session.id,
@@ -1052,7 +1058,7 @@ struct WorkImportSessionScreen: View {
         mode: action.mode
       )
       if result.kind == "chat", let chatSessionId = result.chatSessionId {
-        adoptChatScope(sessionId: chatSessionId)
+        if let repo { adoptChatScope(sessionId: chatSessionId, in: repo) }
         let chatSummary: AgentChatSessionSummary
         if let returnedSummary = result.chatSummary {
           chatSummary = returnedSummary
@@ -1116,8 +1122,13 @@ struct WorkImportSessionScreen: View {
 
     if kind == "chat" {
       ADEHaptics.medium()
-      adoptChatScope(sessionId: sessionId)
       do {
+        // The checkout that was scanned, whose records name this chat.
+        if let sourceKey {
+          let repo = try originLaneId.map { try syncService.requireRemoteLaneRepo(laneId: $0) }
+            ?? syncService.requireRemoteLaneRepo(machineKey: sourceKey)
+          adoptChatScope(sessionId: sessionId, in: repo)
+        }
         let summary = try await syncService.fetchChatSummary(sessionId: sessionId)
         syncService.cacheChatSummary(summary)
         await onChatImported(summary)

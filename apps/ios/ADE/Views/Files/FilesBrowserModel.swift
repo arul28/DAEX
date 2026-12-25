@@ -243,7 +243,7 @@ final class FilesBrowserModel: ObservableObject {
       window.side = kept.side
     } else {
       next.selectedWorkspaceId = next.selectedWorkspaceId
-        ?? preferredLaneId.flatMap { laneId in next.workspaces.first { $0.laneId == laneId }?.id }
+        ?? preferredLaneId.flatMap { filesWorkspace(ofLane: $0, in: next.workspaces)?.id }
         ?? next.workspaces.first?.id
     }
     // The workspace drawn, which is the first one while the selected one is

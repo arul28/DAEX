@@ -381,6 +381,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     let remoteConnection = syncService.remoteChatConnection(for: sessionId)
     let cachedSummary = syncService.chatSummaryCache[sessionId]
     let needsRemoteRosterLookup = isRemoteMachineChat
+      || isOtherCheckoutChatOfOpenProject
       || routedRemoteMachineKey != nil
       || isProjectCloudFleetKey
       || (cachedSummary == nil && initialChatSummary == nil)
@@ -430,8 +431,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     let laneShareState: LaneShareHeaderState?
     let laneShareMenuTarget: LaneShareTarget?
     if let shareLaneId {
-      let plainId = workParseRemoteLaneId(shareLaneId)?.laneId ?? shareLaneId
-      let lane = lanes.first { $0.id == shareLaneId || $0.id == plainId }
+      let lane = syncService.laneShareLoadedLane(shareLaneId, in: lanes)
       let fallbackName = initialSession?.laneName ?? ""
       let isPrimary = syncService.laneShareLaneIsPrimary(laneId: shareLaneId, laneName: fallbackName, loaded: lane)
       let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(fallbackName))
@@ -2005,11 +2005,11 @@ struct WorkSessionDestinationContent: View {
   /// session is available yet (menu is then hidden).
   var headerMenuLaneId: String {
     guard let session = session ?? initialSession else { return "" }
-    return workChatHeaderLaneId(
-      session: session,
-      lanes: lanes,
-      machineKey: laneMachineKey(sessionId: session.id)
-    )
+    let machineKey = laneMachineKey(sessionId: session.id)
+    // A quick look into another project: `lanes` are not its lanes, so none of
+    // them stands in for its "Primary".
+    if machineKey == nil, isCrossProject { return session.laneId }
+    return workChatHeaderLaneId(session: session, lanes: lanes, machineKey: machineKey)
   }
 
   private func laneMachineKey(sessionId: String) -> String? {
@@ -2020,6 +2020,22 @@ struct WorkSessionDestinationContent: View {
       isOtherCheckout: isOtherCheckoutChatOfOpenProject,
       focusedMachineKey: syncService.focusedMachineKey
     )
+  }
+
+  /// The lane's name as this chat shows it. A chat from the Hub can carry the
+  /// lane's plain id, which a lane of the open project can share.
+  func shownLaneName(_ session: TerminalSessionSummary) -> String {
+    var named = session
+    let laneId = headerMenuLaneId
+    if !laneId.isEmpty { named.laneId = laneId }
+    return workSessionLaneDisplayName(named, lanes: lanes)
+  }
+
+  /// The composer's rule: a chat in another checkout of the open project works
+  /// as one of its own, on any computer. A same-machine quick look at another
+  /// project's chat stays read-only until it activates.
+  var isReadOnlyQuickLook: Bool {
+    isCrossProject && !isRemoteMachineChat && !isOtherCheckoutChatOfOpenProject
   }
 
   /// True when this chat shares the active project's repo: in the open project,
@@ -2074,8 +2090,7 @@ struct WorkSessionDestinationContent: View {
   /// nil when the phone can't share it now.
   var chatLaneShareMenuTarget: LaneShareTarget? {
     guard let laneId = chatLaneShareLaneId, let current = session ?? initialSession else { return nil }
-    let plainId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    let lane = lanes.first { $0.id == laneId || $0.id == plainId }
+    let lane = syncService.laneShareLoadedLane(laneId, in: lanes)
     if let lane, lane.archivedAt != nil { return nil }
     let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
     let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
@@ -2089,8 +2104,7 @@ struct WorkSessionDestinationContent: View {
   /// The chat lane's share mark: nil while the lane is not shared.
   var chatLaneShareState: LaneShareHeaderState? {
     guard let laneId = chatLaneShareLaneId, let current = session ?? initialSession else { return nil }
-    let plainId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    let lane = lanes.first { $0.id == laneId || $0.id == plainId }
+    let lane = syncService.laneShareLoadedLane(laneId, in: lanes)
     let isPrimary = syncService.laneShareLaneIsPrimary(laneId: laneId, laneName: current.laneName, loaded: lane)
     let displayLaneName = isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(current.laneName))
     return syncService.laneShareHeaderState(laneId: laneId, laneName: displayLaneName, isPrimary: isPrimary)
@@ -3025,7 +3039,7 @@ struct WorkSessionDestinationContent: View {
     var parts: [String] = []
     if let machine = sessionDestinationNavigationSubtitle { parts.append(machine) }
     if let current,
-       let lane = nonEmptyTrimmed(workSessionLaneDisplayName(current, lanes: lanes)) {
+       let lane = nonEmptyTrimmed(shownLaneName(current)) {
       parts.append(lane)
     }
     let model = shortModelLabel(composerChatSummary?.model)
@@ -4102,7 +4116,7 @@ struct WorkSessionDestinationContent: View {
       } else {
         TerminalSessionScreen(
           session: session,
-          laneName: workSessionLaneDisplayName(session, lanes: lanes),
+          laneName: shownLaneName(session),
           leading: terminalLeadingControl
         )
           .environmentObject(syncService)
@@ -5167,15 +5181,16 @@ struct WorkSessionDestinationContent: View {
     // registry and would spin up that project's runtime just to look.
     // A chat on another machine is the exception: the command goes to that
     // machine (where the chat is live), and without it the composer shows no
-    // access mode, or a wrong one. A Claude chat is the other one: only its
-    // summary says whether its cache expired, so without it the Compact first
-    // chip never shows.
+    // access mode, or a wrong one. So is a chat of this computer's other
+    // checkout of the open project: its composer is live, not a quick look. A
+    // Claude chat is the third one: only its summary says whether its cache
+    // expired, so without it the Compact first chip never shows.
     // Resting DAEX Cloud chats read exclusively from the account's saved copy
     // and must never send live RPCs (which could wake or fail on a sleeping box).
     guard savedCloudCopyAccountKey == nil else { return }
 
     let onOtherMachine = isRemoteMachineChat || syncService.isRemoteMachineChat(sessionId: sessionId)
-    guard !isCrossProject || onOtherMachine || subagentProvider == "claude" else { return }
+    guard !isReadOnlyQuickLook || onOtherMachine || subagentProvider == "claude" else { return }
 
     func applySummary(_ raw: AgentChatSessionSummary) {
       guard refreshGeneration == chatSummaryRefreshGeneration else { return }

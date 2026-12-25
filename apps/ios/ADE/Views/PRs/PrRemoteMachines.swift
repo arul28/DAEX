@@ -291,8 +291,11 @@ final class PrRemoteMachinesModel: ObservableObject {
       let isLive = isFocused ? sync.isFocusedAndLive(repo.machineKey) : machine?.state == .live
       let key = repo.id
       if !isLive, !isFocused, machine?.answeredRecently() != true { lastRead[key] = nil }
-      let lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
+      var lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
       let names = Dictionary(lanes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+      // Two copies on one machine can hold a lane with one id: the picker
+      // lists both, and the pick goes to its own.
+      for index in lanes.indices { lanes[index].id = sync.laneId(lanes[index].id, in: repo) }
       let links: [PrRemoteLaneLink] = (lastRead[key] ?? []).compactMap { row in
         guard row.unmapped != true, let laneId = row.laneId, !laneId.isEmpty else { return nil }
         // The router namespaced the reply's lane ids; do it here too when an
