@@ -10,7 +10,7 @@
  * which network failure it was.
  */
 
-import { isErrnoLikeCode } from "./codedError";
+import { isErrnoLikeCode, stripErrorTransportWrapper } from "./codedError";
 import { isLoopbackHostname } from "./remoteLoopbackUrl";
 
 const MAX_CAUSE_DEPTH = 8;
@@ -167,7 +167,31 @@ const REMOTE_SSL_HANDSHAKE_MESSAGE =
  */
 const REMOTE_REQUEST_TIMEOUT_MESSAGE = /\bRequest timed out\b|^Timed out downloading\b/i;
 
-const HTTP_ERROR_STATUS_IN_MESSAGE = /\b(?:HTTP\s+[45]\d\d|status(?:\s+code)?\s*[=:]?\s*[45]\d\d)\b/i;
+const HTTP_ERROR_STATUS_IN_MESSAGE = /\b(?:HTTP\s+[45]\d\d|status(?:\s+code)?\s*[=:]?\s*[45]\d\d|answered\s+[45]\d\d)\b/i;
+
+/**
+ * IPC strips custom `Error.status`/`Error.code` fields, keeping only the class
+ * prefix in `Error.message` (`Error invoking remote method '...': ComposioAccountError: ...`).
+ * Every `ComposioAccountError` is an auth/config/HTTP 4xx/5xx error; `CloudApiError`
+ * carries transport text only for its `status === 0` network/timeout variants.
+ */
+const IPC_COMPOSIO_ERROR_MESSAGE = /\bComposioAccountError\s*:/;
+const IPC_CLOUD_API_ERROR_MESSAGE = /\bCloudApiError\s*:/;
+const IPC_CLOUD_API_TRANSPORT_MESSAGE = /\bCloudApiError\s*:[^\n]*(?:did not answer in time|can't be reached)/i;
+const IPC_WRAPPER_MESSAGE = /^(?:Error invoking remote method '[^']+':|Remote (?:ADE|DAEX) service method \S+ failed(?:\s*\(code -?\d+\))?:)/i;
+const CODED_PREFIX_PATTERN = /^([a-z][a-z0-9_]*):/;
+const CODED_HTTP_ERROR_PATTERN = /^http_[45]\d\d$/;
+const CODED_TRANSIENT_CODES = new Set(["network", "timeout", "unavailable"]);
+
+function isIpcHttpClientErrorText(text: string): boolean {
+  return IPC_COMPOSIO_ERROR_MESSAGE.test(text)
+    || (IPC_CLOUD_API_ERROR_MESSAGE.test(text) && !IPC_CLOUD_API_TRANSPORT_MESSAGE.test(text));
+}
+
+function codedErrorCodeOfText(text: string): string | null {
+  const stripped = stripErrorTransportWrapper(text);
+  return CODED_PREFIX_PATTERN.exec(stripped)?.[1] ?? null;
+}
 
 const LOOPBACK_IN_MESSAGE = /(?:https?:\/\/|[\s(\['",]|^)(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:[a-z0-9-]+\.)*localhost\.?|\[::1\]|::1)(?::\d+)?(?=[/\s)\]'":.,;]|$)|\\\\\.\\pipe\\|\S+\.sock\b/i;
 
@@ -191,9 +215,10 @@ function isTransientTransportText(text: string): boolean {
 
 function isHttpErrorRecord(record: { name?: unknown; status?: unknown; statusCode?: unknown }, message: string): boolean {
   return record.name === "HttpError"
+    || record.name === "ComposioAccountError"
     || (typeof record.status === "number" && record.status >= 400)
     || (typeof record.statusCode === "number" && record.statusCode >= 400)
-    || (Boolean(message) && HTTP_ERROR_STATUS_IN_MESSAGE.test(message));
+    || (Boolean(message) && (HTTP_ERROR_STATUS_IN_MESSAGE.test(message) || isIpcHttpClientErrorText(message)));
 }
 
 /**
@@ -221,7 +246,7 @@ export function classifyRemoteUpdateTransportFailure(
     if (typeof next === "string") {
       seen.add(next);
       if (!targetUrl && LOOPBACK_IN_MESSAGE.test(next)) return null;
-      if (HTTP_ERROR_STATUS_IN_MESSAGE.test(next)) return null;
+      if (HTTP_ERROR_STATUS_IN_MESSAGE.test(next) || isIpcHttpClientErrorText(next)) return null;
       if (REMOTE_TLS_VERIFICATION_MESSAGE.test(next)) {
         matchedTlsVerification = true;
       } else if (isTransientTransportText(next)) {
@@ -310,7 +335,7 @@ export function isTransientNetworkError(error: unknown): boolean {
   const seen = new Set<unknown>();
   const pending: unknown[] = [error];
   let matchedTransient = false;
-  let sawProgrammingError = false;
+  let allowOfflineFallback = true;
 
   while (pending.length > 0 && seen.size < MAX_CAUSE_DEPTH) {
     const next = pending.shift();
@@ -318,10 +343,29 @@ export function isTransientNetworkError(error: unknown): boolean {
     if (typeof next === "string") {
       seen.add(next);
       const trimmed = next.trim();
-      if (HTTP_ERROR_STATUS_IN_MESSAGE.test(trimmed) || LOOPBACK_IN_MESSAGE.test(trimmed) || REMOTE_TLS_VERIFICATION_MESSAGE.test(trimmed)) {
+      const stripped = stripErrorTransportWrapper(trimmed);
+      const textCode = codedErrorCodeOfText(trimmed);
+      if (
+        HTTP_ERROR_STATUS_IN_MESSAGE.test(trimmed)
+        || isIpcHttpClientErrorText(trimmed)
+        || LOOPBACK_IN_MESSAGE.test(trimmed)
+        || REMOTE_TLS_VERIFICATION_MESSAGE.test(trimmed)
+        || (textCode != null && CODED_HTTP_ERROR_PATTERN.test(textCode))
+      ) {
         return false;
       }
-      if (BROWSER_TRANSIENT_NETWORK_MESSAGE.test(trimmed) || isTransientTransportText(trimmed)) {
+      if (
+        IPC_WRAPPER_MESSAGE.test(trimmed)
+        || (textCode != null && !CODED_TRANSIENT_CODES.has(textCode))
+      ) {
+        allowOfflineFallback = false;
+      }
+      if (
+        BROWSER_TRANSIENT_NETWORK_MESSAGE.test(trimmed)
+        || BROWSER_TRANSIENT_NETWORK_MESSAGE.test(stripped)
+        || isTransientTransportText(trimmed)
+        || IPC_CLOUD_API_TRANSPORT_MESSAGE.test(trimmed)
+      ) {
         matchedTransient = true;
       }
       continue;
@@ -339,33 +383,54 @@ export function isTransientNetworkError(error: unknown): boolean {
     };
     const name = typeof record.name === "string" ? record.name : "";
     const message = typeof record.message === "string" ? record.message.trim() : "";
+    const strippedMessage = message ? stripErrorTransportWrapper(message) : "";
     const rawCode = typeof record.code === "string" ? record.code.trim() : "";
+    const messageCode = message ? codedErrorCodeOfText(message) : null;
 
     // Disqualifying signals anywhere in the chain always win: HTTP 4xx/5xx,
-    // loopback failures, TLS cert verification errors, non-network POSIX/Node
-    // error codes (e.g. ENOENT, ERR_INVALID_ARG_TYPE), and JS syntax/reference bugs.
+    // IPC-wrapped HTTP client errors, loopback failures, TLS cert verification
+    // errors, non-network POSIX/Node error codes, and JS programming bugs
+    // (including non-fetch TypeErrors even when wrapping a transient cause).
     if (
       isHttpErrorRecord(record, message)
       || (message && LOOPBACK_IN_MESSAGE.test(message))
       || (rawCode && REMOTE_TLS_VERIFICATION_CODES.has(rawCode))
       || (message && REMOTE_TLS_VERIFICATION_MESSAGE.test(message))
       || (rawCode && isErrnoLikeCode(rawCode) && !REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode))
+      || (rawCode && CODED_HTTP_ERROR_PATTERN.test(rawCode))
+      || (messageCode != null && CODED_HTTP_ERROR_PATTERN.test(messageCode))
       || name === "ReferenceError"
       || name === "SyntaxError"
       || name === "RangeError"
       || name === "EvalError"
+      || ((next instanceof TypeError || name === "TypeError")
+        && !BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message)
+        && !isTransientTransportText(message))
     ) {
       return false;
     }
-    if (next instanceof TypeError && !BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message)) {
-      sawProgrammingError = true;
+
+    const domainCode = rawCode && !isErrnoLikeCode(rawCode) && !/^UND_ERR_/.test(rawCode)
+      ? rawCode
+      : messageCode;
+    if (
+      (message && IPC_WRAPPER_MESSAGE.test(message))
+      || (domainCode != null && !CODED_TRANSIENT_CODES.has(domainCode))
+    ) {
+      allowOfflineFallback = false;
     }
 
     if (
       name === "AbortError"
       || name === "TimeoutError"
       || (rawCode && REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode))
-      || (message && (BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message) || isTransientTransportText(message)))
+      || (name === "CloudApiError" && record.status === 0 && (rawCode === "timeout" || rawCode === "network"))
+      || (message && (
+        BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message)
+        || BROWSER_TRANSIENT_NETWORK_MESSAGE.test(strippedMessage)
+        || isTransientTransportText(message)
+        || IPC_CLOUD_API_TRANSPORT_MESSAGE.test(message)
+      ))
     ) {
       matchedTransient = true;
     }
@@ -375,6 +440,6 @@ export function isTransientNetworkError(error: unknown): boolean {
   }
 
   if (matchedTransient) return true;
-  if (sawProgrammingError) return false;
+  if (!allowOfflineFallback) return false;
   return typeof navigator !== "undefined" && navigator.onLine === false && error != null;
 }

@@ -606,6 +606,7 @@ import {
   resolveMachineAdeDir,
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
+  resolvePersonalChatsStateRoot,
   resolveReachableMachineDesktopBridgeSocketPath,
   resolveReachableMachineRuntimeSocketPath,
 } from "./services/projects/machineLayout";
@@ -39814,7 +39815,13 @@ async function runServe(
         getIfBooted: (projectId) => scopeRegistry.getIfBooted(projectId),
         isOpenBlocked: (projectId) => scopeRegistry.isOpenBlocked(projectId),
       },
-      personalChatScope,
+      personalChatScope: personalChatScope
+        ? {
+            stateRoot: resolvePersonalChatsStateRoot(layout),
+            runtimeForDelivery: () => personalChatScope.runtimeForDelivery(),
+            peekRuntime: () => personalChatScope.peekRuntime(),
+          }
+        : null,
       botsScope: scouts
         ? {
             stateRoot: scouts.botsStateRoot,

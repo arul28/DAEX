@@ -1129,6 +1129,88 @@ describe("a change of another machine's sessions that names none (ADE Web's sync
     expect(getSession).not.toHaveBeenCalled();
     feeds.disposeSessionFeeds();
   });
+
+  it("re-reads a foreign machine's session list when a hidden off-page settled nested Lead is pinned or promoted without changing settledAt", async () => {
+    vi.useFakeTimers();
+    const binding = { key: "remote:target-studio:proj" } as OpenProjectBinding;
+    let changed!: (event: TerminalSessionChangedEvent) => void;
+    let remoteRow = makeSession({
+      id: "nested-lead",
+      status: "completed",
+      runtimeState: "idle",
+      settledAt: "2026-07-20T11:00:00.000Z",
+      pinned: false,
+      lead: { enabled: true } as unknown as TerminalSessionSummary["lead"],
+    });
+    const listReads: string[] = [];
+    window.ade = {
+      sessions: {
+        onChanged: vi.fn((cb: (event: TerminalSessionChangedEvent) => void) => {
+          changed = cb;
+          return () => {};
+        }),
+        get: vi.fn(async () => remoteRow),
+      },
+    } as never;
+
+    const slice = {
+      machineId: "target-studio",
+      machineName: "Studio",
+      targetId: "target-studio",
+      projectId: "proj",
+      binding,
+      online: true,
+      lanes: [makeLane()],
+      sessions: [makeSession({ id: "parent-chat" })],
+      prs: [],
+      lastSyncedAtMs: 1,
+      lanesSyncedAtMs: 1,
+      error: null,
+    };
+    const feeds = createSessionFeeds({
+      attached: () => true,
+      visible: () => true,
+      generation: () => 1,
+      slice: () => slice,
+      connection: () => ({ target: { id: "target-studio" }, connectedAt: "2026-07-20T10:00:00.000Z", state: "connected" } as never),
+      readTimeoutMs: () => 5_000,
+      withTimeout: (promise) => promise,
+      trackCall: (_machineId, promise) => promise,
+      callInFlight: () => false,
+      bindingForSlot: () => binding,
+      mergeSessions: () => undefined,
+      readSlot: async (machineId) => {
+        listReads.push(machineId);
+        // Simulate compact list still omitting the unpinned settled nested Lead.
+        feeds.noteListedSessions(machineId, slice.sessions);
+      },
+      coalesceMs: 100,
+    });
+    feeds.syncSessionFeeds(new Map([[binding.key, { slotId: "target-studio", binding }]]));
+
+    // First change asks the list once, which omits it and caches its eligibility key in hidden.
+    changed({ sessionId: "nested-lead", reason: "meta-updated" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toEqual(["target-studio"]);
+
+    // Repeated unchanged change does NOT trigger another full list read.
+    changed({ sessionId: "nested-lead", reason: "meta-updated" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toEqual(["target-studio"]);
+
+    // Pinning the settled nested Lead (same settledAt!) lifts it out of compact exclusion -> triggers list read.
+    remoteRow = { ...remoteRow, pinned: true };
+    changed({ sessionId: "nested-lead", reason: "meta-updated" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toEqual(["target-studio", "target-studio"]);
+
+    // Same when a pinned settled subagent's lead status flips without changing settledAt.
+    remoteRow = { ...remoteRow, lead: null };
+    changed({ sessionId: "nested-lead", reason: "meta-updated" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toEqual(["target-studio", "target-studio", "target-studio"]);
+    feeds.disposeSessionFeeds();
+  });
 });
 
 describe("the lists kept on disk for the next launch", () => {

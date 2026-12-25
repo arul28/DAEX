@@ -822,8 +822,8 @@ describe("brainLoopWatchdog", () => {
     expect(multiPause?.osPauseMs).toBe(6_500);
 
     // One 4 s VM pause on innocentA + a real 2.5 s tight JS loop in realSpinLoop -> blames realSpinLoop with active durations.
-    const mixedSamples = [2, 3, 3, 2, ...Array.from({ length: 1_250 }, () => 5), 2];
-    const mixedDeltas = [2_000, 2_000, 4_000_000, 2_000, ...Array.from({ length: 1_250 }, () => 2_000), 2_000];
+    const mixedSamples = [2, 3, 3, 2, ...Array.from({ length: 1_251 }, () => 5), 2];
+    const mixedDeltas = [2_000, 2_000, 4_000_000, 2_000, ...Array.from({ length: 1_251 }, () => 2_000), 2_000];
     const mixed = summarizeBrainStallProfile({
       nodes: baseNodes,
       samples: mixedSamples,
@@ -833,7 +833,34 @@ describe("brainLoopWatchdog", () => {
     expect(mixed?.anchor).toBe("realSpinLoop");
     expect(mixed?.fingerprint).toEqual(["brain-stall", "ade-code", "realSpinLoop"]);
     expect(mixed?.longestRunMs).toBe(2_500);
+    expect(mixed?.runs).toBe(1);
+    expect(mixed?.singleGap).toBe(false);
     expect(mixed?.osPauseMs).toBe(4_000);
+
+    // A 4 s pure OS-pause run must NOT mask a separate 1.5 s real JS stall (which is below the 2 s near-miss bar).
+    const pausePlusSubNearMiss = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 3, 3, 2, ...Array.from({ length: 751 }, () => 5), 2],
+      timeDeltas: [2_000, 2_000, 4_000_000, 2_000, ...Array.from({ length: 751 }, () => 2_000), 2_000],
+    });
+    expect(pausePlusSubNearMiss?.cause).toBe("ade-code");
+    expect(pausePlusSubNearMiss?.anchor).toBe("realSpinLoop");
+    expect(pausePlusSubNearMiss?.longestRunMs).toBe(1_500);
+    expect(pausePlusSubNearMiss?.runs).toBe(1);
+    expect(pausePlusSubNearMiss?.singleGap).toBe(false);
+
+    // An OS pause inside the same run as a 2.5 s JS stall must not mark the JS stall as singleGap,
+    // and a huge trailing idle exit delta must never leak into the preceding busy run.
+    const sameRunPauseAndIdleExit = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 3, 3, ...Array.from({ length: 1_251 }, () => 5), 2],
+      timeDeltas: [2_000, 2_000, 4_000_000, ...Array.from({ length: 1_251 }, () => 2_000), 5_000_000],
+    });
+    expect(sameRunPauseAndIdleExit?.cause).toBe("ade-code");
+    expect(sameRunPauseAndIdleExit?.anchor).toBe("realSpinLoop");
+    expect(sameRunPauseAndIdleExit?.singleGap).toBe(false);
+    expect(sameRunPauseAndIdleExit?.longestRunMs).toBe(2_502);
+    expect(sameRunPauseAndIdleExit?.osPauseMs).toBe(4_000);
 
     // A single 3 s blocking node:fs readFileSync sample is NOT an OS pause -> stays file-system and marks singleGap.
     const nativeBlock = summarizeBrainStallProfile({

@@ -49,8 +49,16 @@ const CLEAR_STATE: PageErrorBoundaryState = {
   errorReportReceived: false,
 };
 
+type PageErrorBoundaryInnerProps = {
+  children: React.ReactNode;
+  onGoHome: () => void;
+  goHomeLabel: string;
+  active: boolean;
+  resetKey: string;
+};
+
 class PageErrorBoundaryInner extends React.Component<
-  { children: React.ReactNode; onGoHome: () => void; goHomeLabel: string },
+  PageErrorBoundaryInnerProps,
   PageErrorBoundaryState
 > {
   state: PageErrorBoundaryState = CLEAR_STATE;
@@ -79,6 +87,24 @@ class PageErrorBoundaryInner extends React.Component<
         chunkOffline: !active && typeof navigator !== "undefined" && navigator.onLine === false,
       });
     });
+  }
+
+  componentDidUpdate(prevProps: PageErrorBoundaryInnerProps): void {
+    // A parked surface stays mounted behind other tabs: cancel its delayed
+    // reload or offline-recovery listener as soon as it leaves the front so
+    // it never reloads a working tab 25 s later (or on reconnect).
+    if (prevProps.active && !this.props.active && this.ownsChunkReload) {
+      this.ownsChunkReload = false;
+      cancelPendingStaleChunkReload();
+    }
+    if (this.state.hasError && this.props.resetKey !== prevProps.resetKey) {
+      if (this.ownsChunkReload) {
+        this.ownsChunkReload = false;
+        cancelPendingStaleChunkReload();
+      }
+      this.chunkWarningCaptured = false;
+      this.setState(CLEAR_STATE);
+    }
   }
 
   componentWillUnmount(): void {
@@ -216,7 +242,15 @@ class PageErrorBoundaryInner extends React.Component<
   }
 }
 
-export function PageErrorBoundary({ children }: { children: React.ReactNode }) {
+export function PageErrorBoundary({
+  children,
+  active = true,
+  resetKey,
+}: {
+  children: React.ReactNode;
+  active?: boolean;
+  resetKey?: string;
+}) {
   const navigate = useNavigate();
   const location = useLocation();
   // Work is home for every other screen, but it cannot be its own escape
@@ -226,6 +260,8 @@ export function PageErrorBoundary({ children }: { children: React.ReactNode }) {
   const crashedOnWork = location.pathname === "/work" || location.pathname.startsWith("/work/");
   return (
     <PageErrorBoundaryInner
+      active={active}
+      resetKey={resetKey ?? location.pathname}
       goHomeLabel={crashedOnWork ? "Go to Lanes" : "Go to Work"}
       onGoHome={() => navigate(crashedOnWork ? "/lanes" : "/work")}
     >

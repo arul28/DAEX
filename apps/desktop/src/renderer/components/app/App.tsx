@@ -831,7 +831,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
             data-ade-work-route=""
             {...parkedSurfaceProps(!isWorkRoute)}
           >
-            <PageErrorBoundary>
+            <PageErrorBoundary active={workShown}>
               <React.Suspense fallback={<div className="h-full w-full bg-bg" role="status" aria-label="Loading Work" />}>
                 <ProjectSidebarHold held={heldWork} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={workShown}>
@@ -839,7 +839,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                       active={workShown}
                       scoutOpen={workShown && isCtoRoute}
                       scout={ctoRendered ? (
-                        <PageErrorBoundary>
+                        <PageErrorBoundary active={workShown && isCtoRoute}>
                           <React.Suspense fallback={isCtoRoute ? LazyFallback : null}>
                             <ProjectPageScope shown={workShown && isCtoRoute}>
                               <CtoPage active={workShown && isCtoRoute} warm={active && ctoWarm && onNewChatPage} />
@@ -868,7 +868,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
             className="ade-project-page h-full min-h-0 w-full"
             {...parkedSurfaceProps(!isLanesRoute)}
           >
-            <PageErrorBoundary>
+            <PageErrorBoundary active={lanesShown}>
               <React.Suspense fallback={LazyFallback}>
                 <ProjectSidebarHold held={heldLanes} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={lanesShown}>
@@ -908,22 +908,22 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                     <Route path="/" element={<Navigate to="/work" replace />} />
                     <Route path="/onboarding" element={<Navigate to="/work" replace />} />
                     <Route path="/files" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><FilesTab active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
                     <Route path="/prs" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><PRsPage active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
                     <Route path="/automations/*" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><AutomationsPage active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
                     <Route path="/settings" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><SettingsPage active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
@@ -938,7 +938,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                 <ProjectPageScope shown={active && overlayOpen}>
                   <Routes location={route}>
                     <Route path="/history" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={active && overlayOpen}>
                         <React.Suspense fallback={LazyFallback}><HistoryPage active={active && overlayOpen} /></React.Suspense>
                       </PageErrorBoundary>
                     } />

@@ -53,6 +53,14 @@ import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
 import { claimWindowStripForAccount } from "../../components/app/windowStripStorage";
 import { BRAND } from "../../../shared/brand";
 import {
+  cancelPendingStaleChunkReload,
+  isChunkLoadFailure,
+  reloadForStaleChunk,
+  subscribeStaleChunkReloading,
+  triggerManualChunkReload,
+  withOptionalChunkImport,
+} from "../../lib/staleChunkReload";
+import {
   captureWebClientOpened,
   captureWebPreConnectStep,
   identifyWebClientAccount,
@@ -170,6 +178,7 @@ function relayAccessFromAccount(
 type Phase =
   /** `done` lists the finished steps of a link that is opening, oldest first. */
   | { kind: "booting"; message: string; title?: string; done?: readonly string[] }
+  | { kind: "updating"; message: string }
   | { kind: "ready"; AppRoot: React.ComponentType }
   | { kind: "error"; message: string };
 
@@ -289,7 +298,7 @@ export function WebClientRoot({
     let current = true;
     let retry: ReturnType<typeof setTimeout> | null = null;
     const note = (attempt: number) => {
-      void import("../../components/remoteTargets/useMachineUpdatingState")
+      void withOptionalChunkImport(() => import("../../components/remoteTargets/useMachineUpdatingState"))
         .then(({ noteAccountMachinesForUpdating }) => {
           if (current) noteAccountMachinesForUpdating(machines, readAtMs);
         })
@@ -751,6 +760,21 @@ export function WebClientRoot({
 
   useEffect(() => {
     let disposed = false;
+    let bootUpdating = false;
+    const unsubscribeReloading = subscribeStaleChunkReloading((active) => {
+      if (disposed || !bootUpdating) return;
+      if (active) {
+        setPhase({ kind: "updating", message: "Loading the latest version now." });
+        return;
+      }
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      setPhase({
+        kind: "error",
+        message: offline
+          ? `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`
+          : `A new version of ${BRAND.NAME} is available. Reload this tab to continue.`,
+      });
+    });
 
     void (async () => {
       const { account: snapshot, wasCallback, pendingTarget } = initialBootRef.current;
@@ -869,21 +893,33 @@ export function WebClientRoot({
       const AppRoot = await loadAppRoot(accountClient, { standaloneSettings: settingsLanding && restored !== "project" });
       if (!disposed) setPhase({ kind: "ready", AppRoot });
       // The Sentry session starts with the workspace, not on the signed-out page.
-      if (!disposed) void import("../sentry").then((module) => module.startWebClientSentrySession()).catch(() => undefined);
+      if (!disposed) void withOptionalChunkImport(() => import("../sentry")).then((module) => module.startWebClientSentrySession()).catch(() => undefined);
       // Nothing to restore means the welcome surface is what the user sees, and
       // it has already painted from the persisted catalogs. Bringing the last
       // machine back is a background refresh, never a gate on first paint.
       if (!restored && !disposed) void reconnectLastActiveMachine();
     })().catch((error) => {
       if (disposed) return;
+      if (reloadForStaleChunk(error, { allowDelayed: true })) {
+        bootUpdating = true;
+        setPhase({ kind: "updating", message: "Loading the latest version now." });
+        return;
+      }
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
       setPhase({
         kind: "error",
-        message: error instanceof Error ? error.message : String(error),
+        message: isChunkLoadFailure(error)
+          ? (offline
+              ? `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`
+              : `A new version of ${BRAND.NAME} is available. Reload this tab to continue.`)
+          : (error instanceof Error ? error.message : String(error)),
       });
     });
 
     return () => {
       disposed = true;
+      unsubscribeReloading();
+      if (bootUpdating) cancelPendingStaleChunkReload();
       federatedAdapterGenerationRef.current += 1;
       federatedAdapterDisposeRef.current();
       federatedAdapterDisposeRef.current = () => {};
@@ -1165,16 +1201,41 @@ export function WebClientRoot({
     workspaceSnapshot,
   ]);
 
+  const retryBoot = () => {
+    // Never navigate an offline tab onto the browser's dead offline page.
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      cancelPendingStaleChunkReload();
+      setPhase({
+        kind: "error",
+        message: `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`,
+      });
+      return;
+    }
+    triggerManualChunkReload();
+  };
+
   switch (phase.kind) {
     case "booting":
       return <ProgressScreen title={phase.title ?? `Starting ${BRAND.NAME}`} message={phase.message} done={phase.done} />;
+    case "updating":
+      return (
+        <ScreenShell title={`Updating ${BRAND.NAME}…`} subtitle={phase.message}>
+          <button
+            type="button"
+            style={primaryButton({ height: 36 })}
+            onClick={retryBoot}
+          >
+            Reload now
+          </button>
+        </ScreenShell>
+      );
     case "error":
       return (
         <ScreenShell title={`${BRAND.NAME} Web couldn't start`} subtitle={phase.message}>
           <button
             type="button"
             style={primaryButton({ height: 36 })}
-            onClick={() => window.location.reload()}
+            onClick={retryBoot}
           >
             Retry
           </button>

@@ -311,9 +311,10 @@ function errorCode(body: unknown, status: number): string {
 }
 
 function sendErrorCode(cause: unknown): string {
-  if (isTransientNetworkError(cause)) return "network";
   const message = cause instanceof Error ? cause.message : String(cause);
   const match = /^([a-z_]+):/.exec(message);
+  if (match?.[1] && match[1] !== "unavailable") return match[1];
+  if (isTransientNetworkError(cause)) return "network";
   return match?.[1] ?? "unavailable";
 }
 

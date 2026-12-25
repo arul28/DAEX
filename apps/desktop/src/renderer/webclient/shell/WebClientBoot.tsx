@@ -29,6 +29,7 @@ import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
 import {
   cancelPendingStaleChunkReload,
+  isChunkLoadFailure,
   reloadForStaleChunk,
   subscribeStaleChunkReloading,
   triggerManualChunkReload,
@@ -340,9 +341,14 @@ export function WebClientBoot() {
         setPhase({ kind: "updating", message: "Loading the latest version now." });
         return;
       }
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
       setPhase({
         kind: "error",
-        message: error instanceof Error ? error.message : String(error),
+        message: isChunkLoadFailure(error)
+          ? (offline
+              ? `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`
+              : `A new version of ${BRAND.NAME} is available. Reload this tab to continue.`)
+          : (error instanceof Error ? error.message : String(error)),
       });
     });
 
@@ -352,6 +358,19 @@ export function WebClientBoot() {
       if (bootUpdating) cancelPendingStaleChunkReload();
     };
   }, [accountClient]);
+
+  const retryBoot = () => {
+    // Never navigate an offline tab onto the browser's dead offline page.
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      cancelPendingStaleChunkReload();
+      setPhase({
+        kind: "error",
+        message: `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`,
+      });
+      return;
+    }
+    triggerManualChunkReload();
+  };
 
   switch (phase.kind) {
     case "signing-in":
@@ -364,7 +383,7 @@ export function WebClientBoot() {
           <button
             type="button"
             style={primaryButton({ height: 36 })}
-            onClick={() => triggerManualChunkReload()}
+            onClick={retryBoot}
           >
             Reload now
           </button>
@@ -376,7 +395,7 @@ export function WebClientBoot() {
           <button
             type="button"
             style={primaryButton({ height: 36 })}
-            onClick={() => triggerManualChunkReload()}
+            onClick={retryBoot}
           >
             Retry
           </button>

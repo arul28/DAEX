@@ -279,13 +279,25 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   for (const node of profile.nodes) for (const child of node.children ?? []) parentOf.set(child, node.id);
 
   // Long runs of busy samples, as [start, end) sample indexes.
+  // Each sample `i` in [start, end - 1) owns the internal interval `deltas[i + 1]`
+  // to the next busy sample, so `runNonPauseUs + runOsPauseUs === runUs` and the
+  // trailing idle exit delta `deltas[end]` is never leaked into the run.
   const runs: Array<{ start: number; end: number; ms: number; nonPauseMs: number; osPauseMs: number }> = [];
   let start = -1;
   let runUs = 0;
-  let runNonPauseUs = 0;
-  let runOsPauseUs = 0;
   const closeRun = (end: number) => {
     if (start >= 0 && runUs / 1_000 >= MIN_RUN_MS) {
+      let runNonPauseUs = 0;
+      let runOsPauseUs = 0;
+      for (let i = start; i < end - 1; i += 1) {
+        const sampleUs = Math.max(0, deltas[i + 1] ?? 0);
+        const node = byId.get(samples[i]!);
+        if (node && isAdeFrame(node.callFrame) && sampleUs > OS_PAUSE_SINGLE_DELTA_US) {
+          runOsPauseUs += sampleUs;
+        } else {
+          runNonPauseUs += sampleUs;
+        }
+      }
       runs.push({
         start,
         end,
@@ -296,8 +308,6 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
     }
     start = -1;
     runUs = 0;
-    runNonPauseUs = 0;
-    runOsPauseUs = 0;
   };
   for (let index = 0; index < samples.length; index += 1) {
     const node = byId.get(samples[index]!);
@@ -308,20 +318,22 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
     }
     if (start < 0) start = index;
     else runUs += Math.max(0, deltas[index] ?? 0);
-    const sampleUs = Math.max(0, deltas[index + 1] ?? deltas[index] ?? 0);
-    if (isAdeFrame(node.callFrame) && sampleUs > OS_PAUSE_SINGLE_DELTA_US) {
-      runOsPauseUs += sampleUs;
-    } else {
-      runNonPauseUs += sampleUs;
-    }
   }
   closeRun(samples.length);
   if (runs.length === 0) return null;
 
-  // The freezes long enough to report name the cause; shorter runs only when
-  // there is no such freeze. Five 1.1 s calls must not outweigh one 3 s freeze.
-  const nearMisses = runs.filter((run) => run.ms >= BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS);
-  const blamed = nearMisses.length > 0 ? nearMisses : runs;
+  // Exclude pure OS-pause runs before picking near-miss freezes so a 4 s VM
+  // pause cannot outweigh and mask a real 1.5 s JS or native stall. Fall back
+  // to all runs when no run has >= MIN_RUN_MS of active work so `os-pause`
+  // still reports cleanly.
+  const activeRuns = runs.filter((run) => run.nonPauseMs >= MIN_RUN_MS);
+  const candidateRuns = activeRuns.length > 0 ? activeRuns : runs;
+  const nearMisses = candidateRuns.filter((run) => (
+    activeRuns.length > 0
+      ? run.nonPauseMs >= BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS
+      : run.ms >= BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS
+  ));
+  const blamed = nearMisses.length > 0 ? nearMisses : candidateRuns;
   // Time per leaf node and self time per frame, inside those runs only.
   // Filter single >1 s wall-clock gaps on JS frames (OS/gVisor VM pauses)
   // before choosing the heaviest frame so multiple VM pauses in one profile
@@ -329,22 +341,24 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   // native/Node syscalls (SQLite, fs, child_process, GC) stay attributable.
   const leafUs = new Map<number, number>();
   const selfUs = new Map<string, number>();
-  let maxSampleDeltaUs = 0;
+  let maxAllSampleDeltaUs = 0;
+  let maxNonPauseSampleDeltaUs = 0;
   let osPauseUs = 0;
   let longestNonPauseBlamedRunUs = 0;
   let blamedActiveUs = 0;
   let blamedNonPauseUs = 0;
   for (const run of blamed) {
     let runNonPauseTotalUs = 0;
-    for (let index = run.start; index < run.end; index += 1) {
+    for (let index = run.start; index < run.end - 1; index += 1) {
       const id = samples[index]!;
-      const us = Math.max(0, deltas[index + 1] ?? deltas[index] ?? 0);
-      if (us > maxSampleDeltaUs) maxSampleDeltaUs = us;
+      const us = Math.max(0, deltas[index + 1] ?? 0);
+      if (us > maxAllSampleDeltaUs) maxAllSampleDeltaUs = us;
       const node = byId.get(id);
       if (node && isAdeFrame(node.callFrame) && us > OS_PAUSE_SINGLE_DELTA_US) {
         osPauseUs += us;
         continue;
       }
+      if (us > maxNonPauseSampleDeltaUs) maxNonPauseSampleDeltaUs = us;
       runNonPauseTotalUs += us;
       blamedNonPauseUs += us;
       leafUs.set(id, (leafUs.get(id) ?? 0) + us);
@@ -399,20 +413,22 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   const totalOsPauseMs = Math.round(runs.reduce((sum, run) => sum + run.osPauseMs, 0));
   const rawFrozenMs = Math.round(runs.reduce((sum, run) => sum + run.ms, 0));
   const rawLongestRunMs = Math.round(Math.max(...runs.map((run) => run.ms)));
-  const nonPauseFrozenMs = Math.round(runs.reduce((sum, run) => sum + run.nonPauseMs, 0));
-  const nonPauseLongestRunMs = Math.round(Math.max(...runs.map((run) => run.nonPauseMs)));
+  const nonPauseRuns = activeRuns.length > 0 ? activeRuns : runs;
+  const nonPauseFrozenMs = Math.round(nonPauseRuns.reduce((sum, run) => sum + run.nonPauseMs, 0));
+  const nonPauseLongestRunMs = Math.round(Math.max(...nonPauseRuns.map((run) => run.nonPauseMs)));
   // When OS pauses were filtered out and a real stall remains, report non-pause
-  // freeze durations so machinePressure & Sentry reflect real work rather than
-  // filtered VM pauses.
+  // freeze durations and active run count so machinePressure & Sentry reflect
+  // real work rather than filtered VM pauses.
   const useNonPauseDurations = totalOsPauseMs > 0 && !osPaused;
-  const maxSampleDeltaMs = Math.round(maxSampleDeltaUs / 1_000);
+  const maxNonPauseSampleDeltaMs = Math.round(maxNonPauseSampleDeltaUs / 1_000);
+  const maxSampleDeltaMs = Math.round((useNonPauseDurations ? maxNonPauseSampleDeltaUs : maxAllSampleDeltaUs) / 1_000);
   return {
     frozenMs: useNonPauseDurations ? nonPauseFrozenMs : rawFrozenMs,
     osPauseMs: totalOsPauseMs,
-    runs: runs.length,
+    runs: useNonPauseDurations ? activeRuns.length : runs.length,
     longestRunMs: useNonPauseDurations ? nonPauseLongestRunMs : rawLongestRunMs,
     maxSampleDeltaMs,
-    singleGap: cause !== "os-pause" && maxSampleDeltaMs > OS_PAUSE_SINGLE_DELTA_MS,
+    singleGap: cause !== "os-pause" && maxNonPauseSampleDeltaMs > OS_PAUSE_SINGLE_DELTA_MS,
     culprit: culpritFrame ? frameLabel(culpritFrame) : null,
     leaf: leafFrame ? frameLabel(leafFrame) : null,
     leafName: leafFrame ? leafFrame.functionName || "(anonymous)" : null,

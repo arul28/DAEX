@@ -619,6 +619,7 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
     overviews.clear();
     summaries.clear();
     fileContents.clear();
+    reportedHostedLaneOrigins.clear();
   };
 
   return { answer, readOverview, laneSummary: (scope: AdeCloudReadScope, laneId: string) => laneFor(scope, laneId).then(summaryOf), clear };

@@ -72,7 +72,7 @@ import {
   type TerminalWatchSummary,
 } from "../../../../desktop/src/shared/terminalWatch";
 import { sanitizeAnswersForTranscript } from "../../../../desktop/src/shared/pendingInputAnswers";
-import { setAsideCorruptFile, writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
+import { createFileVersionTracker, setAsideCorruptFile, writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
@@ -130,6 +130,7 @@ export type CrossScopeChatsDeps = {
     isOpenBlocked(projectId: string): boolean;
   };
   personalChatScope: {
+    stateRoot?: string;
     runtimeForDelivery(): Promise<AdeRuntime>;
     peekRuntime(): Promise<AdeRuntime> | null;
   } | null;
@@ -1042,17 +1043,19 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
   /** False when the write failed (logged): the caller must not count on it being on disk. */
-  const persist = (filePath: string, value: unknown, label: string): boolean => {
+  const persistSerialized = (filePath: string, text: string, label: string): boolean => {
     secureStateDir();
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-      writeFileAtomic(filePath, JSON.stringify(value), { mode: 0o600 });
+      writeFileAtomic(filePath, text, { mode: 0o600 });
       return true;
     } catch (error) {
       logger?.warn(`cross_scope_chats.${label}_save_failed`, { error: errorMessage(error) });
       return false;
     }
   };
+  const persist = (filePath: string, value: unknown, label: string): boolean =>
+    persistSerialized(filePath, JSON.stringify(value), label);
   /** An empty outbox leaves no file, so a brain gone quiet is never mistaken for one with reports. */
   const saveOutbox = (): boolean => {
     if (outbox.length === 0 && ownerId) {
@@ -1137,7 +1140,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     merge: () => boolean,
     value: () => unknown,
     label: string,
-    onSaved?: () => void,
+    onSaved?: (writtenText: string) => void,
   ): boolean => {
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
@@ -1150,8 +1153,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           logger?.warn(`cross_scope_chats.${label}_save_failed`, { error: "the file could not be read, so it was left as it is" });
           return false;
         }
-        const ok = persist(filePath, value(), label);
-        if (ok) onSaved?.();
+        const text = JSON.stringify(value());
+        const ok = persistSerialized(filePath, text, label);
+        if (ok) onSaved?.(text);
         return ok;
       }, { logger, event: `cross_scope_chats.${label}_lock_timeout`, strict: true });
     } catch (error) {
@@ -1477,20 +1481,25 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   let nextDeletedParentGen = 0;
   let deletedParentsLoaded = false;
   let deletedParentsDirty = false;
-  let deletedParentsFileStamp: string | null = null;
-  let deletedParentsCorruptStamp: string | null = null;
+  let deletedParentsCorruptPending = false;
+  let deletedParentsTracker = createFileVersionTracker(deletedParentsPath);
   const pendingTombstonedOpens = new Map<string, symbol>();
-  const readFileStamp = (filePath: string): string | null => {
+  const readDeletedParentsArray = (): unknown[] | "unreadable" | "corrupt" => {
+    let text: string;
     try {
-      const stat = fs.statSync(filePath);
-      return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+      text = deletedParentsTracker.read();
     } catch (error) {
-      return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "" : null;
+      return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? [] : "unreadable";
+    }
+    try {
+      const raw = JSON.parse(text) as unknown;
+      return Array.isArray(raw) ? raw : "corrupt";
+    } catch {
+      return "corrupt";
     }
   };
   const mergeDeletedParentsFromDisk = (options?: { setAside?: boolean }): boolean => {
-    const stampBefore = readFileStamp(deletedParentsPath);
-    const rawOnDisk = readSharedJsonArray(deletedParentsPath);
+    const rawOnDisk = readDeletedParentsArray();
     let onDisk: unknown[] | null;
     if (rawOnDisk === "unreadable") {
       onDisk = null;
@@ -1502,7 +1511,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       } else {
         // Schedule lock-guarded repair on the next pump/shutdown without re-parsing the same corrupt file on every check.
         deletedParentsDirty = true;
-        deletedParentsCorruptStamp = stampBefore;
+        deletedParentsCorruptPending = true;
         onDisk = null;
       }
     } else {
@@ -1581,17 +1590,15 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       });
     }
     deletedParentsLoaded = true;
-    deletedParentsFileStamp = stampBefore;
-    deletedParentsCorruptStamp = null;
+    deletedParentsCorruptPending = false;
     return true;
   };
   if (!mergeDeletedParentsFromDisk()) {
     logger?.warn("cross_scope_chats.deleted_parents_load_failed", { error: "the file could not be read at startup; will retry" });
   }
   const syncDeletedParentsFromDiskIfChanged = (): void => {
-    const stamp = readFileStamp(deletedParentsPath);
-    if (stamp !== null && deletedParentsCorruptStamp !== null && stamp === deletedParentsCorruptStamp) return;
-    if (deletedParentsLoaded && stamp !== null && stamp === deletedParentsFileStamp) return;
+    if (deletedParentsCorruptPending && !deletedParentsTracker.changed()) return;
+    if (deletedParentsLoaded && !deletedParentsTracker.changed()) return;
     mergeDeletedParentsFromDisk({ setAside: false });
   };
   const saveDeletedParents = (): boolean =>
@@ -1604,13 +1611,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         ...(entry.clearedAt !== undefined ? { clearedAt: entry.clearedAt } : {}),
       })),
       "deleted_parents",
-      () => {
-        // Capture the stamp while still holding the file lock so a sibling write
+      (writtenText) => {
+        // Capture the version while still holding the file lock so a sibling write
         // right after release can never be mistaken for our own save.
         deletedParentsDirty = false;
         deletedParentsLoaded = true;
-        deletedParentsCorruptStamp = null;
-        deletedParentsFileStamp = readFileStamp(deletedParentsPath);
+        deletedParentsCorruptPending = false;
+        deletedParentsTracker.wrote(writtenText);
       },
     );
   const deletedParentGen = (trimmedParentId: string): number | undefined => {
@@ -1656,12 +1663,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     deletedParentsDirty = true;
     saveDeletedParents();
   };
-  const clearDeletedParent = (parentSessionId: string): void => {
+  const clearDeletedParent = (parentSessionId: string, expectedGen?: number): void => {
     const trimmed = parentSessionId.trim();
     if (!trimmed) return;
     syncDeletedParentsFromDiskIfChanged();
     const existing = deletedParents.get(trimmed);
     if (!existing || existing.clearedAt !== undefined) return;
+    if (expectedGen !== undefined && existing.gen !== expectedGen) return;
     // Stamp `clearedAt` with the observed `deletedAt` (not `now()`) so a heal
     // never erases a sibling brain's newer delete and still wins under clock step-back.
     deletedParents.delete(trimmed);
@@ -1819,6 +1827,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const findChatsOnDisk = (sessionId: string): ExternalChatScope[] => {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return [];
     const matches: ExternalChatScope[] = [];
+    if (deps.personalChatScope?.stateRoot) {
+      const layout = resolveAdeLayout(deps.personalChatScope.stateRoot);
+      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
+        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
+      if (onDisk) matches.push({ kind: "personal" });
+    }
     if (deps.botsScope) {
       const layout = resolveAdeLayout(deps.botsScope.stateRoot);
       const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
@@ -2247,6 +2261,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     hint: ExternalChatScope | null,
   ): Promise<boolean> => {
     if (hint?.kind === "project" && deps.scopeRegistry.isOpenBlocked(hint.projectId)) return true;
+    const hintUnconfigured = !hint
+      || (hint.kind === "bots" && !deps.botsScope)
+      || (hint.kind === "personal" && !deps.personalChatScope);
+    if (hintUnconfigured && deps.projectRegistry.list().some((record) => deps.scopeRegistry.isOpenBlocked(record.projectId))) {
+      return true;
+    }
     for (const scope of findChatsOnDisk(sessionId)) {
       const runtime = scope.kind === "project"
         ? (await deps.scopeRegistry.getIfBooted(scope.projectId)?.catch(() => null))?.runtime ?? null
@@ -2274,7 +2294,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       && tombGenBefore !== undefined
       && deletedParentGen(trimmedParentId) === tombGenBefore
     ) {
-      clearDeletedParent(trimmedParentId);
+      clearDeletedParent(trimmedParentId, tombGenBefore);
     }
     return result;
   };
@@ -3744,7 +3764,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (!stillCurrent) return "delivered";
       if (isTombstoneSuperseded(trimmedParentId, tombGen)) return "parent_gone";
       if (!liveParent?.runtime.agentChatService) return unbootedOnDisk ? "pending" : "parent_gone";
-      clearDeletedParent(trimmedParentId);
+      clearDeletedParent(trimmedParentId, tombGen);
     } else {
       pendingTombstonedOpens.delete(key);
     }
@@ -4658,7 +4678,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           .then((liveParent) => {
             if (pendingTombstonedOpens.get(cardKey) !== token || isTombstoneSuperseded(trimmedParentId, tombGen)) return;
             if (!liveParent?.runtime.agentChatService) return;
-            clearDeletedParent(trimmedParentId);
+            clearDeletedParent(trimmedParentId, tombGen);
             const at = now();
             const existing = activeMirroredCards.get(cardKey);
             activeMirroredCards.set(cardKey, {
@@ -5094,8 +5114,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (deletedParentsDirty) saveDeletedParents();
       deletedParentsDirty = false;
       deletedParentsLoaded = false;
-      deletedParentsFileStamp = null;
-      deletedParentsCorruptStamp = null;
+      deletedParentsCorruptPending = false;
+      deletedParentsTracker = createFileVersionTracker(deletedParentsPath);
       activeMirroredCards.clear();
       pendingAnsweredMirroredCards.clear();
       reboundParents.clear();
