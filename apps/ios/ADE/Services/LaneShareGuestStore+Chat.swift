@@ -190,10 +190,10 @@ extension LaneShareGuestStore {
     let epoch = accountEpoch
     let sendId = "lsg-\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(8))"
     do {
-      _ = try await conn.sendCommand(
+      try requireMessageTaken(await conn.sendCommand(
         action: "chat.send",
         args: ["sessionId": sessionId, "text": trimmed, "clientSendId": sendId]
-      )
+      ))
       guard activeGrantId == expectedGrantId, accountEpoch == epoch else { return false }
       await refreshGuestState()
       return false
@@ -214,6 +214,16 @@ extension LaneShareGuestStore {
     }
   }
 
+  /// A full queue drops the message and still answers: the words stay in the
+  /// composer, and the guest reads why.
+  private func requireMessageTaken(_ response: Any) throws {
+    guard case .dropped(let reason) = syncChatMessageDelivery(from: response) else { return }
+    throw NSError(domain: "ADE", code: 45, userInfo: [
+      NSLocalizedDescriptionKey: "Message not sent — the queue is full. Wait for the current turn to finish, then resend.",
+      "ADEErrorCode": reason ?? "queue_full",
+    ])
+  }
+
   /// Steers a running turn (or saves a draft when only drafts are allowed).
   @discardableResult
   func steerMessage(sessionId: String, text: String, dispatchMode: String? = nil) async throws -> Bool {
@@ -231,7 +241,7 @@ extension LaneShareGuestStore {
     var args: [String: Any] = ["sessionId": sessionId, "text": trimmed]
     if let dispatchMode { args["dispatchMode"] = dispatchMode }
     do {
-      _ = try await conn.sendCommand(action: "chat.steer", args: args)
+      try requireMessageTaken(await conn.sendCommand(action: "chat.steer", args: args))
       guard activeGrantId == expectedGrantId, accountEpoch == expectedEpoch, activeConnection === conn else { return false }
       await refreshGuestState()
       return false

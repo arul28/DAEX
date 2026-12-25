@@ -281,6 +281,7 @@ final class BotCloudStartController: ObservableObject {
         bot, text: message.text, sendId: message.id, launchId: effectiveLaunchId,
         // If the brain link dropped on the initial launch, the server says whether it still started.
         asksServerOnFailure: !hasActiveLaunch && index == 0,
+        followsOnBrain: followsOnBrain,
         cancelGen: cancelGen, sync: sync, store: store
       )
       guard let failure else { continue }
@@ -304,12 +305,13 @@ final class BotCloudStartController: ObservableObject {
     sendId: String,
     launchId: String,
     asksServerOnFailure: Bool,
+    followsOnBrain: Bool,
     cancelGen: Int,
     sync: SyncService,
     store: BotsStore
   ) async -> String? {
     do {
-      let raw = try await sync.botsCall(bot, method: "chat.startScout", args: ["text": text, "clientSendId": sendId, "launchId": launchId])
+      let raw = try await sync.botsCall(bot, method: "chat.startScout", args: ["text": text, "clientSendId": sendId, "launchId": launchId], toStartingBrain: followsOnBrain)
       let startedLaunchId = ((raw as? [String: Any])?["launchId"] as? String).flatMap(nonEmptyTrimmed)
       let allCancelled = cancelGen != launchCancelGeneration
       if allCancelled || withdrawnIds.contains(sendId) {
@@ -659,7 +661,7 @@ final class BotCloudStartController: ObservableObject {
   private func cancelStartOnBrainQuietly(_ bot: BotSummary, clientSendId: String?, sync: SyncService) async {
     let args: [String: Any] = nonEmptyTrimmed(clientSendId).map { ["clientSendId": $0] } ?? [:]
     do {
-      _ = try await sync.botsCall(bot, method: "chat.cancelStart", args: args)
+      _ = try await sync.botsCall(bot, method: "chat.cancelStart", args: args, toStartingBrain: true)
     } catch {
       if !Task.isCancelled {
         CrashReporting.breadcrumb("scouts.start", message: "cancel_start_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])

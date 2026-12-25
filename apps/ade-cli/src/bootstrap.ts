@@ -1744,7 +1744,7 @@ export async function createAdeRuntime(args: {
       ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
       : [];
     teardown.push(sweepLaneTrashLeftBefore(
-      [paths.worktreesDir, ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
+      [...(isAtOwnPlace(projectRoot, paths.worktreesDir) ? [paths.worktreesDir] : []), ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
       LANE_TRASH_SWEEP_DELAY_MS,
       logger,
     ));

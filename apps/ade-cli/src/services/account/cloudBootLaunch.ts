@@ -312,9 +312,15 @@ const REGISTRATION_RETRY_MS = 1_500;
 /** For this long the fetch of a clone (or of a saved copy's update) also counts as the new lane's own. */
 const START_FETCH_STANDS_MS = 60_000;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
-/** Whether the launch still makes its lane or runs the lane's setup: not once its agent works (background setup), nor while that waits for a sign-in. */
-const setsUpLane = (snapshot: ChatLaunchSnapshot): boolean => !TERMINAL.has(snapshot.phase) && !snapshot.agentStarted
-  && snapshot.stages.some((stage) => (stage.id === "checkout" || stage.id === "environment") && (stage.status === "pending" || stage.status === "running"));
+/**
+ * Whether the launch still makes its lane or runs the lane's setup: not once its agent works (background setup), nor while
+ * that waits for a sign-in. One that failed before its lane was there still makes it: a Retry goes on with it.
+ */
+const setsUpLane = (snapshot: ChatLaunchSnapshot): boolean => {
+  if (snapshot.phase === "failed") return snapshot.stages.some((stage) => stage.id === "checkout" && stage.status !== "done" && stage.status !== "skipped");
+  return !TERMINAL.has(snapshot.phase) && !snapshot.agentStarted
+    && snapshot.stages.some((stage) => (stage.id === "checkout" || stage.id === "environment") && (stage.status === "pending" || stage.status === "running"));
+};
 /** What the server records for the brain's own phase; every other phase is `running`. */
 const REPORTED_STATE: Partial<Record<ChatLaunchPhase, NonNullable<CloudLaunchStagesUpdate["state"]>>> = {
   completed: "done",

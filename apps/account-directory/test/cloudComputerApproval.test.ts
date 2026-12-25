@@ -3,6 +3,7 @@ import { handleLaunchJoin } from "../src/cloud/launches";
 import { readSignInAnswer } from "../src/cloud/computerCommands";
 import { signInComputer } from "../src/cloud/computerSignIn";
 import { withBotLinks, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { handleDeviceAppApprovalRequest } from "../src/deviceAppApproval";
 import { handleDeviceAuthorizationRequest, type DeviceAuthorizationEnv } from "../src/deviceAuthorization";
 import { deviceConfirmationRequest, signInUrlFrom } from "./helpers";
 import { mintToken } from "./jwks";
@@ -58,6 +59,14 @@ const approve = async (code: { user_code: string }, sub: string, { beforeCallbac
   const answer = await device(`/device/callback?code=c&state=${signIn.get("state")}`, {}, sub);
   return { status: answer.status, text: await answer.text(), prompt: signIn.get("prompt") };
 };
+/** The same code in the app of `sub`, which reads it first and then approves it. */
+const inApp = async (code: { user_code: string }, method: "GET" | "POST", sub: string) => {
+  const url = `https://directory.test/device/approve${method === "GET" ? `?user_code=${code.user_code}` : ""}`;
+  const answer = (await handleDeviceAppApprovalRequest(new Request(url, method === "GET" ? {} : {
+    method, headers: { "content-type": "application/json" }, body: JSON.stringify({ user_code: code.user_code }),
+  }), env, { now: () => now, authenticateCaller: async () => ({ ok: true, userId: sub }) as never }))!;
+  return { status: answer.status, body: await answer.json() as Record<string, unknown> };
+};
 const join = async (body: Record<string, unknown>) => {
   const path = `/cloud/launches/${handed.launchId}/join`;
   return await handleLaunchJoin(new Request(`https://directory.test${path}`, {
@@ -89,6 +98,13 @@ beforeEach(async () => {
 describe("the approval page of a cloud computer's sign-in", () => {
   it("takes only the account that owns the computer, and the same page then takes another account", async () => {
     const code = await waitForApproval();
+    // The app of another account learns nothing of it and gets no link.
+    for (const method of ["GET", "POST"] as const) {
+      const refused = await inApp(code, method, "user_2");
+      expect(refused).toMatchObject({ status: 403, body: { error: "other_account" } });
+      expect(refused.body).not.toHaveProperty("machine_name");
+    }
+    expect(await inApp(code, "GET", "user_1")).toMatchObject({ status: 200, body: { status: "pending" } });
     const other = await approve(code, "user_2");
     expect(other.status).toBe(403);
     expect(other.prompt).toBeNull();

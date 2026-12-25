@@ -808,7 +808,8 @@ for the current branch tips.
   line out only when its id says that this save had the same stashes
   (`SAVED_STASHES_LINE_ID`). A lane kept without a computer tells its next one
   where its work was saved (`CLOUD_KEPT_LANE_MACHINE_KEY_METADATA`), so they come
-  back also for a lane with no saved chat. A move does not carry or name them yet.
+  back also for a lane with no saved chat. A move does not carry them, so they keep
+  the old computer, and the answer says so.
 - **A save never lets go of the only copy** of work that a local branch has: a
   commit, or a file with the same content. When an upload would replace it, the
   save first stores it as `branch:kept-<hash>`, which comes back as
@@ -2605,7 +2606,9 @@ and cloud automations send it with no computer. Routes:
   `daex chat launch-cancel --machine cloud --delete-computer`
   (the person only), and `daex cloud jobs cancel`, whose approval shows it.
   Every other cancel sends none, and the desktop's own delete after a server
-  cancel skips a kept computer. A brain that restarts during a sign-in wait
+  cancel skips a kept computer. A failed launch can have a computer that sleeps
+  by now. A cancel does not wake it: when it does not answer, or no longer has
+  the launch, the server alone decides. A Retry and "Start anyway" wake it. A brain that restarts during a sign-in wait
   reports "joined" before its new wait: that is the same wait (its step and
   its end stay, nothing is charged); only the sign-in stage done, or
   "running", "done" or "failed", ends it. A failed launch with a kept computer reads its

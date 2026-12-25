@@ -6377,6 +6377,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       observeFleetForActivity()
     }
   }
+  /// The computer whose brain took a new cloud scout's first message, by scout
+  /// id: it keeps that scout's messages until the scout's own computer is up.
+  var botStartMachineKeys: [String: String] = [:]
   /// Rebuilds Activity, the widgets and the Live Activity when another
   /// computer's roster or listing changes.
   private var fleetActivityCancellable: AnyCancellable?
