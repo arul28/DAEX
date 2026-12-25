@@ -124,7 +124,8 @@ private Cloudflare Artifacts Git hosting and serverless publish; `surveys/`
 Desktop and Web surveys.
 
 Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `store.ts`,
-`plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `provider.ts`
+`plans.ts`, `credits.ts`, `phones.ts`, `billing.ts`, `cron.ts`, `cronReconcile.ts`,
+`adoptedActionAnalytics.ts`, `provider.ts`
 (the only code that knows Agent 37's API), `contract.ts`, `chats.ts`,
 `chatMessages.ts`, `sessionCopies.ts`, `gitSummaries.ts`, `mentionSnapshots.ts`,
 `forkCapsules.ts`, `prProof.ts`,
@@ -3518,3 +3519,10 @@ migration `0106_cloud_repo_snapshots.sql`):
   `DELETE /cloud/snapshots/:id`). Snapshots are capped at 10 per account (LRU
   evicted), pruned after 14 days idle, deleted on account deletion, and never billed
   against user credits.
+- **Timeout/replay adoption parity:** Launches adopted outside the synchronous
+  create response (after a Cloudflare 524 origin timeout, replay, list read, or
+  minute tick) still populate `cloud_launches.snapshot_info_json` (queueing warm
+  builds on completion), touch `last_used_at` on `ready`/`saving` warm snapshots
+  without bumping `updated_at`, and emit `ade_cloud_action` once via the winning
+  D1 adoption (`adoptedActionAnalytics.ts`). `ade_repo_snapshot` is server-only
+  create metadata and stripped from client writes.

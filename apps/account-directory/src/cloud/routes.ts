@@ -7,6 +7,7 @@ import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
 import { handleCloudWakeRequest, isCloudWakeRequest, type LinuxTimedWakeCheck, type MacTimedWake } from "../cloudWake";
 import { readBoundedJson } from "../sinkUtils";
 import { captureCloudAction, captureCloudSafety, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
+import { captureAdoptedComputerAction, cloudSnapshotModeOf, computerActionOriginOf } from "./adoptedActionAnalytics";
 import { CloudBillingError, accountReturnUrl, createCheckoutUrl, createFreeUnlockUrl, createPortalUrl, pickPlanCleanup, setExtraHours, webReturnUrl, type BillingReturnUrlFor } from "./billing";
 import { parseSustainedCpuReport, recordSustainedCpu } from "./abuseSignals";
 import { buildAccountState } from "./accountState";
@@ -34,7 +35,7 @@ import { handleFreeStart, routeFrees } from "./frees";
 import { computersInJobs } from "./jobs";
 import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
-import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
+import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
@@ -521,9 +522,6 @@ async function planFactsFor(env: CloudEnv, userId: string): Promise<{ plan: Clou
   return row ? { plan: planIdOf(row), comp: isCompAccount(row) } : { plan: "free", comp: false };
 }
 
-/** An agent's create or copy carries the chat that asked, or the agent that made it; a person's doesn't. */
-const originOf = (metadata: Record<string, string>): CloudActionOrigin => (metadata.ade_made_by_chat || metadata.ade_made_by_agent ? "agent" : "person");
-
 export function isCloudRequest(url: URL): boolean {
   return url.pathname === PREFIX || url.pathname.startsWith(`${PREFIX}/`);
 }
@@ -541,9 +539,10 @@ function stringMap(value: unknown, maxEntries: number): Record<string, string> |
   return out;
 }
 
-/** Metadata only the server writes: its environment tag, bot home, and borrowed chat runner ownership. */
+/** Metadata only the server writes: its environment tag, repo snapshot tag, bot home, and borrowed chat runner ownership. */
 const SERVER_METADATA_KEYS: readonly string[] = [
   CLOUD_ENV_METADATA,
+  CLOUD_REPO_SNAPSHOT_METADATA,
   CLOUD_BOT_METADATA.botId,
   CLOUD_BOT_METADATA.projectOrigin,
   CLOUD_RUNNER_METADATA.chatId,
@@ -552,10 +551,12 @@ const SERVER_METADATA_KEYS: readonly string[] = [
 
 /**
  * A client's metadata. The server's own entries (`SERVER_METADATA_KEYS`) are
- * dropped before the count: the server writes them over any value anyway, and
- * a map read back from a computer (the client's entries plus the server's)
- * still fits when written again. A client never names a bot's home: only the
- * `bot` launch does (`CreateComputerExtras.bot`).
+ * dropped before the count: the server writes environment/bot/runner tags over
+ * any client value (and `CLOUD_REPO_SNAPSHOT_METADATA` is create-time
+ * provenance recorded durably on `cloud_launches.snapshot_info_json`, not
+ * re-injected on later `PUT /metadata` writes), so a map read back from a
+ * computer still fits when written again. A client never names a bot's home:
+ * only the `bot` launch does (`CreateComputerExtras.bot`).
  */
 function clientMetadataOf(value: unknown): Record<string, string> | null {
   if (value && typeof value === "object" && !Array.isArray(value) && SERVER_METADATA_KEYS.some((key) => Object.hasOwn(value, key))) {
@@ -1128,9 +1129,9 @@ async function finishMadeComputer(
 }
 
 /** `replayRequest`, with a returned computer's last steps run again (`finishMadeComputer`). */
-async function replayAndFinish(env: CloudEnv, provider: CloudProvider, userId: string, requestId: string, now: number): Promise<ReplayOutcome | null> {
-  const replay = await replayRequest(env, provider, userId, requestId, now);
-  if (replay?.kind === "replayed") await finishMadeComputer(env, provider, userId, replay.instance, Date.now());
+async function replayAndFinish(env: CloudEnv, provider: CloudProvider, userId: string, requestId: string, now: number, waitUntil?: CloudWaitUntil): Promise<ReplayOutcome | null> {
+  const replay = await replayRequest(env, provider, userId, requestId, now, waitUntil);
+  if (replay?.kind === "replayed") await finishMadeComputer(env, provider, userId, replay.instance, Date.now(), { waitUntil });
   return replay;
 }
 
@@ -1146,7 +1147,7 @@ async function replayAndFinish(env: CloudEnv, provider: CloudProvider, userId: s
  * A reservation still inside that time with no computer yet is a create in
  * flight: 409 `create_in_progress`, and the client asks again in a moment.
  */
-async function replayRequest(env: CloudEnv, provider: CloudProvider, userId: string, requestId: string, now: number): Promise<ReplayOutcome | null> {
+async function replayRequest(env: CloudEnv, provider: CloudProvider, userId: string, requestId: string, now: number, waitUntil?: CloudWaitUntil): Promise<ReplayOutcome | null> {
   const row = await env.DB.prepare("select * from cloud_computers where user_id = ? and request_id = ? and deleted_at is null and mac_delete_after_save_at is null order by created_at desc limit 1")
     .bind(userId, requestId).first<ComputerRow>();
   if (!row) return null;
@@ -1172,6 +1173,7 @@ async function replayRequest(env: CloudEnv, provider: CloudProvider, userId: str
     const [adopted] = await env.DB.batch(adoptionStatements(env, { pendingId: row.instance_id, instance, machineKey: instance.metadata.ade_machine_key ?? null, now, reason: "create_replayed" }));
     if (adopted?.meta.changes === 1) {
       logCloud("cloud.create_replayed", { userId, instanceId: instance.id, adopted: true });
+      await captureAdoptedComputerAction(env, waitUntil, { row, instance, now });
       return { kind: "replayed", instance };
     }
   }
@@ -1449,7 +1451,8 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const name = computerName(body.name) ?? "DAEX computer";
   const sentMetadata = clientMetadataOf(body.metadata);
-  // Bot and runner ownership come from the server launcher only, never client metadata.
+  // Bot, runner, and copy provenance come from the server only, never raw create metadata.
+  if (sentMetadata) delete sentMetadata.ade_copied_from;
   const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot), ...runnerMetadataOf(extras.runner) } : null;
   const requestedEnv = stringMap(body.env, MAX_ENV_ENTRIES);
   const publicPorts = onlyWakePorts(body.publicPorts);
@@ -1474,7 +1477,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   // limit: it is not a new computer, so hours or the computer limit can't refuse it.
   const repeatedId = clientMetadata.ade_request_id;
   if (repeatedId) {
-    const replay = await replayAndFinish(env, provider, userId, repeatedId, now);
+    const replay = await replayAndFinish(env, provider, userId, repeatedId, now, waitUntil);
     if (replay) return replay;
   }
 
@@ -1507,7 +1510,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const action = isMove ? "move" : "create";
   const { metadata, requestId } = withRequestId(env, clientMetadata);
-  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(clientMetadata), key: requestId, refusedAction: action, now });
+  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: computerActionOriginOf(clientMetadata), key: requestId, refusedAction: action, now });
   // The owner's kill switch (a move replaces a computer, so it still runs) and the hourly limit.
   const newWork = await newWorkRefusal(env, userId, isMove ? "move" : "create", now, waitUntil);
   if (newWork) return refused(newWork);
@@ -1593,7 +1596,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
   const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
   if (!reservation.ok) {
-    if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
+    if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now, waitUntil) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
   }
   if (reservation.adPriceTaken) {
@@ -1664,22 +1667,26 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     // Billed disk only once the provider made it (a move's source stays out while the move runs).
     // The adoption also ends the lane's row in "Lanes without a computer", in this one batch.
     const adoptedAt = Date.now();
-    await env.DB.batch([
-      ...adoptionStatements(env, { pendingId: reservation.pendingId, instance, machineKey: metadata.ade_machine_key ?? null, now: adoptedAt, reason: "create" }),
+    const [adopted] = await env.DB.batch([
+      ...adoptionStatements(env, {
+        pendingId: reservation.pendingId,
+        instance,
+        machineKey: metadata.ade_machine_key ?? null,
+        now: adoptedAt,
+        reason: "create",
+        snapshotId: usedSnapshot ? repoSnapshot?.id : undefined,
+      }),
       diskDayStatement(env, account, now),
-      ...(usedSnapshot && repoSnapshot ? [touchSnapshotUsedStatement(env, userId, repoSnapshot.id, adoptedAt)] : []),
       ...(extras.onMade?.(instance) ?? []),
     ]);
     // A block that landed while the provider made it (a launch mid-create), an outside agent's work, its first message.
     await finishMadeComputer(env, provider, userId, instance, Date.now(), { hadAdFirstProof: Boolean(adPrice && !reservation.adPriceTaken), waitUntil });
-    const cloudSnapshot = usedSnapshot
-      ? "warm"
-      : extras.snapshotEligible
-        ? "cold_queued"
-        : size.type !== "mac" && !isMove
-          ? "cold"
-          : "none";
-    track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
+    const cloudSnapshot = cloudSnapshotModeOf({
+      usedSnapshot,
+      snapshotEligible: Boolean(extras.snapshotEligible),
+      isMac: size.type === "mac",
+    });
+    if (adopted?.meta.changes === 1) track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
     return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, update_reason: null, update_started_at: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
     if (isOriginTimeoutError(error)) {
@@ -1688,7 +1695,14 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
       // once for immediate adoption; otherwise keep the `pending:` reservation
       // and answer `create_in_progress` (409) so desktop, iOS, and web clients
       // keep following the same launch instead of creating a duplicate VM.
-      const replayed = await replayAndFinish(env, provider, userId, requestId, Date.now()).catch(() => null);
+      const replayed = await replayAndFinish(env, provider, userId, requestId, Date.now(), waitUntil).catch((probeError) => {
+        logCloud("cloud.create_origin_timeout_probe_failed", {
+          userId,
+          requestId,
+          code: probeError instanceof CloudProviderError ? probeError.code : probeError instanceof Error ? probeError.name : "unknown",
+        });
+        return null;
+      });
       if (replayed?.kind === "replayed") return replayed;
       logCloud("cloud.create_origin_timeout_in_progress", { userId, requestId, code: error.code, status: error.status });
       return { kind: "in_progress" };
@@ -1729,7 +1743,7 @@ async function planFork(
   const no = (response: Response) => ({ ok: false as const, response });
   const { account, computers, outOfHoursFor } = await getAccountContext(env, computer.user_id, now);
   const { track, refuse } = cloudActionTracker({
-    env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(metadataIn), key: computer.instance_id, refusedAction: "copy", now,
+    env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: computerActionOriginOf(metadataIn), key: computer.instance_id, refusedAction: "copy", now,
   });
   const newWork = await newWorkRefusal(env, computer.user_id, "copy", now, waitUntil);
   if (newWork) return no(newWork);
@@ -1795,14 +1809,15 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
   // A repeat of a copy this account asked for gets that computer, before any
   // limit, as a repeated create does.
   if (metadataIn.ade_request_id) {
-    const replay = await replayAndFinish(env, provider, computer.user_id, metadataIn.ade_request_id, now);
+    const replay = await replayAndFinish(env, provider, computer.user_id, metadataIn.ade_request_id, now, ctx.waitUntil);
     if (replay) return replay;
   }
   const planned = await planFork(env, computer, body, metadataIn, ctx, extras.clientRequest);
   if (!planned.ok) return refused(planned.response);
   const { account, size, diskGb, track, refuse } = planned.plan;
 
-  const { metadata, requestId } = withRequestId(env, metadataIn);
+  const { metadata: taggedMetadata, requestId } = withRequestId(env, metadataIn);
+  const metadata: Record<string, string> = { ...taggedMetadata, ade_copied_from: computer.instance_id };
   const name = computerName(body.name);
   const reservation = await reserveComputer(env, account, {
     size,
@@ -1818,7 +1833,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
     now,
   });
   if (!reservation.ok) {
-    if ("replay" in reservation) return await replayAndFinish(env, provider, computer.user_id, requestId, now) ?? { kind: "in_progress" };
+    if ("replay" in reservation) return await replayAndFinish(env, provider, computer.user_id, requestId, now, ctx.waitUntil) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
   }
   try {
@@ -1827,13 +1842,13 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
       resources: { cpu: size.cpu, memory: size.memoryGb, disk: diskGb },
       metadata,
     });
-    await env.DB.batch([
+    const [adopted] = await env.DB.batch([
       ...adoptionStatements(env, { pendingId: reservation.pendingId, instance, machineKey: metadata.ade_machine_key ?? null, now: Date.now(), reason: "copy" }),
       diskDayStatement(env, account, now),
       ...(extras.onMade?.(instance) ?? []),
     ]);
     await finishMadeComputer(env, provider, computer.user_id, instance, Date.now(), { waitUntil: ctx.waitUntil });
-    track({ action: "copy", tier: tierOf(size) });
+    if (adopted?.meta.changes === 1) track({ action: "copy", tier: tierOf(size) });
     return { kind: "made", instance, answer: instance };
   } catch (error) {
     if (providerMadeNothing(error)) await releasePending(env, reservation.pendingId);
@@ -2695,6 +2710,7 @@ async function buildInstancesPayload(
     settings?: CloudSettings;
     macShown?: boolean;
   },
+  waitUntil?: CloudWaitUntil,
 ): Promise<{ data: CloudInstance[] }> {
   // The rows and each computer's settled spend this period, from one snapshot.
   const [{ rows, settled: spent }, targets] = await Promise.all([
@@ -2749,7 +2765,10 @@ async function buildInstancesPayload(
       if (adopted?.meta.changes === 1) {
         owned.add(instance.id);
         const pending = rows.find((row) => row.instance_id === pendingId);
-        if (pending) rowById.set(instance.id, pending);
+        if (pending) {
+          rowById.set(instance.id, pending);
+          await captureAdoptedComputerAction(env, waitUntil, { row: pending, instance, now });
+        }
       }
     }
   }
@@ -2767,8 +2786,8 @@ async function buildInstancesPayload(
   };
 }
 
-async function handleList(request: Request, env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
-  return await jsonWithEtag(request, await buildInstancesPayload(env, userId, provider));
+async function handleList(request: Request, env: CloudEnv, userId: string, provider: CloudProvider, waitUntil?: CloudWaitUntil): Promise<Response> {
+  return await jsonWithEtag(request, await buildInstancesPayload(env, userId, provider, undefined, waitUntil));
 }
 
 async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
@@ -3014,8 +3033,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const body = await readJson(request);
     const sent = body ? clientMetadataOf(body.metadata) : null;
     if (!sent) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-    // The environment tag is the server's: a client can't move its computer to another server. So is
-    // the bot it is home to: the row's, written back so the map keeps it, never one the client names.
+    // The environment tag is the server's: a client can't move its computer to another server. So are
+    // bot/runner ownership tags (written back from the row). `CLOUD_REPO_SNAPSHOT_METADATA` is stripped
+    // and intentionally not re-injected: create-time snapshot state lives on `cloud_launches.snapshot_info_json`.
     const metadata: Record<string, string> = {
       ...sent,
       ...botMetadataOf(computer.bot_id ? { botId: computer.bot_id, projectOrigin: computer.bot_project_origin ?? null } : null),
@@ -3300,8 +3320,15 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     // for the next minute cron tick.
     adoptMakingLaunch: provider
       ? async (launchId) => {
-        const replayed = await replayAndFinish(env, provider, userId, launchId, ctx.now).catch(() => null);
-        return replayed?.kind === "replayed" ? replayed.instance.id : null;
+        const replayed = await replayAndFinish(env, provider, userId, launchId, ctx.now, ctx.waitUntil).catch((error) => {
+          logCloud("cloud.launch_adopt_failed", {
+            userId,
+            launchId,
+            code: error instanceof CloudProviderError ? error.code : error instanceof Error ? error.name : "unknown",
+          });
+          return null;
+        });
+        return replayed?.kind === "replayed" ? replayed.instance : null;
       }
       : undefined,
     gitCheck: (origin) => serverGitCheck(env, authorization, origin, userId),
@@ -3761,7 +3788,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       blocked: false,
       preloadedAccount,
       loadInstances: includeInstances && provider
-        ? (preloaded) => buildInstancesPayload(env, caller.userId, provider, preloaded)
+        ? (preloaded) => buildInstancesPayload(env, caller.userId, provider, preloaded, ctx.waitUntil)
         : undefined,
     });
   }
@@ -3937,7 +3964,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   return providerCall(async () => {
     if (path === CLOUD_PATHS.instances) {
-      if (request.method === "GET") return handleList(request, env, caller.userId, provider);
+      if (request.method === "GET") return handleList(request, env, caller.userId, provider, ctx.waitUntil);
       if (request.method === "POST") return handleCreate(request, env, caller.userId, provider, ctx);
       return notFound();
     }
