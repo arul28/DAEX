@@ -422,20 +422,23 @@ export async function rescueTruncatedSubagentParents(
   const visitedParentIds = new Set<string>();
 
   const enqueueIfMissingParent = (
-    target: Map<string, string | null>,
+    target: Map<string, Set<string> | null>,
     spawnKind: string | null | undefined,
     rawParentId: string | null | undefined,
     childLaneId: string,
   ) => {
     if (spawnKind !== "subagent") return;
     const parentId = rawParentId?.trim() ?? "";
-    if (!parentId || sessionById.has(parentId) || visitedParentIds.has(parentId) || target.has(parentId)) return;
+    if (!parentId || sessionById.has(parentId) || visitedParentIds.has(parentId)) return;
     if (parseForeignCallerSessionId(parentId)) return;
-    target.set(parentId, childLaneId);
+    const existing = target.get(parentId);
+    if (existing === null) return;
+    if (existing) existing.add(childLaneId);
+    else target.set(parentId, new Set([childLaneId]));
   };
 
   const enqueueAttachedChatParent = (
-    target: Map<string, string | null>,
+    target: Map<string, Set<string> | null>,
     session: TerminalSessionSummary,
   ) => {
     if (isChatToolType(session.toolType) || isTerminalSessionDone(session)) return;
@@ -447,7 +450,7 @@ export async function rescueTruncatedSubagentParents(
     target.set(chatParentId, null);
   };
 
-  let frontier = new Map<string, string | null>();
+  let frontier = new Map<string, Set<string> | null>();
   for (const session of sessions) {
     const chat = chatById.get(session.id);
     enqueueIfMissingParent(
@@ -476,13 +479,16 @@ export async function rescueTruncatedSubagentParents(
 
   for (let depth = 0; depth < MAX_SUBAGENT_PARENT_RESCUE_DEPTH && frontier.size > 0; depth += 1) {
     const rawCandidates: TerminalSessionSummary[] = [];
-    for (const [parentId, expectedLaneId] of frontier) {
+    for (const [parentId, expectedLaneIds] of frontier) {
       if (visitedParentIds.has(parentId) || sessionById.has(parentId)) continue;
-      visitedParentIds.add(parentId);
       if (rescuedVisible.length + rawCandidates.length >= maxRescueCount) break;
       const persisted = services.sessionService.get(parentId);
-      if (!persisted) continue;
-      if (expectedLaneId !== null && persisted.laneId !== expectedLaneId && !isLeadSession(persisted)) continue;
+      if (!persisted) {
+        visitedParentIds.add(parentId);
+        continue;
+      }
+      if (expectedLaneIds !== null && !expectedLaneIds.has(persisted.laneId) && !isLeadSession(persisted)) continue;
+      visitedParentIds.add(parentId);
       if (laneId && persisted.laneId !== laneId) continue;
       if (!isChatToolType(persisted.toolType)) continue;
       // Archived parents never render as active sidebar cards, so rescuing one
@@ -514,7 +520,7 @@ export async function rescueTruncatedSubagentParents(
       if (summary) candidateChatById.set(summary.sessionId, summary);
     }
 
-    const nextFrontier = new Map<string, string | null>();
+    const nextFrontier = new Map<string, Set<string> | null>();
     for (const row of enrichedCandidates) {
       const chat = candidateChatById.get(row.id);
       if (chat && !chatById.has(chat.sessionId)) {

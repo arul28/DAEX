@@ -166,7 +166,7 @@ import {
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
 import { WorkLeadsShelf, type WorkLeadShelfItem } from "../leads/WorkLeadsShelf";
-import { managedChildrenByParent, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
+import { isEffectiveLeadSession, managedChildrenByParent, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
 import { QUIET_LABEL_CLASS } from "./sessionListStyles";
 import { usePendingChatLaunchLaneIds } from "../../state/chatLaunchStore";
 import { openPrInChatToolsPane } from "../chat/chatPrPaneRequests";
@@ -1874,10 +1874,9 @@ export const SessionListPane = React.memo(function SessionListPane({
   const [foreignFilingEpoch, setForeignFilingEpoch] = useState(0);
   const foreignFilingNowMs = useMemo(() => {
     // Epoch covers the standalone fallback timer. The Work path supplies a
-    // complete filing map and never arms that timer, so reading the map here
-    // is what lets nesting share the same tick that moved a parent out of
-    // snoozedFiltered — otherwise nowMs stays at mount time and a lapsed
-    // snooze still looks live to quiet-parent pull-up.
+    // complete filing map whose reference changes whenever a bucket transition
+    // (including snooze expiry) moves a parent out of `snoozedFiltered`, so
+    // nesting shares that transition instead of sticking at mount time.
     void foreignFilingEpoch;
     void effectiveFilingBucketsProp;
     return Date.now();
@@ -1901,7 +1900,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   const optimisticLeadVersion = useOptimisticLeadVersion();
   const isEffectiveLead = useCallback((session: TerminalSessionSummary) => {
     void optimisticLeadVersion;
-    return Boolean(resolveEffectiveLead(session.id, session.lead));
+    return isEffectiveLeadSession(session);
   }, [optimisticLeadVersion]);
 
   const filingBucketsForForeignSessions = useCallback(
@@ -2165,8 +2164,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   // lane where everything is snoozed but one
   // row has raised its hand is not snoozed here either, for free.
   const localEffectiveFilingBuckets = useMemo(
-    () => effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered, Date.now(), isEffectiveLead),
-    [allSessionsUnfiltered, effectiveFilingBucketsProp, isEffectiveLead],
+    () => effectiveFilingBucketsProp ?? effectiveSessionFilingBuckets(allSessionsUnfiltered, foreignFilingNowMs, isEffectiveLead),
+    [allSessionsUnfiltered, effectiveFilingBucketsProp, foreignFilingNowMs, isEffectiveLead],
   );
   const unfilteredQuietBuckets = useMemo(() => {
     const snoozed = new Set<string>();
@@ -2292,10 +2291,9 @@ export const SessionListPane = React.memo(function SessionListPane({
    * focus shelf, or place — also while a search or chip hides the Lead itself.
    */
   const unfilteredActiveLeadIdSet = useMemo<ReadonlySet<string>>(() => {
-    void optimisticLeadVersion;
     const ids = new Set<string>();
     const add = (session: TerminalSessionSummary) => {
-      if (!session.archivedAt && !isHiddenFromWork(session) && resolveEffectiveLead(session.id, session.lead)) ids.add(session.id);
+      if (!session.archivedAt && !isHiddenFromWork(session) && isEffectiveLead(session)) ids.add(session.id);
     };
     for (const session of allSessionsUnfiltered) {
       if (!unfilteredQuietIdSet.has(session.id)) add(session);
@@ -2308,7 +2306,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       }
     }
     return ids.size > 0 ? ids : EMPTY_STRING_SET;
-  }, [allSessionsUnfiltered, filingBucketsForForeignSessions, foreignRows, optimisticLeadVersion, unfilteredQuietIdSet]);
+  }, [allSessionsUnfiltered, filingBucketsForForeignSessions, foreignRows, isEffectiveLead, unfilteredQuietIdSet]);
 
   // Same-lane `spawnKind: "subagent"` chats (and Lead cross-lane / cross-machine
   // managed children) nest under the parent in by-lane list mode only. When a

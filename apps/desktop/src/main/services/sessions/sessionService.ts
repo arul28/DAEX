@@ -1320,13 +1320,24 @@ export function createSessionService({
     const placeholders = uniqueIds.map(() => "?").join(", ");
     const rows = db.all<{ parentId: string; settledCount: number }>(
       `
-        with recursive descendants(root_id, session_id, lane_id, is_chat, is_lead, parent_quiet, is_settled_quiet, path, depth) as (
+        with recursive descendants(root_id, session_id, lane_id, is_chat, is_lead, root_quiet, parent_quiet, is_settled_quiet, path, depth) as (
           select
             s.id,
             s.id,
             s.lane_id,
             1,
             case when trim(coalesce(s.lead_json, '')) != '' then 1 else 0 end,
+            case
+              when (
+                s.settled_at is not null
+                and coalesce(s.settle_override, '') != 'active'
+                and s.attention_requested_at is null
+                and coalesce(s.attention_source, '') != 'provider_structured'
+                and coalesce(s.pinned, 0) = 0
+              ) or (s.snoozed_until is not null and s.snoozed_until > ?)
+              then 1
+              else 0
+            end,
             case
               when (
                 s.settled_at is not null
@@ -1358,6 +1369,7 @@ export function createSessionService({
               else 0
             end,
             case when trim(coalesce(c.lead_json, '')) != '' then 1 else 0 end,
+            d.root_quiet,
             case
               when (
                 c.settled_at is not null
@@ -1394,7 +1406,7 @@ export function createSessionService({
             and instr(d.path, ',' || c.id || ',') = 0
             and d.depth < 8
             and not (
-              d.parent_quiet = 1
+              (d.parent_quiet = 1 or d.root_quiet = 1)
               and (
                 c.settled_at is null
                 or coalesce(c.settle_override, '') = 'active'
@@ -1408,7 +1420,7 @@ export function createSessionService({
         where depth > 0 and is_settled_quiet = 1
         group by root_id
       `,
-      [nowIsoStr, ...uniqueIds, nowIsoStr],
+      [nowIsoStr, nowIsoStr, ...uniqueIds, nowIsoStr],
     );
     for (const row of rows) {
       if (row.settledCount > 0) counts.set(row.parentId, row.settledCount);
@@ -2918,7 +2930,7 @@ export function createSessionService({
           typeof args.pinned === "boolean"
           && currentSession
           && currentSession.pinned !== args.pinned
-          && Boolean(currentSession.lead)
+          && Boolean(currentSession.settledAt)
         ) {
           emitAncestorSubagentCountChanges(sessionId, currentSession.laneId);
         }

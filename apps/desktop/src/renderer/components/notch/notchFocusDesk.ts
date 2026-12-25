@@ -15,7 +15,7 @@ import {
   sessionFilingBucket,
   type SessionFilingBucket,
 } from "../../lib/terminalAttention";
-import { resolveEffectiveLead } from "../leads/leadApi";
+import { isEffectiveLeadSession } from "../leads/leadApi";
 import {
   appendFocusQueueSlices,
   collectNestedOwnedByRoots,
@@ -102,7 +102,7 @@ export function focusDesk(args: {
   activeLeadIds?: ReadonlySet<string>;
 }): { desk: ReadonlySet<string>; atRest: ReadonlySet<string> } {
   const { sessions, seenAtBySessionId, nowMs, parentSessions, crossRosterNestedToRoot } = args;
-  const isLead = (session: TerminalSessionSummary): boolean => Boolean(resolveEffectiveLead(session.id, session.lead));
+  const isLead = isEffectiveLeadSession;
   const filingBuckets = args.filingBuckets ?? effectiveSessionFilingBuckets(sessions, nowMs, isLead);
   const nesting = args.nesting ?? buildWorkNesting(sessions, {
     nowMs,

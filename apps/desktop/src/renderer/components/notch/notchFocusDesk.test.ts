@@ -1285,10 +1285,35 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       runtimeState: "idle",
       nextWakeAt: "2026-12-25T11:50:00.000Z",
     });
-    const roster = [settledOuter, activeNestedLead, nestedLeadCliOverdue, pinnedSettledLead, pinnedLeadCliOverdue];
+    const pinnedNonLeadSubagent = makeSession({
+      id: "pinned-non-lead-subagent",
+      laneId: "lane-a",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "outer-settled",
+      runtimeState: "idle",
+      pinned: true,
+    });
+    const pinnedNonLeadCliOverdue = makeSession({
+      id: "cli-pinned-non-lead-overdue",
+      laneId: "lane-a",
+      toolType: "claude",
+      chatSessionId: "pinned-non-lead-subagent",
+      runtimeState: "idle",
+      nextWakeAt: "2026-12-25T11:50:00.000Z",
+    });
+    const roster = [
+      settledOuter,
+      activeNestedLead,
+      nestedLeadCliOverdue,
+      pinnedSettledLead,
+      pinnedLeadCliOverdue,
+      pinnedNonLeadSubagent,
+      pinnedNonLeadCliOverdue,
+    ];
     const buckets = effectiveSessionFilingBuckets(roster, NOW_MS);
     expect(buckets.get("cli-nested-lead-overdue")).not.toBe("settled");
     expect(buckets.get("cli-pinned-lead-overdue")).not.toBe("settled");
+    expect(buckets.get("cli-pinned-non-lead-overdue")).not.toBe("settled");
     // Optimistically demoting the nested Lead falls back to inheriting settled from `outer-settled`.
     expect(effectiveSessionFilingBuckets(roster, NOW_MS, () => false).get("cli-nested-lead-overdue")).toBe("settled");
 
@@ -1301,5 +1326,6 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     });
     expect(area.desk.has("cli-nested-lead-overdue")).toBe(true);
     expect(area.desk.has("cli-pinned-lead-overdue")).toBe(true);
+    expect(area.desk.has("cli-pinned-non-lead-overdue")).toBe(true);
   });
 });

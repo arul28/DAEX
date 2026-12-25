@@ -382,8 +382,8 @@ export function effectiveSessionFilingBuckets(
     if (phases.get(session.id) === "needs_you") continue;
     // Walk up same-lane ended subagent chat parents so a shell attached to an
     // ended nested subagent inherits its snoozed/settled root chat's quietness
-    // too. Stop if an intermediate subagent is itself live/asking/failed/stale
-    // so a running subagent's shell never inherits a quiet grandparent.
+    // too. Stop at Leads, pinned parents, or live/asking/failed/stale
+    // intermediates so an active parent's shell never inherits a quiet ancestor.
     let parent = byId.get(parentId);
     const seen = new Set<string>([session.id]);
     let inheritedBucket: "settled" | "snoozed" | null = null;
