@@ -326,8 +326,11 @@ export function forgetCloudLaneComputer(instanceId: string, machineKey: string |
   for (const key of [gone?.machineKey, machineKey]) if (key?.trim()) forgotten.add(key.trim());
   const computers = state.computers.filter((computer) => computer.instanceId !== instanceId);
   const cloudComputers = state.cloudComputers.filter((computer) => computer.instanceId !== instanceId);
-  const runners = state.runners.filter((runner) => runner.instanceId !== instanceId);
-  if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length && runners.length === state.runners.length) return;
+  // A chat that borrowed lives there no longer: a delete question counts only the computers that stay.
+  const runners = state.runners.filter((runner) => runner.instanceId !== instanceId)
+    .map((runner) => (runner.chatInstanceIds?.includes(instanceId) ? { ...runner, chatInstanceIds: runner.chatInstanceIds.filter((id) => id !== instanceId) } : runner));
+  if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length
+    && runners.length === state.runners.length && runners.every((runner, index) => runner === state.runners[index])) return;
   noteCloudLaneComputers(computers, cloudComputers, runners);
 }
 

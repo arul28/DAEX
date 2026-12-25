@@ -16,7 +16,7 @@ import {
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { rootAppStoreApi } from "../../state/appStore";
 import { isSavedChatsPin, savedChatIdsForLanes, savedChatLocationForSession, savedChatSession, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
-import { savedTerminalSession } from "../../state/cloudSavedTerminals";
+import { savedTerminalAddress, savedTerminalSession } from "../../state/cloudSavedTerminals";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 import { personalCallResult } from "../personalChats/personalAgentChatApi";
 
@@ -50,11 +50,15 @@ function cloudInstanceIdOf(machine: ReturnType<typeof otherMachines>[number]): s
   return adeCloudInstanceIdForMachine({ machineKey: machine.accountMachineKey ?? machine.machineId, targetId: machine.targetId, hostname });
 }
 
-/** Each chat once: a listed row first, then one read for a question, then what the caller knows. */
+/** The id a computer is borrowed under: the row of a saved CLI session has an id of its own in the lists. */
+const borrowerIdOf = (id: string): string => savedTerminalAddress(id)?.sessionId ?? id;
+
+/** Each chat once, under the id it borrows with: a listed row first, then one read for a question, then what the caller knows. */
 function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): SessionLike[] {
   const byId = new Map<string, SessionLike>();
   for (const session of [...listedSessions(), ...readRows.values(), ...(extraSessions ?? [])]) {
-    if (session.id && !byId.has(session.id)) byId.set(session.id, session);
+    const id = borrowerIdOf(session.id);
+    if (id && !byId.has(id)) byId.set(id, id === session.id ? session : { ...session, id });
   }
   return [...byId.values()];
 }
@@ -236,7 +240,7 @@ function expandWithDescendants(
   const ids = new Set<string>();
   for (const raw of rootIds) {
     const id = raw?.trim();
-    if (id) ids.add(id);
+    if (id) ids.add(borrowerIdOf(id));
   }
   if (ids.size === 0) return ids;
   let grew = true;

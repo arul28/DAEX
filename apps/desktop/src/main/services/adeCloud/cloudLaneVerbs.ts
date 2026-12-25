@@ -2,7 +2,7 @@ import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects
 import { randomUUID } from "node:crypto";
 import { CLOUD_MAC_PHASE_LABEL, cloudMacPhaseOf, type CloudMacPhase } from "../../../shared/cloudMac";
 import { CLOUD_MADE_BY_CHAT_METADATA, type CloudMachinesResult } from "../../../shared/adeCloud";
-import type { CloudApiClient } from "../../../shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import { CLOUD_LANE_BRANCH_METADATA, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { cloudRunnerDeleteSentence, withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import type { AdeCardPayload } from "../../../shared/adeCard";
@@ -843,38 +843,48 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const chat = await findChat(chatId, text(args, "machineKey"));
       // Its computer is gone: the chat ends with this copy, unless a size change took it to another computer, where the
       // account server then deletes it. A copy with no computer (of a chat on the person's own machine) is only a copy.
-      const ended = chat.computer?.state === "deleted" && await isComputerGone(chat);
-      const onComputer = chat.computer != null && !ended;
+      const gone = chat.computer?.state === "deleted" && await isComputerGone(chat);
       const approval = readApproval(args);
-      const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
-      await deps.approve(approval, {
-        action: "delete",
-        title: `Delete ${what}`,
-        body: async () => withBorrowedLead(
-          onComputer || ended
-            ? await borrowedLead("chat", {
-              ids: [chat.chatId],
-              ...(onComputer ? {
-                chats: async () => (await readChats()).chats,
-                sessionsOf: [{ machineKey: chat.machineKey }],
-                subagents: true,
-                computerIds: [chat.instanceId],
-                computerKey: chat.machineKey,
-              } : { computerIds: [] }),
-            })
-            : null,
-          onComputer
-            ? "Its subagents are deleted too. The chat can come back from Recently deleted on its computer for 30 days."
-            : `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this chat for good. Work the chat pushed stays on GitHub.`,
-        ),
-        confirm: "Delete chat",
-        personPlace: PERSON_PLACE,
-      });
-      return await shownInChat(approval, { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` }, async () => {
-        if (onComputer) await requireApi().editSavedSessions(chat.machineKey, [chat.chatId], { deleted: true });
-        else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ended });
-        return { deleted: true, chatId: chat.chatId };
-      });
+      const remove = async (ended: boolean): Promise<{ deleted: true; chatId: string }> => {
+        const onComputer = chat.computer != null && !ended;
+        const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
+        await deps.approve(approval, {
+          action: "delete",
+          title: `Delete ${what}`,
+          body: async () => withBorrowedLead(
+            onComputer || ended
+              ? await borrowedLead("chat", {
+                ids: [chat.chatId],
+                ...(onComputer ? {
+                  chats: async () => (await readChats()).chats,
+                  sessionsOf: [{ machineKey: chat.machineKey }],
+                  subagents: true,
+                  computerIds: [chat.instanceId],
+                  computerKey: chat.machineKey,
+                } : { computerIds: [] }),
+              })
+              : null,
+            onComputer
+              ? "Its subagents are deleted too. The chat can come back from Recently deleted on its computer for 30 days."
+              : `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this chat for good. Work the chat pushed stays on GitHub.`,
+          ),
+          confirm: "Delete chat",
+          personPlace: PERSON_PLACE,
+        });
+        return await shownInChat(approval, { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` }, async () => {
+          if (onComputer) await requireApi().editSavedSessions(chat.machineKey, [chat.chatId], { deleted: true });
+          else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ended });
+          return { deleted: true as const, chatId: chat.chatId };
+        });
+      };
+      try {
+        return await remove(gone);
+      } catch (error) {
+        // It worked on after the size change, on the computer that is gone now, so it never went along: only this copy is
+        // left. That delete is for good, so it is a question of its own.
+        if (gone || !(error instanceof CloudApiError) || error.code !== "computer_gone") throw error;
+        return await remove(true);
+      }
     },
 
     /** The account's saved CLI and shell copies (`ade cloud sessions`). */
