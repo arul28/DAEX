@@ -801,7 +801,8 @@ program gives it, so on Windows a bash line must read as written and in that for
 (`lineForGitBash`). `bash` can also be the one of WSL, so the script of a `bash -lc` call
 has no quotes and no `\` there, except from Codex. `node-pty`, which Qwen uses, adds no
 quotes around a line that starts and ends with a `"`, so such a line is refused when it has
-an operator, for example `"$DAEX_CLI_PATH" linear issue X | rg "foo"`.
+an operator or a `$` after its first word, also around a PowerShell call. An example is
+`"$DAEX_CLI_PATH" linear issue X | rg "foo"`.
 
 
 ## Model selection flow

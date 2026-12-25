@@ -146,14 +146,16 @@ export class ShellFolders {
 
   /**
    * Whether `cmd.exe` takes a program from this folder for this name: it looks
-   * here before `PATH`. It can take a quoted line for one name (`git status.cmd`).
+   * here before `PATH`. It can take a quoted line for one name (`git status.cmd`),
+   * and `$DAEX_CLI_BIN_DIR/daex` for a folder with that name.
    */
   hasProgram(folder: string, name: string): boolean {
     const key = `${folder}\0${name}`;
     let found = this.programs.get(key);
     if (found === undefined) {
       const endings = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC").toLowerCase().split(";");
-      found = !/[\\/]/.test(name) && this.hasName(folder, name, (rest) => (rest ? rest.startsWith(" ") || endings.includes(rest) : name.includes(".")));
+      const [top = ""] = name.split(/[\\/]/);
+      found = this.hasName(folder, top, (rest) => top !== name || (rest ? rest.startsWith(" ") || endings.includes(rest) : name.includes(".")));
       this.programs.set(key, found);
     }
     return found;

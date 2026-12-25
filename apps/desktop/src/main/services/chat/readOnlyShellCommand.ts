@@ -938,16 +938,24 @@ function listingPipedIntoFileSearch(segments: Segment[]): boolean {
 }
 
 /**
+ * `node-pty` (Qwen) adds no quotes around a line that starts and ends with a `"`.
+ * What is in quotes and what is not then change places for `bash.exe`, so
+ * nothing in the line may start another command or show a variable. Only the
+ * `$` of `"$DAEX_CLI_PATH"` at the start stays a letter.
+ */
+function quotesCanSwap(command: string): boolean {
+  const line = command.trim();
+  return line.startsWith('"') && line.endsWith('"') && /[;&|<>$\r\n]/.test(line.slice(2));
+}
+
+/**
  * Whether a line that `cmd.exe` may run only reads there too. PowerShell's rules
  * know Windows' programs. An operator must be one to every shell: `cmd.exe` runs
  * what follows the `|` in `'a|b'`, and takes the one in `^|` for a letter. And it
  * starts a program of the project for `'git'`, because the `'` is in the name.
- *
- * `node-pty` (Qwen) adds no quotes around a line that starts and ends with a
- * `"`, so what is in quotes and what is not can change places.
  */
 function cmdLineIsReadOnly(command: string, options: ReadOnlyShellOptions): boolean {
-  if (/\^["&|<>]/.test(command) || /^\s*".*[;&|<>\r\n].*"\s*$/s.test(command)) return false;
+  if (/\^["&|<>]/.test(command) || quotesCanSwap(command)) return false;
   const words = [splitCommand(command, "bash"), splitCommand(command, "powershell")].flatMap((segments) => segments?.flat() ?? []);
   if (words.some(({ text }) => /["&|<>]/.test(text))) return false;
   const readings = argumentsFromCmd(command);
@@ -1030,7 +1038,7 @@ export function shellInvocationIsReadOnly(
     if (other.words.some((word, index) => word.text !== run.words[index]!.text)) return false;
     // `cmd.exe` runs what follows an operator of a script in `'…'`, and a `bash.cmd` of the project.
     const calls = argumentsFromCmd(command)[0]!;
-    if (!options.joinedArguments && (/\^["&|<>]/.test(command) || calls.length !== 1 || calls[0]![0]!.text.includes("'") || !staysReadOnlyOnDisk([calls], "cmd", options))) return false;
+    if (!options.joinedArguments && (/\^["&|<>]/.test(command) || quotesCanSwap(command) || calls.length !== 1 || calls[0]![0]!.text.includes("'") || !staysReadOnlyOnDisk([calls], "cmd", options))) return false;
   }
   if (run.words.some((word) => word.unsafe || word.globStart !== undefined)) return false;
   const flags = run.words.slice(0, -1).map((word) => word.text);
