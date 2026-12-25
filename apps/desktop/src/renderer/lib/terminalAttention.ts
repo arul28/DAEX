@@ -144,7 +144,10 @@ export type SessionCanonicalUiInput = {
  * that knows which summary fields feed the state machine, so call sites can't
  * drift as fields are added.
  */
-export function canonicalInputFromSummary(session: TerminalSessionSummary): SessionCanonicalUiInput {
+export function canonicalInputFromSummary(
+  session: TerminalSessionSummary,
+  nowMs?: number,
+): SessionCanonicalUiInput {
   return {
     status: session.status,
     lastOutputPreview: session.lastOutputPreview,
@@ -170,6 +173,7 @@ export function canonicalInputFromSummary(session: TerminalSessionSummary): Sess
     signInNeeded: session.signInNeeded ?? null,
     awaitingFirstPrompt: session.awaitingFirstPrompt === true,
     ...(session.lastTurnInterrupted ? { lastTurnInterrupted: true } : {}),
+    ...(nowMs !== undefined ? { nowMs } : {}),
   };
 }
 
@@ -301,13 +305,13 @@ export function sessionStatusDisplay(
  */
 export function sessionStalledPresentation(
   session: SessionCanonicalUiInput,
-  nowMs: number = Date.now(),
+  nowMs: number = session.nowMs ?? Date.now(),
 ): SessionStatusPresentation | null {
   // The cheap timestamp check first: most rows have no live turn at all, and
   // this runs for every sidebar row on every render.
   if (session.toolType === "shell") return null;
   if (sessionTurnStallMs(session, nowMs) === null) return null;
-  const state = sessionCanonicalUiState(session);
+  const state = sessionCanonicalUiState({ ...session, nowMs });
   if (state.phase !== "running" || (state.liveness && state.liveness !== "turn")) return null;
   const silentSinceMs = turnSilenceAnchorMs(session);
   return {
@@ -345,7 +349,7 @@ export function sessionFilingBucket(
   session: TerminalSessionSummary,
   nowMs: number = Date.now(),
 ): SessionFilingBucket {
-  const input = canonicalInputFromSummary(session);
+  const input = canonicalInputFromSummary(session, nowMs);
   const phase = sessionCanonicalUiState(input).phase;
   return isSessionFiledAsSnoozed(session, phase, nowMs)
     ? "snoozed"
@@ -377,7 +381,7 @@ export function effectiveSessionFilingBuckets(
   const phases = new Map<string, CanonicalSessionPhase>();
 
   for (const session of sessions) {
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     phases.set(session.id, phase);
     buckets.set(
       session.id,
@@ -539,7 +543,7 @@ export function summarizeTerminalAttention(sessions: TerminalSessionSummary[]): 
   let needsAttentionCount = 0;
 
   for (const session of sessions) {
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     const isLoud = phase === "needs_you";
     const isWorking = phase === "starting" || phase === "running" || phase === "stale";
     if (!isLoud && !isWorking) continue;

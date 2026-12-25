@@ -251,8 +251,8 @@ export function focusDesk(args: {
 }
 
 /** What a chat on the desk asks for; null for one that says nothing new (stopped by the person, never started, a silent run). */
-function deskKind(session: TerminalSessionSummary): Exclude<NotchEventKind, "settled"> | null {
-  switch (sessionCanonicalUiState(canonicalInputFromSummary(session)).phase) {
+function deskKind(session: TerminalSessionSummary, nowMs?: number): Exclude<NotchEventKind, "settled"> | null {
+  switch (sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase) {
     case "needs_you": return "needs_you";
     case "failed": return "failed";
     case "ready":
@@ -293,6 +293,7 @@ export function createDeskMemory(sinceMs: number) {
       sessions: readonly TerminalSessionSummary[],
       area: { desk: ReadonlySet<string>; atRest: ReadonlySet<string> },
       baseline: boolean,
+      nowMs?: number,
     ): { entered: DeskEntry[]; left: string[] } {
       const before = followed.get(machineKey);
       const gap = !before;
@@ -307,7 +308,7 @@ export function createDeskMemory(sinceMs: number) {
           continue;
         }
         if (!baseline && !area.desk.has(session.id)) continue;
-        const kind = deskKind(session);
+        const kind = deskKind(session, nowMs);
         const stamp = kind === "needs_you" ? session.pendingInputItemId ?? session.attentionRequestedAt : kind === "failed" ? session.lastTurnFailedAt : null;
         const mark = `${kind ?? "quiet"}:${stamp ?? ""}`;
         if (markBySessionId.get(session.id) === mark) continue;
