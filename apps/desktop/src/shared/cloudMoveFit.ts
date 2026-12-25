@@ -17,9 +17,9 @@ const USAGE_FRESH_MS = 24 * 60 * 60_000;
 const OWN_DATA_LABEL = / data \(chats and lanes\)$/;
 const LEFT_LABELS: ReadonlySet<string> = new Set(Object.values(CLOUD_DISK_USAGE_NOT_MOVED));
 
-/** GB of files a move copies, by the computer's last report: not Docker's, the agent programs or Playwright's browsers, and of DAEX's own data 1 GB at most. Null before a first report, and with one from long before `lastRanMs`, when the computer last ran: the server doesn't go by that one either. */
-export function cloudMovedFilesGb(usage: Pick<CloudDiskUsage, "totalGb" | "items" | "measuredAt"> | null | undefined, lastRanMs: number): number | null {
-  if (!usage || lastRanMs - usage.measuredAt > USAGE_FRESH_MS) return null;
+/** GB of files a move copies, by the computer's last report: not Docker's, the agent programs or Playwright's browsers, and of DAEX's own data 1 GB at most. Null before a first report, and with one from long before `lastRanMs`, when the computer last ran: the server doesn't go by that one either. Without `lastRanMs`, its age isn't looked at. */
+export function cloudMovedFilesGb(usage: Pick<CloudDiskUsage, "totalGb" | "items" | "measuredAt"> | null | undefined, lastRanMs?: number): number | null {
+  if (!usage || (lastRanMs != null && lastRanMs - usage.measuredAt > USAGE_FRESH_MS)) return null;
   const left = usage.items.reduce((total, item) => {
     if (item.kind === "docker" || LEFT_LABELS.has(item.label)) return total + item.gb;
     return OWN_DATA_LABEL.test(item.label) ? total + Math.max(0, item.gb - MOVED_HISTORY_GB) : total;

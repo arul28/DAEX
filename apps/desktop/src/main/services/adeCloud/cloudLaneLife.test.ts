@@ -576,6 +576,25 @@ describe("cloud lane life: the work check", () => {
       expect(client.cancelMove).toHaveBeenCalledTimes(1);
     });
 
+    // The same for a move this app runs itself, where the server can't: the old computer worked on after it stopped.
+    it("saves again on the Retry of a move run from here", async () => {
+      let saves = 0;
+      exec.mockImplementation(async (_id: string, command: string) => {
+        if (command.includes("prepare-stop")) saves += 1;
+        else throw new Error("The old computer stopped answering.");
+        return IDLE_STATE;
+      });
+      const { lane, client, job, until } = app();
+      client.startMove.mockRejectedValue(new CloudProviderError("Not here yet.", "server_move_unavailable", 409));
+      await lane.changeTier(change as unknown as Parameters<typeof lane.changeTier>[0]);
+      for (const tries of [1, 2]) {
+        await until(() => job().phase === "failed" && client.startMove.mock.calls.length === tries);
+        expect(job().stages.find((stage) => stage.id === "save")?.status).toBe("done");
+        expect(saves).toBe(tries);
+        if (tries === 1) await lane.retryJob({ jobId: job().jobId });
+      }
+    });
+
     it("goes on from the new computer when the move ended well while the app was closed", async () => {
       const before = app();
       await before.lane.changeTier(change as unknown as Parameters<typeof before.lane.changeTier>[0]);

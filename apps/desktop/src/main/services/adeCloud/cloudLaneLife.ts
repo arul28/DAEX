@@ -1064,10 +1064,11 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       }
     }
     // A failed move took its new computer away and left the old one as it
-    // was: it runs again from the start of the move. After one the server
-    // undid, the old computer worked on since, so its chats are saved again.
+    // was: it runs again from the start of the move. The old computer worked
+    // on since, so its chats are saved again, except for a move that may
+    // still run on ADE's server: that one is followed (`onStartAgain`).
     if (record.job.kind === "move" && !finished(stageOf(record, "copy"))) {
-      resetStages(record, [...(record.serverMoveId && !record.serverMove ? ["save" as const] : []), "computer", "copy"]);
+      resetStages(record, [...(record.serverMove ? [] : ["save" as const]), "computer", "copy"]);
     }
     // A failed compute resize runs its save fresh so any work started since isn't cut unsaved.
     if (record.job.kind === "resize" && !finished(stageOf(record, "resize"))) resetStages(record, ["save"]);
