@@ -37,7 +37,8 @@ import {
  * `template_version_beta`; `template_version` is the older single setting and
  * the fallback). A computer updates only when nothing runs on it: when a
  * resting computer wakes for real use (`reason: "wake"`), or when its own
- * brain says it is idle (`reason: "idle"`). A resting computer is never woken
+ * brain says it is idle (`reason: "idle"`). One that only a chat's timer keeps
+ * awake for hours counts as idle (`updateKeptAwakeByTimer`, `cron.ts`). A resting computer is never woken
  * solely to update (every wake is use). Older rows may still name `asleep`.
  * The brain reports in after it boots (`POST .../booted`); an update with no
  * report is rolled back once.

@@ -204,6 +204,36 @@ describe("a wake update whose computer went to rest", () => {
     expect((await withBotLinks(env, [await computer()]))[0]).toMatchObject({ ...settled, status: "sleeping", update_started_at: null, signed_out_at: NOW + askedAt.at(-1)! * MINUTE + 1 });
   });
 
+  // A real computer on 2026-12-24: 61 hours awake on an old version, for a five-minute timer that could do nothing.
+  it.each([
+    ["only a timer keeps awake takes its update", { reasons: ["schedule"] }, 7, ["ade@70"]],
+    ["runs a command keeps its version", { reasons: ["schedule", "terminal"] }, 7, []],
+    ["has a question open to its person keeps its version", { reasons: ["schedule"], waitingOnPerson: true }, 7, []],
+    ["had an agent at work in the last hours isn't asked", null, 5, []],
+  ])("a computer that never rests and %s", async (_label, says, hoursSinceReport, expected) => {
+    const HOUR = 60 * MINUTE;
+    await setStatus("running", NOW - 30 * HOUR, "seen_by_tick");
+    await run("insert into machines (user_id, machine_key, name, last_seen_at) select user_id, 'machine-1', 'Lane', ? from cloud_computers", NOW);
+    await run("update cloud_computers set machine_key = 'machine-1'");
+    await run("insert into cloud_computer_activity (instance_id, busy, running_agents, reported_at) values (?, 1, 0, ?)", ID, NOW - hoursSinceReport * HOUR);
+    let asked = 0;
+    await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
+      now: NOW,
+      provider: {
+        ...provider,
+        listInstances: async () => [{ id: ID, status: "running", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } }],
+        getInstance: async () => ({ id: ID, status: "running" }),
+        billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
+        exec: async () => {
+          asked += 1;
+          return { exitCode: 0, stdout: JSON.stringify({ v: 1, busy: true, ...says }), stderr: "" };
+        },
+      } as unknown as CloudProvider,
+    });
+    expect([asked, updates]).toEqual([says ? 1 : 0, expected]);
+    expect(await computer()).toMatchObject({ template_version: expected[0] ?? "ade@60" });
+  });
+
   it("the sign-in it is handed goes through on an old DAEX that a dead brain's lock blocks, and a lock in use stays", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-sign-in-"));
     try {
