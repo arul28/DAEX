@@ -407,10 +407,12 @@ const realListen = http.Server.prototype.listen;
 beforeAll(() => {
   http.Server.prototype.listen = function (this: http.Server, ...listenArgs: unknown[]) {
     if (listenArgs[0] === LINEAR_CALLBACK_PORT) {
-      const open = openCallbackPort;
-      openCallbackPort = null;
-      if (open) listenArgs.splice(0, 2, open);
-      else listenArgs[0] = boundCallbackPort;
+      listenArgs[0] = boundCallbackPort;
+      // A bind of another address does not take it over, so it collides and fails.
+      if (openCallbackPort && listenArgs[1] === "127.0.0.1") {
+        listenArgs.splice(0, 2, openCallbackPort);
+        openCallbackPort = null;
+      }
     }
     return Reflect.apply(realListen, this, listenArgs) as http.Server;
   } as typeof realListen;
@@ -431,7 +433,10 @@ async function openPort(port: number): Promise<boolean> {
 async function closeOpenPort(): Promise<void> {
   const open = openCallbackPort;
   openCallbackPort = null;
-  if (open) await new Promise<void>((resolve) => open.close(() => resolve()));
+  if (!open) return;
+  const closed = new Promise<void>((resolve) => open.close(() => resolve()));
+  open.closeAllConnections();
+  await closed;
 }
 beforeEach(async () => {
   for (let attempt = 0; attempt < 50; attempt += 1) {
@@ -478,8 +483,8 @@ async function waitForSessionStatus(
 afterEach(async () => {
   await Promise.all(activeServices.map((service) => service.dispose()));
   activeServices.length = 0;
-  await closeOpenPort();
-  await waitForCallbackPortFree();
+  // Still open here: no service of this test had the port at the end.
+  if (!openCallbackPort) await waitForCallbackPortFree();
   await closeOpenPort();
 });
 
