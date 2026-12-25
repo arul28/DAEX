@@ -1093,6 +1093,8 @@ describe("a move of a computer a Scout lives on", () => {
       shell.copy = "2";
       unsaid();
     }
+    const { source_machine_key: oldKey, target_machine_key: newKey } = job();
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: oldKey, session_id: "chat-1", pinned: 1, updated_at: NOW });
     clock += 16 * MINUTE;
     await drive("undo");
     harness.exec("update cloud_jobs set attempts = 29");
@@ -1101,9 +1103,10 @@ describe("a move of a computer a Scout lives on", () => {
 
     expect([job().step, (await record()).state]).toEqual(["end", "failed"]);
     expect([harness.net.instances.has(INSTANCE), harness.net.instances.has(TARGET)]).toEqual([true, true]);
-    // Its computer, its messages and what its chats borrowed all follow the Scout.
+    // Its computer, its messages, what its chats borrowed and what a client changed meanwhile all follow the Scout.
     expect([live(), queuedFor(), linked().map((row) => row.instance_id)]).toEqual([[keeper], [{ instance_id: keeper, state: "queued" }], [keeper]]);
     expect(harness.rows("select target_instance_id from cloud_computer_moves")).toHaveLength(over ? 1 : 0);
+    expect(harness.rows("select machine_key from cloud_session_edits")).toEqual([{ machine_key: over ? newKey : oldKey }]);
     // The copy, or the undo, held its DAEX down; it stays, so that runs again.
     expect(ran.filter(({ id }) => id === TARGET).map(({ command }) => /(touch|rm -f) "\$ADE_HOME\/brain\.paused"/.exec(command)?.[1]).filter(Boolean).at(-1)).toBe("rm -f");
   });

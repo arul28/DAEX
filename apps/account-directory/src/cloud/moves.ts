@@ -1010,12 +1010,15 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
 const dropBotLinkStatement = (env: CloudEnv, instanceId: string): D1PreparedStatement =>
   env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(instanceId);
 
+/** What clients changed during the move, where the old computer stays: its chats are the new computer's now. */
+async function handOverEdits(env: CloudEnv, job: JobRow): Promise<void> {
+  if (!job.source_machine_key || !job.target_machine_key || job.source_machine_key === job.target_machine_key) return;
+  await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key, fromStays: true }));
+}
+
 /** The old computer is kept (its delete failed, or wasn't safe): its ADE starts again, and the move is done without it gone. */
 async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams, why = "The old computer couldn't be deleted, so it's still there. Delete it from its card."): Promise<StepResult> {
-  // What clients changed during the move: the lane's chats are the new computer's now.
-  if (job.source_machine_key && job.target_machine_key && job.source_machine_key !== job.target_machine_key) {
-    await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key, fromStays: true }));
-  }
+  await handOverEdits(env, job);
   // First, so the old computer's ADE, starting again, finds none of the lane's messages left to send.
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, job.source_instance_id!, `${MOVE_UNPAUSE_COMMAND}\n${releaseSourceCommand()}`, SHORT_EXEC_MS);
@@ -1296,6 +1299,7 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
     dropBotLinkStatement(env, scoutsOver ? source.instance_id : target.instance_id),
   ]);
   if (scoutsOver) {
+    await handOverEdits(env, job);
     await handOverHeldMessages(env, job, ctx);
     const kept = `DAEX couldn't undo all of it, so both computers are still there, and its ${BRAND.BOT_NOUN} is on the new one.`;
     const said = (job.error ?? "").replace(asWasSentence(job), kept);
