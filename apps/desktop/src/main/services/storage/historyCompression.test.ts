@@ -347,11 +347,11 @@ describe("historyCompression", () => {
     }) as typeof fs.createReadStream);
 
     try {
-      const activeRead = readHistoryFileRange(activePath, 0, 64);
+      const activeRead = readHistoryFileRange(activePath, 0, 64, { supersessionScope: "viewer" });
       await activeStarted;
-      const supersededRead = readHistoryFileRange(supersededPath, 0, 64);
+      const supersededRead = readHistoryFileRange(supersededPath, 0, 64, { supersessionScope: "viewer" });
       const supersededOutcome = supersededRead.catch((error) => error);
-      const currentRead = readHistoryFileRange(currentPath, 0, 64);
+      const currentRead = readHistoryFileRange(currentPath, 0, 64, { supersessionScope: "viewer" });
       await expect(supersededOutcome).resolves.toMatchObject({
         message: "compressed_history_read_superseded",
       });
@@ -359,6 +359,67 @@ describe("historyCompression", () => {
       await expect(activeRead).resolves.toHaveLength(64);
       await expect(currentRead).resolves.toHaveLength(64);
       expect(openedPaths).toEqual([activePath, currentPath]);
+    } finally {
+      blockedStream.destroy();
+      readStreamSpy.mockRestore();
+    }
+  });
+
+  it("queues parallel unscoped transcript reads without cancelling sibling chats", async () => {
+    const firstPath = path.join(root, "parallel-a.jsonl.gz");
+    const secondPath = path.join(root, "parallel-b.jsonl.gz");
+    const thirdPath = path.join(root, "parallel-c.jsonl.gz");
+    const logicalA = Buffer.alloc(5 * 1024 * 1024, 0x61);
+    const logicalB = Buffer.alloc(5 * 1024 * 1024, 0x62);
+    const logicalC = Buffer.alloc(5 * 1024 * 1024, 0x63);
+    const compressedA = gzipSync(logicalA);
+    fs.writeFileSync(firstPath, compressedA);
+    fs.writeFileSync(secondPath, gzipSync(logicalB));
+    fs.writeFileSync(thirdPath, gzipSync(logicalC));
+
+    const originalCreateReadStream = fs.createReadStream.bind(fs);
+    const blockedStream = new PassThrough();
+    let markFirstStarted = () => {};
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    let activeGzStreams = 0;
+    let maxActiveGzStreams = 0;
+    const readStreamSpy = vi.spyOn(fs, "createReadStream").mockImplementation(((...args: Parameters<typeof fs.createReadStream>) => {
+      const filePath = String(args[0]);
+      if (filePath.endsWith(".gz")) {
+        activeGzStreams += 1;
+        maxActiveGzStreams = Math.max(maxActiveGzStreams, activeGzStreams);
+      }
+      const stream = filePath === firstPath
+        ? blockedStream as unknown as fs.ReadStream
+        : originalCreateReadStream(...args);
+      if (filePath === firstPath) markFirstStarted();
+      if (filePath.endsWith(".gz")) {
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          activeGzStreams -= 1;
+        };
+        stream.once("end", release);
+        stream.once("close", release);
+        stream.once("error", release);
+      }
+      return stream;
+    }) as typeof fs.createReadStream);
+
+    try {
+      const firstRead = readHistoryFileRange(firstPath, 0, 16);
+      await firstStarted;
+      const secondRead = readHistoryFileRange(secondPath, 0, 16);
+      const thirdRead = readHistoryFileRange(thirdPath, 0, 16);
+      blockedStream.end(compressedA);
+      const [bufA, bufB, bufC] = await Promise.all([firstRead, secondRead, thirdRead]);
+      expect(bufA.toString("utf8")).toBe("a".repeat(16));
+      expect(bufB.toString("utf8")).toBe("b".repeat(16));
+      expect(bufC.toString("utf8")).toBe("c".repeat(16));
+      expect(maxActiveGzStreams).toBe(1);
     } finally {
       blockedStream.destroy();
       readStreamSpy.mockRestore();

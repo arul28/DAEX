@@ -5726,6 +5726,11 @@ struct ChatThreadComment: Codable, Equatable, Identifiable, Sendable {
   var isLocalPending: Bool {
     id.hasPrefix("local:")
   }
+
+  /// The host's count of changes to the text; absent on an older host.
+  var bodyRevision: Int { max(0, revision ?? 0) }
+
+  var isFromGuest: Bool { author?.kind == "guest" }
 }
 
 /// How a draft is armed. A plain draft is just unsent composer state; a

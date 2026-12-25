@@ -4,7 +4,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCliPlan, CliUsageError, parseCliArgs } from "./cli";
 import { chatIdForLookup } from "./cliChatLocate";
+import { secretsExecRawOutput } from "./cliPasswords";
 import { runBrainUpdateCommand } from "./commands/brainUpdate";
+import { requireChatProvider, requireLaunchProfile } from "./launchArgs";
 
 /**
  * A flag a command does not read must never change what a write does: install
@@ -132,5 +134,30 @@ describe("a group's name", () => {
     [["groups", "rename", "grp_a", "New", "-p", "project-1"], "-p"],
   ])("refuses the flag in %j", (argv, flag) => {
     expect(() => plan(...argv)).toThrow(`does not take ${flag}.`);
+  });
+});
+
+describe("--provider gemini alias and secrets exec raw warnings", () => {
+  it("resolves gemini to antigravity across chat providers, launch profiles, and new chat plans", () => {
+    expect(requireChatProvider("gemini")).toBe("antigravity");
+    expect(requireChatProvider("GEMINI")).toBe("antigravity");
+    expect(requireLaunchProfile("gemini", { allowShell: false })).toBe("antigravity");
+    expect(requireLaunchProfile("gemini", { allowShell: true })).toBe("antigravity");
+
+    const built = plan(
+      "new", "chat", "--mode", "chat", "--provider", "gemini", "--model", "antigravity/gemini-4-neon", "--lane", "lane-1", "--print-config",
+    );
+    if (built.kind !== "static") throw new Error(`expected static preview plan, got ${built.kind}`);
+    expect((built.value as { launch?: { provider?: string } }).launch?.provider).toBe("antigravity");
+  });
+
+  it("emits clear stderr warnings in raw mode when secrets exec output is truncated or timed out", () => {
+    const truncated = secretsExecRawOutput({ stdout: "partial", stderr: "", truncated: true, timedOut: false });
+    expect(truncated.stdout).toBe("partial");
+    expect(truncated.stderr).toContain("output cut at 1 MB");
+
+    const timedOut = secretsExecRawOutput({ stdout: "", stderr: "err\n", truncated: false, timedOut: true });
+    expect(timedOut.stderr).toContain("err\n");
+    expect(timedOut.stderr).toContain("timed out");
   });
 });
