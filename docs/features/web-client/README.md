@@ -60,10 +60,11 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   importing the sync client, `WebMachineSessionManager`, or workspace shell.
   Returning signed-in sessions preload `WebClientRoot`, the federated adapter,
   and `App` in parallel with `accountClient.bootstrap()`.
-  It also owns every address a page load can start on: retired `/pair` and
-  `/hub`, `/sign-in?continue=`, `/account/callback` and `/open`.
+  It also reads the address each page load starts on: retired `/pair` and
+  `/hub`, `/sign-in` and `/sign-in/return` (with `?continue=` for a computer's
+  sign-in), `/account/callback`, `/open` and the app's own routes.
 - `shell/WebClientRoot.tsx`: signed-in workspace host: the lease monitor, the
-  federated adapter, the link that waited through sign-in, owned links. It has
+  federated adapter, the pending link, owned links. It has
   no cold sign-in screen; after a sign-out or an expired session it stays
   mounted and `LaunchGate` shows the card.
 - `shell/appRoutes.ts`: `WELCOME_PATH` and the paths the mounted App owns, which
