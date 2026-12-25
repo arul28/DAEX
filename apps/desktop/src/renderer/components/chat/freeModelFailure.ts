@@ -32,7 +32,7 @@ export function isFreeModelErrorDetail(detail: string | null | undefined): boole
  * sign-in links) instead of a stark single-line error.
  *
  * Leaves every DAEX Free Models refusal but `"used_up"` (the server's sentence
- * and its own way out: `TurnFailureLine`) as well as disk-full / budget / auth
+ * and its own way out: `TurnFailureCard`) as well as disk-full / budget / auth
  * errors on their dedicated flows.
  */
 export function isFreeModelFailureEvent(

@@ -266,3 +266,38 @@
 @media (prefers-reduced-motion: reduce) { .adecl-jobbar-caret { transition: none; } }
 :root[data-motion="reduced"] .adecl-jobbar-caret { transition: none; }
 .adecl-jobbar-steps { padding: 0 12px 6px; border-top: 1px solid var(--kit-rule); }
+
+/* What an idle delete keeps and what it doesn't (`cloudIdleDeleting.tsx`): a
+   label column and the facts, in the banner. Amber is on the time left only. */
+.ade-idle-when { color: var(--kit-warn); }
+.ade-idle-facts {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 3px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.ade-idle-fact {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  align-items: baseline;
+}
+.ade-idle-fact dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--kit-text-3);
+}
+.ade-idle-fact dt > span { display: inline-grid; color: var(--kit-text-3); }
+.ade-idle-fact[data-tone="ok"] dt > span { color: var(--kit-ok); }
+.ade-idle-fact[data-tone="warn"] dt > span { color: var(--kit-warn); }
+.ade-idle-fact dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  margin: 0;
+  color: var(--kit-text-2);
+}
+.ade-idle-fact dd .kit-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }

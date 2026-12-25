@@ -590,10 +590,12 @@ struct CloudNotices: View {
           ADESettingsNotice(message: cloudTimedWakesCancelledSentence(wakes, resetsAt: account.billing?.periodEnd, words: CloudBalanceWords(account)), tone: .warn)
         }
         ForEach(account.dueForDeletion, id: \.instanceId) { entry in
-          if let held = CloudIdleHeldWords(entry, now: store.now.timeIntervalSince1970 * 1000) {
+          let now = store.now.timeIntervalSince1970 * 1000
+          if let held = CloudIdleHeldWords(entry, now: now) {
             CloudIdleHeldCard(store: store, instanceId: entry.instanceId, words: held)
-          } else {
-            ADESettingsNotice(message: cloudIdleCleanupMessage(entry, now: store.now.timeIntervalSince1970 * 1000), tone: .warn)
+          } else if let words = CloudIdleDeletingWords(entry, now: now) {
+            // One computer: its list is open. Several: each opens its own.
+            CloudIdleDeletingCard(store: store, instanceId: entry.instanceId, words: words, factsOpen: account.dueForDeletion.count == 1)
           }
         }
       }
@@ -601,6 +603,100 @@ struct CloudNotices: View {
         ADESettingsNotice(message: error, tone: .crit, dismiss: { store.actionError = nil })
       }
     }
+  }
+}
+
+/// "pricing-page's computer is deleted in 1 day" (desktop
+/// `CloudIdleDeletingBanner`): why in one line, Keep it, and what is kept and
+/// what isn't as a list. Amber is only the time left and the mark's dot.
+struct CloudIdleDeletingCard: View {
+  @ObservedObject var store: CloudPaneStore
+  let instanceId: String
+  let words: CloudIdleDeletingWords
+  /// The list open from the start.
+  var factsOpen = false
+  @State private var showsFacts: Bool?
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  private var factsShown: Bool { showsFacts ?? factsOpen }
+
+  var body: some View {
+    let machine = store.canManage ? store.machine(instanceId) : nil
+    HStack(alignment: .top, spacing: 12) {
+      if !dynamicTypeSize.isAccessibilitySize {
+        ADEKitMarkWell(dot: .warn) { CloudLogo(size: 15) }
+      }
+      VStack(alignment: .leading, spacing: 0) {
+        Text("\(words.subject) is deleted \(Text(words.time).foregroundStyle(ADEColor.warningText))")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+        Text(machine == nil ? "\(words.why) Send a message in the lane to keep it." : words.why)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 3)
+        if factsShown {
+          VStack(alignment: .leading, spacing: 8) {
+            fact("checkmark", ADEColor.success, "Kept", [words.kept])
+            if !words.lost.isEmpty { fact("xmark", ADEColor.warningText, "Not kept", words.lost) }
+          }
+          .padding(.top, 12)
+          .transition(.opacity)
+        }
+        HStack(spacing: 14) {
+          if let machine {
+            Button("Keep it") { ADEHaptics.light(); Task { await store.keep(machine) } }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .disabled(store.busy.contains(instanceId))
+          }
+          if !factsOpen {
+            Button {
+              withAnimation(.easeOut(duration: 0.18)) { showsFacts = !factsShown }
+            } label: {
+              HStack(spacing: 4) {
+                Text("What's kept?")
+                Image(systemName: "chevron.down")
+                  .font(.system(size: 10, weight: .semibold))
+                  .rotationEffect(.degrees(factsShown ? 180 : 0))
+              }
+              .font(.footnote.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(minHeight: 36)
+              .contentShape(Rectangle().inset(by: -4))
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(factsShown ? "Open" : "Closed")
+          }
+        }
+        .padding(.top, 11)
+      }
+    }
+    .adeKitCard()
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("Cloud.IdleDeleting.\(instanceId)")
+  }
+
+  private func fact(_ symbol: String, _ tint: Color, _ label: String, _ lines: [String]) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
+      Image(systemName: symbol)
+        .font(.system(size: 10, weight: .bold))
+        .foregroundStyle(tint)
+        .frame(width: 12)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(label)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        ForEach(lines, id: \.self) { line in
+          Text(line)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
   }
 }
 

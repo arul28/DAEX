@@ -347,8 +347,8 @@ export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
 
 /**
  * The card the host sends for a refusal of one model, for the clients that
- * draw a title and the server's sentence under it (the iPhone, older ones
- * too). Desktop and web show the sentence as the line. Null for the others.
+ * draw a title and the server's sentence under it (desktop, web and the
+ * iPhone, older ones too). Null for the others.
  */
 export function adeFreeModelsHeldPresentation(refusal: AdeFreeModelsServerRefusal): ChatErrorPresentation | null {
   if (refusal.code === ADE_FREE_MODELS_NO_ADS_CODE) return { title: "This model needs ads", body: refusal.message };

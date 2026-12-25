@@ -6011,6 +6011,7 @@ func eventCard(
         nextAction: "Switch to another model to keep going in this chat."
       )
       card.offersModelSwitch = true
+      card.stopsEveryFreeModel = true
       card.errorCategory = "rate_limit"
       return card
     case .error(let message, let detail, let category, _, let title, let nextAction):

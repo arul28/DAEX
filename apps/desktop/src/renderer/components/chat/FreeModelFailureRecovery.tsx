@@ -1,5 +1,4 @@
-import { useState } from "react";
-import { ArrowsClockwise, CaretDown, CaretRight, Sparkle, WarningCircle } from "@phosphor-icons/react";
+import type { ReactNode } from "react";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloud/binding";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -7,16 +6,9 @@ import type { AgentChatEvent } from "../../../shared/types";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { ProviderLogo } from "../shared/ProviderLogos";
-import { noticeTone } from "../ui/notice";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import {
-  CHAT_QUIET_LINK_CLASS as LINK_CLASS,
-  ChatCard,
-  ChatDetailsText,
-  formatChatErrorDetails,
-  useChatTurnRetry,
-} from "./chatCardPrimitives";
 import { classifyFreeModelFailure } from "./freeModelFailure";
+import { TurnFailureCard } from "./TurnFailureCard";
 
 const SIGN_IN_PROVIDERS: ReadonlyArray<{
   id: "claude" | "codex" | "openrouter";
@@ -30,14 +22,15 @@ const SIGN_IN_PROVIDERS: ReadonlyArray<{
 ];
 
 /**
- * Friendly inline recovery card rendered when a free model fails (especially
- * on a user's first turn): plain-English explanation, 1-click "Try another
- * free model", and direct sign-in shortcuts for Claude, Codex, and OpenRouter.
+ * The card when a free model fails (especially on a person's first turn): what
+ * happened in plain words, one click to another free model, and signing in to
+ * a provider of their own in the strip under it.
  */
 export function FreeModelFailureRecovery({
   event,
   presentation,
   modelLabel,
+  mark,
   daexDayUsed = false,
   repeatCount = 1,
   disabled,
@@ -47,6 +40,8 @@ export function FreeModelFailureRecovery({
   event: Extract<AgentChatEvent, { type: "error" }>;
   presentation: ChatErrorPresentation;
   modelLabel?: string | null;
+  /** The model's own mark, or DAEX Free Models' when their day is used. */
+  mark: ReactNode;
   /** The account's day of DAEX Free Models is used: `presentation` says so, with the time they reset. */
   daexDayUsed?: boolean;
   repeatCount?: number;
@@ -55,14 +50,9 @@ export function FreeModelFailureRecovery({
   onRetry?: () => Promise<string | null>;
 }) {
   const scope = useChatRuntimeScope();
-  const { retryPending, retryError, retry } = useChatTurnRetry(onRetry);
-  const [detailsOpen, setDetailsOpen] = useState(false);
-
   const info = daexDayUsed
     ? { headline: presentation.title, summary: presentation.body }
     : classifyFreeModelFailure(event, modelLabel);
-  const tone = noticeTone("warning");
-  const details = formatChatErrorDetails(presentation, { includeTitle: true });
 
   const openProviderSignIn = (provider: (typeof SIGN_IN_PROVIDERS)[number]) => {
     const binding = scope?.homeBinding ?? scope?.binding ?? null;
@@ -90,112 +80,43 @@ export function FreeModelFailureRecovery({
   };
 
   return (
-    <ChatCard
-      skin="bordered"
-      tone="warn"
-      data-testid="free-model-failure-recovery"
-      className="my-1.5 border-amber-400/25 bg-amber-400/[0.045] px-3.5 py-3 font-sans text-[length:calc(var(--chat-font-size)*12/14)]"
-    >
-      <div className="flex items-start gap-2.5">
-        <WarningCircle
-          size={16}
-          weight="fill"
-          aria-hidden
-          className="mt-0.5 shrink-0"
-          style={{ color: tone.color }}
-        />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="font-semibold text-fg">{info.headline}</span>
-            {repeatCount > 1 ? (
-              <span
-                className="rounded-full bg-fg/10 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-fg/70"
-                title={`Failed the same way ${repeatCount} times`}
-              >
-                ×{repeatCount}
-              </span>
-            ) : null}
-          </div>
-          <p className="mt-1 text-[length:calc(var(--chat-font-size)*11.5/14)] leading-relaxed text-muted-fg">
-            {info.summary}
-          </p>
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            {onTryAnotherFreeModel ? (
-              <button
-                type="button"
-                className="kit-btn kit-btn-primary inline-flex items-center gap-1.5"
-                data-size="sm"
-                data-testid="free-model-try-another"
-                disabled={disabled}
-                onClick={() => {
-                  onTryAnotherFreeModel();
-                }}
-              >
-                <Sparkle size={13} weight="fill" aria-hidden />
-                <span>Try another free model</span>
-              </button>
-            ) : null}
-
-            {onRetry ? (
-              <button
-                type="button"
-                className="kit-btn inline-flex items-center gap-1.5"
-                data-size="sm"
-                data-testid="free-model-retry"
-                disabled={disabled || retryPending}
-                onClick={() => { void retry(); }}
-              >
-                <ArrowsClockwise size={13} aria-hidden />
-                <span>{retryPending ? "Retrying…" : "Retry"}</span>
-              </button>
-            ) : null}
-
-            {details ? (
-              <button
-                type="button"
-                className={`${LINK_CLASS} inline-flex items-center gap-0.5`}
-                aria-expanded={detailsOpen}
-                onClick={() => setDetailsOpen((open) => !open)}
-              >
-                {detailsOpen ? <CaretDown size={11} aria-hidden /> : <CaretRight size={11} aria-hidden />}
-                <span>Details</span>
-              </button>
-            ) : null}
-          </div>
-
-          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-fg/[0.08] pt-2.5">
-            <span className="mr-1 text-[length:calc(var(--chat-font-size)*11/14)] text-muted-fg">
-              Sign in with:
-            </span>
-            {SIGN_IN_PROVIDERS.map((provider) => (
-              <button
-                key={provider.id}
-                type="button"
-                className="kit-btn kit-btn-ghost inline-flex items-center gap-1.5"
-                data-size="sm"
-                data-testid={`free-model-signin-${provider.id}`}
-                onClick={() => openProviderSignIn(provider)}
-              >
-                <ProviderLogo family={provider.logoFamily} size={13} />
-                <span>{provider.label}</span>
-              </button>
-            ))}
-          </div>
-
-          {retryError ? (
-            <p
-              role="alert"
-              className="mt-2 text-[length:calc(var(--chat-font-size)*11/14)]"
-              style={{ color: noticeTone("error").text }}
+    <TurnFailureCard
+      testId="free-model-failure-recovery"
+      presentation={presentation}
+      title={info.headline}
+      body={info.summary}
+      detailsIncludeTitle={!daexDayUsed}
+      mark={mark}
+      repeatCount={repeatCount}
+      disabled={disabled}
+      actions={onTryAnotherFreeModel ? [{
+        label: "Try another free model",
+        testId: "free-model-try-another",
+        disabled,
+        onClick: onTryAnotherFreeModel,
+      }] : []}
+      onRetry={onRetry}
+      retryTestId="free-model-retry"
+      footer={(
+        <>
+          <span className="ade-tfc-foot-label">Or use your own</span>
+          {SIGN_IN_PROVIDERS.map((provider) => (
+            <button
+              key={provider.id}
+              type="button"
+              className="kit-btn kit-btn-ghost"
+              data-size="sm"
+              data-testid={`free-model-signin-${provider.id}`}
+              title={`Sign in with ${provider.label}`}
+              aria-label={`Sign in with ${provider.label}`}
+              onClick={() => openProviderSignIn(provider)}
             >
-              {retryError}
-            </p>
-          ) : null}
-
-          {detailsOpen && details ? <ChatDetailsText text={details} className="mt-2" /> : null}
-        </div>
-      </div>
-    </ChatCard>
+              <ProviderLogo family={provider.logoFamily} size={14} />
+              {provider.label}
+            </button>
+          ))}
+        </>
+      )}
+    />
   );
 }

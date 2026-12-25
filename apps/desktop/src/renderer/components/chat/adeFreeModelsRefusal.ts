@@ -3,6 +3,7 @@ import {
   ADE_FREE_MODELS_CONNECT_GITHUB_CODE,
   ADE_FREE_MODELS_NO_ADS_CODE,
   ADE_FREE_MODELS_REFUSAL_CODE,
+  adeFreeModelsHeldPresentation,
   adeFreeNextReset,
   adeFreeResetTime,
 } from "../../../shared/adeFreeModels";
@@ -26,7 +27,7 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * - `model_day_over`: this model's day is over for everyone on DAEX's key, or
  *   the account's day at Gravity is; another model runs until midnight UTC.
  * - `other`: any other `free_models_*` refusal (turned off, a country, the
- *   busy limit…): the server's own sentence is the line.
+ *   busy limit…): the server's own sentence, under a short title.
  */
 export type AdeFreeModelsRefusal = "locked" | "no_cards" | "no_ads" | "connect_github" | "used_up" | "model_day_over" | "other";
 
@@ -53,33 +54,40 @@ export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined
   return null;
 }
 
-/** The transcript's line for each refusal; the server's own words stay under Details. `at`: when the turn failed. */
+/** The transcript's card for each refusal: a short title, then what to know and the way out. `at`: when the turn failed. */
 export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, technicalDetail: string, serverMessage = "", at = Date.now()): ChatErrorPresentation {
-  if (refusal === "used_up") {
-    return {
-      title: `You've used today's ${BRAND.NAME} Free Models. They reset at ${adeFreeResetTime(adeFreeNextReset(at))}.`,
-      body: "Switch to another model to keep going in this chat.",
-      technicalDetail,
-    };
+  const message = serverMessage.trim();
+  switch (refusal) {
+    case "used_up":
+      return {
+        title: `You've used today's ${BRAND.NAME} Free Models`,
+        body: `They reset at ${adeFreeResetTime(adeFreeNextReset(at))}. Switch to another model to keep going in this chat.`,
+        technicalDetail,
+      };
+    case "locked":
+      return {
+        title: `${BRAND.NAME} Free Models are locked`,
+        body: "Add a card (no charge) to unlock them. This chat is kept; retry once they're unlocked.",
+        technicalDetail,
+      };
+    case "no_cards":
+      return {
+        title: `${BRAND.NAME} Free Models are paused`,
+        body: `Ads pay for these models, and none was asked for during a long stretch of work. Send a message with this chat on screen to bring them back.`,
+        technicalDetail,
+      };
+    // The server's own sentence says what happened and names the way out.
+    case "no_ads":
+    case "connect_github": {
+      const code = refusal === "no_ads" ? ADE_FREE_MODELS_NO_ADS_CODE : ADE_FREE_MODELS_CONNECT_GITHUB_CODE;
+      const held = adeFreeModelsHeldPresentation({ code, message });
+      return { title: held?.title ?? "", body: message, technicalDetail };
+    }
+    case "model_day_over":
+      return { title: "Today's free use is over", body: message, technicalDetail };
+    case "other":
+      return message
+        ? { title: `${BRAND.NAME} Free Models can't answer right now`, body: message, technicalDetail }
+        : { title: `${BRAND.NAME} Free Models didn't answer`, body: "Try again in a moment.", technicalDetail };
   }
-  if (refusal === "locked") {
-    return {
-      title: `${BRAND.NAME} Free Models are locked`,
-      body: "Add a card (no charge) to unlock them. This chat is kept; retry once they're unlocked.",
-      technicalDetail,
-    };
-  }
-  if (refusal === "no_cards") {
-    return {
-      title: `${BRAND.NAME} Free Models are paused`,
-      body: `No ad was asked for during a long stretch of work, and ads pay for ${BRAND.NAME} Free Models. Send a message with this chat on screen: the ad it asks for brings them back.`,
-      technicalDetail,
-    };
-  }
-  // The line is the server's own sentence (it names the way out); the transcript shows only the title.
-  return {
-    title: serverMessage.trim() || `${BRAND.NAME} Free Models didn't answer. Try again in a moment.`,
-    body: "",
-    technicalDetail,
-  };
 }

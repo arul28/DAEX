@@ -186,7 +186,7 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
       }
       const signature = failureSignature(event);
       // Keep a free model's own refusal visible, OpenCode Zen's (`FreeModelFailureRecovery`)
-      // and DAEX Free Models' (`TurnFailureLine`): the way out is a button on it, not a reset to wait for.
+      // and DAEX Free Models' (`TurnFailureCard`): the way out is a button on it, not a reset to wait for.
       const saysItsOwnWayOut = isFreeModelErrorDetail(event.detail) || ADE_FREE_MODELS_REFUSAL_CODE.test(event.detail ?? "");
       const usageLimit = classifyProviderFailure(event)?.kind === "rate_limit" && !saysItsOwnWayOut;
       let count = 1;
