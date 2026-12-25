@@ -62,6 +62,8 @@ const ADOPT_RETRY_MS = 30_000;
 const ADOPT_RETRY_ATTEMPTS = 20;
 /** How fresh this machine's copy of the home record must be before it refuses a CTO turn. */
 const HOME_RECHECK_MAX_AGE_MS = 15_000;
+/** How much of a saved text's end a file must share to count as whole: more than a closing line many files repeat (a code fence). */
+const SAVED_END_CHARS = 24;
 
 type Logger = {
   error?: (event: string, meta?: Record<string, unknown>) => void;
@@ -834,7 +836,11 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * Whether the account copy holds a part of this CTO whose file isn't here.
    * An empty file is a part the person cleared, as a save reads it
    * (`memoryLoss`). With `mayBeCut` (the copying stopped partway) a file that
-   * ends early, and one skill missing among others, count as well.
+   * may end early, and one skill missing among others, count as well. A file
+   * cut off lacks its end, also one edited since the last save: it is whole
+   * only with all of the saved text at its start (lines were added), or with
+   * the saved text's end at its own. Any other edit can't be told from a cut,
+   * and gives way to the copy.
    */
   const copyHasMore = (copy: CtoAccountCopy, mayBeCut: boolean): boolean => {
     const read = (name: string): string | null => {
@@ -847,8 +853,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     const textLost = (here: string | null | undefined, there: string | null | undefined): boolean => {
       if (!there?.trim()) return false;
       if (here == null) return true;
-      // A cut inside a character reads as U+FFFD.
-      return mayBeCut && here.length < there.length && there.startsWith(here.replace(/\uFFFD+$/, ""));
+      return mayBeCut && !here.startsWith(there) && !here.trimEnd().endsWith(there.trimEnd().slice(-SAVED_END_CHARS));
     };
     const recordLost = (name: string): boolean => {
       const here = read(name);

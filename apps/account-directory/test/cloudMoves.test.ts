@@ -1166,6 +1166,25 @@ describe("a move of a computer a Scout lives on", () => {
     expect(harness.net.instances.get(INSTANCE)?.status).toBe("running");
   });
 
+  it.each([["lives there by then", true], ["still lives elsewhere", false]])("a lane's computer goes only once the account says whether a Scout moved onto it meanwhile: one %s", async (_label, there) => {
+    seedHome(null);
+    homes = [];
+    expect((await start()).status).toBe(201);
+    await drive("join");
+    await signIn();
+    shell.copy = "0";
+    homes = null;
+    await drive("serve");
+    await step();
+    // Nothing on it stops while nobody knows.
+    expect([job().step, onSource('touch "$ADE_HOME/brain.paused"')]).toEqual(["serve", 0]);
+
+    homes = there ? [{ botId: GUEST, instanceId: INSTANCE, machineKey: "mk_source" }] : [];
+    for (let tick = 0; tick < 120 && job().step !== "end"; tick += 1) await step();
+    if (there) undone();
+    expect(await record()).toMatchObject(there ? { state: "failed", error: expect.stringContaining("moved onto it meanwhile") } : { state: "done", sourceDeleted: true });
+  });
+
   // With as much room the old computer's save could start at once, beside the making of the new one: it stops the turns that run.
   it.each([["less", 48], ["as much", 20]])("stops nothing on the old computer when the DAEX of a new one, with %s room, can't take a Scout", async (_label, diskGb) => {
     seedHome();

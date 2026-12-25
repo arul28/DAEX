@@ -810,8 +810,9 @@ async function serve(env: CloudEnv, job: JobRow, ctx: JobContext, params: MovePa
   const sourceId = job.source_instance_id!;
   let facts = factsOf(job);
   if (!facts.scouts) {
-    // One the person moved onto it since the start would stay behind. An unread answer doesn't stop a move that had none.
-    const since = await scoutsHomedOn(env, job.user_id, { instanceId: sourceId, machineKey: job.source_machine_key }).catch(() => null);
+    // One the person moved onto it since the start would stay behind, on a computer this move deletes. An account that
+    // doesn't answer is asked again (the step's next try), never read as "none".
+    const since = await scoutsHomedOn(env, job.user_id, { instanceId: sourceId, machineKey: job.source_machine_key });
     if (since?.length) return { kind: "fail", refused: true, error: `a ${BRAND.BOT_NOUN} moved onto it meanwhile. Try again to take it along.` };
   }
   if (!facts.projects) {

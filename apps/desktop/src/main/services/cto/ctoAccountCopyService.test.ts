@@ -539,6 +539,7 @@ describe("ctoAccountCopyService across machines", () => {
       fs.writeFileSync(path.join(dir, file), whole.subarray(0, Math.floor(whole.length * keep)));
     };
     const gone = (name: string) => (dir: string) => fs.rmSync(path.join(dir, name), { recursive: true });
+    const write = (file: string, text: string) => (dir: string) => fs.writeFileSync(path.join(dir, file), text);
 
     it.each<[string, (ctoDir: string) => void, boolean]>([
       ["MEMORY.md isn't there", gone("MEMORY.md"), false],
@@ -549,6 +550,9 @@ describe("ctoAccountCopyService across machines", () => {
       ["the skills aren't there", gone("skills"), false],
       ["the copying stopped inside MEMORY.md", cut("MEMORY.md"), true],
       ["the copying stopped before MEMORY.md's first byte", cut("MEMORY.md", 0), true],
+      ["the copying stopped inside notes made shorter since the last save", write("MEMORY.md", "- Weeks of notes\n- The l"), true],
+      ["the copying stopped inside notes made longer since the last save", write("MEMORY.md", "- Months of notes, by topic\n- One more topic\n- The l"), true],
+      ["the copying stopped inside a skill edited since the last save", write(path.join("skills", "deploy", "SKILL.md"), "# Deploy\nAsk first, then run the scr"), true],
       ["the copying stopped inside the open work", cut("open-work.json"), true],
       ["the copying stopped between two skills", gone(path.join("skills", "triage")), true],
     ])("takes the account copy, whole, when %s", async (_label, damage, mayBeCut) => {
@@ -558,13 +562,15 @@ describe("ctoAccountCopyService across machines", () => {
       expect(copy).toMatchObject({ projectNotes, rules, openWork, skills, undone, story: { summary: story!.summary } });
     });
 
-    it.each<[string, (ctoDir: string) => void, boolean]>([
-      ["notes the person cleared stay cleared", cut("MEMORY.md", 0), false],
-      ["notes written since the last save stay, though the copying stopped partway", (dir) => fs.appendFileSync(path.join(dir, "MEMORY.md"), "- Newer\n"), true],
-    ])("keeps the files: %s", async (_label, change, mayBeCut) => {
-      const { noted, saved, copy } = await moveIn(change, mayBeCut);
+    it.each<[string, string, boolean]>([
+      ["notes the person cleared stay cleared", "", false],
+      ["notes edited since the last save stay, when every file arrived", "- Weeks of notes\n- The l", false],
+      ["notes added since the last save stay, though the copying stopped partway", "- Months of notes\n- The last note\n- Newer\n", true],
+      ["notes edited since the last save stay when their end arrived, though the copying stopped partway", "- Weeks of notes\n- The last note\n", true],
+    ])("keeps the files: %s", async (_label, notes, mayBeCut) => {
+      const { noted, copy } = await moveIn(write("MEMORY.md", notes), mayBeCut);
       expect(noted).toBe(true);
-      expect(copy.projectNotes).toBe(mayBeCut ? `${saved.projectNotes}- Newer\n` : "");
+      expect(copy.projectNotes).toBe(notes);
     });
   });
 
