@@ -94,6 +94,7 @@ import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
 import type { CloudLaneAccount } from "./cloudLaneAccount";
 import { buildCloudLaneVerbs } from "./cloudLaneVerbs";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
 import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
@@ -1730,7 +1731,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       await approve(approval, {
         action: "delete",
         title: `Delete "${box.name ?? box.instanceId}"`,
-        body: `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+        body: async () => withBorrowedLead(
+          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer({ machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
+          `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+        ),
         confirm: "Delete it",
         madeByThisChat: approval.by === "agent" && approval.chatSessionId != null
           // Or it borrowed it: a chat that moved has a new id, which only the link knows.

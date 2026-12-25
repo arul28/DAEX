@@ -469,6 +469,16 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     }
   };
 
+  /** The same for a cloud computer deleted with everything on it: its lane's chats, and any other it saved. */
+  const borrowedLeadOfComputer = (
+    computer: { machineKey: string | null; laneId: string | null },
+    chats: () => Promise<readonly CloudSavedChatRow[]> = async () => (await readChats()).chats,
+  ): Promise<string | null> => borrowedLead("lane", {
+    chats,
+    goes: (row) => (computer.laneId != null && row.laneId === computer.laneId) || sameMachineKey(row.machineKey, computer.machineKey),
+    sessionsOf: computer.laneId ? { laneId: computer.laneId } : computer.machineKey ? { machineKey: computer.machineKey } : {},
+  });
+
   /** Which computer saved a CLI or shell copy, from at most `SESSION_PAGES` pages of the account's copies. */
   const sessionMachineKey = async (api: CloudApiClient, sessionId: string): Promise<string | null> => {
     let cursor: string | null = null;
@@ -642,11 +652,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         question: `Delete ${lane.name}?`,
         // The work check. What goes is on the answer.
         body: async () => {
-          const lead = borrowedLead("lane", {
-            chats: async () => chatRows,
-            goes: (row) => row.laneId === lane.laneId || sameMachineKey(row.machineKey, lane.computer?.machineKey ?? null),
-            sessionsOf: { laneId: lane.laneId },
-          });
+          const lead = borrowedLeadOfComputer({ machineKey: lane.computer?.machineKey ?? null, laneId: lane.laneId }, async () => chatRows);
           work = await account.workState({ instanceId, instance });
           // Work not checked (a stopped Mac, a check that failed): what the account saved of the lane, which goes with it.
           const saved = work.unpushed === null && lane.backup
@@ -971,5 +977,5 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       return overview;
     },
   };
-  return { actions, lanesComputerDeleted };
+  return { actions, lanesComputerDeleted, borrowedLeadOfComputer };
 }
