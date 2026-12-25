@@ -26521,12 +26521,13 @@ function AgentChatPaneContent({
   // switch made them new one render after the switch mounted the rows, and
   // every row rendered a second time in the same task.
   const listRetryProviderFailure = useLatestCallback(handleListRetryProviderFailure);
-  const listSwitchFreeModel = useLatestCallback(() => {
+  const listSwitchFreeModel = useLatestCallback((options?: { withoutDaex?: boolean }) => {
     if (turnActive) return;
     const currentId = composerModelIdRef.current || selectedSessionModelRef.current.modelId || "";
     const free = cloudAccountNow()?.freeModels;
     const canUseDaexFree = Boolean(
-      free?.available
+      !options?.withoutDaex
+      && free?.available
       && !free.locked
       && free.throttle !== "paused"
       && free.consent === "granted"

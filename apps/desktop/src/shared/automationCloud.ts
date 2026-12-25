@@ -13,6 +13,7 @@
 import type { AutomationAction, AutomationExecution, AutomationCloudTarget, AutomationTrigger } from "./types/config";
 import { isCloudTierId } from "./cloudTiers";
 import { CLOUD_AUTOMATION_PROMPT_VARIABLE } from "../../../account-directory/src/cloud/contract";
+import { AGENT_CLOUD_HOME_FORBIDDEN } from "./automationHome";
 import { BRAND } from "./brand";
 
 /** Why ADE Cloud can't be a rule's home on an account without it (the editor and the action say the same). */
@@ -51,6 +52,7 @@ export function localTimeZone(): string {
 }
 
 type CloudHomeRule = {
+  savedBy?: "person" | "agent" | null;
   scope?: { sessionId?: string | null } | null;
   prompt?: string | null;
   triggers?: ReadonlyArray<AutomationTrigger> | null;
@@ -67,6 +69,9 @@ type CloudHomeRule = {
  * computer (a chat, a lane, a secret, its files) can come along.
  */
 export function automationCloudHomeProblem(rule: CloudHomeRule): string | null {
+  if (rule.savedBy === "agent") {
+    return AGENT_CLOUD_HOME_FORBIDDEN;
+  }
   if (typeof rule.scope?.sessionId === "string" && rule.scope.sessionId.trim()) {
     return `This rule belongs to one chat, which lives on its computer, so it can't run on ${BRAND.CLOUD_NAME}.`;
   }

@@ -41,11 +41,19 @@ function attachmentSize(messages: unknown): { count: number; bytes: number } {
   return { count: attached.length, bytes: attached.reduce<number>((sum, part) => sum + JSON.stringify(part).length, 0) };
 }
 
-/** For a call whose tokens nobody counted: bytes of text a token takes at least (English and code take about four), and the tokens one image takes. */
+/** For a call whose tokens nobody counted: bytes of text a token takes (English and code take about four), and the tokens a usual image takes. */
 export const BYTES_PER_TOKEN = 3;
 const IMAGE_TOKENS = 1_600;
+/** The most one image can take: OpenAI refuses one of more than 30,000 patches, at 1.2 tokens each (its "Images and vision" guide, 2026-12-25). */
+const MAX_IMAGE_TOKENS = 36_000;
 
-/** The tokens a request of `bytes`, with these messages in it, takes at most. */
+/** The most tokens a request of `bytes`, with these messages in it, can take: a token is never less than one byte of text. */
+export function maxInputTokens(bytes: number, messages: unknown): number {
+  const attached = attachmentSize(messages);
+  return bytes - attached.bytes + attached.count * MAX_IMAGE_TOKENS;
+}
+
+/** The tokens a request of `bytes`, with these messages in it, likely takes. Unusual text or a large image can take more (`maxInputTokens`). */
 export function estimatedInputTokens(bytes: number, messages: unknown): number {
   const attached = attachmentSize(messages);
   return Math.ceil((bytes - attached.bytes) / BYTES_PER_TOKEN) + attached.count * IMAGE_TOKENS;

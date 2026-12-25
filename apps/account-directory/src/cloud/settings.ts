@@ -45,8 +45,15 @@ export const CLOUD_SETTINGS = {
    * off without `OPENROUTER_FREE_MODELS_KEY`.
    */
   free_models_fallback: ["off", "on", "only"],
-  /** What DAEX's own key may spend a UTC day, for every account together, before the owner gets an email, in dollars. It stops nobody. The first value is the start (20). */
+  /** What DAEX's own key may spend a UTC day, for every account together, before the owner gets an email, in dollars. It stops nobody: the hard cap below does. The first value is the start (20). */
   free_models_fallback_daily_usd: ["20", "5", "10", "40", "80"],
+  /**
+   * The most DAEX's own key may spend a UTC day, for every account together,
+   * in dollars. At it no call goes on that key until midnight UTC: Gravity's
+   * models go on at Gravity, the others are refused with a sentence
+   * (`freeModelsBar.ts` `holdAllowance`). The first value is the start (40).
+   */
+  free_models_fallback_hard_daily_usd: ["40", "20", "50", "80", "100", "200", "500"],
   /** One account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar (`freeModelsBar.ts`). The first value is the start (3). */
   free_models_fallback_account_daily_usd: ["3", "1", "2", "5", "10", "20"],
   /** The percent of a Gravity call's would-be cost that comes off the daily bar. The first value is the start (10). */

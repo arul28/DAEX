@@ -111,13 +111,15 @@ export type CloudProvider = {
    * Lists the account's cloud computers. Defaults to a fresh conditional GET
    * (`maxAgeMs = 0`); callers that tolerate a short in-memory TTL across bursts
    * (e.g. parallel remote-work target checks) opt in explicitly via `maxAgeMs`.
+   * Parallel reads share one request. Once `overdue` aborts, later reads don't
+   * join that request, so a retry sends its own.
    */
-  listInstances(options?: { maxAgeMs?: number }): Promise<CloudInstance[]>;
+  listInstances(options?: { maxAgeMs?: number; overdue?: AbortSignal }): Promise<CloudInstance[]>;
   /**
    * Authoritative lowercased machine keys of the account's live DAEX Cloud computers
    * from `/cloud/bootstrap?instances=0` (allowed even for blocked/read-only accounts).
    */
-  listCloudMachineKeys?(): Promise<Set<string>>;
+  listCloudMachineKeys?(options?: { overdue?: AbortSignal }): Promise<Set<string>>;
   getInstance(id: string): Promise<CloudInstance>;
   /** Resolves once the machine is running. `signal` stops waiting; the caller finds the machine by its `ade_request_id` tag and deletes it. */
   createInstance(input: CloudCreateInstanceInput, signal?: AbortSignal): Promise<CloudInstance>;

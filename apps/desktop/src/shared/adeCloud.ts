@@ -145,12 +145,9 @@ export type { CloudComputerLimitDetail, CloudComputerLimitLane, CloudDiskRefusal
 export {
   CLOUD_BACKUP_NOT_SAVED_SENTENCE,
   CLOUD_IGNORED_FILES_MAX_PATHS,
-  idleCleanupSaveSentence,
   idleCleanupWhen,
   idleDaysAfterGrowSentence,
-  CLOUD_IDLE_OUTSIDE_LANE_SENTENCE,
   ignoredFilesList,
-  ignoredFilesSentence,
   idleHeldWords,
 } from "../../../account-directory/src/cloud/contract";
 export type { CloudIdleHeldKind, CloudIdleHeldWords } from "../../../account-directory/src/cloud/contract";

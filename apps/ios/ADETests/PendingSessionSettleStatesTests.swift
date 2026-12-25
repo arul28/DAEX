@@ -709,6 +709,26 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       XCTAssertEqual(row?.title, "Other name")
       XCTAssertEqual(row?.pinned, false, "the other device took its pin back")
       XCTAssertNil(row?.settledAt)
+
+      // A Workstream Group: joined, left (a null), and a row of an older computer that says nothing of one.
+      let group = SessionWorkGroup(id: "grp_a", name: "Group A", icon: "moon", color: "indigo")
+      let says = #","title":"Other name","workGroup":{"id":"grp_a","name":"Group A","icon":"moon","color":"indigo"}"#
+      try accountSays(says)
+      row = try await shown()
+      XCTAssertEqual(row?.workGroup, group)
+      try accountSays(#","title":"Other name""#)
+      row = try await shown()
+      XCTAssertEqual(row?.workGroup, group, "a row that says nothing of a group takes none away")
+      try accountSays(#","title":"Other name","workGroup":null"#)
+      row = try await shown()
+      XCTAssertNil(row?.workGroup)
+      service.showAccountEdit(.workGroup(group), for: "session-1", on: "m1")
+      row = try await shown()
+      XCTAssertEqual(row?.workGroup, group)
+      XCTAssertNil(database.fetchSession(id: "session-1")?.workGroup, "never written to the copy, which replicates")
+      let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(CloudSessionEdit.workGroup(nil))) as? [String: Any]
+      XCTAssertEqual(sent?.keys.sorted(), ["workGroup"])
+      XCTAssertTrue(sent?["workGroup"] is NSNull, "leaving a group is said, not left out")
     }
   }
 

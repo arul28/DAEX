@@ -225,7 +225,7 @@ daex screen show --text
   reinstall.
 - **What deletes the Windows disk:** freeing or deleting the lane, the idle
   cleanup deleting an unused computer (its disk is over 40 GB, so after 2 days
-  unused on any plan), or
+  unused on any plan; on Free a schedule is not use), or
   `rm -rf ~/windows-vm`. A reinstall takes about 25 minutes, so there is nothing
   to back up. Never commit or upload the disk image.
 - **Remove it all:** `docker rm -f windows-vm && rm -rf ~/windows-vm`.

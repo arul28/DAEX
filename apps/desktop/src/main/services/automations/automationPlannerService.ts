@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { automationCloudProblem, isIanaTimeZone, parseAutomationCloudTarget } from "../../../shared/automationCloud";
+import { AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
 import fs from "node:fs";
 import path from "node:path";
 import { loadNodeCron } from "../shared/lazyPackages";
@@ -1545,6 +1546,17 @@ export function createAutomationPlannerService({
     },
 
     saveDraft(req: AutomationSaveDraftRequest): AutomationSaveDraftResult {
+      const draftHome = req?.draft?.home;
+      const draftId = safeTrim(req?.draft?.id);
+      const savedRule = draftId
+        ? projectConfigService.get().effective.automations.find((r) => r.id === draftId) ?? null
+        : null;
+      if (
+        req?.savedBy === "agent"
+        && (isAdeCloudHome(draftHome) || (!draftHome && isAdeCloudHome(savedRule?.home)))
+      ) {
+        throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
+      }
       const validation = this.validateDraft({ draft: req?.draft, confirmations: req?.confirmations });
       if (!validation.ok || !validation.normalized) {
         const first = validation.issues.find((i) => i.level === "error");
@@ -1556,10 +1568,6 @@ export function createAutomationPlannerService({
       const normalized = validation.normalized;
       // Only the computer that runs the rule needs its events delivered: an
       // edit on another computer, or a move to one, is not checked here.
-      const draftHome = req.draft.home;
-      const savedRule = safeTrim(normalized.id)
-        ? projectConfigService.get().effective.automations.find((r) => r.id === safeTrim(normalized.id)) ?? null
-        : null;
       const runsHereAfterSave = draftHome === "this-computer"
         ? true
         : draftHome && typeof draftHome === "object"

@@ -6,6 +6,7 @@ import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
 import { blockEmailHash, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
 import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
+import { lastFreeNetwork } from "./freeNetworks";
 import { fail, json, readJson } from "./http";
 import { OWNER_AB_PATH, OWNER_ACCOUNT_PATH, OWNER_AD_PRICE_PATH, OWNER_COMPS_PATH, OWNER_SETTINGS_PATH, handleOwnerAb, handleOwnerAccount, handleOwnerAdPrice, handleOwnerComps, handleOwnerSettings } from "./ownerAccounts";
 import { OWNER_LEDGER_PATH, handleOwnerLedger } from "../agentLedger/routes";
@@ -58,7 +59,7 @@ const TICK_ENFORCE_LIMIT = 10;
 const STOPPED_DENY_RETRY_MS = 60 * 60_000;
 const MAX_REASON = 200;
 
-type BlockSummary = { computers: number; stopped: number; failed: number; subscriptionCancelled: boolean; alreadyBlocked: boolean };
+type BlockSummary = { computers: number; stopped: number; failed: number; subscriptionCancelled: boolean; alreadyBlocked: boolean; /** `blockIp` found a network of the account from the last week to refuse. */ networkBlocked: boolean };
 
 /**
  * Cuts one computer off the internet, then stops it. A pending reservation
@@ -209,9 +210,8 @@ async function identityOf(env: CloudEnv, userId: string, blockIp = false) {
     reportCloudFailure("cloud.block_email_hash_failed", { surface: "worker", component: "cloud-safety" });
     return null;
   });
-  const ip = blockIp ? await env.DB.prepare("select ip_prefix_hash from cloud_unverified_ip_accounts where user_id = ? order by created_at desc limit 1")
-    .bind(userId).first<{ ip_prefix_hash: string }>() : null;
-  return { githubUserId: github?.github_user_id ?? null, cards, emailHash, ipPrefixHash: ip?.ip_prefix_hash ?? null };
+  const ipPrefixHash = blockIp ? await lastFreeNetwork(env, userId) : null;
+  return { githubUserId: github?.github_user_id ?? null, cards, emailHash, ipPrefixHash };
 }
 
 /** One block list row: an account, a GitHub account, a card, or several of them. */
@@ -302,7 +302,7 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   }
   if (billingFailure) throw billingFailure;
   if (compFailure) throw compFailure;
-  return { computers: computers.length, stopped, failed, subscriptionCancelled, alreadyBlocked };
+  return { computers: computers.length, stopped, failed, subscriptionCancelled, alreadyBlocked, networkBlocked: ipPrefixHash != null };
 }
 
 /**

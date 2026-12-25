@@ -599,4 +599,82 @@ describe("a push on a Mac it just started", () => {
       vi.stubGlobal("fetch", originalFetch);
     }
   });
+
+  it.each<[string, { firstAfterMs: number | null; secondAfterMs: number | null }]>([
+    ["never answers", { firstAfterMs: null, secondAfterMs: 0 }],
+    ["answers slowly and the retry hangs", { firstAfterMs: 7_000, secondAfterMs: null }],
+  ])("lets every waiting check pass with one more request when the first list read %s", async (_how, { firstAfterMs, secondAfterMs }) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let lists = 0;
+    vi.stubGlobal("fetch", async (input: string | URL): Promise<Response> => {
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      if (!String(input).endsWith("/cloud/instances")) return json({ enabled: true, readOnly: false });
+      lists += 1;
+      const afterMs = lists === 1 ? firstAfterMs : secondAfterMs;
+      return await new Promise((resolve) => {
+        if (afterMs !== null) setTimeout(() => resolve(json({ data: [] })), afterMs);
+      });
+    });
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: `user-slow-${firstAfterMs}`, email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-slow",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      // Answers the account check first, so every check below reads through one client.
+      expect(await access.client()).not.toBeNull();
+      const check = () => access.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1");
+      const checks = [check(), check()];
+      while (lists === 0) await new Promise(setImmediate);
+      await vi.advanceTimersByTimeAsync(2_000);
+      checks.push(check());
+      const settled = Promise.allSettled(checks);
+      // Past every retry's own limit.
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false } })));
+      expect(lists).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the newer list of computers when an older read answers after it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const answers: Array<(ids: string[]) => void> = [];
+    vi.stubGlobal("fetch", async (input: string | URL): Promise<Response> => {
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      if (!String(input).endsWith("/cloud/instances")) return json({ enabled: true, readOnly: false });
+      return await new Promise((resolve) => {
+        answers.push((ids) => resolve(json({ data: ids.map((id) => ({ id, name: id, status: "running" })) })));
+      });
+    });
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-late-list", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-late-list",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      const cloud = (await access.client())!;
+      const overdue = new AbortController();
+      const older = cloud.listInstances({ overdue: overdue.signal });
+      await vi.waitFor(() => expect(answers).toHaveLength(1));
+      overdue.abort();
+      vi.setSystemTime(Date.now() + 5_000);
+      const newer = cloud.listInstances();
+      await vi.waitFor(() => expect(answers).toHaveLength(2));
+      answers[1]!(["new"]);
+      await newer;
+      answers[0]!(["old"]);
+      await older;
+      expect((await cloud.listInstances({ maxAgeMs: 15_000 })).map((instance) => instance.id)).toEqual(["new"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

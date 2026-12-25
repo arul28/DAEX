@@ -38,22 +38,26 @@ const chat = (id: string, workGroup: SessionWorkGroup | null) => ({
   workGroup,
 }) as TerminalSessionSummary;
 
+/** The lists kept for every tab, by project and chat. */
+const keptLists = new Map<string, SessionWorkGroup | null>();
+const keptOf = (project: OpenProjectBinding, sessionId: string) => keptLists.get(`${project.key} ${sessionId}`);
+
 /**
  * A Work tab on the studio, with one chat of its own and one on the laptop.
  * The studio is offline: only the tab's binding still names it.
  */
-function openTab() {
-  const origin = workGroupWriteOrigin(useAppStore.getState());
+function openTab(on: OpenProjectBinding = studio) {
+  const origin = workGroupWriteOrigin({ project: null, projectBinding: on });
   const tab = {
     shows: origin,
     group: group("start") as SessionWorkGroup | null,
-    /** The group in the list kept for the tab's project. */
-    kept: group("start") as SessionWorkGroup | null,
     held: new Map<string, HeldWorkGroup>(),
   };
   const writer = createWorkGroupWriter({
     tab: () => tab.shows,
-    keepTabRows: (changes) => { tab.kept = changes.get("own") ?? null; },
+    keepTabRows: (changes, owner) => {
+      for (const [sessionId, workGroup] of changes) keptLists.set(`${owner.projectStateKey} ${sessionId}`, workGroup);
+    },
     showTabRows: (changes, state) => {
       tab.group = [...changes.values()][0] ?? null;
       holdWorkGroups(tab.held, changes, state, Date.now());
@@ -87,6 +91,7 @@ const both = (workGroup: SessionWorkGroup | null): WorkGroupChanges => new Map([
 
 beforeEach(() => {
   resetCrossMachineLaneSyncForTest();
+  keptLists.clear();
   useAppStore.setState({ projectBinding: studio, crossMachineLaneScopeKey: null, crossMachineLaneIntendedMachineIds: null, crossMachineLanesByMachineId: {} });
   useAppStore.getState().mergeCrossMachineLanes({
     machineId: "laptop",
@@ -152,10 +157,38 @@ describe("createWorkGroupWriter", () => {
     await write;
 
     expect(tab.group).toEqual(onScreen);
-    expect(tab.kept).toEqual(group("start"));
+    expect(keptOf(studio, "own")).toEqual(group("start"));
     expect(laptopGroup()).toEqual(group("start"));
     // No hold is left over the laptop's own answer.
     expect(laptopReads(group("moved since"))).toEqual(group("moved since"));
+  });
+
+  it.each([
+    ["on the same machine", studio],
+    ["on another machine", laptop],
+  ])("keeps the newer change in the lists when the tab that made it is %s", async (_where, machineOfTwo) => {
+    const one = openTab();
+    const two = openTab(machineOfTwo);
+    const target = (next: SessionWorkGroup) => [{ sessionId: "own", binding: studio, current: group("start"), next }];
+    const slow = { first: deferred(), second: deferred() };
+    const first = one.writer.write(one.origin, target(group("first")), async ({ landed }) => {
+      await slow.first.promise;
+      landed.set("own", group("first"));
+    });
+    const second = two.writer.write(two.origin, target(group("second")), async ({ landed }) => {
+      await slow.second.promise;
+      landed.set("own", group("second"));
+    });
+    const kept = [keptOf(studio, "own")];
+    // The overtaken change ends while the newer one is still on its way.
+    slow.first.resolve();
+    await first;
+    kept.push(keptOf(studio, "own"));
+    slow.second.resolve();
+    await second;
+    kept.push(keptOf(studio, "own"));
+    expect(kept).toEqual([group("second"), group("second"), group("second")]);
+    expect(keptOf(laptop, "own")).toBeUndefined();
   });
 
   it("undoes a change whose sending throws, and does not block the next one", async () => {
