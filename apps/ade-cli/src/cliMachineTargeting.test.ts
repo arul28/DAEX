@@ -328,7 +328,8 @@ it("never reads the shell's folder with --all-machines while its disk does not a
   const unlisted = path.join(dir, "unlisted");
   cwd.mockReturnValue(unlisted);
   expect(await firstOf("--project-root", "example/box-only")).toBe("box-only");
-  await run("projects", "list", "--project-root", "example/repo");
+  vi.stubEnv("ADE_PROJECT_ROOT", "");
+  for (const command of [["projects", "list"], ["usage", "limits"]]) await run(...command, "--project-root", "example/repo");
   const reads = spies.flatMap((spy) => (spy.mock.calls as unknown[][]).map(([target]) => String(target)));
   expect(reads.filter((target) => [second, unlisted].some((dead) => target.startsWith(dead)))).toEqual([]);
 });
