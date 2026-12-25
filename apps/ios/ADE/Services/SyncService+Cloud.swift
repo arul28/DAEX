@@ -2980,7 +2980,9 @@ extension SyncService {
       let remote = lane.flatMap(workParseRemoteLaneId)
       let inAnotherLane = lane.map { !lanes.contains(remote?.laneId ?? $0) } ?? false
       if inAnotherLane, !wholeComputer || fleetKey == nil { return true }
-      guard let fleetKey, let chatComputer = remote?.machineKey ?? machineKey(), chatComputer != fleetKey else { return false }
+      // Another lane goes only when it is known to be on the computer that goes.
+      guard let fleetKey, let chatComputer = remote?.machineKey ?? machineKey() else { return inAnotherLane }
+      guard chatComputer != fleetKey else { return false }
       if inAnotherLane { return true }
       // A cloud lane keeps its id when it gets another computer, and its delete takes the chats saved from each.
       return !onCloud || !isCloudFleetKey(chatComputer)
@@ -2999,10 +3001,12 @@ extension SyncService {
       link(chat.sideChatParentSessionId, chat.sessionId)
       link(chat.sessionId, chat.sideChatSessionId)
     }
-    // The computer whose lanes go speaks first: another one can hold a copy of the same project, with the same chats.
+    // The computer they go from speaks first: another one can hold a copy of the same project, with the same chats.
+    let own: Set<String> = fleetKey.map { [$0] } ?? Set(chatIds.compactMap(cachedChatMachineKey))
+    func isOwn(_ machineKey: String?) -> Bool { machineKey.map(own.contains) == true }
     var lists: [(machineKey: String?, projects: [RemoteRosterProject])] = [(focusedMachineKey, rosterProjectsIncludingOlderChats)]
     lists += (machineFleet?.machines ?? []).map { (machineKey: $0.machineKey, projects: $0.projects) }
-    for (machineKey, projects) in lists.filter({ $0.machineKey == fleetKey }) + lists.filter({ $0.machineKey != fleetKey }) {
+    for (machineKey, projects) in lists.filter({ isOwn($0.machineKey) }) + lists.filter({ !isOwn($0.machineKey) }) {
       for project in projects { project.chats.forEach { placeRow($0, on: machineKey) } }
     }
     personalChatSessions.forEach { placeSummary($0, on: focusedMachineKey) }
@@ -3047,7 +3051,7 @@ extension SyncService {
   /// Reads the chats that own a borrowed computer, or a parent of one, and that
   /// no list holds (the lists leave out finished subagents), on every connected
   /// computer: the question of a delete above them then names that computer.
-  /// Asked when the list of cloud computers is read, and when a computer sends its lists.
+  /// Asked when the list of cloud computers is read, and when a computer sends lists that can say more.
   func readUnlistedBorrowers() {
     let owners = Set(liveBorrowedInstances.compactMap { nonEmptyTrimmed($0.runnerChatId) })
     guard !owners.isEmpty else { return }
@@ -3056,6 +3060,18 @@ extension SyncService {
     unlistedBorrowers = unlistedBorrowers.filter { listed[$0.key] == nil }
     unlistedBorrowersAsked = unlistedBorrowersAsked.filter { listed[$0.chatId] == nil }
     readUnlisted(unlistedAbove(owners, listed: listed), stepsLeft: 4)
+  }
+
+  /// The same read when a computer's lists changed so that it can find more: a chat left them (a finished subagent
+  /// does, and what it borrowed still goes with the chats above it), or a project opened, which can now be asked.
+  func readUnlistedBorrowers(after previous: [RemoteRosterProject], now next: [RemoteRosterProject]) {
+    guard !liveBorrowedInstances.isEmpty else { return }
+    let listed = Set(next.flatMap { $0.chats.map(\.id) })
+    let open = Set(previous.filter(\.booted).map(\.projectId))
+    guard previous.contains(where: { $0.chats.contains { !listed.contains($0.id) } })
+      || next.contains(where: { $0.booted && !open.contains($0.projectId) })
+    else { return }
+    readUnlistedBorrowers()
   }
 
   /// These chats, and the parents above them, up to the first ones this phone doesn't know.

@@ -1349,9 +1349,12 @@ final class MachineFleet: ObservableObject {
           && $0.usesSavedProjects == $1.usesSavedProjects
           && (!$0.usesSavedProjects || $0.projects == $1.projects)
       }
-      let sentLists = next.contains { machine in machine.rosterAnswered && !machines.contains { $0.machineKey == machine.machineKey && $0.rosterAnswered } }
+      let answered = Dictionary(machines.filter(\.rosterAnswered).map { ($0.machineKey, $0) }, uniquingKeysWith: { first, _ in first })
       machines = next
-      if sentLists { syncService?.readUnlistedBorrowers() }
+      // A computer's first lists count as new: only now can it be asked.
+      for machine in next where machine.rosterAnswered && answered[machine.machineKey]?.rosterRevision != machine.rosterRevision {
+        syncService?.readUnlistedBorrowers(after: answered[machine.machineKey]?.projects ?? [], now: machine.projects)
+      }
       if rostersChanged {
         scheduleProjectMachinesUpdate()
         syncFleetRosterFocusScope()

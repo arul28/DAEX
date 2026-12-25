@@ -6475,6 +6475,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// them to this phone itself (`readCloudServer`); empty when it could not
   /// tell. A wake with no connected computer finds its computer here.
   var cloudServerInstances: [CloudServerInstance] = [] {
+    willSet {
+      // A chat's header, its size card and its delete question say what it borrowed.
+      if newValue.filter(\.isBorrowed) != cloudServerInstances.filter(\.isBorrowed) { objectWillChange.send() }
+    }
     didSet {
       if !cloudRestAnnouncedAt.isEmpty { markAnnouncedCloudRests() }
       // A wake that failed because the computer was signed out: over once it is signed in, from any app.
@@ -37047,6 +37051,8 @@ extension SyncService {
     let changedProjectIds = rosterChangedProjectIds(previous: rosterProjects, next: nextProjects)
     RosterChatLiveMetaStore.shared.ingest(nextProjects)
     rosterSeq = snapshot.seq
+    // Its first lists on this connection count as new: only now can it be asked.
+    let previous = rosterLiveOnConnection ? rosterProjects : []
     if !rosterLiveOnConnection { rosterLiveOnConnection = true }
     rosterOlderChatsGeneration &+= 1
     let olderChats = rosterOlderChatsAfterSnapshot(rosterOlderChats, previous: rosterProjects, next: nextProjects)
@@ -37057,7 +37063,7 @@ extension SyncService {
     applyChatThreadRosterFreshness(nextProjects)
     applyRosterToolUse(nextProjects)
     readStaleOlderRosterChatsAgain()
-    readUnlistedBorrowers()
+    readUnlistedBorrowers(after: previous, now: nextProjects)
   }
 
   /// Keeps `next`, and publishes it only when a screen can draw it
@@ -37112,7 +37118,9 @@ extension SyncService {
       // an unconditional write here was ~6 SyncService publishes a second.
       let delivered = delta.deliveredChatRows(in: nextProjects)
       RosterChatLiveMetaStore.shared.ingest(delivered)
+      let previous = rosterProjects.filter { changedProjectIds.contains($0.projectId) }
       storeRoster(nextProjects, changedProjectIds: changedProjectIds)
+      readUnlistedBorrowers(after: previous, now: nextProjects.filter { changedProjectIds.contains($0.projectId) })
       applyChatThreadRosterFreshness(delivered)
       applyRosterToolUse(delivered)
     }
@@ -39908,6 +39916,8 @@ extension SyncService {
     var args: [String: Any] = ["sessionId": mainId, "text": text]
     if let reuse { args["reuse"] = reuse.rawValue }
     if let expected = syncNonEmpty(expectedSideSessionId) { args["expectedSideSessionId"] = expected }
+    // It ends the old side chat first, also when the new one then fails.
+    defer { if reuse == .fresh { refreshBorrowedAfterDelete() } }
     let result = try await sendDecodableCommand(
       action: chatActionName("chat.startSideChat", sessionId: mainId),
       args: args,
@@ -39923,8 +39933,6 @@ extension SyncService {
     if let turnsBehind = result.turnsBehind {
       noteSideChatLiveStatus(mainSessionId: mainId, answering: nil, turnsBehind: turnsBehind)
     }
-    // It ended the old side chat.
-    if reuse == .fresh { refreshBorrowedAfterDelete() }
     return result
   }
 
