@@ -10,7 +10,7 @@ import type { MachineDesktopCapabilities, MachineDesktopSession } from "../../..
 import { runShareScreen } from "../../commands/shareScreen";
 import { createMachineDesktopHost } from "./machineDesktopHost";
 import { createMachineDesktopPhysical } from "./machineDesktopPhysical";
-import { clearPhysicalConsent, connectAccountScreens, enrollSignedInAccountScreens, physicalConsentPath, readPhysicalConsent, writePhysicalConsent } from "./machineDesktopPhysicalConsent";
+import { clearPhysicalConsent, connectAccountScreens, enrollSignedInAccountScreens, physicalConsentPath, readPhysicalConsent, rememberPhysicalConsent, writePhysicalConsent } from "./machineDesktopPhysicalConsent";
 import type { PhysicalDriver, PhysicalDriverEvent } from "./machineDesktopPhysicalDriver";
 import { runMachineDesktopRemoteCommand } from "./machineDesktopRemoteCommands";
 
@@ -164,6 +164,17 @@ describe("the permission", () => {
     fs.unlinkSync(physicalConsentPath(adeDir));
     connectAccountScreens(adeDir, "owner");
     expect(readPhysicalConsent(adeDir)).toBeNull();
+    // Legacy grant without `.configured` migrates once, then returns false without re-locking on repeat probes.
+    const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-legacy-consent-"));
+    try {
+      const legacyFile = physicalConsentPath(legacyDir);
+      fs.mkdirSync(path.dirname(legacyFile), { recursive: true });
+      fs.writeFileSync(legacyFile, JSON.stringify({ version: 1, allow: true, control: true, expiresAtMs: null }));
+      expect(rememberPhysicalConsent(legacyDir)).toBe(true);
+      expect(rememberPhysicalConsent(legacyDir)).toBe(false);
+    } finally {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+    }
   });
 
   it("only forwards a requested missing grant from an authorized phone and never grants it remotely", async () => {
@@ -496,15 +507,22 @@ describe("a shared screen", () => {
     await expect(h.call("machineDesktop.status", { sessionId }))
       .resolves.toMatchObject({ displayMode: "shared" });
     if (platform === "win32") {
-      // The helper can restore the monitor while another viewer stays connected.
+      // The Windows helper's snapshot() omits `displayMode` on `physical.changed`;
+      // an unlocked resize out of virtual mode still reverts status to shared.
       await resize();
-      h.drivers[0]!.emit({ event: "physical.changed", displayMode: "shared", width: 5120, height: 1440, scale: 1, locked: false });
+      h.drivers[0]!.emit({ event: "physical.changed", width: 5120, height: 1440, scale: 1, locked: false });
+      await expect(h.call("machineDesktop.status", { sessionId }))
+        .resolves.toMatchObject({ displayMode: "shared", display: { width: 5120, height: 1440 } });
       await expect(h.call("machineDesktop.streamSubscribe", watch, { sink }))
         .resolves.toMatchObject({ displayMode: "shared", width: 5120, height: 1440 });
+    } else {
+      await resize();
     }
     await h.call("machineDesktop.streamUnsubscribe", { subscriptionId: "screen" });
+    expect((await h.call<MachineDesktopSession>("machineDesktop.status", { sessionId })).displayMode).toBeUndefined();
+    await vi.waitFor(() => expect(h.drivers[0]!.sent("physical.stream.stop")).toHaveLength(1));
     await expect(resize()).rejects.toThrow();
-    expect(requests()).toHaveLength(platform === "win32" ? 4 : 3);
+    expect(requests()).toHaveLength(4);
   });
 
   it.each(["darwin", "win32"] as const)("only allows a negotiated display drag on the controlling connection and clears it on disconnect (%s)", async (platform) => {

@@ -652,7 +652,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     },
 
     displayMode(id: string): "virtual" | "shared" | undefined {
-      return live?.id === id && !live.ended && live.streaming ? live.displayMode : undefined;
+      return live?.id === id && !live.ended && live.streaming && live.owners.size > 0 ? live.displayMode : undefined;
     },
 
     async changeDisplay(
