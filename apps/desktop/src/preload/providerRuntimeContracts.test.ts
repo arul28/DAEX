@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipc";
+import { MACHINE_SCOPE_ROOT_PATH } from "../shared/machineScope";
 import { mountPreloadBridge } from "./mountPreloadBridge.testHarness";
 
 const remoteBinding = {
@@ -97,6 +98,50 @@ describe("preload provider runtime contracts", () => {
     const { bridge: fallbackBridge } = await mountPreloadBridge(fallbackInvoke);
     await expect(fallbackBridge.usage.consumeResetCredit({ accountId: "codex:one" })).resolves.toEqual(fallbackResult);
     expect(fallbackInvoke).toHaveBeenCalledWith(IPC.usageConsumeResetCredit, { accountId: "codex:one" });
+  });
+
+  it("reaches this computer's tools cache from a page whose project folder the window may not use yet", async () => {
+    let answeredBy: string[] = [];
+    const invoke = vi.fn(async (channel: string, payload?: any) => {
+      if (channel === IPC.appGetWindowSession) return { binding: null };
+      if (channel === IPC.localRuntimeCallAction) {
+        if (payload.rootPath !== MACHINE_SCOPE_ROOT_PATH) {
+          throw new Error("Local runtime project is not available for this window.");
+        }
+        answeredBy.push("this brain");
+        return { result: { action: payload.request.action, args: payload.request.args } };
+      }
+      if (channel === IPC.remoteRuntimeCallAction) {
+        answeredBy.push(payload.id);
+        return { result: {} };
+      }
+      if (channel.startsWith("ade.ai.")) {
+        answeredBy.push("this app");
+        return {};
+      }
+      throw new Error(`unexpected IPC: ${channel}`);
+    });
+    const { bridge } = await mountPreloadBridge(invoke);
+    const localPin = { kind: "local", key: "local:C:\\work\\repo", rootPath: "C:\\work\\repo", displayName: "repo" } as const;
+
+    await expect(bridge.ai.pinnedToolDownload({ provider: "devin" }, localPin)).resolves.toEqual({
+      action: "pinnedToolDownload",
+      args: { provider: "devin" },
+    });
+    // The brain that downloads is the one that knows how far it is.
+    const everyCall = async (pin?: unknown) => {
+      answeredBy = [];
+      await bridge.ai.pinnedToolStatus({ provider: "devin" }, pin);
+      await bridge.ai.pinnedToolDownload({ provider: "devin" }, pin);
+      await bridge.ai.museBinaryStatus(pin);
+      await bridge.ai.ensureMuseBinary(pin);
+      await bridge.ai.isOpenCodeInstalled(pin);
+      return new Set(answeredBy);
+    };
+    expect(await everyCall(localPin)).toEqual(new Set(["this brain"]));
+    expect(await everyCall(remoteBinding)).toEqual(new Set(["machine-1"]));
+    // A window with no project at all asks its own app.
+    expect(await everyCall()).toEqual(new Set(["this app"]));
   });
 
   it("keeps the This Mac inventory request on local main-process IPC", async () => {

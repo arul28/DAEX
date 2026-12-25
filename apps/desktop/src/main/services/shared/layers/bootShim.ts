@@ -310,6 +310,17 @@ function isModuleNotFoundError(error: unknown): boolean {
   return code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND";
 }
 
+/**
+ * Whether Node resolves this specifier for an ES module `import`, not a
+ * `require`. A package that ships both builds must answer with the ESM one:
+ * Node finds a CommonJS file's named exports by reading its source, and finds
+ * none in a webpack bundle (`@cursor/sdk`), so its `import()` has only `default`.
+ */
+function isEsmImportContext(context: NodeModuleResolveContext | undefined): boolean {
+  const conditions = context?.conditions;
+  return Array.isArray(conditions) && conditions.includes("import") && !conditions.includes("require");
+}
+
 function resolveInsideLockedRoots(
   specifier: string,
   lockedPaths: readonly string[],
@@ -385,7 +396,6 @@ function ensureLockedDynamicImportHook(): void {
           return nextResolve(specifier, context);
         }
         const isRequire = Array.isArray(context?.conditions) && context.conditions.includes("require");
-        const isEsmImport = Array.isArray(context?.conditions) && context.conditions.includes("import") && !isRequire;
         let firstError: unknown = null;
         try {
           const direct = nextResolve(specifier, context) as { url?: unknown } | null | undefined;
@@ -410,7 +420,7 @@ function ensureLockedDynamicImportHook(): void {
         // Fallback: resolve strictly inside the sibling locked roots (e.g. `app.asar/node_modules`).
         inLockedFallbackResolve = true;
         try {
-          const fallback = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, isEsmImport);
+          const fallback = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, isEsmImportContext(context));
           if (fallback) {
             return fallback;
           }
@@ -452,7 +462,7 @@ function ensureLockedDynamicImportHook(): void {
       }
       inLockedFallbackResolve = true;
       try {
-        const resolved = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, false);
+        const resolved = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, isEsmImportContext(context));
         if (resolved) {
           return resolved;
         }

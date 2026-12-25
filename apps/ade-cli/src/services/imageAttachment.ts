@@ -10,14 +10,10 @@ import {
   stagedAttachmentDestPath,
 } from "../../../desktop/src/shared/chatAttachmentStagingFs";
 import { sniffImageMimeType } from "../../../desktop/src/shared/imageSniff";
+import { pathIsWithinRoot } from "../../../desktop/src/shared/pathContainment";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../desktop/src/shared/types/chat";
 import { readImageFileAsDataUrl, type ImageAttachmentConverterOptions } from "../../../desktop/src/main/services/chat/imageAttachmentConverter";
 export { readImageFileAsDataUrl };
-
-function isPathWithinRoot(candidate: string, root: string): boolean {
-  const rel = path.relative(root, candidate);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
 
 function isMissingImageErrno(error: unknown): boolean {
   const code = error && typeof error === "object" && "code" in error
@@ -48,7 +44,7 @@ export async function readScopedImageDataUrl(args: {
     resolvedRoots.map((root) => fs.promises.realpath(root).catch(() => null)),
   )).filter((root): root is string => root !== null);
   const lexicalRoots = new Set<string>([...resolvedRoots, ...realRoots]);
-  if (![...lexicalRoots].some((root) => isPathWithinRoot(candidate, root))) {
+  if (![...lexicalRoots].some((root) => pathIsWithinRoot(root, candidate))) {
     throw args.onOutsideRoot();
   }
   let requested: string;
@@ -58,7 +54,7 @@ export async function readScopedImageDataUrl(args: {
     if (isMissingImageErrno(cause)) throw args.onMissing();
     throw cause;
   }
-  if (!realRoots.some((root) => isPathWithinRoot(requested, root))) {
+  if (!realRoots.some((root) => pathIsWithinRoot(root, requested))) {
     throw args.onOutsideRoot();
   }
   try {

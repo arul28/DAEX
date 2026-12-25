@@ -15,7 +15,9 @@ import {
   trackAppBannerDismissed,
   trackAppBannerShown,
 } from "../../../renderer/lib/bannerAnalytics";
+import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
 import { cloudLaneLaunchOutcomes } from "../adeCloud/cloudLaneAnalytics";
+import { sanitizeAiGenerationProperties } from "./aiGenerationPolicy";
 import {
   captureMcpServerSignInAnalytics,
   capturePasswordsAnalytics,
@@ -46,6 +48,21 @@ function recorder(): { analytics: FeatureAnalytics; captured: Array<Record<strin
     analytics: { captureInternal: vi.fn((input) => { captured.push(input as Record<string, unknown>); }) },
   };
 }
+
+describe("sanitizeAiGenerationProperties", () => {
+  it("names a DAEX Free Model by its catalog id and never repeats an id that is not in the catalog", () => {
+    const reportedModel = (model: string) =>
+      sanitizeAiGenerationProperties({ status: "completed", feature: "chat", provider: "opencode", model } as never)?.$ai_model;
+    for (const { id, alias } of ADE_FREE_MODELS) {
+      expect(reportedModel(id)).toBe(id);
+      // OpenCode's own spelling of the same model.
+      expect(reportedModel(`ade-free/${alias}`)).toBe(id);
+      expect(reportedModel(`${id}-acme-private`)).toBe("other");
+    }
+    expect(reportedModel("opencode/ade-free/acme-private")).toBe("other");
+    expect(reportedModel("opencode/my-company/acme-private")).toBe("other");
+  });
+});
 
 /**
  * The Accounts panel talks to the provider-instance store over local IPC, not

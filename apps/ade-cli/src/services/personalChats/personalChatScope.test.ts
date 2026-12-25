@@ -992,8 +992,22 @@ describe("PersonalChatScope", () => {
       action: "getImageDataUrl",
       result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
     });
-    await expect(scope.call("getImageDataUrl", { path: __filename }))
-      .rejects.toThrow(/outside the attachment store/);
+    // Codex names files with Windows' long-path prefix, and Windows and macOS
+    // open a path in any letter case. Neither spelling opens anything else.
+    const otherSpellings = (file: string) => [
+      ...(process.platform === "win32" ? [`\\\\?\\${file}`, `\\\\?\\${file.toUpperCase()}`] : []),
+      ...(process.platform === "linux" ? [] : [file.toUpperCase()]),
+    ];
+    for (const spelling of otherSpellings(savedPath)) {
+      await expect(scope.call("getImageDataUrl", { path: spelling })).resolves.toMatchObject({
+        result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
+      });
+    }
+    const climbing = `${path.dirname(savedPath)}${`${path.sep}..`.repeat(4)}${path.sep}secret.png`;
+    for (const outside of [__filename, climbing, ...otherSpellings(__filename), ...otherSpellings(climbing)]) {
+      await expect(scope.call("getImageDataUrl", { path: outside }))
+        .rejects.toThrow(/outside the attachment store/);
+    }
     // A picture the agent saved in its own workspace is the chat's too.
     const viewed = path.join(adeHome, "personal-chats", "workspaces", "chart.png");
     fs.mkdirSync(path.dirname(viewed), { recursive: true });

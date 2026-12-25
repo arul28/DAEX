@@ -118,6 +118,7 @@ import {
   type RemoteReadTier,
 } from "./machineReadTimeout";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
+import { applyHeldWorkGroup, holdWorkGroup, type HeldWorkGroup } from "./workGroupWrites";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
@@ -1396,11 +1397,7 @@ function applyPendingForeignPins(
 }
 
 /** A Workstream Group change shown before its foreign write lands, per binding and session id. */
-const pendingForeignWorkGroupsByBinding = new Map<
-  string,
-  Map<string, { workGroup: SessionWorkGroup | null; expiresAtMs: number; writing: boolean }>
->();
-const FOREIGN_PENDING_WORK_GROUP_TTL_MS = 15_000;
+const pendingForeignWorkGroupsByBinding = new Map<string, Map<string, HeldWorkGroup>>();
 
 /**
  * Show a Workstream Group assignment/ungroup/dissolve on another machine's rows
@@ -1416,8 +1413,8 @@ export function patchCrossMachineSessionsWorkGroup(
   const clearPending = options.clearPending === true;
   const held = clearPending
     ? pendingForeignWorkGroupsByBinding.get(binding.key)
-    : (pendingForeignWorkGroupsByBinding.get(binding.key) ?? new Map());
-  const expiresAtMs = Date.now() + FOREIGN_PENDING_WORK_GROUP_TTL_MS;
+    : (pendingForeignWorkGroupsByBinding.get(binding.key) ?? new Map<string, HeldWorkGroup>());
+  const nowMs = Date.now();
   const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
   const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
   const older = olderSettledForeignSessionsByBinding.get(binding.key);
@@ -1426,7 +1423,7 @@ export function patchCrossMachineSessionsWorkGroup(
     if (clearPending) {
       held?.delete(id);
     } else {
-      held?.set(id, { workGroup, expiresAtMs, writing });
+      held?.set(id, holdWorkGroup(workGroup, writing, nowMs));
     }
     const entry = optimistic?.get(id);
     if (entry && !sameSessionWorkGroupValue(entry.session.workGroup, workGroup)) {
@@ -1476,18 +1473,13 @@ function applyPendingForeignWorkGroups(
   const held = pendingForeignWorkGroupsByBinding.get(binding.key);
   if (!held?.size) return sessions;
   for (const [id, entry] of held) {
-    if (!entry.writing && entry.expiresAtMs <= nowMs) held.delete(id);
+    if (entry.expiresAtMs <= nowMs) held.delete(id);
   }
   let changed = false;
   const next = sessions.map((session) => {
-    const entry = held.get(session.id);
-    if (!entry) return session;
-    if (sameSessionWorkGroupValue(session.workGroup, entry.workGroup)) {
-      if (!entry.writing) held.delete(session.id);
-      return session;
-    }
-    changed = true;
-    return { ...session, workGroup: entry.workGroup };
+    const shown = applyHeldWorkGroup(held, session, nowMs);
+    if (shown !== session) changed = true;
+    return shown;
   });
   if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
   return changed ? next : sessions;

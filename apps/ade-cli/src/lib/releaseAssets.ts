@@ -5,7 +5,9 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { classifyRemoteUpdateTransportFailure } from "../../../desktop/src/shared/fetchTransportFailure";
 
 /**
  * Shared primitives for reading ADE's published GitHub release assets.
@@ -23,7 +25,8 @@ import { BRAND } from "../../../desktop/src/shared/brand";
  * truth: the tools cache (`services/tools/paths.ts`) and the brain self-updater
  * (`commands/brainUpdate.ts`) both wrap the detection below rather than keeping
  * their own copy of the list. Keep this module a leaf — it must import nothing
- * but node builtins so either consumer can depend on it without a cycle.
+ * but node builtins and pure `desktop/src/shared` helpers, so either consumer
+ * can depend on it without a cycle.
  */
 export const RUNTIME_TARGETS = [
   "darwin-arm64",
@@ -72,16 +75,24 @@ export const RELEASE_CHECKSUMS_ASSET = "SHA256SUMS";
 export const DEFAULT_ADE_RELEASE_REPO = "arul28/DAEX";
 export const RELEASE_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_RELEASE_DOWNLOAD_REDIRECTS = 5;
+/** The wait before each further attempt, so a download runs at most three times. */
+const RELEASE_DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000];
+/** A server that asks for a longer wait than this has refused: the caller hears it now. */
+const MAX_RELEASE_DOWNLOAD_RETRY_AFTER_MS = 30_000;
+const RETRYABLE_RELEASE_DOWNLOAD_STATUSES: ReadonlySet<number> = new Set([429, 500, 502, 503, 504]);
 
 export class ReleaseAssetDownloadError extends Error {
   readonly url: string;
   readonly statusCode: number | null;
+  /** How long the server asked to wait before another try, when it said. */
+  readonly retryAfterMs: number | null;
 
-  constructor(message: string, args: { url: string; statusCode?: number | null }) {
+  constructor(message: string, args: { url: string; statusCode?: number | null; retryAfterMs?: number | null }) {
     super(message);
     this.name = "ReleaseAssetDownloadError";
     this.url = args.url;
     this.statusCode = args.statusCode ?? null;
+    this.retryAfterMs = args.retryAfterMs ?? null;
   }
 }
 
@@ -197,22 +208,60 @@ function resolveDownloadModule(url: string): typeof https | typeof http {
   throw new ReleaseAssetDownloadError(`Unsupported ${BRAND.NAME} release asset URL: ${url}`, { url });
 }
 
+type ReleaseAssetDownloadOptions = {
+  userAgent?: string;
+  timeoutMs?: number;
+  /** Waits between attempts. */
+  wait?: (ms: number) => Promise<unknown>;
+};
+
+/** A `Retry-After` header (seconds or an HTTP date) as a wait from now. */
+function parseRetryAfterMs(header: string | undefined): number | null {
+  const value = header?.trim();
+  if (!value) return null;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1_000 : Date.parse(value) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : null;
+}
+
+/** How long to wait before downloading again after `error`, or null when another try can't help. */
+function releaseDownloadRetryDelayMs(error: unknown, failedAttempts: number): number | null {
+  const backoff = RELEASE_DOWNLOAD_RETRY_DELAYS_MS[failedAttempts - 1];
+  if (backoff === undefined) return null;
+  const status = error instanceof ReleaseAssetDownloadError ? error.statusCode : null;
+  const retryable = status === null
+    ? classifyRemoteUpdateTransportFailure(error) === "transient_network"
+    : RETRYABLE_RELEASE_DOWNLOAD_STATUSES.has(status);
+  const retryAfterMs = error instanceof ReleaseAssetDownloadError ? error.retryAfterMs ?? 0 : 0;
+  if (!retryable || retryAfterMs > MAX_RELEASE_DOWNLOAD_RETRY_AFTER_MS) return null;
+  return Math.max(retryAfterMs, backoff + Math.random() * backoff * 0.25);
+}
+
 /**
  * Download `url` to `outPath`, following redirects (never downgrading to
- * plaintext) and leaving no partial file behind on failure.
+ * plaintext) and leaving no partial file behind on failure. A server error or
+ * a dropped connection is tried again from `url` itself, because the signed
+ * address GitHub redirects to expires.
  */
 export async function downloadReleaseAsset(
   url: string,
   outPath: string,
-  options: { userAgent?: string; timeoutMs?: number } = {},
+  options: ReleaseAssetDownloadOptions = {},
 ): Promise<void> {
-  await downloadReleaseAssetInternal(url, outPath, options, 0);
+  for (let failedAttempts = 1; ; failedAttempts += 1) {
+    try {
+      return await downloadReleaseAssetOnce(url, outPath, options, 0);
+    } catch (error) {
+      const waitMs = releaseDownloadRetryDelayMs(error, failedAttempts);
+      if (waitMs === null) throw error;
+      await (options.wait ?? delay)(waitMs);
+    }
+  }
 }
 
-async function downloadReleaseAssetInternal(
+async function downloadReleaseAssetOnce(
   url: string,
   outPath: string,
-  options: { userAgent?: string; timeoutMs?: number },
+  options: ReleaseAssetDownloadOptions,
   redirects: number,
 ): Promise<void> {
   if (redirects > MAX_RELEASE_DOWNLOAD_REDIRECTS) {
@@ -240,7 +289,7 @@ async function downloadReleaseAssetInternal(
             ));
             return;
           }
-          downloadReleaseAssetInternal(redirected, outPath, options, redirects + 1).then(resolve, reject);
+          downloadReleaseAssetOnce(redirected, outPath, options, redirects + 1).then(resolve, reject);
           return;
         }
         if (status !== 200) {
@@ -248,6 +297,7 @@ async function downloadReleaseAssetInternal(
           reject(new ReleaseAssetDownloadError(`Download failed with HTTP ${status}: ${url}`, {
             url,
             statusCode: status,
+            retryAfterMs: parseRetryAfterMs(response.headers["retry-after"]),
           }));
           return;
         }
