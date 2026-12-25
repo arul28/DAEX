@@ -101,12 +101,13 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
   /**
    * A store on a drive that is away takes a delete as done, or makes an empty
-   * folder in the drive's place. The saved connection comes back with the drive.
+   * folder in the drive's place and writes there. What it held comes back with the drive.
    */
+  const projectIsThere = (): boolean => fs.existsSync(projectRoot);
   const assertProjectIsThere = (): void => {
-    if (fs.existsSync(projectRoot)) return;
+    if (projectIsThere()) return;
     throw Object.assign(
-      new Error(`The project folder ${projectRoot} isn't there. Plug its drive in or move it back; ${BRAND.NAME} has not removed its saved Linear sign-in.`),
+      new Error(`The project folder ${projectRoot} isn't there. Plug its drive in or move it back; ${BRAND.NAME} has not changed its saved Linear sign-in.`),
       { code: "project_data_missing" },
     );
   };
@@ -470,7 +471,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     refreshSource: CredentialProvenance = source,
   ): void => {
     tokenRefresher.forgetOtherOwner();
-    if (!record?.token?.trim()) assertProjectIsThere();
+    assertProjectIsThere();
     if (credentialStore) {
       persistMachineTokenLocally(record, source, refreshSource);
       unlinkIfExists(tokenPath);
@@ -655,7 +656,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   const storeIsUnreadable = (): boolean => machineReadFailed
     || isSecureStorageCheckPending()
     || credentialStore?.getLastReadState?.() === "unreadable"
-    || !fs.existsSync(projectRoot);
+    || !projectIsThere();
 
   const unsavedChange = createLinearUnsavedChange({
     readStored: () => {
@@ -667,7 +668,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
   /** A sign-out counts at once. If the store refuses it, it stays in use and is saved later. */
   const replaceConnection = (credential: LinearAccountCredential | null, write: () => void): void => {
-    tokenRefresher.connectionReplaced();
+    accountSync.connectionReplaced();
     try {
       unsavedChange.save(credential, write);
     } finally {
@@ -690,7 +691,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   const purge = (): void => {
     purgeOwed = true;
     invalidateCache();
-    if (!fs.existsSync(projectRoot)) return;
+    if (!projectIsThere()) return;
     const tokenSource = getCredentialProvenance(MACHINE_TOKEN_KEY);
     if (storeIsUnreadable()) return;
     const tokenIsFromAccount = tokenSource.source === "account";
@@ -784,7 +785,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     accountSync,
     fetchImpl: args.fetchImpl,
     store: {
-      read: () => toAccountCredential(getStoredToken()),
+      // No renewal while the drive is away: the new grant could not be saved, and the lock would make the folder again.
+      read: () => projectIsThere() ? toAccountCredential(getStoredToken()) : null,
       reload: reloadStoredCredential,
       readClient: readOAuthClientCredentials,
       waitUntilWritable: async () => await credentialStore?.waitUntilWritable?.(MACHINE_REFRESH_TOKEN_KEY) ?? true,
@@ -807,7 +809,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
   /** The store took a sign-in made here. Nothing of the connection before it is in use or waits for a save. */
   const afterDeviceSignIn = (): void => {
-    tokenRefresher.connectionReplaced();
+    accountSync.connectionReplaced();
     unsavedChange.forget();
     invalidateCache();
   };

@@ -1031,13 +1031,13 @@ describe("linearCredentialService OAuth token refresh", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-signed-out-"));
     withGitRemote(root);
     const store = new EncryptedFileCredentialStore({ secretsDir: path.join(root, ".ade", "secrets") });
-    const connection = (turn: number, minutes: number) => ({
+    const connection = {
       ok: true,
-      value: linearVaultConnection({ token: `at_${turn}`, authMode: "oauth", refreshToken: `rt_${turn}`, expiresAt: new Date(Date.now() + minutes * 60_000).toISOString() }),
-    });
+      value: linearVaultConnection({ token: "at_1", authMode: "oauth", refreshToken: "rt_1", expiresAt: new Date(Date.now() - 60_000).toISOString() }),
+    };
     const vault = createVaultMock();
     vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("this-device")] } as never);
-    vault.get.mockResolvedValue(connection(1, -1) as never);
+    vault.get.mockResolvedValue(connection as never);
     const account = { userId: "account-a" as string | null };
     const linear = vi.fn(fetchImpl);
     const start = () => createLinearCredentialService({
@@ -1056,7 +1056,7 @@ describe("linearCredentialService OAuth token refresh", () => {
       if (how === "purgeAccountCredentials") account.userId = null;
       service[how]();
     };
-    return { root, store, vault, linear, connection, start, service, signOut };
+    return { root, store, vault, account, linear, connection, start, service, signOut };
   }
 
   it.each([
@@ -1091,25 +1091,53 @@ describe("linearCredentialService OAuth token refresh", () => {
   });
 
   it.each([
+    { how: "clearToken", during: "the account sync" },
+    { how: "clearToken", during: "the wait for another computer's renewal" },
     { how: "clearToken", during: "the exchange" },
+    { how: "clearToken", during: "the publish" },
     { how: "purgeAccountCredentials", during: "the exchange" },
-    { how: "purgeAccountCredentials", during: "the vault read" },
-  ] as const)("a renewal does not undo $how during $during", async ({ how, during }) => {
+    { how: "purgeAccountCredentials", during: "the exchange, with the drive away" },
+    { how: "account switch", during: "the exchange, with the drive away" },
+  ] as const)("a $how during $during stays", async ({ how, during }) => {
+    const signOut = () => {
+      if (how !== "account switch") return project.signOut(how);
+      project.account.userId = "account-b";
+      project.service.purgeAccountCredentials();
+    };
     const project = await signedInFromAccount(async () => {
-      project.signOut(how);
+      if (during === "the exchange, with the drive away") fs.renameSync(project.root, `${project.root}-away`);
+      if (during.startsWith("the exchange")) signOut();
       return okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 });
     });
-    if (during === "the vault read") {
-      project.vault.get.mockImplementation(async () => {
-        project.signOut(how);
-        return project.connection(2, 600) as never;
+    const { root, vault, linear, connection, start, service } = project;
+    if (during === "the wait for another computer's renewal") {
+      vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", new Date().toISOString())] } as never);
+      vault.get.mockResolvedValueOnce(connection as never).mockImplementationOnce(async () => {
+        signOut();
+        return { ok: true, value: linearVaultConnection({ token: "at_2", authMode: "oauth", refreshToken: "rt_2", expiresAt: new Date(Date.now() + 3_600_000).toISOString() }) } as never;
       });
     }
-    await project.service.ensureFreshToken();
-    expect([project.service.getToken(), project.start().getToken()]).toEqual([null, null]);
-    expect(project.linear).toHaveBeenCalledTimes(during === "the exchange" ? 1 : 0);
-    expect(project.vault.set).not.toHaveBeenCalled();
-    fs.rmSync(project.root, { recursive: true, force: true });
+    if (during === "the account sync") {
+      vault.get.mockImplementation(async () => {
+        signOut();
+        return connection as never;
+      });
+    }
+    if (during === "the publish") {
+      vault.set.mockImplementation(async () => {
+        signOut();
+        return { ok: false, message: "offline" } as never;
+      });
+    }
+    if (during === "the account sync") await service.hydrateFromVault();
+    else await service.ensureFreshToken().catch((error: Error) => expect(error.message).toContain("isn't there"));
+    expect(service.getToken()).toBeNull();
+    if (during === "the exchange, with the drive away") fs.renameSync(`${root}-away`, root);
+    expect([service.getToken(), start().getToken()]).toEqual([null, null]);
+    expect(linear).toHaveBeenCalledTimes(during.startsWith("the exchange") || during === "the publish" ? 1 : 0);
+    // No second try after the sign-out, and nothing for the next account.
+    expect(vault.set).toHaveBeenCalledTimes(during === "the publish" ? 1 : 0);
+    fs.rmSync(root, { recursive: true, force: true });
   });
 
   it("does not refresh a Linear grant owned by another machine", async () => {

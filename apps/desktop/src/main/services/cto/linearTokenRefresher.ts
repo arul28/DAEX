@@ -47,13 +47,11 @@ export function createLinearTokenRefresher(args: {
   /** Until when another machine is known to own the refresh grant (see LINEAR_REFRESH_OWNER_RECHECK_MS). */
   let ownedElsewhereUntilMs = 0;
   let inFlight: Promise<void> | null = null;
-  /** Counts the connections that a person or an account sign-out ended or replaced here. */
-  let replacements = 0;
 
   const exchange = async (
     refreshToken: string,
     client: { clientId: string; clientSecret?: string | null },
-    options: { publish: boolean; force: boolean; isCurrent: () => boolean },
+    options: { publish: boolean; force: boolean; isCurrent: () => boolean; isSameAccount: () => boolean },
   ): Promise<void> => {
     /** The answer for a connection that is gone must not bring it back, here or in the account. */
     const isReplaced = (): boolean => {
@@ -94,7 +92,7 @@ export function createLinearTokenRefresher(args: {
         // process here (or another machine) reads it instead of exchanging.
         // Also when the store refused it: the spent refresh token must not stay
         // the shared one, or the next process to send it ends the connection everywhere.
-        if (options.publish) await accountSync.publishNow(renewed);
+        if (options.publish && options.isSameAccount()) await accountSync.publishNow(renewed);
       }
       args.logger?.info("linear_sync.oauth_token_refreshed", { expiresAt: result.expiresAt });
       return;
@@ -127,7 +125,8 @@ export function createLinearTokenRefresher(args: {
     client: { clientId: string; clientSecret?: string | null },
     force: boolean,
   ): Promise<void> => {
-    const startedAt = replacements;
+    const isCurrent = accountSync.watchConnection();
+    const isSameAccount = accountSync.watchAccount();
     const plan = await accountSync.planRefresh(current);
     if (!plan.renew) {
       ownedElsewhereUntilMs = Date.now() + LINEAR_REFRESH_OWNER_RECHECK_MS;
@@ -135,7 +134,7 @@ export function createLinearTokenRefresher(args: {
       args.logger?.info("linear_sync.oauth_refresh_skipped_other_owner", {});
       return;
     }
-    const options = { publish: plan.publish, force, isCurrent: () => replacements === startedAt };
+    const options = { publish: plan.publish, force, isCurrent, isSameAccount };
     if (!store.lockDir) {
       await exchange(current.refreshToken, client, options);
       return;
@@ -174,11 +173,6 @@ export function createLinearTokenRefresher(args: {
     /** A new or cleared sign-in, or an adopted one, can move the refresh grant: ask the vault again. */
     forgetOtherOwner(): void {
       ownedElsewhereUntilMs = 0;
-    },
-    /** A sign-in or a sign-out here: a renewal of the earlier connection that still runs saves and publishes nothing. */
-    connectionReplaced(): void {
-      ownedElsewhereUntilMs = 0;
-      replacements += 1;
     },
   };
 }

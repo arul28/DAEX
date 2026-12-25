@@ -214,30 +214,53 @@ function needsPowerShellCallOperator(command: string): boolean {
 const POWERSHELL_OUTPUT_COMMAND = /^(?:echo|write|write-output)$/iu;
 
 /**
- * The other names of a cmdlet that Windows has from the start: an alias, or
- * `Verb-Noun` without its capitals. The aliases are those that Windows
- * PowerShell 5.1 and PowerShell 7 both have: `curl` and `sc` are programs in 7.
+ * The aliases that Windows PowerShell 5.1 and PowerShell 7 both have on Windows.
+ * PowerShell reads an alias before it looks for a program. `curl` and `sc` are
+ * not here: they are programs in 7.
  */
-const POWERSHELL_CMDLET_NAME = new RegExp(
-  "^(?:cat|cd|chdir|clc|clear|compare|copy|cp|cpi|del|diff|dir|erase|foreach|gc|gci|gi|gp|group|iex|irm|iwr|kill|ls|md|measure|mi|mkdir|move|mv|ni"
-  + "|popd|pushd|rd|ren|ri|rm|rmdir|rni|rp|saps|select|si|sl|sleep|sls|sort|sp|spps|spsv|start|tee|type|where"
-  + "|(?:compare|foreach|group|measure|select|sort|tee|where)-object|select-string|read-host|format-(?:custom|hex|list|table|wide)"
-  + "|write-(?:debug|error|host|information|progress|verbose|warning)"
-  + "|(?:add|clear|compress|convertfrom|convertto|copy|disable|enable|expand|export|get|import|install|invoke|join|move|new|out|register|remove"
-  + "|rename|resolve|restart|set|split|start|stop|test|uninstall|unregister|update)-[a-z]+)$",
+const POWERSHELL_ALIAS = new RegExp(
+  "^(?:ac|cat|cd|chdir|clc|clear|clhy|cli|clp|clv|compare|copy|cp|cpi|cpp|cvpa|del|diff|dir|epal|epcsv|erase|fc|fhx|fl|foreach|ft|fw|gal|gc|gci"
+  + "|gcm|gdr|gi|gl|gm|gmo|gp|gps|gpv|group|gsv|gu|gv|help|history|icm|iex|ii|ipal|ipcsv|ipmo|irm|iwr|kill|ls|man|md|measure|mi|mkdir|mount|move"
+  + "|mp|mv|nal|ndr|ni|nmo|nv|ogv|oh|popd|ps|pushd|pwd|rd|rdr|ren|ri|rm|rmdir|rmo|rni|rnp|rp|rv|rvpa|sajb|sal|saps|sasv|select|set|si|sl|sleep"
+  + "|sls|sort|sp|spps|spsv|start|sv|tee|type|where)$",
+  "iu",
+);
+
+/** `Verb-Noun` without its capitals, for the cmdlets that Windows has from the start. */
+const POWERSHELL_BUILT_IN_CMDLET = new RegExp(
+  "^(?:(?:convertfrom|convertto)-[a-z]+|(?:out|unblock)-file|read-host|select-(?:string|xml)|format-(?:custom|hex|list|table|wide)"
+  + "|write-(?:debug|error|eventlog|host|information|progress|verbose|warning)"
+  + "|(?:add|checkpoint|clear|compare|compress|copy|debug|disable|enable|enter|exit|expand|export|foreach|get|group|import|install|invoke|join"
+  + "|measure|move|new|out|pop|push|receive|register|remove|rename|resolve|restart|resume|save|select|set|sort|split|start|stop|suspend|tee|test"
+  + "|uninstall|unregister|update|wait|where)-(?:acl|alias|archive|childitem|cimclass|ciminstance|cimmethod|clipboard|clixml|command|computer"
+  + "|computerinfo|connection|content|counter|credential|csv|culture|date|event|eventlog|executionpolicy|expression|filehash|formatdata|guid|help"
+  + "|history|host|item|itemproperty|itempropertyvalue|job|localuser|location|member|module|null|object|path|printer|process|psdrive"
+  + "|pssession|random|restmethod|scheduledtask|service|sleep|string|timespan|timezone|transcript|type|typedata|unique|uptime|variable"
+  + "|webrequest|winevent|wmiobject))$",
+  "iu",
+);
+
+/**
+ * `Verb-Noun` without its capitals and with a verb of PowerShell: a cmdlet of
+ * any module, or a program such as npm's `test-storybook`.
+ */
+const POWERSHELL_VERB_NAME = new RegExp(
+  "^(?:add|clear|compress|copy|disable|enable|expand|export|get|import|install|invoke|join|move|new|out|register|remove|rename|resolve"
+  + "|restart|set|split|start|stop|test|uninstall|unregister|update)-[a-z]+$",
   "iu",
 );
 
 /**
  * PowerShell runs a script, a cmdlet or a function itself. It builds no native
  * command line, so text escaped for one arrives changed. Any `Verb-Noun` with
- * its capitals counts. Without them the verb must be one of PowerShell's:
- * `docker-compose` is a program.
+ * its capitals counts. Without them only a cmdlet of Windows itself does:
+ * `docker-compose` and npm's `test-storybook` are programs.
  */
 function isPowerShellOwnCommand(command: string): boolean {
   return /\.ps1$/iu.test(command)
     || POWERSHELL_OUTPUT_COMMAND.test(command)
-    || POWERSHELL_CMDLET_NAME.test(command)
+    || POWERSHELL_ALIAS.test(command)
+    || POWERSHELL_BUILT_IN_CMDLET.test(command)
     || /^[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*$/u.test(command);
 }
 
@@ -262,7 +285,7 @@ function isPowerShellParameter(command: string, arg: string): boolean {
   if (POWERSHELL_OUTPUT_COMMAND.test(command)) {
     return /^write-output$/iu.test(command) && /^(?:InputObject|NoEnumerate)$/iu.test(name);
   }
-  return !switchValue || isPowerShellOwnCommand(command);
+  return !switchValue || isPowerShellOwnCommand(command) || POWERSHELL_VERB_NAME.test(command);
 }
 
 /**

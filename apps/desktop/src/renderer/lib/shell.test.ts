@@ -94,6 +94,7 @@ describe("shell helpers", () => {
     ["a script gets its switches", ["C:\\my tools\\x.ps1", "-Dry_Run", "-Confirm:$false"], '& "C:\\my tools\\x.ps1" -Dry_Run -Confirm:$false'],
     ["an alias of a cmdlet gets its switches", ["rm", "-Recurse", "-Confirm:$false", "-ErrorAction:Stop", "dist"], 'rm -Recurse -Confirm:$false -ErrorAction:Stop "dist"'],
     ["a cmdlet has no case", ["remove-item", "-confirm:$false"], "remove-item -confirm:$false"],
+    ["a cmdlet of another module gets its switches", ["remove-vm", "-confirm:$false"], "remove-vm -confirm:$false"],
     ["a cmdlet without capitals gets its text as typed", ["set-content", "a.txt", 'say "hi there"', "", "$(calc)"], 'set-content "a.txt" "say `"hi there`"" "" "`$(calc)"'],
     ["an alias gets its text as typed", ["sls", "-SimpleMatch", '"a b"', "C:\\my logs\\"], 'sls -SimpleMatch "`"a b`"" "C:\\my logs\\"'],
     ["a program gets the value as typed", ["docker-compose", "-Confirm:$false"], 'docker-compose "-Confirm:`$false"'],
@@ -104,10 +105,10 @@ describe("shell helpers", () => {
     }
   });
 
-  it("escapes the quotes of a program with a dash in its name for Windows PowerShell 5.1", () => {
+  it.each(["docker-compose", "test-storybook"])("escapes the quotes of the program %s for Windows PowerShell 5.1", (program) => {
     const line = (...argv: string[]) => commandArrayToWindowsShellLine(argv, { kind: "powershell", shellPath: "powershell.exe" });
-    expect(line("docker-compose", 'say "hi there" now', "")).toBe('docker-compose "say \\`"hi there\\`" now" \'""\'');
-    expect(line("docker-compose", 'x="c d"')).toMatch(/docker-compose --% %ADE_NATIVE_ARGS%$/);
+    expect(line(program, 'say "hi there" now', "")).toBe(program + ' "say \\`"hi there\\`" now" \'""\'');
+    expect(line(program, 'x="c d"')).toMatch(/; [a-z-]+ --% %ADE_NATIVE_ARGS%$/);
   });
 
   // cmd.exe and PowerShell act on these with no space near them, and the command is pasted at one of the two.
