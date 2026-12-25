@@ -842,6 +842,18 @@ it("boots unbooted on-disk parents while failing closed on deleted parents, stal
   const locateErr = await startSubagent("6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f", "err-parent").catch((e: unknown) => e);
   expect(expectedErrorKind(locateErr)).toBe("user");
   expect(startLaunch).not.toHaveBeenCalled();
+
+  // Indeterminate (`undefined` — e.g. open-blocked project) rejects without marking the launch orphaned.
+  const cancelIndet = vi.fn(async () => ({ cancelled: true }));
+  const indetParents = createCloudLaunchParents({
+    chats: { ...service, locateChat: async () => null, locateChatBootingIfFound: async () => undefined },
+    cancelCloudLaunch: cancelIndet,
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  const indetId = "7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a";
+  await expect(indetParents.link({ launchId: indetId, parentChatSessionId: "blocked-parent", permissionLevel: "auto-edit", args: launchArgs() })).rejects.toThrow(/temporarily unavailable/i);
+  indetParents.launchChanged({ launchId: indetId, laneName: "Indet", phase: "running", startedAt: 1 } as never, false);
+  expect(cancelIndet).not.toHaveBeenCalled();
 });
 
 it("aborts host.start cleanly without persisting a record when the parent is deleted mid-gitPreflight", async () => {

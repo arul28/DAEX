@@ -109,10 +109,11 @@ export function createCloudLaunchParents(deps: {
     for (;;) {
       const rebound = chats.parentReboundSince(parentSessionId, requestedAt);
       const id = rebound?.to ?? parentSessionId;
-      let located = await chats.locateChat(id, { boot: false, ...(rebound ? { hint: rebound.toScope } : {}) });
+      let located: Awaited<ReturnType<NonNullable<typeof chats.locateChatBootingIfFound>>> =
+        await chats.locateChat(id, { boot: false, ...(rebound ? { hint: rebound.toScope } : {}) });
       if ((!located || !located.runtime.agentChatService) && options?.bootIfFound) {
         if (chats.locateChatBootingIfFound) {
-          located = (await chats.locateChatBootingIfFound(id, rebound?.toScope ?? null)) ?? null;
+          located = await chats.locateChatBootingIfFound(id, rebound?.toScope ?? null);
         } else if (chats.findChat) {
           const onDiskScope = await chats.findChat(id);
           if (onDiskScope) {
@@ -193,8 +194,21 @@ export function createCloudLaunchParents(deps: {
         }
         return null;
       }
+      if (spawnKind !== "peer" && isParentDeleted(parentId)) {
+        return markOrphaned();
+      }
+      if (located === undefined) {
+        if (spawnKind !== "peer") {
+          deps.logger?.warn("cloud_launch_parents.locate_parent_indeterminate", {
+            launchId: key,
+            parentChatSessionId: parentId,
+          });
+          throw new Error("Parent chat scope is temporarily unavailable.");
+        }
+        return null;
+      }
       const service = located?.runtime.agentChatService;
-      if (spawnKind !== "peer" && (isParentDeleted(parentId) || !located || !service)) {
+      if (spawnKind !== "peer" && (!located || !service)) {
         return markOrphaned();
       }
       if (!machine || !parentSessionId || !located || !service) return null;

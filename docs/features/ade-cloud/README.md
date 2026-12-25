@@ -2766,7 +2766,11 @@ and cloud automations send it with no computer. Routes:
   (`crossScopeChats.ts`) to cancel any still-provisioning Cloud launches while leaving
   started project chats alone. A non-cascade delete with `keepSubagents: true` (for non-moved
   parents) instead prunes only the parent's host-level mirrored cards
-  (`pruneMirroredCardsForDeletedParents`), leaving remote child records and Cloud provisioning alone.
+  (`pruneMirroredCardsForDeletedParents`) and tombstones the deleted parent in
+  `deletedParents` so stale remote heartbeats or local card re-opens cannot revive
+  `activeMirroredCards` (automatically clearing when the parent is live in a booted scope
+  or receives a completion delivery), leaving
+  remote child records and Cloud provisioning alone.
 - **A Mac counts as used from its first report** (it is signed in then), in that
   report's own write: its screen and apps go past its brain, so nothing could
   say later that nobody used it. No sweep and no Retry deletes it. One that

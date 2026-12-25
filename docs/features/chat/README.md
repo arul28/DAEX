@@ -2608,8 +2608,11 @@ written after, since the notice is the dedupe anchor.
   left behind. Subagents in another project go when it is open, and those on
   another machine when it is awake. Non-cascade deletes with `keepSubagents: true`
   (excluding moved-away copies) still prune the deleted parent's host-level mirrored
-  cards (`pruneMirroredCardsForDeletedParents`) without touching its subagents or
-  Cloud provisioning. Undo and Recently
+  cards (`pruneMirroredCardsForDeletedParents`) and tombstone the deleted parent
+  in `deletedParents` against stale remote heartbeats or local card re-opens
+  (clearing automatically when the parent is live in a booted scope or receives a
+  completion delivery), without touching its
+  subagents or Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
   its machine was asleep) reports to the nearest live ancestor, up to the
