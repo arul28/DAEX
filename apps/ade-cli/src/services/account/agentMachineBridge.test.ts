@@ -87,6 +87,7 @@ vi.mock("./accountMachineDirectoryService", async (importActual) => ({
             platform: "darwin",
             lastSeenAt: Date.now(),
           },
+          { machineKey: "machine-trees", deviceId: "device-trees", name: "Trees", online: true, platform: "darwin", lastSeenAt: Date.now() },
           ...["Sleeper before", "Sleeper after"].map((name, index) => ({
             name, machineKey: `machine-sleeper-${index}`, deviceId: `device-sleeper-${index}`, online: true, platform: "linux", lastSeenAt: Date.now(),
             cloud: { state: "running", stateAt: 0 },
@@ -169,6 +170,17 @@ vi.mock("./pairedRemoteConnector", async () => {
             return [
               { projectId: "project-main", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", lastOpenedAt: 2 },
               { projectId: "project-sandbox", rootPath: "/srv/sandbox/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", lastOpenedAt: 1 },
+            ];
+          }
+          // One checkout, and a lane's worktree of it that was opened last.
+          if (args.target.pairedMachine?.machineKey === "machine-trees") {
+            const gitOriginUrl = "https://github.com/example/repo.git";
+            return [
+              { projectId: "project-main", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl, lastOpenedAt: 1, worktreeOf: null },
+              {
+                projectId: "project-worktree", rootPath: "/srv/trees/lane", displayName: "lane", gitOriginUrl, lastOpenedAt: 2,
+                worktreeOf: { rootPath: "/srv/repo", displayName: "repo" },
+              },
             ];
           }
           return [{ projectId: "project-b", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git" }];
@@ -660,6 +672,24 @@ describe("agent machine bridge", () => {
     target.copyRoots["chat-old"] = "refuse";
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 1 });
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 0 });
+  });
+
+  // A lane's worktree registered as a project holds copies too, but only its
+  // own id, path or name picks it.
+  it.each(["repo", "anyProject"] as const)("never moves a chat's %s call onto a linked worktree, nor asks about one", async (kind) => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    target.copyRoots["chat-tree"] = ["/srv/trees/lane"];
+    target.received.length = 0;
+    await bridge.call({
+      machine: "Trees",
+      scope: { kind, originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "lane", action: "list", args: {} } },
+      caller: { chatSessionId: "chat-tree" },
+    });
+    const calls = target.received.filter((entry) => entry.method === "ade/actions/call");
+    expect(calls.map((entry) => [entry.params.name, entry.params.projectId])).toEqual([["run_ade_action", "project-main"]]);
   });
 
   it("does not start a sleeping cloud computer for quiet peer or routeQuietly completions", async () => {

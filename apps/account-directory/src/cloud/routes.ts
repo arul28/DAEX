@@ -48,6 +48,7 @@ import {
   LAUNCH_RUNNER_CHAT_SQL,
   LIVE_RUNNER_OF_LAUNCH_SQL,
   RUNNER_HAS_COMPUTER_MESSAGE,
+  chatsOnLiveComputers,
   handleRunnerChatMove,
   liveRunnerOfLaunchBinds,
   markBorrowedComputerOwed,
@@ -3008,7 +3009,16 @@ async function buildInstancesPayload(
       }
     }
   }
-  const personStopped = await macsStoppedByPerson(env, [...rowById.values()]);
+  const borrowingChats = rows.flatMap((row) => row.runner_chat_id ?? []);
+  const [personStopped, chatComputers] = await Promise.all([
+    macsStoppedByPerson(env, [...rowById.values()]),
+    borrowingChats.length
+      ? chatsOnLiveComputers(env, userId, borrowingChats).catch((error: unknown) => {
+          reportCloudFailure("cloud.runner_chat_place_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+          return null;
+        })
+      : null,
+  ]);
   return {
     data: all
       .filter((instance) => owned.has(instance.id))
@@ -3017,7 +3027,8 @@ async function buildInstancesPayload(
         // Unread spend is left out, never shown as 0.
         const spend = spent ? computerSpendFacts(row, spent.get(instance.id), now) : {};
         if (macHidden && row && isMacRow(row)) return { ...hiddenMacInstance(row), ...spend };
-        return { ...withUseFacts(withUpdateFacts(instance, row, targets), row, personStopped.has(instance.id)), ...spend };
+        const chatPlace = row?.runner_chat_id && chatComputers ? { runnerChatInstanceIds: chatComputers.get(row.runner_chat_id) ?? [] } : {};
+        return { ...withUseFacts(withUpdateFacts(instance, row, targets), row, personStopped.has(instance.id)), ...spend, ...chatPlace };
       }),
   };
 }

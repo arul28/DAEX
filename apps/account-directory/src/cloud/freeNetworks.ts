@@ -34,7 +34,8 @@ export const NETWORK_COUNTS = { copied: 0, device: 1, cloud: 2 } as const;
 
 /** Never fails the request it is read from. */
 export async function noteFreeNetwork(env: GravityEnv, request: Request, account: AccountRow, now: number): Promise<void> {
-  if (accountRules(account) !== "free") return;
+  // A deleted account's sign-in token works for up to an hour more; what it used before the deletion is kept already.
+  if (account.deleted_at != null || accountRules(account) !== "free") return;
   try {
     const hash = await clientPrefixHash(env, request);
     if (!hash) return;
@@ -50,9 +51,9 @@ export async function noteFreeNetwork(env: GravityEnv, request: Request, account
   }
 }
 
-/** The network the account's own devices were last on, for an owner's block; null when none is known, or only DAEX Cloud's. */
-export async function lastFreeNetwork(env: CloudDb, userId: string): Promise<string | null> {
-  const row = await env.DB.prepare("select ip_prefix_hash from cloud_free_ip_accounts where user_id = ? and counts <> ? order by seen_at desc limit 1")
-    .bind(userId, NETWORK_COUNTS.cloud).first<{ ip_prefix_hash: string }>();
+/** The network the account's own devices were last on, for an owner's block; null when none is known, or only DAEX Cloud's. `gone`: its key once deleted. */
+export async function lastFreeNetwork(env: CloudDb, userId: string, gone: string): Promise<string | null> {
+  const row = await env.DB.prepare("select ip_prefix_hash from cloud_free_ip_accounts where user_id in (?, ?) and counts <> ? order by seen_at desc limit 1")
+    .bind(userId, gone, NETWORK_COUNTS.cloud).first<{ ip_prefix_hash: string }>();
   return row?.ip_prefix_hash ?? null;
 }

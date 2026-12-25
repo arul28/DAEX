@@ -1202,31 +1202,40 @@ export async function deleteSavedChatsForLane(
 /**
  * Deletes every saved chat, CLI/shell copy, fork capsule, Git summary and queued
  * message saved under one deleted computer's `machineKey` (`@` menus are owned
- * separately by `deleteMenusWithComputer`).
+ * separately by `deleteMenusWithComputer`). With `workedAfter` (another
+ * computer took its place then), only what had work there later, and the
+ * changes it never read: the rest went along.
  */
 export async function deleteSavedDataForMachine(
   env: CloudEnv,
   userId: string,
   machineKey: string,
+  workedAfter: number | null = null,
 ): Promise<number> {
   const removed = await drainPages(
-    async (limit) => (await env.DB.prepare("select chat_id from cloud_chat_copies where user_id = ? and machine_key = ? limit ?")
-      .bind(userId, machineKey, limit).all<{ chat_id: string }>()).results ?? [],
+    async (limit) => (await env.DB.prepare("select chat_id from cloud_chat_copies where user_id = ?1 and machine_key = ?2 and (?3 is null or last_activity_at > ?3) limit ?4")
+      .bind(userId, machineKey, workedAfter, limit).all<{ chat_id: string }>()).results ?? [],
     async (rows) => {
       let deleted = 0;
       for (const row of rows) {
         if (await deleteSavedChat(env, userId, machineKey, row.chat_id, { followMove: false, keepOwnMenus: true, allowMissingBucket: true })) {
           deleted += 1;
         }
+        if (workedAfter != null) await deleteOrphanedSubagentCopies(env, userId, row.chat_id);
       }
       return deleted;
     },
   );
-  await deleteSessionCopiesForMachine(env, userId, machineKey);
+  await deleteSessionCopiesForMachine(env, userId, machineKey, workedAfter);
+  const editsGone = env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ?").bind(userId, machineKey);
+  if (workedAfter != null) {
+    await editsGone.run();
+    return removed;
+  }
   await deleteCapsulesForMachine(env, userId, machineKey);
   await env.DB.batch([
     env.DB.prepare("delete from cloud_chat_messages where user_id = ? and machine_key = ?").bind(userId, machineKey),
-    env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ?").bind(userId, machineKey),
+    editsGone,
     deleteGitSummariesForMachineStatement(env, userId, machineKey),
   ]);
   return removed;

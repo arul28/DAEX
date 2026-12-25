@@ -1118,8 +1118,15 @@ describe("Codex approvals under a host permission policy", () => {
     await vi.waitFor(() => expect(asked() || answer() !== undefined).toBe(true));
     expect([asked(), answer()]).toEqual(outcome === "card" ? [true, undefined] : [false, outcome]);
     if (outcome !== "card") return;
-    await service.respondToInput({ sessionId: session.id, itemId: "plan-read", decision: "accept" });
+    // A plan judges each run, so Codex gets one approval, also from an answer for the whole chat.
+    await service.respondToInput({ sessionId: session.id, itemId: "plan-read", decision: "accept_for_session" });
     await vi.waitFor(() => expect(answer()).toBe("accept"));
+    // DAEX remembers that answer, and gives it without a card.
+    mockState.emitCodexPayload({
+      jsonrpc: "2.0", id: "plan-again", method: "item/commandExecution/requestApproval",
+      params: { itemId: "plan-again", turnId: "turn-1", command, cwd: tmpRoot },
+    });
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads.find((payload) => payload.id === "plan-again")).toMatchObject({ result: { decision: "accept" } }));
   });
 
   it("in plan mode refuses an MCP call that the policy allows, because it can write", async () => {

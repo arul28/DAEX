@@ -204,7 +204,7 @@ export function cloudFullPriceReasonLine(
     case "outside_agent":
       return "Full price: an outside agent works here";
     case "not_in_use": {
-      if (options?.cloudChatRunner) return "Full price: this chat's ads cover its own computer";
+      if (options?.cloudChatRunner) return "Full price: a chat's ads cover its own computer";
       const span = windowWords(view.windowMinutes);
       return span ? `Full price: no chat in use ${span}` : "Full price: no chat in use lately";
     }
@@ -418,7 +418,7 @@ export function cloudPriceWhyLine(
       return null;
     case "not_in_use": {
       if (options?.cloudChatRunner) {
-        return "Full price: this chat's ads cover its own computer.";
+        return "Full price: a chat's ads cover its own computer.";
       }
       if (chat && view.on) {
         const adRate = price.otherRateMilli <= 0 ? "free" : cloudPriceNowRate({ rateMilli: price.otherRateMilli }, chat.words, chat.unit);

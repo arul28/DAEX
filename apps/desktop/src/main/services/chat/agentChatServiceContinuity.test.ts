@@ -24,6 +24,7 @@ import {
 } from "./agentChatService.testHarness";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as harnessLaunch from "./harnessPresetLaunch";
 
 // These tests poll the real filesystem for a write the service performs
 // asynchronously with no completion receipt to await. vitest's default
@@ -375,6 +376,45 @@ describe("once-per-thread sections across a brain restart", () => {
 
     fourth.service.forceDisposeAll();
     db.close();
+  });
+
+  // Settings saved the same model without its key. The switch stops the provider, so it must not run in a reconnect.
+  it("drops a scout's saved key only after its chat has reconnected", async () => {
+    const launch = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
+      status: "ready", provider: "codex", presetId: null, model: "gpt-5.4", passthroughModelId: true, env: {},
+    });
+    try {
+      const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
+      ctoStateService.updateIdentity({ modelPreferences: { provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" } });
+      const first = createService({ ctoStateService, ctoMemoryService });
+      const { id: sessionId } = await first.service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      await ctoTurn(first.service, sessionId, "What is on fire?");
+      await restart(first.service);
+      const saved = readPersistedChatState(sessionId);
+      writePersistedChatState(sessionId, {
+        ...saved,
+        credentialId: "key-1",
+        continuityRecovery: { state: "required", reason: "unknown", provider: "codex", originalThreadId: saved.threadId!, at: new Date().toISOString() },
+      });
+
+      const { service } = createService({ ctoStateService, ctoMemoryService });
+      const reconcile = async () => {
+        await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+        return readPersistedChatState(sessionId).credentialId;
+      };
+      mockState.delayedCodexMethods.add("thread/resume");
+      const reconnect = service.recoverContinuity({ sessionId, mode: "retry_original" });
+      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+      expect(await reconcile()).toBe("key-1");
+      mockState.delayedCodexMethods.clear();
+      mockState.pendingCodexResponses.splice(0).forEach((answer) => answer());
+      expect(await reconnect).toMatchObject({ ok: true });
+      expect(await reconcile()).toBeUndefined();
+      service.forceDisposeAll();
+      db.close();
+    } finally {
+      launch.mockRestore();
+    }
   });
 
   it("hydrates a state file from before the markers as nothing staged", async () => {

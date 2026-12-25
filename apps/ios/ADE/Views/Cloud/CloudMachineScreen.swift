@@ -234,14 +234,18 @@ struct CloudMachineSizeCard: View {
     }
   }
 
+  /// The size at the price this computer pays for it now.
+  private func atPriceNow(_ tier: CloudPhoneTier) -> CloudPhoneTier {
+    machine.borrowedByCloudChat ? tier : tier.atPriceNow(cloudPricing())
+  }
+
   /// "4 credits an hour now → 1 credit an hour on Medium. 418 credits last about 418 h on Medium."
   private func rates(current: CloudPhoneTier, tier: CloudPhoneTier) -> String {
     // Pricing v3: this computer's own price now, and both prices of the new size.
-    let pricing = cloudPricing()
-    let hours = store.hoursLeftMilli.flatMap { store.words.hoursOn(tier.atPriceNow(pricing), leftMilli: $0) }
-    let line = CloudAdPriceWords(AccountCloudStore.shared.account)?
-      .changeRates(nowMilli: pricing?.computer(machine.id)?.rateMilli, to: tier, words: store.words)
-      ?? store.words.changeRates(from: current.atPriceNow(pricing), to: tier.atPriceNow(pricing))
+    let hours = store.hoursLeftMilli.flatMap { store.words.hoursOn(atPriceNow(tier), leftMilli: $0) }
+    let line = CloudAdPriceWords(AccountCloudStore.shared.account, for: machine)?
+      .changeRates(nowMilli: cloudPricing()?.computer(machine.id)?.rateMilli, to: tier, words: store.words)
+      ?? store.words.changeRates(from: atPriceNow(current), to: atPriceNow(tier))
     return "\(line).\(hours.map { " \($0)" } ?? "")"
   }
 
@@ -260,7 +264,7 @@ struct CloudMachineSizeCard: View {
   private func row(_ tier: CloudPhoneTier, current: CloudPhoneTier, busy: Bool) -> some View {
     let isCurrent = tier.id == current.id
     // Time left at each size, at the price paid now (Free's Small with ads: Unlimited).
-    let now = tier.atPriceNow(cloudPricing())
+    let now = atPriceNow(tier)
     let sameKind = tier.type == current.type
     return Button { ask = tier } label: {
       HStack(spacing: 12) {

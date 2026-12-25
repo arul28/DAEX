@@ -120,6 +120,8 @@ struct CloudServerInstance: Decodable, Equatable {
   let runnerProjectOrigin: String?
   /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
   let runnerChatInstanceIds: [String]?
+  /// The chat that borrowed it runs on a cloud computer itself, so no ad pays for this one.
+  var borrowedByCloudChat: Bool { runnerChatInstanceIds?.isEmpty == false }
 
   struct StatusReason: Decodable, Equatable {
     let code: String?

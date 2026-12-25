@@ -364,7 +364,7 @@ struct ArchiveEverywhereSections: View {
     }
     let live = isLane ? syncService.cloudBorrowedInstances(forLaneId: laneId) : []
     let seen = Set(live.map(\.id))
-    return live + syncService.cloudBorrowedInstances(deletingChats: chats, inLanes: isLane ? [entry.item.id] : nil, on: entry.machine.machineKey)
+    return live + syncService.cloudBorrowedInstances(deletingChats: chats, inLanes: isLane ? [entry.item.id] : nil, on: entry.machine.machineKey ?? syncService.focusedMachineKey)
       .filter { !seen.contains($0.id) }
   }
 

@@ -90,7 +90,8 @@ function rawInputHasShellKey(rawInput: Record<string, unknown> | null): boolean 
  *   model-controlled `title` can NEVER override an explicit non-wrapper tool name.
  * - For all other calls, requires `!kind || kind === "other"` so an `execute`,
  *   `edit`, `delete`, `move`, or `switch_mode` call can never match by title,
- *   and likewise never lets `title` override an explicit tool name.
+ *   and likewise never lets `title` override an explicit tool name. `orReads`
+ *   also takes a call that says it reads, for a caller that then asks a policy.
  */
 export function matchAcpDaexOwnMcpTool(toolCall: {
   kind?: unknown;
@@ -99,7 +100,7 @@ export function matchAcpDaexOwnMcpTool(toolCall: {
   locations?: unknown;
   _meta?: unknown;
   rawInput?: unknown;
-}): { server: DaexOwnMcpServerName; tool: string } | null {
+}, options: { orReads?: boolean } = {}): { server: DaexOwnMcpServerName; tool: string } | null {
   if (Array.isArray(toolCall.locations) && toolCall.locations.length > 0) return null;
 
   const meta = toolCall._meta && typeof toolCall._meta === "object" && !Array.isArray(toolCall._meta)
@@ -142,7 +143,7 @@ export function matchAcpDaexOwnMcpTool(toolCall: {
   }
 
   const kind = typeof toolCall.kind === "string" ? toolCall.kind.trim() : "";
-  if (kind && kind !== "other") return null;
+  if (kind && kind !== "other" && !(options.orReads && /^(?:read|search|fetch)$/.test(kind))) return null;
 
   const candidates = explicitNames.length > 0 ? explicitNames : (title ? [title] : []);
   for (const candidate of candidates) {

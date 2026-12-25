@@ -69,6 +69,8 @@ export type AdeCloudRunnerComputer = AdeCloudComputerFacts & {
   name: string;
   projectOrigin: string | null;
   machineKey: string | null;
+  /** The cloud computers its chat lives on, as the server said: not in the saved copy, a chat moves. */
+  chatInstanceIds?: readonly string[];
 };
 
 export type AdeCloudIndexState = IndexState;
@@ -139,6 +141,7 @@ function parseSavedCloudRunners(raw: unknown): AdeCloudRunnerComputer[] {
       machineKey: typeof row.machineKey === "string" && row.machineKey ? row.machineKey : null,
       state,
       ...(row.os === "mac" ? { os: "mac" as const } : {}),
+      ...(Array.isArray(row.chatInstanceIds) ? { chatInstanceIds: row.chatInstanceIds.filter((id): id is string => typeof id === "string") } : {}),
     }];
   });
 }
@@ -191,7 +194,7 @@ function signature(
   return [
     ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.signedOut ? 1 : 0, computer.restart ?? "", computer.updateFailed ?? ""].join("\u0001")),
     ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}\u0001${computer.signedOut ? 1 : 0}\u0001${computer.facts ? factsSignature(computer.facts) : ""}`),
-    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${factsSignature(runner)}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.chatInstanceIds?.join(",") ?? "?"}\u0001${factsSignature(runner)}`),
   ].join("\u0002");
 }
 
@@ -249,6 +252,7 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
       name: machine.name?.trim() || (machine.os === "mac" ? CLOUD_MAC_NAME : ADE_CLOUD_NAME),
       projectOrigin: machine.runnerProjectOrigin ?? null,
       machineKey: machine.machineKey?.trim() || null,
+      ...(machine.runnerChatInstanceIds ? { chatInstanceIds: machine.runnerChatInstanceIds } : {}),
     }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   noteCloudLaneComputers(computers, cloudComputers, runners);

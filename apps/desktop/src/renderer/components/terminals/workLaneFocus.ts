@@ -42,6 +42,7 @@
  * testable without mounting a list.
  */
 import type { TerminalSessionSummary } from "../../../shared/types";
+import { isLeadSession } from "../../../shared/lead";
 import { isHiddenFromWork } from "../../../shared/types/sessions";
 import {
   attachedShellNestParentId,
@@ -131,7 +132,7 @@ export function workRowFocus(args: {
   nowMs?: number;
 }): WorkRowFocus | null {
   if (args.filingBucket === "snoozed" || args.filingBucket === "settled") return null;
-  const state = sessionCanonicalUiState(canonicalInputFromSummary(args.session));
+  const state = sessionCanonicalUiState(canonicalInputFromSummary(args.session, args.nowMs));
   const phase = state.phase;
   switch (phase) {
     case "needs_you":
@@ -600,29 +601,55 @@ const EMPTY_FOCUS_SESSIONS: readonly TerminalSessionSummary[] = [];
 const EMPTY_FOCUS_ID_SET: ReadonlySet<string> = new Set();
 
 /**
- * Partition a roster into the three Focus queue slices — ungrouped lane chats,
- * unfolded Workstream Group chats (plus nested children), and active Leads
- * (plus nested children) — guarding each `.filter(...)` behind a cheap
- * `.some(...)` scan so the common case allocates nothing.
+ * Partition a roster into the Focus queue slices — ungrouped lane chats,
+ * unfolded Workstream Group chats (plus nested children), active Leads (plus
+ * nested children), and nested children/attached shells owned outside their
+ * lane by a quiet or remote-nested parent — guarding each `.filter(...)` behind
+ * a cheap `.some(...)` scan so the common case allocates nothing.
  */
 export function selectFocusQueueSlices(args: {
   sessions: readonly TerminalSessionSummary[];
   /** Skip the ungrouped slice altogether (e.g. when a single foreign lane is folded). */
   skipUngrouped?: boolean;
+  /** Focus-slice ownership set (live group roots + active Leads). */
   excludedFromUngroupedIds?: ReadonlySet<string>;
+  /**
+   * Optional lane-shape ownership set (computed without `liveGroupRootIds`).
+   * Sessions present here and absent from `excludedFromUngroupedIds` are
+   * nested rows whose parent is quiet (settled/snoozed grouped chat or Lead)
+   * or nested on another machine: they are excluded from `ungrouped` (matching
+   * their lane's `focusRoster`) and returned in `rescuedNested` for evaluation
+   * with lane folding bypassed so an asking (`needs_you`) or overdue-wake row
+   * still reaches Focus and Notch even when unrelated work folds its host lane.
+   */
+  laneOwnedOutsideIds?: ReadonlySet<string>;
   unfoldedGroupIds?: ReadonlySet<string>;
   activeLeadOwnedIds?: ReadonlySet<string>;
 }): {
   ungrouped: readonly TerminalSessionSummary[];
   unfoldedGroup: readonly TerminalSessionSummary[];
   leads: readonly TerminalSessionSummary[];
+  rescuedNested: readonly TerminalSessionSummary[];
 } {
-  const { sessions, skipUngrouped, excludedFromUngroupedIds, unfoldedGroupIds, activeLeadOwnedIds } = args;
+  const {
+    sessions,
+    skipUngrouped,
+    excludedFromUngroupedIds,
+    laneOwnedOutsideIds,
+    unfoldedGroupIds,
+    activeLeadOwnedIds,
+  } = args;
+  const hasUngroupedExclusions = Boolean(
+    (excludedFromUngroupedIds && excludedFromUngroupedIds.size > 0)
+    || (laneOwnedOutsideIds && laneOwnedOutsideIds.size > 0),
+  );
+  const isExcludedFromUngrouped = (id: string): boolean => Boolean(
+    excludedFromUngroupedIds?.has(id) || laneOwnedOutsideIds?.has(id),
+  );
   const ungrouped = skipUngrouped
     ? EMPTY_FOCUS_SESSIONS
-    : excludedFromUngroupedIds && excludedFromUngroupedIds.size > 0
-        && sessions.some((session) => excludedFromUngroupedIds.has(session.id))
-      ? sessions.filter((session) => !excludedFromUngroupedIds.has(session.id))
+    : hasUngroupedExclusions && sessions.some((session) => isExcludedFromUngrouped(session.id))
+      ? sessions.filter((session) => !isExcludedFromUngrouped(session.id))
       : sessions;
   const unfoldedGroup = unfoldedGroupIds && unfoldedGroupIds.size > 0
     && sessions.some((session) => unfoldedGroupIds.has(session.id))
@@ -632,8 +659,18 @@ export function selectFocusQueueSlices(args: {
     && sessions.some((session) => activeLeadOwnedIds.has(session.id))
     ? sessions.filter((session) => activeLeadOwnedIds.has(session.id))
     : EMPTY_FOCUS_SESSIONS;
-  return { ungrouped, unfoldedGroup, leads };
+  const rescuedNested = laneOwnedOutsideIds && laneOwnedOutsideIds.size > 0
+    && laneOwnedOutsideIds !== excludedFromUngroupedIds
+    && sessions.some((session) => laneOwnedOutsideIds.has(session.id) && !excludedFromUngroupedIds?.has(session.id))
+    ? sessions.filter((session) => laneOwnedOutsideIds.has(session.id) && !excludedFromUngroupedIds?.has(session.id))
+    : EMPTY_FOCUS_SESSIONS;
+  return { ungrouped, unfoldedGroup, leads, rescuedNested };
 }
+
+export type WorkFocusOwnershipNesting = {
+  excludedTopLevelIds: ReadonlySet<string>;
+  nestedChildToRootParentId: ReadonlyMap<string, string>;
+};
 
 /**
  * Add to `into` every session of one roster that Work draws OUTSIDE its
@@ -651,14 +688,26 @@ export function selectFocusQueueSlices(args: {
 export function collectOwnedOutsideLaneIds(args: {
   sessions: readonly TerminalSessionSummary[];
   /** This roster's nesting; omitted when a foreign row has none. */
-  nesting?: {
-    excludedTopLevelIds: ReadonlySet<string>;
-    nestedChildToRootParentId: ReadonlyMap<string, string>;
-  };
+  nesting?: WorkFocusOwnershipNesting;
   /** Leads that sit on the top Leads shelf (unarchived, unsnoozed, unsettled). */
   activeLeadIds: ReadonlySet<string>;
   /** Every session in scope, by id, for resolving a nested row's root parent. */
   sessionById: ReadonlyMap<string, TerminalSessionSummary>;
+  /**
+   * Live Workstream Group root session ids across all rosters in scope
+   * (`collectWorkGroupFocus(...).allSessionIds`).
+   *
+   * - **Omitted (lane-shape ownership — folding, quietness, shelving):** a
+   *   nested subagent or attached shell is owned outside its lane whenever its
+   *   resolved root parent is an unarchived, unhidden, non-excluded Workstream
+   *   Group member or Lead (including quiet settled/snoozed parents), so a
+   *   running attached CLI under a quiet parent never folds an unrelated lane.
+   * - **Provided (Focus-slice ownership):** claims nested rows only when their
+   *   root parent is in `activeLeadIds` or `liveGroupRootIds`, so rows whose
+   *   owning Focus slice cannot reclaim them stay distinguishable via
+   *   `laneOwnedOutsideIds \ excludedFromUngroupedIds` (`rescuedNested`).
+   */
+  liveGroupRootIds?: ReadonlySet<string>;
   into: Set<string>;
 }): void {
   const excluded = args.nesting?.excludedTopLevelIds ?? EMPTY_FOCUS_ID_SET;
@@ -669,7 +718,9 @@ export function collectOwnedOutsideLaneIds(args: {
       continue;
     }
     if (!excluded.has(session.id)) {
-      if (session.workGroup) args.into.add(session.id);
+      if (session.workGroup && !session.archivedAt && !isHiddenFromWork(session)) {
+        args.into.add(session.id);
+      }
       continue;
     }
     const rawRootParentId = nestedToRoot?.get(session.id)
@@ -680,9 +731,58 @@ export function collectOwnedOutsideLaneIds(args: {
       args.into.add(session.id);
       continue;
     }
+    if (args.liveGroupRootIds) {
+      if (args.liveGroupRootIds.has(rootParentId)) args.into.add(session.id);
+      continue;
+    }
     const rootParent = args.sessionById.get(rootParentId);
-    if (rootParent?.workGroup && !excluded.has(rootParentId)) {
+    if (
+      rootParent
+      && !rootParent.archivedAt
+      && !isHiddenFromWork(rootParent)
+      && (Boolean(rootParent.workGroup) || isLeadSession(rootParent))
+      && !excluded.has(rootParentId)
+    ) {
       args.into.add(session.id);
+    }
+  }
+}
+
+/**
+ * Add to `into` every session across `rosters` that is either a listed root id
+ * itself or a nested subagent / attached shell whose unwrapped root parent is
+ * in `rootIds`.
+ *
+ * Seeds `into` only with root ids actually present in `rosters` (never copying
+ * unrelated cross-machine ids from `rootIds`), so single-roster callers such as
+ * `focusDesk` can compare `unfoldedGroupOwnedIds.size` against
+ * `allGroupOwnedIds.size` directly to detect whether that machine holds any
+ * folded-group rows.
+ */
+export function collectNestedOwnedByRoots(args: {
+  rosters: readonly {
+    sessions: readonly TerminalSessionSummary[];
+    nesting?: WorkFocusOwnershipNesting;
+  }[];
+  rootIds: ReadonlySet<string>;
+  excludeIds?: ReadonlySet<string>;
+  into: Set<string>;
+}): void {
+  if (args.rootIds.size === 0) return;
+  for (const roster of args.rosters) {
+    const excluded = roster.nesting?.excludedTopLevelIds;
+    const nestedToRoot = roster.nesting?.nestedChildToRootParentId;
+    for (const session of roster.sessions) {
+      if (args.excludeIds?.has(session.id)) continue;
+      if (args.rootIds.has(session.id)) {
+        args.into.add(session.id);
+        continue;
+      }
+      if (!excluded || excluded.size === 0 || !nestedToRoot || !excluded.has(session.id)) continue;
+      const rootParentId = unwrapParentSessionId(
+        nestedToRoot.get(session.id) ?? attachedShellNestParentId(session, nestedToRoot),
+      );
+      if (rootParentId && args.rootIds.has(rootParentId)) args.into.add(session.id);
     }
   }
 }
@@ -774,6 +874,8 @@ export type WorkGroupFocusResult = {
   foldsByGroupKey: ReadonlyMap<string, boolean>;
   foldedSessionIds: ReadonlySet<string>;
   unfoldedSessionIds: ReadonlySet<string>;
+  /** Every live Workstream Group root (`foldedSessionIds` union `unfoldedSessionIds`). */
+  allSessionIds: ReadonlySet<string>;
   waitingSessionIds: ReadonlySet<string>;
 };
 
@@ -781,6 +883,7 @@ export const EMPTY_WORK_GROUP_FOCUS: WorkGroupFocusResult = {
   foldsByGroupKey: new Map(),
   foldedSessionIds: new Set(),
   unfoldedSessionIds: new Set(),
+  allSessionIds: new Set(),
   waitingSessionIds: new Set(),
 };
 
@@ -948,15 +1051,17 @@ export function collectWorkGroupFocus(args: {
   const foldsByGroupKey = new Map<string, boolean>();
   const foldedSessionIds = new Set<string>();
   const unfoldedSessionIds = new Set<string>();
+  const allSessionIds = new Set<string>();
   const waitingSessionIds = new Set<string>();
   for (const [key, list] of membersByKey) {
     const folds = workGroupFolds(list);
     foldsByGroupKey.set(key, folds);
     for (const member of list) {
+      allSessionIds.add(member.id);
       if (folds) foldedSessionIds.add(member.id);
       else unfoldedSessionIds.add(member.id);
       if (member.isWaiting) waitingSessionIds.add(member.id);
     }
   }
-  return { foldsByGroupKey, foldedSessionIds, unfoldedSessionIds, waitingSessionIds };
+  return { foldsByGroupKey, foldedSessionIds, unfoldedSessionIds, allSessionIds, waitingSessionIds };
 }

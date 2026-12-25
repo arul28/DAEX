@@ -263,7 +263,7 @@ struct CloudAdPriceWords: Equatable {
   /// The words for one computer of the account's list.
   @MainActor init?(_ account: CloudPhoneAccount?, for machine: CloudPhoneMachine) {
     self.init(account)
-    adsCoverAnother = machine.runnerChatInstanceIds?.isEmpty == false
+    adsCoverAnother = machine.borrowedByCloudChat
   }
 
   /// These words for one computer; `borrowedByCloudChat`: the chat that borrowed it runs on a cloud computer itself.

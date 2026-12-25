@@ -945,6 +945,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       madeByAgent: input.madeByAgent ?? null,
       ...(input.localCopies && Object.keys(input.localCopies).length ? { localCopies: { ...input.localCopies } } : {}),
     };
+    if (disposed) throw new Error(`${BRAND.NAME} is shutting down.`);
+    if (input.isOrphaned?.()) {
+      throw new AdeExpectedError("The parent chat was deleted before this Cloud launch started.", "user");
+    }
     records.set(launchId, record);
     publish(record);
     logger.info("cloud_lane_launch.started", { launchId, laneId, kind, sizeId: cloud.sizeId });

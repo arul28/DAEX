@@ -735,6 +735,8 @@ export type CloudMachine = {
   runnerChatId?: string | null;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
+  /** The cloud computers the borrowing chat itself lives on (`CloudInstance.runnerChatInstanceIds`); absent when the server didn't say. */
+  runnerChatInstanceIds?: readonly string[];
 };
 
 /**

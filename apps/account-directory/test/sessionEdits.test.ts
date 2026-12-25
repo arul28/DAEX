@@ -172,6 +172,22 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const [deleted] = await box.pending();
     await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: deleted!.updatedAt }] });
     expect(await box.ids()).toEqual(["peer", "stray"]);
+
+    // A size change's new computer has saved nothing yet, and an app still names the old one: the new one hears of it.
+    const resized = await sleepingComputer();
+    resized.exec("update cloud_computers set deleted_at = ?", NOW);
+    resized.exec(
+      `insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+       values ('inst2', 'user-1', 'mk-2', 'Box', 'container', 4, 8, 20, 1000, 'sleeping', ?, ?)`, NOW, NOW,
+    );
+    resized.exec("insert into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values ('inst1', 'inst2', 'user-1', ?)", NOW);
+    await resized.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name", settled: true } });
+    expect((await resized.list()).find((chat) => chat.chatId === "peer")).toMatchObject({ title: "New name", settledAt: new Date(NOW + 1000).toISOString() });
+    expect(await resized.call("POST", "", { sessionIds: ["peer"], edit: { deleted: true } })).toMatchObject({ ok: true, sessionIds: ["peer"] });
+    expect(await resized.ids()).toEqual(["child", "grandchild", "main", "stray"]);
+    const edits = new URL("https://dir.test/cloud/chats/mk-2/edits");
+    const waiting = await routeSessionEdits(new Request(edits, { headers: { [CLOUD_INSTANCE_HEADER]: "inst2" } }), edits.pathname, resized.env, "user-1", NOW + 1000, undefined, async () => {});
+    expect(await waiting!.json()).toMatchObject({ edits: [{ sessionId: "peer", deleted: true }] });
   });
 
   it("hands a waiting delete to the new computer when the chat moves there, so it is not left running", async () => {

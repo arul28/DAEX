@@ -132,7 +132,7 @@ export function NotchDeskFeed(): null {
           isPinned: (laneId: string) => pinned.has(roster.viewLaneId(laneId)),
         };
       });
-      const groupFolds = collectWorkGroupFocus({
+      const groupFocus = collectWorkGroupFocus({
         rosters: preparedRosters.map((entry) => ({
           sessions: entry.roster.sessions,
           filingBuckets: entry.filingBuckets,
@@ -143,7 +143,7 @@ export function NotchDeskFeed(): null {
         seenAtBySessionId,
         busySubagentParentIds: unionBusySubagentParentIds,
         nowMs,
-      }).foldsByGroupKey;
+      });
 
       for (const { roster, filingBuckets, nesting, isPinned } of preparedRosters) {
         const launching = new Map<string, number>();
@@ -162,12 +162,12 @@ export function NotchDeskFeed(): null {
           nowMs,
           parentSessions: parentSessionsById,
           busySubagentParentIds: unionBusySubagentParentIds,
-          groupFolds,
+          groupFocus,
           filingBuckets,
           nesting,
           activeLeadIds: unionActiveLeadIds,
         });
-        const change = memory.observe(roster.machineKey, roster.sessions, area, baseline);
+        const change = memory.observe(roster.machineKey, roster.sessions, area, baseline, nowMs);
         left.push(...change.left);
         for (const id of change.left) onDesk.delete(id);
         for (const entry of change.entered) {

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   RuntimeServiceStillStartingError,
   type ServiceManagerResult,
@@ -18,24 +19,21 @@ export async function connectWhileServiceStarts<T>(args: {
   install: Pick<ServiceManagerResult, "starting" | "message">;
   socketPath: string;
   connect: () => Promise<T>;
-  /** Aborted: nobody waits for the service any more. */
+  /** Aborted: nobody waits for the service any more. Ends the wait, and no other dial starts. */
   signal?: AbortSignal;
   waitMs?: number;
-  sleep?: (ms: number) => Promise<void>;
   pollMs?: number;
-  now?: () => number;
 }): Promise<T> {
-  const now = args.now ?? Date.now;
-  const sleep = args.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  args.signal?.throwIfAborted();
   const pollMs = Math.max(1, args.pollMs ?? 500);
   const waitMs = args.waitMs ?? RUNTIME_SERVICE_STARTING_CONNECT_WAIT_MS;
-  const deadline = now() + (args.install.starting ? Math.max(0, waitMs) : 0);
+  const deadline = Date.now() + (args.install.starting ? Math.max(0, waitMs) : 0);
   for (;;) {
     try {
       return await args.connect();
     } catch (error) {
-      if (args.signal?.aborted) throw error;
-      if (now() >= deadline) {
+      args.signal?.throwIfAborted();
+      if (Date.now() >= deadline) {
         // A `starting` install left a live, supervised brain behind. Even if it
         // outlasted our wait, the supervisor still owns that endpoint, so
         // reporting a plain connect failure — which lets the caller spawn an
@@ -49,7 +47,8 @@ export async function connectWhileServiceStarts<T>(args: {
         }
         throw error;
       }
-      await sleep(pollMs);
+      await delay(pollMs, undefined, { signal: args.signal }).catch(() => undefined);
+      args.signal?.throwIfAborted();
     }
   }
 }

@@ -77,6 +77,7 @@ export function cloudMachineOfInstance(instance: CloudInstance, catalog: CloudCa
     ...(instance.unsupported?.length ? { unsupported: [...instance.unsupported] } : {}),
     ...(instance.botId ? { botId: instance.botId } : {}),
     ...(instance.runnerChatId ? { runnerChatId: instance.runnerChatId, runnerProjectOrigin: instance.runnerProjectOrigin ?? null } : {}),
+    ...(instance.runnerChatInstanceIds ? { runnerChatInstanceIds: instance.runnerChatInstanceIds } : {}),
     ...(lane ? { lane } : {}),
     replacesInstanceId: instance.metadata.ade_moved_from ?? instance.metadata.ade_copied_from ?? null,
     ...(formerMachineKeys.length ? { formerMachineKeys } : {}),

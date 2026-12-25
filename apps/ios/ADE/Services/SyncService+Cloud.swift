@@ -235,6 +235,8 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   let runnerProjectOrigin: String?
   /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
   let runnerChatInstanceIds: [String]?
+  /// The chat that borrowed it runs on a cloud computer itself, so no ad pays for this one.
+  var borrowedByCloudChat: Bool { runnerChatInstanceIds?.isEmpty == false }
 
   private enum CodingKeys: String, CodingKey {
     case instanceId, name, machineKey, state, type, size, shape, shapeId, hoursRate, sleep, pastDue
@@ -2955,21 +2957,22 @@ extension SyncService {
   /// `chatIds` with every side chat and subagent under them that this phone knows, those in another lane left out when `lanes` go.
   /// A chat's live row says whose subagent it is: an older copy still names the parent of a thread that was released.
   private func chatIdsDeletedWith(_ chatIds: Set<String>, inLanes lanes: Set<String>?, on fleetKey: String?, keepsSubagents: Bool) -> Set<String> {
-    // A cloud lane keeps its id when it gets another computer, and its delete takes the chats saved from each.
-    let laneComputer = isCloudFleetKey(fleetKey) ? nil : fleetKey
+    let onCloud = isCloudFleetKey(fleetKey)
     var children: [String: Set<String>] = [:]
     var placed = Set<String>()
     func link(_ parent: String?, _ child: String?) {
       guard let parent = nonEmptyTrimmed(parent), let child = nonEmptyTrimmed(child) else { return }
       children[parent, default: []].insert(child)
     }
-    /// In a lane that stays: another one, or one with the same id on another computer.
+    /// In a lane that stays: another one, or on another computer, where a lane can have the same id.
     func stays(_ lane: String?, on machineKey: () -> String?) -> Bool {
-      guard let lanes, let lane = nonEmptyTrimmed(lane) else { return false }
-      let remote = workParseRemoteLaneId(lane)
-      guard lanes.contains(remote?.laneId ?? lane) else { return true }
-      guard let laneComputer, let chatComputer = remote?.machineKey ?? machineKey() else { return false }
-      return chatComputer != laneComputer
+      guard let lanes else { return false }
+      let lane = nonEmptyTrimmed(lane)
+      let remote = lane.flatMap(workParseRemoteLaneId)
+      if let lane, !lanes.contains(remote?.laneId ?? lane) { return true }
+      guard let fleetKey, let chatComputer = remote?.machineKey ?? machineKey(), chatComputer != fleetKey else { return false }
+      // A cloud lane keeps its id when it gets another computer, and its delete takes the chats saved from each.
+      return !onCloud || !isCloudFleetKey(chatComputer)
     }
     /// `isSubagent` nil: this row doesn't say (an older computer), so the next one does.
     func place(_ child: String, under parent: String?, lane: String?, on machineKey: @autoclosure () -> String?, isSubagent: Bool?) {
@@ -2990,7 +2993,8 @@ extension SyncService {
       for project in machine.projects { project.chats.forEach { placeRow($0, on: machine.machineKey) } }
     }
     personalChatSessions.forEach { placeSummary($0, on: focusedMachineKey) }
-    for (id, chat) in chatSummaryCache { placeSummary(chat, on: cachedChatMachineKey(id)) }
+    // What this phone opened once can be old; what was read since (`unlistedBorrowers`) goes before it.
+    for (id, chat) in chatSummaryCache where unlistedBorrowers[id] == nil || cachedChatMachineKey(id) != nil { placeSummary(chat, on: cachedChatMachineKey(id)) }
     unlistedBorrowers.values.forEach { placeSummary($0.chat, on: $0.machineKey) }
     for row in cloudSavedChats {
       place(row.chatId, under: row.parentChatId, lane: row.laneId, on: cloudFleetKey(accountMachineKey: row.machineKey), isSubagent: row.spawnKind == "subagent" || row.isNativeSubagentCopy)
@@ -3102,6 +3106,8 @@ extension SyncService {
             )
             // Another account since, or a list holds the chat now.
             guard self.accountDataGeneration == account, self.unlistedBorrowersAsked.contains(ask) else { return }
+            // A delete question that is open now names its computer.
+            self.objectWillChange.send()
             self.unlistedBorrowers[chatId] = UnlistedBorrower(machineKey: place.machineKey, chat: chat)
             self.readUnlisted(self.unlistedAbove([chatId], listed: self.listedChatParents), stepsLeft: stepsLeft - 1)
           } catch where error is DecodingError || isRemoteCommandApplicationError(error) {
@@ -3147,10 +3153,13 @@ extension SyncService {
     var chats = Set(borrowed.filter { box in
       box.runnerChatInstanceIds.map { !$0.isEmpty && $0.allSatisfy { $0 == instanceId } } == true
     }.compactMap(\.runnerChatId))
-    if let machineKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey {
-      chats.formUnion(chatIds(on: cloudFleetKey(accountMachineKey: machineKey), accountMachineKey: machineKey, inLane: nil))
-    }
-    return cloudBorrowedInstances(deletingChats: chats, inLanes: Set([laneId.map { workParseRemoteLaneId($0)?.laneId ?? $0 }].compactMap { $0 }))
+    let machineKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey
+    let fleetKey = machineKey.map { cloudFleetKey(accountMachineKey: $0) }
+    if let machineKey, let fleetKey { chats.formUnion(chatIds(on: fleetKey, accountMachineKey: machineKey, inLane: nil)) }
+    let lane = laneId.map { workParseRemoteLaneId($0)?.laneId ?? $0 }
+    // A lane's delete takes what was saved from each computer it had.
+    if let lane { chats.formUnion(cloudSavedChats.filter { $0.laneId == lane }.map(\.chatId)) }
+    return cloudBorrowedInstances(deletingChats: chats, inLanes: Set([lane].compactMap { $0 }), on: fleetKey)
       // A chat that lives on a cloud computer that stays keeps what it borrowed, whatever this phone's lists say.
       .filter { box in box.runnerChatInstanceIds?.allSatisfy { $0 == instanceId } ?? true }
   }

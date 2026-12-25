@@ -200,7 +200,7 @@ struct CloudLaneStatusSheet: View {
   }
 
   /// True when the borrowing chat itself runs on a cloud computer: no ad pays for the borrowed one.
-  private var chatRunsOnCloudComputer: Bool { chatComputer != nil }
+  private var chatRunsOnCloudComputer: Bool { chatComputer != nil || instance?.borrowedByCloudChat == true }
   private var chatComputer: String? {
     if case .borrowed(_, let chatComputer) = subject { return chatComputer }
     return nil

@@ -147,26 +147,14 @@ extension DriverRuntime {
             do {
                 try accessibility.click(
                     element, record: record,
-                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: accessibility.keyWindowId(pid: record.pid), laneId: laneId)
+                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: accessibility.keyWindowIds(pid: record.pid), laneId: laneId)
                         ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
-                    pointerWindow: { [self] in pointerWindow(laneId: laneId, at: $0) }
+                    pointerHit: { [self] in pointerHit(laneId: laneId, at: $0) }
                 )
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
                 // No press action at all, as on a custom-drawn view or a web
                 // group: click where it is drawn instead. Its answer, or its
                 // refusal, is the truth about this click from here on.
-                // On a text field it would also take the keyboard that the
-                // click above left to another lane or to a person. When this
-                // lane has the main display, as on a DAEX Cloud Mac, only
-                // another lane can lose it.
-                if ObservedElement.typedRoles.contains(record.role) {
-                    let key = accessibility.keyWindowId(pid: record.pid)
-                    let owner = key.flatMap { windows.ownership.owner(ofWindow: Int($0)) }
-                    if owner.map({ $0 != laneId }) ?? !windows.isPrimaryDisplayLane(laneId),
-                       !canMoveKeyboard(of: record.pid, from: key, laneId: laneId) {
-                        throw Self.keyboardRefusal(pid: record.pid)
-                    }
-                }
                 return try backgroundCommand(laneId: laneId, command: "click", payload: payload)
             }
             return ["resolvedIndex": .int(record.index)]
@@ -748,7 +736,7 @@ extension DriverRuntime {
         }
         // One window-server snapshot for the whole command, so a drag's two
         // ends are hit-tested against the same world.
-        let rows = Self.onScreenRows()
+        let rows = onScreenRows()
         let report: BackgroundInput.Report
         let target: BackgroundInput.Target
         switch command {
@@ -847,33 +835,50 @@ extension DriverRuntime {
         placement: DisplayPlacement,
         rows: [WindowHitTest.WindowServerRow]
     ) -> WindowHitCandidate? {
-        let lane = windows.listWindows(laneId: laneId)
-        let candidates = WindowHitTest.backgroundCandidates(
-            rows,
-            laneWindowIds: Set(lane.map(\.id)),
-            lanePids: Set(lane.map(\.pid)),
-            display: placement.frame
-        )
-        return WindowHitTest.window(at: point, in: candidates)
+        let lane = windows.listWindows(laneId: laneId), listed = Set(lane.map(\.id))
+        // A panel or a sheet of another lane that shares the display is no
+        // window of this one, also when both have a window of its app.
+        return WindowHitTest.backgroundCandidates(
+            rows, laneWindowIds: listed, lanePids: Set(lane.map(\.pid)), display: placement.frame
+        ).first {
+            $0.frame.contains(point)
+                && (listed.contains($0.windowId) || !windows.isHeldByAnotherLane([$0.windowId], than: laneId))
+        }
     }
 
-    /// The window that a background click at a point goes to now, or nil when
-    /// that click would find none. What decides if an element is covered must
+    /// The hidden window that draws an Open or Save panel at a point; nil for any
+    /// other window. The app draws its accessory view in a window of its own there.
+    private func panelPart(
+        of hit: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
+    ) -> WindowHitCandidate? {
+        guard let service = windows.panelService(behind: hit) else { return nil }
+        let named = accessibility.hiddenWindowId(pid: hit.pid, at: point, onScreen: Set(rows.map(\.windowId)))
+            .flatMap(windows.hiddenWindow)
+        return named.flatMap { $0.pid == hit.pid && $0.frame.contains(point) ? $0 : nil } ?? service
+    }
+
+    /// Where a background click at a point goes now, or nil when that click
+    /// would find no window. What decides if an element is covered must
     /// ask this, and never build its own list of windows: such a list let a
     /// click through to the panel of another app, and saw a cover in the window
     /// of another lane that shares the display.
-    private func pointerWindow(laneId: String, at point: CGPoint) -> CGWindowID? {
+    private func pointerHit(laneId: String, at point: CGPoint) -> PointerHit? {
         guard let placement = windows.placement(forLane: laneId), placement.frame.contains(point) else { return nil }
-        return backgroundHit(laneId: laneId, at: point, placement: placement, rows: Self.onScreenRows())?.windowId
+        let rows = onScreenRows()
+        return backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows).map {
+            PointerHit(
+                windowId: $0.windowId, onScreen: Set(rows.map(\.windowId)),
+                drawnBy: panelPart(of: $0, at: point, rows: rows)?.pid ?? $0.pid
+            )
+        }
     }
 
     /// The window a background command acts on.
     ///
-    /// Refused when its app is the one the user is working in — frontmost,
-    /// with a window on their own screen. The focus records make the clicked
-    /// window key inside its app, so the user's next keystrokes would go to
-    /// the lane's window. A real click does the same, which is why that case
-    /// stays behind the lease.
+    /// Refused when a person or another lane would lose the keyboard: see
+    /// `canMoveKeyboard`. The focus records make the clicked window key inside
+    /// its app, so their next keystrokes would go to this lane's window. A real
+    /// click does the same, which is why that case stays behind the lease.
     private func backgroundTarget(
         laneId: String,
         at point: CGPoint,
@@ -886,21 +891,19 @@ extension DriverRuntime {
                 message: "No window of this lane is under (\(Int(point.x)), \(Int(point.y))). Observe first and aim inside a window."
             )
         }
-        if backgroundInput.frontmostPid() == hit.pid,
-           WindowHitTest.hasWindowOnUserScreen(
-               rows, pid: hit.pid, keyWindow: accessibility.keyWindowId(pid: hit.pid),
-               laneDisplays: Self.adeDisplayFrames(including: placement.frame)
-           ) {
+        guard canMoveKeyboard(of: hit.pid, from: accessibility.keyWindowIds(pid: hit.pid), laneId: laneId) else {
             throw Self.keyboardRefusal(pid: hit.pid)
         }
-        return BackgroundInput.Target(pid: hit.pid, windowId: hit.windowId, frame: hit.frame)
+        return BackgroundInput.Target(
+            pid: hit.pid, windowId: hit.windowId, frame: hit.frame, panelPart: panelPart(of: hit, at: point, rows: rows)
+        )
     }
 
     private static func keyboardRefusal(pid: pid_t) -> DriverError {
         let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "That app"
         return DriverError(
             code: DriverErrorCode.inputLeaseRequired,
-            message: "\(appName) is the app the user is working in, and acting on its window here would take its keyboard focus from them. Ask for the lease and repeat with --real, or open a separate copy with ade mac-desktop open."
+            message: "\(appName) is in front, and the user or another lane has its keyboard. Acting on its window here would take the keyboard from them. Ask for the lease and repeat with --real, or open a separate copy with ade mac-desktop open."
         )
     }
 
