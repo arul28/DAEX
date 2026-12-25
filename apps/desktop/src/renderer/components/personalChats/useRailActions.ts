@@ -33,7 +33,7 @@ import {
 import { showToast } from "../app/toast/toastStore";
 import { renameBot } from "../bots/avatar/botLookRegistry";
 import { deleteBotAsPerson, deleteBotConfirmCopy } from "../bots/botActions";
-import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import type { PersonalChatRow } from "./personalChatMachines";
 import type { ChatItem, RailItem, RowMenuState, ScoutItem } from "./railModel";
@@ -65,14 +65,10 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
     ...scouts.map((bot) => bot.status?.sessionId ?? null),
     ...chats.map((chat) => chat.sessionId),
   ];
-  const withRunnerLead = (message: string, subject: "chat" | "chats" | "items") => {
-    const warning = borrowedRunnersWarningForChats(runnerChatIds, subject);
-    return warning ? `${warning} ${message}` : message;
-  };
   if (chats.length === 1 && scouts.length === 0) {
     return {
       title: `Delete "${sessionTitle(chats[0]!)}"?`,
-      message: withRunnerLead("This permanently removes the chat and its history.", "chat"),
+      message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "chat"), "This permanently removes the chat and its history."),
       confirmLabel: "Delete",
       cancelLabel: "Keep it",
     };
@@ -85,7 +81,7 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
     ].filter(Boolean).join(" and ");
     return {
       title: `Delete ${parts}?`,
-      message: withRunnerLead("Their chats and history go for good on every computer.", "items"),
+      message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "items"), "Their chats and history go for good on every computer."),
       confirmLabel: `Delete ${total}`,
       cancelLabel: "Keep them",
     };
@@ -93,14 +89,14 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
   if (scouts.length > 0) {
     return {
       title: `Delete ${scouts.length} ${BRAND.BOTS_NOUN}?`,
-      message: withRunnerLead("Their chats, memory, routines and local triggers go for good on every computer.", "items"),
+      message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "items"), "Their chats, memory, routines and local triggers go for good on every computer."),
       confirmLabel: `Delete ${scouts.length}`,
       cancelLabel: "Keep them",
     };
   }
   return {
     title: `Delete ${chats.length} chats?`,
-    message: withRunnerLead("This permanently removes the selected chats and their history.", "chats"),
+    message: withBorrowedLead(borrowedRunnersWarningForChats(runnerChatIds, "chats"), "This permanently removes the selected chats and their history."),
     confirmLabel: `Delete ${chats.length}`,
     cancelLabel: "Keep them",
   };

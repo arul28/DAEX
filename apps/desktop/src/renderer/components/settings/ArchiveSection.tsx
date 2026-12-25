@@ -25,6 +25,7 @@ import { useEveryCopyRead } from "../../state/everyCopyRead";
 import { CopyReadErrors, CopyReadsPending, KindFilterSearchBar, LaneColorMark, machineHint } from "./EveryCopyList";
 import { MetaLine } from "./MetaLine";
 import { NoProjectCopyNotice } from "./ProjectCopyScope";
+import { borrowedRunnersWarningForChats, borrowedRunnersWarningForLanes, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
 
 /**
  * Settings → Deleted & Archived → Archive: every lane, chat and shell you
@@ -429,11 +430,26 @@ export function ArchiveSection() {
     if (targets.length === 0) return;
     const refs = targets.map((row) => toRef(row.item));
     const hasLane = refs.some((ref) => ref.kind === "lane");
+    const laneIds = targets.filter((row) => row.item.kind === "lane").map((row) => row.item.id);
+    const laneIdSet = new Set(laneIds);
+    const chatIds = targets
+      .filter((row) => row.item.kind !== "lane" && (!row.item.laneId || !laneIdSet.has(row.item.laneId)))
+      .map((row) => row.item.id);
+    const extraSessions = rows
+      .filter((row) => row.item.kind !== "lane")
+      .map(({ item }) => ({ id: item.id, laneId: item.laneId, orchestrationParentSessionId: item.parentChatId }));
+    const laneWarning = laneIds.length > 0
+      ? borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", extraSessions)
+      : null;
+    const chatWarning = chatIds.length > 0
+      ? borrowedRunnersWarningForChats(chatIds, chatIds.length === 1 ? "chat" : "chats", extraSessions)
+      : null;
+    const baseMessage = hasLane
+      ? "Gone for good — transcripts and lane folders too. Branches stay. Any subagents are deleted too."
+      : "Gone for good — transcripts too. Any subagents are deleted too.";
     const ok = await confirmDialog({
       title: `Delete ${describeRefs(refs)}?`,
-      message: hasLane
-        ? "Gone for good — transcripts and lane folders too. Branches stay. Any subagents are deleted too."
-        : "Gone for good — transcripts too. Any subagents are deleted too.",
+      message: withBorrowedLead(laneWarning, withBorrowedLead(chatWarning, baseMessage)),
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -475,7 +491,7 @@ export function ArchiveSection() {
       setBusy(false);
       reloadRows(targets);
     }
-  }, [reloadRows, report]);
+  }, [reloadRows, report, rows]);
 
   const selectedRows = React.useMemo(
     () => visible.filter((row) => selected.has(row.key)),

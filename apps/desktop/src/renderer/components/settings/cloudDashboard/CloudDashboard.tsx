@@ -82,7 +82,7 @@ import {
 } from "./cloudDashboardModel";
 import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffered, cloudLaneLifeAvailable } from "../../cloudLane/cloudLaneActions";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm, useCloudLaneDeletes, type CloudLaneDeletePhase } from "../../cloudLane/deleteCloudLane";
-import { isKnownCloudChatId } from "../../cloudLane/cloudRunnerDeleteNotice";
+import { isKnownCloudChatId } from "../../../state/knownCloudChat";
 import { cloudLaneJobFor, cloudLaneJobVisible, refreshCloudLanesWithoutComputer, useCloudLaneJobs, useCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { CloudLaneJobCard } from "../../cloudLane/CloudLaneJobCard";
 import { cloudLaneJobPresentation } from "../../cloudLane/cloudLaneJobPresentation";

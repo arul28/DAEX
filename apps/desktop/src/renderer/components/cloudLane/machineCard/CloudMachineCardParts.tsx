@@ -395,7 +395,6 @@ function useCompactPill(multi: boolean) {
 export function DuskPill({
   glyph,
   os,
-  tag,
   borrowed = false,
   multi = false,
   stateWord,
@@ -408,9 +407,7 @@ export function DuskPill({
 }: {
   glyph: ReactNode;
   os: string;
-  /** Optional middle word when multiple pills show side by side (e.g. "borrowed"). */
-  tag?: string;
-  /** Subtle visual distinction for a borrowed computer pill when shown beside another pill. */
+  /** Subtle visual distinction and "borrowed" label for a borrowed computer pill when shown beside another pill. */
   borrowed?: boolean;
   /** True when two or more cloud pills sit side by side in the header. */
   multi?: boolean;
@@ -445,10 +442,10 @@ export function DuskPill({
       <span className="adecm-pill-os" aria-hidden="true">{glyph}</span>
       <span className="adecm-pill-label">
         {os}
-        {tag ? (
+        {borrowed ? (
           <>
             <span aria-hidden="true">·</span>
-            <em className="adecm-pill-tag">{tag}</em>
+            <em className="adecm-pill-tag">borrowed</em>
           </>
         ) : null}
         <span aria-hidden="true">·</span>

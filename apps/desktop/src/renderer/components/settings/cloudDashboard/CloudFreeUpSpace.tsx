@@ -8,7 +8,7 @@ import { Dialog, confirmDialog } from "../../ui/dialog";
 import { cleanupOrder, lastRunText, type DashLane } from "./cloudDashboardModel";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane } from "../../cloudLane/cloudLaneActions";
 import { CLOUD_LANE_JOB_RESULT_MS } from "../../cloudLane/deleteCloudLane";
-import { borrowedRunnersWarningForCloudInstances } from "../../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances, withBorrowedLead } from "../../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { BRAND } from "../../../../shared/brand";
 
@@ -71,7 +71,10 @@ export function CloudFreeUpSpace({
       setBusy(false);
       const ok = await confirmDialog({
         title: risky.length === 1 ? `${risky[0]!.name} has work that isn't on GitHub` : `${risky.length} lanes have work that isn't on GitHub`,
-        message: `${runnerWarning ? `${runnerWarning} ` : ""}${risky.map((lane) => lane.name).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it. To keep the work, pick "Keep the lane, free its computer" instead: ${BRAND.NAME} pushes it first and keeps its chats.`,
+        message: withBorrowedLead(
+          runnerWarning,
+          `${risky.map((lane) => lane.name).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it. To keep the work, pick "Keep the lane, free its computer" instead: ${BRAND.NAME} pushes it first and keeps its chats.`,
+        ),
         confirmLabel: "Delete anyway",
         destructive: true,
       });

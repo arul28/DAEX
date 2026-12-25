@@ -5,7 +5,7 @@ import { confirmDialog } from "../ui/dialog";
 import { withChatPin } from "./chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
-import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
 
 /**
  * Which side chat each main chat has, as this window last heard it.
@@ -329,7 +329,7 @@ export async function endSideChatWithConfirm(args: {
   const runnerWarning = borrowedRunnersWarningForChats([shownSideSessionId], "chat");
   const end = await confirmDialog({
     title: "End the side chat?",
-    message: `${runnerWarning ? `${runnerWarning} ` : ""}It is deleted for good. You can start a new one from the chat's actions.`,
+    message: withBorrowedLead(runnerWarning, "It is deleted for good. You can start a new one from the chat's actions."),
     confirmLabel: "End side chat",
     destructive: true,
   });

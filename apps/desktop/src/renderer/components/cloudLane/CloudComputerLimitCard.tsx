@@ -23,7 +23,7 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { KeepChatsCheckbox, deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
-import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances, withBorrowedLead } from "./cloudRunnerDeleteNotice";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
@@ -189,12 +189,14 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
         {deleteLane ? (
           <>
             <p className="adecl-limit-what">
-              {deleteRunnerWarning ? `${deleteRunnerWarning} ` : ""}
-              {deleteLane.hasLane === false
-                ? "This computer has no lane, so only the computer goes."
-                : keepChats
-                  ? `The lane and its computer are deleted; its chats stay in Work. ${BRAND.NAME} asks first if any work isn't on GitHub.`
-                  : `The lane, its computer and its chats are deleted. ${BRAND.NAME} asks first if any work isn't on GitHub.`}
+              {withBorrowedLead(
+                deleteRunnerWarning,
+                deleteLane.hasLane === false
+                  ? "This computer has no lane, so only the computer goes."
+                  : keepChats
+                    ? `The lane and its computer are deleted; its chats stay in Work. ${BRAND.NAME} asks first if any work isn't on GitHub.`
+                    : `The lane, its computer and its chats are deleted. ${BRAND.NAME} asks first if any work isn't on GitHub.`,
+              )}
             </p>
             {deleteLane.hasLane !== false ? <KeepChatsCheckbox checked={keepChats} onChange={setKeepChats} /> : null}
           </>

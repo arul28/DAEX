@@ -1,18 +1,63 @@
+import { BRAND } from "../../../shared/brand";
+import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import type { TerminalSessionSummary } from "../../../shared/types";
 import {
   adeCloudLaneComputersNow,
   adeCloudRunnersNow,
-  cloudRunnerDeleteSentence,
   cloudRunnersForChats,
-  isAdeCloudComputer,
   type AdeCloudRunnerComputer,
-  type CloudRunnerDeleteSubject,
 } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi } from "../../state/appStore";
-import { savedChatIdsForLanes, savedChatLocationForSession } from "../../state/cloudSavedChats";
+import { savedChatIdsForLanes } from "../../state/cloudSavedChats";
 import { cachedSessionsNow } from "../../lib/sessionListCache";
 
-type SessionLike = Pick<TerminalSessionSummary, "id" | "laneId" | "orchestrationParentSessionId" | "sideChatSessionId">;
+export type CloudRunnerDeleteSubject = "chat" | "chats" | "lane" | "lanes" | "scout" | "items";
+
+const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
+  chat: "this chat borrowed",
+  chats: "these chats borrowed",
+  lane: "this lane's chats borrowed",
+  lanes: "these lanes' chats borrowed",
+  scout: "this scout borrowed",
+  items: "they borrowed",
+};
+
+/**
+ * First-line warning for a delete confirm when deleting chats or lanes also
+ * deletes borrowed DAEX Cloud computers. Null when none were borrowed.
+ */
+export function cloudRunnerDeleteSentence(
+  runners: readonly Pick<AdeCloudRunnerComputer, "os">[],
+  subject: CloudRunnerDeleteSubject,
+): string | null {
+  if (!runners.length) return null;
+  const by = BORROWED_BY_PHRASE[subject];
+  if (runners.length === 1) {
+    const what = runners[0]!.os === "mac" ? `the ${CLOUD_MAC_NAME}` : `the ${BRAND.CLOUD_NAME} computer`;
+    return `This also deletes ${what} ${by}. Anything saved only on it is gone.`;
+  }
+  const macCount = runners.filter((runner) => runner.os === "mac").length;
+  const linuxCount = runners.length - macCount;
+  const what = macCount === 1 && linuxCount === 1
+    ? `the ${BRAND.CLOUD_NAME} computer and ${CLOUD_MAC_NAME}`
+    : linuxCount === 0
+      ? `the ${macCount} ${BRAND.CLOUD_NAME} Macs`
+      : `the ${runners.length} ${BRAND.CLOUD_NAME} computers`;
+  return `This also deletes ${what} ${by}. Anything saved only on them is gone.`;
+}
+
+/** Prefix a delete confirmation message with a borrowed-runner warning when present. */
+export function withBorrowedLead(
+  warning: string | null | undefined,
+  message: string,
+  separator = " ",
+): string {
+  return warning ? `${warning}${separator}${message}` : message;
+}
+
+type SessionLike = Pick<TerminalSessionSummary, "id" | "orchestrationParentSessionId" | "sideChatSessionId"> & {
+  laneId?: string | null;
+};
 
 function allKnownSessions(extraSessions?: Iterable<SessionLike> | null): SessionLike[] {
   const seen = new Set<string>();
@@ -88,8 +133,8 @@ export function borrowedRunnersWarningForChats(
   chatIds: Iterable<string | null | undefined>,
   subject: CloudRunnerDeleteSubject,
   extraSessions?: Iterable<SessionLike> | null,
-  runners: readonly AdeCloudRunnerComputer[] = adeCloudRunnersNow(),
 ): string | null {
+  const runners = adeCloudRunnersNow();
   if (!runners.length) return null;
   const sessions = allKnownSessions(extraSessions);
   const expanded = expandWithDescendants(chatIds, sessions);
@@ -126,8 +171,8 @@ export function borrowedRunnersWarningForLanes(
 export function borrowedRunnersWarningForCloudInstances(
   instanceIds: Iterable<string | null | undefined>,
   subject: "lane" | "lanes",
-  runners: readonly AdeCloudRunnerComputer[] = adeCloudRunnersNow(),
 ): string | null {
+  const runners = adeCloudRunnersNow();
   if (!runners.length) return null;
   const ids = new Set<string>();
   for (const raw of instanceIds) {
@@ -139,30 +184,4 @@ export function borrowedRunnersWarningForCloudInstances(
     .filter((computer) => ids.has(computer.instanceId))
     .map((computer) => computer.laneId);
   return borrowedRunnersWarningForLanes(laneIds, subject, null, runners);
-}
-
-/**
- * Whether `chatId` is known in this window's in-memory state to live on a DAEX
- * Cloud computer (used by Settings › DAEX Cloud to word a borrowed runner's
- * full-price reason accurately).
- */
-export function isKnownCloudChatId(chatId: string | null | undefined): boolean {
-  const id = chatId?.trim();
-  if (!id) return false;
-  if (savedChatLocationForSession(id) != null) return true;
-  const cloudLaneIds = new Set(adeCloudLaneComputersNow().map((computer) => computer.laneId));
-  if (cachedSessionsNow().some((session) => session.id === id && session.laneId != null && cloudLaneIds.has(session.laneId))) return true;
-  const cross = rootAppStoreApi.getState().crossMachineLanesByMachineId;
-  for (const entry of Object.values(cross)) {
-    const entryIsCloud = isAdeCloudComputer({
-      machineKey: entry.machineId,
-      targetId: entry.binding?.kind === "remote" ? entry.binding.targetId : null,
-      hostname: entry.binding?.kind === "remote" ? entry.binding.hostname : null,
-    });
-    for (const session of entry.sessions) {
-      if (session.id !== id) continue;
-      if (entryIsCloud || (session.laneId != null && cloudLaneIds.has(session.laneId))) return true;
-    }
-  }
-  return false;
 }

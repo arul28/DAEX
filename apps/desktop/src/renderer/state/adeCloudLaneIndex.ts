@@ -11,7 +11,6 @@ import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { isAdeCloudTargetId } from "../../shared/adeCloud/binding";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import { chatLaunchStore } from "./chatLaunchStore";
-import { BRAND } from "../../shared/brand";
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
 import { cloudConnectionMachineKey, isCloudConnectionTarget, subscribeCloudConnectionTargets } from "./cloudSavedChats";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
@@ -546,41 +545,6 @@ export function cloudRunnersForChat(
   const id = chatId?.trim();
   if (!id) return EMPTY_RUNNERS;
   return cloudRunnersForChats([id], runners);
-}
-
-export type CloudRunnerDeleteSubject = "chat" | "chats" | "lane" | "lanes" | "scout" | "items";
-
-const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
-  chat: "this chat borrowed",
-  chats: "these chats borrowed",
-  lane: "this lane's chats borrowed",
-  lanes: "these lanes' chats borrowed",
-  scout: "this scout borrowed",
-  items: "they borrowed",
-};
-
-/**
- * First-line warning for a delete confirm when deleting chats or lanes also
- * deletes borrowed DAEX Cloud computers. Null when none were borrowed.
- */
-export function cloudRunnerDeleteSentence(
-  runners: readonly Pick<AdeCloudRunnerComputer, "os">[],
-  subject: CloudRunnerDeleteSubject,
-): string | null {
-  if (!runners.length) return null;
-  const by = BORROWED_BY_PHRASE[subject];
-  if (runners.length === 1) {
-    const what = runners[0]!.os === "mac" ? `the ${CLOUD_MAC_NAME}` : `the ${BRAND.CLOUD_NAME} computer`;
-    return `This also deletes ${what} ${by}. Anything saved only on it is gone.`;
-  }
-  const macCount = runners.filter((runner) => runner.os === "mac").length;
-  const linuxCount = runners.length - macCount;
-  const what = macCount === 1 && linuxCount === 1
-    ? `the ${BRAND.CLOUD_NAME} computer and ${CLOUD_MAC_NAME}`
-    : linuxCount === 0
-      ? `the ${macCount} ${BRAND.CLOUD_NAME} Macs`
-      : `the ${runners.length} ${BRAND.CLOUD_NAME} computers`;
-  return `This also deletes ${what} ${by}. Anything saved only on them is gone.`;
 }
 
 /**

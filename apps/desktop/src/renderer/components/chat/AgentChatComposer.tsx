@@ -64,6 +64,7 @@ import {
   stopModeStopsChildren,
 } from "../../../shared/chatStopModes";
 import { CLOUD_LANE_LABELS, type CloudLaneProvider } from "../../../shared/cloudLanes";
+import type { CloudComputerOs } from "../../../shared/cloudMac";
 import {
   buildChatContextAttachmentPrompt,
   chatContextAttachmentKey,
@@ -3147,7 +3148,7 @@ function AgentChatComposerImpl({
   onSearchMentions?: (query: string) => Promise<ChatMentionSuggestion[]>;
   onSearchPullRequests?: (query: string) => Promise<ComposerPrSuggestion[]>;
   /** When this chat runs on a DAEX Cloud computer, its OS so `@DAEX Cloud` offers only the other OS. */
-  hostCloudOs?: "linux" | "mac" | null;
+  hostCloudOs?: CloudComputerOs | null;
   onExecutionModeChange?: (mode: AgentChatExecutionMode) => void;
   onInteractionModeChange?: (mode: AgentChatInteractionMode) => void;
   onClaudeModeChange?: (mode: AgentChatClaudePermissionMode) => void;

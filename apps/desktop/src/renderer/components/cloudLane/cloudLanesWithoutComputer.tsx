@@ -22,7 +22,7 @@ import { showToast } from "../app/toast/toastStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
-import { borrowedRunnersWarningForLanes } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForLanes, withBorrowedLead } from "./cloudRunnerDeleteNotice";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { captureError } from "../../../shared/sentry/capture";
@@ -461,12 +461,14 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
   const count = row.sessions.length;
   const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
   const runnerWarning = borrowedRunnersWarningForLanes([row.laneId], "lane", row.sessions);
-  const lead = runnerWarning ? `${runnerWarning} ` : "";
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
-    message: row.kept
-      ? `${lead}Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`
-      : `${lead}${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
+    message: withBorrowedLead(
+      runnerWarning,
+      row.kept
+        ? `Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`
+        : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
+    ),
     icon: <CloudMark size={16} brand />,
     confirmLabel: CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL,
     destructive: true,

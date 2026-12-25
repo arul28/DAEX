@@ -697,7 +697,7 @@ import {
 } from "./draftAttachmentTransfer";
 import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } from "./chatNotice";
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
-import { isCloudMacInstanceId } from "../../../shared/cloudMac";
+import { isCloudMacInstanceId, type CloudComputerOs } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { hasHeldAttachmentBytesInMemory, holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
@@ -9214,7 +9214,7 @@ function AgentChatPaneContent({
   const chatCloudRunner = useActiveCloudRunnerForChat(sponsoredSlotHidden || ownCloudInstanceId ? null : renderedSessionId);
   const chatCloudInstanceId = ownCloudInstanceId ?? chatCloudRunner?.instanceId ?? null;
   const isBorrowedRunnerChat = ownCloudInstanceId == null && chatCloudRunner != null;
-  // Refresh the cached cloud computer list only when a local chat's remote work
+  // Refresh the cached cloud computer list only when a chat's remote work
   // touches DAEX Cloud (avoiding unnecessary account reads for personal Macs).
   const cloudRemoteWorkKeys = selectedSession?.remoteWork
     ?.filter((use) => (
@@ -28836,11 +28836,11 @@ function AgentChatPaneContent({
       : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
   );
 
-  const composerHostCloudOs: "linux" | "mac" | null = chatCloudComputer
+  const composerHostCloudOs: CloudComputerOs | null = chatCloudComputer
     ? (chatCloudComputer.os === "mac" ? "mac" : "linux")
     : ownCloudInstanceId
       ? adeCloudOsForInstanceId(ownCloudInstanceId, cloudLaneIndex)
-      : (!chatScope && chatCloudLane ? (chatCloudLane.os === "mac" ? "mac" : "linux") : null);
+      : null;
 
   const composerElement = (
       <LiveDraftComposer

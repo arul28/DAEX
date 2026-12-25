@@ -1,7 +1,7 @@
 import { BRAND } from "../../../shared/brand";
 import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
-import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForChats, withBorrowedLead } from "../cloudLane/cloudRunnerDeleteNotice";
 import { botRecordOf } from "./avatar/botLookRegistry";
 
 /** The one confirm copy for deleting a scout; the settings Delete section and the rail share it. */
@@ -17,7 +17,7 @@ export function deleteBotConfirmCopy(bot: BotSummary): {
     : "Its chat, memory, routines and local triggers go for good, on every computer.";
   return {
     title: `Delete ${bot.name}?`,
-    message: runnerWarning ? `${runnerWarning} ${baseMessage}` : baseMessage,
+    message: withBorrowedLead(runnerWarning, baseMessage),
     confirmLabel: "Delete",
     cancelLabel: "Keep it",
   };

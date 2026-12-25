@@ -220,29 +220,21 @@ export function buildCloudMentionDetail(
         separateLaneLine,
         ignoredNote,
       ]
-    : hostCloudOs !== null
-      ? [
-          headerLine,
-          sizeGuidance,
-          `- This chat runs on a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(hostCloudOs)} computer and can borrow a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(normalized.os)} runner as a second computer, at full price:`,
-          `  • Pin a device for this chat: ${pinExamples}, then run normal ${toolVerbs} commands.`,
-          `  • Or target one command directly: \`${BRAND.CLI} app-control launch --machine cloud ${runnerFlags} -- <command>\` or \`${BRAND.CLI} shell start --machine cloud ${runnerFlags} --wait -- <command>\`.`,
-          `  • ${BRAND.CLOUD_NAME} boots a private ${cloudMentionOsLabel(normalized.os)} runner for this chat, streams its screen/app into your Work tools pane, and shows both computers in the chat header.`,
-          separateLaneLine,
-          `- When finished with a borrowed runner (or if the user asks to stop it): \`${BRAND.CLI} cloud runner stop\` (sleeps it) or \`${BRAND.CLI} cloud runner delete\`.`,
-          ignoredNote,
-        ]
-      : [
-          headerLine,
-          sizeGuidance,
-          `- To run tools, apps, screens, or builds on ${BRAND.CLOUD_NAME} while keeping this chat local (the default when the user asks you to run/test something on ${BRAND.CLOUD_NAME}):`,
-          `  • Pin a device for this chat: ${pinExamples}, then run normal ${toolVerbs} commands.`,
-          `  • Or target one command directly: \`${BRAND.CLI} app-control launch --machine cloud ${runnerFlags} -- <command>\` or \`${BRAND.CLI} shell start --machine cloud ${runnerFlags} --wait -- <command>\`.`,
-          `  • Your chat stays local; ${BRAND.CLOUD_NAME} boots a private runner for this chat, streams its screen/app into your Work tools pane, and shows its status card in the chat header.`,
-          separateLaneLine,
-          `- When finished with a borrowed runner (or if the user asks to stop it): \`${BRAND.CLI} cloud runner stop\` (sleeps it) or \`${BRAND.CLI} cloud runner delete\`.`,
-          ignoredNote,
-        ];
+    : [
+        headerLine,
+        sizeGuidance,
+        hostCloudOs !== null
+          ? `- This chat runs on a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(hostCloudOs)} computer and can borrow a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(normalized.os)} runner as a second computer, at full price:`
+          : `- To run tools, apps, screens, or builds on ${BRAND.CLOUD_NAME} while keeping this chat local (the default when the user asks you to run/test something on ${BRAND.CLOUD_NAME}):`,
+        `  • Pin a device for this chat: ${pinExamples}, then run normal ${toolVerbs} commands.`,
+        `  • Or target one command directly: \`${BRAND.CLI} app-control launch --machine cloud ${runnerFlags} -- <command>\` or \`${BRAND.CLI} shell start --machine cloud ${runnerFlags} --wait -- <command>\`.`,
+        hostCloudOs !== null
+          ? `  • ${BRAND.CLOUD_NAME} boots a private ${cloudMentionOsLabel(normalized.os)} runner for this chat, streams its screen/app into your Work tools pane, and shows both computers in the chat header.`
+          : `  • Your chat stays local; ${BRAND.CLOUD_NAME} boots a private runner for this chat, streams its screen/app into your Work tools pane, and shows its status card in the chat header.`,
+        separateLaneLine,
+        `- When finished with a borrowed runner (or if the user asks to stop it): \`${BRAND.CLI} cloud runner stop\` (sleeps it) or \`${BRAND.CLI} cloud runner delete\`.`,
+        ignoredNote,
+      ];
 
   return {
     kind: "cloud",

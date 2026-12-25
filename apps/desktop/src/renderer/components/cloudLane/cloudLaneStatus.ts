@@ -29,7 +29,6 @@ import {
   cloudMacIdlePriceText,
   cloudMacPricePerMinute,
   cloudMacRatePair,
-  cloudMacRateText,
   cloudMacSentence,
   isCloudMacMachine,
   type CloudMacPhase,
@@ -269,11 +268,14 @@ export function cloudLaneStatusModel(input: {
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
   const pricedView = priced ? view : null;
   const leadAd = input.cloudChatRunner ? false : pricedView?.on === true;
-  const rateWhenOn = isMac
-    ? (macOffer ? (input.cloudChatRunner ? cloudRateText(cloudMacRatePair(macOffer), pricedView, words, "minute", false) : cloudMacRateText(macOffer, words, pricedView)) : null)
-    : tier
-    ? cloudRateText(cloudTierRatePair(tier), pricedView, words, "hour", leadAd)
-    : box?.hoursRate != null ? cloudRateText({ fullMilli: Math.round(box.hoursRate * 1000), adMilli: null }, null, words) : null;
+  let rateWhenOn: string | null = null;
+  if (isMac) {
+    if (macOffer) rateWhenOn = cloudRateText(cloudMacRatePair(macOffer), pricedView, words, "minute", leadAd);
+  } else if (tier) {
+    rateWhenOn = cloudRateText(cloudTierRatePair(tier), pricedView, words, "hour", leadAd);
+  } else if (box?.hoursRate != null) {
+    rateWhenOn = cloudRateText({ fullMilli: Math.round(box.hoursRate * 1000), adMilli: null }, null, words);
+  }
 
   // Stopped or asleep with nothing wrong: four short lines at most.
   const resting = power === "asleep" && !box?.unavailable;

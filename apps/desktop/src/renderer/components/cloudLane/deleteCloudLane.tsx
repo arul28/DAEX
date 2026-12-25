@@ -12,7 +12,7 @@ import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
-import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances, withBorrowedLead } from "./cloudRunnerDeleteNotice";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -151,7 +151,10 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     if (input.askFirst) {
       const confirmed = await confirmDialog({
         title: `Delete ${laneName}?`,
-        message: `${runnerWarning && !keepChats ? `${runnerWarning} ` : ""}${BRAND.NAME} deletes the lane, its computer and its chats. If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
+        message: withBorrowedLead(
+          keepChats ? null : runnerWarning,
+          `${BRAND.NAME} deletes the lane, its computer and its chats. If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
+        ),
         icon: <CloudMark size={16} brand />,
         confirmLabel: "Delete lane",
         destructive: true,
@@ -169,12 +172,14 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       dismissToast(toastId);
       let pushFirst = false;
       let wakeToCheck = false;
-      const runnerLead = runnerWarning && !keepChats ? `${runnerWarning} ` : "";
       const confirmed = await confirmDialog({
         title: work.unpushed ? `${laneName} has work that isn't on GitHub` : `${BRAND.NAME} couldn't check ${laneName} for unpushed work`,
-        message: work.unpushed
-          ? `${runnerLead}Deleting the lane deletes its computer, and this work goes with it.${work.macAtRest ? "" : " Push it first, or delete anyway."}`
-          : `${runnerLead}${work.message ? `${work.message} ` : ""}Deleting the lane deletes its computer. Work that isn't pushed goes with it.`,
+        message: withBorrowedLead(
+          keepChats ? null : runnerWarning,
+          work.unpushed
+            ? `Deleting the lane deletes its computer, and this work goes with it.${work.macAtRest ? "" : " Push it first, or delete anyway."}`
+            : `${work.message ? `${work.message} ` : ""}Deleting the lane deletes its computer. Work that isn't pushed goes with it.`,
+        ),
         icon: <CloudMark size={16} brand />,
         tone: "warning",
         size: "md",
