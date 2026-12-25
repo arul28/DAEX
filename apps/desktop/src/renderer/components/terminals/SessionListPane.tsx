@@ -2837,6 +2837,10 @@ export const SessionListPane = React.memo(function SessionListPane({
   // data. Foreign rows count too: a missed wake or stale run on another
   // machine must unfold its lane here.
   const stallNowMs = useTurnStallClock(clockSessions);
+  // Surfaces reading both snooze/filing and status deadlines take the fresher
+  // tick so standalone panes (whose fallback timer only arms snoozes) stay
+  // aligned with `stallNowMs` across 3h stale and wake crossings.
+  const effectiveForeignFilingNowMs = Math.max(foreignFilingNowMs, stallNowMs);
 
   /**
    * Chats kept open by a busy subagent across same-lane, cross-lane, AND
@@ -2944,6 +2948,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       activeLeadIds: unfilteredActiveLeadIdSet,
       seenAtBySessionId: workSeenAtBySessionId,
       busySubagentParentIds,
+      crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
       nowMs: stallNowMs,
     });
   }, [
@@ -2956,6 +2961,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     localEffectiveFilingBuckets,
     stallNowMs,
     unfilteredActiveLeadIdSet,
+    unfilteredCrossRosterNestedToRoot,
     unfilteredForeignNestingByCompositeId,
     unfilteredNesting,
     workPinnedLaneIdSet,
@@ -3038,6 +3044,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       ],
       rootIds: unfoldedRoots,
       excludeIds: unfilteredActiveLeadIdSet,
+      stopAtIds: unfilteredActiveLeadIdSet,
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
       into: owned,
     });
@@ -3079,6 +3086,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         })),
       ],
       rootIds: unfilteredActiveLeadIdSet,
+      stopAtIds: unfilteredActiveLeadIdSet,
       crossRosterNestedToRoot: unfilteredCrossRosterNestedToRoot,
       into: owned,
     });
@@ -3353,7 +3361,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       buckets: workBoardBuckets,
       waitingReasons: workBoardWaitingReasons,
       busySubagentParentIds,
-      nowMs: foreignFilingNowMs,
+      nowMs: effectiveForeignFilingNowMs,
       machines: [...sessionsByMachine.entries()].map(([machineId, sessions]) => ({
         sessions,
         rosterSessions: fullSessionsByMachine.get(machineId) ?? sessions,
@@ -3366,8 +3374,8 @@ export const SessionListPane = React.memo(function SessionListPane({
     return { buckets, waitingReasons, sessionRow };
   }, [
     busySubagentParentIds,
+    effectiveForeignFilingNowMs,
     filingBucketsForForeignSessions,
-    foreignFilingNowMs,
     foreignRows,
     prsByLaneId,
     visibleForeignRows,
@@ -4299,7 +4307,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         ...cardOptions,
         subagentMark: stableSubagentMark(
           session.id,
-          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, foreignFilingNowMs, session.settledSubagentCount),
+          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, session.settledSubagentCount),
         ),
       });
     };
@@ -6586,7 +6594,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       subagentMark: subs?.length || member.session.settledSubagentCount
         ? stableSubagentMark(
             member.session.id,
-            nestedSubagentMark(subs ?? EMPTY_SESSIONS, foreignFilingNowMs, member.session.settledSubagentCount),
+            nestedSubagentMark(subs ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, member.session.settledSubagentCount),
           )
         : null,
     });

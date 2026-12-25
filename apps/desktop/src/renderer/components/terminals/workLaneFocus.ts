@@ -46,7 +46,6 @@ import { isLeadSession } from "../../../shared/lead";
 import { isChatToolType, isHiddenFromWork } from "../../../shared/types/sessions";
 import {
   attachedShellNestParentId,
-  flattenFallbackNestedParentId,
   isWorkAgentSession,
   sessionParentOrLauncherId,
   unwrapParentSessionId,
@@ -705,43 +704,36 @@ export function mergeNestedChildToRootParentMaps(
 /**
  * Resolve a nested subagent or attached shell's unwrapped top-level root
  * parent id across rosters. Consults this roster's `nestedToRoot`, then
- * `crossRosterNestedToRoot` (merged across all online rosters), and falls back
- * to `flattenFallbackNestedParentId` via `sessionById` only when the caller
- * did not supply `crossRosterNestedToRoot` (standalone single-roster callers).
+ * `crossRosterNestedToRoot` (merged across all online rosters), stopping early
+ * if an ancestor is in `stopAtIds` (e.g. an active Lead that is itself nested
+ * under an ungrouped chat on its own machine still owns its remote children).
  */
 export function resolveNestedRootParentId(args: {
   session: TerminalSessionSummary;
   nestedToRoot?: ReadonlyMap<string, string>;
   crossRosterNestedToRoot?: ReadonlyMap<string, string>;
-  sessionById?: ReadonlyMap<string, TerminalSessionSummary>;
-  isLead?: (session: TerminalSessionSummary) => boolean;
-  nowMs?: number;
+  /** Ancestor ids that own their subtree directly (typically `activeLeadIds`). */
+  stopAtIds?: ReadonlySet<string>;
+  /** Optional predicate to stop early at additional owning ancestors (e.g. quiet Leads for lane-shape ownership). */
+  shouldStopAt?: (id: string) => boolean;
 }): string | null {
-  const { session, nestedToRoot, crossRosterNestedToRoot, sessionById, isLead, nowMs } = args;
+  const { session, nestedToRoot, crossRosterNestedToRoot, stopAtIds, shouldStopAt } = args;
   const rawImmediate = nestedToRoot?.get(session.id)
     ?? attachedShellNestParentId(session, nestedToRoot ?? EMPTY_ROOT_MAP);
   let cur = unwrapParentSessionId(rawImmediate);
   if (!cur || cur === session.id) return null;
 
   const seen = new Set<string>([session.id]);
-  while (cur) {
+  while (true) {
     if (seen.has(cur)) return null;
+    if (stopAtIds?.has(cur) || shouldStopAt?.(cur)) return cur;
     seen.add(cur);
     const mapped = nestedToRoot?.get(cur) ?? crossRosterNestedToRoot?.get(cur);
-    if (mapped) {
-      const next = unwrapParentSessionId(mapped);
-      if (!next || next === cur) return cur;
-      cur = next;
-      continue;
-    }
-    if (!crossRosterNestedToRoot && sessionById) {
-      const resolved = flattenFallbackNestedParentId(cur, sessionById, { isLead, nowMs });
-      if (!resolved) return null;
-      return resolved === cur || !seen.has(resolved) ? resolved : null;
-    }
-    return cur;
+    if (!mapped) return cur;
+    const next = unwrapParentSessionId(mapped);
+    if (!next || next === cur) return cur;
+    cur = next;
   }
-  return cur;
 }
 
 /**
@@ -769,8 +761,6 @@ export function collectOwnedOutsideLaneIds(args: {
   sessionById: ReadonlyMap<string, TerminalSessionSummary>;
   /** Effective Lead predicate (honoring optimistic promote/demote). Defaults to `isLeadSession`. */
   isLead?: (session: TerminalSessionSummary) => boolean;
-  /** Optional clock for standalone `sessionById` quiet-parent fallback flattening. */
-  nowMs?: number;
   /**
    * Live Workstream Group root session ids across all rosters in scope
    * (`collectWorkGroupFocus(...).allSessionIds`).
@@ -791,6 +781,15 @@ export function collectOwnedOutsideLaneIds(args: {
   const excluded = args.nesting?.excludedTopLevelIds ?? EMPTY_FOCUS_ID_SET;
   const nestedToRoot = args.nesting?.nestedChildToRootParentId;
   const checkLead = args.isLead ?? isLeadSession;
+  // For lane-shape ownership (without `liveGroupRootIds`), a quiet settled or
+  // snoozed Lead nested under an ungrouped chat still owns its remote attached
+  // CLI outside the host lane so that running CLI cannot fold an unrelated lane.
+  const stopAtAnyVisibleLead = args.liveGroupRootIds
+    ? undefined
+    : (id: string): boolean => {
+        const parent = args.sessionById.get(id);
+        return Boolean(parent && !parent.archivedAt && !isHiddenFromWork(parent) && checkLead(parent));
+      };
   for (const session of args.sessions) {
     if (args.activeLeadIds.has(session.id)) {
       args.into.add(session.id);
@@ -806,9 +805,8 @@ export function collectOwnedOutsideLaneIds(args: {
       session,
       nestedToRoot,
       crossRosterNestedToRoot: args.crossRosterNestedToRoot,
-      sessionById: args.sessionById,
-      isLead: checkLead,
-      nowMs: args.nowMs,
+      stopAtIds: args.activeLeadIds,
+      shouldStopAt: stopAtAnyVisibleLead,
     });
     if (!rootParentId) continue;
     if (args.activeLeadIds.has(rootParentId)) {
@@ -850,12 +848,10 @@ export function collectNestedOwnedByRoots(args: {
   }[];
   rootIds: ReadonlySet<string>;
   excludeIds?: ReadonlySet<string>;
+  /** Ancestor ids that stop flattening (typically `activeLeadIds`). */
+  stopAtIds?: ReadonlySet<string>;
   /** Precomputed cross-roster `nestedChildToRootParentId`; when omitted across multi-roster calls, merged from `rosters`. */
   crossRosterNestedToRoot?: ReadonlyMap<string, string>;
-  /** Optional cross-machine session map for standalone single-roster fallback flattening. */
-  sessionById?: ReadonlyMap<string, TerminalSessionSummary>;
-  isLead?: (session: TerminalSessionSummary) => boolean;
-  nowMs?: number;
   into: Set<string>;
 }): void {
   if (args.rootIds.size === 0) return;
@@ -877,9 +873,7 @@ export function collectNestedOwnedByRoots(args: {
         session,
         nestedToRoot,
         crossRosterNestedToRoot,
-        sessionById: args.sessionById,
-        isLead: args.isLead,
-        nowMs: args.nowMs,
+        stopAtIds: args.stopAtIds,
       });
       if (rootParentId && args.rootIds.has(rootParentId)) args.into.add(session.id);
     }
@@ -1033,7 +1027,7 @@ export function evaluateWorkGroupFocusMember(args: {
   const anyNestedHoldsOut =
     Boolean(args.extraHoldsOut)
     || Boolean(nestedSubagents?.some((child) => nestedChildHoldsOutGroup(child, filingBuckets.get(child.id), nowMs)))
-    || Boolean(nestedShells?.some((child) => nestedChildHoldsOutGroup(child, filingBuckets.get(child.id), nowMs)));
+    || Boolean(nestedShells?.some((child) => isWorkAgentSession(child) && nestedChildHoldsOutGroup(child, filingBuckets.get(child.id), nowMs)));
   const sessionHoldsOut = Boolean(row?.holdsOut) || anyNestedHoldsOut;
   const agent = isWorkAgentSession(session);
   const isRunning = !sessionHoldsOut && agent && row?.status === "working";
@@ -1098,6 +1092,8 @@ export function collectWorkGroupFocus(args: {
   activeLeadIds: ReadonlySet<string>;
   seenAtBySessionId: Readonly<Record<string, string>>;
   busySubagentParentIds?: ReadonlySet<string>;
+  /** Optional precomputed merged `nestedChildToRootParentId` across `rosters` (avoids re-merging). */
+  crossRosterNestedToRoot?: ReadonlyMap<string, string>;
   nowMs?: number;
 }): WorkGroupFocusResult {
   let hasAnyGroup = false;
@@ -1109,22 +1105,27 @@ export function collectWorkGroupFocus(args: {
   }
   if (!hasAnyGroup) return EMPTY_WORK_GROUP_FOCUS;
 
-  const crossRosterNestedToRoot = mergeNestedChildToRootParentMaps(
-    args.rosters.map((roster) => roster.nesting),
-  );
-  // Attached shells on another machine (`remote:<device>:<chat>`) or another
-  // foreign lane are absent from the parent roster's `attachedShellsByParentId`,
-  // so scan holding-out attached shells across all rosters and flatten them
-  // through the union nesting map to their owning root member.
+  const crossRosterNestedToRoot = args.crossRosterNestedToRoot
+    ?? mergeNestedChildToRootParentMaps(args.rosters.map((roster) => roster.nesting));
+  // Scan tucked (`excludedTopLevelIds`) attached agent CLIs across all rosters
+  // so cross-machine (`remote:<device>:<chat>`) and foreign cross-lane CLIs
+  // that are absent from the parent roster's `attachedShellsByParentId` still
+  // hold their owning Workstream Group unfolded when asking, overdue, stalled,
+  // or stale. Plain shells (`!isWorkAgentSession`) never get a Focus tile so a
+  // quiet 3h dev server does not pin a remote group open; pulled-up local rows
+  // (absent from `excludedTopLevelIds`) already surface on their own.
   const crossRosterHoldsOutParentIds = new Set<string>();
   for (const roster of args.rosters) {
+    const excluded = roster.nesting?.excludedTopLevelIds;
     for (const session of roster.sessions) {
-      if (!session.chatSessionId || isChatToolType(session.toolType)) continue;
+      if (!session.chatSessionId || isChatToolType(session.toolType) || !isWorkAgentSession(session)) continue;
+      if (excluded && !excluded.has(session.id)) continue;
       if (!nestedChildHoldsOutGroup(session, roster.filingBuckets.get(session.id), args.nowMs)) continue;
       const rootParentId = resolveNestedRootParentId({
         session,
         nestedToRoot: roster.nesting?.nestedChildToRootParentId,
         crossRosterNestedToRoot,
+        stopAtIds: args.activeLeadIds,
       });
       if (rootParentId) crossRosterHoldsOutParentIds.add(rootParentId);
     }

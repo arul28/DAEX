@@ -145,6 +145,7 @@ export function NotchDeskFeed(): null {
         activeLeadIds: unionActiveLeadIds,
         seenAtBySessionId,
         busySubagentParentIds: unionBusySubagentParentIds,
+        crossRosterNestedToRoot,
         nowMs,
       });
 

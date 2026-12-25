@@ -3,6 +3,7 @@ import { isHiddenFromWork } from "../../../shared/types/sessions";
 import type { NotchEventKind } from "../../../shared/notch";
 import {
   buildWorkNesting,
+  indexNestedSubagents,
   parentsWithAnyBusySubagents,
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
@@ -20,6 +21,7 @@ import {
   collectNestedOwnedByRoots,
   collectOwnedOutsideLaneIds,
   collectWorkGroupFocus,
+  mergeNestedChildToRootParentMaps,
   resolveNestedRootParentId,
   selectFocusQueueSlices,
   summarizeLaneFocus,
@@ -133,39 +135,43 @@ export function focusDesk(args: {
     }
   }
   if (computedActiveLeadIds && parentSessions && parentSessions.size > 0) {
-    const considerRemoteLead = (rootParentId: string | null) => {
-      if (!rootParentId || sessionById.has(rootParentId) || computedActiveLeadIds.has(rootParentId)) return;
-      const remoteParent = parentSessions.get(rootParentId);
-      if (!remoteParent || remoteParent.archivedAt || isHiddenFromWork(remoteParent) || !isLead(remoteParent)) return;
+    for (const remoteParent of parentSessions.values()) {
+      if (sessionById.has(remoteParent.id) || remoteParent.archivedAt || isHiddenFromWork(remoteParent) || !isLead(remoteParent)) continue;
       const remoteBucket = sessionFilingBucket(remoteParent, nowMs);
-      if (remoteBucket === "snoozed" || filesAsSettled(remoteBucket, remoteParent)) return;
+      if (remoteBucket === "snoozed" || filesAsSettled(remoteBucket, remoteParent)) continue;
       computedActiveLeadIds.add(remoteParent.id);
-    };
-    for (const rootParentId of nesting.nestedChildToRootParentId.values()) {
-      considerRemoteLead(rootParentId);
-    }
-    if (nestedSessionIds.size > 0) {
-      for (const session of sessions) {
-        if (!nestedSessionIds.has(session.id) || nesting.nestedChildToRootParentId.has(session.id)) continue;
-        considerRemoteLead(
-          resolveNestedRootParentId({
-            session,
-            nestedToRoot: nesting.nestedChildToRootParentId,
-            crossRosterNestedToRoot,
-            sessionById: lookupSessionById,
-            isLead,
-            nowMs,
-          }),
-        );
-      }
     }
   }
   const activeLeadIds: ReadonlySet<string> = args.activeLeadIds ?? computedActiveLeadIds ?? EMPTY_ID_SET;
+
+  // Standalone callers that supply `parentSessions` without a precomputed
+  // `crossRosterNestedToRoot` build the remote half once via the real
+  // `indexNestedSubagents` so flattening never drifts from `buildWorkNesting`.
+  let effectiveCrossRosterNestedToRoot = crossRosterNestedToRoot;
+  if (!effectiveCrossRosterNestedToRoot && parentSessions && parentSessions.size > 0) {
+    const remoteParents: TerminalSessionSummary[] = [];
+    for (const remote of parentSessions.values()) {
+      if (!sessionById.has(remote.id)) remoteParents.push(remote);
+    }
+    if (remoteParents.length > 0) {
+      const remoteIndex = indexNestedSubagents(remoteParents, {
+        nowMs,
+        parentSessions: lookupSessionById,
+        isLead,
+      });
+      effectiveCrossRosterNestedToRoot = mergeNestedChildToRootParentMaps([
+        nesting,
+        remoteIndex,
+      ]);
+    }
+  }
+
   const groupFocus = args.groupFocus ?? collectWorkGroupFocus({
     rosters: [{ sessions, filingBuckets, isLanePinned: args.isPinned, nesting }],
     activeLeadIds,
     seenAtBySessionId,
     busySubagentParentIds,
+    crossRosterNestedToRoot: effectiveCrossRosterNestedToRoot,
     nowMs,
   });
   let unfoldedGroupRootIds = groupFocus.unfoldedSessionIds;
@@ -182,10 +188,8 @@ export function focusDesk(args: {
       const rootParentId = resolveNestedRootParentId({
         session,
         nestedToRoot: nesting.nestedChildToRootParentId,
-        crossRosterNestedToRoot,
-        sessionById: lookupSessionById,
-        isLead,
-        nowMs,
+        crossRosterNestedToRoot: effectiveCrossRosterNestedToRoot,
+        stopAtIds: activeLeadIds,
       });
       if (!rootParentId || sessionById.has(rootParentId) || activeLeadIds.has(rootParentId)) continue;
       if (allGroupRootIds.has(rootParentId) || remoteAll?.has(rootParentId)) continue;
@@ -208,22 +212,20 @@ export function focusDesk(args: {
   collectOwnedOutsideLaneIds({
     sessions,
     nesting,
-    crossRosterNestedToRoot,
+    crossRosterNestedToRoot: effectiveCrossRosterNestedToRoot,
     activeLeadIds,
     sessionById: lookupSessionById,
     isLead,
-    nowMs,
     into: ownedOutsideLaneIds,
   });
   const focusOwnedOutsideLaneIds = new Set<string>();
   collectOwnedOutsideLaneIds({
     sessions,
     nesting,
-    crossRosterNestedToRoot,
+    crossRosterNestedToRoot: effectiveCrossRosterNestedToRoot,
     activeLeadIds,
     sessionById: lookupSessionById,
     isLead,
-    nowMs,
     liveGroupRootIds: allGroupRootIds,
     into: focusOwnedOutsideLaneIds,
   });
@@ -244,10 +246,8 @@ export function focusDesk(args: {
 
   const singleRoster = [{ sessions, nesting }];
   const nestedRootOpts = {
-    crossRosterNestedToRoot,
-    sessionById: lookupSessionById,
-    isLead,
-    nowMs,
+    crossRosterNestedToRoot: effectiveCrossRosterNestedToRoot,
+    stopAtIds: activeLeadIds,
   };
   const unfoldedGroupOwnedIds = new Set<string>();
   collectNestedOwnedByRoots({

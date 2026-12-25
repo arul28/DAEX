@@ -59,6 +59,47 @@ function makeSession(overrides: Partial<TerminalSessionSummary> & { id: string }
   };
 }
 
+function evaluateTwoMachines(
+  m1Sessions: readonly TerminalSessionSummary[],
+  m2Sessions: readonly TerminalSessionSummary[],
+  opts?: { activeLeadIds?: ReadonlySet<string> },
+) {
+  const activeLeadIds = opts?.activeLeadIds ?? new Set<string>();
+  const union = [...m1Sessions, ...m2Sessions];
+  const parentSessions = new Map(union.map((session) => [session.id, session]));
+  const busySubagentParentIds = parentsWithAnyBusySubagents(union, NOW_MS);
+  const m1Buckets = effectiveSessionFilingBuckets(m1Sessions, NOW_MS);
+  const m2Buckets = effectiveSessionFilingBuckets(m2Sessions, NOW_MS);
+  const m1Nesting = buildWorkNesting(m1Sessions, { nowMs: NOW_MS, parentSessions });
+  const m2Nesting = buildWorkNesting(m2Sessions, { nowMs: NOW_MS, parentSessions });
+  const crossRosterNestedToRoot = mergeNestedChildToRootParentMaps([m1Nesting, m2Nesting]);
+  const groupFocus = collectWorkGroupFocus({
+    rosters: [
+      { sessions: m1Sessions, filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
+      { sessions: m2Sessions, filingBuckets: m2Buckets, isLanePinned: () => false, nesting: m2Nesting },
+    ],
+    activeLeadIds,
+    seenAtBySessionId: {},
+    busySubagentParentIds,
+    crossRosterNestedToRoot,
+    nowMs: NOW_MS,
+  });
+  const shared = {
+    isPinned: () => false,
+    seenAtBySessionId: {},
+    launching: new Map<string, number>(),
+    nowMs: NOW_MS,
+    parentSessions,
+    busySubagentParentIds,
+    groupFocus,
+    crossRosterNestedToRoot,
+    activeLeadIds,
+  };
+  const m1Area = focusDesk({ ...shared, sessions: m1Sessions, filingBuckets: m1Buckets, nesting: m1Nesting });
+  const m2Area = focusDesk({ ...shared, sessions: m2Sessions, filingBuckets: m2Buckets, nesting: m2Nesting });
+  return { groupFocus, m1Area, m2Area };
+}
+
 describe("notchFocusDesk 3-slice Focus derivation", () => {
   it("rescues active Leads and their asking children when an unrelated chat or pending launch folds their origin lane", () => {
     const leadDone = makeSession({
@@ -599,59 +640,6 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       laneId: "lane-m2",
       runtimeState: "running",
     });
-    const evaluatePair = (
-      m1Sessions: readonly TerminalSessionSummary[],
-      m2Sessions: readonly TerminalSessionSummary[],
-    ) => {
-      const union = [...m1Sessions, ...m2Sessions];
-      const parentSessions = new Map(union.map((session) => [session.id, session]));
-      const busySubagentParentIds = parentsWithAnyBusySubagents(union, NOW_MS);
-      const m1Buckets = effectiveSessionFilingBuckets(m1Sessions, NOW_MS);
-      const m2Buckets = effectiveSessionFilingBuckets(m2Sessions, NOW_MS);
-      const m1Nesting = buildWorkNesting(m1Sessions, { nowMs: NOW_MS, parentSessions });
-      const m2Nesting = buildWorkNesting(m2Sessions, { nowMs: NOW_MS, parentSessions });
-      const crossRosterNestedToRoot = mergeNestedChildToRootParentMaps([m1Nesting, m2Nesting]);
-      const groupFocus = collectWorkGroupFocus({
-        rosters: [
-          { sessions: m1Sessions, filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
-          { sessions: m2Sessions, filingBuckets: m2Buckets, isLanePinned: () => false, nesting: m2Nesting },
-        ],
-        activeLeadIds: new Set(),
-        seenAtBySessionId: {},
-        busySubagentParentIds,
-        nowMs: NOW_MS,
-      });
-      const m1Area = focusDesk({
-        sessions: m1Sessions,
-        isPinned: () => false,
-        seenAtBySessionId: {},
-        launching: new Map(),
-        nowMs: NOW_MS,
-        parentSessions,
-        busySubagentParentIds,
-        groupFocus,
-        filingBuckets: m1Buckets,
-        nesting: m1Nesting,
-        crossRosterNestedToRoot,
-        activeLeadIds: new Set(),
-      });
-      const m2Area = focusDesk({
-        sessions: m2Sessions,
-        isPinned: () => false,
-        seenAtBySessionId: {},
-        launching: new Map(),
-        nowMs: NOW_MS,
-        parentSessions,
-        busySubagentParentIds,
-        groupFocus,
-        filingBuckets: m2Buckets,
-        nesting: m2Nesting,
-        crossRosterNestedToRoot,
-        activeLeadIds: new Set(),
-      });
-      return { groupFocus, m1Area, m2Area };
-    };
-
     const m2AskingWithFoldedLane = [m2RemoteShellAsking, m2UnrelatedRunning, m2UngroupedDone];
     const m2AskingWithUnfoldedLane = [m2RemoteShellAsking, m2UngroupedDone];
     const m1RunningParent = makeSession({ ...m1GroupChat, runtimeState: "running" });
@@ -663,7 +651,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     });
 
     // Asking remote CLI with resting parent: unfolded, surfaces on M2 desk.
-    const restingUnfolded = evaluatePair([m1GroupChat], m2AskingWithFoldedLane);
+    const restingUnfolded = evaluateTwoMachines([m1GroupChat], m2AskingWithFoldedLane);
     expect(restingUnfolded.groupFocus.foldsByGroupKey.get(workGroupKey(group))).toBe(false);
     expect(restingUnfolded.m2Area.desk.has("s2-remote-cli")).toBe(true);
     expect(restingUnfolded.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
@@ -673,12 +661,12 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     // `Needs you` reaches M2 desk without leaking `m2-ungrouped-done` when
     // `lane-m2` is folded, and keeps `m2-ungrouped-done` visible when `lane-m2`
     // has no unrelated running work.
-    const runningParentAsk = evaluatePair([m1RunningParent], m2AskingWithFoldedLane);
+    const runningParentAsk = evaluateTwoMachines([m1RunningParent], m2AskingWithFoldedLane);
     expect(runningParentAsk.groupFocus.foldsByGroupKey.get(workGroupKey(group))).toBe(false);
     expect(runningParentAsk.m2Area.desk.has("s2-remote-cli")).toBe(true);
     expect(runningParentAsk.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
 
-    const runningSiblingAsk = evaluatePair([m1GroupChat, m1SiblingRunning], m2AskingWithUnfoldedLane);
+    const runningSiblingAsk = evaluateTwoMachines([m1GroupChat, m1SiblingRunning], m2AskingWithUnfoldedLane);
     expect(runningSiblingAsk.groupFocus.foldsByGroupKey.get(workGroupKey(group))).toBe(false);
     expect(runningSiblingAsk.m2Area.desk.has("s2-remote-cli")).toBe(true);
     expect(runningSiblingAsk.m2Area.desk.has("m2-ungrouped-done")).toBe(true);
@@ -689,7 +677,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       runtimeState: "idle",
       nextWakeAt: "2026-12-25T11:55:00.000Z",
     });
-    const missedWakeAsk = evaluatePair(
+    const missedWakeAsk = evaluateTwoMachines(
       [m1RunningParent],
       [m2RemoteShellMissedWake, m2UnrelatedRunning, m2UngroupedDone],
     );
@@ -697,10 +685,27 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     expect(missedWakeAsk.m2Area.desk.has("s2-remote-cli")).toBe(true);
     expect(missedWakeAsk.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
 
+    // Quiet 3h-stale remote plain shell (e.g. a dev server) has no Focus tile
+    // and must NOT pin a busy remote Workstream Group open.
+    const m2StalePlainShell = makeSession({
+      id: "s2-stale-dev-server",
+      laneId: "lane-m2",
+      toolType: "shell",
+      chatSessionId: "remote:mac-1:chat-A",
+      runtimeState: "running",
+      lastActivityAt: "2026-12-25T08:00:00.000Z",
+    });
+    const stalePlainShellFold = evaluateTwoMachines(
+      [m1GroupChat, m1SiblingRunning],
+      [m2StalePlainShell, m2UnrelatedRunning, m2UngroupedDone],
+    );
+    expect(stalePlainShellFold.groupFocus.foldsByGroupKey.get(workGroupKey(group))).toBe(true);
+    expect(stalePlainShellFold.m1Area.desk.has("chat-A")).toBe(false);
+
     // Plain running remote CLI (not holding out) + running sibling folds Group G
     // cleanly: M1's resting `chat-A` stays off `desk` (with `atRest` preserved)
     // and M2's `s2-remote-cli` stays off `desk`.
-    const foldedBusy = evaluatePair(
+    const foldedBusy = evaluateTwoMachines(
       [m1GroupChat, m1SiblingRunning],
       [m2RemoteShellRunning, m2UnrelatedRunning, m2UngroupedDone],
     );
@@ -740,44 +745,6 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       runtimeState: "idle",
     });
 
-    const runCase = (
-      m1Sessions: readonly TerminalSessionSummary[],
-      m2Sessions: readonly TerminalSessionSummary[],
-    ) => {
-      const union = [...m1Sessions, ...m2Sessions];
-      const parentSessions = new Map(union.map((session) => [session.id, session]));
-      const busySubagentParentIds = parentsWithAnyBusySubagents(union, NOW_MS);
-      const m1Buckets = effectiveSessionFilingBuckets(m1Sessions, NOW_MS);
-      const m2Buckets = effectiveSessionFilingBuckets(m2Sessions, NOW_MS);
-      const m1Nesting = buildWorkNesting(m1Sessions, { nowMs: NOW_MS, parentSessions });
-      const m2Nesting = buildWorkNesting(m2Sessions, { nowMs: NOW_MS, parentSessions });
-      const crossRosterNestedToRoot = mergeNestedChildToRootParentMaps([m1Nesting, m2Nesting]);
-      const groupFocus = collectWorkGroupFocus({
-        rosters: [
-          { sessions: m1Sessions, filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
-          { sessions: m2Sessions, filingBuckets: m2Buckets, isLanePinned: () => false, nesting: m2Nesting },
-        ],
-        activeLeadIds: new Set(),
-        seenAtBySessionId: {},
-        busySubagentParentIds,
-        nowMs: NOW_MS,
-      });
-      return focusDesk({
-        sessions: m2Sessions,
-        isPinned: () => false,
-        seenAtBySessionId: {},
-        launching: new Map(),
-        nowMs: NOW_MS,
-        parentSessions,
-        busySubagentParentIds,
-        groupFocus,
-        filingBuckets: m2Buckets,
-        nesting: m2Nesting,
-        crossRosterNestedToRoot,
-        activeLeadIds: new Set(),
-      });
-    };
-
     const askingM2 = [m2AskingShell, m2UnrelatedRunning, m2UngroupedDone];
     const runningM2 = [m2RunningShell, m2UngroupedDone];
 
@@ -787,10 +754,10 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     const settledGroupParent = [
       makeSession({ id: "chat-A", laneId: "lane-m1", runtimeState: "idle", settledAt: "2026-12-25T11:58:00.000Z", workGroup: group }),
     ];
-    const settledArea = runCase(settledGroupParent, askingM2);
+    const settledArea = evaluateTwoMachines(settledGroupParent, askingM2).m2Area;
     expect(settledArea.desk.has("s2-ask-non-live")).toBe(true);
     expect(settledArea.desk.has("m2-ungrouped-done")).toBe(false);
-    const settledRunningArea = runCase(settledGroupParent, runningM2);
+    const settledRunningArea = evaluateTwoMachines(settledGroupParent, runningM2).m2Area;
     expect(settledRunningArea.desk.has("m2-ungrouped-done")).toBe(true);
     expect(settledRunningArea.desk.has("s2-run-quiet-parent")).toBe(false);
 
@@ -799,31 +766,32 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     const settledLeadParent = [
       makeSession({ id: "chat-A", laneId: "lane-m1", runtimeState: "idle", settledAt: "2026-12-25T11:58:00.000Z", lead: TEST_LEAD }),
     ];
-    const settledLeadAskArea = runCase(settledLeadParent, askingM2);
+    const settledLeadAskArea = evaluateTwoMachines(settledLeadParent, askingM2).m2Area;
     expect(settledLeadAskArea.desk.has("s2-ask-non-live")).toBe(true);
     expect(settledLeadAskArea.desk.has("m2-ungrouped-done")).toBe(false);
-    const settledLeadRunningArea = runCase(settledLeadParent, runningM2);
+    const settledLeadRunningArea = evaluateTwoMachines(settledLeadParent, runningM2).m2Area;
     expect(settledLeadRunningArea.desk.has("m2-ungrouped-done")).toBe(true);
     expect(settledLeadRunningArea.desk.has("s2-run-quiet-parent")).toBe(false);
 
     // Snoozed grouped parent on M1
-    const snoozedArea = runCase([
+    const snoozedArea = evaluateTwoMachines([
       makeSession({ id: "chat-A", laneId: "lane-m1", runtimeState: "idle", snoozedUntil: "2026-12-25T13:00:00.000Z", workGroup: group }),
-    ], askingM2);
+    ], askingM2).m2Area;
     expect(snoozedArea.desk.has("s2-ask-non-live")).toBe(true);
     expect(snoozedArea.desk.has("m2-ungrouped-done")).toBe(false);
 
     // Archived grouped parent on M1 (unclaimed by lane ownership, so asking
     // shell stays in `lane-m2` and reaches `desk`)
-    const archivedArea = runCase([
+    const archivedArea = evaluateTwoMachines([
       makeSession({ id: "chat-A", laneId: "lane-m1", runtimeState: "idle", archivedAt: "2026-12-25T11:58:00.000Z", workGroup: group }),
-    ], [m2AskingShell, m2UnrelatedRunning]);
+    ], [m2AskingShell, m2UnrelatedRunning]).m2Area;
     expect(archivedArea.desk.has("s2-ask-non-live")).toBe(true);
 
     // Nested grouped subagent under an ungrouped outer parent on M1: flattening
     // resolves `s2-ask-non-live` to ungrouped `m1-outer-parent` (not a group
-    // root), so `s2-ask-non-live` stays unclaimed and still reaches `desk`.
-    const nestedParentArea = runCase([
+    // root), so `s2-ask-non-live` stays unclaimed in `lane-m2`, holds `lane-m2`
+    // open (bringing `m2-ungrouped-done` with it), and reaches `desk`.
+    const nestedParentArea = evaluateTwoMachines([
       makeSession({ id: "m1-outer-parent", laneId: "lane-m1", runtimeState: "idle" }),
       makeSession({
         id: "chat-A",
@@ -833,8 +801,9 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
         runtimeState: "idle",
         workGroup: group,
       }),
-    ], [m2AskingShell, m2UnrelatedRunning]);
+    ], askingM2).m2Area;
     expect(nestedParentArea.desk.has("s2-ask-non-live")).toBe(true);
+    expect(nestedParentArea.desk.has("m2-ungrouped-done")).toBe(true);
   });
 
   it("rescues remote Lead attached shells via computed activeLeadIds when activeLeadIds is omitted", () => {
@@ -989,52 +958,107 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       attentionRequestedAt: "2026-12-25T11:59:45.000Z",
     });
 
-    const evalGroupSub = (m2Sessions: readonly TerminalSessionSummary[]) => {
-      const m1Sessions = [m1GroupRoot, m1GroupSub];
-      const union = [...m1Sessions, ...m2Sessions];
-      const parentSessions = new Map(union.map((session) => [session.id, session]));
-      const busySubagentParentIds = parentsWithAnyBusySubagents(union, NOW_MS);
-      const m1Buckets = effectiveSessionFilingBuckets(m1Sessions, NOW_MS);
-      const m2Buckets = effectiveSessionFilingBuckets(m2Sessions, NOW_MS);
-      const m1Nesting = buildWorkNesting(m1Sessions, { nowMs: NOW_MS, parentSessions });
-      const m2Nesting = buildWorkNesting(m2Sessions, { nowMs: NOW_MS, parentSessions });
-      const crossRosterNestedToRoot = mergeNestedChildToRootParentMaps([m1Nesting, m2Nesting]);
-      const groupFocus = collectWorkGroupFocus({
-        rosters: [
-          { sessions: m1Sessions, filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
-          { sessions: m2Sessions, filingBuckets: m2Buckets, isLanePinned: () => false, nesting: m2Nesting },
-        ],
-        activeLeadIds: new Set(),
-        seenAtBySessionId: {},
-        busySubagentParentIds,
-        nowMs: NOW_MS,
-      });
-      const m2Area = focusDesk({
-        sessions: m2Sessions,
-        isPinned: () => false,
-        seenAtBySessionId: {},
-        launching: new Map(),
-        nowMs: NOW_MS,
-        parentSessions,
-        busySubagentParentIds,
-        groupFocus,
-        filingBuckets: m2Buckets,
-        nesting: m2Nesting,
-        crossRosterNestedToRoot,
-        activeLeadIds: new Set(),
-      });
-      return { groupFocus, m2Area };
-    };
-
-    const groupSubRun = evalGroupSub([m2GroupSubCliRunning, m2UngroupedDone]);
+    const m1GroupSessions = [m1GroupRoot, m1GroupSub];
+    const groupSubRun = evaluateTwoMachines(m1GroupSessions, [m2GroupSubCliRunning, m2UngroupedDone]);
     expect(groupSubRun.groupFocus.foldsByGroupKey.get(workGroupKey(group))).toBe(true);
     expect(groupSubRun.m2Area.desk.has("m2-ungrouped-done")).toBe(true);
     expect(groupSubRun.m2Area.desk.has("s2-group-sub-cli")).toBe(false);
 
-    const groupSubAsk = evalGroupSub([m2GroupSubCliAsking, m2UnrelatedRunning, m2UngroupedDone]);
+    const groupSubAsk = evaluateTwoMachines(m1GroupSessions, [m2GroupSubCliAsking, m2UnrelatedRunning, m2UngroupedDone]);
     expect(groupSubAsk.groupFocus.foldsByGroupKey.get(workGroupKey(group))).toBe(false);
     expect(groupSubAsk.m2Area.desk.has("s2-group-sub-cli")).toBe(true);
     expect(groupSubAsk.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
+
+    // 3. Active Lead that is itself a same-lane subagent of an ungrouped outer
+    //    chat on M1: flattening MUST stop at the active Lead (`stopAtIds`), so
+    //    its remote CLI stays owned by the Lead (not leaked to the ungrouped
+    //    outer chat) on both cross-machine and standalone `focusDesk` paths.
+    const m1OuterUngrouped = makeSession({ id: "outer-m1", laneId: "lane-m1", runtimeState: "idle" });
+    const m1NestedLead = makeSession({
+      id: "nested-lead-m1",
+      laneId: "lane-m1",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "outer-m1",
+      runtimeState: "idle",
+      lead: TEST_LEAD,
+    });
+    const m2NestedLeadCliRunning = makeSession({
+      id: "s2-nested-lead-cli",
+      laneId: "lane-m2",
+      toolType: "claude",
+      chatSessionId: "remote:mac-1:nested-lead-m1",
+      runtimeState: "running",
+    });
+    const m2NestedLeadCliAsking = makeSession({
+      ...m2NestedLeadCliRunning,
+      pendingInputItemId: "ask-nested-lead",
+      attentionRequestedAt: "2026-12-25T11:59:45.000Z",
+    });
+
+    const nestedLeadOpts = { activeLeadIds: new Set(["nested-lead-m1"]) };
+    const nestedLeadRun = evaluateTwoMachines(
+      [m1OuterUngrouped, m1NestedLead],
+      [m2NestedLeadCliRunning, m2UngroupedDone],
+      nestedLeadOpts,
+    );
+    expect(nestedLeadRun.m2Area.desk.has("m2-ungrouped-done")).toBe(true);
+    expect(nestedLeadRun.m2Area.desk.has("s2-nested-lead-cli")).toBe(false);
+
+    const nestedLeadAsk = evaluateTwoMachines(
+      [m1OuterUngrouped, m1NestedLead],
+      [m2NestedLeadCliAsking, m2UnrelatedRunning, m2UngroupedDone],
+      nestedLeadOpts,
+    );
+    expect(nestedLeadAsk.m2Area.desk.has("s2-nested-lead-cli")).toBe(true);
+    expect(nestedLeadAsk.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
+
+    // Same contract via standalone `focusDesk` (without precomputed maps).
+    const nestedLeadParents = new Map<string, TerminalSessionSummary>([
+      [m1OuterUngrouped.id, m1OuterUngrouped],
+      [m1NestedLead.id, m1NestedLead],
+    ]);
+    const nestedLeadStandaloneRun = focusDesk({
+      sessions: [m2NestedLeadCliRunning, m2UngroupedDone],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions: nestedLeadParents,
+    });
+    expect(nestedLeadStandaloneRun.desk.has("m2-ungrouped-done")).toBe(true);
+    expect(nestedLeadStandaloneRun.desk.has("s2-nested-lead-cli")).toBe(false);
+
+    const nestedLeadStandaloneAsk = focusDesk({
+      sessions: [m2NestedLeadCliAsking, m2UnrelatedRunning, m2UngroupedDone],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions: nestedLeadParents,
+    });
+    expect(nestedLeadStandaloneAsk.desk.has("s2-nested-lead-cli")).toBe(true);
+    expect(nestedLeadStandaloneAsk.desk.has("m2-ungrouped-done")).toBe(false);
+
+    // Settled Lead nested under an ungrouped chat: lane-shape ownership still
+    // claims its running remote CLI (so `m2-ungrouped-done` is not swallowed),
+    // while an asking remote CLI still reaches `desk` via Focus rescue.
+    const m1SettledNestedLead = makeSession({
+      ...m1NestedLead,
+      settledAt: "2026-12-25T11:58:00.000Z",
+    });
+    const settledNestedLeadRun = evaluateTwoMachines(
+      [m1OuterUngrouped, m1SettledNestedLead],
+      [m2NestedLeadCliRunning, m2UngroupedDone],
+    );
+    expect(settledNestedLeadRun.m2Area.desk.has("m2-ungrouped-done")).toBe(true);
+    expect(settledNestedLeadRun.m2Area.desk.has("s2-nested-lead-cli")).toBe(false);
+
+    const settledNestedLeadAsk = evaluateTwoMachines(
+      [m1OuterUngrouped, m1SettledNestedLead],
+      [m2NestedLeadCliAsking, m2UnrelatedRunning, m2UngroupedDone],
+    );
+    expect(settledNestedLeadAsk.m2Area.desk.has("s2-nested-lead-cli")).toBe(true);
+    expect(settledNestedLeadAsk.m2Area.desk.has("m2-ungrouped-done")).toBe(false);
   });
 
   it("honors optimistic Lead demotion via isLead in collectOwnedOutsideLaneIds", () => {
