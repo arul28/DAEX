@@ -230,7 +230,7 @@ import type {
 import { isRemoteEditorOpenRequest, type EditorTarget, type OpenPathInEditorRemote, type OpenPathTarget } from "../shared/editorTargets";
 import type { InstalledBrowser } from "../shared/browserTargets";
 import { projectBindingKey } from "../shared/projectIdentity";
-import { machineNameForBinding } from "../shared/machineIdentity";
+import { machineNameForBinding, THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { machineScopePin, THIS_MACHINE_SCOPE_KEY } from "../shared/machineScope";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type {
@@ -6623,7 +6623,7 @@ type RuntimePin = OpenProjectBinding | null | undefined;
  * same brain, so a status read still sees the download that brain is running.
  */
 function toolsCachePin(pin: RuntimePin): RuntimePin {
-  return pin?.kind === "local" ? machineScopePin({ kind: "this", name: pin.displayName }) : pin;
+  return pin?.kind === "local" ? machineScopePin({ kind: "this", name: THIS_MACHINE_NAME }) : pin;
 }
 
 function bindScopedInvokeWithoutArgs<Result>(

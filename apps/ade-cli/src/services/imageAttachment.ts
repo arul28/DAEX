@@ -28,7 +28,9 @@ function isMissingImageErrno(error: unknown): boolean {
  * realpath'd roots so macOS `/var` -> `/private/var` stays accepted) BEFORE
  * calling `realpath(candidate)` so outside-root paths never act as a file
  * existence oracle, then re-checks containment after `realpath` to block
- * symlink escapes and maps `ENOENT`/`ENOTDIR` to the caller's expected error.
+ * symlink escapes, letter for letter: `realpath` gives each folder's name as
+ * the disk has it, and a case-sensitive disk can hold both `chat` and `CHAT`.
+ * Maps `ENOENT`/`ENOTDIR` to the caller's expected error.
  */
 export async function readScopedImageDataUrl(args: {
   baseDir: string;
@@ -51,10 +53,15 @@ export async function readScopedImageDataUrl(args: {
   try {
     requested = await fs.promises.realpath(candidate);
   } catch (cause) {
-    if (isMissingImageErrno(cause)) throw args.onMissing();
-    throw cause;
+    if (!isMissingImageErrno(cause)) throw cause;
+    // A Mac disk can hold a `CHAT` beside the chat's `chat`: a path that only
+    // matches in another letter case learns nothing about that folder.
+    const exactCase = process.platform === "win32" ? "win32" : "posix";
+    throw [...lexicalRoots].some((root) => pathIsWithinRoot(root, candidate, exactCase))
+      ? args.onMissing()
+      : args.onOutsideRoot();
   }
-  if (!realRoots.some((root) => pathIsWithinRoot(root, requested))) {
+  if (!realRoots.some((root) => requested.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`))) {
     throw args.onOutsideRoot();
   }
   try {

@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types";
 import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import { resolveDiagnosticsUploadBaseUrl } from "../../../shared/diagnosticsUpload";
+import { parseRetryAfterMs } from "../../../shared/retryAfter";
 import {
   USAGE_RESEARCH_DAILY_LIMIT_ERROR,
   USAGE_RESEARCH_DAY_PATTERN,
@@ -197,13 +198,10 @@ function responseErrorCode(text: string): string | null {
   }
 }
 
-/** `retry-after` in ms: whole seconds or an HTTP date, capped at `USAGE_RESEARCH_MAX_PAUSE_MS`. Null when absent or unreadable. */
-export function parseRetryAfterMs(value: string | null, nowMs: number): number | null {
-  const text = value?.trim();
-  if (!text) return null;
-  const ms = /^\d+$/.test(text) ? Number(text) * 1_000 : Date.parse(text) - nowMs;
-  if (!Number.isFinite(ms)) return null;
-  return Math.min(USAGE_RESEARCH_MAX_PAUSE_MS, Math.max(0, ms));
+/** The wait the Worker asks for, capped at `USAGE_RESEARCH_MAX_PAUSE_MS`. */
+function cappedRetryAfterMs(header: string | null, nowMs: number): number | null {
+  const ms = parseRetryAfterMs(header, nowMs);
+  return ms === null ? null : Math.min(USAGE_RESEARCH_MAX_PAUSE_MS, ms);
 }
 
 /** Ms from `nowMs` to the next UTC midnight: the Worker's caps reset then. */
@@ -305,7 +303,7 @@ export function createUsageResearchUploader(deps: UsageResearchUploaderDeps): Us
         return {
           kind: (code != null ? LIMIT_ERRORS.get(code) : undefined) ?? "rate_limited",
           status,
-          retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after"), now()),
+          retryAfterMs: cappedRetryAfterMs(response.headers.get("retry-after"), now()),
         };
       }
       if (status === 503) return { kind: "unavailable", status };

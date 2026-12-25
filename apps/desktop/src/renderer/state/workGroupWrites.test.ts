@@ -10,11 +10,11 @@ import {
 import {
   applyHeldWorkGroup,
   createWorkGroupWriter,
-  holdWorkGroup,
-  WORK_GROUP_WRITE_HOLD_MAX_MS,
+  holdWorkGroups,
+  WORK_GROUP_WRITE_MAX_MS,
+  workGroupWriteOrigin,
   type HeldWorkGroup,
   type WorkGroupChanges,
-  type WorkGroupWriteOrigin,
 } from "./workGroupWrites";
 
 const machine = (name: string) => ({
@@ -37,33 +37,30 @@ const chat = (id: string, workGroup: SessionWorkGroup | null) => ({
   workGroup,
 }) as TerminalSessionSummary;
 
-const projectA: WorkGroupWriteOrigin = { projectStateKey: studio.key, binding: studio };
-
 /**
  * A Work tab on the studio, with one chat of its own and one on the laptop.
- * The studio may be offline: nothing here reads the tab's live address.
+ * The studio is offline: only the tab's binding still names it.
  */
 function openTab() {
+  const origin = workGroupWriteOrigin(useAppStore.getState());
   const tab = {
-    shows: projectA.projectStateKey,
+    shows: origin,
     group: group("start") as SessionWorkGroup | null,
+    /** The group in the list kept for the tab's project. */
+    kept: group("start") as SessionWorkGroup | null,
     held: new Map<string, HeldWorkGroup>(),
   };
   const writer = createWorkGroupWriter({
-    projectStateKey: () => tab.shows,
+    tab: () => tab.shows,
+    keepTabRows: (changes) => { tab.kept = changes.get("own") ?? null; },
     showTabRows: (changes, state) => {
-      for (const [id, workGroup] of changes) {
-        tab.group = workGroup;
-        if (state === "released") tab.held.delete(id);
-        else tab.held.set(id, holdWorkGroup(workGroup, state === "writing", Date.now()));
-      }
+      tab.group = [...changes.values()][0] ?? null;
+      holdWorkGroups(tab.held, changes, state, Date.now());
     },
-    showForeignRows: (binding, changes, state) => {
-      patchCrossMachineSessionsWorkGroup(binding, changes, { writing: state === "writing", clearPending: state === "released" });
-    },
+    showForeignRows: patchCrossMachineSessionsWorkGroup,
   });
   const move = (next: SessionWorkGroup | null, send: (confirmed: WorkGroupChanges) => Promise<WorkGroupChanges>) => writer.write(
-    projectA,
+    origin,
     [
       { sessionId: "own", binding: studio, current: tab.group, next },
       { sessionId: "far", binding: laptop, current: laptopGroup(), next },
@@ -90,7 +87,7 @@ const nobodyTook: WorkGroupChanges = new Map();
 
 beforeEach(() => {
   resetCrossMachineLaneSyncForTest();
-  useAppStore.setState({ projectBinding: null, crossMachineLaneScopeKey: null, crossMachineLaneIntendedMachineIds: null, crossMachineLanesByMachineId: {} });
+  useAppStore.setState({ projectBinding: studio, crossMachineLaneScopeKey: null, crossMachineLaneIntendedMachineIds: null, crossMachineLanesByMachineId: {} });
   useAppStore.getState().mergeCrossMachineLanes({
     machineId: "laptop",
     machineName: "Laptop",
@@ -105,49 +102,58 @@ beforeEach(() => {
 
 afterEach(() => {
   resetCrossMachineLaneSyncForTest();
+  useAppStore.setState({ projectBinding: null });
   vi.useRealTimers();
 });
 
 describe("createWorkGroupWriter", () => {
-  it("sends overlapping changes to a chat in order, and rolls the last back to what an earlier one landed", async () => {
-    const { tab, move } = openTab();
+  it.each([
+    ["in one tab", 1],
+    ["from two open tabs", 2],
+  ])("sends overlapping changes to a chat in order, %s, and rolls the last back to what an earlier one landed", async (_where, tabs) => {
+    const one = openTab();
+    const two = tabs === 2 ? openTab() : one;
     const slow = deferred();
     const sent: Array<[string, WorkGroupChanges]> = [];
-    const first = move(group("first"), (confirmed) => {
+    const first = one.move(group("first"), (confirmed) => {
       sent.push(["first", confirmed]);
       return slow.promise;
     });
-    const second = move(group("second"), async (confirmed) => {
+    const second = two.move(group("second"), async (confirmed) => {
       sent.push(["second", confirmed]);
       return nobodyTook;
     });
     // The newest choice shows at once, but waits its turn.
-    expect(tab.group).toEqual(group("second"));
+    expect(two.tab.group).toEqual(group("second"));
     expect(laptopGroup()).toEqual(group("second"));
     await new Promise(setImmediate);
     expect(sent).toEqual([["first", bothTook(group("start"))]]);
 
     slow.resolve(bothTook(group("first")));
-    expect(await first).toEqual([]);
-    expect(await second).toEqual([]);
+    await Promise.all([first, second]);
     expect(sent[1]).toEqual(["second", bothTook(group("first"))]);
-    expect(tab.group).toEqual(group("first"));
+    expect(one.tab.group).toEqual(group("first"));
+    expect(two.tab.group).toEqual(group("first"));
     expect(laptopGroup()).toEqual(group("first"));
-    expect(tab.held.size).toBe(0);
+    expect(two.tab.held.size).toBe(0);
   });
 
-  it("ends a failed change on the machine that owns the chat after the tab moved to another project", async () => {
+  it.each([
+    ["another project", { projectStateKey: "local:/other-project", binding: null }, group("on screen")],
+    ["the laptop's copy, so the laptop's chat is its own", { projectStateKey: laptop.key, binding: laptop }, group("start")],
+  ])("ends a failed change after the tab moved to %s", async (_where, shows, onScreen) => {
     const { tab, move } = openTab();
     const answer = deferred();
     const write = move(null, () => answer.promise);
     expect(laptopReads(group("start"))).toBeNull();
 
-    tab.shows = "local:/other-project";
-    tab.group = group("other project's chat");
+    tab.shows = shows;
+    tab.group = group("on screen");
     answer.resolve(nobodyTook);
     await write;
 
-    expect(tab.group).toEqual(group("other project's chat"));
+    expect(tab.group).toEqual(onScreen);
+    expect(tab.kept).toEqual(group("start"));
     expect(laptopGroup()).toEqual(group("start"));
     // No hold is left over the laptop's own answer.
     expect(laptopReads(group("moved since"))).toEqual(group("moved since"));
@@ -159,22 +165,36 @@ describe("createWorkGroupWriter", () => {
     expect(tab.group).toEqual(group("start"));
     expect(laptopGroup()).toEqual(group("start"));
 
-    const landed = await move(group("next"), async () => bothTook(group("next")));
-    expect(landed.map((target) => target.sessionId)).toEqual(["own", "far"]);
+    await move(group("next"), async () => bothTook(group("next")));
     expect(tab.group).toEqual(group("next"));
     expect(laptopReads(group("start"))).toEqual(group("next"));
   });
 
-  it("stops holding a change over its machine's answers when the write never ends", () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
+  it("gives up on an unanswered change: the next one goes out, and the machine's answers show again", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const { tab, move } = openTab();
-    void move(null, () => new Promise(() => undefined));
     const ownReads = () => applyHeldWorkGroup(tab.held, chat("own", group("start")), Date.now()).workGroup;
+    const sent: string[] = [];
+    const neverAnswers = (name: string) => () => {
+      sent.push(name);
+      return new Promise<WorkGroupChanges>(() => undefined);
+    };
+    const first = move(null, neverAnswers("first"));
+    const second = move(group("second"), neverAnswers("second"));
 
-    vi.setSystemTime(Date.now() + WORK_GROUP_WRITE_HOLD_MAX_MS - 1);
-    expect(ownReads()).toBeNull();
-    expect(laptopReads(group("start"))).toBeNull();
-    vi.setSystemTime(Date.now() + 1);
+    await vi.advanceTimersByTimeAsync(WORK_GROUP_WRITE_MAX_MS - 1);
+    expect(sent).toEqual(["first"]);
+    expect(ownReads()).toEqual(group("second"));
+    expect(laptopReads(group("start"))).toEqual(group("second"));
+    await vi.advanceTimersByTimeAsync(1);
+    await first;
+    expect(sent).toEqual(["first", "second"]);
+    // The change still has its own time: the wait did not use it up.
+    expect(ownReads()).toEqual(group("second"));
+    expect(laptopReads(group("start"))).toEqual(group("second"));
+
+    await vi.advanceTimersByTimeAsync(WORK_GROUP_WRITE_MAX_MS);
+    await second;
     expect(ownReads()).toEqual(group("start"));
     expect(laptopReads(group("start"))).toEqual(group("start"));
   });

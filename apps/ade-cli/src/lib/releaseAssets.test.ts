@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { downloadReleaseAsset } from "./releaseAssets";
 
@@ -35,17 +35,17 @@ async function download(answers: Answer[]) {
 
   const waits: number[] = [];
   const filesWhileWaiting: string[][] = [];
+  // The wait between two tries is this file's only timer: note it, and end it at once.
+  const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => {
+    waits.push(ms);
+    filesWhileWaiting.push(fs.readdirSync(dir));
+    setImmediate(run);
+  }) as unknown as typeof setTimeout);
   const outPath = path.join(dir, "asset.bin");
   const error = await downloadReleaseAsset(
     `http://127.0.0.1:${(server.address() as AddressInfo).port}/asset`,
     outPath,
-    {
-      wait: async (ms) => {
-        waits.push(ms);
-        filesWhileWaiting.push(fs.readdirSync(dir));
-      },
-    },
-  ).then(() => null, (caught: Error) => caught);
+  ).then(() => null, (caught: Error) => caught).finally(() => timers.mockRestore());
   return {
     error,
     requested,

@@ -49,7 +49,7 @@ export function isCursorSdkResolutionError(error: unknown): boolean {
  * boot shim of an installed app decides which build a JS layer gets, so this
  * copes with both.
  */
-export function cursorSdkExports(loaded: CursorSdkModule & { default?: CursorSdkModule }): CursorSdkModule {
+function cursorSdkExports(loaded: CursorSdkModule & { default?: CursorSdkModule }): CursorSdkModule {
   return typeof loaded.createAgentPlatform !== "function" && typeof loaded.default?.createAgentPlatform === "function"
     ? loaded.default
     : loaded;

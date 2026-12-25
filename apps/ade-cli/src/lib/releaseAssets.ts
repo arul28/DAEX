@@ -5,9 +5,9 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { setTimeout as delay } from "node:timers/promises";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { classifyRemoteUpdateTransportFailure } from "../../../desktop/src/shared/fetchTransportFailure";
+import { parseRetryAfterMs } from "../../../desktop/src/shared/retryAfter";
 
 /**
  * Shared primitives for reading ADE's published GitHub release assets.
@@ -211,17 +211,7 @@ function resolveDownloadModule(url: string): typeof https | typeof http {
 type ReleaseAssetDownloadOptions = {
   userAgent?: string;
   timeoutMs?: number;
-  /** Waits between attempts. */
-  wait?: (ms: number) => Promise<unknown>;
 };
-
-/** A `Retry-After` header (seconds or an HTTP date) as a wait from now. */
-function parseRetryAfterMs(header: string | undefined): number | null {
-  const value = header?.trim();
-  if (!value) return null;
-  const ms = /^\d+$/.test(value) ? Number(value) * 1_000 : Date.parse(value) - Date.now();
-  return Number.isFinite(ms) ? Math.max(0, ms) : null;
-}
 
 /** How long to wait before downloading again after `error`, or null when another try can't help. */
 function releaseDownloadRetryDelayMs(error: unknown, failedAttempts: number): number | null {
@@ -247,13 +237,14 @@ export async function downloadReleaseAsset(
   outPath: string,
   options: ReleaseAssetDownloadOptions = {},
 ): Promise<void> {
+  await fsp.mkdir(path.dirname(outPath), { recursive: true });
   for (let failedAttempts = 1; ; failedAttempts += 1) {
     try {
       return await downloadReleaseAssetOnce(url, outPath, options, 0);
     } catch (error) {
       const waitMs = releaseDownloadRetryDelayMs(error, failedAttempts);
       if (waitMs === null) throw error;
-      await (options.wait ?? delay)(waitMs);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 }
@@ -267,53 +258,51 @@ async function downloadReleaseAssetOnce(
   if (redirects > MAX_RELEASE_DOWNLOAD_REDIRECTS) {
     throw new ReleaseAssetDownloadError(`Too many redirects while downloading ${url}`, { url });
   }
-  await fsp.mkdir(path.dirname(outPath), { recursive: true });
-  const tmp = `${outPath}.${process.pid}.download`;
-  await new Promise<void>((resolve, reject) => {
+  let timedOut: ReleaseAssetDownloadError | null = null;
+  const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
     const request = resolveDownloadModule(url).get(
       url,
       {
         headers: { "user-agent": options.userAgent ?? `${BRAND.NAME} release asset fetcher` },
         timeout: options.timeoutMs ?? RELEASE_DOWNLOAD_TIMEOUT_MS,
       },
-      (response) => {
-        const status = response.statusCode ?? 0;
-        const location = response.headers.location;
-        if (status >= 300 && status < 400 && location) {
-          response.resume();
-          const redirected = new URL(location, url).toString();
-          if (url.startsWith("https://") && !redirected.startsWith("https://")) {
-            reject(new ReleaseAssetDownloadError(
-              `Refusing insecure redirect from ${url} to ${redirected}`,
-              { url, statusCode: status },
-            ));
-            return;
-          }
-          downloadReleaseAssetOnce(redirected, outPath, options, redirects + 1).then(resolve, reject);
-          return;
-        }
-        if (status !== 200) {
-          response.resume();
-          reject(new ReleaseAssetDownloadError(`Download failed with HTTP ${status}: ${url}`, {
-            url,
-            statusCode: status,
-            retryAfterMs: parseRetryAfterMs(response.headers["retry-after"]),
-          }));
-          return;
-        }
-        pipeline(response, fs.createWriteStream(tmp))
-          .then(() => fsp.rename(tmp, outPath))
-          .then(resolve, reject);
-      },
+      resolve,
     );
     request.on("timeout", () => {
-      request.destroy(new ReleaseAssetDownloadError(`Timed out downloading ${url}`, { url }));
+      timedOut = new ReleaseAssetDownloadError(`Timed out downloading ${url}`, { url });
+      request.destroy(timedOut);
     });
     request.on("error", reject);
-  }).catch(async (error) => {
-    await fsp.rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
   });
+  const status = response.statusCode ?? 0;
+  const location = response.headers.location;
+  if (status >= 300 && status < 400 && location) {
+    response.resume();
+    const redirected = new URL(location, url).toString();
+    if (url.startsWith("https://") && !redirected.startsWith("https://")) {
+      throw new ReleaseAssetDownloadError(
+        `Refusing insecure redirect from ${url} to ${redirected}`,
+        { url, statusCode: status },
+      );
+    }
+    return downloadReleaseAssetOnce(redirected, outPath, options, redirects + 1);
+  }
+  if (status !== 200) {
+    response.resume();
+    throw new ReleaseAssetDownloadError(`Download failed with HTTP ${status}: ${url}`, {
+      url,
+      statusCode: status,
+      retryAfterMs: parseRetryAfterMs(response.headers["retry-after"], Date.now()),
+    });
+  }
+  const tmp = `${outPath}.${process.pid}.download`;
+  try {
+    await pipeline(response, fs.createWriteStream(tmp));
+    await fsp.rename(tmp, outPath);
+  } catch (error) {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw timedOut ?? error;
+  }
 }
 
 /** Parse a `sha256sum`-style manifest into `basename -> lowercase hex digest`. */

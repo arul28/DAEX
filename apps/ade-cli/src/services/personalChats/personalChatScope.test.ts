@@ -1028,6 +1028,32 @@ describe("PersonalChatScope", () => {
     })).rejects.toThrow(/MIME type does not match/);
   });
 
+  // Only a Linux disk can hold both folders on every machine that runs this.
+  it.skipIf(process.platform !== "linux")("tells folders apart by letter case on a case-sensitive Mac disk", async () => {
+    const { createRuntime } = fixture();
+    const scope = new PersonalChatScope({ createRuntime });
+    const saved = await scope.call("saveTempAttachment", {
+      filename: "photo.png",
+      mimeType: "image/png",
+      base64: "iVBORw0KGgo=",
+    });
+    const savedPath = (saved.result as { path: string }).path;
+    const sibling = path.join(path.dirname(path.dirname(savedPath)), "ATTACHMENTS", "photo.png");
+    fs.mkdirSync(path.dirname(sibling));
+    fs.copyFileSync(savedPath, sibling);
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      await expect(scope.call("getImageDataUrl", { path: savedPath })).resolves.toMatchObject({
+        result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
+      });
+      for (const outside of [sibling, `${sibling}.missing.png`]) {
+        await expect(scope.call("getImageDataUrl", { path: outside })).rejects.toThrow(/outside the attachment store/);
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("stages any non-image file as bytes under a fresh name in hidden state", async () => {
     const { createRuntime } = fixture();
     const scope = new PersonalChatScope({ createRuntime });

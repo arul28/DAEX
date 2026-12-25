@@ -63,8 +63,8 @@ export function isFastLayerSupportedPlatform(
 const MAX_RELEASE_BYTES = 256 * 1024;
 const MAX_SIGNATURE_BYTES = 1024;
 /** Longest wait for the next byte of a download, and longest time for all of it. */
-const DEFAULT_STALL_TIMEOUT_MS = 60_000;
-const DEFAULT_MAX_DOWNLOAD_MS = 5 * 60_000;
+const STALL_TIMEOUT_MS = 60_000;
+const MAX_DOWNLOAD_MS = 5 * 60_000;
 const DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
 const TAR_CACHE_DIR = "tar-cache";
 const MEDIA_DIR = "media";
@@ -474,7 +474,7 @@ function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0):
 
 /**
  * Downloads `url` with a hard byte cap. It times out when no byte arrives for
- * `stallTimeoutMs`, or when the whole download passes `maxDownloadMs`: a slow
+ * `STALL_TIMEOUT_MS`, or when the whole download passes `MAX_DOWNLOAD_MS`: a slow
  * link that keeps moving must finish, because the fallback is a full update
  * many times this size. Never sends credentials: no auth headers,
  * `credentials: "omit"`. Integrity comes from the caller's signature or
@@ -483,7 +483,7 @@ function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0):
 async function fetchBoundedBytes(
   fetchImpl: LayerFetch,
   url: string,
-  options: { maxBytes: number; stallTimeoutMs: number; maxDownloadMs: number; onBytes?: (delta: number) => void },
+  options: { maxBytes: number; onBytes?: (delta: number) => void },
 ): Promise<Buffer> {
   const controller = new AbortController();
   const { signal } = controller;
@@ -492,8 +492,8 @@ async function fetchBoundedBytes(
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   });
   timedOut.catch(() => undefined);
-  const stallTimer = setTimeout(abort, options.stallTimeoutMs);
-  const overallTimer = setTimeout(abort, options.maxDownloadMs);
+  const stallTimer = setTimeout(abort, STALL_TIMEOUT_MS);
+  const overallTimer = setTimeout(abort, MAX_DOWNLOAD_MS);
   // Raced, because a stalled body does not have to notice its request was aborted.
   const progress = async <T>(work: Promise<T>): Promise<T> => {
     const result = await Promise.race([work, timedOut]);
@@ -510,15 +510,11 @@ async function fetchBoundedBytes(
       signal,
     }));
     if (!response.ok) {
-      void response.body?.cancel().catch(() => undefined);
       throw new LayerDownloadError(`http_${response.status}`, `Layer download answered HTTP ${response.status}.`);
     }
     const tooLarge = (): LayerDownloadError => new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
     const declared = Number(response.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > options.maxBytes) {
-      void response.body?.cancel().catch(() => undefined);
-      throw tooLarge();
-    }
+    if (Number.isFinite(declared) && declared > options.maxBytes) throw tooLarge();
     if (!response.body) {
       const buffer = Buffer.from(await progress(response.arrayBuffer()));
       if (buffer.length > options.maxBytes) throw tooLarge();
@@ -533,10 +529,7 @@ async function fetchBoundedBytes(
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
-      if (total > options.maxBytes) {
-        void reader.cancel().catch(() => undefined);
-        throw tooLarge();
-      }
+      if (total > options.maxBytes) throw tooLarge();
       chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
       options.onBytes?.(value.byteLength);
     }
@@ -548,6 +541,8 @@ async function fetchBoundedBytes(
   } finally {
     clearTimeout(stallTimer);
     clearTimeout(overallTimer);
+    // Ends the request of a download that failed. One that finished has nothing left to end.
+    controller.abort();
   }
 }
 
@@ -624,8 +619,6 @@ export type StageLayerOfferOptions = {
   revokedVersions?: readonly string[];
   skippedVersions?: readonly string[];
   fetchImpl?: LayerFetch;
-  stallTimeoutMs?: number;
-  maxDownloadMs?: number;
   maxArtifactBytes?: number;
   tarLimits?: TarLimits;
   onProgress?: (progress: { transferredBytes: number; totalBytes: number | null }) => void;
@@ -646,10 +639,6 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     return { ok: false, stage: "gate", reason: "shell_compat_missing", detail: "Built-in shell-compat.json is missing." };
   }
   const fetchImpl: LayerFetch = options.fetchImpl ?? ((url, init) => fetch(url, init));
-  const timeouts = {
-    stallTimeoutMs: options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS,
-    maxDownloadMs: options.maxDownloadMs ?? DEFAULT_MAX_DOWNLOAD_MS,
-  };
   const maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
   const tarLimits = options.tarLimits ?? {};
   const releaseUrl = resolveLayerArtifactUrl(options.offer.releaseUrl, options.offerBaseUrl);
@@ -663,8 +652,8 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
   let signatureBytes: Buffer;
   try {
     [releaseBytes, signatureBytes] = await Promise.all([
-      fetchBoundedBytes(fetchImpl, releaseUrl, { maxBytes: MAX_RELEASE_BYTES, ...timeouts }),
-      fetchBoundedBytes(fetchImpl, signatureUrl, { maxBytes: MAX_SIGNATURE_BYTES, ...timeouts }),
+      fetchBoundedBytes(fetchImpl, releaseUrl, { maxBytes: MAX_RELEASE_BYTES }),
+      fetchBoundedBytes(fetchImpl, signatureUrl, { maxBytes: MAX_SIGNATURE_BYTES }),
     ]);
   } catch (error) {
     return {
@@ -753,7 +742,6 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     if (!url) throw new LayerDownloadError("invalid_url", "Layer artifact URL is not allowed.");
     const bytes = await fetchBoundedBytes(fetchImpl, url, {
       maxBytes: Math.min(maxArtifactBytes, artifact.size),
-      ...timeouts,
       onBytes,
     });
     if (bytes.length !== artifact.size || sha256Hex(bytes) !== artifact.sha256) {
