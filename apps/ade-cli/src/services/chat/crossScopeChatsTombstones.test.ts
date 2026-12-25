@@ -261,7 +261,7 @@ describe("cross-scope deleted-parent tombstones", () => {
     slowA.router.pruneMirroredCardsForDeletedParents?.(["lead-race"]);
     slowA.router.mirrorChildPendingInput?.(localCard("lead-race", "item-slow"));
     await vi.waitFor(() => expect(resolveLocate).not.toBeNull());
-    // While slowA's locateChat is suspended, fastB heals then re-deletes lead-race at a newer timestamp.
+    // While slowA's locateChat is suspended, fastB re-deletes lead-race at a newer timestamp.
     sharedClock += 20_000;
     fastB.router.pruneMirroredCardsForDeletedParents?.(["lead-race"]);
     sharedClock += 5_000;
@@ -269,6 +269,36 @@ describe("cross-scope deleted-parent tombstones", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(readStoredTombstones(staleDir).find((r) => r.parentSessionId === "lead-race")?.clearedAt).toBeUndefined();
     expect(slowA.router.collectExternalChildPendingInputs?.("lead-race")).toEqual([]);
+
+    // Future-dated records preserve raw LWW timestamps across advancing clocks (heal -> re-delete -> sibling save).
+    const futureDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-future-lww-"));
+    dirs.push(futureDir);
+    let fClock = 5_000_000;
+    const futureTs = fClock + 10 * 24 * 60 * 60_000;
+    fs.writeFileSync(path.join(futureDir, "deleted-parents.json"), JSON.stringify([{ parentSessionId: "lead-fut", deletedAt: futureTs }]));
+    const futA = createBrain({ stateDir: futureDir, now: () => fClock }).service;
+    const futB = createBrain({ stateDir: futureDir, now: () => fClock }).service;
+    fClock += 1_000;
+    futA.router.clearDeletedParent?.("lead-fut");
+    expect(readStoredTombstones(futureDir).find((r) => r.parentSessionId === "lead-fut")).toEqual({
+      parentSessionId: "lead-fut",
+      deletedAt: futureTs,
+      clearedAt: futureTs,
+    });
+    fClock += 1_000;
+    futB.router.pruneMirroredCardsForDeletedParents?.(["lead-fut"]);
+    expect(readStoredTombstones(futureDir).find((r) => r.parentSessionId === "lead-fut")).toEqual({
+      parentSessionId: "lead-fut",
+      deletedAt: futureTs + 1,
+    });
+    fClock += 1_000;
+    futA.router.pruneMirroredCardsForDeletedParents?.(["lead-unrelated"]);
+    expect(readStoredTombstones(futureDir).find((r) => r.parentSessionId === "lead-fut")).toEqual({
+      parentSessionId: "lead-fut",
+      deletedAt: futureTs + 1,
+    });
+    futA.stop();
+    futB.stop();
     brainA.stop();
     brainB.stop();
     fresh.stop();

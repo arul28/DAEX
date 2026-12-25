@@ -41405,6 +41405,8 @@ async function runServe(
     scouts?.router.dispose();
     await scouts?.botsScope.dispose().catch(() => undefined);
     scouts?.registry.dispose();
+    // Flush any dirty shared state (e.g. deleted-parent tombstones) and stop timers after scopes end.
+    crossScopeChats?.stop();
     // Machine desktops end with the brain (their apps quit; no hand-off).
     setProcessMachineDesktopHost(null);
     await machineDesktopHost.dispose().catch(() => undefined);
