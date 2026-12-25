@@ -1142,18 +1142,11 @@ Run the loop through `bash -c '…'` when the conductor's shell is zsh.
 Treat it as **changed** and reconcile it fully; never treat an unknown baseline
 as "unchanged". Run this in `bash` — `zsh` does not word-split `$runs`.
 
-Then diff each surface against its own baseline (`$base` from above), using
-`deploy-web.yml`'s paths-filter verbatim:
+Then list what each surface has not deployed, from its own baseline (`$base`
+from above). `scope.sh --paths` reads the surface's filter in `deploy-web.yml`:
 
 ```bash
-git log <base>..origin/main --oneline -- apps/web apps/account-directory/src/cloud/{plans,contract}.ts apps/desktop/src/shared/brand.ts package-lock.json  # website
-git log <base>..origin/main --oneline -- apps/account-directory apps/worker-common apps/desktop/src/shared/{routerRegistry,routineEventFilter,automationWebhooks}.ts package-lock.json  # account-directory
-git log <base>..origin/main --oneline -- apps/webhook-relay apps/worker-common apps/desktop/src/shared/{chatEventWait,routineEventFilter,automationWebhooks}.ts apps/desktop/src/main/services/automations/linearAutomationDispatch.ts package-lock.json  # webhook-relay
-git log <base>..origin/main --oneline -- apps/tunnel-relay apps/worker-common package-lock.json        # tunnel-relay
-git log <base>..origin/main --oneline -- apps/push-relay apps/worker-common apps/account-directory/src/whereScope.ts package-lock.json  # push-relay
-git log <base>..origin/main --oneline -- apps/password-key-service package-lock.json  # password-key-service
-git log <base>..origin/main --oneline -- \
-  apps/desktop/src/renderer apps/desktop/src/shared apps/desktop/vite.webclient.config.ts  # webclient
+git log "$base..origin/main" --oneline -- $(bash scripts/release-tools/scope.sh --paths "$surface")
 ```
 
 The desktop-tag diff (`git log $LAST_TAG..origin/main -- apps/...`) is a

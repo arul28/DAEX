@@ -38,8 +38,8 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
- *  13. A Worker that bundles `apps/worker-common` lists it in its
- *      `deploy-web.yml` filter, so a change to the shared code deploys it.
+ *  13. The `deploy-web.yml` filter of each web surface lists every file that
+ *      the surface bundles, so a change to shared code deploys it.
  *  14. A new D1 migration has a four-digit number that no other one has.
  *  15. A top-level function whose name starts with `_` is named somewhere
  *      besides its declaration. ESLint's unused check skips `_` names, so a
@@ -972,12 +972,29 @@ export function checkDevHarnessGuards(root = DEFAULT_ROOT, { cache = null } = {}
   return errors;
 }
 
+const CODE_FILE_RE = /\.[cm]?[jt]sx?$/;
 const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/headlessLinearServices.ts",
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
 ];
 // A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `typeof import("…")` and `import("…").Name` are types.
 const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
+
+/** The specifiers that `text`, the source of `file`, imports at runtime, each with the file it names in this repository. */
+function runtimeImports(file, text, cache = null) {
+  return [...text.matchAll(RUNTIME_IMPORT_RE)].map(([, fixed, required, called]) => {
+    const specifier = fixed ?? required ?? called;
+    if (!specifier.startsWith(".")) return { specifier };
+    const base = path.resolve(path.dirname(file), specifier.replace(/\?.*$/, ""));
+    const target = [
+      ...[".ts", ".tsx", ".js", ".mjs"].map((ext) => base + ext),
+      path.join(base, "index.ts"),
+      path.join(base, "index.tsx"),
+      ...(path.extname(base) ? [base, base.replace(/\.([cm]?)js$/, ".$1ts")] : []),
+    ].find((candidate) => fileExistsCached(candidate, cache));
+    return { specifier, target };
+  });
+}
 
 /**
  * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
@@ -994,18 +1011,13 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT, { cache =
     const [file, importer] = queue.pop();
     if (importedBy.has(file)) continue;
     importedBy.set(file, importer);
-    for (const [, fixed, required, called] of withoutComments(readFileFromCacheOrDisk(file, cache)).matchAll(RUNTIME_IMPORT_RE)) {
-      const specifier = fixed ?? required ?? called;
+    for (const { specifier, target } of runtimeImports(file, withoutComments(readFileFromCacheOrDisk(file, cache)), cache)) {
       if (/^electron(?:\/|$)/.test(specifier)) {
         const chain = [];
         for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));
         errors.push(`${chain.join(" <- ")}: the brain loads this import of electron. Use "import type", or give it the value from a desktop-only file.`);
       }
-      if (!specifier.startsWith(".")) continue;
-      const base = path.resolve(path.dirname(file), specifier);
-      const target = [`${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), base, base.replace(/\.([cm]?)js$/, ".$1ts")]
-        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fileExistsCached(candidate, cache));
-      if (target) queue.push([target, file]);
+      if (target && CODE_FILE_RE.test(target)) queue.push([target, file]);
     }
   }
   return errors;
@@ -1527,49 +1539,66 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
 }
 
 const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
-const WORKER_COMMON_ENTRY = /^ *- "apps\/worker-common\/\*\*"\r?$/m;
+/** Where the bundles start, besides the `main` that a Worker's `wrangler.jsonc` names. */
+const DEPLOY_WEB_PAGES = {
+  website: ["apps/web/src/main.tsx"],
+  webclient: ["apps/desktop/src/renderer/webclient/main.tsx", "apps/desktop/src/renderer/webclient/linkStatus/main.ts"],
+};
 
 const isWorkerTsEntry = (entry) => /\.tsx?$/.test(entry.name);
 
-/** Whether a TypeScript file in `srcDirs` reaches `targetDir` through relative imports, in any number of steps. */
-function importsReach(srcDirs, targetDir, cache = null) {
-  const queue = srcDirs.filter((dir) => fs.existsSync(dir)).flatMap((dir) =>
-    fs.readdirSync(dir, { recursive: true }).filter((file) => /\.tsx?$/.test(file)).map((file) => path.join(dir, file)));
-  const seen = new Set(queue);
-  while (queue.length > 0) {
-    const file = queue.pop();
-    if (file.startsWith(targetDir + path.sep)) return true;
-    for (const [, specifier] of readFileFromCacheOrDisk(file, cache).matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
-      const base = path.resolve(path.dirname(file), specifier);
-      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fileExistsCached(name, cache));
-      if (next && !seen.has(next)) {
-        seen.add(next);
-        queue.push(next);
-      }
-    }
-  }
-  return false;
+/** The quoted list entries of a piece of `deploy-web.yml`, and whether one of them covers a path. */
+function deployWebPaths(yaml) {
+  const globs = [...yaml.matchAll(/^ *- "([^"]+)"\r?$/gm)].map((match) => match[1]);
+  const patterns = globs.map((glob) => new RegExp(`^${glob.split(/(\*\*?)/).map((part) =>
+    part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("")}$`));
+  return { globs, cover: (rel) => patterns.some((pattern) => pattern.test(rel)) };
 }
 
 /**
- * `deploy-web.yml` deploys a Worker only when a path in its filter changed. A
- * Worker that bundles `apps/worker-common` without listing it there keeps
- * running the old shared code (its Sentry scrubber, say) after a merge.
+ * `deploy-web.yml` deploys a surface only when a path in its filter changed. A
+ * surface that bundles a file its filter does not list keeps running the old
+ * code (a Worker's Sentry scrubber, say) after a merge.
  */
-export function checkWorkerCommonDeploys(root = DEFAULT_ROOT, { cache = null } = {}) {
-  const appsDir = path.join(root, "apps");
-  const shared = path.join(appsDir, "worker-common");
-  const workers = fs.readdirSync(appsDir).filter((app) =>
-    fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))
-    && importsReach(["src", "worker"].map((dir) => path.join(appsDir, app, dir)), shared, cache));
+export function checkDeployWebPaths(root = DEFAULT_ROOT, { cache = null } = {}) {
   const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
+  const entries = new Map(Object.entries(DEPLOY_WEB_PAGES));
+  for (const app of fs.readdirSync(path.join(root, "apps"))) {
+    const config = path.join(root, "apps", app, "wrangler.jsonc");
+    if (!fs.existsSync(config)) continue;
+    const main = /^\s*"main":\s*"([^"]+)"/m.exec(fs.readFileSync(config, "utf8"))?.[1] ?? "<main>";
+    const surface = app === "web" ? "website" : app;
+    entries.set(surface, [path.posix.join("apps", app, main), ...(entries.get(surface) ?? [])]);
+  }
   const errors = [];
-  if (!WORKER_COMMON_ENTRY.test(triggers)) errors.push(`${DEPLOY_WEB_REL}: on.push.paths must list apps/worker-common/**.`);
-  for (const worker of workers) {
-    const job = worker === "web" ? "website" : worker;
-    const filter = new RegExp(`^ +${job}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "";
-    if (!WORKER_COMMON_ENTRY.test(filter)) {
-      errors.push(`${DEPLOY_WEB_REL}: ${job} bundles apps/worker-common, so its filter must list apps/worker-common/**.`);
+  const triggered = deployWebPaths(triggers);
+  for (const [surface, starts] of entries) {
+    const filter = deployWebPaths(new RegExp(`^ +${surface}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "");
+    const missing = [];
+    const queue = starts.map((rel) => path.join(root, rel));
+    const seen = new Set(queue);
+    for (const file of queue) {
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (!fileExistsCached(file, cache)) {
+        errors.push(`${rel}: ${surface} does not start here. Correct DEPLOY_WEB_PAGES, or \`main\` in wrangler.jsonc.`);
+        continue;
+      }
+      if (!filter.cover(rel)) missing.push(rel);
+      if (!CODE_FILE_RE.test(file)) continue;
+      for (const { target } of runtimeImports(file, withoutComments(readFileFromCacheOrDisk(file, cache)), cache)) {
+        // A package comes from a lockfile, which the filters list by hand.
+        if (!target || seen.has(target) || target.includes(`${path.sep}node_modules${path.sep}`)) continue;
+        seen.add(target);
+        queue.push(target);
+      }
+    }
+    if (missing.length > 0) {
+      const names = missing.sort().slice(0, 12).join(", ") + (missing.length > 12 ? ` and ${missing.length - 12} more` : "");
+      errors.push(`${DEPLOY_WEB_REL}: ${surface} bundles files that its filter must list: ${names}.`);
+    }
+    const silent = filter.globs.filter((glob) => !triggered.cover(glob));
+    if (silent.length > 0) {
+      errors.push(`${DEPLOY_WEB_REL}: on.push.paths must cover what the ${surface} filter lists: ${silent.join(", ")}.`);
     }
   }
   return errors;
@@ -1847,7 +1876,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkIosSvgArcFlags(root, { cache }),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
-    ...checkWorkerCommonDeploys(root, { cache }),
+    ...checkDeployWebPaths(root, { cache }),
     ...checkSettingsMap(root, { cache }),
     ...checkD1MigrationNumbers(root, migrationsOnMain),
     ...(prefetched?.underscoreErrors ?? checkUnderscoreFunctionsHaveCallers(root)),

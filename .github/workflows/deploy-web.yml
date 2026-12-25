@@ -22,10 +22,27 @@ on:
       - "apps/web/**"
       - "apps/desktop/src/renderer/**"
       - "apps/desktop/src/shared/**"
+      # Desktop and CLI service files that a surface below bundles.
+      - "apps/ade-cli/src/services/builtInBrowser/desktopBridgeMethods.ts"
+      - "apps/desktop/src/main/services/adeActions/actionPolicy.ts"
+      - "apps/desktop/src/main/services/analytics/surveyAnalyticsPolicy.ts"
       - "apps/desktop/src/main/services/automations/linearAutomationDispatch.ts"
+      - "apps/desktop/src/main/services/bots/botCallRouter.ts"
+      - "apps/desktop/src/main/services/bots/botRegistryWrites.ts"
+      - "apps/desktop/src/main/services/cto/linearAppClient.ts"
+      - "apps/desktop/src/main/services/git/gitTimeouts.ts"
+      - "apps/desktop/src/main/services/github/adeReleaseFeed.ts"
+      - "apps/desktop/src/main/services/github/githubApiVersion.ts"
+      - "apps/desktop/src/main/services/lanes/laneActionTimeouts.ts"
+      - "apps/desktop/src/main/services/usage/localDay.ts"
+      # The web client's build: its dependencies, Vite, the styles, the scene bundle.
+      - "apps/desktop/package-lock.json"
       - "apps/desktop/vite.webclient.config.ts"
       - "apps/desktop/vite.*.ts"
       - "apps/desktop/vite.*.mjs"
+      - "apps/desktop/postcss.config.cjs"
+      - "apps/desktop/tailwind.config.cjs"
+      - "apps/desktop/scripts/sceneThreeBundle.mjs"
       - "apps/account-directory/**"
       - "apps/webhook-relay/**"
       - "apps/tunnel-relay/**"
@@ -106,6 +123,10 @@ jobs:
         with:
           base: ${{ steps.base.outputs.sha }}
           ref: ${{ github.sha }}
+          # A surface's filter lists every file it bundles, and `on.push.paths`
+          # covers every filter. check-repo-invariants.mjs compares both with
+          # the real imports. A package, build or config file is not an import:
+          # add it here by hand.
           filters: |
             # The site and its worker import shared code from both apps (plans, plan cards, promo codes,
             # the free-model list, Gravity attribution, legal links, …) and those import further files,
@@ -118,22 +139,39 @@ jobs:
             webclient:
               - "apps/desktop/src/renderer/**"
               - "apps/desktop/src/shared/**"
+              - "apps/account-directory/src/**"
+              - "apps/ade-cli/src/services/builtInBrowser/desktopBridgeMethods.ts"
+              - "apps/desktop/src/main/services/adeActions/actionPolicy.ts"
+              - "apps/desktop/src/main/services/bots/botCallRouter.ts"
+              - "apps/desktop/src/main/services/bots/botRegistryWrites.ts"
+              - "apps/desktop/src/main/services/git/gitTimeouts.ts"
+              - "apps/desktop/src/main/services/lanes/laneActionTimeouts.ts"
+              - "apps/desktop/src/main/services/usage/localDay.ts"
+              - "apps/desktop/package-lock.json"
               - "apps/desktop/vite.webclient.config.ts"
               - "apps/desktop/vite.*.ts"
               - "apps/desktop/vite.*.mjs"
+              - "apps/desktop/postcss.config.cjs"
+              - "apps/desktop/tailwind.config.cjs"
+              - "apps/desktop/scripts/sceneThreeBundle.mjs"
             account-directory:
               - "apps/account-directory/**"
               - "apps/worker-common/**"
-              - "apps/desktop/src/shared/routerRegistry.ts"
-              - "apps/desktop/src/shared/routineEventFilter.ts"
-              - "apps/desktop/src/shared/automationWebhooks.ts"
+              - "apps/desktop/src/shared/**"
+              - "apps/desktop/src/main/services/analytics/surveyAnalyticsPolicy.ts"
+              - "apps/desktop/src/main/services/cto/linearAppClient.ts"
+              - "apps/desktop/src/main/services/github/adeReleaseFeed.ts"
+              - "apps/desktop/src/main/services/github/githubApiVersion.ts"
+              - "apps/desktop/src/main/services/usage/localDay.ts"
               - "package-lock.json"
             webhook-relay:
               - "apps/webhook-relay/**"
               - "apps/worker-common/**"
-              - "apps/desktop/src/shared/chatEventWait.ts"
-              - "apps/desktop/src/shared/routineEventFilter.ts"
               - "apps/desktop/src/shared/automationWebhooks.ts"
+              - "apps/desktop/src/shared/brand.ts"
+              - "apps/desktop/src/shared/chatEventWait.ts"
+              - "apps/desktop/src/shared/guards.ts"
+              - "apps/desktop/src/shared/routineEventFilter.ts"
               - "apps/desktop/src/main/services/automations/linearAutomationDispatch.ts"
               - "package-lock.json"
             tunnel-relay:
