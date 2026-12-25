@@ -10362,7 +10362,6 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     let wake: Response | null = null; // Nothing starts on it while it goes.
     harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { wake = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {}); } });
     await drive();
-
     expect(wake!.status).toBe(409);
     expect(await record()).toEqual(expect.objectContaining({ state: "done", laneKept: true, branchRef: "ade/fix-login", error: null }));
     // Nothing deleted before the push and the check after it.
