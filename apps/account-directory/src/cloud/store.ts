@@ -1594,6 +1594,25 @@ function refusedDeleteStatement(env: CloudDb, computer: Pick<ComputerRow, "insta
  */
 export type DeleteArgs = { who: string | null; reason: string; powerReason?: string };
 
+/** Whether the `cloud_jobs` row `job` is a server's move to the `cloud_computers` row `target`, which it names only once it adopted it. */
+export const serverMoveToSql = (job: string, target: string): string =>
+  `${job}.user_id = ${target}.user_id and ${job}.kind = 'move' and (${job}.target_instance_id = ${target}.instance_id or ${job}.target_launch_id = ${target}.request_id)`;
+
+/**
+ * The live computers that took the place of computer `?2` of account `?1`, through every size change since
+ * (`cloud_computer_moves`). A chat with work there after `moved_at` never went along.
+ */
+export const REPLACED_BY_SQL = `(
+  with recursive took(instance_id, moved_at) as (
+    select target_instance_id, created_at from cloud_computer_moves where user_id = ?1 and source_instance_id = ?2
+    union
+    select m.target_instance_id, min(m.created_at, took.moved_at) from took
+    join cloud_computer_moves m on m.source_instance_id = took.instance_id and m.user_id = ?1
+  )
+  select t.instance_id, t.machine_key, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
+  where t.user_id = ?1 and t.deleted_at is null and t.mac_delete_after_save_at is null
+)`;
+
 /**
  * The log entry and the closed row for a computer that's gone. A row marked to
  * keep its lane (`lane_keep_reason`, set just before the delete) writes the
@@ -1616,6 +1635,27 @@ export function closedComputerStatements(
     `).bind(computer.instance_id, computer.user_id, args.powerReason ?? args.reason, now, computer.instance_id),
     // Before the close below clears the lane's facts.
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
+    // Which computer took its place, for a size change it was in, whoever closes it: a close after a crash (the tick
+    // finding the computer gone) says so too. Not before: until its files are copied, the new computer holds none of
+    // its chats, and may never.
+    ...(args.reason === "account_deleted" ? [] : [env.DB.prepare(`
+      insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
+      select t.moving_from, t.instance_id, t.user_id, ? from cloud_computers t where t.user_id = ? and t.moving_from = ? and t.deleted_at is null
+        and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
+    `).bind(now, computer.user_id, computer.instance_id),
+    // What clients did to its sessions and it never read is the new one's to do, and a delete can still be taken back
+    // there. By the link, as a change that ended with both computers has no mark left; a session with later work here
+    // never went along, nor did what was deleted with it.
+    env.DB.prepare(`
+      update or ignore cloud_session_edits set machine_key = m.machine_key from (
+        select machine_key, moved_at from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc limit 1
+      ) m
+      where cloud_session_edits.user_id = ?1 and cloud_session_edits.machine_key = ?3
+        and not exists (select 1 from cloud_chat_copies k where k.user_id = ?1 and k.machine_key = ?3
+          and k.chat_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
+        and not exists (select 1 from cloud_session_copies k where k.user_id = ?1 and k.machine_key = ?3
+          and k.session_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
+    `).bind(computer.user_id, computer.instance_id, computer.machine_key ?? "")]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
@@ -1686,6 +1726,12 @@ function forgetMachineStatements(env: CloudDb, computer: ComputerRow, now: numbe
     env.DB.prepare(`delete from account_lane_index_state where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
       .bind(computer.user_id, key, ...unshared.binds),
   ];
+}
+
+/** The new computer of a size change holds the old one's chats (`chatsOnLiveComputers`), also when the old one stays. */
+export function tookPlaceStatement(env: CloudDb, move: { sourceId: string; targetId: string; userId: string }, now: number): D1PreparedStatement {
+  return env.DB.prepare("insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values (?, ?, ?, ?)")
+    .bind(move.sourceId, move.targetId, move.userId, now);
 }
 
 /** A computer the provider no longer has, though nobody here deleted it. */
@@ -1804,11 +1850,6 @@ export function adoptionStatements(
         and not exists (select 1 from cloud_computers where instance_id = ?)
         and not exists (select 1 from cloud_chat_runners where instance_id = ?)
     `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
-    // A move's new computer: which one it took the place of, kept after the move ends (`chatsOnLiveComputers`).
-    env.DB.prepare(`
-      insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
-      select moving_from, instance_id, user_id, ? from cloud_computers where instance_id = ? and moving_from is not null
-    `).bind(now, instance.id),
     // An adoption that learns the machine key after the account's machine
     // row exists names that row here (the registration names a row made
     // later, and the tick only names on a key it hasn't seen).

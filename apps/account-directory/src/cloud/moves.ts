@@ -71,6 +71,7 @@ import {
   reportCloudFailure,
   statusChangeStatements,
   takeFromDeletes,
+  tookPlaceStatement,
   withBotLink,
   type CloudEnv,
   type ComputerRow,
@@ -522,6 +523,12 @@ async function chargeTarget(env: CloudEnv, job: JobRow, now: number): Promise<vo
 const moveEndedStatement = (env: CloudEnv, targetId: string): D1PreparedStatement =>
   env.DB.prepare("update cloud_computers set moving_from = null where instance_id = ?").bind(targetId);
 
+/** The same for a new computer that has the old one's files: the old one's chats live there now (`chatsOnLiveComputers`), however the old one went. */
+const tookPlaceStatements = (env: CloudEnv, job: JobRow, targetId: string, now: number): D1PreparedStatement[] => [
+  ...(job.source_instance_id ? [tookPlaceStatement(env, { sourceId: job.source_instance_id, targetId, userId: job.user_id }, now)] : []),
+  moveEndedStatement(env, targetId),
+];
+
 async function make(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams): Promise<StepResult> {
   const source = await sourceOf(env, job);
   if (!source) return SOURCE_GONE;
@@ -814,7 +821,7 @@ async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: M
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, job.source_instance_id!, `${MOVE_UNPAUSE_COMMAND}\n${releaseSourceCommand()}`, SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
-  await moveEndedStatement(env, job.target_instance_id!).run();
+  await env.DB.batch(tookPlaceStatements(env, job, job.target_instance_id!, ctx.now));
   reportCloudFailure("cloud.move_source_left", { jobId: job.job_id, sourceId: job.source_instance_id });
   return {
     kind: "end",
@@ -879,7 +886,7 @@ async function rename(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveP
       logCloud("cloud.move_rename_failed", { jobId: job.job_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     }),
   ]);
-  const updates: D1PreparedStatement[] = [moveEndedStatement(env, targetId)];
+  const updates: D1PreparedStatement[] = tookPlaceStatements(env, job, targetId, ctx.now);
   if (renamed) {
     updates.push(env.DB.prepare("update cloud_computers set name = ? where instance_id = ?").bind(name, targetId));
   }
@@ -965,7 +972,7 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, target.instance_id, [...(projects.length ? [registerProjectsCommand(projects)] : []), cloudReleaseHoldCommand("move")].join("\n"), EXEC_MS);
   await chargeTarget(env, job, ctx.now);
-  await moveEndedStatement(env, target.instance_id).run();
+  await env.DB.batch(tookPlaceStatements(env, job, target.instance_id, ctx.now));
   // `source_deleted`: the lane's messages go to the new computer from now on (`moveMessageRouteOf`).
   await saySourceGone(job, ctx, ", so DAEX kept the new computer with the files that arrived.", { source_deleted: 1 });
   reportCloudFailure("cloud.move_target_kept", { jobId: job.job_id, sourceId: job.source_instance_id, instanceId: target.instance_id });
@@ -1044,12 +1051,7 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
   await chargeTarget(env, job, ctx.now);
   await moveEndedStatement(env, target.instance_id).run();
   if (!source) return {};
-  await env.DB.batch([
-    ...handOverQueuedMessagesStatements(env, { userId: job.user_id, fromInstanceId: target.instance_id, toInstanceId: source.instance_id, now: ctx.now }),
-    // The new one took nobody's place: the old one's chats don't live on it (`chatsOnLiveComputers`).
-    env.DB.prepare("delete from cloud_computer_moves where source_instance_id = ? and target_instance_id = ? and user_id = ?")
-      .bind(source.instance_id, target.instance_id, job.user_id),
-  ]);
+  await env.DB.batch(handOverQueuedMessagesStatements(env, { userId: job.user_id, fromInstanceId: target.instance_id, toInstanceId: source.instance_id, now: ctx.now }));
   await sendHeldOnSource(env, job, ctx);
   const both = `${sourceNameOf(job)} is as it was, but DAEX couldn't delete the new computer, so both are still there. Delete the new one from its card.`;
   const message = job.state === "cancelled" ? `The move was cancelled. ${both}` : (job.error ?? "").replace(asWasSentence(job), both);

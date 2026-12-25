@@ -511,6 +511,12 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     });
     expect(movedTo.status).toBe(201);
     const movedToId = ((await movedTo.json()) as { id: string }).id;
+    // While it runs, the new computer has none of the chats: one deleted on the old computer gives back what it borrowed.
+    await db.DB.prepare("insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, updated_at) values (?, 'mk-moved', 'chat-at-rest', ?, 'chats/u/at-rest', ?)")
+      .bind(OWNER, b.laneId, NOW).run();
+    const atRest = await send("POST", "/cloud/launches", { launchId: OTHER_LAUNCH, kind: "runner", chatSessionId: "chat-at-rest", os: "mac" });
+    const atRestMacId = ((await atRest.json()) as { instanceId: string }).instanceId;
+    expect((await send("POST", "/cloud/chats/mk-moved/edits", { sessionIds: ["chat-at-rest"], edit: { deleted: true } })).status).toBe(200);
     expect((await send("DELETE", `/cloud/instances/${b.laneId}`, { reason: "moved" })).status).toBe(200);
     // The move is over (`moveEndedStatement`).
     await db.DB.prepare("update cloud_computers set moving_from = null where instance_id = ?").bind(movedToId).run();
@@ -521,6 +527,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       return row!.deleted_at != null || row!.mac_delete_after_save_at != null;
     };
     for (const { macId } of [a, b, c, restored, cli]) expect(await isGone(macId)).toBe(false);
+    expect(await isGone(atRestMacId)).toBe(true);
 
     Object.assign(env, { CLOUD_CHATS: memoryBucket() });
     // The kept lane's chat went home to the person's own machine, another was restored under a later computer's key (gone too), one is a CLI.
@@ -541,6 +548,9 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     for (const path of ["chats/mk-own-laptop/chat-keep-lane", "chats/mk-restored/chat-restored", "sessions/mk-cli/chat-cli"]) {
       expect((await send("DELETE", `/cloud/${path}?ended=1`)).status).toBe(200);
     }
+    // The list says on which of the cloud computers each borrowing chat lives: the moved one on the new one, the one at home on none.
+    const listed = ((await (await send("GET", "/cloud/instances")).json()) as { data: Array<{ id: string; runnerChatInstanceIds?: string[] }> }).data;
+    expect([b, a].map(({ macId }) => listed.find((row) => row.id === macId)?.runnerChatInstanceIds)).toEqual([[movedToId], []]);
     // The chat at home still uses its Mac: only its saved copy went.
     expect(await isGone(a.macId)).toBe(false);
     expect(await isGone(restored.macId)).toBe(true);
