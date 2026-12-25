@@ -921,7 +921,7 @@ environment, the event name and closed fields only.
 
 Live voice calls (`gemini-live-1` via `daexVoiceMainService.ts`,
 `geminiVoiceSession.ts`, `geminiVoiceTransport.ts`, and
-`apps/account-directory/src/daexVoice.ts`) follow the same privacy and noise
+`apps/account-directory/src/daexVoice.ts` / `daexVoiceLedger.ts`) follow the same privacy and noise
 rules as the rest of DAEX:
 
 - **Scrubbing:** Both `shared/secretTokenShapes.ts` / `shared/sentry/scrub.ts`
@@ -936,9 +936,14 @@ rules as the rest of DAEX:
   `AdeExpectedError("user" | "network")` so they stay in Sentry Logs, never
   issues. Real faults use explicit fingerprints:
   `["daex_voice", route, reason]` on the Worker (including `upstream_rejected`,
-  `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps),
+  `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps,
+  and `["daex_voice", "revoke_persist_failed"]` when D1 persistence fails after
+  Google confirms token deletion),
   `["daex_voice", "worker_mint_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
-  on Desktop.
+  on Desktop, `web.voice_cleanup_failed` (via `forwardSignalToSentry`) on hosted
+  Web when `/voice/revoke` or `/voice/usage` exhausts retries, and
+  `CrashReporting.capture` (`area: "voice_call"`, `op: "revoke_token" | "report_usage"`)
+  on iOS.
 - **PostHog:** Desktop emits `ade_feature_used` (`feature: "chat"`) for
   `voice_conversation_started` (at mint time, with exact `mode`:
   `daex_voice` | `daex_voice_byo` | `codex_voice`, plus failed `reason`) and
@@ -950,12 +955,14 @@ rules as the rest of DAEX:
   managed insights in `dashboard-spec.mjs` track adoption by engine, end
   reasons, and server mint/refusal outcomes.
 - **Worker answers that hide a failure:** `/voice/webrtc` answers 200 with
-  Google's status inside, and `/voice/revoke` always answers `ok`. Both still
-  pass a reason, so a refused offer or a failed revoke reaches Sentry and the
-  `daex_voice_request` log line. A usage line also carries `elapsedSeconds`
-  (mint to report): far more than `durationSeconds` hints at an under-reported
-  call. A call that never reports counts its $0.25 hold as spend 5 minutes after
-  its token expired, about 17 minutes after it started.
+  Google's status inside, while `/voice/revoke` returns `503`/`502`/`429` on
+  transient D1 or upstream DELETE failures so desktop, web, and iOS clients
+  retry (and `400` on a token-hash mismatch); non-retryable upstream refusals
+  still pass a reason so they reach Sentry and the `daex_voice_request` log
+  line. A usage line also carries `elapsedSeconds` (mint to report): far more
+  than `durationSeconds` hints at an under-reported call. A call that never
+  reports — or never confirms token revocation — counts its $0.25 hold as spend
+  5 minutes after its token expired, about 17 minutes after it started.
 
 ### Dashboards and surveys
 

@@ -69,7 +69,11 @@ struct VoiceAccountClient {
   }
 
   func revoke(_ mint: VoiceMint, lease: Lease) async throws {
-    _ = try await send("revoke", body: ["interactionId": mint.interactionId, "authToken": mint.authToken], lease: lease, timeout: 20)
+    do {
+      try await postWithRetry("revoke", body: ["interactionId": mint.interactionId, "authToken": mint.authToken], lease: lease)
+    } catch let error as StatusError where error.status == 404 {
+      return
+    }
   }
 
   /// - Parameter live: false for a call that never connected. It still has to
@@ -88,18 +92,26 @@ struct VoiceAccountClient {
       "groundedSearches": usage.searches,
       "skipAnalytics": !record.live,
     ]
+    try await postWithRetry("usage", body: body, lease: lease)
+  }
+
+  private func postWithRetry(_ route: String, body: [String: Any], lease: Lease, timeout: TimeInterval = 20) async throws {
     // Same waits as desktop and web.
     let delays: [UInt64] = [500_000_000, 1_500_000_000]
     var attempt = 0
     while true {
       do {
-        _ = try await send("usage", body: body, lease: lease, timeout: 20)
+        _ = try await send(route, body: body, lease: lease, timeout: timeout)
         return
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch let refusal as Refusal {
+        throw refusal
       } catch {
         let status = (error as? StatusError)?.status ?? 0
         let retryable = status == 0 || status == 408 || status == 429 || status >= 500
         guard retryable, attempt < delays.count else { throw error }
-        try? await Task.sleep(nanoseconds: delays[attempt])
+        try await Task.sleep(nanoseconds: delays[attempt])
         attempt += 1
       }
     }

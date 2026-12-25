@@ -775,7 +775,8 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
 
 1. **DAEX Voice (default, `gemini-live-1` over WebRTC):** Included on paid DAEX
    plans (`plus`, `pro`, `max`) via `apps/account-directory/src/daexVoice.ts`
-   (with silent daily user/fleet safety caps and per-session settlement in
+   and `daexVoiceLedger.ts` (with silent daily user/fleet safety caps, confirmed
+   token-revocation spend floors, and per-session settlement in
    `voice_usage_days` / `voice_sessions`), or with a user's own Gemini API key
    stored in the OS credential store (macOS Keychain, Windows DPAPI, Linux
    keyring) via `daexVoiceMainService.ts`. Desktop Main exchanges the single

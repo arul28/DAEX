@@ -82,16 +82,30 @@ describe("createDaexVoiceMainService", () => {
     ]);
   });
 
-  it("holds a sign-out until the live call has reported its usage, and no longer than three seconds", async () => {
+  it("holds a sign-out until the live call has revoked and reported its usage, and no longer than three seconds", async () => {
     vi.useFakeTimers();
-    const { service, startCall, reportUsage } = createHarness();
+    let releaseRevoke = (): void => {};
+    const { service, startCall, reportUsage } = createHarness((path) => {
+      if (path === "/voice/revoke") {
+        return new Promise<Response>((resolve) => {
+          releaseRevoke = () => resolve(Response.json({ ok: true }));
+        });
+      }
+      return Response.json({ ok: true });
+    });
     await startCall();
     const order: string[] = [];
-    await service.endCallsBeforeSignOut(() => {
+    const signOut = service.endCallsBeforeSignOut(() => {
       order.push("hang up");
+      void service.revokeToken({ interactionId: "call-1", authToken: `auth_tokens/${"a".repeat(32)}`, source: "daex" })
+        .then(() => order.push("revoked"));
       void reportUsage().then(() => order.push("reported"));
     });
+    await vi.advanceTimersByTimeAsync(0);
     expect(order).toEqual(["hang up", "reported"]);
+    releaseRevoke();
+    await signOut;
+    expect(order).toEqual(["hang up", "reported", "revoked"]);
 
     await startCall();
     const stuck = service.endCallsBeforeSignOut(() => {}).then(() => order.push("gave up"));

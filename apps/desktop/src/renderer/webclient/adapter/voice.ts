@@ -1,4 +1,5 @@
 import { DAEX_VOICE_DEFAULT_MODEL } from "../../../shared/daexVoiceProtocol";
+import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import type { DaexVoiceMintSessionResult, DaexVoiceSampleResult, DaexVoiceStatusResult } from "../../../shared/types/chat";
 import type { BrowserAccountClient, BrowserAccountSessionLease } from "../account/client";
 import type { AdapterInfra } from "./types";
@@ -60,6 +61,7 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
     if (response.status === 401 && account.isSessionLeaseCurrent(lease)) {
       bearer = await account.getAccessToken({ forceRefresh: true });
       if (!bearer || !account.isSessionLeaseCurrent(lease)) throw new Error("Voice account changed.");
+      if (authorization) authorization.bearer = bearer;
       response = await send(bearer);
     }
     if (!response.ok) throw new VoiceRefusal(response.status);
@@ -77,7 +79,10 @@ export function createManagedVoice(infra: AdapterInfra, account: BrowserAccountC
         const status = error instanceof VoiceRefusal ? error.status : 0;
         const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
         const delay = USAGE_REPORT_RETRY_DELAYS_MS[attempt];
-        if (!retryable || delay === undefined) throw error;
+        if (!retryable || delay === undefined) {
+          forwardSignalToSentry("web.voice_cleanup_failed", { route, status, attempt: attempt + 1 }, `voice_cleanup_failed:${route}`);
+          throw error;
+        }
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
