@@ -5,13 +5,17 @@
  */
 
 import { COLORS, escapeHtml, FONT, paragraph, renderEmailPage, type EmailAction } from "../emailFrame";
+import { isQuotaError, noteQuotaSpent, noteResendSent } from "./resendBudget";
+import { reportCloudFailure } from "./store";
 
-export const RESEND_URL = "https://api.resend.com/emails";
+const RESEND_URL = "https://api.resend.com/emails";
 export const CLERK_USERS_URL = "https://api.clerk.com/v1/users";
 export const FROM_ADDRESS = "DAEX <notifications@daex.dev>";
 export const REQUEST_TIMEOUT_MS = 10_000;
 
 export type CloudEmailEnv = {
+  /** Where the day's emails are counted (`resendBudget.ts`). */
+  DB?: D1Database;
   RESEND_API_KEY?: string;
   CLERK_SECRET_KEY?: string;
   CLOUD_ALERT_EMAIL?: string;
@@ -22,11 +26,14 @@ export type CloudEmailEnv = {
  * subject never reaches a log line, since it can hold a lane or computer name.
  * `idempotencyKey`: the same for every try at one email, so Resend sends it once
  * (it keeps a key for a day).
+ * `failure`: what Sentry hears when the email failed. A used-up Resend quota
+ * is not that: every sender shares its one report a day (`resendBudget.ts`).
  */
-export type CloudEmail =
+export type CloudEmail = { subject: string; text: string; kind?: string; idempotencyKey?: string; failure?: { event: string; meta?: Record<string, unknown> } } & (
   /** `percentUsed` draws the hours meter. */
-  | { userId: string; subject: string; text: string; percentUsed?: number; kind?: string; idempotencyKey?: string }
-  | { owner: true; subject: string; text: string; kind?: string; idempotencyKey?: string };
+  | { userId: string; percentUsed?: number }
+  | { owner: true }
+);
 
 function hoursMeter(percentUsed: number): string {
   const percent = Math.min(100, Math.max(0, Math.round(percentUsed)));
@@ -79,11 +86,44 @@ export type ResendRefusal = { resendError: string | null; resendMessage: string 
  * it refused, so every address in it becomes `<address>`. Never throws: an
  * unreadable body gives nulls.
  */
-export async function readResendRefusal(response: Response): Promise<ResendRefusal> {
+async function readResendRefusal(response: Response): Promise<ResendRefusal> {
   const body = await response.json().catch(() => null) as { name?: unknown; message?: unknown } | null;
   const clean = (value: unknown, max: number): string | null =>
     typeof value === "string" && value.trim() ? value.trim().slice(0, 1_000).replace(/[^\s<>"'`@]+@[^\s<>"'`@]+/g, "<address>").slice(0, max) : null;
   return { resendError: clean(body?.name, 48), resendMessage: clean(body?.message, 300) };
+}
+
+/** Resend's answer to one email. `retryAfterMs`: the wait it asked for, when it did. `quotaSpent`: nothing more goes out today. */
+export type ResendAnswer =
+  | { ok: true; status: number }
+  | { ok: false; status: number; refusal: ResendRefusal; quotaSpent: boolean; retryAfterMs: number | null };
+
+/**
+ * Hands one email to Resend: every email this Worker sends goes through here,
+ * so the day's count and a used-up quota are known to all (`resendBudget.ts`).
+ * Throws when Resend can't be reached.
+ */
+export async function postToResend(env: Pick<CloudEmailEnv, "DB">, resendKey: string, email: Record<string, unknown>, idempotencyKey?: string): Promise<ResendAnswer> {
+  const askedAt = Date.now();
+  const response = await fetch(RESEND_URL, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${resendKey}`,
+      "content-type": "application/json",
+      ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
+    },
+    body: JSON.stringify(email),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (response.ok) {
+    await noteResendSent(env, response.headers, askedAt);
+    return { ok: true, status: response.status };
+  }
+  const refusal = await readResendRefusal(response);
+  const quotaSpent = isQuotaError(refusal.resendError);
+  if (quotaSpent) await noteQuotaSpent(env, refusal, askedAt);
+  const retryAfter = Number(response.headers.get("retry-after"));
+  return { ok: false, status: response.status, refusal, quotaSpent, retryAfterMs: Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter * 1_000) : null };
 }
 
 function logEmail(event: string, meta: Record<string, unknown>): void {
@@ -219,6 +259,10 @@ export type CloudEmailResult = "sent" | "skipped" | "failed";
 export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Promise<CloudEmailResult> {
   const target = "owner" in email ? "owner" : "account";
   const meta = { target, email: email.kind ?? "cloud_notice" };
+  const failed = (): "failed" => {
+    if (email.failure) reportCloudFailure(email.failure.event, email.failure.meta);
+    return "failed";
+  };
   const resendKey = env.RESEND_API_KEY?.trim();
   if (!resendKey) {
     warnEmailSkipped({ ...meta, reason: "no_resend_key" });
@@ -236,7 +280,7 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
       if (lookup.kind === "unavailable") {
         // Clerk refused or failed: the account may well have an address, so this is worth another try.
         logEmail("cloud.email_failed", { ...meta, reason: "address_unavailable" });
-        return "failed";
+        return failed();
       }
       to = lookup.kind === "found" ? lookup.user.email : null;
     }
@@ -248,26 +292,17 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
       logEmail("cloud.email_skipped", { ...meta, reason: "example_address" });
       return "skipped";
     }
-    const response = await fetch(RESEND_URL, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${resendKey}`,
-        "content-type": "application/json",
-        ...(email.idempotencyKey ? { "idempotency-key": email.idempotencyKey } : {}),
-      },
-      body: JSON.stringify({ from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    const answer = await postToResend(env, resendKey, { from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }, email.idempotencyKey);
     // 409 under a key: an earlier try reached Resend; that email is the one that went.
-    if (!response.ok && !(email.idempotencyKey && response.status === 409)) {
-      logEmail("cloud.email_refused", { ...meta, status: response.status, ...await readResendRefusal(response) });
-      return "failed";
+    if (!answer.ok && !(email.idempotencyKey && answer.status === 409)) {
+      logEmail("cloud.email_refused", { ...meta, status: answer.status, ...answer.refusal });
+      return answer.quotaSpent ? "failed" : failed();
     }
-    logEmail("cloud.email_sent", { ...meta, status: response.status });
+    logEmail("cloud.email_sent", { ...meta, status: answer.status });
     return "sent";
   } catch {
     logEmail("cloud.email_failed", meta);
-    return "failed";
+    return failed();
   }
 }
 
@@ -353,28 +388,23 @@ export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneS
     `Open the invite: ${invite.link}`,
   ].join("\n");
   try {
-    const response = await fetch(RESEND_URL, {
-      method: "POST",
-      headers: { authorization: `Bearer ${resendKey}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        from: FROM_ADDRESS,
-        to: [invite.to],
+    const answer = await postToResend(env, resendKey, {
+      from: FROM_ADDRESS,
+      to: [invite.to],
+      subject,
+      text,
+      html: renderCloudEmail({
         subject,
-        text,
-        html: renderCloudEmail({
-          subject,
-          text: text.split("\n").slice(0, -1).join("\n"),
-          action: { label: "Open the invite", url: invite.link },
-          footer: "DAEX lane share invite, sent because a DAEX user entered this address. Replies to this address aren't read.",
-        }),
+        text: text.split("\n").slice(0, -1).join("\n"),
+        action: { label: "Open the invite", url: invite.link },
+        footer: "DAEX lane share invite, sent because a DAEX user entered this address. Replies to this address aren't read.",
       }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) {
-      logEmail("lane_share.email_refused", { status: response.status, ...await readResendRefusal(response) });
+    if (!answer.ok) {
+      logEmail("lane_share.email_refused", { status: answer.status, ...answer.refusal });
       return "failed";
     }
-    logEmail("lane_share.email_sent", { status: response.status });
+    logEmail("lane_share.email_sent", { status: answer.status });
     return "sent";
   } catch {
     logEmail("lane_share.email_failed", {});

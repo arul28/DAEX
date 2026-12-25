@@ -23,7 +23,10 @@
  *
  * Every campaign is off until the owner turns it on (`lifecycle_email_switches`,
  * `POST /cloud/owner/lifecycle`); `LIFECYCLE_EMAILS=0` (a Worker var) stops
- * every send. The cron (minute 7 of every ten) runs the enabled `cron`
+ * every send. Campaign emails can wait, so they give way to the emails that
+ * can't: once the day's emails reach the soft cap, or Resend's quota is used
+ * up, no more go out until midnight UTC (`cloud/resendBudget.ts`), from the
+ * cron or the owner's route, and the wait costs no try. The cron (minute 7 of every ten) runs the enabled `cron`
  * campaigns; `owner_list` campaigns (the win-back), `owner_all` campaigns
  * (the launch letter, every Clerk account a page at a time) and `owner_cohort`
  * campaigns (their own SQL, a page at a time) run only from the owner's route,
@@ -34,7 +37,8 @@
  */
 
 import { sendAnalyticsEvent } from "../cloud/analytics";
-import { CLERK_USERS_URL, isExampleAddress, lookupClerkUser, readResendRefusal, REQUEST_TIMEOUT_MS, RESEND_URL, type ResendRefusal } from "../cloud/email";
+import { CLERK_USERS_URL, isExampleAddress, lookupClerkUser, postToResend, REQUEST_TIMEOUT_MS, type ResendAnswer, type ResendRefusal } from "../cloud/email";
+import { lowPriorityHold, type LowPriorityHold } from "../cloud/resendBudget";
 import { SITE_URL } from "../emailFrame";
 import { logCloud, reportCloudFailure, warnCloud } from "../cloud/store";
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
@@ -85,6 +89,9 @@ export type RecipientResult = {
   result: "sent" | "held_out" | "would_send" | "would_hold_out" | "skipped" | "failed" | "retry_later";
   reason?: string;
 };
+
+/** No campaign email goes out until the next UTC day: nothing was written for this account, and the pass ends. */
+type Held = { result: "held"; hold: LowPriorityHold };
 
 type Sender = { resendKey: string; origin: string };
 
@@ -175,11 +182,23 @@ async function finishRow(db: D1Database, campaign: LifecycleCampaign, candidate:
   `).bind(outcome, outcome === "sent" ? now : null, candidate.userId, campaign.id, candidate.occurrence).run();
 }
 
+type LogRow = { outcome: string; claimed_at: number; attempts: number };
+
+const readRow = (db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate): Promise<LogRow | null> => db.prepare(`
+  select outcome, claimed_at, attempts from lifecycle_email_log where user_id = ? and campaign_id = ? and occurrence = ?
+`).bind(candidate.userId, campaign.id, candidate.occurrence).first<LogRow>();
+
+/** Undoes a claim whose email Resend's used-up quota refused: the row is as it was `before` (or gone), so no try is spent. */
+async function undoClaim(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, claimedAt: number, before: LogRow | null): Promise<void> {
+  const claimed = "where user_id = ? and campaign_id = ? and occurrence = ? and outcome = 'sending' and claimed_at = ?";
+  const row = [candidate.userId, campaign.id, candidate.occurrence, claimedAt];
+  await (before
+    ? db.prepare(`update lifecycle_email_log set outcome = ?, claimed_at = ?, attempts = ? ${claimed}`).bind(before.outcome, before.claimed_at, before.attempts, ...row)
+    : db.prepare(`delete from lifecycle_email_log ${claimed}`).bind(...row)).run();
+}
+
 /** The row's outcome when it settles this occurrence (anything but a try that may run again); `gave_up`: tried, and never again. */
-async function settledOutcome(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, now: number): Promise<string | null> {
-  const row = await db.prepare(`
-    select outcome, claimed_at, attempts from lifecycle_email_log where user_id = ? and campaign_id = ? and occurrence = ?
-  `).bind(candidate.userId, campaign.id, candidate.occurrence).first<{ outcome: string; claimed_at: number; attempts: number }>();
+function settledOutcome(row: LogRow | null, campaign: LifecycleCampaign, now: number): string | null {
   if (!row) return null;
   const dead = row.outcome === "sending" && row.claimed_at < now - CLAIM_TIMEOUT_MS;
   if ((row.outcome === "failed" || dead) && (row.attempts >= 3 || row.claimed_at <= oldestRetry(campaign, now))) return "gave_up";
@@ -234,7 +253,8 @@ function createSendPacer(): SendPacer {
 /**
  * One account through every guard, then the email (or, in a dry run, what
  * would happen: no write, no email, no event). `sender` is null in a dry run
- * whose Worker can't send yet.
+ * whose Worker can't send yet. `held`: the day has no room for campaign
+ * emails, so the caller ends its pass here.
  */
 export async function processRecipient(
   env: LifecycleEmailEnv,
@@ -242,7 +262,7 @@ export async function processRecipient(
   campaign: LifecycleCampaign,
   candidate: LifecycleCandidate,
   options: { dryRun: boolean; sender: Sender | null; now: number; phLink?: string | null; pacer?: SendPacer },
-): Promise<RecipientResult> {
+): Promise<RecipientResult | Held> {
   const { dryRun, now } = options;
   const userId = candidate.userId;
   const skip = async (reason: string, write = true): Promise<RecipientResult> => {
@@ -253,8 +273,11 @@ export async function processRecipient(
   // Deleted in the last day (Clerk may still answer for a moment): no row is ever written back.
   const erased = await db.prepare("select 1 as found from account_erasures where user_id = ?").bind(userId).first<{ found: number }>();
   if (erased) return skip("deleted", false);
-  const settled = await settledOutcome(db, campaign, candidate, now);
+  const before = await readRow(db, campaign, candidate);
+  const settled = settledOutcome(before, campaign, now);
   if (settled) return { userId, result: "skipped", reason: `already_${settled}` };
+  const hold = dryRun ? null : await lowPriorityHold(db, now);
+  if (hold) return { result: "held", hold };
   const optOut = await db.prepare(`
     select (select 1 from email_opt_outs where user_id = ?) as all_tips,
       (select 1 from email_category_opt_outs where user_id = ? and category = ?) as category
@@ -295,7 +318,7 @@ export async function processRecipient(
   if (campaign.needsPhLink && !phLinkOf(phLink)) return { userId, result: "retry_later", reason: "no_ph_link" };
 
   if (!(await claim(db, campaign, candidate, heldOut ? "held_out" : "sending", now))) {
-    const raced = await settledOutcome(db, campaign, candidate, now);
+    const raced = settledOutcome(await readRow(db, campaign, candidate), campaign, now);
     if (raced) return { userId, result: "skipped", reason: `already_${raced}` };
     await recordSkip(db, campaign, candidate, "cap", now);
     return { userId, result: "skipped", reason: "frequency_cap" };
@@ -318,7 +341,7 @@ export async function processRecipient(
     return { userId, result: "failed", reason: code };
   };
   const idempotencyKey = await campaign.idempotencyKey(userId, candidate.occurrence);
-  const payload = JSON.stringify({
+  const payload = {
     from: campaign.from,
     to: [user.email],
     subject: email.subject,
@@ -329,30 +352,18 @@ export async function processRecipient(
       "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
     },
     tags: [{ name: "kind", value: campaign.id }, { name: "category", value: campaign.category }],
-  });
-  const sendOnce = () => fetch(RESEND_URL, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${sender.resendKey}`,
-      "content-type": "application/json",
-      "idempotency-key": idempotencyKey,
-    },
-    body: payload,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  let response: Response;
+  };
+  const sendOnce = () => postToResend(env, sender.resendKey, payload, idempotencyKey);
+  let answer: ResendAnswer;
   try {
     await options.pacer?.wait();
-    response = await sendOnce();
+    answer = await sendOnce();
     options.pacer?.noteSend();
     // One short retry on a transient 429 rate-limit response under the same idempotency key.
-    if (response.status === 429) {
-      const retryAfterSec = Number(response.headers.get("retry-after"));
-      const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-        ? Math.min(Math.ceil(retryAfterSec * 1_000), RESEND_RATE_LIMIT_MAX_RETRY_MS)
-        : 1_000;
+    if (!answer.ok && answer.status === 429 && !answer.quotaSpent) {
+      const delayMs = Math.min(answer.retryAfterMs ?? 1_000, RESEND_RATE_LIMIT_MAX_RETRY_MS);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
-      response = await sendOnce();
+      answer = await sendOnce();
       options.pacer?.noteSend();
     }
   } catch {
@@ -360,10 +371,14 @@ export async function processRecipient(
     return failed("resend_unreachable");
   }
   // 409: an earlier try under the same idempotency key reached Resend; that email is the one that went.
-  if (!response.ok && response.status !== 409) {
-    const refusal = await readResendRefusal(response);
-    warnCloud("lifecycle_email.refused", { campaign: campaign.id, status: response.status, retryable: retryableResendStatus(response.status), ...refusal });
-    return failed(`resend_${response.status}`, refusal);
+  if (!answer.ok && answer.status !== 409) {
+    const { status, refusal } = answer;
+    warnCloud("lifecycle_email.refused", { campaign: campaign.id, status, retryable: retryableResendStatus(status), ...refusal });
+    if (answer.quotaSpent) {
+      await undoClaim(db, campaign, candidate, now, before);
+      return { result: "held", hold: { reason: "daily_quota_spent" } };
+    }
+    return failed(`resend_${status}`, refusal);
   }
   await finishRow(db, campaign, candidate, "sent", Date.now());
   logCloud("lifecycle_email.sent", { campaign: campaign.id });
@@ -397,7 +412,11 @@ export async function runLifecycleEmails(env: LifecycleEmailEnv, scheduledMs: nu
     const candidates = await campaign.candidates!(env.DB, now, Math.min(CRON_BATCH, budget));
     for (const candidate of candidates) {
       budget -= 1;
-      await processRecipient(env, env.DB, campaign, candidate, { dryRun: false, sender: settings.sender, now: Date.now(), pacer });
+      const outcome = await processRecipient(env, env.DB, campaign, candidate, { dryRun: false, sender: settings.sender, now: Date.now(), pacer });
+      if (outcome.result === "held") {
+        warnCloud("lifecycle_email.waiting", { ...outcome.hold, campaign: campaign.id });
+        return;
+      }
     }
   }
 }
@@ -459,6 +478,10 @@ async function listClerkUserIds(env: LifecycleEmailEnv, offset: number, limit: n
   }
 }
 
+const holdWords = (hold: LowPriorityHold): string => (hold.reason === "daily_quota_spent"
+  ? "Resend's email quota is used up."
+  : `Today's emails reached the soft cap of ${hold.cap} (${hold.used} sent), so the rest stay for security, credits, billing and deletion emails. \`set resend_daily_soft_cap\` changes it.`);
+
 async function ownerLog(db: D1Database, action: string, detail: unknown): Promise<void> {
   await db.prepare("insert into cloud_owner_log (at, action, user_id, detail) values (?, ?, null, ?)")
     .bind(Date.now(), action, JSON.stringify(detail)).run();
@@ -481,6 +504,10 @@ async function ownerLog(db: D1Database, action: string, detail: unknown): Promis
  * - `{ action: "send", campaign, after?, confirm? }`: an `owner_cohort`
  *   campaign for the next 50 accounts of its cohort past the id `after`; the
  *   answer's `nextAfter` is the next page (null at the end). Otherwise as above.
+ *
+ * A real send with no room left in the day's emails is refused
+ * (`emails_paused`). One that runs out of room on the way answers what it did
+ * and why it stopped (`paused`), and names the same page as the next.
  */
 export async function handleOwnerLifecycleRequest(request: Request, env: LifecycleEmailEnv): Promise<Response> {
   if (request.method !== "POST") return refuse("not_found", "No such route.", 404);
@@ -541,6 +568,8 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   if (!dryRun) {
     if (!enabled) return refuse("campaign_off", `${campaign.id} is off. Turn it on first (lifecycle-set ${campaign.id} on).`, 409);
     if (settings.kind === "blocked") return refuse("unavailable", `No email can go out yet: ${settings.reason}.`, 503);
+    const hold = await lowPriorityHold(db, Date.now());
+    if (hold) return refuse("emails_paused", `${holdWords(hold)} Send again after midnight UTC: nobody gets it twice.`, 503);
   }
   let ids: string[];
   /** Where the next page starts, for a campaign that pages. */
@@ -561,24 +590,30 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   }
   const sender = settings.kind === "ready" ? settings.sender : null;
   const recipients: RecipientResult[] = [];
+  let paused: string | null = null;
   const pacer = dryRun ? undefined : createSendPacer();
   for (const userId of ids) {
-    const result = await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink, pacer });
-    recipients.push(result);
+    const outcome = await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink, pacer });
+    if (outcome.result === "held") {
+      paused = outcome.hold.reason;
+      if (next) next = campaign.trigger === "owner_all" ? { nextOffset: offset } : { nextAfter: after as string };
+      break;
+    }
+    recipients.push(outcome);
   }
   const summary: Record<string, number> = {};
   for (const recipient of recipients) {
     const key = recipient.reason ? `${recipient.result}:${recipient.reason}` : recipient.result;
     summary[key] = (summary[key] ?? 0) + 1;
   }
-  if (!dryRun) await ownerLog(db, "lifecycle_send", { campaign: campaign.id, summary, ...(campaign.trigger === "owner_all" ? { offset } : {}), ...(campaign.trigger === "owner_cohort" ? { after } : {}) });
-  const answer = { ok: true, campaign: campaign.id, dryRun, enabled, sender: settings.kind === "ready" ? "ready" : settings.reason, summary, recipients };
+  if (!dryRun) await ownerLog(db, "lifecycle_send", { campaign: campaign.id, summary, ...(paused ? { paused } : {}), ...(campaign.trigger === "owner_all" ? { offset } : {}), ...(campaign.trigger === "owner_cohort" ? { after } : {}) });
+  const answer = { ok: true, campaign: campaign.id, dryRun, enabled, sender: settings.kind === "ready" ? "ready" : settings.reason, summary, recipients, ...(paused ? { paused } : {}) };
   if (!next) return json(answer);
   return json({
     ...answer,
     from: campaign.from,
     holdout: campaign.holdout !== false,
-    listed: ids.length,
+    listed: recipients.length,
     ...next,
     ...(offset === 0 && after === "" ? { preview: await previewOf(env, campaign, phLink) } : {}),
   });

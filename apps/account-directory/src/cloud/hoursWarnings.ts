@@ -1,5 +1,6 @@
 /**
- * The credits emails (80%, 95% and out), once each a period: the minute tick
+ * The credits emails (80%, 95% and out), once each a period (one that failed is
+ * tried again): the minute tick
  * sends them for accounts with computers (`cron.ts`), and the ten-minute
  * phone check for accounts with a running iPhone (`phones.ts`).
  */
@@ -10,7 +11,10 @@ import type { GravityEnv } from "./gravity";
 import { sendCloudEmail } from "./email";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { phoneAccess } from "./phones";
-import { allowancePercentUsed, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { allowancePercentUsed, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
+import { sha256Hex } from "../../../worker-common/src/crypto";
+
+const HOUR_MS = 60 * 60_000;
 
 type WarningText = { all: string; small: string; ads: string };
 
@@ -79,7 +83,8 @@ export const hoursWarningDue = (account: AccountRow, state: CloudHoursState): bo
 
 /**
  * Sends the account's warning for `state` once a period. The thresholds count
- * the one balance (`credits.ts`), the iPhone's use included.
+ * the one balance (`credits.ts`), the iPhone's use included. One that didn't go
+ * out is due again, a few tries an hour (`credit_warnings`).
  */
 export async function warnHours(env: CloudEnv, account: AccountRow, state: CloudHoursState, used: number, now: number, allStop: boolean): Promise<void> {
   if (state === "none") return;
@@ -87,6 +92,7 @@ export async function warnHours(env: CloudEnv, account: AccountRow, state: Cloud
   if (account[warning.column] != null) return;
   const smallFree = !allStop && (await smallUsesNoHours(env, account));
   const smallWithAds = !allStop && !smallFree && (await freeSmallWayOut(env as GravityEnv, account)) === "ads_on";
+  if (!(await takeRequest(env, account.user_id, "credit_warnings", now))) return;
   // Claimed in the write: the minute tick and the phone check may both reach it, and only one sends.
   const claimed = await env.DB.prepare(`update cloud_accounts set ${warning.column} = ?, updated_at = ? where user_id = ? and ${warning.column} is null`).bind(now, now, account.user_id).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return;
@@ -98,6 +104,17 @@ export async function warnHours(env: CloudEnv, account: AccountRow, state: Cloud
     return false;
   });
   const text = phoneOn ? warning.phone : warning.text;
-  await sendCloudEmail(env, { userId: account.user_id, subject: warning.subject, text: smallFree ? text.small : smallWithAds ? text.ads : text.all, percentUsed: percent });
+  const sent = await sendCloudEmail(env, {
+    userId: account.user_id,
+    subject: warning.subject,
+    text: smallFree ? text.small : smallWithAds ? text.ads : text.all,
+    percentUsed: percent,
+    kind: `credits_${state}`,
+    // The hour's tries are one email, also when Resend took one and its answer was lost.
+    idempotencyKey: `credits-${state}/${(await sha256Hex(`${account.user_id}:${Math.floor(now / HOUR_MS)}`)).slice(0, 32)}`,
+    failure: { event: "cloud.hours_warning_not_sent", meta: { userId: account.user_id, step: state } },
+  });
+  if (sent !== "failed") return;
+  await env.DB.prepare(`update cloud_accounts set ${warning.column} = null where user_id = ? and ${warning.column} = ?`).bind(account.user_id, now).run();
 }
 

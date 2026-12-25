@@ -555,6 +555,8 @@ const REQUESTS_PER_HOUR = {
   upstream_joins: 1_000,
   /** The same from one account, in the app: a flood on the website never closes this way in. */
   upstream_joins_own: 30,
+  /** Credits emails tried for one account (`hoursWarnings.ts`): the 80%, 95% and out ones in one hour, and one more try. */
+  credit_warnings: 4,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
 } as const;
