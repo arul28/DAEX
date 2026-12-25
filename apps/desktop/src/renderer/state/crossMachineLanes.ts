@@ -3838,7 +3838,13 @@ function applyReachability(): void {
   const boundTargetId = runtime.scope.boundTargetId;
   if (boundTargetId) {
     const bound = connectivity.get(boundTargetId);
-    if (bound?.state === "connected" && bound.reconnectingSinceMs == null && !asleepOnItsConnection(boundTargetId)) {
+    if (bound?.state === "connected" && bound.reconnectingSinceMs != null && !restingCloud.machineIds.has(boundTargetId)) {
+      const known = runtime.dropsByMachineId.get(boundTargetId);
+      const drop = known && known.droppedAtMs >= bound.reconnectingSinceMs
+        ? known
+        : { droppedAtMs: bound.reconnectingSinceMs, sawAttempt: true, attemptFailed: false };
+      runtime.dropsByMachineId.set(boundTargetId, drop);
+    } else if (bound?.state === "connected" && bound.reconnectingSinceMs == null && !asleepOnItsConnection(boundTargetId)) {
       runtime.dropsByMachineId.delete(boundTargetId);
       restingCloud.machineIds.delete(boundTargetId);
     }
@@ -3865,9 +3871,11 @@ function applyReachability(): void {
     if (slotMachineId === machineId && machine?.eligible) continue;
     // The active remote tab's own computer is not a foreign union slice while
     // awake: drop any resting slice saved-chats placed here while it slept so
-    // live RPCs take over again immediately on wake.
+    // live RPCs take over again immediately on wake. Keep `computerGone` slices
+    // intact even if a stale relay still briefly reads connected.
     if (
       machineId === runtime.scope.boundTargetId
+      && entry?.computerGone !== true
       && machine?.state === "connected"
       && machine.reconnectingSinceMs == null
       && !asleepOnItsConnection(machineId)
@@ -3992,14 +4000,7 @@ function applyReachability(): void {
   // (ADE Web's relay can keep the connection up, so none may come).
   if (dimmed && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
 
-  const asleepCloudIds = new Set<string>();
-  for (const connection of runtime.connections) {
-    const id = connection.target.id;
-    if (asleepOnItsConnection(id) || (typeof connection.reconnectingSinceMs === "number" && restingCloud.machineIds.has(id))) {
-      asleepCloudIds.add(id);
-    }
-  }
-  noteCloudConnectionStates(runtime.connections, asleepCloudIds);
+  publishCloudConnectionStates();
   if (runtime.graceTimer) {
     clearTimeout(runtime.graceTimer);
     runtime.graceTimer = null;
@@ -4539,8 +4540,20 @@ function connectWokenCloudComputer(targetId: string, machineKey: string): void {
     .finally(() => backgroundWakeConnects.delete(targetId));
 }
 
+/** Publishes live connection states (including stale-relay sleep marks) for `machineOnline`. */
+function publishCloudConnectionStates(): void {
+  const asleepCloudIds = new Set<string>();
+  for (const connection of runtime.connections) {
+    const id = connection.target.id;
+    if (asleepOnItsConnection(id) || (typeof connection.reconnectingSinceMs === "number" && restingCloud.machineIds.has(id))) {
+      asleepCloudIds.add(id);
+    }
+  }
+  noteCloudConnectionStates(runtime.connections, asleepCloudIds);
+}
+
 /** Forgets every per-machine record. Used by teardown and by scope changes. */
-function resetMachineTracking(options: { preserveSessionHistory?: boolean } = {}): void {
+function resetMachineTracking(options: { preserveSessionHistory?: boolean; preserveRestingCloud?: boolean } = {}): void {
   if (runtime.graceTimer) {
     clearTimeout(runtime.graceTimer);
     runtime.graceTimer = null;
@@ -4554,8 +4567,22 @@ function resetMachineTracking(options: { preserveSessionHistory?: boolean } = {}
     restingCloud.turnWatchTimer = null;
   }
   restingCloud.restWatch = null;
-  restingCloud.machineIds.clear();
-  noteCloudConnectionStates(runtime.connections);
+  if (options.preserveRestingCloud) {
+    // Cloud sleep state is machine-global, not per-repo: keep marks that still
+    // match the current connection snapshot across tab switches.
+    for (const [id, mark] of [...restingCloud.machineIds]) {
+      const connection = runtime.connections.find((candidate) => candidate.target.id === id);
+      const stillMatches = connection != null && (
+        mark != null
+          ? connection.state === "connected" && String(connection.connectedAt ?? "") === mark
+          : connection.state !== "connected" || typeof connection.reconnectingSinceMs === "number"
+      );
+      if (!stillMatches) restingCloud.machineIds.delete(id);
+    }
+  } else {
+    restingCloud.machineIds.clear();
+  }
+  publishCloudConnectionStates();
   wokenConnectRetries.clear();
   unpairedCloudConnectGen += 1;
   clearUnpairedCloudConnectTimer();
@@ -4617,7 +4644,9 @@ function savedChatsContext(): SavedChatsContext {
   const machineKey = projectKey ? null : machineKeyOf();
   const projectId = projectKey ? null : projectIdOf();
   return {
-    connections: runtime.connections,
+    get connections() {
+      return runtime.connections;
+    },
     projectKey,
     machineKey,
     projectId,
@@ -5064,7 +5093,7 @@ function joinScope(scope: CrossMachineLaneScope): void {
     // over from the old one could hide a machine with no grace at all the moment
     // it reappears here.
     const preserveSessionHistory = isSameRepoScope(runtime.scope, scope);
-    resetMachineTracking({ preserveSessionHistory });
+    resetMachineTracking({ preserveSessionHistory, preserveRestingCloud: true });
     keptReadClocks = null;
     resetSliceFreshness();
     refusedLocalCopyKeys.clear();

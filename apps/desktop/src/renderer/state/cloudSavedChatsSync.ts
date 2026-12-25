@@ -95,6 +95,10 @@ export function noteCloudConnectionStates(
   replaceCloudConnectionOnline(next);
 }
 
+function notifyCloudConnectionOnline(): void {
+  for (const listener of connectionOnlineListeners) listener();
+}
+
 /** Calls the listener whenever a connection target's online state changes. */
 export function subscribeCloudConnectionOnline(listener: () => void): () => void {
   connectionOnlineListeners.add(listener);
@@ -611,7 +615,6 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       if (connection && !cloudTargets.has(connection.target.id)) cloudTargets.set(connection.target.id, machineKey);
     }
     replaceCloudConnectionTargets(cloudTargets);
-    replaceCloudConnectionOnline(new Map(context.connections.map((connection) => [connection.target.id, liveHere(connection)])));
     // One computer shows each chat. After a move, the new computer saves the
     // same chats (same ids) as the old one. A computer that still exists wins
     // over a deleted one; between two that exist, a connected one, then the
@@ -1339,6 +1342,7 @@ export function savedChatAwareAgentChatApi(api: AgentChatApi): AgentChatApi {
           } catch (error) {
             if (error instanceof MachineConnectError && error.failure.reason === "not_in_account") {
               goneMachineKeys.add(location.machineKey.toLowerCase());
+              notifyCloudConnectionOnline();
               throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
             }
             throw error;

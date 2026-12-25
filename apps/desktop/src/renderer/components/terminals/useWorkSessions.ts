@@ -142,6 +142,7 @@ import {
 } from "../../state/workGroupWrites";
 import { assignSessionWorkGroup } from "./WorkGroupUi";
 import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
+import { isSavedTerminalSession } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
@@ -4042,12 +4043,70 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     [],
   );
 
+  const boundRestingRowsRef = useRef<{
+    projectStateKey: string;
+    targetId: string;
+    rows: Map<string, TerminalSessionSummary>;
+  } | null>(null);
+  const boundRemoteTargetId = projectBinding?.kind === "remote" ? projectBinding.targetId : null;
+
   useEffect(() => {
     if (!projectStateKey) return;
     // Don't prune open tabs until sessions have been fetched at least once for
     // this project. On remount or warm cache hydration, `sessions` can briefly
     // reflect the previous project — pruning then drops the destination tabs.
     if (pendingProjectSwitchRef.current != null) return;
+    // When the active remote cloud tab wakes up, `crossMachineLanes.ts` drops
+    // its resting saved-copy slice so live RPCs take over immediately. Carry any
+    // open/active saved chat from that dropped slice into local hydrated rows
+    // and revalidate it against the woken computer so older settled chats outside
+    // page 1 are never closed on wake.
+    const wakeProtectedIds = new Set<string>();
+    const boundRestingSlice = boundRemoteTargetId
+      ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
+      : null;
+    if (boundRemoteTargetId && boundRestingSlice && boundRestingSlice.computerGone !== true) {
+      boundRestingRowsRef.current = {
+        projectStateKey,
+        targetId: boundRemoteTargetId,
+        rows: new Map(boundRestingSlice.sessions.map((row) => [row.id, row])),
+      };
+    } else if (
+      boundRemoteTargetId
+      && !boundRestingSlice
+      && boundRestingRowsRef.current?.projectStateKey === projectStateKey
+      && boundRestingRowsRef.current.targetId === boundRemoteTargetId
+    ) {
+      const droppedRows = boundRestingRowsRef.current.rows;
+      boundRestingRowsRef.current = null;
+      const openState = appStore.getState().workViewByProject[projectStateKey];
+      if (openState && droppedRows.size > 0) {
+        const openCandidates = new Set<string>(openState.openItemIds);
+        if (openState.activeItemId) openCandidates.add(openState.activeItemId);
+        if (openState.selectedItemId) openCandidates.add(openState.selectedItemId);
+        const carriedRows: TerminalSessionSummary[] = [];
+        for (const id of openCandidates) {
+          if (sessionsById.has(id)) continue;
+          const dropped = droppedRows.get(id);
+          if (!dropped || dropped.archivedAt || isSavedTerminalSession(dropped)) continue;
+          const { cloudSavedCopy: _saved, ...carried } = dropped;
+          touchLruMapEntry(hydratedLocalSessionsRef.current, id, carried, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+          pendingHydratedRevalidationIdsRef.current.add(id);
+          wakeProtectedIds.add(id);
+          carriedRows.push(carried);
+        }
+        if (carriedRows.length > 0) {
+          setHostSessions((prev) => carriedRows.reduce((acc, row) => upsertSessionByStartedAt(acc, row), prev));
+          scheduleBackgroundRefresh(20);
+        }
+      }
+    } else if (
+      !boundRemoteTargetId
+      || boundRestingRowsRef.current?.projectStateKey !== projectStateKey
+      || boundRestingRowsRef.current.targetId !== boundRemoteTargetId
+    ) {
+      boundRestingRowsRef.current = null;
+    }
     // Record every session already observed for this project before gating on
     // the local authoritative fetch, so a foreign session that arrived first
     // and later leaves is not misclassified as an unseen row in its grace window.
@@ -4063,6 +4122,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // with a stale sessionsById in between. Dropping those ids makes the new
     // terminal exist in the roster but never appear as a tab.
     const validIds = new Set(sessionsById.keys());
+    for (const sessionId of wakeProtectedIds) {
+      validIds.add(sessionId);
+    }
     for (const sessionId of pendingOptimisticSessionsRef.current.keys()) {
       validIds.add(sessionId);
     }
@@ -4113,7 +4175,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         selectedItemId: nextSelected,
       };
     });
-  }, [hydratingSessionIds, knownLaunchSessionIds, projectStateKey, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;

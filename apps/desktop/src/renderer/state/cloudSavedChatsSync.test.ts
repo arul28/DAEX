@@ -589,6 +589,50 @@ describe("settling a saved cloud chat with no live computer", () => {
     }]);
     expect(machineOnline("target-active-cloud")).toBe(false);
     expect(cloudMachineKeyAtRest(activePin)).toBe("key-active-cloud");
+
+    // In-flight saved-chats reads must never overwrite a newer disconnect/wake
+    // snapshot with stale connection state.
+    replaceSavedChatLocations([]);
+    let resolveList!: (value: unknown) => void;
+    let answer: Promise<unknown> = new Promise((resolve) => { resolveList = resolve; });
+    const savedRow = {
+      machineKey: "key-active-cloud", chatId: "chat-active", instanceId: null, lastSeq: 1, updatedAt: 1,
+      title: "Active", laneId: "lane-1", laneName: "Lane One", status: null, toolType: "claude-chat",
+      provider: null, model: null, projectKey: "repo-key", projectId: "proj", projectRoot: "/repo",
+      lastActivityAt: null, computer: { state: "exists" },
+    };
+    window.ade = {
+      cloud: { savedChats: { list: () => answer } },
+    } as unknown as typeof window.ade;
+    let liveConnections: unknown[] = [{ ...activeConn, state: "disconnected" }];
+    noteCloudConnectionStates(liveConnections as never);
+    const wakeRead = refreshCloudSavedChats({
+      projectKey: "repo-key",
+      isActive: () => true,
+      get connections() { return liveConnections as never; },
+    });
+    // Tab wakes mid-read: live getter shows connected, so no resting slice is written.
+    liveConnections = [activeConn];
+    noteCloudConnectionStates(liveConnections as never);
+    resolveList({ nextCursor: null, chats: [savedRow] });
+    await wakeRead;
+    expect(useAppStore.getState().crossMachineLanesByMachineId["target-active-cloud"]).toBeUndefined();
+    expect(machineOnline("target-active-cloud")).toBe(true);
+    expect(cloudMachineKeyAtRest(activePin)).toBeNull();
+
+    // Reverse direction: a static older `connections` snapshot finishing after a disconnect
+    // must not mark the disconnected active tab online again.
+    answer = new Promise((resolve) => { resolveList = resolve; });
+    const sleepRead = refreshCloudSavedChats({
+      projectKey: "repo-key",
+      isActive: () => true,
+      connections: [activeConn] as never,
+    });
+    noteCloudConnectionStates([{ ...activeConn, state: "disconnected" } as never]);
+    resolveList({ nextCursor: null, chats: [savedRow] });
+    await sleepRead;
+    expect(machineOnline("target-active-cloud")).toBe(false);
+    expect(cloudMachineKeyAtRest(activePin)).toBe("key-active-cloud");
   });
 
   it("keeps the ids the account already changed when a later batch fails", async () => {

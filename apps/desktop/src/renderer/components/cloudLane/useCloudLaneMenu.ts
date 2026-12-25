@@ -9,7 +9,7 @@ import { adeCloudLaneMachineKey, wakeAdeCloudLane } from "../../state/adeCloudLa
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
-import { subscribeCloudConnectionTargets } from "../../state/cloudSavedChats";
+import { subscribeCloudConnectionTargets, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
 import { cloudComputerGone, cloudMachineKeyAtRest, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import type { LaneMenuAction } from "../lanes/laneContextMenuItems";
@@ -73,10 +73,12 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
     const stopStore = rootAppStoreApi.subscribe(listener);
     const stopTargets = subscribeCloudConnectionTargets(listener);
     const stopOnline = subscribeCloudConnectionOnline(listener);
+    const stopLocations = subscribeSavedChatLocations(listener);
     return () => {
       stopStore();
       stopTargets();
       stopOnline();
+      stopLocations();
     };
   }, []);
   const atRest = useSyncExternalStore(
