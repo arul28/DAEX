@@ -3,6 +3,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseEtcShells } from "./terminalShells";
 
 export type ProcChildEntry = { pid: number; state: string; name: string; args?: string[] | null };
 export type ProcChildren = Map<number, ProcChildEntry[]>;
@@ -113,10 +114,19 @@ export function readSharedProcChildren(): ProcChildren {
 
 type PtyForeground = { atPrompt: boolean; name: string | null; args: string[] | null };
 
-/** Programs a terminal can start to type at (`terminalShells.ts` lists `/etc/shells`, where tmux and screen are too). */
-const PROMPT_SHELLS: ReadonlySet<string> = new Set([
-  "sh", "bash", "rbash", "zsh", "dash", "ash", "ksh", "ksh93", "mksh", "csh", "tcsh", "fish", "nu", "elvish", "xonsh", "pwsh", "tmux", "screen",
-]);
+const COMMON_SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+
+/** Whether a program is a shell to type at: a common one, or any that the terminal's shell picker offers (`detectPosixShells`). */
+function isPromptShell(name: string): boolean {
+  if (COMMON_SHELLS.has(name)) return true;
+  const listed = process.env.SHELL ? [process.env.SHELL] : [];
+  try {
+    listed.push(...parseEtcShells(fs.readFileSync("/etc/shells", "utf8")));
+  } catch {
+    // No /etc/shells (some containers): $SHELL alone.
+  }
+  return listed.some((file) => path.basename(file) === name);
+}
 
 /**
  * Whether a terminal's own process is one command (`bash -c "npm test"`, `node build.js`: a run on a borrowed
@@ -125,14 +135,14 @@ const PROMPT_SHELLS: ReadonlySet<string> = new Set([
  */
 function isOneCommand(args: readonly string[] | null | undefined): boolean {
   if (!args?.length) return false;
-  if (!PROMPT_SHELLS.has(path.basename(args[0]!).replace(/^-/, ""))) return true;
+  if (!isPromptShell(path.basename(args[0]!).replace(/^-/, ""))) return true;
   // A shell to type at gets options only (`-l`); `-c <line>` and a script are a command.
   return args.slice(1).some((arg) => arg !== "" && !arg.startsWith("-"));
 }
 
 /** The foreground of a terminal that runs one command: what its `bash -c` started, else its own process. */
 function oneCommandForeground(own: { name: string; args: string[] | null }, child: { name: string; args: string[] | null } | null): PtyForeground {
-  const running = PROMPT_SHELLS.has(own.name) && child ? child : own;
+  const running = isPromptShell(own.name) && child ? child : own;
   return { atPrompt: false, name: running.name || null, args: running.args };
 }
 

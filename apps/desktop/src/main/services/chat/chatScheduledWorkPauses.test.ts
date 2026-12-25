@@ -194,7 +194,12 @@ describe("unattended scheduled-work runaway cap", () => {
 
     const first = await start();
     await minutes((MAX_REFUSED_CRON_RUNS - 2) * 5);
-    // One run that goes through starts the count over.
+    // One run that goes through starts the count over: a Run now, and a run of the schedule.
+    refuses = false;
+    await first.runNow("cron-five", { byPerson: false });
+    expect(first.list()[0]?.refusedRuns).toBeUndefined();
+    refuses = true;
+    await minutes(5);
     refuses = false;
     await minutes(5);
     refuses = true;

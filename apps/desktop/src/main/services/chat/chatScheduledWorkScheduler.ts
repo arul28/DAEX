@@ -1711,12 +1711,14 @@ export function createChatScheduledWorkScheduler(
         };
       }
       let complete = false;
+      let refused = false;
       let retry = false;
       let holdUntilPerson = false;
       let outcomeSummary: string | undefined;
       try {
         await emitTransition(schedule, "fired");
         const result = await options.fire(cloneSchedule(schedule), { late: false, manual: true, byPerson });
+        refused = result != null && "refused" in result && result.refused === true;
         complete = result != null && "complete" in result && result.complete === true;
         retry = result != null && "retry" in result && result.retry === true;
         holdUntilPerson = retry && result != null && "holdUntilPerson" in result && result.holdUntilPerson === true;
@@ -1751,6 +1753,8 @@ export function createChatScheduledWorkScheduler(
         // The run was extra: the schedule's next occurrence stays where it was,
         // unless it came due during the manual run, which stands in for it.
         if (current.fireAt != null && current.fireAt <= now()) current.fireAt = nextCronOccurrence(current, now());
+        // It reached the agent, so the refused runs before it are no streak any more.
+        if (!refused) delete current.refusedRuns;
         releaseUnusedClaim(current);
         current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
         await persist();

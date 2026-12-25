@@ -37188,7 +37188,7 @@ async function runServe(
               ? (ranOk ? options.noteUse(outcome!) : false)
               : options.noteUse;
           if (shouldNoteUse) {
-            void cloudKeepAwake.noteUse(reason).catch((error: unknown) => {
+            void cloudKeepAwake.noteUse(`hold.${reason}`).catch((error: unknown) => {
               headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
             });
           }
