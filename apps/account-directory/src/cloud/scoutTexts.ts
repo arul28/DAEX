@@ -110,6 +110,8 @@ type Row = {
   code_expires_at: number | null;
   /** Set while a setup runs. */
   setup_at: number | null;
+  /** When texting was set up: the setting's `at`. Null for a row from before this was kept. */
+  set_up_at: number | null;
   hook_id: string | null;
   sealed_hook: string | null;
   /** When the hello and contact card fell due; 0 once they went. */
@@ -192,8 +194,8 @@ const endSetup = (env: CloudEnv, userId: string, now: number): Promise<unknown> 
     where user_id = ? and setup_at = ?
   `).bind(userId, now).run();
 
-/** Tells one phone from another for the scout's home, which never learns the number. */
-const phoneTagOf = (row: Row): string | null => row.phone_hash?.slice(0, 16) ?? null;
+/** Names the setup to the scout's home, which has the same time from the account's setting. */
+const setupOf = (row: Row): string | undefined => (row.set_up_at ? new Date(row.set_up_at).toISOString() : undefined);
 const lineOf = (row: Row): PhotonLine | null => (row.space_id && row.sender_id ? { spaceId: row.space_id, senderId: row.sender_id } : null);
 /** `sms:` with a body, the way Messages on iPhone and Mac reads it. */
 const messagesLink = (number: string, body?: string): string => `sms:${number}${body ? `&body=${encodeURIComponent(body)}` : ""}`;
@@ -376,8 +378,8 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
   // The same phone, already texting: the number stays, and the new scout sends its own contact card.
   if (row?.state === "on" && row.phone_hash === phoneHash) {
     if (row.bot_id !== botId && !await writeSetting(env, authorization, botId, now)) return setupFailed();
-    await env.DB.prepare("update scout_texts set bot_id = ?, sealed = ?, photo = ?, card_due = ?, card_tries = 0, updated_at = ? where user_id = ? and state = 'on'")
-      .bind(botId, sealed, photo ?? (row.bot_id === botId ? row.photo : null), now, now, userId).run();
+    await env.DB.prepare("update scout_texts set bot_id = ?, set_up_at = ?, sealed = ?, photo = ?, card_due = ?, card_tries = 0, updated_at = ? where user_id = ? and state = 'on'")
+      .bind(botId, row.bot_id === botId ? row.set_up_at : now, sealed, photo ?? (row.bot_id === botId ? row.photo : null), now, now, userId).run();
     const next = await readRow(env, userId);
     if (next) hold(waitUntil, sendCard(env, next, now));
     return json(await stateOf(env, userId, now, next));
@@ -429,7 +431,9 @@ async function giveNumber(env: RelayEnv, setup: {
     reportCloudFailure("scout_texts.assign_failed", refusal);
     return setupFailed();
   }
-  // The setting first: a code the person can use means their scout's computer was told.
+  // Before the setting: its `at` is never newer than the row's, however far this gets.
+  await env.DB.prepare("update scout_texts set set_up_at = ? where user_id = ? and setup_at = ?").bind(now, userId, now).run();
+  // The setting before the code: a code the person can use means their scout's computer was told.
   if (!await writeSetting(env, authorization, botId, now)) {
     if (assignment.id !== row?.assignment_id) await releaseAssignment(env, assignment.id).catch(() => reportCloudFailure("scout_texts.seat_not_freed", { status: 0 }));
     return setupFailed();
@@ -567,7 +571,7 @@ async function deliver(
   const response = await env.WEBHOOK_RELAY.fetch(`https://webhook-relay.internal/hooks/${row.hook_id}/${token}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...event, phone: phoneTagOf(row) ?? undefined } satisfies CloudScoutTextEvent),
+    body: JSON.stringify({ ...event, at: setupOf(row) } satisfies CloudScoutTextEvent),
     signal: AbortSignal.timeout(10_000),
   });
   if (response.ok) {
@@ -762,12 +766,12 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
   const row = await readRow(env, userId);
   const line = row ? lineOf(row) : null;
   if (!body || !row || !line || row.state !== "on" || row.bot_id !== body.botId) return notTexting();
-  // Written for the phone texting was set up with before.
-  if (body.phone != null && body.phone !== phoneTagOf(row)) return notTexting();
+  // Written for the setup before this one, which can have been another phone's.
+  if (body.at != null && row.set_up_at && body.at !== setupOf(row)) return notTexting();
   const sent = (messageId: string | null) => json({ ok: true, messageId } satisfies CloudScoutTextSent);
+  // Its home is on, and took the newest text. Most often the typing mark says so first, but that one is never tried again.
+  await env.DB.prepare("update scout_texts set taken_at = ? where user_id = ?").bind(now, userId).run();
   if (body.kind === "typing") {
-    // The home's first sign that it took the newest text.
-    await env.DB.prepare("update scout_texts set taken_at = ? where user_id = ?").bind(now, userId).run();
     hold(waitUntil, sendPhoton(env, line, { type: "typing", active: true }));
     return sent(null);
   }
@@ -821,15 +825,14 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
 async function connect(request: Request, env: CloudEnv, userId: string, authorization: string, now: number): Promise<Response> {
   const body = await readBoundedJson(request, 4_096) as { botId?: unknown } | null;
   const row = await readRow(env, userId);
-  const phone = row ? phoneTagOf(row) : null;
   // No phone: a setup with another one is still being saved.
-  if (!row || row.state === "off" || !phone || !row.bot_id || row.bot_id !== body?.botId) return json({ hookId: null } satisfies CloudScoutTextsConnected);
+  if (!row || row.state === "off" || !row.phone_hash || !row.bot_id || row.bot_id !== body?.botId) return json({ hookId: null } satisfies CloudScoutTextsConnected);
   const hook = await registerHook(env, authorization, row, userId, now);
   if (!hook) return fail("unavailable", "Texts can't be picked up right now. Try again soon.", 503);
   if (hook.hookId !== row.hook_id) {
     await env.DB.prepare("update scout_texts set hook_id = ?, sealed_hook = ? where user_id = ?").bind(hook.hookId, hook.sealedHook, userId).run();
   }
-  return json({ hookId: hook.hookId, phone } satisfies CloudScoutTextsConnected);
+  return json({ hookId: hook.hookId, at: setupOf(row) } satisfies CloudScoutTextsConnected);
 }
 
 async function readFile(env: CloudEnv, userId: string, fileId: string): Promise<Response> {

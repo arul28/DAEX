@@ -284,29 +284,50 @@ describe("texting a scout", () => {
     expect(w.photon.seats.size).toBe(1);
   });
 
-  it("refuses what was written for the phone texting was set up with before", async () => {
+  it("refuses what was written for an earlier setup, with another phone or the same one", async () => {
     const w = world();
     await w.turnOn();
-    const connect = async () => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body as { hookId: string | null; phone?: string };
-    const send = async (key: string, phone?: string) => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: key, key: `turn-${key}`, phone })).status;
+    const connect = async () => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body as { hookId: string | null; at?: string };
+    const send = async (key: string, at?: string) => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: key, key: `turn-${key}`, at })).status;
     const first = await connect();
-    expect(JSON.stringify(first)).not.toMatch(/0101/);
-    expect(await send("answer-one", first.phone)).toBe(200);
+    // The scout's home compares it with the account's setting.
+    expect(first.at).toBe(w.settings.at(-1).value.at);
+    expect(await send("answer-one", first.at)).toBe(200);
     await w.text("hello");
-    expect(w.relay.delivered.at(-1)!.body.phone).toBe(first.phone);
+    expect(w.relay.delivered.at(-1)!.body.at).toBe(first.at);
 
-    await w.turnOn("user_a", "+14155550102", { phone: "415 555 0102" }, NOW + MINUTE);
-    const second = await connect();
-    expect(second.hookId).toBe(first.hookId);
-    expect(second.phone).not.toBe(first.phone);
-    expect(await send("answer-two", first.phone)).toBe(409);
-    expect(await send("answer-three", second.phone)).toBe(200);
-    // A question still open is asked on the new phone too, under its old key, and once.
-    for (let tries = 0; tries < 2; tries += 1) expect(await send("answer-one", second.phone)).toBe(200);
-    expect(w.said().filter((line) => line === "answer-one")).toHaveLength(2);
-    // A computer on an older DAEX names no phone.
+    let last = first;
+    for (const [nth, digits] of [[1, "2"], [2, "2"], [3, "1"]] as const) {
+      await w.call("user_a", "DELETE", cloudScoutTextsOffPath(BOT));
+      await w.turnOn("user_a", `+1415555010${digits}`, { phone: `415 555 010${digits}` }, NOW + nth * MINUTE);
+      const next = await connect();
+      expect(next).toEqual({ hookId: first.hookId, at: w.settings.at(-1).value.at });
+      expect(await send(`late-${nth}-answer`, last.at)).toBe(409);
+      // A question still open is asked again under its old key, and once.
+      for (let tries = 0; tries < 2; tries += 1) expect(await send("answer-one", next.at)).toBe(200);
+      expect(w.said().filter((line) => line === "answer-one")).toHaveLength(1 + nth);
+      last = next;
+    }
+    // An older DAEX names no setup, and one from before its time was kept has none to name.
     expect(await send("answer-four")).toBe(200);
-    expect(w.said()).not.toContain("answer-two");
+    w.db.exec("update scout_texts set set_up_at = null");
+    expect((await connect()).at).toBeUndefined();
+    expect(await send("answer-five", last.at)).toBe(200);
+    expect(w.said().join(" ")).not.toContain("late-");
+
+    // Moving to another scout is a setup too.
+    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: OTHER_BOT, name: "Ada" }, NOW + 4 * MINUTE);
+    expect((await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: OTHER_BOT })).body).toMatchObject({ at: w.settings.at(-1).value.at });
+
+    // A setup cut off once the account was told leaves the last code working, under the new time.
+    const cut = world();
+    const pending = (await cut.setUp()).body as Extract<CloudScoutTexts, { state: "pending" }>;
+    cut.db.exec("create trigger cut before update of code on scout_texts when new.code <> old.code begin select raise(abort, 'cut off'); end");
+    await cut.setUp("user_a", {}, NOW + MINUTE).catch(() => null);
+    cut.db.exec("drop trigger cut");
+    await cut.text(firstText(pending.link), { from: PHONE, now: NOW + 2 * MINUTE });
+    expect(cut.settings).toHaveLength(2);
+    expect((await cut.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body).toMatchObject({ at: cut.settings.at(-1).value.at });
   });
 
   it("moves to another scout on the same number with a new contact card", async () => {
@@ -341,6 +362,11 @@ describe("texting a scout", () => {
     await w.cron(NOW + 2 * MINUTE);
     await w.cron(NOW + 5 * MINUTE);
     await w.cron(NOW + 6 * MINUTE);
+    expect(w.said().filter((line) => line.includes("computer looks off"))).toHaveLength(1);
+    // An answer shows that it is on, also when its typing mark never came through.
+    await w.text("still?", { now: NOW + 400 * MINUTE });
+    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: "Yes.", key: "turn-1-answer" }, NOW + 401 * MINUTE);
+    for (const minute of [405, 410]) await w.cron(NOW + minute * MINUTE);
     expect(w.said().filter((line) => line.includes("computer looks off"))).toHaveLength(1);
 
     w.db.exec("insert or replace into cloud_request_windows (user_id, bucket, window_start, count) values ('user_a', 'scout_texts_in', ?, ?)", Math.floor(NOW / DAY) * DAY, CLOUD_SCOUT_TEXTS_PER_DAY);
