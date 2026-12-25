@@ -27,6 +27,36 @@ export async function settlePage(evaluate: Evaluate): Promise<void> {
   }
 }
 
+/** The longest an off-screen capture waits for the page's own animations to end, and for scripted ones. */
+export const ENTRANCE_ANIMATION_BUDGET_MS = 800;
+const SCRIPTED_ENTRANCE_BUDGET_MS = 400;
+
+/** Page code that resolves once every animation that ends soon has ended. */
+export const entranceAnimationsEnd = (justWoken: boolean): string => `new Promise((done) => {
+  const until = performance.now() + ${ENTRANCE_ANIMATION_BUDGET_MS};
+  const scriptUntil = performance.now() + ${justWoken ? SCRIPTED_ENTRANCE_BUDGET_MS : 0};
+  let wrote = false;
+  let still = 0;
+  const styles = new MutationObserver(() => { wrote = true; });
+  styles.observe(document, { subtree: true, attributes: true, attributeFilter: ["style"] });
+  const finish = () => { styles.disconnect(); clearTimeout(stop); done(true); };
+  const stop = setTimeout(finish, ${ENTRANCE_ANIMATION_BUDGET_MS});
+  const ending = () => document.getAnimations().some((animation) => {
+    if (animation.playState !== "running" || animation.timeline !== document.timeline) return false;
+    const end = Number(animation.effect && animation.effect.getComputedTiming().endTime);
+    const left = (end - Number(animation.currentTime)) / Math.abs(animation.playbackRate || 1);
+    return Number.isFinite(left) && left <= until - performance.now();
+  });
+  const step = () => {
+    const moving = ending() || (wrote && performance.now() < scriptUntil);
+    wrote = false;
+    still = moving ? 0 : still + 1;
+    if (still >= 2 || performance.now() >= until) finish();
+    else requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+})`;
+
 const PAGE_GUARD = `(() => {
   const dialogs = [];
   const popover = CSS.supports('selector(:popover-open)') ? ',:popover-open' : '';
