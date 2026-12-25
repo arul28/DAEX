@@ -201,7 +201,7 @@ export const SAVED_RUNNER_OWNERS_SQL = `(
  * it continued. They say where a chat lives before its computer saved it.
  */
 export const LAUNCHED_CHATS_SQL = `(
-  select l.user_id, l.instance_id, l.lane_id, l.state, c.value as chat_id
+  select l.user_id, l.instance_id, l.lane_id, l.state, c.value as chat_id, l.created_at as worked_at
   from cloud_launches l, json_each(json_array(l.session_id, l.continue_chat_id)) c
   where coalesce(l.kind, '') <> 'runner' and c.value is not null
 )`;
@@ -234,7 +234,7 @@ export async function chatsOnLiveComputers(
       select k.chat_id, k.instance_id, k.machine_key, k.worked_at from ${SAVED_RUNNER_OWNERS_SQL} k
       where k.user_id = ?2 and k.chat_id in (select value from json_each(?3))
       union
-      select l.chat_id, l.instance_id, null, 0 from ${LAUNCHED_NOT_SAVED_SQL} l
+      select l.chat_id, l.instance_id, null, l.worked_at from ${LAUNCHED_NOT_SAVED_SQL} l
       where l.user_id = ?2 and l.state not in ('cancelled', 'failed', 'retrying')
         and l.chat_id in (select value from json_each(?3))
       union
@@ -318,8 +318,8 @@ async function chatIdsForDeletedComputer(
   personDeletedLane: boolean,
 ): Promise<string[]> {
   const parts: string[] = [
-    `select k.chat_id from ${SAVED_RUNNER_OWNERS_SQL} k join was on was.instance_id = k.instance_id where k.user_id = ? and (was.replaced_at is null or k.worked_at <= was.replaced_at)`,
-    `select chat_id from ${LAUNCHED_NOT_SAVED_SQL} where user_id = ? and instance_id in (select instance_id from was)`,
+    ...[SAVED_RUNNER_OWNERS_SQL, LAUNCHED_NOT_SAVED_SQL].map((lived) =>
+      `select k.chat_id from ${lived} k join was on was.instance_id = k.instance_id where k.user_id = ? and (was.replaced_at is null or k.worked_at <= was.replaced_at)`),
   ];
   const binds: unknown[] = [
     computer.instance_id, computer.user_id,

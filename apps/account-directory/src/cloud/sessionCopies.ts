@@ -506,10 +506,10 @@ export async function deleteSessionCopiesForLane(env: CloudEnv, userId: string, 
 }
 
 /** Every saved CLI and shell copy of one deleted computer goes with it. Bounded in pages. */
-export async function deleteSessionCopiesForMachine(env: CloudEnv, userId: string, machineKey: string): Promise<number> {
+export async function deleteSessionCopiesForMachine(env: CloudEnv, userId: string, machineKey: string, workedAfter: number | null = null): Promise<number> {
   return drainPages(
-    async (limit) => (await env.DB.prepare("select machine_key, session_id, r2_key from cloud_session_copies where user_id = ? and machine_key = ? limit ?")
-      .bind(userId, machineKey, limit).all<{ machine_key: string; session_id: string; r2_key: string }>()).results ?? [],
+    async (limit) => (await env.DB.prepare("select machine_key, session_id, r2_key from cloud_session_copies where user_id = ?1 and machine_key = ?2 and (?3 is null or last_activity_at > ?3) limit ?4")
+      .bind(userId, machineKey, workedAfter, limit).all<{ machine_key: string; session_id: string; r2_key: string }>()).results ?? [],
     async (rows) => {
       const swept = await deleteCopyRows(env, userId, rows, Date.now());
       await sweep(env, swept);

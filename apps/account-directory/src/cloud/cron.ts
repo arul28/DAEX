@@ -69,6 +69,7 @@ import {
   rollPeriodIfDue,
   statusChangeStatements,
   statusGuard,
+  serverMoveToSql,
   tookPlaceStatement,
   writeSetting,
   type AccountRow,
@@ -809,7 +810,7 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
 async function endMoves(env: CloudEnv, now: number): Promise<void> {
   const rows = await env.DB.prepare(`
     select m.instance_id, m.user_id, m.moving_from, (m.deleted_at is null and s.instance_id is not null) as source_left,
-      exists (select 1 from cloud_jobs f where f.kind = 'move' and f.target_instance_id = m.instance_id and f.state in ('failed', 'cancelled')) as failed
+      exists (select 1 from cloud_jobs f where ${serverMoveToSql("f", "m")} and f.state in ('failed', 'cancelled')) as failed
     from cloud_computers m
     left join cloud_computers s on s.instance_id = m.moving_from and s.deleted_at is null
     where m.moving_from is not null and (m.deleted_at is not null or s.instance_id is null or (m.created_at <= ?

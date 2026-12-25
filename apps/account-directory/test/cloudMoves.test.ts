@@ -519,7 +519,9 @@ describe("one thing at a time on a computer", () => {
     expect(await setDeleted(false)).toEqual({ ok: true, sessionIds: ["chat-2"] });
   });
 
-  it.each<["deleted" | "freed" | "lost"]>([["deleted"], ["freed"], ["lost"]])("after a size change that left both computers, each chat goes with the one it works on (the old one is %s)", async (end) => {
+  it.each<["deleted" | "freed" | "lost", string]>([
+    ["deleted", TARGET], ["freed", TARGET], ["lost", TARGET], ["deleted", "later123"],
+  ])("after a size change that left both computers, each chat goes with the one it works on (the old one is %s, the new one is %s)", async (end, holder) => {
     seedMedium({ machine_key: "mk_source", lane_id: "lane-1", lane_name: "Widgets", lane_project_origin: "github.com/acme/widgets", lane_branch: "widgets", created_at: NOW - DAY });
     seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", lane_id: "lane-1", moving_from: INSTANCE, created_at: NOW - 3 * HOUR });
     provide(harness, TARGET);
@@ -537,23 +539,34 @@ describe("one thing at a time on a computer", () => {
     expect((await harness.send(OWNER, "POST", "/cloud/chats/mk_source/settle", { chatIds: ["went-along"], settled: true })).status).toBe(200);
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "went-along", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed", pinned: 1, updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed-agent", deleted_at: NOW, deleted_with: "stayed", updated_at: NOW });
+    if (holder !== TARGET) {
+      // The new computer changed its size too, and went.
+      other({ instance_id: holder, machine_key: "mk_later", lane_id: "lane-1", created_at: NOW });
+      provide(harness, holder);
+      harness.insert("cloud_computer_moves", { source_instance_id: TARGET, target_instance_id: holder, user_id: OWNER, created_at: clock + HOUR });
+      harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, TARGET);
+      harness.net.instances.delete(TARGET);
+    }
 
     if (end === "lost") {
       harness.net.instances.delete(INSTANCE);
       await harness.tick();
     } else expect((await ask("delete", end === "freed" ? { keepLane: { branchRef: "widgets" } } : { reason: "user" })).status).toBe(200);
     expect(computer(harness).deleted_at).not.toBeNull();
+    // Deleted by the person, the old one takes what stayed with it. The new one has saved nothing yet: its chats are still listed, and still have what they borrowed.
+    const stays = end === "deleted" ? [] : ["stayed"];
     expect(harness.rows("select session_id, machine_key from cloud_session_edits order by session_id")).toEqual([
-      { session_id: "stayed", machine_key: "mk_source" }, { session_id: "went-along", machine_key: "mk_target" },
+      ...stays.flatMap((id) => [{ session_id: id, machine_key: "mk_source" }, { session_id: `${id}-agent`, machine_key: "mk_source" }]),
+      { session_id: "went-along", machine_key: computer(harness, holder).machine_key },
     ]);
-    // The new computer has saved nothing yet: its chats are still listed, and still have what they borrowed.
-    expect(harness.rows("select chat_id from cloud_chat_copies where chat_id = 'went-along'")).toHaveLength(1);
+    expect(harness.rows<{ chat_id: string }>("select chat_id from cloud_chat_copies order by chat_id").map((row) => row.chat_id)).toEqual([...stays, "went-along"]);
     expect(borrowedLeft()).toEqual(end === "deleted" ? ["borrowed1"] : ["borrowed1", "borrowed2"]);
     // Only what the new computer took along goes on there.
     expect([(await edits("went-along", true) as { ok: boolean }).ok, (await edits("stayed", true) as { error?: { code: string } }).error?.code]).toEqual([true, "computer_gone"]);
     await edits("went-along", false);
 
-    expect((await ask("delete", { reason: "user" }, TARGET)).status).toBe(200);
+    expect((await ask("delete", { reason: "user" }, holder)).status).toBe(200);
     expect(borrowedLeft()).toEqual(end === "deleted" ? [] : ["borrowed2"]);
   });
 
