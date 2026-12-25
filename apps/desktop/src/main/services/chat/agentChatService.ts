@@ -106091,16 +106091,16 @@ export function createAgentChatService(args: {
         presetId: requestedPresetId,
       };
     } else if (modelId !== undefined) {
-      const turnRuns = (): boolean => managed.session.status === "active" || runtimeMidTurn(managed);
-      const ranBefore = turnRuns();
+      const turnBefore = lastTurnStartedAtBySession.get(sessionId);
       requestedModel = await resolveRequestedModelSwitch(managed, modelId, {
         credentialId: policy.clearCredential === true ? null : policy.credentialId,
         leavesPreset: requestedPresetIdArg === null,
       });
       // The check can wait for a provider's list, and a rerun or a reconnect can start in that time.
       assertNoCompetingChange();
-      // So can a turn, and the switch would stop it.
-      if (isAcpChatProvider(requestedModel.nextProvider) && !ranBefore && turnRuns()) {
+      // So can a turn, and the switch would stop it. The fallback chain still moves, off a model at its limit.
+      const turnStarted = managed.session.status === "active" && lastTurnStartedAtBySession.get(sessionId) !== turnBefore;
+      if (turnStarted && isAcpChatProvider(requestedModel.nextProvider) && policy.expectedChain === undefined) {
         throw turnInFlightError(`A turn started while ${BRAND.NAME} checked the model. Change the model when the turn is done.`);
       }
     }

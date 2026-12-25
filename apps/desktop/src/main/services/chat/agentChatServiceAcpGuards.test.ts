@@ -6,6 +6,8 @@ import {
   createAcpSessionPool,
   createMockAcpAgent,
   createService,
+  detectAllAuth,
+  detectCliAuthStatuses,
   loadExternalSessionEvents,
   mockState,
   path,
@@ -48,6 +50,8 @@ describe("acpOwnToolReads", () => {
     ["qwen", { title: "get_issue (github MCP Server)", kind: "read", _meta: { toolName: "get_issue" } }, false],
     ["qwen", { title: "Run mcp__github__get_issue", kind: "read", _meta: { toolName: "get_issue" } }, false],
     ["qwen", { title: "pkg/__init__.py", kind: "read", _meta: { toolName: "read_file" } }, true],
+    ["qwen", { title: "mcp__notes.md", kind: "read", _meta: { toolName: "read_file" } }, true],
+    ["qwen", { title: "'(github MCP Server)' in src", kind: "search", _meta: { toolName: "grep_search" } }, true],
     ["qwen", { kind: "read" }, false],
   ])("%s %j: %s", (provider, call, reads) => {
     expect(acpOwnToolReads(provider, { toolCallId: "call", ...call } as never)).toBe(reads);
@@ -492,31 +496,82 @@ describe("Antigravity chats", () => {
     await expect(service.updateSession({ sessionId: onPreset, modelId: "qwen/of-the-preset", presetId: null })).rejects.toThrow("has no model");
   });
 
-  it("keeps a turn that starts while a switch waits for the account's list", async () => {
-    const list = (...ids: string[]) => replaceDynamicAcpModelDescriptors("antigravity", ids.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
-    list("gemini-4-neon");
-    let listArrives = (): void => {};
-    const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation(() => new Promise<boolean>((resolve) => {
-      listArrives = () => { list("gemini-4-neon", "gemini-4-argon"); resolve(true); };
-    }));
-    teardown.push(() => readList.mockRestore());
-    let turnEnds = (): void => {};
-    const { service, ofType, prompts } = open(() => new Promise<void>((resolve) => { turnEnds = resolve; }));
-    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
-    const change = { sessionId, modelId: "antigravity/gemini-4-argon" };
+  describe("a switch that waits for the account's list", () => {
+    /** The list holds Neon only, and Argon too once `listArrives` runs. */
+    const slowList = () => {
+      const list = (...ids: string[]) => replaceDynamicAcpModelDescriptors("antigravity", ids.map((id) => createDynamicAcpModelDescriptor("antigravity", id)));
+      let listArrives = (): void => {};
+      const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation((_provider, options) => options?.force
+        ? new Promise<boolean>((resolve) => { listArrives = () => { list("gemini-4-neon", "gemini-4-argon"); resolve(true); }; })
+        : Promise.resolve(true));
+      teardown.push(() => readList.mockRestore());
+      return {
+        lacksArgon: () => list("gemini-4-neon"),
+        switchWaits: () => vi.waitFor(() => expect(readList.mock.calls.some(([, options]) => options?.force)).toBe(true), { timeout: 10_000 }),
+        listArrives: () => listArrives(),
+      };
+    };
 
-    const early = service.updateSession(change);
-    await vi.waitFor(() => expect(readList).toHaveBeenCalledTimes(1));
-    const send = service.sendMessage({ sessionId, text: "hello" });
-    await vi.waitFor(() => expect(prompts()).toHaveLength(1));
-    listArrives();
-    await expect(early).rejects.toThrow("A turn started");
-    turnEnds();
-    await send;
-    await vi.waitFor(() => expect(ofType("done")).toMatchObject([{ status: "completed" }]));
-    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-neon");
-    await service.updateSession(change);
-    expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-argon");
+    it.each(["idle", "in a turn"])("keeps a turn that starts in that time (the chat was %s before)", async (before) => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const turnEnds: Array<() => void> = [];
+      const { service, ofType, prompts } = open(() => new Promise<void>((resolve) => { turnEnds.push(resolve); }));
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon" });
+      const change = { sessionId, modelId: "antigravity/gemini-4-argon" };
+      const send = async (text: string, turn: number) => {
+        const sent = service.sendMessage({ sessionId, text });
+        await vi.waitFor(() => expect(prompts()).toHaveLength(turn));
+        return { ends: async () => { turnEnds[turn - 1]!(); await sent; await vi.waitFor(() => expect(ofType("done")).toHaveLength(turn)); } };
+      };
+
+      const first = before === "idle" ? null : await send("first", 1);
+      lacksArgon(); // The agent names its models when its session starts.
+      const early = service.updateSession(change);
+      await switchWaits();
+      await first?.ends();
+      const second = await send("second", first ? 2 : 1);
+      listArrives();
+      await expect(early).rejects.toThrow("A turn started");
+      await second.ends();
+      expect(ofType("done").map(({ status }) => status)).toEqual(first ? ["completed", "completed"] : ["completed"]);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-neon");
+      await service.updateSession(change);
+      expect((await service.getSessionSummary(sessionId))?.modelId).toBe("antigravity/gemini-4-argon");
+    });
+
+    it("still moves a chat at its usage limit to the first backup when a message arrives in that time", async () => {
+      const { lacksArgon, switchWaits, listArrives } = slowList();
+      lacksArgon();
+      const signedIn = { cli: "antigravity" as const, path: "agy", authenticated: true, verified: true };
+      vi.mocked(detectAllAuth).mockResolvedValue([{ type: "cli-subscription", ...signedIn }]);
+      const cliStatuses = vi.mocked(detectCliAuthStatuses).getMockImplementation()!;
+      vi.mocked(detectCliAuthStatuses).mockResolvedValue([{ ...signedIn, installed: true }]);
+      teardown.push(() => { vi.mocked(detectCliAuthStatuses).mockImplementation(cliStatuses); });
+      const { service } = open();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+      service.setFallbackChain({ sessionId, chain: { steps: [{ modelId: "antigravity/gemini-4-argon" }, { modelId: "antigravity/gemini-4-neon" }], end: "stop" } });
+      const starts = () => mockState.codexRequestPayloads.filter(({ method }) => method === "turn/start").length;
+      const limited = service.runSessionTurn({ sessionId, text: "Ship the fix." });
+      await vi.waitFor(() => expect(starts()).toBe(1));
+      const error = { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitReached" };
+      for (const [method, params] of [
+        ["turn/started", { turn: { id: "turn-limit", status: "inProgress" } }],
+        ["error", { turnId: "turn-limit", error, willRetry: false }],
+        ["turn/completed", { turn: { id: "turn-limit", status: "failed", error } }],
+      ] as const) mockState.emitCodexPayload({ jsonrpc: "2.0", method, params });
+      await limited;
+
+      await switchWaits();
+      const message = service.sendMessage({ sessionId, text: "Are you there?" }).catch(() => undefined);
+      await vi.waitFor(() => expect(starts()).toBe(2));
+      listArrives();
+      await vi.waitFor(async () => expect(await service.getSessionSummary(sessionId)).toMatchObject({
+        modelId: "antigravity/gemini-4-argon",
+        fallbackChainState: { stepIndex: 0, lastMove: { outcome: "moved", skipped: [] } },
+      }), { timeout: 10_000 });
+      await message;
+    });
   });
 });
 
