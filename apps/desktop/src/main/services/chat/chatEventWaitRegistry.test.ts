@@ -623,7 +623,8 @@ describe("one-shot chat event delivery", () => {
     expect(registry.list({ sessionId: "chat12" }).find(w => w.id === nonTruncatedWait.id)?.warning).toBeUndefined();
     expect(registry.list({ sessionId: "chat12" }).find(w => w.id === filenameWait.id)?.warning).toBeUndefined();
 
-    // Unmatched overdue SHA lookup returns expired synchronously; overlapping in-flight SHA grace never busy-spins.
+    // Unmatched overdue SHA lookup returns expired synchronously; resume catch-up still protects a wait
+    // when the clock jumped (simulated sleep) before the overdue timer fired; overlapping SHA grace never busy-spins.
     let resolveOverdue!: (v: { runs: never[] }) => void;
     const overduePromise = registry.arm(
       { sessionId: "chat13", event: "github.workflow_run_completed", sha: fullSha, timeoutSeconds: 1 },
@@ -633,6 +634,23 @@ describe("one-shot chat event delivery", () => {
     resolveOverdue({ runs: [] });
     expect((await overduePromise).status).toBe("expired");
 
+    const freezeStart = Date.now();
+    let resolveAfterFreeze!: (v: { runs: never[] }) => void;
+    const freezePromise = registry.arm(
+      { sessionId: "chat13b", event: "github.workflow_run_completed", sha: fullSha, timeoutSeconds: 1 },
+      { repo, readWorkflowRuns: () => new Promise(r => { resolveAfterFreeze = r; }) },
+    );
+    // Simulate OS suspension: advance wall clock 10s without firing timers before REST resolves.
+    vi.setSystemTime(freezeStart + 10_000);
+    resolveAfterFreeze({ runs: [] });
+    const freezeWait = await freezePromise;
+    expect(freezeWait.status).toBe("waiting");
+    expect(registry.signal({
+      event: "github.workflow_run_completed", at: new Date(freezeStart + 500).toISOString(),
+      repo, headRepo: repo, runId: "51820141770", runAttempt: 1, workflowName: "CI", sha: fullSha, conclusion: "success",
+    })).toBe(true);
+
+    const dbGetSpy = vi.spyOn(db, "get");
     let resolveHung1!: (v: { runs: never[] }) => void;
     let resolveHung2!: (v: { runs: never[] }) => void;
     const hung1 = registry.arm(
@@ -643,7 +661,10 @@ describe("one-shot chat event delivery", () => {
       { sessionId: "chat14", event: "github.workflow_run_completed", sha: fullSha, prompt: "h2", timeoutSeconds: 30 },
       { repo, readWorkflowRuns: () => new Promise(r => { resolveHung2 = r; }) },
     );
+    dbGetSpy.mockClear();
     await vi.advanceTimersByTimeAsync(122_000);
+    expect(dbGetSpy.mock.calls.length).toBeLessThan(20);
+    dbGetSpy.mockRestore();
     expect(registry.list({ sessionId: "chat14", includeHistory: true }).find(w => w.prompt === "h1")?.status).toBe("expired");
     expect(registry.list({ sessionId: "chat14", includeHistory: true }).find(w => w.prompt === "h2")?.status).toBe("waiting");
     resolveHung1({ runs: [] });

@@ -943,6 +943,7 @@ export function createChatEventWaitRegistry(deps: {
           });
         } finally {
           initialReadInFlight.delete(wait.id);
+          checkForResume();
           const current = read(wait.id);
           if (current?.status === "waiting") {
             const finishedMs = Date.now();
