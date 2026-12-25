@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 import Sentry
 
@@ -347,6 +348,33 @@ enum CrashReporting {
   /// `no_app_frame` catch-all bucket (`ADE-IOS-3D`).
   static let launchHangWindowSeconds = 10
 
+  static func appHangSecondsSinceLaunch(
+    hangSnapshotSeconds: Int?,
+    appContext: [String: Any]?,
+    eventTimestamp: Date?
+  ) -> Int? {
+    if let hangSnapshotSeconds { return hangSnapshotSeconds }
+    guard let eventTimestamp, let rawStart = appContext?["app_start_time"] else { return nil }
+    let startDate: Date?
+    if let date = rawStart as? Date {
+      startDate = date
+    } else if let text = rawStart as? String {
+      let fractional = ISO8601DateFormatter()
+      fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+      let plain = ISO8601DateFormatter()
+      plain.formatOptions = [.withInternetDateTime]
+      startDate = fractional.date(from: text) ?? plain.date(from: text)
+    } else if let number = rawStart as? NSNumber {
+      startDate = Date(timeIntervalSince1970: number.doubleValue)
+    } else {
+      startDate = nil
+    }
+    guard let startDate else { return nil }
+    let elapsed = eventTimestamp.timeIntervalSince(startDate)
+    guard elapsed.isFinite, elapsed >= 0 else { return nil }
+    return Int(elapsed)
+  }
+
   static func appHangFingerprintSite(
     innermostAppFunction: String?,
     shownScreen: String?,
@@ -396,7 +424,16 @@ enum CrashReporting {
     // A MetricKit report arrives a day later, so this launch's age and publish
     // counts say nothing about it.
     let hangSnapshot: [String: Any]? = isMetricKitHang ? nil : ADEHangContext.shared.snapshot(at: event.timestamp)
-    let secondsSinceLaunch = hangSnapshot?["seconds_since_launch"] as? Int
+    // Fatal cold-launch hangs are reported on the next launch, so `hangSnapshot`
+    // is nil. Fall back to Sentry's per-event `context.app.app_start_time` vs
+    // `event.timestamp` so fatal launch hangs still bucket as `launch_no_app_frame`.
+    let secondsSinceLaunch = isMetricKitHang
+      ? nil
+      : appHangSecondsSinceLaunch(
+        hangSnapshotSeconds: hangSnapshot?["seconds_since_launch"] as? Int,
+        appContext: event.context?["app"],
+        eventTimestamp: event.timestamp
+      )
     let site = appHangFingerprintSite(
       innermostAppFunction: innermostAppFunction(frames),
       shownScreen: shownScreen,
@@ -873,10 +910,38 @@ final class ADEHangContext {
   private static let reported = 10
 
   private let lock = NSLock()
-  private let startedAt = ProcessInfo.processInfo.systemUptime
-  private let startedDate = Date()
+  private let startedAt: TimeInterval
+  private let startedDate: Date
   private var counts: [String: [Int]] = [:]
   private var newestSecond: [String: Int] = [:]
+
+  init() {
+    let nowUptime = ProcessInfo.processInfo.systemUptime
+    let nowDate = Date()
+    if let procStart = Self.processStartDate(), procStart <= nowDate {
+      let elapsed = nowDate.timeIntervalSince(procStart)
+      self.startedDate = procStart
+      self.startedAt = max(0, nowUptime - elapsed)
+    } else {
+      self.startedDate = nowDate
+      self.startedAt = nowUptime
+    }
+  }
+
+  /// Kernel process start timestamp (`KERN_PROC_PID` `kp_proc.p_starttime`), so
+  /// lazy initialization of `ADEHangContext.shared` after a cold-launch freeze
+  /// still measures launch age from actual process start.
+  private static func processStartDate() -> Date? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+    let status = sysctl(&mib, u_int(mib.count), &info, &size, nil, 0)
+    guard status == 0, size == MemoryLayout<kinfo_proc>.stride else { return nil }
+    let tv = info.kp_proc.p_starttime
+    let seconds = Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000.0
+    guard seconds > 0 else { return nil }
+    return Date(timeIntervalSince1970: seconds)
+  }
 
   func notePublish(_ source: String, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
     let second = Int(uptime)

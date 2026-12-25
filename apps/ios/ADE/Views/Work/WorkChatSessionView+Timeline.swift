@@ -89,12 +89,14 @@ extension WorkChatSessionView {
       pendingReplyJumpTargetKey = nil
       pendingReplyJumpPagesLoaded = 0
       pendingReplyJumpLoading = false
+      pendingReplyJumpAwaitingHostSnapshot = false
       highlightAndScrollToReplyEntry(sourceEntryId: match.sourceEntryId, rowId: match.rowId)
       return
     }
     pendingReplyJumpTargetKey = targetKey
     pendingReplyJumpPagesLoaded = 0
     pendingReplyJumpLoading = false
+    pendingReplyJumpAwaitingHostSnapshot = false
     continuePendingReplyJump()
   }
 
@@ -105,12 +107,13 @@ extension WorkChatSessionView {
   }
 
   @MainActor
-  private func continuePendingReplyJump() {
+  func continuePendingReplyJump() {
     guard let targetKey = pendingReplyJumpTargetKey else { return }
     if let match = replyTargetMatch(for: targetKey) {
       pendingReplyJumpTargetKey = nil
       pendingReplyJumpPagesLoaded = 0
       pendingReplyJumpLoading = false
+      pendingReplyJumpAwaitingHostSnapshot = false
       highlightAndScrollToReplyEntry(sourceEntryId: match.sourceEntryId, rowId: match.rowId)
       return
     }
@@ -126,6 +129,7 @@ extension WorkChatSessionView {
        pendingReplyJumpPagesLoaded < Self.maxReplyJumpOlderPages,
        let loadOlder = onLoadOlderTranscript {
       pendingReplyJumpLoading = true
+      pendingReplyJumpAwaitingHostSnapshot = false
       pendingReplyJumpPagesLoaded += 1
       let requestedSessionId = session.id
       let requestedTargetKey = targetKey
@@ -136,7 +140,27 @@ extension WorkChatSessionView {
         if !result.succeeded {
           pendingReplyJumpTargetKey = nil
           pendingReplyJumpPagesLoaded = 0
+          pendingReplyJumpAwaitingHostSnapshot = false
           reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
+          return
+        }
+        if let deferralReason = result.deferralReason {
+          pendingReplyJumpPagesLoaded = max(0, pendingReplyJumpPagesLoaded - 1)
+          switch deferralReason {
+          case .awaitingHostSnapshot:
+            if frame?.cacheOrigin == .host || frame?.cacheOrigin == .mixed {
+              continuePendingReplyJump()
+            } else {
+              pendingReplyJumpAwaitingHostSnapshot = true
+            }
+          case .alreadyLoading:
+            pendingReplyJumpAwaitingHostSnapshot = true
+          case .noCursor:
+            pendingReplyJumpTargetKey = nil
+            pendingReplyJumpPagesLoaded = 0
+            pendingReplyJumpAwaitingHostSnapshot = false
+            reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
+          }
           return
         }
         // The page has it, but the transcript does not have the page's rows
@@ -149,6 +173,7 @@ extension WorkChatSessionView {
     pendingReplyJumpTargetKey = nil
     pendingReplyJumpPagesLoaded = 0
     pendingReplyJumpLoading = false
+    pendingReplyJumpAwaitingHostSnapshot = false
     reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
   }
 
@@ -640,6 +665,8 @@ extension WorkChatSessionView {
       WorkModelSelectionPendingCard(
         request: request,
         busy: actionInFlight || !pendingInputAnswerable,
+        commandScope: isPersonalChat ? .personal : .project,
+        personalMachineKey: personalMachineKey,
         catalogMachine: modelPickerMachine,
         catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
         cloudCatalog: modelPickerCloudCatalog,
@@ -1456,6 +1483,8 @@ extension WorkChatSessionView {
       WorkModelSelectionPendingCard(
         request: model,
         busy: actionInFlight || !pendingInputAnswerable,
+        commandScope: isPersonalChat ? .personal : .project,
+        personalMachineKey: personalMachineKey,
         catalogMachine: modelPickerMachine,
         catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
         cloudCatalog: modelPickerCloudCatalog,

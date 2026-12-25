@@ -2241,6 +2241,8 @@ struct WorkModelSelectionPendingCard: View {
 
   let request: WorkPendingModelSelectionModel
   let busy: Bool
+  let commandScope: WorkModelPickerScope
+  let personalMachineKey: String?
   let catalogMachine: WorkFreeModelsMachine
   let catalogProject: SyncCatalogProject?
   let cloudCatalog: CloudModelCatalog?
@@ -2258,6 +2260,8 @@ struct WorkModelSelectionPendingCard: View {
   init(
     request: WorkPendingModelSelectionModel,
     busy: Bool,
+    commandScope: WorkModelPickerScope = .project,
+    personalMachineKey: String? = nil,
     catalogMachine: WorkFreeModelsMachine = .automatic,
     catalogProject: SyncCatalogProject? = nil,
     cloudCatalog: CloudModelCatalog? = nil,
@@ -2267,6 +2271,8 @@ struct WorkModelSelectionPendingCard: View {
   ) {
     self.request = request
     self.busy = busy
+    self.commandScope = commandScope
+    self.personalMachineKey = personalMachineKey
     self.catalogMachine = catalogMachine
     self.catalogProject = catalogProject
     self.cloudCatalog = cloudCatalog
@@ -2316,6 +2322,8 @@ struct WorkModelSelectionPendingCard: View {
           currentReasoningEffort: selectedReasoningEffort,
           currentCodexFastMode: selectedCodexFastMode,
           availableModelIds: request.availableModelIds,
+          commandScope: commandScope,
+          personalMachineKey: personalMachineKey,
           catalogProject: catalogProject,
           isBusy: busy,
           cloudCatalog: cloudCatalog,

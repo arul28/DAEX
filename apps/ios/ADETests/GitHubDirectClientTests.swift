@@ -86,4 +86,114 @@ final class GitHubDirectClientTests: XCTestCase {
     GitHubDirectClient.clearIfInitialized()
     XCTAssertTrue(GitHubDirectClient.existingShared === created)
   }
+
+  @MainActor
+  func testReadDropsStaleTokenAcrossSameAccountClearAndCancelsRestingPulls() async {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [GitHubDirectEpochStubURLProtocol.self]
+    let stubSession = URLSession(configuration: config)
+    defer {
+      stubSession.invalidateAndCancel()
+      GitHubDirectEpochStubURLProtocol.reset()
+    }
+
+    var requestCount = 0
+    GitHubDirectEpochStubURLProtocol.handler = { request in
+      requestCount += 1
+      let body = #"{"number":7,"title":"Secret PR","state":"open","draft":false,"merged":false,"head":{"ref":"feat","sha":"abcdef1"},"base":{"ref":"main"},"html_url":"https://github.com/o/r/pull/7"}"#
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: nil,
+        headerFields: ["ETag": "\"etag-alice\"", "X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "10"]
+      )!
+      return (response, Data(body.utf8))
+    }
+
+    var tokenContinuation: CheckedContinuation<Result<String, GitHubAccountTokenFailure>, Never>?
+    var tokenEnteredContinuation: CheckedContinuation<Void, Never>?
+    let client = GitHubDirectClient(
+      session: stubSession,
+      accountUserIdProvider: { "same-daex-user" },
+      tokenProvider: { _ in
+        await withCheckedContinuation { cont in
+          tokenContinuation = cont
+          tokenEnteredContinuation?.resume()
+          tokenEnteredContinuation = nil
+        }
+      }
+    )
+    let repo = GitHubDirectRepoRef(owner: "o", name: "r")!
+
+    // 1. `read()` captures `signInEpoch` BEFORE `await tokenProvider`: if `clear()`
+    //    runs while awaiting the token (same DAEX user switching GitHub accounts),
+    //    the stale token is never sent to GitHub and the read fails cleanly.
+    let readTask = Task { await client.getPull(repo, number: 7) }
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      if tokenContinuation != nil {
+        cont.resume()
+      } else {
+        tokenEnteredContinuation = cont
+      }
+    }
+    client.clear()
+    tokenContinuation?.resume(returning: .success("ghu_alice_old_token"))
+    tokenContinuation = nil
+    let readResult = await readTask.value
+    if case .failure(let error) = readResult {
+      XCTAssertEqual(error.kind, .githubUnavailable)
+    } else {
+      XCTFail("Expected stale-epoch read to fail, got \(readResult)")
+    }
+    XCTAssertEqual(requestCount, 0, "Stale GitHub token must never reach URLSession after clear()")
+
+    // 2. `clear()` cancels in-flight `restingPull` tasks and never returns stale pull data.
+    let restingTask = Task { await client.restingPull(repo, number: 7, force: true) }
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      if tokenContinuation != nil {
+        cont.resume()
+      } else {
+        tokenEnteredContinuation = cont
+      }
+    }
+    client.clear()
+    tokenContinuation?.resume(returning: .success("ghu_alice_resting_token"))
+    tokenContinuation = nil
+    let restingResult = await restingTask.value
+    if case .failure(let error) = restingResult {
+      XCTAssertEqual(error.kind, .githubUnavailable)
+    } else {
+      XCTFail("Expected cleared restingPull to fail, got \(restingResult)")
+    }
+    XCTAssertEqual(requestCount, 0)
+  }
+}
+
+private final class GitHubDirectEpochStubURLProtocol: URLProtocol {
+  private static let lock = NSLock()
+  nonisolated(unsafe) static var handler: ((URLRequest) -> (HTTPURLResponse, Data))?
+
+  static func reset() {
+    lock.lock()
+    handler = nil
+    lock.unlock()
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    Self.lock.lock()
+    let current = Self.handler
+    Self.lock.unlock()
+    guard let (response, data) = current?(request) else {
+      client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+      return
+    }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }

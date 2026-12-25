@@ -92,21 +92,39 @@ extension EnvironmentValues {
   }
 }
 
-struct WorkChatOlderHistoryLoadResult {
+/// Why an older-history host request could not be dispatched even though the
+/// engine still reports `hasOlderHistory == true`.
+enum WorkChatOlderHistoryDeferralReason: Equatable, Sendable {
+  /// Disk-cached reopen still waiting for the first live host snapshot to
+  /// establish the log cursor / protocol version.
+  case awaitingHostSnapshot
+  /// Another older-history or boundary-page load is already in flight.
+  case alreadyLoading
+  /// Host snapshot arrived, but reported neither a sequence nor a byte cursor.
+  case noCursor
+}
+
+enum ChatThreadOlderHostRequestStart: Equatable, Sendable {
+  case request(ChatThreadOlderRequest)
+  case noOlderHistory
+  case deferred(WorkChatOlderHistoryDeferralReason)
+}
+
+struct WorkChatOlderHistoryLoadResult: Equatable {
   let succeeded: Bool
   let hasMoreHistory: Bool
   let addedTimelineEntries: Bool
-  /// True when the engine still reports older history, but no host page could
-  /// be issued yet (for example, a disk-cached reopen waiting for the first
-  /// live host snapshot to establish the log cursor). Backfill pauses until
-  /// the host snapshot lands instead of consuming the empty-page retry cap.
-  let requestDeferred: Bool
+  /// Non-nil when the engine still reports older history, but no host page
+  /// could be issued yet.
+  let deferralReason: WorkChatOlderHistoryDeferralReason?
+
+  var requestDeferred: Bool { deferralReason != nil }
 
   static let failed = WorkChatOlderHistoryLoadResult(
     succeeded: false,
     hasMoreHistory: false,
     addedTimelineEntries: false,
-    requestDeferred: false
+    deferralReason: nil
   )
 
   static func loaded(hasMoreHistory: Bool, addedTimelineEntries: Bool) -> Self {
@@ -114,16 +132,19 @@ struct WorkChatOlderHistoryLoadResult {
       succeeded: true,
       hasMoreHistory: hasMoreHistory,
       addedTimelineEntries: addedTimelineEntries,
-      requestDeferred: false
+      deferralReason: nil
     )
   }
 
-  static func deferred(hasMoreHistory: Bool) -> Self {
+  static func deferred(
+    hasMoreHistory: Bool,
+    reason: WorkChatOlderHistoryDeferralReason = .awaitingHostSnapshot
+  ) -> Self {
     WorkChatOlderHistoryLoadResult(
       succeeded: true,
       hasMoreHistory: hasMoreHistory,
       addedTimelineEntries: false,
-      requestDeferred: true
+      deferralReason: reason
     )
   }
 }
@@ -598,10 +619,12 @@ func workChatEmptyThreadBackfillKey(
   transcriptLoadState: WorkChatTranscriptLoadState,
   canRequestOlderHistory: Bool,
   hasOlderHistoryError: Bool,
+  isLive: Bool = true,
   emptyPageChainLimitReached: Bool = false,
   awaitingHostSnapshot: Bool = false
 ) -> String? {
-  guard timelineCount == 0,
+  guard isLive,
+        timelineCount == 0,
         transcriptLoadState == .idle,
         canRequestOlderHistory,
         !hasOlderHistoryError,
@@ -1573,6 +1596,7 @@ struct WorkChatSessionView: View, Equatable {
   @State var pendingReplyJumpPagesLoaded = 0
   /// Guards against overlapping older-page loads during a reply-to jump.
   @State var pendingReplyJumpLoading = false
+  @State var pendingReplyJumpAwaitingHostSnapshot = false
   /// A refused reaction says why here.
   @State var reactionToast: ADEToastMessage?
   /// The CTO thread's "Waiting on you" card shows (it stands above the pill
@@ -2668,12 +2692,19 @@ struct WorkChatSessionView: View, Equatable {
     timelinePresentation.hiddenCount
   }
 
+  /// Number of transcript rows actually drawn in the list: `visibleTimelineRenderEntries.count`
+  /// for CTO chats (which filter out internal tool/bookkeeping rows) and
+  /// `timelinePresentation.timelineCount` for ordinary Work chats.
+  var visibleTranscriptRowCount: Int {
+    ctoLive != nil ? visibleTimelineRenderEntries.count : timelinePresentation.timelineCount
+  }
+
   /// Set once per chat while its first page came reduced on a weak link and
   /// older history waits on the host; drives the background prefetch.
   var weakLinkPrefetchKey: String? {
     guard syncServiceReference.service?.chatFirstPageIsReducedForWeakLink == true,
           frame?.hasOlderHistory == true,
-          (frame?.presentation.timelineCount ?? 0) > 0
+          visibleTranscriptRowCount > 0
     else { return nil }
     return session.id
   }
@@ -2684,10 +2715,11 @@ struct WorkChatSessionView: View, Equatable {
   var emptyThreadBackfillKey: String? {
     workChatEmptyThreadBackfillKey(
       sessionId: session.id,
-      timelineCount: timelinePresentation.timelineCount,
+      timelineCount: visibleTranscriptRowCount,
       transcriptLoadState: transcriptLoadState,
       canRequestOlderHistory: canRequestOlderTranscriptHistory,
       hasOlderHistoryError: olderHistoryLoadError != nil,
+      isLive: isLive,
       emptyPageChainLimitReached: olderHistoryEmptyPageChainLimitReached,
       awaitingHostSnapshot: olderHistoryAwaitingHostSnapshot
     )
@@ -2703,11 +2735,11 @@ struct WorkChatSessionView: View, Equatable {
   private var showsEmptyThreadBackfillSkeleton: Bool {
     guard transcriptLoadState == .idle else { return false }
     if olderHistoryLoadInFlight { return true }
-    guard canRequestOlderTranscriptHistory,
+    guard isLive,
+          canRequestOlderTranscriptHistory,
           olderHistoryLoadError == nil,
           !olderHistoryEmptyPageChainLimitReached
     else { return false }
-    if olderHistoryAwaitingHostSnapshot { return isLive }
     return true
   }
 
@@ -3007,7 +3039,7 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var olderHistoryHeaderRowVisible: Bool {
-    timelinePresentation.timelineCount > 0 && (hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory)
+    visibleTranscriptRowCount > 0 && (hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory)
   }
 
   /// The earlier-messages affordance that leads the transcript: a spinner
@@ -3122,7 +3154,7 @@ struct WorkChatSessionView: View, Equatable {
         WorkChatTranscriptRow(id: "chat-older-history", kind: .olderHistory, revision: hasher.finalize())
       )
     }
-    if timelinePresentation.timelineCount == 0 {
+    if visibleTranscriptRowCount == 0 {
       // A held message drawn below is the chat's first message: no
       // "No chat messages yet" above it (loading, older-history backfill, and
       // a failed load still show).
@@ -3547,7 +3579,7 @@ struct WorkChatSessionView: View, Equatable {
         WorkChatTranscriptSkeleton()
           .frame(maxWidth: .infinity)
           .adeInspectable("Work.Chat.Transcript.Loading")
-      } else if let olderHistoryLoadError, canRequestOlderTranscriptHistory {
+      } else if isLive, let olderHistoryLoadError, canRequestOlderTranscriptHistory {
         ADEEmptyStateView(
           symbol: "exclamationmark.triangle",
           title: "Couldn’t load earlier messages",
@@ -3568,7 +3600,7 @@ struct WorkChatSessionView: View, Equatable {
         .frame(maxWidth: workChatBodyWidth)
         .frame(maxWidth: .infinity)
         .adeInspectable("Work.Chat.Transcript.OlderHistoryFailed")
-      } else if canRequestOlderTranscriptHistory, olderHistoryEmptyPageChainLimitReached {
+      } else if isLive, canRequestOlderTranscriptHistory, olderHistoryEmptyPageChainLimitReached {
         ADEEmptyStateView(
           symbol: "clock.arrow.circlepath",
           title: "Earlier messages are on the machine",
@@ -4429,7 +4461,7 @@ struct WorkChatSessionView: View, Equatable {
       onRowsApplied: { _ in
         ChatThreadSignposts.noteRowsOnScreen(
           sessionId: session.id,
-          hasTimelineRows: timelinePresentation.timelineCount > 0
+          hasTimelineRows: visibleTranscriptRowCount > 0
         )
       },
       onMissedRowsBelow: { unreadBelowCount = max(unreadBelowCount, $0) }
@@ -4616,7 +4648,7 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   var jumpToLatestVisible: Bool {
-    guard timelinePresentation.timelineCount > 0 else { return false }
+    guard visibleTranscriptRowCount > 0 else { return false }
     // Before this view took over the chat's scroll state, the chat knows.
     let isAboveTail = scrollStateSessionId == session.id ? !isNearBottom : thread.readerPlace != nil
     return unreadBelowCount > 0 || isAboveTail
@@ -4814,7 +4846,7 @@ struct WorkChatSessionView: View, Equatable {
         }
         .onChange(of: isLive) { wasLive, nowLive in
           guard !wasLive, nowLive,
-                timelinePresentation.timelineCount == 0,
+                visibleTranscriptRowCount == 0,
                 canRequestOlderTranscriptHistory
           else { return }
           if olderHistoryLoadError != nil || olderHistoryEmptyPageChainLimitReached {
@@ -4994,6 +5026,11 @@ struct WorkChatSessionView: View, Equatable {
        frame.cacheOrigin == .host || frame.cacheOrigin == .mixed {
       olderHistoryAwaitingHostSnapshot = false
     }
+    if pendingReplyJumpAwaitingHostSnapshot,
+       frame.cacheOrigin == .host || frame.cacheOrigin == .mixed {
+      pendingReplyJumpAwaitingHostSnapshot = false
+      continuePendingReplyJump()
+    }
     // A reveal of buffered (already loaded) history is on screen: arm the
     // trigger again, the way a finished host page does. Without this a long
     // thread, whose older rows are mostly already in memory, stopped at the
@@ -5056,6 +5093,7 @@ struct WorkChatSessionView: View, Equatable {
           pendingReplyJumpTargetKey = nil
           pendingReplyJumpPagesLoaded = 0
           pendingReplyJumpLoading = false
+          pendingReplyJumpAwaitingHostSnapshot = false
         }
         .onAppear { bindSkillInstructions() }
         .onChange(of: session.id) { _, _ in bindSkillInstructions() }

@@ -408,6 +408,16 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
         awaitingHostSnapshot: true
       )
     )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false,
+        isLive: false
+      )
+    )
   }
 
   func testModelPickerCatalogProjectResolvesFocusedForeignAndAccountScopeProjects() {
@@ -495,7 +505,7 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
   }
 
   func testModelPickerShouldStopRefreshMatchesScopeLinkAndCancellationErrorsOnly() {
-    for code in [14, 15, 26] {
+    for code in [14, 15, 24, 26] {
       XCTAssertTrue(
         workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: code, userInfo: nil)),
         "ADE code \(code)"
@@ -510,6 +520,84 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     )
     XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: 500, userInfo: nil)))
     XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "OtherDomain", code: 26, userInfo: nil)))
+  }
+
+  @MainActor
+  func testModelPickerRemotePersonalConnectionCursorSourceAndCloudRefusalSanitizer() async throws {
+    // Remote `.personal` chats read connectivity from their target fleet machine, not the focused host.
+    XCTAssertTrue(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-remote",
+        focusedMachineKey: "mac-local",
+        focusedConnected: false,
+        fleetConnectionConnected: { $0 == "mac-remote" }
+      )
+    )
+    XCTAssertFalse(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-remote",
+        focusedMachineKey: "mac-local",
+        focusedConnected: true,
+        fleetConnectionConnected: { _ in false }
+      )
+    )
+    XCTAssertTrue(
+      workModelPickerCatalogHostConnected(
+        commandScope: .personal,
+        catalogOffPrimary: false,
+        catalogMachine: .automatic,
+        personalMachineKey: "mac-local",
+        focusedMachineKey: "mac-local",
+        focusedConnected: true,
+        fleetConnectionConnected: { _ in false }
+      )
+    )
+
+    // Off-primary `workReadModelCatalog` forwards `cursorSource` to `personalChats.modelCatalog`.
+    let host = StubProviderAccountsCatalogHost()
+    _ = try await workReadModelCatalog(
+      on: host,
+      mode: "force",
+      refreshProvider: "cursor",
+      cursorSource: "auto"
+    )
+    XCTAssertEqual(host.lastAction, "personalChats.modelCatalog")
+    XCTAssertEqual(host.lastArgs?["mode"] as? String, "force")
+    XCTAssertEqual(host.lastArgs?["refreshProvider"] as? String, "cursor")
+    XCTAssertEqual(host.lastArgs?["cursorSource"] as? String, "auto")
+
+    // App Store Guideline 3.1.1: strip paid-plan upsell sentences while keeping factual refusal text.
+    XCTAssertEqual(
+      cloudPhoneWords("Your computer limit is reached. Move to Plus for more computers."),
+      "Your computer limit is reached."
+    )
+    XCTAssertNil(cloudPhoneWords("Move to Plus to run bigger computers."))
+  }
+}
+
+@MainActor
+private final class StubProviderAccountsCatalogHost: ProviderAccountsHost {
+  var supportsProviderAccounts = true
+  var canChangeProviderAccounts = true
+  var providerAccountsConnected = true
+  var lastAction: String?
+  var lastArgs: [String: Any]?
+
+  func supportsProviderAccountsAction(_ action: String) -> Bool { true }
+
+  func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
+    lastAction = action
+    lastArgs = args
+    return [
+      "groups": [],
+      "fetchedAt": "2026-12-25T10:00:00Z",
+    ] as [String: Any]
   }
 }
 

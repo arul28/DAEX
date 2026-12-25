@@ -195,7 +195,17 @@ struct GitHubAccountClient {
 
   enum Failure: Error { case transport }
 
-  var session: URLSession = .adeAccount
+  private var customSession: URLSession?
+  /// Defer `.adeAccount` creation until the first GitHub App request so cold
+  /// launch never builds a `URLSession` synchronously on the main thread (`ADE-IOS-3D`).
+  var session: URLSession {
+    get { customSession ?? .adeAccount }
+    set { customSession = newValue }
+  }
+
+  init(session: URLSession? = nil) {
+    self.customSession = session
+  }
 
   func send(
     _ method: String,

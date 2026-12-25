@@ -344,7 +344,12 @@ func cloudTimedWakesCancelledSentence(_ notice: CloudPhoneAccount.TimedWakesCanc
 /// plan named as a fact ("Plus allows 40 GB") stays. Nil when nothing is left.
 func cloudPhoneWords(_ message: String?) -> String? {
   guard let message else { return nil }
-  let purchase = ["get plus", "get pro", "get a paid plan", "paid plan", "pick a plan", "upgrade", "add hours", "buy", "extra hours", "extra credits", "extra disk"]
+  let purchase = [
+    "get plus", "get pro", "get a paid plan", "paid plan", "pick a plan",
+    "move to plus", "move to pro", "move to max",
+    "switch to plus", "switch to pro", "switch to max",
+    "upgrade", "add hours", "buy", "extra hours", "extra credits", "extra disk",
+  ]
   var kept: [String] = []
   message.enumerateSubstrings(in: message.startIndex..., options: .bySentences) { sentence, _, _, _ in
     guard let sentence = sentence?.trimmingCharacters(in: .whitespacesAndNewlines), !sentence.isEmpty else { return }

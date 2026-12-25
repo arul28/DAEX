@@ -461,7 +461,7 @@ final class ChatThreadEngineTests: XCTestCase {
     // never from the pinned approval's much older sequence (5), or rows 6..99
     // would be skipped.
     let olderRequest = await engine.beginOlderHostRequest()
-    XCTAssertEqual(olderRequest, .beforeSequence(100))
+    XCTAssertEqual(olderRequest, .request(.beforeSequence(100)))
     // Once paging reaches the pinned approval, it stays open once without duplicating.
     await engine.ingest(.olderPage(ChatThreadOlderPageInput(
       sessionId: sessionId,
@@ -511,7 +511,7 @@ final class ChatThreadEngineTests: XCTestCase {
     let resumedFrame = await reopened.flush()
     XCTAssertEqual(resumedFrame?.pendingInputs.map(\.itemId), ["approval-1"])
     let olderRequest = await reopened.beginOlderHostRequest()
-    XCTAssertEqual(olderRequest, .beforeSequence(100))
+    XCTAssertEqual(olderRequest, .request(.beforeSequence(100)))
     await reopened.flushPersistence()
     let persistedAfter = await storedSequences(store)
     XCTAssertEqual(persistedAfter, [100, 101])
@@ -792,7 +792,7 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(signals.frameCount, 0, "no host frame until the boundary page lands")
 
     let request = await engine.beginOlderHostRequest()
-    XCTAssertEqual(request, .beforeOffset(5_000))
+    XCTAssertEqual(request, .request(.beforeOffset(5_000)))
 
     await engine.ingest(.olderPage(ChatThreadOlderPageInput(
       sessionId: sessionId,
@@ -813,6 +813,39 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(fields["sinceSeq"] as? Int, 42)
     XCTAssertNil(fields["sinceSequence"])
     XCTAssertNil(fields["chatLogV2"])
+  }
+
+  func testBeginOlderHostRequestReportsExplicitDeferralReasons() async {
+    let store = makeStore()
+    // Seed a v2 disk-cached session with `hasOlder = true` and no byte cursor.
+    let first = makeEngine(store: store)
+    await first.ingest(snapshot([user(100, "tail", turn: "t1")], generation: 1, hasOlder: true))
+    _ = await first.flush()
+    await first.flushPersistence()
+
+    // Reopening from disk before the host snapshot arrives defers with `.awaitingHostSnapshot`.
+    let reopened = makeEngine(store: store)
+    await reopened.loadCache()
+    _ = await reopened.flush()
+    let awaiting = await reopened.beginOlderHostRequest()
+    XCTAssertEqual(awaiting, .deferred(.awaitingHostSnapshot))
+
+    // Once the live host snapshot lands, the first call reserves the page and a
+    // concurrent second call reports `.alreadyLoading` (never `.noCursor`).
+    await reopened.ingest(snapshot([], generation: 1, resumed: true, resumeKind: "sequence", hasOlder: true))
+    _ = await reopened.flush()
+    let started = await reopened.beginOlderHostRequest()
+    XCTAssertEqual(started, .request(.beforeSequence(100)))
+    let concurrent = await reopened.beginOlderHostRequest()
+    XCTAssertEqual(concurrent, .deferred(.alreadyLoading))
+
+    // A live host snapshot reporting `hasOlder = true` with no sequence or byte
+    // cursor reports `.noCursor`.
+    let noCursorEngine = makeEngine()
+    await noCursorEngine.ingest(snapshot([], v2: false, hasOlder: true, tailStartOffset: nil))
+    _ = await noCursorEngine.flush()
+    let missingCursor = await noCursorEngine.beginOlderHostRequest()
+    XCTAssertEqual(missingCursor, .deferred(.noCursor))
   }
 
   // MARK: - Disk paging before host paging
