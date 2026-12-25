@@ -35420,6 +35420,12 @@ export function createAgentChatService(args: {
     }
     if (event.type === "user_message" && event.steerId && steerReachedModel(event.deliveryState)) {
       clientSends.noteSteerDelivered(managed.session.id, event.steerId);
+    } else if (
+      event.type === "user_message"
+      && event.steerId
+      && (event.deliveryState === "failed" || event.deliveryState === "unprocessed")
+    ) {
+      clientSends.noteSteerFailed(managed.session.id, event.steerId);
     }
     // A reaction and a file rewind name the message by id; a Codex send writes
     // the person's message before its turn has one, and Droid, OpenCode and
@@ -90918,32 +90924,49 @@ export function createAgentChatService(args: {
     targetClientSendId: string,
   ): Promise<"delivered" | "absent" | "unknown"> => {
     const latestStateBySteerId = new Map<string, string | undefined>();
-    const scanNewestFirst = (envelopes: readonly AgentChatEventEnvelope[]): boolean => {
+    const steerStateRank = (state: string | undefined): number => {
+      if (state === "failed" || state === "unprocessed" || state === "delivered") return 2;
+      if (state === "accepted" || state === "queued") return 1;
+      return 0;
+    };
+    const recordSteerStates = (envelopes: readonly AgentChatEventEnvelope[]): void => {
       for (let i = envelopes.length - 1; i >= 0; i -= 1) {
         const event = envelopes[i]?.event;
-        if (!event || event.type !== "user_message") continue;
-        if (event.steerId && !latestStateBySteerId.has(event.steerId)) {
+        if (!event || event.type !== "user_message" || !event.steerId) continue;
+        if (!latestStateBySteerId.has(event.steerId)) {
+          latestStateBySteerId.set(event.steerId, event.deliveryState);
+        } else if (steerStateRank(event.deliveryState) > steerStateRank(latestStateBySteerId.get(event.steerId))) {
           latestStateBySteerId.set(event.steerId, event.deliveryState);
         }
-        if (event.clientSendId === targetClientSendId) {
-          const effectiveState = (event.steerId ? latestStateBySteerId.get(event.steerId) : undefined) ?? event.deliveryState;
-          if (effectiveState !== "failed" && effectiveState !== "unprocessed") return true;
-        }
+      }
+    };
+    const hasDeliveredMatch = (envelopes: readonly AgentChatEventEnvelope[]): boolean => {
+      for (let i = envelopes.length - 1; i >= 0; i -= 1) {
+        const event = envelopes[i]?.event;
+        if (!event || event.type !== "user_message" || event.clientSendId !== targetClientSendId) continue;
+        const effectiveState = (event.steerId ? latestStateBySteerId.get(event.steerId) : undefined) ?? event.deliveryState;
+        if (effectiveState !== "failed" && effectiveState !== "unprocessed") return true;
       }
       return false;
     };
     const buffered = eventHistoryBySession.get(sessionId);
-    if (buffered && scanNewestFirst(buffered)) return "delivered";
     try {
       const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
-      if (scanNewestFirst(log.envelopes)) return "delivered";
+      // Reconcile newest steer states across BOTH in-memory buffer and persisted tail
+      // before checking any match so a newer failed/unprocessed row on disk or in memory
+      // always overrides a stale buffered queued/accepted row.
+      if (buffered) recordSteerStates(buffered);
+      recordSteerStates(log.envelopes);
+      if (buffered && hasDeliveredMatch(buffered)) return "delivered";
+      if (hasDeliveredMatch(log.envelopes)) return "delivered";
       if (!log.truncated) return "absent";
       const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
       if (!transcriptPath) return "unknown";
       let beforeOffset = log.startOffset;
       while (beforeOffset > 0 && !serviceDisposed) {
         const page = await readTranscriptHistoryPage({ transcriptPath, sessionId, beforeOffset });
-        if (scanNewestFirst(page.envelopes)) return "delivered";
+        recordSteerStates(page.envelopes);
+        if (hasDeliveredMatch(page.envelopes)) return "delivered";
         if (page.startOffset >= beforeOffset) return "unknown";
         beforeOffset = page.startOffset;
       }

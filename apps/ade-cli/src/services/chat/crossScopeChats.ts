@@ -1204,6 +1204,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       }
       parsedEntries.push({ filePath, entry });
     }
+    // Abort the entire fold if any journal file was temporarily unreadable so a
+    // higher-sequence journal never advances `lastSeq` past an unreadable earlier
+    // wake and permanently drops its wakeCount/bytesSeen accounting.
+    if (!complete) return false;
     // Fold wake journals in deterministic ascending seq order (then watch_lost) so
     // hash-named filenames never skip earlier wakes' counts/bytes/rate-limit entries.
     parsedEntries.sort((a, b) => {

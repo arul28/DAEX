@@ -1221,28 +1221,41 @@ describe("cross-machine terminal watch", () => {
         finalReason: "terminal_exited", exitCode: 0, mayWakeCloud: true,
       },
     };
+    const callsBeforeDual = proj.chats.messageSession.mock.calls.length;
     const realWriteFileSync = fs.writeFileSync.bind(fs);
-    const failWrites = vi.spyOn(fs, "writeFileSync").mockImplementation(((p: fs.PathOrFileDescriptor, data: unknown, opts?: unknown) => {
-      if (String(p).startsWith(stateDir)) {
+    const realOpenSync = fs.openSync.bind(fs);
+    let failAtomicWrites = false;
+    const failOpen = vi.spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+      if (failAtomicWrites && String(p).startsWith(stateDir)) {
         const err = new Error("ENOSPC") as NodeJS.ErrnoException;
         err.code = "ENOSPC";
         throw err;
       }
-      return realWriteFileSync(p, data as never, opts as never);
-    }) as typeof fs.writeFileSync);
+      return realOpenSync(p, flags, mode);
+    }) as typeof fs.openSync);
     try {
-      // Lock grants + fail journal write -> first attempt returns "failed", retry STILL returns "failed"!
-      realWriteFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+      // Inject lock + atomic-open failure AFTER claim succeeds (inside messageSession) so
+      // commitDelivery, writeRemoteTerminalWatchCommitJournal, and ensureCommittedSeqDurable all execute!
+      proj.chats.messageSession.mockImplementationOnce(async () => {
+        realWriteFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+        failAtomicWrites = true;
+      });
       expect(await brainA.service.acceptRemoteWake(dualWake)).toBe("failed");
+      // Retry while storage still fails hits payload.seq <= lastSeq -> ensureCommittedSeqDurable -> STILL "failed"!
       expect(await brainA.service.acceptRemoteWake(dualWake)).toBe("failed");
+      expect(proj.chats.messageSession.mock.calls.length).toBe(callsBeforeDual + 1);
     } finally {
-      failWrites.mockRestore();
+      failAtomicWrites = false;
+      failOpen.mockRestore();
       fs.rmSync(lockPath, { force: true });
     }
-    // Once disk recovers, retry flushes durably and returns "delivered".
+    // Once disk recovers, retry flushes durably without re-calling messageSession, and Brain B sees g-dual retired!
     expect(await brainA.service.acceptRemoteWake(dualWake)).toBe("delivered");
+    expect(proj.chats.messageSession.mock.calls.length).toBe(callsBeforeDual + 1);
+    expect(brainB.service.listRemoteTerminalWatches({ chatSessionId: "chat-d4" }).some((w) => w.watchId === "w-dual")).toBe(false);
 
-    // 6. Unreadable commit journal defers sibling watchdog (no false watch_lost).
+    // 6. Unreadable commit journal aborts the ENTIRE fold without mutating higher-seq accounting
+    // and defers sibling watchdog (no false watch_lost).
     brainA.service.createProvisionalRemoteTerminalWatch({
       grantId: "g-unrj", wakeToken: "t-unrj", callerChatSessionId: "chat-d4",
       callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
@@ -1252,11 +1265,19 @@ describe("cross-machine terminal watch", () => {
       grantId: "g-unrj", watchId: "w-unrj", projectId: "proj-r1", projectName: "ADE", projectRootPath: "/repo",
       terminalId: "term-unrj", terminalTitle: "unrj", match: null, expiresAtMs: baseClock + 60_000,
     });
-    const fakeJournalPath = path.join(stateDir, "remote-terminal-watch-commit-deadbeef0000000000000001.json");
-    fs.writeFileSync(fakeJournalPath, JSON.stringify({ kind: "watch_lost", grantId: "g-unrj", at: baseClock + 10 }));
+    const j1Path = path.join(stateDir, "remote-terminal-watch-commit-deadbeef0000000000000001.json");
+    const j2Path = path.join(stateDir, "remote-terminal-watch-commit-deadbeef0000000000000002.json");
+    fs.writeFileSync(j1Path, JSON.stringify({
+      kind: "wake", grantId: "g-unrj", seq: 1, at: baseClock + 10, watchId: "w-unrj", terminalId: "term-unrj",
+      terminalTitle: "unrj", bytesSinceWake: 8, finalReason: null, callerChatSessionId: "chat-d4", callerScope: null,
+    }));
+    fs.writeFileSync(j2Path, JSON.stringify({
+      kind: "wake", grantId: "g-unrj", seq: 2, at: baseClock + 20, watchId: "w-unrj", terminalId: "term-unrj",
+      terminalTitle: "unrj", bytesSinceWake: 16, finalReason: null, callerChatSessionId: "chat-d4", callerScope: null,
+    }));
     const callsBeforeUnrJournal = proj.chats.messageSession.mock.calls.length;
     const readSpyJ = vi.spyOn(fs, "readFileSync").mockImplementation(((p: fs.PathOrFileDescriptor, opts?: unknown) => {
-      if (String(p) === fakeJournalPath) {
+      if (String(p) === j1Path) {
         const err = new Error("EBUSY") as NodeJS.ErrnoException;
         err.code = "EBUSY";
         throw err;
@@ -1268,8 +1289,13 @@ describe("cross-machine terminal watch", () => {
       expect(proj.chats.messageSession.mock.calls.length).toBe(callsBeforeUnrJournal);
     } finally {
       readSpyJ.mockRestore();
-      fs.rmSync(fakeJournalPath, { force: true });
     }
+    // After j1 becomes readable, BOTH j1 and j2 fold cleanly -> exact wakeCount 2, bytesSeen 24!
+    const afterFold = brainB.service.listRemoteTerminalWatches({ chatSessionId: "chat-d4" }).find((w) => w.watchId === "w-unrj");
+    expect(afterFold?.wakeCount).toBe(2);
+    expect(afterFold?.bytesSeen).toBe(24);
+    fs.rmSync(j1Path, { force: true });
+    fs.rmSync(j2Path, { force: true });
 
     // 7. Real terminalWatchService respects snapshotted grantIds so newly armed watches stay alive,
     // and offline selector unwatch with explicit --project never retires a watch in another project.
@@ -1305,6 +1331,9 @@ describe("cross-machine terminal watch", () => {
     });
     const snapStopped = twSvc.unwatch({ chatSessionId: "remote:mk-w:chat-d4", grantIds: ["g-snap-old"] });
     expect(snapStopped.stopped.map((s) => s.terminalId)).toEqual(["t-snap-1"]);
+    expect(twSvc.listWatches({ chatSessionId: "remote:mk-w:chat-d4" }).map((w) => w.terminalId)).toEqual(["t-snap-2"]);
+    // Empty snapshot `grantIds: []` must NOT stop a newly armed watch in flight.
+    expect(twSvc.unwatch({ chatSessionId: "remote:mk-w:chat-d4", grantIds: [] }).stopped).toEqual([]);
     expect(twSvc.listWatches({ chatSessionId: "remote:mk-w:chat-d4" }).map((w) => w.terminalId)).toEqual(["t-snap-2"]);
     twSvc.dispose();
 
