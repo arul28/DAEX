@@ -214,12 +214,27 @@ function AppleMusicPage() {
     );
   }
 
+  /** What the page's own button could not do. */
+  const gateError = lastError ? (
+    <Banner
+      layout="inline"
+      model={{
+        id: "music-unavailable-error",
+        tone: "error",
+        title: lastError,
+        report: { surface: "music_unavailable" },
+        dismiss: { onDismiss: musicActions.clearError },
+      }}
+    />
+  ) : null;
+
   if (availability === "unsupported") {
     return (
       <MusicFrame>
         <div className="ade-music-center">
           <MusicGate icon={<MusicNotes size={30} weight="fill" />} title="Apple Music isn't available here" testId="music-unsupported">
             <p>{message ?? "Apple Music is available on Windows and macOS."}</p>
+            {gateError}
             <button type="button" className="kit-btn" onClick={() => void musicActions.selectProvider("spotify")}>
               Use Spotify
             </button>
@@ -236,18 +251,7 @@ function AppleMusicPage() {
         <div className="ade-music-center">
           <MusicGate icon={<WarningCircle size={30} weight="fill" />} look="muted" title="Apple Music isn't available right now" testId="music-unavailable">
             <p>{message ?? `${BRAND.NAME} couldn't reach its music service.`}</p>
-            {lastError ? (
-              <Banner
-                layout="inline"
-                model={{
-                  id: "music-unavailable-error",
-                  tone: "error",
-                  title: lastError,
-                  report: { surface: "music_unavailable" },
-                  dismiss: { onDismiss: musicActions.clearError },
-                }}
-              />
-            ) : null}
+            {gateError}
             <button type="button" className="kit-btn" onClick={() => void musicActions.refresh()}>
               <ArrowClockwise size={13} /> Try again
             </button>

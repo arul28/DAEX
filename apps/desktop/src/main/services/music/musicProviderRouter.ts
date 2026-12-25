@@ -269,7 +269,13 @@ export function createMusicRouter(args: {
       if (on) void known();
     },
     /** Something else on this computer started to play. */
-    otherSound: () => void known().then(makeWay.otherSound),
+    otherSound: () => {
+      const heard = selected();
+      // A player picked while Spotify was looked up is not the one this sound is for.
+      void known().then(() => {
+        if (selected() === heard) makeWay.otherSound();
+      });
+    },
     setMakeWay: async (on: boolean) => {
       args.settings.set({ makeWay: on });
       send(await getState());

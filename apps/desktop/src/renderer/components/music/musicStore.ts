@@ -225,7 +225,7 @@ export function friendlyMusicError(raw: string | null | undefined): string | nul
   for (const [pattern, message] of rules) if (pattern.test(text)) return message;
   // Already a sentence written for people (the main process writes these).
   const looksRaw = /Error|exception|\bat \S+ \(|[{}<>]|_[A-Z]{3,}|^[A-Z_]{4,}/.test(text) || text.length > 140;
-  return looksRaw ? "Something went wrong with Apple Music. Try again." : text;
+  return looksRaw ? "Something went wrong with Music. Try again." : text;
 }
 
 /** The Music tab in the top bar, set by the app shell: `open` goes there, `show` only puts it in the bar. */
