@@ -606,7 +606,9 @@ wake-up, an automation's cron) can't fire there.
 
 **Timed wakes** (`src/cloudWake.ts`, `cloud_wakes`). Before its ADE lets it
 sleep, the computer sends its next time, and the minute cron wakes it two
-minutes early (a DAEX Cloud Mac four minutes early, for its boot).
+minutes early (a DAEX Cloud Mac four minutes early, for its boot). On the
+Free plan the wake is not use: the idle cleanup keeps its clock from before it
+(`src/cloud/timerIdle.ts`, `cloud_timer_idle`).
 
 - `PUT /cloud/wake` `{instanceId, url, at}` (account bearer) records the
   computer's one row. A Linux computer's `url` must be its own
@@ -1062,7 +1064,9 @@ least 30 days old, one free plan per GitHub account).
   `rate_limited`.
 - **The owner's cap counts free use only.** `owner_cost_limit_usd` is compared
   with this month's free-rules cost (`free_cost_mtd_micros`; each stretch
-  stamps `cloud_computer_days.free_cost_micros` and `cloud_disk_days.free`). A
+  stamps `cloud_computer_days.free_cost_micros` and `cloud_disk_days.free`,
+  and what DAEX's own model key spent counts unless the account is on paid
+  rules now). A
   disk-day is free only if the account was on free rules at every write that
   day. At the cap, free accounts get no new computer, copy or disk grow (503,
   no reason given); paid accounts are never refused. The backfill `update`s at
@@ -1073,7 +1077,9 @@ least 30 days old, one free plan per GitHub account).
   public price only when Agent 37 gives no amount; NoMac and Revyl phones carry
   the cost the provider reports per phone; Revyl's other charges (app builds,
   mostly) are read per workspace each day from its partner usage into
-  `cloud_revyl_days` (`recordRevylDayCosts`). All of it counts toward the cap
+  `cloud_revyl_days` (`recordRevylDayCosts`); DAEX Free Models on DAEX's own
+  key cost what OpenRouter reported per call (`cloud_free_model_spend`). All
+  of it counts toward the cap
   and the daily report. The report also has an all-costs line: Cloudflare's
   newest invoice (secret `CLOUDFLARE_BILLING_TOKEN`, a read-only token with
   billing read) and the owner's fixed monthly costs, a JSON object of dollars by
@@ -1085,8 +1091,11 @@ least 30 days old, one free plan per GitHub account).
   send gives the key back). Each names the account, plan, ages, GitHub login,
   reason, counts and the `curl` that blocks it. The alerts:
   - a sign-up burst from one hashed IP (`SIGNUP_BURST_PER_IP_HOUR`, on each
-    Clerk `user.created`)
+    Clerk `user.created`; an account DAEX's one-step GitHub sign-in made is
+    counted when its browser takes the sign-in, since Clerk saw only this
+    Worker's address)
   - free use at 50%, 80% and 100% of the cap (once each a month per cap value)
+  - DAEX's own model key past its daily warning, and at its hard daily cap
   - a card used again for a free unlock
   - a blocked GitHub account or card on a new account
 - **Logging.** `reportCloudAbuse` (`store.ts`) logs, sends a Sentry error each
@@ -1101,7 +1110,8 @@ least 30 days old, one free plan per GitHub account).
   conditional claim before the send).
 - **The daily run** writes `cloud_account_days` (cost and income per
   account, the cost split into `compute_cost_micros` (a Mac's minutes too),
-  `disk_cost_micros`, `snapshot_cost_micros` and `phone_micros`, and how many
+  `disk_cost_micros`, `snapshot_cost_micros`, `phone_micros` and
+  `model_cost_micros` (DAEX Free Models on DAEX's own key), and how many
   standard and full computers it had), raises alarms (a paid account that costs more than it pays, a
   free one past $3 a month, a day at twice the week's mean), and emails the
   owner the daily report, with the same split on each total and alarm. The day
@@ -1365,9 +1375,20 @@ OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 setting may go: unset or `off` is a hard off, then `on`, then `only`, which
 sends every call it serves there first). Its spend is bounded by each
 account's bar, kept in `cloud_free_model_spend` with running calls held in
-`cloud_free_model_holds`; nothing bounds every account together. Past
-`free_models_fallback_daily_usd` (default $20) in a UTC day the owner gets one
-email. It is not part of the month's cost estimate; the daily report has its own line.
+`cloud_free_model_holds`, and for every account together by the instant
+`free_models_fallback_hard_daily_usd` setting (default $40 a UTC day, one
+owner email when it stops a call; until its real cost is in, a call counts at
+what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
+(default $20) the owner gets one email and nothing stops. It is part of the
+month's cost estimate, and the daily report has its own line. An account with
+neither GitHub nor a card may use $0.50 a day of it, and ten turns in a row
+with no ad to show pause these calls for the account until one comes
+(migration `0156`). Before a rollback to a Worker from before 0156, set
+`free_models_fallback` to `off`, and check that Terra and Sol answer nobody:
+that Worker has no cap for every account together. Its minute cron also settles
+a stopped answer whose cost it can't read at a guess, which gives that call's
+room in the cap away. So once the new one is back, turn the setting on again
+only after the next midnight UTC, when a new day's cap starts.
 
 ## The account lane index
 

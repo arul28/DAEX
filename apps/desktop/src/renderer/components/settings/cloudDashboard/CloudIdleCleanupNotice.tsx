@@ -1,17 +1,15 @@
 import { useState } from "react";
 import {
-  CLOUD_IDLE_OUTSIDE_LANE_SENTENCE,
   formatCloudDate,
   idleCleanupWhen,
-  ignoredFilesList,
   type CloudAccountState,
   type CloudIdleCleanupEntry,
 } from "../../../../shared/adeCloud";
 import { ipcErrorMessage } from "../../../lib/format";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { showToast } from "../../app/toast/toastStore";
-import { Banner } from "../../ui/notice";
 import { BRAND } from "../../../../shared/brand";
+import { CloudIdleDeletingBanner } from "../../cloudLane/cloudIdleDeleting";
 import { CloudIdleHeldBanner, heldIdleEntry, heldIdleSentences } from "../../cloudLane/cloudIdleHeld";
 
 /**
@@ -22,8 +20,8 @@ import { CloudIdleHeldBanner, heldIdleEntry, heldIdleSentences } from "../../clo
  * the server with no wake and no hours. A computer kept because its save
  * failed says what happened and what to do, with "Why?" and "Delete anyway"
  * (`CloudIdleHeldBanner`, the email's words). The facts are the emails' (the
- * same date, branch and ignored files), said in fewer words: a banner has a
- * title and one short detail.
+ * same date and ignored files): one short line, then a list of what is kept
+ * and what isn't (`CloudIdleDeletingBanner`).
  *
  * Account level (`keepIdleComputer` and the delete are by the computer's ADE Cloud id), so no pin.
  */
@@ -38,29 +36,12 @@ function idleSubject(entry: CloudIdleCleanupEntry): string {
   return entry.laneName ? `${entry.laneName}'s computer` : idleEntryName(entry);
 }
 
-/** What the delete loses: the files git ignores, with a leading space, or "" when none were found. */
-function ignoredDetail(entry: CloudIdleCleanupEntry): string {
-  // Absent (an older server) reads like unknown: the warning still says ignored files aren't kept.
-  if (entry.ignoredFiles == null) return " Files git ignores, such as .env, aren't saved.";
-  const list = ignoredFilesList(entry.ignoredFiles);
-  if (entry.ignoredFiles.incomplete) {
-    return list
-      ? ` Files git ignores aren't saved, so these won't be kept: ${list}. ${BRAND.NAME} couldn't read every lane, so there may be more.`
-      : ` ${BRAND.NAME} couldn't read every lane to see which files git ignores, such as .env; those aren't saved.`;
-  }
-  return list ? ` Files git ignores aren't saved, so these won't be kept: ${list}.` : "";
-}
-
-function idleDetail(entry: CloudIdleCleanupEntry): string {
+function idleWhy(entry: CloudIdleCleanupEntry): string {
   const when = formatCloudDate(entry.deletesAt);
-  const head = entry.idleDays
-    ? `Computers${entry.usualDays != null ? " with a disk this size" : ""} unused for ${entry.idleDays} days are deleted; this one goes on ${when}.`
-    : `It isn't used, so ${BRAND.CLOUD_NAME} deletes it on ${when}.`;
-  const save = entry.laneName
-    ? ` Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME}, and the lane and its chats stay.`
-    : ` Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME} first.`;
-  const outside = entry.laneName && entry.bigDiskGb != null ? ` ${CLOUD_IDLE_OUTSIDE_LANE_SENTENCE}` : "";
-  return `${head}${save}${outside}${ignoredDetail(entry)}`;
+  const rule = entry.idleDays
+    ? `Computers${entry.usualDays != null ? " with a disk this size" : ""} go after ${entry.idleDays} days unused, so this one goes on ${when}.`
+    : `It isn't used, so it goes on ${when}.`;
+  return entry.timersDontCount ? `${rule} On Free, schedules don't count as use.` : rule;
 }
 
 /** The lane row's short mark: "Deleted in 1 day", or "Not deleted" for a computer kept after a failed save. */
@@ -96,7 +77,6 @@ export function CloudIdleCleanupNotices({ account, now, onChanged }: { account: 
   return (
     <>
       {entries.map((entry) => {
-        const action = { label: busy === entry.instanceId ? "Keeping…" : "Keep it", variant: "primary" as const, disabled: busy != null, onClick: () => void keep(entry) };
         const held = heldIdleEntry(entry);
         if (held) {
           return (
@@ -111,17 +91,16 @@ export function CloudIdleCleanupNotices({ account, now, onChanged }: { account: 
           );
         }
         return (
-          <Banner
+          <CloudIdleDeletingBanner
             key={`idle-${entry.instanceId}`}
-            layout="inline"
-            model={{
-              id: `cloud-idle-${entry.instanceId}`,
-              tone: "warning",
-              title: `${idleSubject(entry)} will be ${idleCleanupWhen(entry.deletesAt, now)}`,
-              detail: idleDetail(entry),
-              actions: [action],
-              report: false,
-            }}
+            id={`cloud-idle-${entry.instanceId}`}
+            subject={idleSubject(entry)}
+            entry={entry}
+            now={now}
+            why={idleWhy(entry)}
+            keep={{ busy: busy === entry.instanceId, disabled: busy != null, onClick: () => void keep(entry) }}
+            // One computer: its list is open. Several: each opens its own.
+            factsOpen={entries.length === 1}
           />
         );
       })}

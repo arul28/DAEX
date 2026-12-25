@@ -451,7 +451,11 @@ export async function handleSignupAnalyticsRequest(
       reportCloudFailure("welcome_email.schedule_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
       return json(502, { error: "welcome_email_schedule_failed" });
     }
-    const ipHash = await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
+    // One-step sign-in made this account from here (Clerk's Backend API), so the request Clerk saw was this
+    // Worker's own: its address and user agent are not the person's. That sign-in records the person's own
+    // address itself (`githubApp/accountAuthRoutes.ts`): recorded here, every such account would share one.
+    const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
+    const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
     // The owner hears of a burst from one address at once (alert only, nobody is held).
     if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, userId, ipHash, Date.now());
     // The promo code an ad's link carried through this sign-up (`cloud/promoCodes.ts`). A refusal is an answer; only a
@@ -472,9 +476,6 @@ export async function handleSignupAnalyticsRequest(
     // After the promo step. A failed write asks Clerk to deliver again, like the steps above; the outbox key keeps
     // the report to one.
     try {
-      // One-step sign-in made this account from here (Clerk's Backend API), so the request Clerk saw was this
-      // Worker's own: its address and user agent are not the person's.
-      const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
       await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, madeHere ? null : signupClientIp(payload), madeHere ? null : signupUserAgent(payload), createdAtMs);
     } catch (error) {
       reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");

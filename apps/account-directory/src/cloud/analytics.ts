@@ -704,10 +704,14 @@ export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_li
  * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
  * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
  * - `daily`: the account's daily bar is used up (`free_models_limit`, a 403);
- * - `gravity_daily`: the account's day at Gravity is used up, for a person whose yes names only Gravity (a 403);
+ * - `unverified_daily`: the own-key day of an account with neither GitHub nor a card is used up (`free_models_connect_github`);
+ * - `fleet_daily`: every account's day on DAEX's own key is used up (`free_models_limit`, a 403), or held by running calls (a 429);
+ * - `no_ads`: the account's network gets no ads, so an own-key model waits for one (`free_models_no_ads`);
+ * - `network`: too many accounts, or attempts an hour, with neither GitHub nor a card on one network (`free_models_connect_github`);
+ * - `gravity_daily`: the account's day at Gravity is used up, and DAEX's own key may not take its calls there or has no room for them (a 403);
  * - `upstream`: Gravity or the paid fallback refused or failed (with `upstream`).
  */
-export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "gravity_daily" | "upstream";
+export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "unverified_daily" | "fleet_daily" | "no_ads" | "network" | "gravity_daily" | "upstream";
 
 export type FreeModelsRefusalEvent = {
   code: FreeModelsRefusalCode;

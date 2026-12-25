@@ -19,6 +19,7 @@ import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsSco
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
 import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
+import { AGENT_CLOUD_HOME_FORBIDDEN, AUTOMATION_ACCOUNT_SETTING_PREFIXES } from "../../../shared/automationHome";
 import type { AdeActionDomain } from "./domains";
 import { BRAND } from "../../../shared/brand";
 
@@ -583,7 +584,13 @@ export function personOnlyAccountSettingRefusal(
   }
   // One computer's own copy of a setting is guarded like the setting.
   const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
-  return PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey) ? { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE } : null;
+  if (PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey)) {
+    return { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE };
+  }
+  if (AUTOMATION_ACCOUNT_SETTING_PREFIXES.some((prefix) => plainKey.startsWith(prefix))) {
+    return { kind: "policy", message: AGENT_CLOUD_HOME_FORBIDDEN };
+  }
+  return null;
 }
 
 /**

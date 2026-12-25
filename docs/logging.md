@@ -563,7 +563,8 @@ snapshot queue rates without paths, repo names, or IDs.
 
 **What a DAEX Cloud day cost.** `ade_cloud_day` is sent for every account with a
 power change, a disk or any cost that day, so an account whose computers slept
-all day, or with only repository snapshots stored, is in it. A Mac's minutes are
+all day, or with only repository snapshots stored, is in it. What its DAEX Free
+Models cost is not: those run with no computer. A Mac's minutes are
 in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
 `phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
 on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
@@ -749,15 +750,16 @@ The events:
   424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
   the closed `code` (`free_models_*` or `provider_rate_limited`),
   `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
-  `global_minute`, `daily`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
+  `global_minute`, `daily`, `unverified_daily`, `fleet_daily`, `no_ads`,
+  `network`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
   `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
   account, code and scope a UTC day. Never the prompt, chat, address or IP.
 - `ade_free_models_bar` when an account's daily bar of DAEX Free Models passes
   50%, 80% and 100% used (`src/cloud/freeModelsBar.ts`), once each a UTC day:
   `percent_used`, `plan` and `top_model` (the alias that used the most). Never
   money. Sentry gets `cloud.free_models.settle_failed`, `.cost_missing` (a paid
-  answer with no cost), `.record_unread` (a stopped answer counted at its guess)
-  and `.fallback_refused` (OpenRouter refused DAEX's key).
+  answer with no cost), `.record_unread` (OpenRouter can't say what stopped
+  answers cost; one event per outage) and `.fallback_refused` (OpenRouter refused DAEX's key).
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 - `ade_github_app_connect` for each step of the account's GitHub App connect

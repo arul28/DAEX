@@ -3781,8 +3781,8 @@ describe("ADE Cloud idle cleanup", () => {
     ["a paid computer announced for later moved to Free: the announced time holds", {}, () => {
       harness.exec("update cloud_computers set idle_deletes_at = ?, idle_warned_at = ?, idle_emailed_at = ? where instance_id = ?", NOW + 2 * DAY, NOW - DAY, NOW - DAY, INSTANCE);
     }, false],
-    ["a timed wake-up is booked weeks ahead: in use until it fires", {}, () => {
-      harness.insert("cloud_wakes", { user_id: OWNER, instance_id: INSTANCE, wake_url: "https://box.agent37.app", wake_at: NOW + 20 * DAY, updated_at: NOW });
+    ["a paid plan's timed wake-up is booked weeks ahead: in use until it fires", { last_awake_at: NOW - 11 * DAY }, () => {
+      harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = ?", OWNER); harness.insert("cloud_wakes", { user_id: OWNER, instance_id: INSTANCE, wake_url: "https://box.agent37.app", wake_at: NOW + 20 * DAY, updated_at: NOW });
     }, false],
     ["the server watches a pull request for it: in use until that wakes it", {}, () => {
       harness.insert("cloud_pr_wakes", { instance_id: INSTANCE, user_id: OWNER, repo_owner: "acme", repo_name: "web", pr_number: 7, updated_at: NOW - DAY });
@@ -11963,7 +11963,7 @@ describe("ADE Free Models", () => {
     // The start over fails after the turn's request went (the database refused the write): nothing of it stays, so the
     // reply's end, reading the kept card, starts the meter over then, and its repeat doesn't again.
     harness.exec("update cloud_free_model_meters set calls = 400 where user_id = ?", OWNER);
-    harness.injectFault((sql) => /update cloud_free_model_meters set calls = 0/.test(sql));
+    harness.injectFault((sql) => /insert into cloud_free_model_meters .*card_at/.test(sql));
     expect((await ask({ turnId: "msg-4" })).ad).toMatchObject({ brand: "Neon" });
     harness.injectFault(null);
     expect(meter()).toEqual(paused);

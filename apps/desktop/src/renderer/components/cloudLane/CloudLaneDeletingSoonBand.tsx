@@ -2,34 +2,23 @@ import { useState, type CSSProperties } from "react";
 import { Clock } from "@phosphor-icons/react";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { Banner } from "../ui/notice";
 import { keepCloudComputer } from "./CloudLaneHeaderButton";
+import { CloudIdleDeletingBanner } from "./cloudIdleDeleting";
 import { CloudIdleHeldBanner, heldIdleEntry } from "./cloudIdleHeld";
 import { cloudQueueSizeLabel } from "./cloudLanesWithoutComputer";
-import { idleCleanupWhen } from "../../../shared/adeCloud";
+import type { CloudIdleCleanupEntry } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 
 /**
- * "This lane's cloud computer is deleted in 1 day" ("in 5 hours" near the end:
- * `idleCleanupWhen`, as the emails say it), and what happens after: its work is saved in ADE Cloud (never pushed;
- * files git ignores are not),
- * and the size is the one a message after the delete starts its new computer
- * at (`cloudQueueSizeLabel`).
+ * Why the lane's computer goes. On Free a timer wakes the computer and is
+ * still not use: without that, a daily schedule makes the first words look
+ * wrong. The lost files are named in the list; that some are lost is said here.
  */
-function deletingSoonWords(deletesAt: number, now: number, sizeLabel: string, scout: boolean): { title: string; detail: string } {
-  const when = `is ${idleCleanupWhen(deletesAt, now)}`;
-  if (scout) {
-    return {
-      title: `This ${BRAND.BOT_NOUN}'s cloud computer ${when}`,
-      detail: `It isn't being used. Its memory, skills and routines stay in your ${BRAND.NAME} account. Your next message makes a new computer.`,
-    };
-  }
-  return {
-    title: `This lane's cloud computer ${when}`,
-    detail: `It isn't being used. Its work that isn't on GitHub is saved in ${BRAND.CLOUD_NAME} first, and the lane and its chats stay. `
-      + "Files git ignores, such as .env, aren't saved. "
-      + `Your next message makes a new computer at ${sizeLabel}.`,
-  };
+function whyWords(due: CloudIdleCleanupEntry, scout: boolean): string {
+  const unused = due.timersDontCount
+    ? `You haven't used it lately, and ${scout ? "scheduled routines" : "schedules"} don't count on Free.`
+    : "It isn't being used.";
+  return scout ? unused : `${unused} Files git ignores, such as .env, won't be kept.`;
 }
 
 /**
@@ -77,19 +66,18 @@ export function CloudLaneDeletingSoonBand({ laneId, scout = null, style }: {
       />
     );
   }
-  const words = deletingSoonWords(due.deletesAt, now, cloudQueueSizeLabel(account), scout != null);
   return (
-    <Banner
-      layout="inline"
+    <CloudIdleDeletingBanner
+      id="cloud-lane-deleting-soon"
+      subject={scout ? `This ${BRAND.BOT_NOUN}'s cloud computer` : "This lane's cloud computer"}
+      entry={due}
+      now={now}
+      why={whyWords(due, scout != null)}
+      scout={scout != null}
+      // The size a message after the delete starts its new computer at (`cloudQueueSizeLabel`).
+      after={scout ? "Your next message makes a new computer." : `Your next message makes a new computer at ${cloudQueueSizeLabel(account)}.`}
+      keep={canKeep ? { busy: keeping, onClick: keep } : null}
       style={style}
-      model={{
-        id: "cloud-lane-deleting-soon",
-        tone: "warning",
-        icon: <Clock size={13} weight="bold" />,
-        title: words.title,
-        detail: words.detail,
-        actions: canKeep ? [{ label: "Keep it", onClick: keep, busy: keeping }] : [],
-      }}
     />
   );
 }
