@@ -700,18 +700,18 @@ print-only commands (`sed -n '1,50p' f`, `s///` with flags among `gpiImM`):
 Anything else is refused, so a wrong
 answer refuses a read rather than letting a write through. A read that names
 the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
-can walk into it without naming it: `grep -r` unless `--exclude-dir` skips both
-`.daex` and `.ade` (or `.*`), any `grep -R` (it follows links), `rg --hidden`,
-`-.`, `-uu` or a glob that matches the folder (`-g '*'`), `git grep --no-index`,
-a `git diff` of two folders (`--no-index`, or two paths with one outside the
-folder), and a PowerShell listing piped into `Select-String`. A caller that knows
-the command's folder (the ACP agents) also gets a `..` path judged from there.
-A `jq` or `gh --jq` filter that reads the environment or another file is refused,
-and so are `/proc/<process>/environ`, `gh auth status -t` and an option that starts
-a program (`rg --pre`, `--hostname-bin`). `uniq`, `sort`, `tree`, `date` and `git
-grep` pass only with the options in `READING_OPTIONS`; add a harmless option there
-when a read needs it. For the other programs, long options match by any prefix the
-program accepts (`--recur`). Claude applies it in
+can walk into it without naming it: `grep -r` unless `--exclude-dir` skips every
+name of the folder (`.*`, or `.daex*` and `.ade*`), any `grep -R` (it follows
+links), `rg --hidden`, `-.`, `-uu` or a glob whose last part can match the folder
+(`-g '*'`, `-g 'src/**'`), `git grep --no-index`, a `git diff` of two folders
+(`--no-index`, or two paths with one outside the folder), and a PowerShell listing
+piped into `Select-String`. A caller that knows the command's folder (the ACP
+agents) also gets a `..` path judged from there. A `jq` or `gh --jq` filter that
+reads the environment or another file is refused, and so are
+`/proc/<process>/environ` and `gh auth status -t`. `rg`, `grep`, `uniq`, `sort`,
+`tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
+each word judged on its own; add a harmless option there when a read needs it.
+Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
