@@ -147,7 +147,7 @@ const KIMI_READING_TOOLS: ReadonlySet<unknown> = new Set(["Read", "Grep", "Glob"
  * Every built-in tool of an agent that only reads, by the exact name that its request gives (agy 1.6.4, Qwen 0.22.3
  * and 0.28.7, Grok 1.0.116). A tool that DAEX does not know gets a card. Left out on purpose: a tool that can reach an
  * MCP server (`use_tool`, `read_mcp_resource`, agy's `read_resource`) and Qwen's `skill`, which can allow more tools.
- * Devin publishes no list and gave no name in its requests, so it has only the names that every agent uses.
+ * Devin publishes no list, so it has only the names that every agent uses.
  */
 const OWN_READING_TOOLS: Readonly<Record<string, ReadonlySet<unknown>>> = {
   antigravity: new Set([
@@ -184,7 +184,8 @@ function hasServerPrefix(word: string): boolean {
 /** What the agent calls the tool, apart from the title. */
 function toolNamesOf(toolCall: ToolCall): unknown[] {
   const meta = record(toolCall._meta);
-  return [toolCall.name, meta?.toolName, record(meta?.["x.ai/tool"])?.name].filter((name) => !isEmpty(name));
+  return [toolCall.name, meta?.toolName, record(meta?.["x.ai/tool"])?.name, meta?.["cognition.ai/inferenceToolName"]]
+    .filter((name) => !isEmpty(name));
 }
 
 function isMcpName(name: unknown): boolean {
@@ -238,9 +239,7 @@ function titleNamesMcpTool(provider: string, toolCall: ToolCall, names: readonly
 export function acpCallNamesMcpTool(provider: string, toolCall: ToolCall): boolean {
   const names = toolNamesOf(toolCall);
   const input = record(toolCall.rawInput);
-  // Devin gives the tool's real name only here.
-  const devinName = record(toolCall._meta)?.["cognition.ai/inferenceToolName"];
-  if (names.some(isMcpName) || (!isEmpty(devinName) && isMcpName(devinName))) return true;
+  if (names.some(isMcpName)) return true;
   if (Object.keys(input ?? {}).some((key) => MCP_WRAPPER_KEYS.has(foldedKey(key)))) return true;
   if (toolCall.kind === "execute" && input && agreedText(input, COMMAND_KEYS)) return false;
   return titleNamesMcpTool(provider, toolCall, names);

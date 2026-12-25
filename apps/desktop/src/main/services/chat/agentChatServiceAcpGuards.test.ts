@@ -89,7 +89,8 @@ describe("acpOwnToolReads", () => {
     ...["Run call_mcp_tool", "Read call_mcp_tool", "Run MCP: delete_repo", "Read MCP: delete_repo", "Call /mcp__github__delete_repo",
       "Read /mcp__github__delete_repo", "Call github/mcp__github__delete_repo", "Read github/mcp__github__delete_repo", "delete_repo"]
       .map((title): [string, Record<string, unknown>, boolean] => ["devin", { title, kind: "read" }, false]),
-    ["devin", { title: "Read notes", kind: "read", _meta: { "cognition.ai/inferenceToolName": "mcp__github__get" } }, false],
+    ...["mcp__github__get", "delete_repo"]
+      .map((name): [string, Record<string, unknown>, boolean] => ["devin", { title: "Read notes", kind: "read", _meta: { "cognition.ai/inferenceToolName": name } }, false]),
     // A tool of an MCP server that has the agent's own way to reach it.
     ["grok", { title: "get", kind: "read", _meta: { "x.ai/tool": { name: "use_tool" } } }, false],
     // The agents' own reads, as each one writes them.
@@ -99,6 +100,7 @@ describe("acpOwnToolReads", () => {
     ["grok", { title: "Search 'type:interface'", kind: "search", _meta: { "x.ai/tool": { name: "grep" } } }, true],
     ["kimi", { title: "Grep" }, true],
     ["devin", { title: "Searched for useState in src/mcp", kind: "search" }, true],
+    ["devin", { title: "Read notes", kind: "read", _meta: { "cognition.ai/inferenceToolName": "read" } }, true],
     ["qwen", { title: "Read src/mcp/__tests__/a__b.test.ts:3", kind: "read", locations: [{ path: "/lane/src/mcp/__tests__/a__b.test.ts" }], _meta: { toolName: "read_file" } }, true],
   ])("%s %j: %s", (provider, call, reads) => {
     expect(acpOwnToolReads(provider, { toolCallId: "call", ...call })).toBe(reads);

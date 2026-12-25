@@ -106596,7 +106596,7 @@ export function createAgentChatService(args: {
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
       && (requestedModel || copilotContextTier !== undefined || copilotAutoTier !== undefined || reasoningEffort !== undefined);
-    if (editsCopilot && copilotSwitches.has(managed)) {
+    if (editsCopilot && !policy.copilotSwitched && copilotSwitches.has(managed)) {
       throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
     }
     const liveCopilotSettings = editsCopilot && !providerChanged && !route.joinsPreset && !route.leavesPreset
@@ -106622,33 +106622,35 @@ export function createAgentChatService(args: {
         : managed.session.reasoningEffort;
       if (changed || (effort ?? null) !== (managed.session.reasoningEffort ?? null)
         || contextTier !== (managed.session.copilotContextTier ?? "default")) {
+        // Held until the chat has the model too: a second switch in between would lose Copilot's session to a refusal of
+        // the first one.
         copilotSwitches.add(managed);
         try {
           await switchCopilotModel(managed, model, effort, contextTier,
             copilotAutoTier !== undefined ? copilotAutoTier : (returnsToMain ? main?.copilotAutoTier : managed.session.copilotAutoTier),
             policy.expectedChain !== undefined);
+          // A person can take two minutes to answer Copilot's card, and everything above can change in that time. So the
+          // update runs again: every check, and only the fields and the access that no newer update set. Copilot has the
+          // model already, so newer access never refuses it.
+          const accessIsNewer = touchesPermissions && newest.access.update > updateNumber;
+          const current: AgentChatUpdateSessionArgs = {
+            ...withoutNewerFields(update, updateNumber, newest.fields),
+            ...(accessIsNewer ? Object.fromEntries(SESSION_PERMISSION_FIELDS.map((field) => [field, undefined])) : {}),
+          };
+          const switched = managed.runtime;
+          const modelBefore = managed.session.modelId;
+          try {
+            return await applySessionUpdate(current, { ...policy, updateNumber, copilotSwitched: true });
+          } catch (error) {
+            // Refused: Copilot must not go on with settings that the chat did not take. It opens again on the saved ones.
+            if (switched?.kind === "copilot" && managed.runtime === switched && managed.session.modelId === modelBefore) {
+              if (switched.busy) switched.reopenAfterTurn = true;
+              else teardownRuntime(managed, "restart");
+            }
+            throw error;
+          }
         } finally {
           copilotSwitches.delete(managed);
-        }
-        // A person can take two minutes to answer Copilot's card, and everything above can change in that time. So the
-        // update runs again: every check, and only the fields and the access that no newer update set. Copilot has the
-        // model already, so newer access never refuses it.
-        const accessIsNewer = touchesPermissions && newest.access.update > updateNumber;
-        const current: AgentChatUpdateSessionArgs = {
-          ...withoutNewerFields(update, updateNumber, newest.fields),
-          ...(accessIsNewer ? Object.fromEntries(SESSION_PERMISSION_FIELDS.map((field) => [field, undefined])) : {}),
-        };
-        const switched = managed.runtime;
-        const modelBefore = managed.session.modelId;
-        try {
-          return await applySessionUpdate(current, { ...policy, updateNumber, copilotSwitched: true });
-        } catch (error) {
-          // Refused: Copilot must not go on with settings that the chat did not take. It opens again on the saved ones.
-          if (switched?.kind === "copilot" && managed.runtime === switched && managed.session.modelId === modelBefore) {
-            if (switched.busy) switched.reopenAfterTurn = true;
-            else teardownRuntime(managed, "restart");
-          }
-          throw error;
         }
       }
     }
