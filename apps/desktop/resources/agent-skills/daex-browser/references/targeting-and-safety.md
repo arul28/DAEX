@@ -11,7 +11,7 @@ daex browser claim --tab <tab-id> --text             # only for free or user-att
 daex browser close --tab <tab-id> --text
 ```
 
-- **Pin `--tab <id>`** (copied from `opened:`/`navigated:`) on follow-up calls. Use `--new-tab` only when a second tab is needed, `--active-tab` for intentional same-tab navigation, `--panel` to show the Browser pane, `--no-panel` or `--background` (`--bg`) to stay out of the user's way.
+- **Pin `--tab <id>`** (copied from `opened:`/`navigated:`) on follow-up calls. Use `--new-tab` only when a second tab is needed, `--active-tab` for intentional same-tab navigation, `--panel` to show the Browser pane (your `open`, `new-tab` and `switch` keep it closed without it), `--background` (`--bg`) to leave the active tab alone too.
 - **Owner column rules:**
   - `this chat` — yours; reuse and `close` when done.
   - `free` — unclaimed (or idle 10 min); `claim --tab <id>` (`--lane` defaults to `DAEX_LANE_ID`).

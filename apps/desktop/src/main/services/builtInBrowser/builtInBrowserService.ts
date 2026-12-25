@@ -8645,7 +8645,7 @@ function createBuiltInBrowserWindowService(args: {
     `The screenshot is blank: tab ${tab.id} is hidden (opened with --no-panel, or not shown in the browser pane), `
     + `and it painted nothing in the ${Math.round(HIDDEN_TAB_PAINT_BUDGET_MS / 1000)} s ${BRAND.NAME} drew it for this capture. `
     + `A slow app may still be starting. `
-    + `${standIn.supported ? "Show" : `Keep the ${BRAND.NAME} window on screen, or show`} the tab with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or open it with --panel), then capture again.`;
+    + `${standIn.supported ? "Show" : `Keep the ${BRAND.NAME} window on screen, or show`} the tab with \`${BRAND.CLI} browser switch --tab ${tab.id} --panel\`, then capture again.`;
 
   /**
    * Emulating tabs go through CDP first: `capturePage` reads the view's
@@ -8712,7 +8712,7 @@ function createBuiltInBrowserWindowService(args: {
         surfacedTabIds.delete(tab.id);
         const detail = (cdpError instanceof Error ? cdpError.message : String(cdpError)).replace(/\.+$/, "");
         const hiddenHint = !tabIsAttendedOnScreen(tab.id)
-          ? `. Tab ${tab.id} is hidden or detached (not shown on screen in the browser pane); reveal it with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or keep the ${BRAND.NAME} window on screen) and retry.`
+          ? `. Tab ${tab.id} is hidden or detached (not shown on screen in the browser pane); reveal it with \`${BRAND.CLI} browser switch --tab ${tab.id} --panel\` (or keep the ${BRAND.NAME} window on screen) and retry.`
           : "";
         throw new BuiltInBrowserCaptureUnavailableError(
           `Browser screenshot is unavailable for tab ${tab.id}: ${detail}${hiddenHint}`,

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { writeFileAtomic } from "../../desktop/src/main/services/state/durableFile";
 import { resolveMachineAdeDir } from "./services/projects/machineLayout";
+import { terminatorIndex } from "./cliHelpFlag";
 import { FREE_TEXT_VALUE_FLAGS } from "./cliMachineTargeting";
 import {
   CHAT_FALLBACK_VERBS,
@@ -15,6 +16,7 @@ import {
   isRecord,
   readValue,
   renderTable,
+  takeArgsAfterTerminator,
   type GlobalOptions,
   type JsonObject,
   type ParsedCli,
@@ -107,6 +109,8 @@ export function chatIdForLookup(parsed: ParsedCli): string | null {
   // `buildChatPlan` reads, so both agree on the subcommand and the id.
   const args = parsed.command.slice(1);
   const sub = firstPositional(args)?.toLowerCase() ?? "";
+  // For a verb that sends text, words after `--` are the message: a `--session` there names no chat.
+  takeArgsAfterTerminator(args);
   let id: string | null;
   if (sub === "fallback" || sub === "fallback-chain") {
     // `fallback show|set|clear [session]`: the verb, then the session (as `buildChatFallbackPlan` reads it).
@@ -201,6 +205,9 @@ function chatTargetArgument(parsed: ParsedCli): { index: number; value: string; 
   const subAt = rest.findIndex(({ token }) => token !== "--" && !token.startsWith("-"));
   if (subAt < 0 || !CHAT_ID_SUBCOMMANDS.has(rest[subAt]!.token.toLowerCase())) return null;
   rest.splice(subAt, 1);
+  // For a verb that sends text, words after `--` are the message: a `--session` there names no chat.
+  const end = terminatorIndex(rest.map(({ token }) => token), VALUE_CARRIER_FLAGS);
+  if (end >= 0) rest.splice(end);
   // `readValue(["--session", "--session-id"])`.
   const names = ["--session", "--session-id"];
   const flagAt = rest.findIndex(({ token }) => names.some((name) => token === name || token.startsWith(`${name}=`)));
@@ -216,7 +223,6 @@ function chatTargetArgument(parsed: ParsedCli): { index: number; value: string; 
   // `firstStandalonePositional`.
   let skipValue = false;
   for (const entry of rest) {
-    if (entry.token === "--") return null;
     if (skipValue) {
       skipValue = false;
       continue;

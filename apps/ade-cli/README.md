@@ -507,7 +507,7 @@ ade chat resume-now session-id --text                        # alias `resume`: s
 ade chat switch-account session-id --account work --text     # move a Claude/Codex chat to another account; same thread; refused while a turn runs
                                                              # exit 1 when the host refuses (no live usage limit, or a resume already in flight); --json carries { ok, reason, message }
 ade actions run chat.updateSession --input-json '{"sessionId":"session-id","autoContinueAtUsageLimit":true}'   # the desktop pill's "Turn on" / "Try again": re-arm auto-resume after it was paused or opted out (false turns it off)
-ade chat message session-id --kind auto --text-file - <<'EOF'  # long or multi-line text from a file or stdin; also --text-file on send, steer and side, and --prompt-file on create. On Windows `ade.cmd` cuts an argument at its first line break, so never pass multi-line text as an argument
+ade chat message session-id --kind auto --text-file - <<'EOF'  # long or multi-line text from a file or stdin; also on send, steer and side; --prompt-file is the same flag, and both work on create. On Windows `daex.cmd` cuts an argument at its first line break, so never pass multi-line text as an argument
 status/context
 EOF
 ade chat message session-id --kind auto --text "status/context"

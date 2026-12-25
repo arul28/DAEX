@@ -3068,7 +3068,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --prompt <text>        First chat message or CLI initial input.
     --prompt-file <path|->  The same, from a file or stdin (-). Alias --text-file.
                            Use it for long or multi-line text: on Windows,
-                           ade.cmd cuts an argument at its first line break.
+                           daex.cmd cuts an argument at its first line break.
                            Not with --prompt.
 
   Spawn lineage:
@@ -3629,6 +3629,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Attach a picture or file (repeatable; also on chat create
                                                     --prompt and chat launch). A relative path is read in the
                                                     chat's lane; an absolute one must be inside the project.
+    $ daex chat send <session> --text-file brief.md
+                                                    The message from a file, or from stdin with -. Use it for
+                                                    long or multi-line text, always on Windows.
     $ daex chat show <session>                      Session summary (title, provider, model, activity report)
     $ daex chat status <session>                    Live turn status: RUNNING / BLOCKED / WAITING / IDLE
                                                     Exit 0 running or waiting (turn ended, background
@@ -3704,7 +3707,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat message <session> --kind auto --text-file - <<'EOF'
                                                     Long or multi-line text from a file or stdin (-). Also on
                                                     send, steer and side. On Windows, never pass multi-line
-                                                    text as an argument: ade.cmd cuts it at the first line.
+                                                    text as an argument: daex.cmd cuts it at the first line.
     $ daex chat steer <session> --text "context"    Steer/queue context into an active turn
     $ daex chat steer <session> --text "context" --dispatch interrupt
                                                     Deliver into the running turn: inline | interrupt.
@@ -3838,15 +3841,22 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex new chat --mode cli --lane <lane> --provider <p> --model <id> --parent <session> --type subagent --prompt "fix"
                                                     Start a tracked provider CLI session
 
+  Message text: chat send, chat message, chat steer and chat side take one of
+    --text <text>           The text (also --message, --prompt), in quotes. Without a
+                            flag, the words after the session.
+    --text-file <path|->    The text from a file, or stdin with -. --prompt-file is
+                            the same flag. On Windows, daex.cmd cuts an argument at
+                            its first line break: send multi-line text this way.
+
   Create flags:
     --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text).
     --reasoning-effort <v>  Reasoning tier when the selected model supports it.
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
     --prompt <text>         Create the chat, then send this as the first message.
-    --prompt-file <path|->  The first message from a file, or stdin with -. Use it
-                            for multi-line text (ade.cmd on Windows cuts arguments
-                            at the first line break).
+    --prompt-file <path|->  The first message from a file, or stdin with -. Alias
+                            --text-file. Use it for multi-line text (on Windows,
+                            daex.cmd cuts arguments at the first line break).
     --instance <email>      Provider account, by its email (its id works too).
     --custom-provider <name>, --credential <id>, --via <source>
                             Where the model runs: a saved Custom provider, a
@@ -3921,9 +3931,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
     --prompt <text>         Create the chat, then send this as the first message.
     --prompt-file <path|->  Read the first message from a file, or stdin with -.
-                            Use it for long or multi-line text: on Windows,
-                            ade.cmd cuts an argument at its first line break.
-                            Not with --prompt.
+                            Alias --text-file. Use it for long or multi-line
+                            text: on Windows, daex.cmd cuts an argument at its
+                            first line break. Not with --prompt.
     --instance <email>      Which provider account to run on, by its email (ade
                             usage limits and daex providers accounts list show
                             them; an account's id works too).
@@ -5410,9 +5420,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --url <url>          URL for panel/open/new-tab. Bare localhost gets http://.
     --new-tab           Open in a new tab instead of this chat's tab.
     --active-tab         Navigate the active tab; aliases: --current-tab, --same-tab.
-    --background         Create a new tab without activating it.
+    --background, --bg   open/new-tab: load the page without activating its tab or
+                         opening the Browser panel, even with --panel.
     --panel, --show-panel
-                         Reveal the Work sidebar Browser panel for this command.
+                         open/new-tab/switch: reveal the Work sidebar Browser panel.
+                         An agent's call keeps it hidden unless you pass this.
     --no-panel           Keep the Work sidebar panel hidden; alias: --hidden.
     --here               Use the browser on the machine this agent runs on. Without
                          it, when the user drives this chat from another computer,
@@ -5468,7 +5480,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --to-selector, --to-text-match, --to-test-id, --to-element, --to-handle, --to-x, --to-y
                          Drag destination for browser drag.
     --option-value/--option-label/--option-index
-                         Option to pick for browser select-option.
+                         Option to pick for browser select-option, or --value. When
+                         another flag (--selector, --handle) names the <select>,
+                         --label and --index pick the option too.
     --file <path>        Repeatable file path for browser upload.
     --trigger <selector>
                          Browser upload: click this element and hand the files to the
@@ -6695,7 +6709,7 @@ function readDroidPermissionMode(args: string[]): AgentChatDroidPermissionMode |
  * can name the spelling the caller typed, and rather than the raw token so no
  * caller has to re-derive the name with `.split("=")[0]`.
  */
-export function findFlagName(args: string[], names: readonly string[]): string | null {
+export function findFlagName(args: readonly string[], names: readonly string[]): string | null {
   for (const token of args) {
     if (!token) continue;
     const matched = names.find(
@@ -7637,6 +7651,13 @@ function hasBrowserClickTargetFlag(args: string[]): boolean {
   });
 }
 
+/** Whether a flag other than `--label` and `--index` names the element. */
+function namesBrowserElementWithoutLabelOrIndex(args: readonly string[]): boolean {
+  const others = [...args];
+  readRepeatedValues(others, ["--label", "--index"]);
+  return hasBrowserClickTargetFlag(others);
+}
+
 function readPrId(args: string[]): string | null {
   return readValue(args, ["--pr", "--pr-id"]) ?? null;
 }
@@ -7954,6 +7975,8 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Commands with no `--text <value>` of their own, by the name CLI_COMMAND_ALIASES gives them: the word after `--text` stays a word. */
+const OUTPUT_ONLY_TEXT_COMMANDS: ReadonlySet<string> = new Set(["expo", "group", "groups", "update"]);
 /**
  * Apple and Expo verbs that never take a `--text <value>`: there `--text` is
  * the output switch, and a word after it is a stray argument the verb refuses
@@ -7965,9 +7988,11 @@ const APPLE_OUTPUT_ONLY_TEXT_VERBS: ReadonlySet<string> = new Set([
 ]);
 function outputOnlyTextCommand(command: readonly string[]): boolean {
   const family = command[0]?.toLowerCase() ?? "";
-  if (family === "expo") return true;
-  if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
+  const name = CLI_COMMAND_ALIASES[family] ?? family;
+  if (OUTPUT_ONLY_TEXT_COMMANDS.has(name)) return true;
   const verb = command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() ?? "";
+  if (name === "chat") return verb === "group";
+  if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
   return APPLE_OUTPUT_ONLY_TEXT_VERBS.has(verb);
 }
 
@@ -7980,8 +8005,9 @@ function isCommandTextValue(
   const token = argv[index];
   if (token?.startsWith("--text=")) return true;
   if (token !== "--text") return false;
-  if (outputOnlyTextCommand(command)) return false;
   const next = argv[index + 1];
+  // `chat --text group New`: the verb is the word after the flag.
+  if (outputOnlyTextCommand(next ? [...command, next] : command)) return false;
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
 
@@ -10753,10 +10779,10 @@ function readNewChatPrompt(args: string[]): string | null {
   const promptArgs = takeArgsAfterTerminator(args);
   refuseStrandedNewChatTextFlags(args);
   // Checked first: `--prompt-file -` would otherwise block on stdin.
-  if (promptArgs && findFlagName(args, ["--prompt-file", "--text-file"])) {
+  if (promptArgs && findFlagName(args, CHAT_TEXT_FILE_FLAGS)) {
     throw new CliUsageError("Use --prompt-file or text after --, not both.");
   }
-  const fileText = readChatTextFile(args, ["--prompt-file", "--text-file"], ["--prompt", "--message", "--initial-input"]);
+  const fileText = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt", "--message", "--initial-input"]);
   if (fileText !== null) return fileText.trimEnd();
   const prompt = promptArgs
     ? promptArgs.join(" ").trim()
@@ -14356,7 +14382,11 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   const provider = requireChatProvider(selected.provider) ?? "codex";
   const launchId = launchIdFlag == null ? randomUUID() : requireCliUuid(launchIdFlag, "--launch-id");
   const laneId = laneIdFlag == null ? randomUUID() : requireCliUuid(laneIdFlag, "--lane-id");
-  const explicitPrompt = readChatTextFile(args, ["--prompt-file", "--text-file"], ["--prompt", "--text", "--message"])
+  const strayWord = findChatTextFlag(args, promptTail) === null && promptTail
+    ? standalonePositionals([...args]).find((word) => word.trim())
+    : undefined;
+  if (strayWord) throw new CliUsageError(`Put the whole prompt after --, not only a part of it (got "${strayWord}" before it).`);
+  const explicitPrompt = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt", "--text", "--message"])
     ?? readValue(args, ["--prompt", "--text", "--message"]);
   // Read before the prompt falls back to the leftover words. The launch keeps
   // them and sends them with the first message once the lane exists.
@@ -14958,8 +14988,14 @@ export function limitChatRows(rows: JsonObject[], limit?: number): JsonObject[] 
 
 function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   const sub = firstPositional(args) ?? "list";
+  // Words after `--` are text, never flags, so they come off before any flag is read:
+  // `chat group -- --clear` names a group "--clear"; `chat side s1 -- Why --end?` asks.
+  // [] is a `--` with nothing after it, which a message keeps: `Run git diff --`.
+  const literalWords = CHAT_WORDS_SUBCOMMANDS.has(sub) && firstTerminatorIndex(args) >= 0
+    ? takeArgsAfterTerminator(args) ?? []
+    : null;
   if (readFlag(args, ["--personal"])) {
-    return buildPersonalChatPlan(sub, args);
+    return buildPersonalChatPlan(sub, args, literalWords);
   }
   if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
   if (sub === "wait-event" || sub === "event-waits") {
@@ -14977,7 +15013,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // brain; without this they would register the scratch folder as a project
   // and report to a chat that does not exist there.
   if (CHAT_SELF_REPORT_SUBCOMMANDS.has(sub) && process.env.ADE_CHAT_SCOPE?.trim() === "personal") {
-    return buildPersonalChatPlan(sub, args);
+    return buildPersonalChatPlan(sub, args, literalWords);
   }
   if (sub === "actions")
     return {
@@ -15137,12 +15173,14 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const id = readValue(args, ["--id", "--group-id"]);
     const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
-    const nameArg = readValue(args, ["--name"]) ?? args.join(" ").trim();
+    const explicitName = readValue(args, ["--name"]);
+    const words = readWorkGroupNameWords(args, literalWords, "chat group", !explicitName);
+    const nameArg = explicitName ?? words;
     const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
     if (!targetSessionId) {
       throw new CliUsageError("daex chat group requires --session <id> (or DAEX_CHAT_SESSION_ID in env).");
     }
-    if (clear || nameArg === "clear" || nameArg === "none" || nameArg === "remove") {
+    if (clear || (!literalWords?.length && ["clear", "none", "remove"].includes(nameArg))) {
       return {
         kind: "execute",
         label: "chat group clear",
@@ -15579,7 +15617,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const noKickoff = readFlag(args, ["--no-kickoff"]);
     const notify = readChatNotifyFlags(args);
     const explicitKickoff =
-      readChatTextFile(args, ["--prompt-file"], ["--prompt"])
+      readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt"])
       ?? readValue(args, ["--prompt"]);
     if (noKickoff && explicitKickoff) {
       throw new CliUsageError("--no-kickoff cannot be used with --prompt.");
@@ -15840,11 +15878,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const afterWaitFor = afterValue ? readValue(args, ["--for", "--until"]) : null;
     const attached = readChatAttachFlags(args);
     if (afterValue && attached.length) throw new CliUsageError("--attach goes with a message sent now, not with --after.");
-    const sendText = requireValue(
-      readChatTextFile(args, ["--text-file"], ["--text", "--message"])
-        ?? readValue(args, ["--text", "--message"]) ?? args.join(" "),
-      "message text",
-    );
+    const sendText = readChatMessageText(args, literalWords, "message text");
     const targetSession = requireValue(sessionId, "sessionId");
     if (afterValue) {
       // "Start B after A": a durable wait that sends this prompt to B once
@@ -15904,11 +15938,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     if (selectedKinds.length > 1) {
       throw new CliUsageError("Use only one of --kind, --queue, --wake, or --interrupt.");
     }
-    const messageText = requireValue(
-      readChatTextFile(args, ["--text-file"], ["--text", "--message"])
-        ?? readValue(args, ["--text", "--message"]) ?? args.join(" "),
-      "message text",
-    );
+    const messageText = readChatMessageText(args, literalWords, "message text");
     return {
       kind: "execute",
       label: "chat message",
@@ -15944,11 +15974,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const keep = readFlag(args, ["--continue"]);
     if (fresh && keep) throw new CliUsageError("Pass --fresh or --continue, not both.");
     const sideModelId = readValue(args, ["--model", "--model-id"]);
-    const sideText = requireValue(
-      readChatTextFile(args, ["--text-file"], ["--text", "--message"])
-        ?? readValue(args, ["--text", "--message"]) ?? args.join(" "),
-      "question",
-    );
+    const sideText = readChatMessageText(args, literalWords, "question");
     return {
       kind: "execute",
       label: "chat side",
@@ -15965,11 +15991,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const dispatchMode = normalizeChatSteerDispatchMode(
       readValue(args, ["--dispatch", "--dispatch-mode"]),
     );
-    const steerText = requireValue(
-      readChatTextFile(args, ["--text-file"], ["--text", "--message"])
-        ?? readValue(args, ["--text", "--message"]) ?? args.join(" "),
-      "message text",
-    );
+    const steerText = readChatMessageText(args, literalWords, "message text");
     return {
       kind: "execute",
       label: "chat steer",
@@ -17462,6 +17484,27 @@ function collectWorkGroupTargets(args: string[]): {
   return { laneId, sessionIds, payload };
 }
 
+/**
+ * The group name in the words left after a command's own flags, then the words
+ * after `--` as typed (`literal`: the caller takes them off before it reads any
+ * flag). A flag still there is refused, never joined to the name: `groups
+ * rename g1 New --tag p1` once named the group "New --tag p1". Neither is a word
+ * the command has no use for (`--name New Name`).
+ */
+function readWorkGroupNameWords(args: readonly string[], literal: readonly string[] | null, command: string, takesWords: boolean): string {
+  const flag = args.find((word) => /^--?[a-z]/i.test(word))?.split("=")[0];
+  if (flag) {
+    throw new CliUsageError(
+      `${BRAND.CLI} ${command} does not take ${flag}. Run '${BRAND.CLI} help groups' for its flags, or put a name that starts with dashes after --.`,
+    );
+  }
+  const words = [...args, ...(literal ?? [])].join(" ").trim();
+  if (words && !takesWords) {
+    throw new CliUsageError(`${BRAND.CLI} ${command} does not take "${words}" as well. Put a name with spaces in quotes: --name "<name>".`);
+  }
+  return words;
+}
+
 function buildGroupsPlan(args: string[]): CliPlan {
   if (hasHelpFlag(args)) return { kind: "help", text: HELP_BY_COMMAND.groups ?? topLevelHelpText() };
   const sub = firstStandalonePositional(args)?.toLowerCase() ?? "list";
@@ -17552,11 +17595,13 @@ function buildGroupsPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "rename" || sub === "update") {
+    const literalName = takeArgsAfterTerminator(args);
     const groupId = firstStandalonePositional(args);
     const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const explicitName = readValue(args, ["--name"]);
-    const name = explicitName ?? (sub === "rename" ? args.join(" ").trim() : undefined);
+    const words = readWorkGroupNameWords(args, literalName, `groups ${sub}`, !explicitName && sub === "rename");
+    const name = explicitName ?? words;
     if (!groupId || (!name && icon === null && color === null)) {
       throw new CliUsageError("daex groups update <group-id-or-name> [--name <name>] [--icon <icon>] [--color <color>]");
     }
@@ -17680,7 +17725,7 @@ function buildPersonalSelfReportPlan(
   };
 }
 
-function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
+function buildPersonalChatPlan(sub: string, args: string[], literalWords: readonly string[] | null = null): CliPlan {
   const laneId = readLaneId(args);
   if (laneId) {
     throw new CliUsageError("--personal cannot be combined with --lane.");
@@ -17752,7 +17797,7 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     const model = readValue(args, ["--model"]);
     const selected = readLaunchIdentitySelectors(args, { provider: readValue(args, ["--provider"]), model });
     const provider = selected.provider;
-    const prompt = readValue(args, ["--prompt"]);
+    const prompt = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt"]) ?? readValue(args, ["--prompt"]);
     const droidPermissionMode = readDroidPermissionMode(args);
     const copilotFlags = readCopilotLaunchFlags(args, provider ?? "");
     const fastMode = readFastModeFlag(args);
@@ -17861,8 +17906,8 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     };
   }
   if (sub === "send") {
-    const text = requireValue(readValue(args, ["--text", "--message"]) ?? args.join(" "), "message text");
     const imageUrl = readValue(args, ["--image-url"]);
+    const text = readChatMessageText(args, literalWords, "message text");
     return {
       ...base,
       label: "personal chat send",
@@ -17880,8 +17925,8 @@ function buildPersonalChatPlan(sub: string, args: string[]): CliPlan {
     const dispatchMode = normalizeChatSteerDispatchMode(
       readValue(args, ["--dispatch", "--dispatch-mode"]),
     );
-    const text = requireValue(readValue(args, ["--text", "--message"]) ?? args.join(" "), "message text");
     const imageUrl = readValue(args, ["--image-url"]);
+    const text = readChatMessageText(args, literalWords, "message text");
     return {
       ...base,
       label: "personal chat steer",
@@ -18206,6 +18251,7 @@ function readChatTextFile(args: string[], fileFlags: readonly string[], inlineFl
   if (inlineFlag !== null) throw new CliUsageError(`Use ${fileFlag} or ${inlineFlag}, not both.`);
   const source = readValue(args, fileFlags);
   if (!source?.trim()) throw new CliUsageError(`${fileFlag} needs a file path, or - to read stdin.`);
+  if (findFlagName(args, fileFlags) !== null) throw new CliUsageError(`Name one text file: ${fileFlags.join(" and ")} are the same flag.`);
   let text: string;
   try {
     text = source === "-" ? readAllStdinSync() : fs.readFileSync(resolveCliPathArg(source), "utf8");
@@ -18217,6 +18263,55 @@ function readChatTextFile(args: string[], fileFlags: readonly string[], inlineFl
   text = text.replace(/^\uFEFF/, "");
   if (!text.trim()) throw new CliUsageError(`${fileFlag} ${source === "-" ? "got no text on stdin" : `${source} is empty`}.`);
   return text;
+}
+
+/** The two spellings of "the chat's text is in this file" (or stdin, `-`). Every chat command that takes one takes both. */
+const CHAT_TEXT_FILE_FLAGS = ["--prompt-file", "--text-file"] as const;
+const CHAT_TEXT_FLAGS = ["--text", "--message", "--prompt"] as const;
+
+/**
+ * The text flag a chat command was given, or null when its words are the text.
+ * A second one, and words beside one, are refused; they were dropped before.
+ * `chat send <id> Use the --prompt flag` is that too: unquoted, only "flag"
+ * would arrive. `literal` is the words after `--`, which are never a flag.
+ */
+function findChatTextFlag(args: readonly string[], literal: readonly string[] | null): string | null {
+  const flag = findFlagName(args, [...CHAT_TEXT_FILE_FLAGS, ...CHAT_TEXT_FLAGS]);
+  if (flag === null) return null;
+  const rest = [...args];
+  const words = [...standalonePositionals(rest, new Set([...VALUE_CARRIER_FLAGS, ...CHAT_TEXT_FLAGS])), ...(literal ?? [])];
+  const word = words.find((entry) => entry.trim());
+  if (word !== undefined) {
+    const before = args[args.indexOf(word) - 1];
+    throw new CliUsageError(
+      `Use ${flag} or words in the command, not both (got "${word}"${before?.startsWith("--") ? ` after ${before}` : ""}). `
+      + "Put a message with spaces in quotes.",
+    );
+  }
+  readValue(rest, [flag]);
+  const second = findFlagName(rest, CHAT_TEXT_FLAGS);
+  if (second !== null) throw new CliUsageError(second === flag ? `Give ${flag} once.` : `Use ${flag} or ${second}, not both.`);
+  return flag;
+}
+
+/** `chat` verbs whose words are text: they take the words after `--` as typed. */
+const CHAT_WORDS_SUBCOMMANDS: ReadonlySet<string> = new Set(["group", "send", "message", "steer", "side", "side-chat"]);
+
+/**
+ * What `chat send|message|steer|side` says: a file's text, a text flag's, or
+ * the words left over. Read it after the command's own flags: whatever is
+ * left becomes the text, so a file flag missing here is sent as words
+ * (`chat message <id> --prompt-file brief.md` once sent just that).
+ */
+function readChatMessageText(args: string[], literal: readonly string[] | null, label: string): string {
+  if (findChatTextFlag(args, literal) === null) {
+    // `use git checkout -- file.txt`, unquoted, keeps its `--`.
+    return requireValue([...args, ...(literal && args.length ? ["--"] : []), ...(literal ?? [])].join(" "), label);
+  }
+  return requireValue(
+    readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, CHAT_TEXT_FLAGS) ?? readValue(args, CHAT_TEXT_FLAGS),
+    label,
+  );
 }
 
 /**
@@ -23770,7 +23865,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
           url,
           ...(background ? { background: true } : {}),
           activate: background || (Boolean(claimArgs.laneId || claimArgs.chatSessionId) && !showPanel) ? false : undefined,
-          openPanel: showPanel || (!noPanel && !claimArgs.laneId && !claimArgs.chatSessionId),
+          openPanel: background ? false : showPanel || (!noPanel && !claimArgs.laneId && !claimArgs.chatSessionId),
           ...isolation,
           ...claimArgs,
           ...genericArgs,
@@ -23779,12 +23874,17 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     };
   }
   if (sub === "switch" || sub === "activate") {
+    const showPanel = readFlag(args, ["--panel", "--show-panel", "--reveal-panel"]);
     const noPanel = readFlag(args, ["--no-panel", "--hidden"]);
     const explicitTabId = readValue(args, ["--tab", "--tab-id"]);
     const claimArgs = {
       ...readExplicitToolClaimArgs(args),
       ...readBrowserLeaseArgs(args),
     };
+    // The claim stays explicit here, but the caller is an agent by its shell
+    // too: like `open`, its switch leaves the person's Browser panel closed.
+    const caller = { ...readToolClaimArgs([]), ...claimArgs };
+    const agentCall = Boolean(caller.laneId || caller.chatSessionId);
     const genericArgs = collectGenericObjectArgs(args);
     const genericTabId =
       typeof genericArgs.tabId === "string" ? genericArgs.tabId : null;
@@ -23797,7 +23897,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             explicitTabId ?? genericTabId ?? firstBrowserPositional(args),
             "tabId",
           ),
-          openPanel: !noPanel,
+          openPanel: showPanel || (!noPanel && !agentCall),
           ...claimArgs,
           ...genericArgs,
         }),
@@ -24410,20 +24510,28 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   }
   if (isBrowserSubcommand(sub, "selectOption")) {
     const value = readValue(args, ["--value", "--option-value"]);
-    // `--label` and `--index` already alias the element target flags, so the
-    // option selectors get their own unambiguous names.
-    const label = readValue(args, ["--option-label", "--option"]);
-    const index = readNumberOption(args, ["--option-index"]);
+    let label = readValue(args, ["--option-label", "--option"]);
+    let index = readNumberOption(args, ["--option-index"]);
+    const positional = value == null && label == null && index == null
+      ? firstBrowserPositional(args)
+      : null;
+    // `--label` and `--index` also name the element (--text-match, --element),
+    // and still do when they are its only name or the option has a name of its
+    // own. `--selector "#plan" --index 2` has neither: there they name the option.
+    if (value == null && label == null && index == null && !positional && namesBrowserElementWithoutLabelOrIndex(args)) {
+      label = readValue(args, ["--label"]);
+      index = readNumberOption(args, ["--index"]);
+    }
     const targetArgs = readBrowserClickTargetArgs(args);
     if (Object.keys(targetArgs).length === 0) {
       throw new CliUsageError("browser select-option requires --selector, --text-match, --test-id, --element, or --handle.");
     }
     const actionArgs = readBrowserAgentActionArgs(args);
-    const positional = value == null && label == null && index == null
-      ? firstBrowserPositional(args)
-      : null;
     if (value == null && label == null && index == null && !positional) {
-      throw new CliUsageError("browser select-option requires --option-value, --option-label, --option-index, or a positional option value.");
+      throw new CliUsageError(
+        "browser select-option requires --option-value, --option-label, --option-index, or a positional option value. "
+          + "--label and --index name the option only when another flag, such as --selector or --handle, names the <select>.",
+      );
     }
     return {
       kind: "execute",
@@ -28748,8 +28856,7 @@ function buildLinearPlan(args: string[]): CliPlan {
  * machine with no app updates its standalone runtime, and the brain restarts.
  * `updateOnly` makes "nothing newer" a no-op instead of a restart.
  */
-function buildMachineUpdatePlan(args: string[]): CliPlan {
-  const version = readValue(args, ["--version", "--to"])?.trim() || null;
+function buildMachineUpdatePlan(version: string | null): CliPlan {
   return {
     kind: "execute",
     label: "machine update",
@@ -28790,19 +28897,46 @@ function buildMachineUpdatePlan(args: string[]): CliPlan {
   };
 }
 
+/** `daex update`'s own flags. `--status` and `--check` are the two read verbs, written as flags. */
+const UPDATE_FLAGS: StrictFlagSpec = {
+  values: { "--version": "version", "--to": "version" },
+  booleans: { "--status": "status", "--check": "check" },
+};
+
+/**
+ * `daex update` with no verb installs and restarts, so every word must be
+ * known: `daex update --status` once installed the update. `--machine` never
+ * reaches here: `update` is not machine-targetable (`cliMachineTargeting.ts`);
+ * updating another machine stays with the person.
+ */
 function buildUpdatePlan(args: string[]): CliPlan {
-  // The verb, with the value of `--version v1.2.140` not read as one.
-  const typed = firstPositional(args.filter((arg, index) =>
-    arg !== "--version" && arg !== "--to" && args[index - 1] !== "--version" && args[index - 1] !== "--to"));
-  // `--machine` never reaches here: `update` is not machine-targetable
-  // (`cliMachineTargeting.ts`); updating another machine stays with the person.
-  if (typed == null || typed === "now" || typed === "install" || typed === "apply") {
-    return buildMachineUpdatePlan(args);
+  // The one verb with a word of its own; the brain command reads and checks it.
+  if (args[0] === "track") return { kind: "brain", rest: ["update", ...args] };
+  const verbs: string[] = [];
+  const { values, flags } = parseStrictFlags("update", args, UPDATE_FLAGS, {
+    createUsageError: (message) => new CliUsageError(message),
+    onPositional: (word) => {
+      if (verbs.length) throw new CliUsageError(`daex update ${verbs[0]} does not take "${word}". Run 'daex help update'.`);
+      if (word === "track") throw new CliUsageError("Put track first: daex update track [stable|beta].");
+      verbs.push(word);
+    },
+  });
+  verbs.push(...Object.keys(flags));
+  if (verbs.length > 1) throw new CliUsageError("Use one of daex update, daex update status or daex update check.");
+  switch (verbs[0] ?? "now") {
+    case "now":
+    case "install":
+    case "apply":
+      return buildMachineUpdatePlan(values.version ?? null);
+    // This machine's update state (and its open app's updater), with or without a brain.
+    case "status":
+    case "show":
+      return { kind: "brain", rest: ["update", "status"] };
+    case "check":
+      return { kind: "brain", rest: ["update", "check", ...(values.version ? ["--version", values.version] : [])] };
+    default:
+      throw new CliUsageError(`Unknown update command '${verbs[0]}'. Supported: daex update, daex update status, daex update check, daex update track [stable|beta].`);
   }
-  // This machine's update state (and its open app's updater), with or without a brain.
-  if (typed === "status" || typed === "show") return { kind: "brain", rest: ["update", "status"] };
-  if (typed === "check" || typed === "track") return { kind: "brain", rest: ["update", ...args] };
-  throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check, daex update track [stable|beta].`);
 }
 
 /**
@@ -45670,7 +45804,8 @@ function formatChatSummary(value: unknown): string {
 const CHAT_MODEL_FAMILY_PROVIDERS: Record<string, string> = {
   anthropic: "claude",
   openai: "codex",
-  google: "gemini",
+  // DAEX has no `gemini` provider: Google's models run in Antigravity.
+  google: "antigravity",
   cursor: "cursor",
   factory: "droid",
   opencode: "opencode",
