@@ -714,10 +714,17 @@ try {
         const actionOpt = readCliValueNotFlag(rest, ["--action", "--op", "--cmd"]);
         const ddIdx = rest.indexOf("--");
         const flagScan = ddIdx >= 0 ? rest.slice(0, ddIdx) : rest;
-        const maxStepsIdx = flagScan.findIndex((a) => a === "--max-steps" || a.startsWith("--max-steps="));
-        if (maxStepsIdx >= 0) {
-          const tok = flagScan[maxStepsIdx];
-          const rawMax = tok.startsWith("--max-steps=") ? tok.slice("--max-steps=".length) : flagScan[maxStepsIdx + 1];
+        const maxStepsIndices = [];
+        for (let i = 0; i < flagScan.length; i++) {
+          if (flagScan[i] === "--max-steps" || flagScan[i].startsWith("--max-steps=")) {
+            maxStepsIndices.push(i);
+          }
+        }
+        if (maxStepsIndices.length > 0) {
+          const idx = maxStepsIndices[0];
+          const tok = flagScan[idx];
+          // Real CLI `parseCuaGoal` accepts at most one `--max-steps <1..32>` (rejects duplicates and `--max-steps=N`)
+          const rawMax = maxStepsIndices.length === 1 && tok === "--max-steps" ? flagScan[idx + 1] : null;
           if (!rawMax || !/^\d+$/.test(rawMax) || Number(rawMax) < 1 || Number(rawMax) > 32) {
             saveState(state);
             stderrToWrite = 'Error: Use do "<goal>" [--max-steps 1..32] [--no-replay].\n';
@@ -981,15 +988,16 @@ try {
           if (/^(?:main|nav|aside)$/.test(strippedRootPrefix)) {
             return true;
           }
-          const roleVal = parseAttrSelectorValue(/^(?:[a-z]+\s*)?\[role=(?:"([^"]*)"|'([^']*)'|([^\s'"\]]+))\]$/, strippedRootPrefix);
+          const knownTagPrefix = "(?:(?:main|nav|aside|section|div|header|button|a|span|ul|li|h1|h2|p)\\s*)?";
+          const roleVal = parseAttrSelectorValue(new RegExp(`^${knownTagPrefix}\\[role=(?:"([^"]*)"|'([^']*)'|([^\\s'"\\]]+))\\]$`), strippedRootPrefix);
           if (roleVal !== null) {
             return /^(?:main|tablist|navigation)$/.test(roleVal);
           }
-          const testIdVal = parseAttrSelectorValue(/^(?:[a-z]+\s*)?\[data-test-?id=(?:"([^"]*)"|'([^']*)'|([^\s'"\]]+))\]$/, strippedRootPrefix);
+          const testIdVal = parseAttrSelectorValue(new RegExp(`^${knownTagPrefix}\\[data-test-?id=(?:"([^"]*)"|'([^']*)'|([^\\s'"\\]]+))\\]$`), strippedRootPrefix);
           if (testIdVal !== null) {
             return CASE08_TEST_IDS.has(testIdVal);
           }
-          const ariaVal = parseAttrSelectorValue(/^(?:[a-z]+\s*)?\[aria-label=(?:"([^"]*)"|'([^']*)'|([^\s'"\]]+))\]$/, strippedRootPrefix);
+          const ariaVal = parseAttrSelectorValue(new RegExp(`^${knownTagPrefix}\\[aria-label=(?:"([^"]*)"|'([^']*)'|([^\\s'"\\]]+))\\]$`), strippedRootPrefix);
           if (ariaVal !== null) {
             return CASE08_ARIA_LABELS.has(ariaVal.replace(/\s+/g, " "));
           }

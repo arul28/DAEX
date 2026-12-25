@@ -238,7 +238,7 @@ function parseSleepTokenSeconds(token) {
   return val;
 }
 
-const SLEEP_BOUNDARY = String.raw`(?:^|[;&|(){}!\n'"\x60]|\$\(|\b(?:then|do|else|elif|if|while|until|sudo|env|exec|nohup|nice|time)\s+|(?<!\w-)\bcommand\s+(?!(?:-\S*\s+)*-[a-zA-Z]*[vV][a-zA-Z]*\b)|\btimeout\s+(?:-\S+\s+(?:(?:\d+[smhd]?|[A-Za-z][\w+]*)\s+(?=\d))?)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
+const SLEEP_BOUNDARY = String.raw`(?:^|[;&|(){}!\n'"\x60]|\$\(|\b(?:then|do|else|elif|if|while|until|sudo|env|exec|nohup|nice|time)\s+|(?<!\w-)\bcommand\s+(?!(?:-\S*\s+)*-[a-zA-Z]*[vV][a-zA-Z]*\b)|\btimeout\s+(?:-\S+\s+(?:(?:\d+[smhd]?|[A-Za-z][\w+]*)\s+(?=[\d-]))?)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
 const SLEEP_PREFIX_ARGS = String.raw`(?:(?:-(?:[uCSgn]|-[a-zA-Z-]+)\s+(?!(?:sleep|start-sleep)\b|-|[A-Za-z_]\w*=)\S+|-\S+|[A-Za-z_]\w*=\S*)\s+)*`;
 const EXEC_SLEEP_CMD_RE = new RegExp(
   `${SLEEP_BOUNDARY}${SLEEP_PREFIX_ARGS}(?:[\\w.~\\\\:-]*[\\\\/])*(?:sleep|start-sleep)(?=$|[\\s;&|)'"\\x60])|::sleep\\s*\\(`,
@@ -291,7 +291,7 @@ export function hasSleepPollingLoop(execCmd) {
   const s = String(execCmd ?? "");
   const loopPrefix = String.raw`(?:^|[;&|(){}\n\x60]|&&|\|\||\$\(|\b(?:do|then|else|elif)\s+|(?:^|[;&|({\n])\s*(?:!|time)\s+|\s-[a-z]*c(?:ommand)?\s+["']|\beval\s+["'])\s*`;
   // 1. PowerShell `do { ... } while/until (...)` — also mask trailing `while|until (...)` terminators so step 2 never mistakes them for a new loop header
-  const chars = [...s];
+  const chars = s.split("");
   const doLoopRe = new RegExp(`${loopPrefix}do\\s*\\{`, "gi");
   for (const m of s.matchAll(doLoopRe)) {
     let depth = 1;
@@ -321,17 +321,18 @@ export function hasSleepPollingLoop(execCmd) {
         }
         endTail = j;
       }
+      if (hasExecutableSleep(s.slice(i, endTail))) return true;
       for (let k = i; k < endTail && k < chars.length; k++) chars[k] = " ";
     }
   }
   const scanStr = chars.join("");
 
-  // 2. POSIX (`for`/`while`/`until ... do ... done`) and PowerShell (`for`/`foreach`/`ForEach-Object`/`%`/`while ... { ... }`) loops
+  // 2. POSIX (`for`/`while`/`until ... do ... done` or `for ((...)); { ... }`) and PowerShell (`for`/`foreach`/`ForEach-Object`/`%`/`while ... { ... }`) loops
   const startRe = new RegExp(`${loopPrefix}(?:(?:foreach-object|foreach(?!-)|for(?!each)|while|until)\\b|%(?=\\s*\\{))`, "gi");
   for (const m of scanStr.matchAll(startRe)) {
     const startIdx = m.index + m[0].length;
     const windowStr = scanStr.slice(startIdx, startIdx + 1200);
-    const psBraceMatch = /^\s*(?:\([\s\S]{0,200}?\)|(?:-[\w-]+\s+)*)\s*\{/.exec(windowStr);
+    const psBraceMatch = /^\s*(?:\(\([\s\S]{0,200}?\)\)\s*;?|\([\s\S]{0,200}?\)|(?:-[\w-]+\s+)*)\s*\{/.exec(windowStr);
 
     let body = "";
     if (psBraceMatch) {
