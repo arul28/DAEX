@@ -885,8 +885,10 @@ export function shellCommandIsReadOnly(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
-  const lines = new Set([command, dialect === "bash" && platform === "win32" ? lineForGitBash(command) : command]);
-  return [...lines].every((line) => segmentsAreReadOnly(splitCommand(line, dialect), dialect, options));
+  const lines = [command];
+  // More than one `bash.exe` can read the line.
+  for (let next = command; dialect === "bash" && platform === "win32" && (next = lineForGitBash(next)) !== lines.at(-1);) lines.push(next);
+  return lines.every((line) => segmentsAreReadOnly(splitCommand(line, dialect), dialect, options));
 }
 
 function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
@@ -940,9 +942,12 @@ function listingPipedIntoFileSearch(segments: Segment[]): boolean {
  * know Windows' programs. An operator must be one to every shell: `cmd.exe` runs
  * what follows the `|` in `'a|b'`, and takes the one in `^|` for a letter. And it
  * starts a program of the project for `'git'`, because the `'` is in the name.
+ *
+ * `node-pty` (Qwen) adds no quotes around a line that starts and ends with a
+ * `"`, so what is in quotes and what is not can change places.
  */
 function cmdLineIsReadOnly(command: string, options: ReadOnlyShellOptions): boolean {
-  if (/\^["&|<>]/.test(command)) return false;
+  if (/\^["&|<>]/.test(command) || /^\s*".*[;&|<>\r\n].*"\s*$/s.test(command)) return false;
   const words = [splitCommand(command, "bash"), splitCommand(command, "powershell")].flatMap((segments) => segments?.flat() ?? []);
   if (words.some(({ text }) => /["&|<>]/.test(text))) return false;
   const readings = argumentsFromCmd(command);
@@ -1033,6 +1038,8 @@ export function shellInvocationIsReadOnly(
   if (!script || flags.length === 0) return false;
   const posix = POSIX_SHELLS.has(run.shell);
   if (!(posix ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return false;
+  // `bash` can be the one of WSL or of Git, and each reads its arguments again in its own way.
+  if (platform === "win32" && posix && !options.joinedArguments && /["'\\]/.test(script)) return false;
   return shellCommandIsReadOnly(script, posix ? "bash" : "powershell", options, platform)
     && (platform !== "win32" || cmdLineIsReadOnly(script, options));
 }

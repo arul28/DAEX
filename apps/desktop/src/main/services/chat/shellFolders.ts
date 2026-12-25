@@ -43,6 +43,7 @@ export class ShellFolders {
   private looks = 0;
   private readonly found = new Map<string, string[]>();
   private readonly names = new Map<string, string[]>();
+  private readonly programs = new Map<string, boolean>();
   private readonly repositories = new Map<string, Repository>();
   private readonly ignoreLinks = new Map<string, string[]>();
   private readonly trackedLinks = new Map<string, string[] | null>();
@@ -125,7 +126,7 @@ export class ShellFolders {
    * Whether a name on disk starts with this text, in any letter case. zsh on
    * macOS joins a letter and its accent first. True when the folder cannot be read.
    */
-  hasName(folder: string, start: string, whole = false): boolean {
+  hasName(folder: string, start: string, mayEnd: (rest: string) => boolean = () => true): boolean {
     const cut = start.lastIndexOf("/") + 1;
     return this.realPlaces(folder, start.slice(0, cut)).some((place) => {
       let names = this.names.get(place);
@@ -139,15 +140,23 @@ export class ShellFolders {
         this.names.set(place, names);
       }
       const text = start.slice(cut).toLowerCase();
-      return names.some((name) => (whole ? name === text : name.startsWith(text)));
+      return names.some((name) => name.startsWith(text) && mayEnd(name.slice(text.length)));
     });
   }
 
-  /** Whether `cmd.exe` takes a program from this folder for this name: it looks here before `PATH`. */
+  /**
+   * Whether `cmd.exe` takes a program from this folder for this name: it looks
+   * here before `PATH`. It can take a quoted line for one name (`git status.cmd`).
+   */
   hasProgram(folder: string, name: string): boolean {
-    if (/[\\/]/.test(name)) return false;
-    const endings = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC").split(";");
-    return ["", ...endings].some((ending) => (ending || name.includes(".")) && this.hasName(folder, name + ending, true));
+    const key = `${folder}\0${name}`;
+    let found = this.programs.get(key);
+    if (found === undefined) {
+      const endings = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC").toLowerCase().split(";");
+      found = !/[\\/]/.test(name) && this.hasName(folder, name, (rest) => (rest ? rest.startsWith(" ") || endings.includes(rest) : name.includes(".")));
+      this.programs.set(key, found);
+    }
+    return found;
   }
 
   /**

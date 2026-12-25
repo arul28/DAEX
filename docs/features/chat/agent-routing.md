@@ -798,7 +798,10 @@ shell itself and only shows its arguments, so its call can have an operator in `
 refused when a folder where the shell can be has a file such as `git.cmd` for one of its
 programs. The `bash.exe` of Git for Windows reads two `\` as one in the line that another
 program gives it, so on Windows a bash line must read as written and in that form
-(`lineForGitBash`).
+(`lineForGitBash`). `bash` can also be the one of WSL, so the script of a `bash -lc` call
+has no quotes and no `\` there, except from Codex. `node-pty`, which Qwen uses, adds no
+quotes around a line that starts and ends with a `"`, so such a line is refused when it has
+an operator, for example `"$DAEX_CLI_PATH" linear issue X | rg "foo"`.
 
 
 ## Model selection flow

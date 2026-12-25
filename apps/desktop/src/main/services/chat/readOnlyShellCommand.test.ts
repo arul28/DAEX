@@ -531,10 +531,10 @@ describe("folders on disk", () => {
   });
 
   it("on Windows refuses a program that `cmd.exe` takes from the folder of the shell", () => {
-    const planted = ["src/head.BAT", "src/bash.exe"].map((name) => path.join(project, name));
+    const planted = ["src/head.BAT", "src/bash.exe", "src/ls -l.cmd"].map((name) => path.join(project, name));
     for (const file of planted) fs.writeFileSync(file, "");
     const reads = ([command, folder]: string[]): boolean => shellInvocationIsReadOnly(command, "win32", { cwd: path.join(project, folder!), root: project });
-    const passed = [["head src/a.ts", "."], ["cat a.ts", "src"], ["head a.ts", "src"], ["cd src && head a.ts", "."], ["ls | head", "src"], ["bash -c \"cat a.ts\"", "src"]].filter(reads);
+    const passed = [["head src/a.ts", "."], ["cat a.ts", "src"], ["head a.ts", "src"], ["cd src && head a.ts", "."], ["cat a.ts | head", "src"], ["ls -l", "src"], ["bash -c \"cat a.ts\"", "src"]].filter(reads);
     for (const file of planted) fs.unlinkSync(file);
     expect(passed.map(([command]) => command)).toEqual(["head src/a.ts", "cat a.ts"]);
   });
@@ -800,6 +800,7 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
   it.each([
     ["echo a\\\\\\;calc", false],
     ["rg x a\\\\\\|calc", false],
+    ["echo a\\\\\\\\\\;calc", false],
     ["rg 'a\\\\b' src", true],
     ["rg \"a\\|b\" src", true],
   ])("in `bash.exe` on Windows %j is read-only: %s", (command, readOnly) => {
@@ -832,6 +833,9 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
     ["rg \"a | ls b\" src", false],
     ["rg x 'a1>&2 b'", false],
     ["rg -n \"it's\" src | head -3", true],
+    // `node-pty` adds no quotes around these.
+    ["\"rg\" a \"x;calc #\"", false],
+    ["\"$DAEX_CLI_PATH\" search \"plan mode\"", true],
   ])("on Windows %j is read-only: %s", (command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "bash", EMPTY)).toBe(true);
     expect(shellCommandIsReadOnlyOnPlatform(command, "win32", EMPTY)).toBe(readOnly);
@@ -881,6 +885,7 @@ describe("shellInvocationIsReadOnly", () => {
     "powershell -Command 'ls | head'",
     "bash -lc 'git log && ls'",
     "bash -lc 'echo a\\\\\\;calc'",
+    "bash -lc \"rg 'a;calc' src\"",
   ])("on Windows %j is not read-only", (command) => {
     expect(shellInvocationIsReadOnly(command, "win32", EMPTY)).toBe(false);
   });
