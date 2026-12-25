@@ -2571,6 +2571,7 @@ export function ChatBuiltInBrowserPanel({
   // panel that never opens the menu. Bots-scope pins do not expose project
   // services (`ios_simulator`, `work_tools`), so never probe them there.
   const isBotsPin = isBotsScopePin(browserRuntimePin);
+  const isRemoteBotsPin = isBotsPin && browserRuntimePin?.kind === "remote";
   const hasSimulatorRuntime = !isBotsPin && (browserRuntimePin != null || activeProjectBinding != null);
   useEffect(() => {
     const simulator = window.ade?.iosSimulator;
@@ -2611,7 +2612,10 @@ export function ChatBuiltInBrowserPanel({
    * build has no such list, so the port probe below stays as the fallback.
    */
   useEffect(() => {
-    if (isBotsPin) {
+    // Remote bots-scope pins have neither a local Electron server registry nor
+    // project `work_tools.listDevServers`; local bots pins still list this
+    // computer's local dev servers while `preload.ts` skips the refused runtime RPC.
+    if (isRemoteBotsPin) {
       setDevServers([]);
       setDiscoveryEmpty(false);
       return undefined;
@@ -2639,7 +2643,7 @@ export function ChatBuiltInBrowserPanel({
     return () => {
       cancelled = true;
     };
-  }, [contextLaneId, isBotsPin, laneDevServers, remotePin]);
+  }, [contextLaneId, isRemoteBotsPin, laneDevServers, remotePin]);
 
   /*
     The port probe, as a fallback rather than an alternative.
@@ -2653,7 +2657,7 @@ export function ChatBuiltInBrowserPanel({
     can name a command for.
   */
   useEffect(() => {
-    if (isBotsPin) return undefined;
+    if (isRemoteBotsPin) return undefined;
     const api = getBrowserApi();
     if (api?.getDevServers && !discoveryEmpty) return undefined;
     const probePort = window.ade?.localhost?.probePort;
@@ -2661,7 +2665,7 @@ export function ChatBuiltInBrowserPanel({
     // On a remote lane the probe runs on that machine: its ports are the ones
     // this pane's `localhost` means.
     const pin = runtimePinRef.current;
-    if (isBotsScopePin(pin)) return undefined;
+    if (pin?.kind === "remote" && isBotsScopePin(pin)) return undefined;
     let cancelled = false;
     void (async () => {
       for (const port of DEV_SERVER_PROBE_PORTS) {
@@ -2679,7 +2683,7 @@ export function ChatBuiltInBrowserPanel({
     return () => {
       cancelled = true;
     };
-  }, [discoveryEmpty, isBotsPin, remotePin]);
+  }, [discoveryEmpty, isRemoteBotsPin, remotePin]);
 
   // Only offered when the booted device maps onto metrics ADE actually has.
   const simulatorPreset = useMemo(

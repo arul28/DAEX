@@ -266,22 +266,36 @@ export function indexNestedSubagents<T extends SpawnNestingSession>(
     nestUnderImmediate.set(session.id, parentId);
   }
 
-  // Multi-level quiet-parent pull-up: a live/asking/failed/stale grandchild
-  // under a done child whose root ancestor is quiet (snoozed/settled) must
-  // break free as a top-level row (and keep its own descendants nested under
-  // it) rather than vanishing inside the quiet grandparent.
-  let pruned = true;
-  while (pruned) {
-    pruned = false;
-    for (const sessionId of [...nestUnderImmediate.keys()]) {
-      const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate);
-      if (!rootParentId) continue;
-      const rootParent = byId.get(rootParentId);
-      const child = byId.get(sessionId);
-      if (rootParent && child && isQuietParent(rootParent, nowMs) && isNotDone(child, nowMs)) {
-        nestUnderImmediate.delete(sessionId);
-        pruned = true;
-      }
+  // Multi-level quiet-parent pull-up: prune top-down (shallowest ancestor depth
+  // first) so a live/asking/failed/stale grandchild under a done child whose
+  // root ancestor is quiet (snoozed/settled) breaks free as a top-level row
+  // while keeping its own descendants nested under it, independent of input
+  // session order.
+  const depthById = new Map<string, number>();
+  const depthOf = (sessionId: string): number => {
+    const cached = depthById.get(sessionId);
+    if (cached !== undefined) return cached;
+    let depth = 0;
+    let current = sessionId;
+    const seen = new Set<string>([sessionId]);
+    while (true) {
+      const parentId = nestUnderImmediate.get(current);
+      if (!parentId || seen.has(parentId)) break;
+      seen.add(parentId);
+      depth += 1;
+      current = parentId;
+    }
+    depthById.set(sessionId, depth);
+    return depth;
+  };
+  const candidateIds = [...nestUnderImmediate.keys()].sort((a, b) => depthOf(a) - depthOf(b));
+  for (const sessionId of candidateIds) {
+    const rootParentId = flattenToRootParentId(sessionId, nestUnderImmediate);
+    if (!rootParentId) continue;
+    const rootParent = byId.get(rootParentId);
+    const child = byId.get(sessionId);
+    if (rootParent && child && isQuietParent(rootParent, nowMs) && isNotDone(child, nowMs)) {
+      nestUnderImmediate.delete(sessionId);
     }
   }
 

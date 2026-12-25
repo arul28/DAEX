@@ -3491,16 +3491,18 @@ async function listDevServersForPin(
   args: DevServersArgs,
   pin: OpenProjectBinding | null | undefined,
 ): Promise<DevServersResult> {
-  if (isBotsScopePin(pin)) return { servers: [] };
   const remote = await resolveRemoteBindingForPin(pin);
+  const botsScope = isBotsScopePin(pin);
   const [runtimeServers, localServers] = await Promise.all([
-    callPinnedOrBoundRuntimeActionOr<DevServersResult>(
-      pin,
-      "work_tools",
-      "listDevServers",
-      { args },
-      async () => ({ servers: [] }),
-    ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
+    botsScope
+      ? Promise.resolve([] as DevServerRecord[])
+      : callPinnedOrBoundRuntimeActionOr<DevServersResult>(
+        pin,
+        "work_tools",
+        "listDevServers",
+        { args },
+        async () => ({ servers: [] }),
+      ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
     remote
       ? Promise.resolve([] as DevServerRecord[])
       : (ipcRenderer.invoke(IPC.localhostGetDevServers, args) as Promise<DevServersResult>)

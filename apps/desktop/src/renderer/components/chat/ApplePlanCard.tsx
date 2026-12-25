@@ -161,7 +161,7 @@ export function InfoTip({ steps, label, up = false }: { steps: string[]; label: 
           if (open) close(); else { fit(); setOpen(true); setDismissed(false); }
         }}
         onKeyDown={(event) => {
-          if (event.key === "Escape" && open && !dismissed) {
+          if (event.key === "Escape" && !dismissed) {
             event.preventDefault();
             event.stopPropagation();
             close();

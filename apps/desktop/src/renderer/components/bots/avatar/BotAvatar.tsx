@@ -225,8 +225,7 @@ function isChunkLoadError(error: unknown): boolean {
  * still image is the expected fallback rather than a Sentry error.
  */
 function shouldReportBotAvatarError(error: unknown): boolean {
-  if (isChunkLoadError(error)) return false;
-  if (isWebClientMode() && isImageEncodingError(error)) return false;
+  if (isWebClientMode() && (isChunkLoadError(error) || isImageEncodingError(error))) return false;
   return true;
 }
 

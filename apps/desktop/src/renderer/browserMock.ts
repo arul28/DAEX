@@ -11696,6 +11696,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       updateWorkGroup: async (groupId: string, patch: { name?: string | null; icon?: string | null; color?: string | null }) => {
         let updated = 0;
+        let updatedGroup: any = null;
         for (const row of MOCK_SESSIONS) {
           if (row.workGroup?.id !== groupId) continue;
           row.workGroup = {
@@ -11704,12 +11705,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
             ...(patch.color !== undefined ? { color: patch.color } : {}),
           };
+          updatedGroup = row.workGroup;
           updated += 1;
           for (const listener of browserMockSessionListeners) {
             listener({ sessionId: row.id, reason: "meta-updated" });
           }
         }
-        return { updated };
+        return { updated, group: updatedGroup };
       },
       dissolveWorkGroup: async (groupId: string) => {
         let updated = 0;
@@ -11721,7 +11723,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             listener({ sessionId: row.id, reason: "meta-updated" });
           }
         }
-        return { updated };
+        return updated;
       },
       readTranscriptTail: async (args: any = {}) => {
         const sessionId = String(args?.sessionId ?? "").trim();

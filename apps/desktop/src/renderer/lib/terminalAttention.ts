@@ -363,9 +363,15 @@ export function effectiveSessionFilingBuckets(
 ): Map<string, SessionFilingBucket> {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const buckets = new Map<string, SessionFilingBucket>();
+  const phases = new Map<string, CanonicalSessionPhase>();
 
   for (const session of sessions) {
-    buckets.set(session.id, sessionFilingBucket(session, nowMs));
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    phases.set(session.id, phase);
+    buckets.set(
+      session.id,
+      isSessionFiledAsSnoozed(session, phase, nowMs) ? "snoozed" : canonicalStatusBucket(phase),
+    );
   }
 
   for (const session of sessions) {
@@ -373,9 +379,11 @@ export function effectiveSessionFilingBuckets(
     if (!parentId || parentId === session.id || isChatToolType(session.toolType)) continue;
     const ownBucket = buckets.get(session.id);
     if (ownBucket === "snoozed" || ownBucket === "settled") continue;
-    if (sessionNeedsYou(canonicalInputFromSummary(session))) continue;
-    // Walk up same-lane subagent chat parents so a shell attached to an ended
-    // nested subagent inherits its snoozed/settled root chat's quietness too.
+    if (phases.get(session.id) === "needs_you") continue;
+    // Walk up same-lane ended subagent chat parents so a shell attached to an
+    // ended nested subagent inherits its snoozed/settled root chat's quietness
+    // too. Stop if an intermediate subagent is itself live/asking/failed/stale
+    // so a running subagent's shell never inherits a quiet grandparent.
     let parent = byId.get(parentId);
     const seen = new Set<string>([session.id]);
     let inheritedBucket: "settled" | "snoozed" | null = null;
@@ -387,7 +395,17 @@ export function effectiveSessionFilingBuckets(
         inheritedBucket = parentBucket;
         break;
       }
-      if (parent.spawnKind !== "subagent") break;
+      const parentPhase = phases.get(parent.id);
+      if (
+        parent.spawnKind !== "subagent"
+        || parentPhase === "starting"
+        || parentPhase === "running"
+        || parentPhase === "needs_you"
+        || parentPhase === "failed"
+        || parentPhase === "stale"
+      ) {
+        break;
+      }
       const nextParentId = parent.orchestrationParentSessionId?.trim() ?? "";
       parent = nextParentId ? byId.get(nextParentId) : undefined;
     }
