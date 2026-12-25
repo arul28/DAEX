@@ -84,7 +84,7 @@ import {
 } from "../ai/apiKeyStore";
 import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
 import type { JevDecideRequest } from "../../../shared/types/jev";
-import { readTerminalListWatchesArgs, readTerminalUnwatchArgs, readTerminalWatchArgs } from "../../../shared/terminalWatch";
+import { readTerminalListWatchesArgs, readTerminalUnwatchArgs, readTerminalWatchArgs, readVerifiedRemoteTerminalWatcher } from "../../../shared/terminalWatch";
 import type {
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
@@ -4991,7 +4991,11 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
     // Terminal watches run where the chat runs. A runtime without one (no chat
     // service) answers plainly instead of advertising a watch nobody delivers.
     async watch(args) {
-      return await requireTerminalWatchService(runtime).watch(readTerminalWatchArgs(args));
+      const parsed = readTerminalWatchArgs(args);
+      const verifiedRemote = readVerifiedRemoteTerminalWatcher(args);
+      return await requireTerminalWatchService(runtime).watch(
+        verifiedRemote ? { ...parsed, remoteWatcher: verifiedRemote } : parsed,
+      );
     },
     unwatch(args) {
       return requireTerminalWatchService(runtime).unwatch(readTerminalUnwatchArgs(args));

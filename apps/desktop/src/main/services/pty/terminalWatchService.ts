@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { AdeCardPayload, AdeCardRow } from "../../../shared/adeCard";
 import { isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import {
+  buildTerminalWatchWakeMessage,
   compileTerminalWatchMatch,
-  describeTerminalWatchStop,
   parseTerminalWatchLifetimeMs,
+  type RemoteTerminalWatcher,
+  type RemoteTerminalWatchWakePayload,
   type TerminalListWatchesArgs,
   type TerminalUnwatchArgs,
   type TerminalUnwatchResult,
@@ -45,6 +46,10 @@ const MAX_WATCHES_TOTAL = 100;
 const DELIVERY_FAILURES_BEFORE_STOP = 3;
 /** Output a `command` watch buffers while its shell is being created. */
 const LAUNCH_BUFFER_MAX_CHARS = PENDING_MAX_CHARS;
+/** Renewable keep-awake lease for a quiet remote watch on a Cloud computer (30 min). */
+const REMOTE_WATCH_KEEP_AWAKE_LEASE_MS = 30 * 60_000;
+/** Max exponential backoff delay while retrying an offline remote caller. */
+const REMOTE_RETRY_MAX_MS = 5 * 60_000;
 
 type ChatRow = {
   toolType?: string | null;
@@ -53,7 +58,10 @@ type ChatRow = {
   laneId?: string | null;
   title?: string | null;
   goal?: string | null;
+  exitCode?: number | null;
 };
+
+export type RemoteTerminalWatchDeliveryResult = "delivered" | "pending" | "parent_gone" | "refused" | "failed";
 
 export type TerminalWatchServiceDeps = {
   onPresence?: (active: boolean) => void;
@@ -74,11 +82,28 @@ export type TerminalWatchServiceDeps = {
     notifyChanged?: (sessionId: string) => void;
   };
   messageSession: (args: AgentChatMessageSessionArgs) => Promise<unknown>;
+  /** Deliver a structured remote terminal watch wake back to the caller machine. */
+  deliverRemoteWake?: (target: {
+    machineKey: string;
+    wakeToken: string;
+    payload: RemoteTerminalWatchWakePayload;
+  }) => Promise<RemoteTerminalWatchDeliveryResult>;
+  /** Hand a final remote wake to the durable outbox when the caller is offline or this brain is shutting down. */
+  enqueueRemoteFinalWake?: (target: {
+    machineKey: string;
+    wakeToken: string;
+    payload: RemoteTerminalWatchWakePayload;
+  }) => void;
+  /** Caller-side remote watch grants so `listWatches`, `unwatch`, and capacity checks span local + remote watches. */
+  remoteWatches?: {
+    list: (args: TerminalListWatchesArgs) => TerminalWatchSummary[];
+    unwatch: (args: TerminalUnwatchArgs) => TerminalWatchSummary[];
+  };
   /** The chat service's own view of a turn; a session row cannot tell an idle chat from a busy one. */
   getChatLiveness?: (sessionId: string) => Promise<{ status?: string | null } | null>;
   isChatMovedAway?: (sessionId: string) => boolean;
   now?: () => number;
-  timing?: Partial<{ quietMs: number; maxDelayMs: number; heldRecheckMs: number }>;
+  timing?: Partial<{ quietMs: number; maxDelayMs: number; heldRecheckMs: number; remoteLeaseMs: number }>;
 };
 
 type FinalReason = Extract<TerminalWatchStopReason, "terminal_exited" | "expired" | "wake_limit">;
@@ -118,28 +143,22 @@ type Watch = {
   /** Set once a final reason is known, so a late flush cannot send a second final wake. */
   finalReason: FinalReason | null;
   exitCode: number | null;
+  /** Verified remote watcher when this watch notifies a chat on another machine. */
+  remoteWatcher: RemoteTerminalWatcher | null;
+  /** Monotonic sequence counter for remote wake deduplication on the caller. */
+  nextSeq: number;
+  /** Frozen remote wake payload retained across retries so lost answers never double-wake. */
+  inFlightRemotePayload: RemoteTerminalWatchWakePayload | null;
+  /** Snapshot of pending output for the current in-flight non-final remote wake (restored on `pending`). */
+  inFlightPendingSnapshot: { pending: string[]; pendingChars: number } | null;
+  /** Renewable Cloud keep-awake lease for remote watches (refreshed on output). */
+  leaseUntilMs: number | null;
 };
 
 function iso(ms: number): string;
 function iso(ms: number | null): string | null;
 function iso(ms: number | null): string | null {
   return ms == null ? null : new Date(ms).toISOString();
-}
-
-/**
- * A code fence longer than any backtick run in the text, so terminal output
- * (which a server log can fill with anyone's text) cannot close the fence and
- * read as ADE's own words in the wake.
- */
-function codeFenceFor(text: string): string {
-  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
-  return "`".repeat(Math.max(3, longest + 1));
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /**
@@ -162,6 +181,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
   const quietMs = deps.timing?.quietMs ?? QUIET_MS;
   const maxDelayMs = deps.timing?.maxDelayMs ?? MAX_DELAY_MS;
   const heldRecheckMs = deps.timing?.heldRecheckMs ?? HELD_RECHECK_MS;
+  const remoteLeaseMs = deps.timing?.remoteLeaseMs ?? REMOTE_WATCH_KEEP_AWAKE_LEASE_MS;
 
   const watches = new Map<string, Watch>();
   let present = false;
@@ -244,6 +264,8 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     clearTimer(watch, "lifetimeTimer");
     watch.pending = [];
     watch.pendingChars = 0;
+    watch.inFlightRemotePayload = null;
+    watch.inFlightPendingSnapshot = null;
     watches.delete(watch.id);
     publishPresence();
     const set = byTerminal.get(watch.terminalId);
@@ -275,8 +297,11 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       watch.pendingChars = keep.length;
     }
     watch.recentTail = (watch.recentTail + data).slice(-RECENT_TAIL_CHARS);
-    if (watch.finalReason) return;
     const nowMs = now();
+    if (watch.remoteWatcher) {
+      watch.leaseUntilMs = Math.min(watch.expiresAtMs, nowMs + remoteLeaseMs);
+    }
+    if (watch.finalReason) return;
     if (watch.firstPendingAtMs == null) watch.firstPendingAtMs = nowMs;
     clearTimer(watch, "quietTimer");
     watch.quietTimer = unref(setTimeout(() => {
@@ -329,7 +354,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
 
   function onSessionChanged(event: TerminalSessionChangedEvent): void {
     for (const watch of [...watches.values()]) {
-      if (watch.chatSessionId !== event.sessionId) continue;
+      if (watch.remoteWatcher || watch.chatSessionId !== event.sessionId) continue;
       const row = deps.sessionService.get(watch.chatSessionId);
       if (!row || row.archivedAt || event.reason === "deleted") {
         endWatch(watch, "chat_gone");
@@ -344,6 +369,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
   type ChatGate = "deliver" | "hold" | "gone";
 
   const chatGate = async (watch: Watch): Promise<ChatGate> => {
+    if (watch.remoteWatcher) return "deliver";
     const row = deps.sessionService.get(watch.chatSessionId);
     if (!row || !isChatToolType(row.toolType) || row.archivedAt) return "gone";
     // A moved-away chat is driven elsewhere: hold what came in until it is
@@ -363,83 +389,37 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     return "deliver";
   };
 
-  const hold = (watch: Watch) => {
+  const hold = (watch: Watch, delayMs = heldRecheckMs) => {
     const wasHolding = watch.holding;
     watch.holding = true;
     clearTimer(watch, "maxTimer");
-    if (!watch.heldTimer) {
-      watch.heldTimer = unref(setTimeout(() => {
-        watch.heldTimer = null;
-        void flush(watch);
-      }, heldRecheckMs));
-    }
-    if (!wasHolding) notifyChat(watch.chatSessionId);
+    clearTimer(watch, "heldTimer");
+    watch.heldTimer = unref(setTimeout(() => {
+      watch.heldTimer = null;
+      void flush(watch);
+    }, delayMs));
+    if (!wasHolding && !watch.remoteWatcher) notifyChat(watch.chatSessionId);
   };
 
   const buildWake = (
     watch: Watch,
     excerpt: { text: string; omittedLines: number; matchedLines: number } | null,
     final: { reason: FinalReason } | null,
-    /** The excerpt is the screen's last lines (an exit with nothing new), not new output. */
     excerptIsTail = false,
-  ): { text: string; card: AdeCardPayload; summary: string } => {
-    const title = watch.terminalTitle;
-    const sinceWhat = watch.wakeCount === 0 ? "the watch started" : "your last wake";
-    const lines: string[] = [];
-    let summary: string;
-    if (final?.reason === "terminal_exited") {
-      summary = watch.exitCode == null ? "exited" : `exited with code ${watch.exitCode}`;
-      lines.push(`Terminal watch: "${title}" (terminal ${watch.terminalId}) ${summary}. This watch has ended.`);
-    } else if (final) {
-      summary = `watch ended: ${describeTerminalWatchStop(final.reason)}`;
-      lines.push(`Terminal watch on "${title}" (terminal ${watch.terminalId}) has ended: ${describeTerminalWatchStop(final.reason)}.`);
-    } else {
-      summary = watch.matcher ? `matched ${watch.matcher.label}` : "new output";
-      lines.push(`Terminal watch: new output in "${title}" (terminal ${watch.terminalId}).`);
-    }
-    if (excerpt && excerptIsTail) {
-      const fence = codeFenceFor(excerpt.text);
-      lines.push("No new output since your last wake. The last lines on screen:", "", `${fence}text`, excerpt.text, fence);
-    } else if (excerpt) {
-      const omitted = excerpt.omittedLines > 0 ? ` ${excerpt.omittedLines} earlier line${excerpt.omittedLines === 1 ? "" : "s"} left out.` : "";
-      const dropped = watch.droppedChars > 0 ? ` About ${formatBytes(watch.droppedChars)} of older output was not kept.` : "";
-      const filter = watch.matcher
-        ? ` ${excerpt.matchedLines} line${excerpt.matchedLines === 1 ? "" : "s"} matched ${watch.matcher.label}; shown with a little context.`
-        : "";
-      const fence = codeFenceFor(excerpt.text);
-      lines.push(
-        `${formatBytes(watch.bytesSinceWake)} of new output since ${sinceWhat}. Colors and redraws are removed.${filter}${omitted}${dropped}`,
-        "",
-        `${fence}text`,
-        excerpt.text,
-        fence,
-      );
-    } else if (final) {
-      lines.push("No new output to show.");
-    }
-    lines.push("", `Read more: \`daex terminal read --terminal ${watch.terminalId} --text\``);
-    if (!final) lines.push(`Stop watching: \`daex terminal unwatch ${watch.id}\``);
-    if (final?.reason === "wake_limit" || final?.reason === "expired") {
-      lines.push(`Watch again if you still need it: \`daex terminal watch ${watch.terminalId}${watch.matcher ? ` --match ${JSON.stringify(watch.matcher.label)}` : ""}\``);
-    }
-
-    const excerptLines = excerpt ? excerpt.text.split("\n").filter((line) => line && line !== "…") : [];
-    const shown = excerptLines.slice(-3);
-    const rows: AdeCardRow[] = shown.map((line) => ({ icon: "info", text: line.length > 160 ? `${line.slice(0, 160)}…` : line }));
-    const deliveredAt = new Date(now()).toISOString();
-    const card: AdeCardPayload = {
-      cardId: `terminal-watch:${watch.id}:${deliveredAt}`,
-      variant: "terminal_watch_wake",
-      state: "terminal",
-      title: `${title} · ${summary}`,
-      subtitle: final ? "Agent notified · watch ended" : "Agent notified · watching",
-      rows,
-      ...(excerptLines.length > shown.length ? { rowsTruncated: excerptLines.length - shown.length } : {}),
-      fallbackText: `Terminal "${title}": ${summary}. Agent notified.`,
-      createdAt: deliveredAt,
-    };
-    return { text: lines.join("\n"), card, summary };
-  };
+  ) => buildTerminalWatchWakeMessage({
+    watchId: watch.id,
+    terminalId: watch.terminalId,
+    terminalTitle: watch.terminalTitle,
+    match: watch.matcher?.label ?? null,
+    wakeCount: watch.wakeCount,
+    bytesSinceWake: watch.bytesSinceWake,
+    droppedChars: watch.droppedChars,
+    excerpt,
+    excerptIsTail,
+    finalReason: final?.reason ?? null,
+    exitCode: watch.exitCode,
+    nowMs: now(),
+  });
 
   async function flush(watch: Watch): Promise<void> {
     if (watch.stoppedAtMs != null || disposed) return;
@@ -461,7 +441,174 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     }
   }
 
+  async function flushRemoteOnce(watch: Watch, watcher: RemoteTerminalWatcher): Promise<void> {
+    clearTimer(watch, "heldTimer");
+    clearTimer(watch, "maxTimer");
+    clearTimer(watch, "quietTimer");
+    watch.holding = false;
+
+    let payload = watch.inFlightRemotePayload;
+    let pendingSnapshot = watch.inFlightPendingSnapshot;
+    if (!payload) {
+      const raw = watch.pending.join("");
+      pendingSnapshot = { pending: watch.pending, pendingChars: watch.pendingChars };
+      watch.pending = [];
+      watch.pendingChars = 0;
+      watch.firstPendingAtMs = null;
+
+      let final: { reason: FinalReason } | null = watch.finalReason ? { reason: watch.finalReason } : null;
+      const lines = cleanTerminalOutput(raw);
+      let excerpt = buildTerminalWatchExcerpt(lines, watch.matcher, EXCERPT_MAX_BYTES);
+      if (!final) {
+        if (!excerpt || !excerpt.text.trim() || excerpt.text === watch.lastExcerpt) {
+          watch.bytesSinceWake = 0;
+          watch.droppedChars = 0;
+          return;
+        }
+        const hourAgo = now() - 60 * 60_000;
+        watch.wakeTimesMs = watch.wakeTimesMs.filter((at) => at > hourAgo);
+        if (watch.wakeTimesMs.length + 1 >= WAKES_PER_HOUR) {
+          final = { reason: "wake_limit" };
+          watch.finalReason = "wake_limit";
+        }
+      }
+      let excerptIsTail = false;
+      if (final?.reason === "terminal_exited" && !excerpt) {
+        excerpt = buildTerminalWatchExcerpt(cleanTerminalOutput(watch.recentTail).slice(-12), null, 1_500);
+        excerptIsTail = Boolean(excerpt);
+      }
+      payload = {
+        version: 1,
+        grantId: watcher.grantId,
+        watchId: watch.id,
+        seq: watch.nextSeq++,
+        terminalId: watch.terminalId,
+        terminalTitle: watch.terminalTitle,
+        match: watch.matcher?.label ?? null,
+        excerpt: excerpt?.text ?? null,
+        ...(excerptIsTail ? { excerptIsTail: true } : {}),
+        omittedLines: excerpt?.omittedLines ?? 0,
+        matchedLines: excerpt?.matchedLines ?? 0,
+        bytesSinceWake: watch.bytesSinceWake,
+        droppedChars: watch.droppedChars,
+        wakeCount: watch.wakeCount,
+        finalReason: final?.reason ?? null,
+        exitCode: watch.exitCode,
+        // Only final wakes and explicit --match wakes may start a sleeping Cloud caller.
+        mayWakeCloud: Boolean(final || watch.matcher),
+      };
+      watch.inFlightRemotePayload = payload;
+      watch.inFlightPendingSnapshot = pendingSnapshot;
+    }
+
+    let answer: RemoteTerminalWatchDeliveryResult;
+    try {
+      answer = deps.deliverRemoteWake
+        ? await deps.deliverRemoteWake({
+          machineKey: watcher.machineKey,
+          wakeToken: watcher.wakeToken,
+          payload,
+        })
+        : "failed";
+    } catch (error) {
+      logger.warn("terminal_watch.remote_wake_failed", {
+        watchId: watch.id,
+        machineKey: watcher.machineKey,
+        seq: payload.seq,
+        error: getErrorMessage(error),
+      });
+      answer = "failed";
+    }
+    if (watch.stoppedAtMs != null) return;
+    if (answer === "parent_gone") {
+      endWatch(watch, "chat_gone");
+      return;
+    }
+    if (answer === "refused") {
+      endWatch(watch, "delivery_failed");
+      return;
+    }
+    if (answer === "pending") {
+      // Caller chat is mid-turn: coalesce non-final output cleanly instead of piling up wakes.
+      if (!payload.finalReason && pendingSnapshot) {
+        watch.pending = [...pendingSnapshot.pending, ...watch.pending];
+        watch.pendingChars += pendingSnapshot.pendingChars;
+        watch.inFlightRemotePayload = null;
+        watch.inFlightPendingSnapshot = null;
+      }
+      hold(watch, heldRecheckMs);
+      return;
+    }
+    if (answer === "failed") {
+      // Offline caller or lost answer: hand final wakes to the durable outbox; back off non-final
+      // wakes with the frozen payload (same seq) until expiry instead of giving up after 3 tries.
+      if (payload.finalReason && deps.enqueueRemoteFinalWake) {
+        deps.enqueueRemoteFinalWake({
+          machineKey: watcher.machineKey,
+          wakeToken: watcher.wakeToken,
+          payload,
+        });
+        endWatch(watch, payload.finalReason);
+        return;
+      }
+      if (!payload.finalReason && watch.finalReason && deps.enqueueRemoteFinalWake) {
+        // Terminal exited or watch expired while an earlier non-final wake was retrying offline:
+        // preserve buffered output and hand off a durable final wake immediately.
+        const rawMore = watch.pending.join("");
+        const moreExcerpt = buildTerminalWatchExcerpt(cleanTerminalOutput(rawMore), watch.matcher, EXCERPT_MAX_BYTES);
+        const combinedExcerpt = moreExcerpt?.text ?? payload.excerpt
+          ?? buildTerminalWatchExcerpt(cleanTerminalOutput(watch.recentTail).slice(-12), null, 1_500)?.text ?? null;
+        deps.enqueueRemoteFinalWake({
+          machineKey: watcher.machineKey,
+          wakeToken: watcher.wakeToken,
+          payload: {
+            ...payload,
+            seq: watch.nextSeq++,
+            excerpt: combinedExcerpt,
+            finalReason: watch.finalReason,
+            exitCode: watch.exitCode,
+            mayWakeCloud: true,
+          },
+        });
+        endWatch(watch, watch.finalReason);
+        return;
+      }
+      watch.deliveryFailures += 1;
+      const backoffMs = Math.min(REMOTE_RETRY_MAX_MS, heldRecheckMs * (2 ** Math.min(watch.deliveryFailures - 1, 5)));
+      hold(watch, backoffMs);
+      return;
+    }
+    // Delivered!
+    watch.inFlightRemotePayload = null;
+    watch.inFlightPendingSnapshot = null;
+    watch.deliveryFailures = 0;
+    watch.wakeCount += 1;
+    watch.lastWokeAtMs = now();
+    watch.wakeTimesMs.push(watch.lastWokeAtMs);
+    watch.lastExcerpt = payload.excerpt;
+    watch.bytesSinceWake = 0;
+    watch.droppedChars = 0;
+    logger.info("terminal_watch.woke_remote_chat", {
+      watchId: watch.id,
+      machineKey: watcher.machineKey,
+      terminalId: watch.terminalId,
+      seq: payload.seq,
+      final: payload.finalReason ?? null,
+    });
+    if (payload.finalReason) {
+      endWatch(watch, payload.finalReason);
+      return;
+    }
+    if (watch.pendingChars > 0 || watch.finalReason) {
+      watch.flushAgain = true;
+    }
+  }
+
   async function flushOnce(watch: Watch): Promise<void> {
+    if (watch.remoteWatcher) {
+      await flushRemoteOnce(watch, watch.remoteWatcher);
+      return;
+    }
     const gate = await chatGate(watch);
     if (watch.stoppedAtMs != null) return;
     if (gate === "gone") {
@@ -591,36 +738,51 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     return row;
   };
 
-  const resolveTerminal = async (args: TerminalWatchArgs): Promise<{ terminalId: string; title: string }> => {
+  const resolveTerminal = async (
+    args: TerminalWatchArgs,
+    options: { allowExited?: boolean } = {},
+  ): Promise<{ terminalId: string; title: string; exited?: { exitCode: number | null; tail: string | null }; initialTail?: string | null }> => {
     const terminalId = args.terminalId?.trim() || null;
     const ptyId = args.ptyId?.trim() || null;
     let resolved: string;
+    let readResult: ChatTerminalReadResult;
     try {
-      const read = await deps.ptyService.readTerminal({
+      readResult = await deps.ptyService.readTerminal({
         terminalId,
         ptyId,
         chatSessionId: terminalId || ptyId ? null : args.chatSessionId,
-        maxBytes: 1,
+        maxBytes: options.allowExited ? 4_096 : 1,
       });
-      resolved = read.terminalId;
+      resolved = readResult.terminalId;
     } catch (error) {
       if (!terminalId && !ptyId) {
         throw new Error("This chat has no active shell to watch. Pass a terminal id (`daex terminal list --text`), or --command to start one.");
       }
       throw new Error(`${getErrorMessage(error)} A terminal watch can only watch a terminal on the machine that runs the chat.`);
     }
-    if (!deps.ptyService.hasLivePty(resolved)) {
-      throw new Error(`Terminal '${resolved}' is not running on this machine, so there is nothing to watch. A watch needs a live terminal on the chat's machine.`);
-    }
     const row = deps.sessionService.get(resolved);
     const title = (row?.goal ?? row?.title ?? "").trim() || "Terminal";
-    return { terminalId: resolved, title };
+    if (!deps.ptyService.hasLivePty(resolved)) {
+      if (options.allowExited) {
+        const tail = buildTerminalWatchExcerpt(cleanTerminalOutput(readResult.data ?? "").slice(-12), null, 1_500)?.text ?? null;
+        const exitCode = typeof row?.exitCode === "number" ? row.exitCode : null;
+        return { terminalId: resolved, title, exited: { exitCode, tail } };
+      }
+      throw new Error(`Terminal '${resolved}' is not running on this machine, so there is nothing to watch. A watch needs a live terminal on the chat's machine.`);
+    }
+    const initialTail = options.allowExited
+      ? (buildTerminalWatchExcerpt(cleanTerminalOutput(readResult.data ?? "").slice(-12), null, 1_500)?.text ?? null)
+      : null;
+    return { terminalId: resolved, title, initialTail };
   };
 
   /** A replacement on the same terminal does not count against the limits. */
-  const assertCapacity = (chatSessionId: string, terminalId: string | null) => {
+  const assertCapacity = (chatSessionId: string, terminalId: string | null, isRemoteTarget = false) => {
     const others = [...watches.values()].filter((watch) => watch.terminalId !== terminalId || watch.chatSessionId !== chatSessionId);
-    const forChat = others.filter((watch) => watch.chatSessionId === chatSessionId).length;
+    const remoteForChat = isRemoteTarget
+      ? 0
+      : (deps.remoteWatches?.list({ chatSessionId }).filter((w) => w.status === "active").length ?? 0);
+    const forChat = others.filter((watch) => watch.chatSessionId === chatSessionId).length + remoteForChat;
     if (forChat >= MAX_WATCHES_PER_CHAT) {
       throw new Error(`This chat already watches ${forChat} terminals, the most it can. Stop one first (\`daex terminal unwatch <watch id>\`).`);
     }
@@ -637,8 +799,10 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     lifetimeMs: number;
     armedBy: "agent" | "user";
     initialOutput?: string[];
+    remoteWatcher?: RemoteTerminalWatcher | null;
+    initialTail?: string | null;
   }): TerminalWatchResult => {
-    assertCapacity(input.chatSessionId, input.terminalId);
+    assertCapacity(input.chatSessionId, input.terminalId, Boolean(input.remoteWatcher));
     let replaced = false;
     for (const existing of byTerminal.get(input.terminalId) ?? []) {
       if (existing.chatSessionId === input.chatSessionId) {
@@ -663,7 +827,7 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       pending: [],
       pendingChars: 0,
       droppedChars: 0,
-      recentTail: "",
+      recentTail: input.initialTail ?? "",
       firstPendingAtMs: null,
       quietTimer: null,
       maxTimer: null,
@@ -679,6 +843,11 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       deliveryFailures: 0,
       finalReason: null,
       exitCode: null,
+      remoteWatcher: input.remoteWatcher ?? null,
+      nextSeq: 1,
+      inFlightRemotePayload: null,
+      inFlightPendingSnapshot: null,
+      leaseUntilMs: input.remoteWatcher ? Math.min(startedAtMs + input.lifetimeMs, startedAtMs + remoteLeaseMs) : null,
     };
     watches.set(watch.id, watch);
     publishPresence();
@@ -703,23 +872,72 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       lifetimeMs: input.lifetimeMs,
       armedBy: watch.armedBy,
       replaced,
+      remote: Boolean(watch.remoteWatcher),
     });
-    notifyChat(watch.chatSessionId);
+    if (!watch.remoteWatcher) notifyChat(watch.chatSessionId);
     markFeatureFound("terminal-watch");
-    return { watch: summarize(watch), replaced };
+    return {
+      watch: summarize(watch),
+      replaced,
+      ...(input.initialTail ? { initialTail: input.initialTail } : {}),
+    };
   };
 
   return {
     /** Start (or replace) a watch. Throws a plain-language error the caller can show. */
     async watch(args: TerminalWatchArgs): Promise<TerminalWatchResult> {
       if (disposed) throw new Error("Terminal watches are shutting down on this machine.");
-      const chatSessionId = String(args?.chatSessionId ?? "").trim();
+      const remoteWatcher = args?.remoteWatcher ?? null;
+      const chatSessionId = String(remoteWatcher ? remoteWatcher.foreignId : (args?.chatSessionId ?? "")).trim();
       if (!chatSessionId) throw new Error("terminal.watch requires chatSessionId (the chat to wake).");
-      const chat = resolveChat(chatSessionId);
       const matcher = compileTerminalWatchMatch(args.match);
       const lifetimeMs = parseTerminalWatchLifetimeMs(args.lifetime);
       const armedBy = args.armedBy === "user" ? "user" : "agent";
       const command = typeof args.command === "string" ? args.command.trim() : "";
+      if (remoteWatcher) {
+        if (command) {
+          throw new Error("Remote terminal watches do not accept --command. Start the shell there first with `daex shell start --machine <name> -- <command>`, then watch its terminal id.");
+        }
+        if (!args.terminalId?.trim() && !args.ptyId?.trim()) {
+          throw new Error("Remote terminal watches require an explicit terminal id.");
+        }
+        const terminal = await resolveTerminal({ ...args, chatSessionId }, { allowExited: true });
+        if (terminal.exited) {
+          const at = now();
+          return {
+            watch: {
+              watchId: randomUUID(),
+              chatSessionId,
+              terminalId: terminal.terminalId,
+              terminalTitle: terminal.title,
+              match: matcher?.label ?? null,
+              armedBy,
+              status: "stopped",
+              startedAt: iso(at),
+              expiresAt: iso(at),
+              stoppedAt: iso(at),
+              stopReason: "terminal_exited",
+              wakeCount: 0,
+              lastWokeAt: null,
+              bytesSeen: 0,
+              holding: false,
+            },
+            replaced: false,
+            exited: terminal.exited,
+          };
+        }
+        return arm({
+          chatSessionId,
+          terminalId: terminal.terminalId,
+          title: terminal.title,
+          matcher,
+          lifetimeMs,
+          armedBy,
+          remoteWatcher,
+          initialTail: terminal.initialTail,
+        });
+      }
+      const chat = resolveChat(chatSessionId);
       if (command) {
         if (args.terminalId || args.ptyId) throw new Error("Pass either a terminal or --command, not both.");
         if (!deps.ptyService.create) throw new Error("This machine cannot start terminals for a watch.");
@@ -770,19 +988,21 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       return arm({ chatSessionId, terminalId: terminal.terminalId, title: terminal.title, matcher, lifetimeMs, armedBy });
     },
 
-    /** Stop watches quietly: by id, by (chat, terminal), or all of a chat's. */
+    /** Stop watches quietly: by id, grantId, (chat, terminal), or all of a chat's. */
     unwatch(args: TerminalUnwatchArgs): TerminalUnwatchResult {
       const watchId = args?.watchId?.trim() || null;
+      const grantId = args?.grantId?.trim() || null;
       const terminalId = args?.terminalId?.trim() || null;
       const chatSessionId = args?.chatSessionId?.trim() || null;
       // A terminal alone would reach every chat's watch on it.
-      if (!watchId && !chatSessionId) {
+      if (!watchId && !grantId && !chatSessionId) {
         throw new Error("terminal.unwatch requires a watch id, or the chat (and optionally the terminal) to stop.");
       }
       const targets = [...watches.values()].filter((watch) => {
         // Every given field must match, so a chat-scoped caller's id never
         // reaches another chat's watch.
         if (watchId && watch.id !== watchId) return false;
+        if (grantId && watch.remoteWatcher?.grantId !== grantId) return false;
         if (chatSessionId && watch.chatSessionId !== chatSessionId) return false;
         if (terminalId && watch.terminalId !== terminalId) return false;
         return true;
@@ -792,29 +1012,38 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
         endWatch(watch, "unwatched");
         stopped.push(summarize(watch));
       }
+      if (deps.remoteWatches) {
+        for (const remoteStopped of deps.remoteWatches.unwatch({ watchId, grantId, terminalId, chatSessionId })) {
+          stopped.push(remoteStopped);
+        }
+      }
       return { stopped };
     },
 
     listWatches(args: TerminalListWatchesArgs = {}): TerminalWatchSummary[] {
       const chatSessionId = args?.chatSessionId?.trim() || null;
       const terminalId = args?.terminalId?.trim() || null;
-      return [...watches.values()]
+      const local = [...watches.values()]
         .filter((watch) => (!chatSessionId || watch.chatSessionId === chatSessionId)
           && (!terminalId || watch.terminalId === terminalId))
         .sort((a, b) => b.startedAtMs - a.startedAtMs)
         .map(summarize);
+      const remote = deps.remoteWatches?.list({ chatSessionId, terminalId }) ?? [];
+      return [...local, ...remote].sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
     },
 
     /**
      * The terminals an active watch still listens to (unexpired, its PTY
      * alive), each once. A DAEX Cloud computer stays awake for these, never
-     * past a watch's own lifetime.
+     * past a watch's own lifetime (and remote watches use a renewable lease so
+     * a forgotten 24h watch on a quiet shell cannot bill all day).
      */
     listActiveWatchedTerminalIds(): string[] {
       const nowMs = now();
       const ids = new Set<string>();
       for (const watch of watches.values()) {
         if (watch.stoppedAtMs != null || watch.finalReason || watch.expiresAtMs <= nowMs) continue;
+        if (watch.remoteWatcher && watch.leaseUntilMs != null && watch.leaseUntilMs <= nowMs) continue;
         if (ids.has(watch.terminalId) || !deps.ptyService.hasLivePty(watch.terminalId)) continue;
         ids.add(watch.terminalId);
       }
@@ -824,11 +1053,47 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     dispose(): void {
       disposed = true;
       for (const watch of [...watches.values()]) {
-        // Quietly: the brain is going away, and the chat with it.
         clearTimer(watch, "quietTimer");
         clearTimer(watch, "maxTimer");
         clearTimer(watch, "heldTimer");
         clearTimer(watch, "lifetimeTimer");
+        if (watch.remoteWatcher && watch.stoppedAtMs == null) {
+          const payload: RemoteTerminalWatchWakePayload = {
+            version: 1,
+            grantId: watch.remoteWatcher.grantId,
+            watchId: watch.id,
+            seq: watch.nextSeq++,
+            terminalId: watch.terminalId,
+            terminalTitle: watch.terminalTitle,
+            match: watch.matcher?.label ?? null,
+            excerpt: null,
+            omittedLines: 0,
+            matchedLines: 0,
+            bytesSinceWake: watch.bytesSinceWake,
+            droppedChars: watch.droppedChars,
+            wakeCount: watch.wakeCount,
+            finalReason: "machine_restarted",
+            exitCode: watch.exitCode,
+            mayWakeCloud: true,
+          };
+          if (deps.enqueueRemoteFinalWake) {
+            try {
+              deps.enqueueRemoteFinalWake({
+                machineKey: watch.remoteWatcher.machineKey,
+                wakeToken: watch.remoteWatcher.wakeToken,
+                payload,
+              });
+            } catch {
+              // Best-effort notice during shutdown.
+            }
+          } else if (deps.deliverRemoteWake) {
+            void deps.deliverRemoteWake({
+              machineKey: watch.remoteWatcher.machineKey,
+              wakeToken: watch.remoteWatcher.wakeToken,
+              payload,
+            }).catch(() => undefined);
+          }
+        }
       }
       watches.clear();
       publishPresence();

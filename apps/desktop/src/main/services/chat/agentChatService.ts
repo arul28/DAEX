@@ -114543,6 +114543,14 @@ ${schedule.prompt}`
    * the chat, so work from before this brain started is released too.
    */
   const releaseRemoteWorkOfEndedChat = (sessionId: string, ended: "archived" | "deleted"): void => {
+    try {
+      getExternalParentRouter()?.retireRemoteTerminalWatchesForChat?.(sessionId);
+    } catch (error) {
+      logger.warn("agent_chat.remote_terminal_watch_end_release_failed", {
+        ended,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     const uses = remoteWorkUsesFor(sessionId);
     if (!onRemoteWorkChatEnded || !uses.length) return;
     const machines = new Map<string, RemoteWorkChatEnded["uses"][number]>();

@@ -1,4 +1,10 @@
 import { accountRepoScopeKey as repoScopeKeyOf } from "../../desktop/src/shared/accountSettingsScope";
+import {
+  attachVerifiedRemoteTerminalWatcher,
+  compileTerminalWatchMatch,
+  parseTerminalWatchLifetimeMs,
+  stripVerifiedRemoteTerminalWatcher,
+} from "../../desktop/src/shared/terminalWatch";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
@@ -465,7 +471,19 @@ export type MultiProjectRpcHandlerOptions = {
   crossScopeChats?: Pick<
     CrossScopeChats,
     "rememberLocalCaller" | "recordRemoteChild" | "acceptRemoteWake" | "locateChat"
-  > & Partial<Pick<CrossScopeChats, "findChat" | "locateChatBootingIfFound" | "parentReboundSince" | "parentCascadeDeletedSince" | "deleteOrphanedRemoteSubagent">> | null;
+  > & Partial<Pick<
+    CrossScopeChats,
+    | "findChat"
+    | "locateChatBootingIfFound"
+    | "parentReboundSince"
+    | "parentCascadeDeletedSince"
+    | "deleteOrphanedRemoteSubagent"
+    | "createProvisionalRemoteTerminalWatch"
+    | "finalizeRemoteTerminalWatch"
+    | "retireRemoteTerminalWatch"
+    | "retireMatchingRemoteTerminalWatches"
+    | "countActiveRemoteTerminalWatches"
+  >> | null;
   projectRegistry?: ProjectRegistry;
   scopeRegistry?: ProjectScopeRegistry;
   disposeScopesOnDispose?: boolean;
@@ -2798,8 +2816,11 @@ export function createMultiProjectRpcRequestHandler(
     );
   };
 
-  /** A field of this request's remote claim (calling chat, wake token). */
-  const claimField = (params: Record<string, unknown>, field: "chatSessionId" | "wakeToken"): string | null => {
+  /** A field of this request's remote claim (calling chat, wake token, remote watch grant). */
+  const claimField = (
+    params: Record<string, unknown>,
+    field: "chatSessionId" | "wakeToken" | "grantId" | "machineKey" | "machineName",
+  ): string | null => {
     const claim = isRecord(params[REMOTE_CALLER_PARAM]) ? params[REMOTE_CALLER_PARAM] : {};
     const value = claim[field];
     return typeof value === "string" ? value.trim().slice(0, 200) || null : null;
@@ -4039,6 +4060,9 @@ export function createMultiProjectRpcRequestHandler(
           // the user") as a notice, not as a finished turn. A sender skips
           // notices to a runtime without this.
           externalWakeNotices: true,
+          // `terminal.watch` accepts verified cross-machine watches and delivers
+          // structured wakes back via `machines.deliverWake`.
+          remoteTerminalWatch: true,
           // A call naming `EXPECTED_REPOSITORY_PARAM` runs only in a checkout
           // this machine proves is that repository (a rename).
           expectedRepositoryCheck: true,
@@ -5685,7 +5709,76 @@ export function createMultiProjectRpcRequestHandler(
       // A child this chat starts there gets a token that machine must hand
       // back with every report; only that report is accepted here.
       const startsOwnChild = Boolean(callerChat && parentSlot?.read() === callerChat);
-      const wakeToken = startsOwnChild ? randomBytes(24).toString("base64url") : null;
+      const forwardedAction = forwardMethod === "ade/actions/call"
+        && forwardParams.name === "run_ade_action"
+        && isRecord(forwardParams.arguments)
+        ? forwardParams.arguments
+        : null;
+      const forwardedTerminalAction = forwardedAction?.domain === "terminal" && typeof forwardedAction.action === "string"
+        ? forwardedAction.action
+        : null;
+      const forwardedTerminalArgs = forwardedTerminalAction && isRecord(forwardedAction?.args)
+        ? forwardedAction.args
+        : {};
+      const isRemoteTerminalWatch = forwardedTerminalAction === "watch";
+      const isRemoteTerminalNoWake = forwardedTerminalAction === "watch"
+        || forwardedTerminalAction === "unwatch"
+        || forwardedTerminalAction === "listWatches";
+      let remoteWatchGrantId: string | null = null;
+      let remoteWatchWakeToken: string | null = null;
+      let remoteWatchMeta: {
+        terminalId: string;
+        match: string | null;
+        armedBy: "agent" | "user";
+        lifetimeMs: number;
+      } | null = null;
+      if (isRemoteTerminalWatch) {
+        if (!callerChat) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.invalidParams,
+            "Remote terminal watches require running from a chat session (ADE_CHAT_SESSION_ID).",
+          );
+        }
+        if (typeof forwardedTerminalArgs.command === "string" && forwardedTerminalArgs.command.trim()) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.invalidParams,
+            "Remote terminal watches do not accept --command. Start the shell there first with `daex shell start --machine <name> -- <command>`, then watch its terminal id.",
+          );
+        }
+        const rawTerminalId = typeof forwardedTerminalArgs.terminalId === "string" ? forwardedTerminalArgs.terminalId.trim() : "";
+        const rawPtyId = typeof forwardedTerminalArgs.ptyId === "string" ? forwardedTerminalArgs.ptyId.trim() : "";
+        if (!rawTerminalId && !rawPtyId) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.invalidParams,
+            "Remote terminal watches require an explicit terminal id.",
+          );
+        }
+        const matcher = compileTerminalWatchMatch(forwardedTerminalArgs.match);
+        const lifetimeMs = parseTerminalWatchLifetimeMs(forwardedTerminalArgs.lifetime);
+        const localCount = located?.runtime.terminalWatchService
+          ?.listWatches({ chatSessionId: callerChat })
+          .filter((watch) => watch.status === "active" && !watch.machineKey).length ?? 0;
+        const remoteCount = options.crossScopeChats?.countActiveRemoteTerminalWatches?.(callerChat, {
+          terminalId: rawTerminalId || null,
+        }) ?? 0;
+        if (localCount + remoteCount >= 5) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.invalidParams,
+            `This chat already watches ${localCount + remoteCount} terminals, the most it can. Stop one first (\`daex terminal unwatch <watch id>\`).`,
+          );
+        }
+        remoteWatchGrantId = randomUUID();
+        remoteWatchWakeToken = randomBytes(24).toString("base64url");
+        remoteWatchMeta = {
+          terminalId: rawTerminalId || rawPtyId,
+          match: matcher?.label ?? null,
+          armedBy: forwardedTerminalArgs.armedBy === "user" ? "user" : "agent",
+          lifetimeMs,
+        };
+      }
+      const wakeToken = startsOwnChild
+        ? randomBytes(24).toString("base64url")
+        : remoteWatchWakeToken;
       // Propagate the parent's Workstream Group (or auto-plan one for a
       // cross-machine spawn) so parent and remote child share the exact same
       // group id instead of splitting into duplicate groups.
@@ -5745,6 +5838,28 @@ export function createMultiProjectRpcRequestHandler(
         remoteUseSettled = true;
         void remoteUse.then((settle) => settle?.(ok));
       };
+      let provisionalWatchRegistered = false;
+      const onBridgeSend = (target: { machineKey: string; name: string; platform?: string | null }): void => {
+        startRemoteUse(target);
+        if (isRemoteTerminalWatch && !provisionalWatchRegistered && callerChat && remoteWatchGrantId && remoteWatchWakeToken && remoteWatchMeta) {
+          provisionalWatchRegistered = true;
+          options.crossScopeChats?.createProvisionalRemoteTerminalWatch?.({
+            grantId: remoteWatchGrantId,
+            wakeToken: remoteWatchWakeToken,
+            callerChatSessionId: callerChat,
+            callerScope: located?.scope ?? null,
+            machineKey: target.machineKey,
+            machineName: target.name,
+            terminalId: remoteWatchMeta.terminalId,
+            match: remoteWatchMeta.match,
+            armedBy: remoteWatchMeta.armedBy,
+            lifetimeMs: remoteWatchMeta.lifetimeMs,
+          });
+        }
+      };
+      const effectiveWake = isRemoteTerminalNoWake
+        ? false
+        : (typeof params.wake === "boolean" ? params.wake : undefined);
       try {
         const answer = await bridge.call({
           machine,
@@ -5757,16 +5872,17 @@ export function createMultiProjectRpcRequestHandler(
             ...(callerChat && located ? { childReportMode: leadReportModeOf(located.runtime.sessionService.get(callerChat)) } : {}),
             turnId: callerChat ? located?.runtime.agentChatService?.remoteTurnIdOf(callerChat) ?? null : null,
             ...(wakeToken ? { wakeToken } : {}),
+            ...(remoteWatchGrantId ? { grantId: remoteWatchGrantId } : {}),
           },
           timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
           clone: params.clone === true,
           cloneDir: readCloneDir(params),
           // `--no-wake`: a sleeping cloud computer stays asleep. True: a lookup of a command that does
           // work there (`commandStartsComputer`) may start it too. Unset: only work starts one.
-          ...(typeof params.wake === "boolean" ? { wake: params.wake } : {}),
+          ...(effectiveWake !== undefined ? { wake: effectiveWake } : {}),
           // A start this call made: the caller hears how long it waits (`daex … --machine` prints it).
           onWakeProgress: (progress) => notifier?.("machines/wakeProgress", progress),
-          onSend: startRemoteUse,
+          onSend: onBridgeSend,
           ...(authorizeDeviceWork ? { authorize: authorizeDeviceWork } : {}),
         });
         // Bookkeeping for the chat's views: the call already ran there, so a
@@ -5967,9 +6083,65 @@ export function createMultiProjectRpcRequestHandler(
             }
           }
         }
+        if (isRemoteTerminalWatch && remoteWatchGrantId) {
+          const watchResult = remoteActionResult(answer.result);
+          const watchSummary = isRecord(watchResult?.watch) ? watchResult.watch : null;
+          if (isRecord(watchResult?.exited)) {
+            options.crossScopeChats?.retireRemoteTerminalWatch?.(remoteWatchGrantId, "terminal_exited");
+            if (watchSummary) {
+              watchSummary.machine = answer.machine.name;
+              watchSummary.machineKey = answer.machine.machineKey;
+            }
+          } else if (watchSummary && typeof watchSummary.watchId === "string" && watchSummary.watchId.trim()) {
+            const parsedStarted = typeof watchSummary.startedAt === "string" ? Date.parse(watchSummary.startedAt) : NaN;
+            const parsedExpires = typeof watchSummary.expiresAt === "string" ? Date.parse(watchSummary.expiresAt) : NaN;
+            options.crossScopeChats?.finalizeRemoteTerminalWatch?.({
+              grantId: remoteWatchGrantId,
+              watchId: watchSummary.watchId.trim(),
+              machineName: answer.machine.name,
+              projectId: answer.project?.projectId ?? null,
+              terminalId: typeof watchSummary.terminalId === "string" && watchSummary.terminalId.trim()
+                ? watchSummary.terminalId.trim()
+                : (remoteWatchMeta?.terminalId ?? ""),
+              terminalTitle: typeof watchSummary.terminalTitle === "string" ? watchSummary.terminalTitle : "Terminal",
+              match: typeof watchSummary.match === "string" ? watchSummary.match : null,
+              ...(Number.isFinite(parsedStarted) ? { startedAtMs: parsedStarted } : {}),
+              expiresAtMs: Number.isFinite(parsedExpires) ? parsedExpires : Date.now() + (remoteWatchMeta?.lifetimeMs ?? 7_200_000),
+            });
+            watchSummary.machine = answer.machine.name;
+            watchSummary.machineKey = answer.machine.machineKey;
+          } else {
+            options.crossScopeChats?.retireRemoteTerminalWatch?.(remoteWatchGrantId, "delivery_failed");
+          }
+        }
+        if (forwardedTerminalAction === "unwatch" && callerChat) {
+          const unwatchResult = remoteActionResult(answer.result);
+          const stoppedRows = Array.isArray(unwatchResult?.stopped) ? unwatchResult.stopped : [];
+          const stoppedWatchIds = stoppedRows
+            .map((row) => (isRecord(row) && typeof row.watchId === "string" ? row.watchId.trim() : ""))
+            .filter(Boolean);
+          options.crossScopeChats?.retireMatchingRemoteTerminalWatches?.({
+            machineKey: answer.machine.machineKey,
+            callerChatSessionId: callerChat,
+            ...(stoppedWatchIds.length ? { watchIds: stoppedWatchIds } : {
+              watchId: typeof forwardedTerminalArgs.watchId === "string" ? forwardedTerminalArgs.watchId : null,
+              grantId: typeof forwardedTerminalArgs.grantId === "string" ? forwardedTerminalArgs.grantId : null,
+              terminalId: typeof forwardedTerminalArgs.terminalId === "string" ? forwardedTerminalArgs.terminalId : null,
+            }),
+          });
+        }
         return answer;
       } catch (caught) {
         settleRemoteUse(false);
+        if (provisionalWatchRegistered && remoteWatchGrantId) {
+          const caughtCode = isRecord(caught) && typeof caught.code === "string" ? caught.code : null;
+          const lostAnswer = caughtCode === "machine_call_timeout" || caughtCode === "machine_connection_dropped";
+          options.crossScopeChats?.retireRemoteTerminalWatch?.(
+            remoteWatchGrantId,
+            "delivery_failed",
+            { notifyTarget: lostAnswer },
+          );
+        }
         let error: unknown = caught;
         // The computer the person picked is gone or off: they are asked for another one.
         const lost = isRecord(caught) && (caught.code === "machine_not_found" || caught.code === "machine_offline");
@@ -6903,6 +7075,59 @@ export function createMultiProjectRpcRequestHandler(
       };
     }
 
+    if (actionDomain === "terminal" && actionEnvelope) {
+      // Never allow untrusted client arguments to supply `remoteWatcher`.
+      const cleanTerminalArgs = stripVerifiedRemoteTerminalWatcher(actionArgs);
+      if (foreignCaller && actionName === "watch") {
+        const callerChatId = claimField(params, "chatSessionId");
+        const callerWakeToken = claimField(params, "wakeToken");
+        const callerGrantId = claimField(params, "grantId");
+        const callerMachineKey = claimField(params, "machineKey");
+        if (!callerChatId || !callerWakeToken || !callerGrantId || !callerMachineKey) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.invalidParams,
+            `Update ${BRAND.NAME} on the calling computer before watching a remote terminal.`,
+          );
+        }
+        if (typeof cleanTerminalArgs.command === "string" && cleanTerminalArgs.command.trim()) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.invalidParams,
+            "Remote terminal watches do not accept --command. Start the shell there first with `daex shell start --machine <name> -- <command>`, then watch its terminal id.",
+          );
+        }
+        const hasTarget = (typeof cleanTerminalArgs.terminalId === "string" && cleanTerminalArgs.terminalId.trim().length > 0)
+          || (typeof cleanTerminalArgs.ptyId === "string" && cleanTerminalArgs.ptyId.trim().length > 0);
+        if (!hasTarget) {
+          throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote terminal watches require an explicit terminal id.");
+        }
+        const verifiedArgs = attachVerifiedRemoteTerminalWatcher(
+          { ...cleanTerminalArgs, chatSessionId: foreignCaller },
+          {
+            foreignId: foreignCaller,
+            callerChatSessionId: callerChatId,
+            machineKey: callerMachineKey,
+            machineName: claimField(params, "machineName") ?? callerMachineKey,
+            wakeToken: callerWakeToken,
+            grantId: callerGrantId,
+          },
+        );
+        forwardedParams = {
+          ...forwardedParams,
+          arguments: { ...actionEnvelope, args: verifiedArgs },
+        };
+      } else if (foreignCaller && (actionName === "unwatch" || actionName === "listWatches")) {
+        forwardedParams = {
+          ...forwardedParams,
+          arguments: { ...actionEnvelope, args: { ...cleanTerminalArgs, chatSessionId: foreignCaller } },
+        };
+      } else if ("remoteWatcher" in actionArgs) {
+        forwardedParams = {
+          ...forwardedParams,
+          arguments: { ...actionEnvelope, args: cleanTerminalArgs },
+        };
+      }
+    }
+
     // The target project caps a chat this call starts or reconfigures at the
     // calling chat's own level, parent or not (`--no-parent`, `chat update`).
     // A caller in another project is unknown there and would read as `ask`,
@@ -6979,10 +7204,41 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     const entry = await handlerFor(projectId);
-    const result = await entry.handler({
+    let result = await entry.handler({
       ...request,
       params: forwardedParams,
     });
+    // When a remote caller sends best-effort `terminal.unwatch` with `grantId`
+    // (e.g. after a timed-out arm before `projectId` was known), also check any
+    // other already-booted project runtimes on this machine so no zombie watch survives.
+    if (
+      foreignCaller
+      && actionDomain === "terminal"
+      && actionName === "unwatch"
+      && typeof actionArgs.grantId === "string"
+      && actionArgs.grantId.trim()
+    ) {
+      const firstResult = remoteActionResult(result);
+      const firstStopped = Array.isArray(firstResult?.stopped) ? firstResult.stopped : [];
+      if (firstStopped.length === 0) {
+        for (const record of projectRegistry.list({ skipOrigins: true })) {
+          if (record.projectId === projectId) continue;
+          const booted = scopeRegistry.getIfBooted(record.projectId);
+          if (!booted) continue;
+          try {
+            const otherEntry = await handlerFor(record.projectId);
+            const otherResult = await otherEntry.handler({ ...request, params: forwardedParams });
+            const otherUnwrapped = remoteActionResult(otherResult);
+            if (Array.isArray(otherUnwrapped?.stopped) && otherUnwrapped.stopped.length > 0) {
+              result = otherResult;
+              break;
+            }
+          } catch {
+            // Best-effort sweep across other already-open projects.
+          }
+        }
+      }
+    }
     if (childWakeTokenFromCaller) {
       const childSessionId = createdChatSessionId(result);
       if (childSessionId) rememberChildWakeToken(childSessionId, childWakeTokenFromCaller);
