@@ -2184,9 +2184,23 @@ async function handleSleepLike(env: CloudEnv, computer: ComputerRow, provider: C
 const drainAfterWake = (provider: CloudProvider, instanceId: string, sleptAt: number) =>
   provider.exec(instanceId, `${CLOUD_COMPUTER_COMMANDS.drainMessages} --slept-at=${sleptAt}`, DRAIN_EXEC_TIMEOUT_MS);
 
-/** How often, and how many times, an idle sleep's rewake reads whether the provider has the computer asleep yet. */
+/** How often, and how many times, a wake right after a sleep reads whether the provider has the computer asleep yet. */
 const REWAKE_STATE_WAIT_MS = 2_000;
 const REWAKE_STATE_TRIES = 8;
+/** A row that rests for less than this can name a computer still on its way down (its time is the start of the sleep's request). */
+const JUST_RESTED_MS = 2 * 60_000;
+
+/**
+ * The provider's status of a computer that just went to rest, once it is down: a start before that answers for one
+ * still on its way there, which then sleeps with the work it was started for. `running`: it did not go down.
+ */
+async function settledStatus(provider: CloudProvider, instanceId: string): Promise<string | null> {
+  for (let tries = 1; ; tries += 1) {
+    const seen = await provider.getInstance(instanceId).then((instance) => instance.status, () => null);
+    if (seen !== "running" || tries >= REWAKE_STATE_TRIES) return seen;
+    await new Promise((resolve) => setTimeout(resolve, REWAKE_STATE_WAIT_MS));
+  }
+}
 
 /**
  * After the computer's own idle sleep, or the person's Sleep: a message queued
@@ -2218,20 +2232,16 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   }
   const mac = isMacRow(current);
   if (!mac) {
-    for (let tries = 1; ; tries += 1) {
-      const seen = await provider.getInstance(current.instance_id).then((instance) => instance.status, () => null);
-      // Someone else wakes it already: one start is enough. That wake may not say that the computer slept.
-      if (seen === "starting" || seen === "waking") {
-        await drainAfterWake(provider, current.instance_id, Date.now()).catch(() => undefined);
-        return;
-      }
-      if (seen !== "running") break;
-      if (tries >= REWAKE_STATE_TRIES) {
-        // It never went down: it did not sleep, and its brain drains the queue when its freeze lifts.
-        logCloud("cloud.idle_sleep_rewake_still_running", { instanceId: current.instance_id });
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, REWAKE_STATE_WAIT_MS));
+    const seen = await settledStatus(provider, current.instance_id);
+    // Someone else wakes it already: one start is enough. That wake may not say that the computer slept.
+    if (seen === "starting" || seen === "waking") {
+      await drainAfterWake(provider, current.instance_id, Date.now()).catch(() => undefined);
+      return;
+    }
+    if (seen === "running") {
+      // It never went down: it did not sleep, and its brain drains the queue when its freeze lifts.
+      logCloud("cloud.idle_sleep_rewake_still_running", { instanceId: current.instance_id });
+      return;
     }
   }
   const sleptAt = Date.now();
@@ -3591,8 +3601,13 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         return;
       }
       const wasAwake = isMeteredStatus(computer.status) && computer.idle_claimed_at == null;
-      // Asleep, or on its way up from that. One that still runs with a cleanup's claim on it did not sleep.
-      const sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : Date.now();
+      // Asleep, or on its way up from that. One that still runs with a cleanup's claim on it did not sleep. The time is
+      // not later than the row's read: another wake and a new Sleep may have come since.
+      let sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : now;
+      if (sleptAt != null && isRestingStatus(computer.status) && now - computer.status_changed_at < JUST_RESTED_MS) {
+        const seen = await settledStatus(provider, computer.instance_id);
+        if (seen) sleptAt = seen === "running" ? null : Date.now();
+      }
       let updated = false;
       if (!wasAwake) {
         ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message"));

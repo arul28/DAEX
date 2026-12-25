@@ -582,10 +582,13 @@ export function createBotTexting(deps: BotTextingDeps) {
    * chat doesn't take is tried again, as often as one that never waited. A chat that doesn't open is no try of a text.
    */
   const sendHeld = async (botId: BotId): Promise<void> => {
+    // Another scout is texted now: its texts and their timer are not this one's.
+    if (state.botId !== botId) return;
     stopHeldTimer();
     let host: BotTextingHost;
     try {
       host = await deps.host(botId);
+      if (state.botId !== botId) return;
       hostTries = 0;
     } catch (error) {
       logger.warn("bots.text_not_taken", { botId, held: true, tried: 0, error: errorText(error) });
@@ -595,6 +598,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       if (wait !== undefined) return releaseHeldSoon(wait);
       hostTries = 0;
       state.held = [];
+      save();
       for (const { id } of others) markSeen(id);
       await giveUpOn(botId, first.id);
       return;
