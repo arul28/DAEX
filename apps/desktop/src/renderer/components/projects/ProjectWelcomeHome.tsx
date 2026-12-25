@@ -381,7 +381,9 @@ export function LimitsMachinesCard({ machineRows, webMode, usage }: { machineRow
   const theme = useAppStore((s) => s.theme);
   const machines = machineRows.length > 0
     ? machineRows
-    : [{ key: "this-machine", name: "This machine", dot: "online" as const, detail: `Running ${BRAND.NAME}` }];
+    : webMode
+      ? []
+      : [{ key: "this-machine", name: "This machine", dot: "online" as const, detail: `Running ${BRAND.NAME}` }];
   const rings = usage.groups.map((group) => {
     const tightest = group.lines.reduce((best, line) => (line.percentLeft < best.percentLeft ? line : best), group.lines[0]!);
     return { provider: group.provider, line: tightest, accounts: group.lines.length };

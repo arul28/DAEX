@@ -53,6 +53,8 @@ import {
   HOME_CHECKOUT_MODES,
   HOME_LANDING_GATE_MODES,
   HOME_PROMPT_DESTINATIONS,
+  WEB_NO_MACHINE_HOME_CTAS,
+  WEB_NO_MACHINE_HOME_SURFACES,
   normalizeReplaySessionId,
   PUBLISH_CREDENTIAL_SOURCES,
   PUBLISH_FAILURE_KINDS,
@@ -809,6 +811,8 @@ const WEB_DIRECT_ACTIONS = new Set([
   "prompt_sent",
   "instant_project_created",
   "cloud_chat_auto_opened",
+  "web_no_machine_home_seen",
+  "web_no_machine_cta_clicked",
   "onboarding_tour_started",
   "onboarding_tour_completed",
   "onboarding_tour_skipped",
@@ -822,6 +826,9 @@ const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
     "opened", "started", "completed", "cancelled", "failed", "blocked",
     "timed_out",
     "dest_local", "dest_remote", "dest_cloud", "dest_personal",
+    // Web "no machine" Home surface impressions and CTA clicks (shared with productAnalyticsPolicy).
+    ...WEB_NO_MACHINE_HOME_SURFACES,
+    ...WEB_NO_MACHINE_HOME_CTAS,
   ]),
   project_count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
   count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
@@ -890,6 +897,15 @@ const KNOWN_SIGNUP_SOURCES = new Set([
 ]);
 
 /**
+ * In-memory fallback for attribution params stripped from `window.location`
+ * during load, so hardened in-app WebViews that block `localStorage` still
+ * preserve attribution when handing off to a real browser (`webBrowserHandoffHref`).
+ */
+let memorySignupSource: string | null = null;
+let memorySignupEntry: { entry: string; at: number } | null = null;
+let memorySignupAttribution: Record<string, string> | null = null;
+
+/**
  * Keeps the marketing site's first-touch slug (`?daex_src=`, the first one this
  * browser saw wins) and the site button that opened this page (`?daex_entry=`,
  * the latest wins, for a week) for the sign-up, and takes both off the address
@@ -933,6 +949,15 @@ export function rememberSignupSourceFromUrl(): void {
     // The slugs stay in the address bar; nothing else depends on them.
   }
   if (!allowed()) return;
+  if (source && KNOWN_SIGNUP_SOURCES.has(source) && !memorySignupSource) {
+    memorySignupSource = source;
+  }
+  if (entry && SIGNUP_ENTRY.test(entry)) {
+    memorySignupEntry = { entry, at: Date.now() };
+  }
+  if (Object.keys(attribution).length > 0 && !memorySignupAttribution) {
+    memorySignupAttribution = attribution;
+  }
   try {
     const store = storage();
     if (store && source && KNOWN_SIGNUP_SOURCES.has(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
@@ -988,7 +1013,9 @@ function signupAttributionFromParams(params: URLSearchParams, source: string | n
 export function webSignupAttribution(): Record<string, string> | null {
   if (!allowed()) return null;
   try {
-    const parsed = JSON.parse(storage()?.getItem(SIGNUP_ATTRIBUTION_KEY) ?? "null") as Record<string, unknown> | null;
+    const store = storage();
+    if (!store) return memorySignupAttribution ? { ...memorySignupAttribution } : null;
+    const parsed = JSON.parse(store.getItem(SIGNUP_ATTRIBUTION_KEY) ?? "null") as Record<string, unknown> | null;
     if (!parsed || typeof parsed !== "object") return null;
     const out: Record<string, string> = {};
     for (const key of ["campaign", ...UTM_PARAMS]) {
@@ -997,7 +1024,7 @@ export function webSignupAttribution(): Record<string, string> | null {
     }
     return Object.keys(out).length > 0 ? out : null;
   } catch {
-    return null;
+    return memorySignupAttribution ? { ...memorySignupAttribution } : null;
   }
 }
 
@@ -1009,13 +1036,20 @@ export function webAnalyticsAllowed(): boolean {
 /** The site button that opened the web app in the last week, for the sign-up's metadata. */
 export function webSignupEntry(): string | null {
   if (!allowed()) return null;
+  const fallback = (): string | null => {
+    if (!memorySignupEntry) return null;
+    if (Date.now() - memorySignupEntry.at > SIGNUP_ENTRY_TTL_MS || !SIGNUP_ENTRY.test(memorySignupEntry.entry)) return null;
+    return memorySignupEntry.entry;
+  };
   try {
-    const parsed = JSON.parse(storage()?.getItem(SIGNUP_ENTRY_KEY) ?? "null") as { entry?: unknown; at?: unknown } | null;
+    const store = storage();
+    if (!store) return fallback();
+    const parsed = JSON.parse(store.getItem(SIGNUP_ENTRY_KEY) ?? "null") as { entry?: unknown; at?: unknown } | null;
     if (!parsed || typeof parsed.entry !== "string" || typeof parsed.at !== "number") return null;
     if (Date.now() - parsed.at > SIGNUP_ENTRY_TTL_MS || !SIGNUP_ENTRY.test(parsed.entry)) return null;
     return parsed.entry;
   } catch {
-    return null;
+    return fallback();
   }
 }
 
@@ -1164,6 +1198,28 @@ export function webGravityAttribution(): string | null {
  */
 export function webBrowserHandoffHref(): string {
   const url = new URL(window.location.href);
+  const source = webSignupSource();
+  if (source && !url.searchParams.has(SIGNUP_SOURCE_PARAM)) {
+    url.searchParams.set(SIGNUP_SOURCE_PARAM, source);
+  }
+  const entry = webSignupEntry();
+  if (entry && !url.searchParams.has(SIGNUP_ENTRY_PARAM)) {
+    url.searchParams.set(SIGNUP_ENTRY_PARAM, entry);
+  }
+  const attribution = webSignupAttribution();
+  if (attribution) {
+    if (
+      attribution.campaign
+      && attribution.campaign !== attribution.utm_campaign
+      && !url.searchParams.has(SIGNUP_CAMPAIGN_PARAM)
+    ) {
+      url.searchParams.set(SIGNUP_CAMPAIGN_PARAM, attribution.campaign);
+    }
+    for (const key of UTM_PARAMS) {
+      const value = attribution[key];
+      if (value && !url.searchParams.has(key)) url.searchParams.set(key, value);
+    }
+  }
   const gravity = webGravityAttribution();
   if (gravity) url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, gravity);
   else if (!gravityAllowed()) url.searchParams.set(GRAVITY_MEASURE_PARAM, "0");
@@ -1221,10 +1277,12 @@ export function forgetWebGravityAttribution(): void {
 export function webSignupSource(): string | null {
   if (!allowed()) return null;
   try {
-    const value = storage()?.getItem(SIGNUP_SOURCE_KEY) ?? null;
+    const store = storage();
+    if (!store) return memorySignupSource && SIGNUP_SOURCE.test(memorySignupSource) ? memorySignupSource : null;
+    const value = store.getItem(SIGNUP_SOURCE_KEY) ?? null;
     return value && SIGNUP_SOURCE.test(value) ? value : null;
   } catch {
-    return null;
+    return memorySignupSource && SIGNUP_SOURCE.test(memorySignupSource) ? memorySignupSource : null;
   }
 }
 

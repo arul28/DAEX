@@ -84,7 +84,7 @@ import type { ProjectRegistry } from "../projects/projectRegistry";
 import type { AccountAuthService, AccountAuthStatus } from "./accountAuthService";
 import type { HeadlessApprovalResult } from "./cloudHeadlessApproval";
 import { deliverQueuedMessagesWithRetry, isFinalRefusal } from "./cloudLaunchMessages";
-import { SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady } from "./cloudLaunchSignInWait";
+import { SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady, type SignInWait } from "./cloudLaunchSignInWait";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
 import type { HoldCloudWork } from "../power/cloudKeepAwake";
@@ -887,40 +887,73 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       // A chat whose provider isn't signed in here waits for the person's sign-in first.
       const startStages = [computerStage, joinStage, cloneStage];
       if (request.chat && deps.providerReady) {
-        const provider = request.chat.provider;
-        // The wait can outlast `hold`'s limit: its own hold keeps the computer awake through it.
-        // The server sets the length in the request it wrote (a cloud Mac waits 10 minutes, others 30).
+        // The wait can outlast `hold`'s limit: one shared hold and one shared
+        // deadline cover any mid-wait switches so switching providers cannot
+        // stretch the VM keep-alive past the launch's wait window.
         const waitMs = cloudSignInWaitMsFor(request);
-        const signIn = async () => {
+        const deadlineMs = Date.now() + waitMs;
+        const MAX_SIGN_IN_MODEL_SWITCHES = 6;
+        const runSignInLoop = async (): Promise<
+          | { kind: "ready"; completed: boolean }
+          | { kind: "cancelled" }
+          | { kind: "failed"; error: string }
+        > => {
           deps.onSignInWait?.(true);
+          let switchedAny = false;
+          let waitedAny = false;
           try {
-            return await waitForProviderSignIn(deps, provider, report, startStages, sleep, request.chat?.modelId ?? null, waitMs);
+            for (let attempt = 0; attempt <= MAX_SIGN_IN_MODEL_SWITCHES; attempt += 1) {
+              const remainingWaitMs = Math.max(0, deadlineMs - Date.now());
+              const provider: string = request.chat!.provider;
+              const modelId: string | null = request.chat!.modelId ?? null;
+              const waited: SignInWait = await waitForProviderSignIn(
+                deps,
+                provider,
+                report,
+                startStages,
+                sleep,
+                modelId,
+                remainingWaitMs,
+              );
+              if (waited.kind === "cancelled") return { kind: "cancelled" };
+              if (waited.kind === "failed") return { kind: "failed", error: waited.error };
+              if (waited.kind === "switched") {
+                switchedAny = true;
+                request.chat = { ...request.chat!, provider: waited.provider, modelId: waited.model, effort: null, fast: false };
+                if (attempt < MAX_SIGN_IN_MODEL_SWITCHES) continue;
+                return { kind: "failed", error: "Too many model switches during sign-in. Start a new chat with the model you want." };
+              }
+              if (waited.waited) waitedAny = true;
+              // If the launch switched to a free or already-signed-in provider,
+              // report `joined` now that readiness is verified.
+              if (switchedAny && !waited.waited) {
+                await report({ state: "joined", stages: [...startStages, doneStage(SIGN_IN_STAGE, request.chat!.provider)] });
+              }
+              return { kind: "ready", completed: switchedAny || waitedAny };
+            }
+            return { kind: "failed", error: "Too many model switches during sign-in. Start a new chat with the model you want." };
           } finally {
             deps.onSignInWait?.(false);
           }
         };
-        const waited = await (deps.holdFor?.("provider_sign_in", waitMs + 10 * 60_000, signIn) ?? signIn());
-        if (waited.kind === "cancelled") {
+        const outcome = await (deps.holdFor?.("provider_sign_in", waitMs + 10 * 60_000, runSignInLoop) ?? runSignInLoop());
+        if (outcome.kind === "cancelled") {
           writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
           return;
         }
-        if (waited.kind === "failed") {
+        if (outcome.kind === "failed") {
           // No `agent` row: nothing of the agent ran, so a cancel still deletes the computer.
           const update: CloudLaunchStagesUpdate = {
             state: "failed",
-            stages: [...startStages, { id: SIGN_IN_STAGE, status: "failed", error: waited.error }],
-            error: waited.error,
+            stages: [...startStages, { id: SIGN_IN_STAGE, status: "failed", error: outcome.error }],
+            error: outcome.error,
           };
           const landed = await reportFinal(report, update, sleep);
           if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "sign_in_failed" });
           writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId, ...(landed ? {} : { unsent: update }) });
           return;
         }
-        if (waited.kind === "switched") {
-          // The person moved the chat to a DAEX Free Model from the step: the same first message starts on it, here.
-          request.chat = { ...request.chat, provider: waited.provider, modelId: waited.model, effort: null, fast: false };
-          startStages.push(doneStage(SIGN_IN_STAGE, waited.provider));
-        } else if (waited.waited) startStages.push(doneStage(SIGN_IN_STAGE, request.chat.provider));
+        if (outcome.completed) startStages.push(doneStage(SIGN_IN_STAGE, request.chat.provider));
       }
       // Fork-continue: the launch makes the lane only; the chat is the restored one, not a new one.
       // `follow` restores it once the lane is ready, so the setup's stages are reported meanwhile.

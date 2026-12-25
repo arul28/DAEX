@@ -1,0 +1,164 @@
+import { useMemo, useState } from "react";
+import { ArrowsLeftRight } from "@phosphor-icons/react";
+import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
+import { isFreeModelId } from "../../../../shared/freeModels";
+import { getModelById } from "../../../../shared/modelRegistry";
+import { extractError } from "../../../lib/format";
+import { resolveChatRuntimeProvider } from "../../../lib/nativeLaunchControls";
+import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../../state/cloudModelCatalog";
+import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
+import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
+import { cn } from "../../ui/cn";
+import { Banner } from "../../ui/notice";
+
+/**
+ * Allows switching a waiting DAEX Cloud sign-in launch to ANY available
+ * model/provider on the same already-booted cloud computer without losing the
+ * prompt or waiting 30 minutes for sign-in timeout.
+ */
+export function CloudSignInModelSwitcher({
+  launchId,
+  currentModelId,
+  freeModelLabel = null,
+  emphasize = false,
+  disabled,
+  onSwitched,
+}: {
+  launchId: string;
+  currentModelId?: string | null;
+  /** Label of the server's default free model, used only when falling back to legacy `/free-model`. */
+  freeModelLabel?: string | null;
+  emphasize?: boolean;
+  disabled?: boolean;
+  onSwitched?: (modelLabel: string) => void;
+}) {
+  const { catalog } = useCloudModelCatalog(true);
+  const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog), [catalog]);
+  const [busy, setBusy] = useState(false);
+  const [switchedLabel, setSwitchedLabel] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const labelForModel = (modelId: string): string => {
+    for (const provider of catalog?.providers ?? []) {
+      const match = provider.models.find((entry) => entry.id === modelId);
+      if (match?.displayName) return match.displayName;
+    }
+    return getModelById(modelId)?.displayName ?? modelId;
+  };
+
+  const providerForModel = (modelId: string): string => {
+    for (const provider of catalog?.providers ?? []) {
+      if (provider.models.some((entry) => entry.id === modelId)) {
+        return provider.provider;
+      }
+    }
+    return resolveChatRuntimeProvider(modelId);
+  };
+
+  const handleSelectModel = async (nextModelId: string) => {
+    const trimmed = nextModelId.trim();
+    if (!trimmed || trimmed === currentModelId || busy || switchedLabel) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const switchCall = window.ade?.cloud?.launchSwitchModel;
+      const freeCall = window.ade?.cloud?.launchFreeModel;
+      const provider = providerForModel(trimmed);
+      let answer = switchCall
+        ? await switchCall({ launchId, provider, modelId: trimmed })
+        : null;
+
+      // Older server fallback: if the user picked a free model and `/model` is
+      // not deployed yet, fall back cleanly to `/free-model`.
+      if ((!answer || (!answer.ok && answer.code === "unsupported")) && isFreeModelId(trimmed) && freeCall) {
+        let freeAnswer = await freeCall({ launchId });
+        if (!freeAnswer.ok && freeAnswer.code === "free_models_consent") {
+          if (!(await askAdeFreeModelsConsentAnswer())) return;
+          freeAnswer = await freeCall({ launchId });
+        }
+        if (!freeAnswer.ok) {
+          setError(freeAnswer.message);
+          return;
+        }
+        const label = freeModelLabel?.trim() || labelForModel(trimmed);
+        setSwitchedLabel(label);
+        onSwitched?.(label);
+        return;
+      }
+
+      if (!answer) {
+        throw new Error("This app can't switch models mid-launch yet. Update it and try again.");
+      }
+
+      if (!answer.ok && answer.code === "free_models_consent" && isAdeFreeModelId(trimmed)) {
+        if (!(await askAdeFreeModelsConsentAnswer())) return;
+        answer = await switchCall!({ launchId, provider, modelId: trimmed });
+      }
+
+      if (!answer.ok) {
+        setError(answer.message);
+        return;
+      }
+
+      const label = labelForModel(trimmed);
+      setSwitchedLabel(label);
+      onSwitched?.(label);
+    } catch (cause) {
+      setError(extractError(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const catalogReady = catalog != null && availableModelIds.length > 0;
+  const triggerDisabled = Boolean(disabled) || busy || Boolean(switchedLabel) || !catalogReady;
+
+  return (
+    <div className="inline-flex flex-col items-start gap-1.5" data-testid="cloud-sign-in-model-switcher">
+      <ModelPicker
+        value={currentModelId ?? ""}
+        emptyLabel="Switch model"
+        modelsFromAccount={true}
+        availableModelIds={availableModelIds}
+        constrainToAvailableModelIds={true}
+        skipRuntimeCatalogFilter={true}
+        offersAdeFreeModels={true}
+        compact={true}
+        disabled={triggerDisabled}
+        onChange={(nextModelId) => { void handleSelectModel(nextModelId); }}
+        trigger={(
+          <button
+            type="button"
+            className={cn(
+              "kit-btn inline-flex items-center gap-1.5",
+              emphasize && !switchedLabel && "kit-btn-primary",
+            )}
+            data-size="sm"
+            data-testid="cloud-sign-in-switch-model-btn"
+            disabled={triggerDisabled}
+          >
+            <ArrowsLeftRight size={13} aria-hidden />
+            <span>
+              {switchedLabel
+                ? `Switched to ${switchedLabel}…`
+                : busy
+                  ? "Switching model…"
+                  : "Switch model"}
+            </span>
+          </button>
+        )}
+      />
+      {error ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: `cloud-sign-in-switch-model-error-${launchId}`,
+            tone: "error",
+            report: false,
+            title: error,
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}

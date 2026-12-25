@@ -1,6 +1,7 @@
 import type { AgentChatEvent } from "../../../shared/types";
 import { isRestartInterruptedNotice, isUsageLimitChatError } from "../../../shared/chatAutoResume";
 import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
+import { isFreeModelErrorDetail } from "./freeModelFailure";
 
 type ErrorEvent = Extract<AgentChatEvent, { type: "error" }>;
 type GroupedRow = ChatTranscriptGroupedEnvelope;
@@ -183,11 +184,10 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
         continue;
       }
       const signature = failureSignature(event);
-      // Keep OpenCode Zen free-tier cap/allowance failures visible as a
-      // `TurnFailureLine` so the 1-click "Switch free model" action renders.
-      const isOpenCodeZenFreeLimit = event.detail === "opencode_zen_free_rate_limited"
-        || event.detail === "opencode_zen_free_allowance";
-      const usageLimit = classifyProviderFailure(event)?.kind === "rate_limit" && !isOpenCodeZenFreeLimit;
+      // Keep OpenCode Zen free-tier cap/allowance/unavailable failures visible
+      // so the friendly inline recovery card renders instead of dropping the row.
+      const isOpenCodeZenFreeFailure = isFreeModelErrorDetail(event.detail);
+      const usageLimit = classifyProviderFailure(event)?.kind === "rate_limit" && !isOpenCodeZenFreeFailure;
       let count = 1;
       // The newest attempt's prompt stays, so the prompt and the turn-end
       // line left on screen belong to the same turn. `open` is still set only

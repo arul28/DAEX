@@ -33,7 +33,13 @@ import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSen
 import { isCloudTierId } from "../../../shared/cloudTiers";
 import { isCloudPhoneProviderChoice, type CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
 import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode, type CloudCarriedSignIns, type CloudLaneBackup, type CloudLaunchRecord, type CloudModelCatalog } from "../../../../../account-directory/src/cloud/contract";
-import { launchFreeModelVia, type CloudLaunchFreeModelResult, type CloudRemoteSignInStatus } from "../../../shared/accountCloudLaunches";
+import {
+  launchFreeModelVia,
+  launchSwitchModelVia,
+  type CloudLaunchFreeModelResult,
+  type CloudLaunchSwitchModelResult,
+  type CloudRemoteSignInStatus,
+} from "../../../shared/accountCloudLaunches";
 import { readCloudSignInEnd, type CloudSignInEndList, type CloudSignInSettingRead } from "./cloudSignInEndWarning";
 import { setCloudMacViewPictureInPicture } from "./cloudMacViewPage";
 import type { CloudSignInEnd } from "../../../shared/cloudSignIns";
@@ -307,6 +313,18 @@ export function registerCloudIpc(args: {
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
     return await launchFreeModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), launchId);
+  });
+  ipcMain.handle(IPC.cloudLaunchSwitchModel, async (event, arg?: { launchId?: unknown; provider?: unknown; modelId?: unknown }): Promise<CloudLaunchSwitchModelResult> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudLaunchSwitchModel)) throw new Error(`${BRAND.NAME} can't do that from here.`);
+    const launchId = typeof arg?.launchId === "string" ? arg.launchId.trim() : "";
+    const provider = typeof arg?.provider === "string" ? arg.provider.trim() : "";
+    const modelId = typeof arg?.modelId === "string" ? arg.modelId.trim() : "";
+    if (!launchId || launchId.length > 80 || !provider || provider.length > 40 || !modelId || modelId.length > 200) {
+      throw new Error(`${BRAND.NAME} doesn't know that model.`);
+    }
+    const baseUrl = directoryBaseUrl();
+    if (!baseUrl) throw new Error(`${BRAND.NAME}'s account service isn't set up on this computer.`);
+    return await launchSwitchModelVia(createCloudApiClient({ baseUrl, accessToken: getAccountToken }), { launchId, provider, modelId });
   });
   // A message for an existing ADE Cloud chat whose computer is asleep or gone:
   // the account server queues it, wakes the computer (or starts a launch that

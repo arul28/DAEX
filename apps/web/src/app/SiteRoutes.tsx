@@ -10,7 +10,7 @@ import {
   type LazyExoticComponent,
   type ReactNode,
 } from "react";
-import { Route, Routes, useLocation } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { HomePage } from "./pages/HomePage";
 import { PRODUCT_ROUTE_META, type ProductRoutePath } from "./pages/product/routeMeta";
@@ -277,6 +277,8 @@ export function SiteRoutes() {
     <AnimatePresence mode="wait">
       <Routes location={location} key={location.pathname}>
         <Route path="/" element={<HomePage />} />
+        {/* Older clients linked to `/download`; redirect cleanly to `/desktop`. */}
+        <Route path="/download" element={<Navigate to="/desktop" replace />} />
         <Route path="/_og" element={<SplitRoute routeKey="/_og" />} />
         <Route path="/open" element={<SplitRoute routeKey="/open" />} />
         <Route path="/pair" element={<SplitRoute routeKey="/pair" />} />

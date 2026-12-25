@@ -309,9 +309,9 @@ export async function waitForProviderSignIn(
     },
     switchedTo: () => {
       const chat = latest?.request?.chat;
-      // Only a move to a free model, and only away from what this wait started with.
-      if (!chat || chat.provider !== "opencode" || !isFreeModelId(chat.modelId)) return null;
-      if (provider === "opencode" && isFreeModelId(model)) return null;
+      // Any move to a different provider or model from the sign-in wait card.
+      if (!chat || !chat.provider || !chat.modelId) return null;
+      if (chat.provider === provider && (!model || chat.modelId === model)) return null;
       return { provider: chat.provider, model: chat.modelId };
     },
     logMeta: { launchId },
@@ -447,9 +447,16 @@ export async function waitForSignIn(
       }
       const switched = hooks.switchedTo?.() ?? null;
       if (switched) {
-        logger.info("cloud_boot_launch.sign_in_switched_to_free_model", { ...meta, provider });
+        logger.info("cloud_boot_launch.sign_in_switched_model", {
+          ...meta,
+          provider,
+          toProvider: switched.provider,
+          toModel: switched.model,
+        });
         await stopSignIn();
-        await hooks.ready?.(signIn);
+        // Do NOT call `hooks.ready` here: the new provider may still require
+        // sign-in (calling `ready` would prematurely bill the wait and exit
+        // `waiting_for_sign_in`). `cloudBootLaunch` re-verifies readiness next.
         return { kind: "switched", ...switched };
       }
     }

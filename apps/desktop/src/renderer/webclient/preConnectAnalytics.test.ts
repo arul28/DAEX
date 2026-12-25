@@ -280,6 +280,24 @@ describe("preConnectAnalytics sign-up attribution", () => {
     expect(window.history.replaceState).toHaveBeenCalledWith(null, "", "/?keep=1");
   });
 
+  it("preserves daex_src, daex_entry, daex_campaign, and utm_* params across webBrowserHandoffHref after replaceState strips them", async () => {
+    installFakeBrowser(VALID_UA);
+    (window.location as { href: string }).href =
+      "https://app.ade-app.dev/?daex_src=x&daex_entry=hero&daex_campaign=surge-13&utm_source=twitter&utm_medium=social&utm_campaign=launch";
+    const mod = await import("./preConnectAnalytics");
+    mod.rememberSignupSourceFromUrl();
+    // Simulate replaceState having stripped the query string from location.href.
+    (window.location as { href: string }).href = "https://app.ade-app.dev/";
+
+    const handoff = new URL(mod.webBrowserHandoffHref()).searchParams;
+    expect(handoff.get("daex_src")).toBe("x");
+    expect(handoff.get("daex_entry")).toBe("hero");
+    expect(handoff.get("daex_campaign")).toBe("surge-13");
+    expect(handoff.get("utm_source")).toBe("twitter");
+    expect(handoff.get("utm_medium")).toBe("social");
+    expect(handoff.get("utm_campaign")).toBe("launch");
+  });
+
   // Privacy policy, Ads section: a Gravity click is kept only in the US or Canada, and daex.dev's "no" drops it.
   it("keeps a Gravity ad click only once /_r says the US or Canada, drops it elsewhere, and drops a kept one when daex.dev passes a no", async () => {
     const click = "grclid=3f2b8c1e-5d4a-4b7e-9c1f-2a6d8e0b7c45&grcpid=camp-1&grsig=c2lnbmF0dXJl";

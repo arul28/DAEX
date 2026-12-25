@@ -14,7 +14,6 @@ import { CloudApiError } from "./cloudApiClient";
 import { repositoryLabel } from "./codeHost";
 import { cloudLaunchAppArgs, cloudLaunchLaneFields } from "./cloudLaneLaunch";
 import type { CloudTier } from "./cloudTiers";
-import { isFreeModelId } from "./freeModels";
 import { trustedGithubPageUrl } from "./github/githubDirectStateCopy";
 import { launchPermissionWord } from "./permissionLadder";
 import type {
@@ -330,10 +329,10 @@ export function showCloudLaunchRecord(
   // Someone used the computer meanwhile (a terminal, another chat): the card's Cancel says that work goes too.
   fact("computerInUse", server.computerInUse === true ? true : null);
   fact("snapshot", server.snapshot ?? null);
-  // The person moved the chat to a free model in its sign-in step: the launch shows the model that answers.
+  // The person switched the chat's model/provider in its sign-in step: the launch shows the model that answers.
   // Only the shown model: a Retry still sends the first choice, and the server keeps the move.
   const movedTo = server.request?.chat?.modelId;
-  if (movedTo && isFreeModelId(movedTo) && snapshot.modelId !== movedTo) {
+  if (movedTo && snapshot.modelId !== movedTo) {
     snapshot.modelId = movedTo;
     shown.changed = true;
     shown.settled = true;

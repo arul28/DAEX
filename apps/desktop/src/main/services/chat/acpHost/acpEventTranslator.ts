@@ -21,6 +21,7 @@ import { stripDevinCloudBranchPin } from "../../../../shared/devinCloud";
 import type { AgentChatEvent, AgentChatPlanStep, ChatSourceRef } from "../../../../shared/types";
 import { boundChatSourceRefs } from "../../../../shared/chatSources";
 import { markdownEndsInsideCode } from "../../../../shared/markdownUnclosedCode";
+import { isAntigravityChildToolCallId } from "./antigravityChildToolFilter";
 import { acpResourceLinkSourceRef, acpToolSourceRefs } from "../chatSourceAdapters";
 import {
   assertNever,
@@ -654,6 +655,25 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
   };
 
   /**
+   * True when splicing `\n\n` between two chunks of the same explicit message id
+   * reflects a real block break rather than an interleaved child/async row
+   * landing mid-word or mid-sentence (e.g. `**ro` + `uted/delegated**`).
+   * Preserves paragraph breaks after terminal punctuation, CJK punctuation,
+   * and markdown closers (`` ` ``, `*`, `_`, `~`), while suppressing mid-word
+   * and mid-clause splices.
+   */
+  const isParagraphBreakBoundary = (previousText: string, nextText: string): boolean => {
+    if (!previousText || /\s$/u.test(previousText) || /^\s/u.test(nextText)) return false;
+    // Never splice straight into a lowercase word continuation or closing punctuation
+    // when the prior text stopped mid-word/mid-clause without sentence/block punctuation.
+    if (/[.!?…:。！？：][)"'”’\]}*~_`]*$/u.test(previousText)) return true;
+    if (/[`*~_)\]}」』】）]$/u.test(previousText)) {
+      return !/^[\p{Ll},;.)\]}'”’]/u.test(nextText);
+    }
+    return false;
+  };
+
+  /**
    * A block other than reply text ends the text block before it, unless that
    * text stops inside an open code span or fence: a break there (a paragraph,
    * or a new message after a tool row) would split `` `0 `` from `` 640` ``
@@ -689,7 +709,11 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
     // opens.
     const rowWasOpen = toolCalls.get(update.toolCallId)?.opened === true;
     const events = translateUpdate(update);
-    if (!rowWasOpen && toolCalls.get(update.toolCallId)?.opened === true) breakTextBlock();
+    // Child `<uuid>:<callId>` tool calls must never split the parent's active
+    // text block even if they reach the translator directly (replay/tests).
+    if (!rowWasOpen && toolCalls.get(update.toolCallId)?.opened === true && !isAntigravityChildToolCallId(update.toolCallId)) {
+      breakTextBlock();
+    }
     return events;
   };
 
@@ -733,7 +757,12 @@ export function createAcpEventTranslator(options: AcpEventTranslatorOptions = {}
         const previousText = textByMessageId.get(messageId) ?? "";
         if (previousText && !/\s$/u.test(previousText)) {
           if (acpResourceLinkSourceRef(update.content)) text = `\n${text}`;
-          else if (update.content.type === "resource" || textBlockBroken) text = `\n\n${text}`;
+          else if (
+            update.content.type === "resource"
+            || (textBlockBroken && isParagraphBreakBoundary(previousText, text))
+          ) {
+            text = `\n\n${text}`;
+          }
         }
         textBlockBroken = false;
         textByMessageId.set(messageId, `${previousText}${text}`);

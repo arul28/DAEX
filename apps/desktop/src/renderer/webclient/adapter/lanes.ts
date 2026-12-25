@@ -14,6 +14,7 @@ import type { NewLaneDefaults } from "../../../shared/laneStart";
 import type { AdapterInfra, AdeNamespace } from "./types";
 import { assertWebRuntimePinRoutable, isWebRuntimePinUnroutableError, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
+import { markExpected } from "../../../shared/expectedError";
 
 export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes"> {
   const { commands, events } = infra;
@@ -62,7 +63,10 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
   // not open there) is said as an error, not shown as "No lanes yet". A
   // dropped connection still answers the last list read.
   const lanesUnavailable = (): never => {
-    throw new Error("This machine didn't send this project's lanes. Reconnect, or open the project again.");
+    throw markExpected(
+      new Error("This machine didn't send this project's lanes. Reconnect, or open the project again."),
+      "network",
+    );
   };
 
   const lanes: Record<string, unknown> = {

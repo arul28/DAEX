@@ -191,4 +191,62 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
     expect(computer(harness, ORPHAN).deleted_at).toBe(clock);
   });
+
+  it("validates and switches provider/model in place on a waiting_for_sign_in launch via POST /cloud/launches/:id/model", async () => {
+    const SWITCH_LAUNCH = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
+    const requestJson = JSON.stringify({
+      kind: "chat",
+      chat: { provider: "claude", modelId: "claude-sonnet-5-6", prompt: "Ship the fix" },
+      projectOrigin: "github.com/acme/demo",
+      sizeId: "small",
+    });
+    const signInJson = JSON.stringify({
+      provider: "claude",
+      jobId: "job-1",
+      url: "https://claude.ai/login",
+      needsPastedCode: true,
+      expiresAt: clock + 30 * MINUTE,
+    });
+    harness.insert("cloud_launches", {
+      launch_id: SWITCH_LAUNCH,
+      user_id: OWNER,
+      state: "waiting_for_sign_in",
+      kind: "chat",
+      instance_id: INSTANCE,
+      request_json: requestJson,
+      sign_in_json: signInJson,
+      created_at: clock - MINUTE,
+      updated_at: clock - MINUTE,
+      expires_at: clock + DAY,
+    });
+    // Reject unknown providers, malformed model ids, and mismatched free-model providers.
+    expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "bogus", modelId: "gpt-5.4" })).status).toBe(400);
+    expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "codex", modelId: "bad model!" })).status).toBe(400);
+    expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "codex", modelId: "opencode/opencode/big-pickle" })).status).toBe(400);
+
+    // Valid switch updates request.chat in place and preserves original switchedFrom across subsequent switches.
+    const switched = await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, {
+      provider: "codex",
+      modelId: "gpt-5.4",
+    });
+    expect(switched.status).toBe(200);
+    const body = await switched.json() as { request: { chat: Row } };
+    expect(body.request.chat).toMatchObject({
+      provider: "codex",
+      modelId: "gpt-5.4",
+      prompt: "Ship the fix",
+      switchedFrom: { provider: "claude", modelId: "claude-sonnet-5-6" },
+    });
+    const secondSwitch = await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, {
+      provider: "opencode",
+      modelId: "opencode/opencode/big-pickle",
+    });
+    expect(secondSwitch.status).toBe(200);
+    const secondBody = await secondSwitch.json() as { request: { chat: Row } };
+    expect(secondBody.request.chat).toMatchObject({
+      provider: "opencode",
+      modelId: "opencode/opencode/big-pickle",
+      switchedFrom: { provider: "claude", modelId: "claude-sonnet-5-6" },
+    });
+  });
 });

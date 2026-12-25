@@ -11,6 +11,7 @@ import {
   webSourceRefsFromValue,
 } from "./chatSources";
 import {
+  collapseChatTranscriptEvents,
   collapseChatTranscriptEventsIncrementalWithContext,
   filterVisibleTranscriptRows,
   groupChatTranscriptRows,
@@ -489,5 +490,30 @@ describe("deriveChatSources", () => {
     expect(deriveStaleInterruptReceiptsIncremental(events, receiptIdentity).has("t1:rec-1")).toBe(true);
     expect(deriveSentSubagentAnswersIncremental(events, "unsent_subagent_answer", emptySet).has("answer-1")).toBe(true);
     expect(deriveSettledQueueRecoveryIdsIncremental(events, emptySet).has("rec-1")).toBe(true);
+  });
+
+  it("stitches same-messageId fragments across leaked Antigravity child rows without merging across completed parent tool splits", () => {
+    const childToolId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:call_42";
+    const swarmRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-swarm", text: "/swarm audit" }, 1),
+      envelope({ type: "text", turnId: "t-swarm", messageId: "step-7", text: "Swarm **ro" }, 2),
+      envelope({ type: "command", turnId: "t-swarm", itemId: childToolId, command: "rg foo", cwd: "/repo", output: "", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-swarm", messageId: "step-7", text: "uted/delegated** cleanly." }, 4),
+      envelope({ type: "done", turnId: "t-swarm", status: "completed" }, 5),
+    ]);
+    const swarmTexts = swarmRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text);
+    expect(swarmTexts).toEqual(["Swarm **routed/delegated** cleanly."]);
+
+    // A normal parent tool call between two finished sentences still separates
+    // the pre-tool preamble from the post-tool reply.
+    const parentRows = collapseChatTranscriptEvents([
+      envelope({ type: "user_message", turnId: "t-parent", text: "search docs" }, 1),
+      envelope({ type: "text", turnId: "t-parent", messageId: "msg-1", text: "Let me search." }, 2),
+      envelope({ type: "web_search", turnId: "t-parent", itemId: "search-1", query: "daex", status: "completed" }, 3),
+      envelope({ type: "text", turnId: "t-parent", messageId: "msg-1", text: "Found the answer." }, 4),
+      envelope({ type: "done", turnId: "t-parent", status: "completed" }, 5),
+    ]);
+    const parentTexts = parentRows.filter((row) => row.event.type === "text").map((row) => (row.event as Extract<AgentChatEvent, { type: "text" }>).text);
+    expect(parentTexts).toEqual(["Let me search.", "Found the answer."]);
   });
 });
