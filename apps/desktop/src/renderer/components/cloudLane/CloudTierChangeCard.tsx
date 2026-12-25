@@ -5,7 +5,7 @@ import type { CloudLaneJobSnapshot, CloudLaneTierTiming } from "../../../shared/
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import { sameMachineKey } from "../../../shared/machineAddress";
-import { cloudTierChangeRateText, cloudTierHoldsDisk, cloudTierHoursOnText, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudTierChangeRateText, cloudTierHoldsDisk, cloudTierHoursOnText, cloudTiers, type CloudTier, type CloudTierId, type CloudTierShape } from "../../../shared/cloudTiers";
 import { cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf, cloudTierRateNowMilli, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import { ipcErrorMessage } from "../../lib/format";
@@ -225,9 +225,12 @@ export function CloudTierChangeCard({
 }) {
   const tiers = useMemo(() => {
     const all = cloudTiers(cloudCatalogOf(account));
-    const kind = sameKindOnly ? all.find((tier) => tier.id === facts.fromSizeId)?.type : undefined;
+    const fromType = computer?.type === "vm" ? "vm"
+      : computer?.type === "box" ? "default"
+      : all.find((tier) => tier.id === facts.fromSizeId)?.type;
+    const kind = sameKindOnly ? fromType : undefined;
     return kind ? all.filter((tier) => tier.type === kind) : all;
-  }, [account, facts.fromSizeId, sameKindOnly]);
+  }, [account, computer?.type, facts.fromSizeId, sameKindOnly]);
   const words = cloudUnitWords(account);
   const [picked, setPicked] = useState<CloudTierId | null>(facts.toSizeId);
   const diskMode = diskOnly;
@@ -274,17 +277,21 @@ export function CloudTierChangeCard({
   });
   const effectiveTiming = resolveCloudTierTiming(turnState, stopTurn);
   const from = tiers.find((tier) => tier.id === facts.fromSizeId) ?? null;
+  const fromShape: CloudTierShape | null = computer?.type != null && computer.memoryGb != null
+    ? { type: computer.type, cpu: computer.cpu ?? null, memoryGb: computer.memoryGb }
+    : from;
   // A disk-only grow stays at the size it has: the same size with a bigger disk is the server's disk grow.
   const to = tiers.find((tier) => tier.id === (diskMode ? facts.fromSizeId : picked)) ?? null;
-  const move = Boolean(from && to && from.type !== to.type);
+  const fromType = computer?.type ? (computer.type === "vm" ? "vm" : "default") : from?.type ?? null;
+  const move = Boolean(fromType && to && fromType !== to.type);
   const changed = to != null && to.id !== facts.fromSizeId;
   const available = cloudLaneChangesAvailable();
   const leftMilli = hoursLeftOf(account);
   const hours = hoursText(leftMilli, to, words, cloudPricingOf(account) ? cloudAdsViewOf(account) : null);
   const currentDiskGb = computer?.diskGb ?? null;
   // A disk never shrinks: a size whose cap is below it is refused, so it can't be started.
-  const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb);
-  const diskLine = to && changed ? tierChangeDiskLine({ to, move, currentGb: currentDiskGb }) : null;
+  const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb, fromShape);
+  const diskLine = to && changed ? tierChangeDiskLine({ to, move, currentGb: currentDiskGb, from: fromShape }) : null;
   const diskGrow = useMemo(
     () => (to && (diskMode || (changed && !move)) ? tierChangeDiskChoices({ account, to, currentGb: currentDiskGb }) : { choices: [], why: null }),
     [account, changed, currentDiskGb, diskMode, move, to],
@@ -296,7 +303,7 @@ export function CloudTierChangeCard({
   const idleNote = account && currentDiskGb != null && growDiskGb != null ? idleDaysAfterGrowSentence(account.plan, currentDiskGb, growDiskGb) : null;
   // Something to start: a new size, or (disk only) a bigger disk at this size.
   const startable = diskMode ? growDiskGb != null : changed;
-  const android = to && changed && from?.type !== to.type
+  const android = to && changed && fromType !== to.type
     ? tierChangeAndroidNote({ account, to, computer: computer ?? { diskGb: null, usedGb: null } })
     : null;
 
@@ -370,6 +377,7 @@ export function CloudTierChangeCard({
             ariaLabel="New size"
             words={words}
             currentDiskGb={currentDiskGb}
+            currentShape={fromShape}
           />
         </div>
       ) : null}
