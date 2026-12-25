@@ -89,12 +89,14 @@ extension WorkChatSessionView {
       pendingReplyJumpTargetKey = nil
       pendingReplyJumpPagesLoaded = 0
       pendingReplyJumpLoading = false
+      pendingReplyJumpAwaitingHostSnapshot = false
       highlightAndScrollToReplyEntry(sourceEntryId: match.sourceEntryId, rowId: match.rowId)
       return
     }
     pendingReplyJumpTargetKey = targetKey
     pendingReplyJumpPagesLoaded = 0
     pendingReplyJumpLoading = false
+    pendingReplyJumpAwaitingHostSnapshot = false
     continuePendingReplyJump()
   }
 
@@ -105,27 +107,38 @@ extension WorkChatSessionView {
   }
 
   @MainActor
-  private func continuePendingReplyJump() {
+  func continuePendingReplyJump(allowImmediateDeferralRetry: Bool = true) {
     guard let targetKey = pendingReplyJumpTargetKey else { return }
     if let match = replyTargetMatch(for: targetKey) {
       pendingReplyJumpTargetKey = nil
       pendingReplyJumpPagesLoaded = 0
       pendingReplyJumpLoading = false
+      pendingReplyJumpAwaitingHostSnapshot = false
       highlightAndScrollToReplyEntry(sourceEntryId: match.sourceEntryId, rowId: match.rowId)
       return
     }
     // First reveal any already-loaded buffered entries above the current paging window.
     if hiddenTimelineCount > 0 {
       let revealCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + hiddenTimelineCount
-      olderRevealRequested = OlderRowsReveal(visibleCount: revealCount, before: timelinePresentation)
+      let currentEntries = ctoLive != nil ? visibleTimelineRenderEntries : timelinePresentation.renderEntries
+      olderRevealRequested = OlderRowsReveal(visibleCount: revealCount, renderEntries: currentEntries)
       thread.updateOverlays { $0.visibleTimelineCount = revealCount }
       return
     }
     guard !pendingReplyJumpLoading else { return }
+    if !canPageOlderHistoryNow {
+      pendingReplyJumpTargetKey = nil
+      pendingReplyJumpPagesLoaded = 0
+      pendingReplyJumpLoading = false
+      pendingReplyJumpAwaitingHostSnapshot = false
+      reactionToast = ADEToastMessage(text: "Original message unavailable offline", kind: .info)
+      return
+    }
     if frame?.hasOlderHistory == true,
        pendingReplyJumpPagesLoaded < Self.maxReplyJumpOlderPages,
        let loadOlder = onLoadOlderTranscript {
       pendingReplyJumpLoading = true
+      pendingReplyJumpAwaitingHostSnapshot = false
       pendingReplyJumpPagesLoaded += 1
       let requestedSessionId = session.id
       let requestedTargetKey = targetKey
@@ -136,7 +149,56 @@ extension WorkChatSessionView {
         if !result.succeeded {
           pendingReplyJumpTargetKey = nil
           pendingReplyJumpPagesLoaded = 0
+          pendingReplyJumpAwaitingHostSnapshot = false
           reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
+          return
+        }
+        if let deferralReason = result.deferralReason {
+          pendingReplyJumpPagesLoaded = max(0, pendingReplyJumpPagesLoaded - 1)
+          switch deferralReason {
+          case .awaitingHostSnapshot:
+            if frame?.hostSnapshotReceived == true {
+              if allowImmediateDeferralRetry {
+                continuePendingReplyJump(allowImmediateDeferralRetry: false)
+              } else {
+                pendingReplyJumpTargetKey = nil
+                pendingReplyJumpPagesLoaded = 0
+                pendingReplyJumpAwaitingHostSnapshot = false
+                reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
+              }
+            } else if isLive || canPageOlderHistoryWhileOffline {
+              pendingReplyJumpAwaitingHostSnapshot = true
+            } else {
+              pendingReplyJumpTargetKey = nil
+              pendingReplyJumpPagesLoaded = 0
+              pendingReplyJumpAwaitingHostSnapshot = false
+              reactionToast = ADEToastMessage(text: "Original message unavailable offline", kind: .info)
+            }
+          case .alreadyLoading:
+            // An in-flight load's frame may already have applied before we
+            // resumed; check for the target now, allow at most one retry, and
+            // never stall silently waiting for a frame that will not come.
+            if let match = replyTargetMatch(for: requestedTargetKey) {
+              pendingReplyJumpTargetKey = nil
+              pendingReplyJumpPagesLoaded = 0
+              pendingReplyJumpAwaitingHostSnapshot = false
+              highlightAndScrollToReplyEntry(sourceEntryId: match.sourceEntryId, rowId: match.rowId)
+            } else if allowImmediateDeferralRetry {
+              await Task.yield()
+              guard session.id == requestedSessionId, pendingReplyJumpTargetKey == requestedTargetKey else { return }
+              continuePendingReplyJump(allowImmediateDeferralRetry: false)
+            } else {
+              pendingReplyJumpTargetKey = nil
+              pendingReplyJumpPagesLoaded = 0
+              pendingReplyJumpAwaitingHostSnapshot = false
+              reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
+            }
+          case .noCursor:
+            pendingReplyJumpTargetKey = nil
+            pendingReplyJumpPagesLoaded = 0
+            pendingReplyJumpAwaitingHostSnapshot = false
+            reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
+          }
           return
         }
         // The page has it, but the transcript does not have the page's rows
@@ -149,6 +211,7 @@ extension WorkChatSessionView {
     pendingReplyJumpTargetKey = nil
     pendingReplyJumpPagesLoaded = 0
     pendingReplyJumpLoading = false
+    pendingReplyJumpAwaitingHostSnapshot = false
     reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
   }
 
@@ -640,6 +703,9 @@ extension WorkChatSessionView {
       WorkModelSelectionPendingCard(
         request: request,
         busy: actionInFlight || !pendingInputAnswerable,
+        fastModeAllowed: chatSummaryContext.fastModeAllowed,
+        commandScope: isPersonalChat ? .personal : .project,
+        personalMachineKey: personalMachineKey,
         catalogMachine: modelPickerMachine,
         catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
         cloudCatalog: modelPickerCloudCatalog,
@@ -659,6 +725,7 @@ extension WorkChatSessionView {
           }
         }
       )
+      .id("pending-model-selection-\(request.id)")
     }
   }
 
@@ -1456,6 +1523,9 @@ extension WorkChatSessionView {
       WorkModelSelectionPendingCard(
         request: model,
         busy: actionInFlight || !pendingInputAnswerable,
+        fastModeAllowed: chatSummaryContext.fastModeAllowed,
+        commandScope: isPersonalChat ? .personal : .project,
+        personalMachineKey: personalMachineKey,
         catalogMachine: modelPickerMachine,
         catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
         cloudCatalog: modelPickerCloudCatalog,

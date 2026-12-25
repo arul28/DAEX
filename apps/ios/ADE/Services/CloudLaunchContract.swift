@@ -618,10 +618,13 @@ func cloudServerFailureMessage(_ error: Error) -> String {
   switch error as? CloudServerClient.Failure {
   case .noAccess: return "\(Brand.cloudName) isn't open for this account."
   case .unauthorized: return "Sign in to \(Brand.name) again, then try again."
-  case .refused(let code, let message, _): return cloudFreeGithubHoldRefusal(code: code) ?? message
+  case .refused(let code, let message, _):
+    return cloudFreeGithubHoldRefusal(code: code) ?? cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now."
   case .computerLimit(let limit): return limit.headline
-  case .inviteRefused(_, let message): return message
-  case .server(_, let message?): return message
+  case .inviteRefused(_, let message):
+    return cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now."
+  case .server(_, let message?):
+    return cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now."
   case .server(let status, nil): return "\(Brand.cloudName) answered with an error (\(status)). Try again soon."
   case .transport: return "\(Brand.cloudName) didn't answer. Check the connection, then try again."
   case .unreadable: return "\(Brand.cloudName) sent an answer this app can't read. Update \(Brand.name), then try again."

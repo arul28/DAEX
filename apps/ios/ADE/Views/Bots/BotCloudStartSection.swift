@@ -234,7 +234,7 @@ final class BotCloudStartController: ObservableObject {
         activeLaunchRecord = record
         store.updateFirstMessageLaunchId(record.launchId, for: bot.id)
         if record.state == "failed" {
-          store.noteFirstMessageFailure(nonEmptyTrimmed(record.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
+          store.noteFirstMessageFailure(cloudPhoneWords(nonEmptyTrimmed(record.error)) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
         }
         await store.reload()
       } catch {
@@ -544,7 +544,7 @@ final class BotCloudStartController: ObservableObject {
             guard !Task.isCancelled else { return }
             activeLaunchRecord = record
             if record.state == "failed" {
-              store.noteFirstMessageFailure(nonEmptyTrimmed(record.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
+              store.noteFirstMessageFailure(cloudPhoneWords(nonEmptyTrimmed(record.error)) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
               setPhase(.firstMessage)
               return
             }
