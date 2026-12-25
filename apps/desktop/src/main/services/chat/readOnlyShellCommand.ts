@@ -30,7 +30,7 @@ import { argvAlwaysShowsHelp } from "../../../../../ade-cli/src/cliHelpFlag";
 import { looksLikeSocketPathOverride } from "../../../../../ade-cli/src/lib/cliGlobalArgs";
 import { isPathInside } from "../shared/pathCompare";
 import { ShellFolders, TooManyPlacesError } from "./shellFolders";
-import { FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
+import { argumentsFromCmd, FOLDER_PROGRAMS, powerShellMayRunOther, programName, splitCommand, splitForCmd, type ReadOnlyShellDialect, type Segment } from "./shellWords";
 
 /**
  * `cwd` is the folder the command runs in. A link, a repository inside the
@@ -898,7 +898,11 @@ function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellD
   if (startsInsideAdeData(cwd, root) || climbsInsideAdeData(cwd, segments)) return false;
   // The folder is judged like the start of a walk: `/`, `/proc` and a process's folder are refused.
   if (namesProcessData("rg", cwd) || climbsInsideProcessData(cwd, segments)) return false;
-  if (!segments.every((words) => segmentIsReadOnly(words, dialect, options))) return false;
+  return segments.every((words) => segmentIsReadOnly(words, dialect, options)) && staysReadOnlyOnDisk(segments, dialect, options);
+}
+
+function staysReadOnlyOnDisk(segments: Segment[], dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
+  const { cwd, root = cwd } = options;
   const disk = new ShellFolders();
   try {
     return !reachesPastItsText(cwd, root, segments, dialect, disk) && !gitDiffWalksFolders(segments, options, disk);
@@ -925,7 +929,7 @@ function listingPipedIntoFileSearch(segments: Segment[]): boolean {
 
 /** Whether a line that `cmd.exe` may run only reads there too. PowerShell's rules know Windows' programs. */
 function cmdLineIsReadOnly(command: string, options: ReadOnlyShellOptions): boolean {
-  return segmentsAreReadOnly(splitForCmd(command), "powershell", options);
+  return segmentsAreReadOnly(splitForCmd(command), "powershell", options) && staysReadOnlyOnDisk(argumentsFromCmd(command), "powershell", options);
 }
 
 /**

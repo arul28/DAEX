@@ -9,6 +9,7 @@ import {
   shellCommandIsReadOnlyOnPlatform,
   shellInvocationIsReadOnly,
 } from "./readOnlyShellCommand";
+import { argumentsFromCmd } from "./shellWords";
 
 /** A folder with nothing in it: the text alone decides. */
 const EMPTY = { cwd: fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-read-only-"))) };
@@ -510,6 +511,20 @@ describe("folders on disk", () => {
     home.mockRestore();
   });
 
+  // To `cmd.exe` a `'` is a part of the name.
+  it.each([
+    ["rg token 'docs'", false],
+    ["rg token 'my docs'", false],
+    ["cat 'docs'/key", false],
+    ["rg \"'docs' and more\" src", true],
+    ["rg token 'src'", true],
+  ])("on any Windows shell, with links that have a quote in their name, %j is read-only: %s", (command, readOnly) => {
+    const links = ["'docs'", "docs'"].map((name) => path.join(project, name));
+    for (const link of links) fs.symlinkSync(path.join(cwd, ".ade/secrets"), link, "junction");
+    expect(shellCommandIsReadOnlyOnPlatform(command, "win32", { cwd: project })).toBe(readOnly);
+    for (const link of links) fs.unlinkSync(link);
+  });
+
   // `bare` has a `src` too, and `cd` looks there first unless `CDPATH` starts with the shell's own folder.
   it.each([
     ["bare", "cd src; ls", false],
@@ -927,6 +942,23 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     await run(`${shell}.exe`, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(home, "run.ps1"), home], cwd, env);
     return (JSON.parse(fs.readFileSync(path.join(home, "found.json"), "utf8")) as number[]).map((index) => lines[index]!);
   };
+
+  it("give a program the names that the check looks up for `cmd.exe`", async () => {
+    const show = path.join(root, "show.cjs");
+    const shown = path.join(root, "shown.txt");
+    fs.writeFileSync(show, `require("node:fs").appendFileSync(${JSON.stringify(shown)}, JSON.stringify(process.argv.slice(2)) + "\\n");`);
+    const pieces = ["'", "'", '"', '"', '\\"', "\\", "^", "^^", " ", " ", "a", "b", ";", ",", "="];
+    const lines = Array.from({ length: 60 }, () => `node "${show}" ${Array.from({ length: 2 + random(9) }, () => pieces[random(pieces.length)]!).join("")}x`);
+    for (const line of lines) await run(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], root, process.env, true);
+    const given = fs.readFileSync(shown, "utf8").trim().split("\n").map((text) => JSON.parse(text) as string[]);
+    expect(given.length).toBe(lines.length);
+    expect(given.flat().some((name) => name.includes("'"))).toBe(true);
+    for (const [index, line] of lines.entries()) {
+      const names = argumentsFromCmd(line).flat().map((word) => word.text);
+      // No file on Windows has a `"` in its name.
+      expect(given[index]!.filter((name) => !name.includes('"') && !names.includes(name)), line).toEqual([]);
+    }
+  }, 120_000);
 
   it("change nothing for a line that the check calls a read", async () => {
     // Each one writes a file for real, so an empty result below means something.

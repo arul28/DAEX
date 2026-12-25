@@ -269,6 +269,34 @@ export function splitForCmd(command: string): Segment[] | null {
   });
 }
 
+/**
+ * The names that a program gets from `cmd.exe` when the line's quotes count: a
+ * `'` is a part of the name (`'docs'`), a `^` outside quotes only keeps the next
+ * letter, and the program splits what is left itself. Only for looks at the disk.
+ */
+export function argumentsFromCmd(command: string): Segment[] {
+  const lines = [""];
+  let quoted = false;
+  for (let i = 0; i < command.length; i += 1) {
+    let char = command[i]!;
+    if (char === '"') quoted = !quoted;
+    else if (char === "^" && !quoted) char = command[i += 1] ?? "";
+    else if (/[\r\n]/.test(char) || (!quoted && /[&|]/.test(char))) {
+      lines.push("");
+      continue;
+    }
+    lines[lines.length - 1] += char;
+  }
+  // Before a `"`, two `\` are one, and a single one makes the `"` a letter.
+  const plain = (text: string): string => text.replace(/(\\*)"/g, (_all, { length }: string) => "\\".repeat(length >> 1) + (length % 2 ? '"' : ""));
+  return lines.filter((line) => line.trim()).map((line) => {
+    const words: Segment = Array.from(line.matchAll(/(?:(?:\\\\)*"(?:\\.|[^"\\])*(?:"|\\?$)|\\(?:\\\\)*"|[^ \t"])+/gs), ([text]) => ({ text: plain(text), unsafe: false }));
+    // The rest of a `cd` line is the folder's name.
+    const folder = /^\s*\S+\s+(.*?)\s*$/s.exec(line)?.[1];
+    return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") && folder ? [words[0]!, { text: plain(folder), unsafe: false }] : words;
+  });
+}
+
 /** The CLI path variable in a shell's spelling: `$DAEX_CLI_PATH`, `${env:DAEX_CLI_PATH}` (and the `ADE_` names). */
 const CLI_PATH_VARIABLE = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_PATH(\})?$`, "i");
 /** The CLI under its bin-dir variable: `$DAEX_CLI_BIN_DIR/daex.cmd` (either variable name, either command name). */
