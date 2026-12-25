@@ -139,6 +139,10 @@ describe("ade skill (bundled agent skills)", () => {
         if (folder.endsWith("own")) fs.writeFileSync(path.join(folder, "SKILL.md"), "Own.");
         else if (folder !== lane) fs.symlinkSync(path.join(root, "project", targets.note), path.join(folder, "SKILL.md"));
       }
+      // The folder above the skills can be a link into the data.
+      fs.mkdirSync(path.join(root, "project", ".ade", "cto", "skills", "linked-cto"), { recursive: true });
+      fs.writeFileSync(path.join(root, "project", ".ade", "cto", "skills", "linked-cto", "SKILL.md"), "TOKEN");
+      fs.symlinkSync(path.join("..", "..", "cto"), path.join(lane, ".claude"));
       const seen = listAgentSkills({ cwd: lane, includeUser: false, env: { ...process.env, ADE_AGENT_SKILLS_DIRS: kits.join(path.delimiter) } });
       expect(seen.map((entry) => entry.name).filter((name) => name.startsWith("linked-"))).toEqual(["linked-own", "linked-shared"]);
     } finally {

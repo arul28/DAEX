@@ -6,6 +6,8 @@ import { resolveGitMetadataDirectory } from "../projects/worktreeParent";
 
 /** More config files than a person has, so files that include each other end. */
 const MAX_CONFIG_FILES = 50;
+/** More than a config file has. The `path` of a merge tool names a program, and not an included file. */
+const MAX_CONFIG_BYTES = 1_000_000;
 
 /**
  * The text without its comments, and with each value on one line. Outside quotes
@@ -14,8 +16,8 @@ const MAX_CONFIG_FILES = 50;
  */
 function plainLines(text: string): string {
   // Two quotes stand for nothing, and keep the spaces before them.
-  const joined = (part: string): string => part.replace(/\\(\r?\n|[^])/g, (pair, next: string) => (next.endsWith("\n") ? '""' : pair));
-  return text.replace(/"(?:[^"\\\n]|\\(?:\r?\n|[^]))*"|\\(?:\r?\n|[^])|[#;][^\n]*/g, (part) => (/^[#;]/.test(part) ? "" : joined(part)));
+  const joined = (part: string): string => part.replace(/\\(\r\n|[^])/g, (pair, next: string) => (next.endsWith("\n") ? '""' : pair));
+  return text.replace(/"(?:[^"\\\n]|\\(?:\r\n|[^]))*"|\\(?:\r\n|[^])|[#;][^\n]*/g, (part) => (/^[#;]/.test(part) ? "" : joined(part)));
 }
 
 /** A value as git reads it: a part of it can be in quotes, and a `\` gives the next letter another meaning. */
@@ -41,8 +43,9 @@ export function readIgnoredRevisionFiles(top: string): string[] {
   for (const config of configs) {
     let text: string;
     try {
+      const stat = fs.statSync(config);
       // A read of a pipe would never end.
-      if (!fs.statSync(config).isFile()) continue;
+      if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) continue;
       text = plainLines(fs.readFileSync(config, "utf8"));
     } catch {
       continue;

@@ -142,8 +142,8 @@ function isPlantedLink(skillFile: string, skillsRoot: string, source: AgentSkill
   const real = source === "user" ? null : realpathOrNull(skillFile);
   if (!real) return false;
   if (!/\.md$/i.test(real)) return true;
-  // No link leads out of the folder. DAEX keeps bundled skills in its data too (`~/.daex/agent-skills`).
-  const above = realpathOrNull(path.dirname(skillsRoot));
+  // DAEX keeps bundled skills in its data too (`~/.daex/agent-skills`): no link leads out of that folder.
+  const above = source === "bundled" ? realpathOrNull(path.dirname(skillsRoot)) : null;
   if (above && isInside(path.join(above, path.basename(skillsRoot)), real)) return false;
   // With its own name, because `.daex/.claude/skills` makes the data folder the "checkout".
   const checkout = realpathOrNull(path.dirname(path.dirname(skillsRoot)));
