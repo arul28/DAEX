@@ -138,24 +138,29 @@ func syncTagRemoteLaneIds(
   return object
 }
 
-/// The checkout that last answered about a lane, by its namespaced id. Only for
+/// The checkouts that answered about a lane, by its namespaced id. Only for
 /// lanes no roster row names: the roster is the first to ask.
 final class SyncLaneCheckouts: @unchecked Sendable {
   static let shared = SyncLaneCheckouts()
 
   private let lock = NSLock()
-  private var projectIds: [String: String] = [:]
+  /// The last to answer is the last one.
+  private var projectIds: [String: [String]] = [:]
 
   func note(laneId: String, projectId: String) {
     lock.lock()
     defer { lock.unlock() }
-    projectIds[laneId] = projectId
+    projectIds[laneId] = (projectIds[laneId] ?? []).filter { $0 != projectId } + [projectId]
   }
 
-  func projectId(laneId: String) -> String? {
+  /// The one that answered last.
+  func projectId(laneId: String) -> String? { allProjectIds(laneId: laneId).last }
+
+  /// Each one that did. One can have deleted the lane since.
+  func allProjectIds(laneId: String) -> [String] {
     lock.lock()
     defer { lock.unlock() }
-    return projectIds[laneId]
+    return projectIds[laneId] ?? []
   }
 
   /// An account left: its lanes and projects are not the next one's.
@@ -757,9 +762,15 @@ extension SyncService {
     guard let remote = workParseRemoteLaneId(laneId), remote.checkoutProjectId == nil,
           let projectId = chatCommandScope(for: sessionId).projectId else { return laneId }
     let plainProjectId = syncFleetParseMarkedProjectId(projectId)?.projectId ?? projectId
-    let copies = checkoutsOfActiveProject(on: remote.machineKey)
-    guard let copy = copies.first(where: { $0.projectId == plainProjectId }) else { return laneId }
-    return copyLaneIds(of: copies).laneId(laneId, in: copy)
+    guard let copy = checkoutsOfActiveProject(on: remote.machineKey).first(where: { $0.projectId == plainProjectId })
+    else { return laneId }
+    return self.laneId(laneId, inCheckout: copy)
+  }
+
+  /// One lane of `repo`, as an id that leads to `repo`. A list makes its
+  /// `copyLaneIds` once instead.
+  func laneId(_ laneId: String, inCheckout repo: WorkRemoteMachineRepo) -> String {
+    copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey)).laneId(laneId, in: repo)
   }
 
   /// `syncLaneCheckout` over the checkouts this phone knows. Throws when

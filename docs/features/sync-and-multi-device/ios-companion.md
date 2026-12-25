@@ -784,7 +784,9 @@ tabs or a tab gets new content.
   for a list). A command goes to the copy its lane id names; when that copy is
   gone it fails, and no other copy stands in. A lane's id gains or loses that
   part when a second copy comes or goes, so a kept id (an open lane or file) is
-  matched by machine, plain lane id and copy, never by its text alone. Files and
+  matched by machine, plain lane id and copy, never by its text alone. A request
+  to open a lane that two copies have and that names neither opens no page. A
+  pin never names the copy, as Work's rows do not: it counts in both. Files and
   the PR picker add the folder to a machine's second copy.
   `remoteLaneRepo(machineKey:)`, the main copy, is only for new work. The
   Machine filter shows a machine once. A CLI or shell row of the focused

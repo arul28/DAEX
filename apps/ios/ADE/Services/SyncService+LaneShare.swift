@@ -121,15 +121,17 @@ extension SyncService {
       (copy.isFocused ? open?.lanes : checkouts[copy.id]?.lanes)?.contains { $0.id == plainLaneId } == true
     }
     if holding.isEmpty {
-      // An archived lane, or one made a moment ago: its chats or a reply name it.
+      // An archived lane, or one made a moment ago: its chats or a reply name
+      // it, and the phone's own rows for the open project. Each copy that
+      // answered counts, not only the last.
       holding = copies.filter { copy in
-        if copy.isFocused { return open?.chats.contains { $0.laneId == plainLaneId } == true }
+        if copy.isFocused {
+          return hasLocalLane(id: plainLaneId) || open?.chats.contains { $0.laneId == plainLaneId } == true
+        }
         guard let checkout = checkouts[copy.id] else { return false }
-        return workCheckout(
-          holdingLane: plainLaneId,
-          in: [checkout],
-          answeredBy: SyncLaneCheckouts.shared.projectId(laneId: workRemoteLaneId(machineKey: checkout.machineKey, laneId: plainLaneId))
-        ) != nil
+        let taggedId = workRemoteLaneId(machineKey: checkout.machineKey, laneId: plainLaneId)
+        return checkout.chats.contains { $0.laneId == plainLaneId }
+          || SyncLaneCheckouts.shared.allProjectIds(laneId: taggedId).contains(checkout.projectId)
       }
     }
     switch holding.count {

@@ -159,7 +159,7 @@ struct LanesTabView: View, Equatable {
     _model = StateObject(wrappedValue: LanesRootModel(
       sync: syncService,
       fleet: machineFleet,
-      pinnedLaneIds: Self.pinnedLaneIds(UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
+      pinnedLaneIds: LanePins(storage: UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
     ))
   }
 
@@ -212,17 +212,9 @@ struct LanesTabView: View, Equatable {
 
   var scope: LaneListScope { quickFilter.scope }
 
-  var pinnedLaneIds: Set<String> {
-    get {
-      Self.pinnedLaneIds(pinnedLaneIdsStorage)
-    }
-    nonmutating set {
-      pinnedLaneIdsStorage = newValue.sorted().joined(separator: ",")
-    }
-  }
-
-  private static func pinnedLaneIds(_ storage: String) -> Set<String> {
-    Set(storage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+  var pinnedLaneIds: LanePins {
+    get { LanePins(storage: pinnedLaneIdsStorage) }
+    nonmutating set { pinnedLaneIdsStorage = newValue.storage }
   }
 
   var laneGroupBy: LaneListGroupBy {

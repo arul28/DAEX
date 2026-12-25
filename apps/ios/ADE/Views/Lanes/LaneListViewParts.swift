@@ -1088,7 +1088,7 @@ extension LanesTabView {
       // A remote id is dropped only once its machine's lanes are loaded and
       // no longer hold it; a machine not read yet keeps its ids.
       // By the plain ids: a lane's own id changes when a second copy of the
-      // project comes or goes, and Work pins a lane without its copy.
+      // project comes or goes, and a pin does not name the copy.
       let remoteIdsByMachine = Dictionary(
         remoteLanes.machines.map { ($0.machineKey, Set($0.snapshots.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId })) },
         uniquingKeysWith: { first, _ in first }
@@ -1101,7 +1101,8 @@ extension LanesTabView {
       if nextOpenLaneIds != openLaneIds {
         openLaneIds = nextOpenLaneIds
       }
-      let nextPinnedLaneIds = Set(pinnedLaneIds.filter(isStillHere))
+      var nextPinnedLaneIds = pinnedLaneIds
+      nextPinnedLaneIds.keep(where: isStillHere)
       if nextPinnedLaneIds != pinnedLaneIds {
         pinnedLaneIds = nextPinnedLaneIds
       }
@@ -1142,13 +1143,9 @@ extension LanesTabView {
 
   func togglePin(_ laneId: String) {
     var next = pinnedLaneIds
-    if next.contains(laneId) {
-      next.remove(laneId)
-    } else {
-      next.insert(laneId)
-      if !openLaneIds.contains(laneId) {
-        openLaneIds.insert(laneId, at: 0)
-      }
+    next.toggle(laneId)
+    if next.contains(laneId), !openLaneIds.contains(laneId) {
+      openLaneIds.insert(laneId, at: 0)
     }
     pinnedLaneIds = next
     ADEHaptics.light()
@@ -1176,7 +1173,6 @@ extension LanesTabView {
   private func knownLaneId(for requestedId: String) -> String? {
     let remoteRequest = workParseRemoteLaneId(requestedId)
     let plainId = remoteRequest?.laneId ?? requestedId
-    let remoteRows = remoteLanes.machines.lazy.flatMap(\.snapshots).map(\.lane.id)
     // The lane's own row first: its id carries the computer, so another
     // computer's copy of the same lane never takes its place.
     if laneSnapshots.contains(where: { $0.lane.id == requestedId }) { return requestedId }
@@ -1187,12 +1183,11 @@ extension LanesTabView {
        laneSnapshots.contains(where: { $0.lane.id == plainId }) {
       return plainId
     }
-    // Any computer's copy only when the request names none. A request that names
-    // the computer and not which of its copies opens the main one's lane.
-    return remoteRows.first { row in
-      guard let row = workParseRemoteLaneId(row), row.laneId == plainId else { return false }
-      return remoteRequest.map { $0.machineKey == row.machineKey && $0.checkoutProjectId == nil } ?? true
-    }
+    // Any computer's copy only when the request names none, and never one of
+    // two on a computer: the page's actions would change the wrong one.
+    guard remoteRequest == nil else { return nil }
+    let rows = remoteLanes.rows(ofLane: plainId)
+    return rows.count == 1 ? rows.first?.lane.id : nil
   }
 
   /// A requested lane this phone does not list yet: its machine is asked.
@@ -1272,6 +1267,11 @@ extension LanesTabView {
     }
 
     guard let laneId else {
+      if remoteLanes.rows(ofLane: request.laneId).count > 1 {
+        errorMessage = "Two copies of this project have that lane. Open it from the list."
+        syncService.requestedLaneNavigation = nil
+        return
+      }
       // An ADE Cloud lane whose computer is gone (a PR's or a chat's "Go to
       // lane"): its kept page, with New computer and Delete.
       let accountLaneId = rawRequestedLaneId

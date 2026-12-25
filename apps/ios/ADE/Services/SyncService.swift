@@ -16927,6 +16927,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return overlayLocalSession(row)
   }
 
+  /// Whether the focused computer's open project has the lane, archived or not.
+  func hasLocalLane(id laneId: String) -> Bool {
+    database.fetchLaneIds().contains(laneId)
+  }
+
   private func overlayLocalSession(_ row: TerminalSessionSummary) -> TerminalSessionSummary {
     let session = applySessionParentIdentityKey(to: row)
     guard !pendingSessionOverlaysAreEmpty else { return session }
@@ -38774,7 +38779,7 @@ extension SyncService {
     let namedLaneIds = laneTarget.flatMap { target -> Set<String>? in
       guard target.checkoutProjectId != nil else { return nil }
       let shared = copyLaneIds(of: checkoutsOfActiveProject(on: target.machineKey)).shared[target.machineKey] ?? []
-      return shared.union(target.laneIds)
+      return shared.union(target.lanes.filter { $0.checkoutProjectId != nil }.map(\.laneId))
     } ?? []
     // Another checkout on the focused machine: the focused link carries it, in
     // that project. Sent now or not at all, as to another machine, and tagged.

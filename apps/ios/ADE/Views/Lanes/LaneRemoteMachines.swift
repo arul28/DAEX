@@ -207,6 +207,18 @@ final class LaneRemoteMachinesModel: ObservableObject {
     return row(laneId, in: machine)?.lane.id
   }
 
+  /// The rows a lane id that names no copy can mean, on the computer it names,
+  /// else on the first one that lists the lane. Two are two copies there.
+  func rows(ofLane laneId: String) -> [LaneListSnapshot] {
+    let named = workParseRemoteLaneId(laneId)
+    guard named?.checkoutProjectId == nil else { return [] }
+    let plainId = named?.laneId ?? laneId
+    return machines.lazy
+      .filter { named == nil || $0.machineKey == named?.machineKey }
+      .map { machine in machine.snapshots.filter { workParseRemoteLaneId($0.lane.id)?.laneId == plainId } }
+      .first { !$0.isEmpty } ?? []
+  }
+
   /// Built from the machines as they are now: the project or the fleet may
   /// have changed while the reads ran, and a read of another checkout matches
   /// no listed one.

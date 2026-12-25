@@ -648,6 +648,17 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-both"), .ambiguous(machineName: "Mac Studio"))
     XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-nowhere"), .unknown(machineName: "Mac Studio"))
 
+    // No roster lists an archived lane. Archived in both, the copy that
+    // answered about it is not the only one.
+    let archivedId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-archived")
+    SyncLaneCheckouts.shared.note(laneId: archivedId, projectId: "clone")
+    defer { SyncLaneCheckouts.shared.clear() }
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .one(copies[1]))
+    var archived = try XCTUnwrap(laneRemoteRosterSnapshots(clone).first).lane
+    archived.id = "lane-archived"
+    try database.replaceLaneSnapshots([archived])
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .ambiguous(machineName: "Mac Studio"))
+
     // The clone's Lead is found before its chat opens, and from either scope
     // an open chat has; a chat of the clone names the clone for its lane.
     XCTAssertEqual(service.currentLead(sessionId: "chat-clone"), lead)
