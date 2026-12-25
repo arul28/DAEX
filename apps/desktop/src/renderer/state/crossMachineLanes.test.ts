@@ -536,7 +536,8 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     { name: "and the account never calls it asleep", dropped: "disconnected", unlisted: true, TARGET: "target-unlisted", startsAt: "2027-01-01T16:00:00Z" },
     { name: "and it is deleted before its connection drops", dropped: "disconnected", gone: "deleted", TARGET: "target-deleted", startsAt: "2027-01-01T18:00:00Z" },
     { name: "and it is not paired here any more", dropped: null, gone: "removed", TARGET: "target-removed", startsAt: "2027-01-01T20:00:00Z" },
-    { name: "and the first read of them fails", dropped: null, gone: "removed", readFails: true, TARGET: "target-read-fails", startsAt: "2027-01-01T22:00:00Z" },
+    { name: "and the first read of them fails", dropped: null, gone: "removed", readFails: "all", TARGET: "target-read-fails", startsAt: "2027-01-01T22:00:00Z" },
+    { name: "and only the page of them that lists it fails", dropped: null, gone: "removed", readFails: "later page", TARGET: "target-page-fails", startsAt: "2027-01-01T23:00:00Z" },
     { name: "but not to the account that signs in during the read", dropped: null, gone: "removed", accountChanges: true, TARGET: "target-account", startsAt: "2027-01-02T00:00:00Z" },
   ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped, hides, unlisted, gone, readFails, accountChanges, TARGET, startsAt }) => {
     vi.useFakeTimers({ now: new Date(startsAt) });
@@ -567,7 +568,7 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
         onStatusChanged: () => () => undefined,
         listMachines: async () => ({ state: "ok", machines: boxState === "deleted" ? [] : [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
         savedChats: {
-          list: async () => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), (await beforeAnswer?.()) === false ? null : {
+          list: async (query: { cursor?: string }) => ((commentHeldAtRead = shouldHoldThreadCommentOnDevice(false, pin)), (await beforeAnswer?.()) === false ? (readFails === "later page" && !query.cursor ? { nextCursor: "more", chats: [] } : null) : {
             nextCursor: null,
             chats: [{
               machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
