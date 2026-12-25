@@ -791,6 +791,10 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
         event
         && typeof event === "object"
         && (event as { type?: unknown }).type === "open-request"
+        // An agent's request never takes the person to another page: the Work
+        // page answers it, for the chat it shows (`useAgentBrowserOpens`).
+        && !(event as { chatSessionId?: unknown }).chatSessionId
+        && !(event as { laneId?: unknown }).laneId
         && browserEventMatchesProject(event, projectRoot)
       ) {
         revealWorkBrowser();

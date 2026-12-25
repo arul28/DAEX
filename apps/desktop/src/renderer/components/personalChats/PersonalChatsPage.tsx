@@ -56,6 +56,7 @@ import { PersonalChatsShell } from "./PersonalChatsShell";
 import { machineScopedId, parseMachineScopedId } from "../../state/foreignMachineReads";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
+import { useAgentBrowserOpens } from "../../lib/agentBrowserOpens";
 import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
 import { useToolHoldFeed } from "../../state/toolHoldStore";
 import { BRAND } from "../../../shared/brand";
@@ -65,6 +66,7 @@ import { botsSnapshot, refreshBots, updateBotGroups, updateBotPins, useBotPins, 
 import type { BotId } from "../../../shared/types/bots";
 
 /** A hand-off card's Take over opens the browser beside a personal chat. */
+const PERSONAL_BROWSER_SCOPE = { tabCollection: "personal" } as const;
 const PERSONAL_SHOW_SURFACES = ["browser"] as const;
 
 /** A plain chat the person asked to turn into a scout: where it lives and what it's called. */
@@ -226,6 +228,13 @@ export function PersonalChatsPage({
   useWorkToolShowHandler(holdChatId, PERSONAL_SHOW_SURFACES, () => {
     setToolPanel("browser");
     return "opened";
+  });
+  useAgentBrowserOpens({
+    enabled: holdChatId != null,
+    sessionId: holdChatId,
+    laneId: null,
+    scope: PERSONAL_BROWSER_SCOPE,
+    onOpen: () => setToolPanel("browser"),
   });
   const latestPersonalSession = showArchived ? null : sessions.find((session) => session.machineId === paneMachineId) ?? null;
   const terminalBridge = useMemo(

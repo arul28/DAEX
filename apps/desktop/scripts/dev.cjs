@@ -23,6 +23,12 @@ const electronCommand = require("electron");
 // a string (so `app.isPackaged` crashes in main.ts). Strip it once so every
 // child inherits a clean env.
 delete process.env.ELECTRON_RUN_AS_NODE;
+// A rebuild restarts Electron, which ends whatever an agent was testing in it.
+// An App Control launch gets the code as it was at launch; `ADE_DEV_NO_WATCH=0`
+// asks for the rebuilds there too.
+const watchMain = process.env.ADE_DEV_NO_WATCH
+  ? process.env.ADE_DEV_NO_WATCH !== "1"
+  : !process.env.ADE_APP_CONTROL_CDP_PORT;
 const forceViteOptimize =
   process.argv.includes("--force-vite") || process.env.ADE_VITE_FORCE_OPTIMIZE === "1";
 
@@ -268,11 +274,12 @@ async function main() {
   const main = spawnProcess(
     "main",
     process.execPath,
-    [tsupCliPath, "--watch"],
+    watchMain ? [tsupCliPath, "--watch"] : [tsupCliPath],
     { ADE_DEV_MAIN_READY_MARKER: mainReadyMarker },
   );
   children.add(vite);
   children.add(main);
+  if (!watchMain) process.stdout.write("[ade] main process is built once; run this again to pick up changes\n");
 
   const onUnexpectedExit = (child) => (code, signal) => {
     if (shuttingDown) return;
@@ -284,7 +291,11 @@ async function main() {
   };
 
   vite.on("exit", onUnexpectedExit(vite));
-  main.on("exit", onUnexpectedExit(main));
+  main.on("exit", (code, signal) => {
+    // Built once: a clean end is the build being done, not a crash.
+    if (!watchMain && code === 0) children.delete(main);
+    else onUnexpectedExit(main)(code, signal);
+  });
 
   const [, initialReadyMarkerStat] = await Promise.all([
     waitForPort(devPort, 30_000),

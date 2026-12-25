@@ -121,6 +121,7 @@ export function normalizeAgentElementSnapshot(value: unknown): AgentElementSnaps
     ...(typeof value.checked === "boolean" ? { checked: value.checked } : {}),
     ...(value.covered === true ? { covered: true, ...(stringOrNull(value.coveredBy) ? { coveredBy: stringOrNull(value.coveredBy) } : {}) } : {}),
     ...(value.fadingOut === true ? { fadingOut: true } : {}),
+    ...(typeof value.offscreen === "boolean" ? { offscreen: value.offscreen } : {}),
     ...(stringOrNull(value.cdpFrameId) ? { cdpFrameId: stringOrNull(value.cdpFrameId) } : {}),
     ...(typeof value.cdpBackendNodeId === "number" && Number.isInteger(value.cdpBackendNodeId) && value.cdpBackendNodeId > 0
       ? { cdpBackendNodeId: value.cdpBackendNodeId }
@@ -409,6 +410,7 @@ export async function resolveAgentElementLocator(
   const context = {
     ...(element.framePath ? { framePath: element.framePath } : {}),
     ...(element.shadowPath ? { shadowPath: element.shadowPath } : {}),
+    ...(element.offscreen === undefined ? {} : { wholePage: true }),
   };
   const locator = element.selector ? { selector: element.selector, matchIndex: element.index }
     : element.testId ? { testId: element.testId, matchIndex: element.index }

@@ -465,6 +465,10 @@ function(inputArg) {
   const editableRequired = input.editableRequired === true;
   const allowAmbiguousText = input.allowAmbiguousText === true;
   const visibilityOnly = input.visibilityOnly === true;
+  // The whole page, not only what the window shows (observe --full). A
+  // handle from such a list is found again by its place in the same list.
+  const wholePage = input.wholePage === true;
+  const locateInWholePage = Boolean(locate && locate.wholePage === true);
   const requiresPointerEvents = input.pointer === true || shouldFocus;
   const inputProbeSalt = typeof input.inputProbeSalt === "string" && input.inputProbeSalt.length > 0
     ? input.inputProbeSalt
@@ -742,10 +746,25 @@ function(inputArg) {
       + (parts.length ? ": " + parts.join(", ") : "")
       + "). Scope the selector to the visible section or observe + --handle.";
   };
+  const rectInView = (rect) =>
+    rect.right >= 0 && rect.bottom >= 0 && rect.left <= window.innerWidth && rect.top <= window.innerHeight;
   const intersectsViewport = (node, ctx) => {
     const rect = rectFor(node, ctx);
-    if (!rect) return false;
-    return rect.right >= 0 && rect.bottom >= 0 && rect.left <= window.innerWidth && rect.top <= window.innerHeight;
+    return Boolean(rect) && rectInView(rect);
+  };
+  // Whether an element belongs in the list: in view, or in a whole-page read,
+  // brought into view by scrolling up or down. A closed drawer or toast fixed
+  // off screen, and a skip link parked at -9999px, never are.
+  const isListed = (node, rect, ctx, whole) => {
+    if (rectInView(rect)) return true;
+    if (!whole || rect.right < 0 || rect.left > window.innerWidth) return false;
+    let scrollable = rect.top > window.innerHeight || window.scrollY > 0;
+    for (let el = node; el && el.nodeType === Node.ELEMENT_NODE; el = el.parentElement) {
+      const style = computedStyleFor(el, ctx);
+      if (style && style.position === "fixed") return false;
+      if (el !== node && el.scrollTop > 0) scrollable = true;
+    }
+    return scrollable;
   };
   // Whether input sent at the element's center lands on it: the center is in
   // the window, and the topmost element there is this one or inside it. An
@@ -1009,6 +1028,7 @@ function(inputArg) {
       href: tagName === "a" ? node.href : null,
       disabled: disabledFor(node) || node.getAttribute("aria-disabled") === "true",
       ...(covered ? { covered: true, coveredBy: reach.blocker } : {}),
+      ...(wholePage ? { offscreen: !rectInView(rect) } : {}),
       ...(fadingOut ? { fadingOut: true } : {}),
       mixed: Boolean(mixed),
       checked: mixed ? null : ["true", "false"].includes(ariaChecked)
@@ -1215,9 +1235,8 @@ function(inputArg) {
         childDocument = null;
       }
       if (!childDocument || !childDocument.documentElement) return;
-      if (!isDisplayed(frameElement, ctx) || !intersectsViewport(frameElement, ctx)) return;
       const frameRect = rectFor(frameElement, ctx);
-      if (!frameRect) return;
+      if (!frameRect || !isDisplayed(frameElement, ctx) || !isListed(frameElement, frameRect, ctx, wholePage || locateInWholePage)) return;
       collectContexts(
         childDocument,
         childDocument,
@@ -1270,14 +1289,14 @@ function(inputArg) {
     } catch {}
     return false;
   };
-  const stableElements = () => {
+  const stableElements = (whole) => {
     const seen = new Set();
     const elements = [];
     const pushIfVisible = (node, ctx) => {
       if (!node || seen.has(node) || !isDisplayed(node, ctx)) return false;
       const rect = rectFor(node, ctx);
       if (!rect || rect.width <= 0 || rect.height <= 0) return false;
-      if (rect.bottom < 0 || rect.right < 0 || rect.top > window.innerHeight || rect.left > window.innerWidth) return false;
+      if (!isListed(node, rect, ctx, whole)) return false;
       seen.add(node);
       elements.push({ node, ctx, rect });
       return true;
@@ -1332,7 +1351,8 @@ function(inputArg) {
     });
     return elements;
   };
-  const stable = stableElements();
+  const stable = stableElements(wholePage);
+  const numbered = locateInWholePage && !wholePage ? stableElements(true) : stable;
   const elements = stable
     .slice(0, maxElements)
     .map((entry, index) => describe(entry.node, index + 1, entry.ctx))
@@ -1390,7 +1410,7 @@ function(inputArg) {
     let visibleAmbiguous = false;
     let hiddenMatch = null;
     let hiddenAmbiguous = false;
-    const indexed = stable[locate.matchIndex - 1];
+    const indexed = numbered[locate.matchIndex - 1];
     for (const ctx of contexts) {
       if (!contextMatches(ctx)) continue;
       let nodes;
@@ -1702,7 +1722,7 @@ function(inputArg) {
     if (typeof locate.text === "string" && locate.text.trim()) return findByText(locate.text.trim());
     if (Number.isFinite(Number(locate.elementIndex))) {
       const index = Math.max(1, Math.floor(Number(locate.elementIndex)));
-      const entry = stable[index - 1];
+      const entry = numbered[index - 1];
       if (!entry) return { error: "No element exists at index " + index + "." };
       return entry;
     }

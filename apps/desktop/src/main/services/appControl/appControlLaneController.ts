@@ -121,6 +121,8 @@ function appControlDebugFlags(debugPort: number): string[] {
 
 /** How long a relaunch waits for the old app's shell to exit before using a new shell. */
 const RELAUNCH_SHELL_EXIT_WAIT_MS = 5_000;
+/** How long a new app waits for one that is being stopped, before it ends it by force. */
+const APP_CONTROL_STOPPING_WAIT_MS = 5_000;
 
 export function cleanClaimId(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -2006,6 +2008,9 @@ export function createAppControlLaneController(context: AppControlLaneController
    */
   const stop = async (stopArgs: AppControlStopArgs = {}): Promise<{ ok: true; previousSession: AppControlSession | null }> => {
     const previousSession = activeSession;
+    // A forced launch does not wait for a slower stop: from then on the state
+    // belongs to the new app, and this call must not end it.
+    const replaced = (): boolean => activeSession?.id !== previousSession?.id;
     if (previousSession) sessionsOnLaneScreen.delete(previousSession.id);
     if (previousSession && recording.isRecording(laneId)) {
       await recording.stopRecording(laneId, cleanClaimId(stopArgs.chatSessionId)).catch((error: unknown) => {
@@ -2033,6 +2038,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     if (resolvedAppPid && !launchedAppPid) {
       args.logger.info("app_control.stop_kill_target_not_in_tree", { laneId, pid: resolvedAppPid, launcherPid });
     }
+    if (replaced()) return { ok: true, previousSession };
     cdpAttachmentEpoch += 1;
     stopCdpPoller();
     stopCdpHealthCheck();
@@ -2066,9 +2072,11 @@ export function createAppControlLaneController(context: AppControlLaneController
         logger: args.logger,
       });
     }
+    if (replaced()) return { ok: true, previousSession };
     appPidCache = null;
     closeWarmCdpClient();
     await stopScreencast();
+    if (replaced()) return { ok: true, previousSession };
     // For terminal-backed sessions, keep state as "stopping" — the PTY onExit
     // callback will publish the final "stopped"/"exited"/"failed" state when
     // the process actually exits. For non-terminal sessions, finalize now.
@@ -2083,10 +2091,24 @@ export function createAppControlLaneController(context: AppControlLaneController
     return { ok: true, previousSession: finalSession };
   };
 
+  /**
+   * Whether a new app may take the lane without `force`. One being stopped
+   * may: it is given a moment to exit, and if its terminal never reports that,
+   * the caller stops it again by force, instead of being refused for good.
+   */
+  const sessionIsReplaceable = async (): Promise<boolean> => {
+    const leaving = activeSession?.status === "stopping" ? activeSession.id : null;
+    const deadline = Date.now() + APP_CONTROL_STOPPING_WAIT_MS;
+    while (leaving && activeSession?.id === leaving && activeSession.status === "stopping" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return !activeSession || ["exited", "failed", "stopped"].includes(activeSession.status)
+      || (activeSession.id === leaving && activeSession.status === "stopping");
+  };
+
   const connect = async (connectArgs: AppControlConnectArgs): Promise<AppControlSession> => {
     requireSupportedDriver(connectArgs.driver);
-    const replaceableSession = activeSession && ["exited", "failed", "stopped"].includes(activeSession.status);
-    if (activeSession && !replaceableSession && !connectArgs.force) {
+    if (!connectArgs.force && !(await sessionIsReplaceable())) {
       throw new AdeExpectedError("App Control already has an active session on this lane. Pass force=true to replace it.", "user");
     }
     if (activeSession) await stop({ force: true });
@@ -2154,8 +2176,7 @@ export function createAppControlLaneController(context: AppControlLaneController
   const launchNow = async (launchArgs: AppControlLaunchArgs): Promise<AppControlSession> => {
     throwIfDisposed();
     requireSupportedDriver(launchArgs.driver);
-    const replaceableSession = activeSession && ["exited", "failed", "stopped"].includes(activeSession.status);
-    if (activeSession && !replaceableSession && !launchArgs.force) {
+    if (!launchArgs.force && !(await sessionIsReplaceable())) {
       throw new AdeExpectedError("App Control already has an active session on this lane. Pass --force to replace it.", "user");
     }
     if (!args.ptyService) {

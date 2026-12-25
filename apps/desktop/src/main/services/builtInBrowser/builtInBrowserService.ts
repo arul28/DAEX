@@ -441,6 +441,9 @@ const HIDDEN_TAB_RETRY_DELAYS_MS = [100, 200, 300, 400] as const;
  * gives it a few frames of the current page first.
  */
 const HIDDEN_TAB_REPARK_SETTLE_MS = 50;
+/** The longest an off-screen capture waits for the page's own animations to end, and for scripted ones. */
+const ENTRANCE_ANIMATION_BUDGET_MS = 800;
+const SCRIPTED_ENTRANCE_BUDGET_MS = 400;
 /** Width the blank check downsizes a capture to (a full 2x bitmap is ~16 MB). */
 const BLANK_CHECK_WIDTH = 64;
 const EPHEMERAL_IMAGE_MAX_WIDTH = 1_024;
@@ -837,6 +840,12 @@ export type BrowserTabState = {
    * apply.
    */
   lastPanelRect: Electron.Rectangle | null;
+  /**
+   * When this became its agent's current tab: opened, or named by an agent's
+   * `switch` that left the person's page in front. A command that names no tab
+   * goes to the owner's newest.
+   */
+  agentCurrentAtMs: number;
 };
 
 /**
@@ -1622,6 +1631,13 @@ export function createBuiltInBrowserService(args: {
     }
   };
 
+  const otherCollectionOnScreen = (win: BrowserWindow, projectRoot: string): boolean => {
+    const key = serviceKey(win.id, collectionForProjectRoot(projectRoot));
+    return [...windowServices].some(([otherKey, entry]) => (
+      entry.win.id === win.id && otherKey !== key && entry.service.isShowingPane()
+    ));
+  };
+
   const disposeWindowServices = (win: BrowserWindow): void => {
     // Closing the window ends the agent's turn at every tab it held, and no
     // other event will say so: `closeTab` is not called for any of them, and a
@@ -1767,7 +1783,12 @@ export function createBuiltInBrowserService(args: {
       // window's pane is showing: either way it is what is on screen.
       // A non-activating call (hide, stopInspect, read) must never steal active
       // ownership and detach whichever collection is currently visible.
-      markActive: activateSource && (projectRootsMatch(projectRootForWindow(win), normalized) || host.viaSource),
+      // Neither may a call from no window (an agent's, through the bridge) while
+      // the person looks at another collection here, such as the Browser page.
+      markActive: activateSource && (
+        host.viaSource
+        || (projectRootsMatch(projectRootForWindow(win), normalized) && !otherCollectionOnScreen(win, normalized))
+      ),
     });
     service.attachToWindow(win);
     return service;
@@ -2076,7 +2097,7 @@ export function createBuiltInBrowserService(args: {
       // from the corner card, not by having their pane yanked.
       status = await service.createTab({
         url: record.url,
-        activate: false,
+        background: true,
         openPanel: false,
         laneId,
       });
@@ -3056,6 +3077,7 @@ function createBuiltInBrowserWindowService(args: {
     warmCaptureSurfaceTimers.clear();
   };
   const keepRenderingTabs = new Set<string>();
+  const keepRenderingFrameHolds = new Map<string, () => void>();
   const localPreviews = new Map<string, Awaited<ReturnType<typeof startBrowserLocalPreview>>>();
   const closeLocalPreview = (tabId: string) => {
     localPreviews.get(tabId)?.close();
@@ -3125,11 +3147,30 @@ function createBuiltInBrowserWindowService(args: {
   const noteHumanChromeAction = (input?: { chatSessionId?: string | null; laneId?: string | null } | null): void => {
     if (visible && !input?.chatSessionId && !input?.laneId) lastBrowserInput = Date.now();
   };
+  const isAgentCall = (input: { chatSessionId?: string | null; laneId?: string | null }): boolean =>
+    Boolean(input.chatSessionId || input.laneId);
+  /** A tab an agent opened and no person took over. */
+  const isAgentWorkTab = (tab: BrowserTabState): boolean => tab.openedBy === "chat" && !tab.keptByPerson;
+  /**
+   * Whether an agent's call may put its tab in front.
+   *
+   * Only over a tab of its own, while the person is not using the page. The
+   * front tab is one value for the whole project, so any other answer takes
+   * away the person's page, or the page another lane's chat shows them. A call
+   * with `--panel` is no exception here: its `open-request` names the chat, and
+   * the pane brings the tab forward when that chat is the one on screen.
+   */
+  const agentMayTakeFront = (input: { chatSessionId?: string | null; laneId?: string | null }): boolean => {
+    const front = activeTab();
+    if (!front) return true;
+    return isAgentWorkTab(front) && tabMatchesOwnerInput(front, input)
+      && !inspecting && !(visible && Date.now() - lastBrowserInput <= 5_000);
+  };
   const followNewTab = (input: BuiltInBrowserCreateTabArgs) => {
     if (!activeTabId) return true;
-    if ("background" in input && input.background === true) return false;
-    if (visible && (input.chatSessionId || input.laneId)) {
-      return !inspecting && Date.now() - lastBrowserInput > 5_000;
+    if (input.background === true) return false;
+    if (isAgentCall(input) && (visible || input.openPanel === true || input.activate === false)) {
+      return agentMayTakeFront(input);
     }
     return input.openPanel === true || input.activate !== false;
   };
@@ -3997,11 +4038,10 @@ function createBuiltInBrowserWindowService(args: {
    */
   const tabLimitError = (input: Pick<BuiltInBrowserClaimArgs, "laneId" | "chatSessionId"> = {}): Error => {
     const live = tabs.filter((tab) => !tab.webContents.isDestroyed());
-    const agentWork = (tab: BrowserTabState): boolean => tab.openedBy === "chat" && !tab.keptByPerson;
     const describe = (tab: BrowserTabState): string => `${tab.id} (${emptyToNull(tab.webContents.getURL()) ?? "blank"})`;
-    const own = live.filter((tab) => agentWork(tab) && tabMatchesOwnerInput(tab, input));
-    const free = live.filter((tab) => agentWork(tab) && !own.includes(tab) && isUnownedTab(tab));
-    const byPerson = live.filter((tab) => !agentWork(tab)).length;
+    const own = live.filter((tab) => isAgentWorkTab(tab) && tabMatchesOwnerInput(tab, input));
+    const free = live.filter((tab) => isAgentWorkTab(tab) && !own.includes(tab) && isUnownedTab(tab));
+    const byPerson = live.filter((tab) => !isAgentWorkTab(tab)).length;
     const heldByOthers = live.length - own.length - free.length - byPerson;
     const parts: string[] = [];
     if (own.length > 0) parts.push(`Your tabs: ${own.map(describe).join(", ")}.`);
@@ -4023,11 +4063,14 @@ function createBuiltInBrowserWindowService(args: {
     pruneDestroyedTabs();
     const matches = (entry: BrowserTabState): boolean => tabMatchesOwnerInput(entry, input) && accept(entry);
     // Prefer the tab the user most recently activated for this lane; otherwise
-    // fall back to the newest matching tab (reverse creation order) so a lane
-    // with multiple owned tabs doesn't keep driving the oldest one.
+    // fall back to the caller's current tab: the newest, or the one it switched
+    // to since, so a lane with several owned tabs doesn't keep driving the oldest.
     const current = activeTab();
     if (current && matches(current)) return current;
-    return [...tabs].reverse().find(matches) ?? null;
+    return tabs.filter(matches).reduce<BrowserTabState | null>(
+      (best, tab) => (best && best.agentCurrentAtMs > tab.agentCurrentAtMs ? best : tab),
+      null,
+    );
   };
 
   const clearSelectionInternal = (): void => {
@@ -5071,6 +5114,7 @@ function createBuiltInBrowserWindowService(args: {
       }
       return {
         action: "allow",
+        overrideBrowserWindowOptions: { webPreferences: { focusOnNavigation: false } },
         createWindow: (options) => {
           const activate = details.disposition !== "background-tab";
           const popupWebContents = (
@@ -5183,6 +5227,7 @@ function createBuiltInBrowserWindowService(args: {
         // A navigation installs a new document/compositor surface; require one
         // fresh 1x1 frame flush before dispatching pointer input to a parked tab.
         captureHoldCompositorFlushed.delete(tab.id);
+        keepNavigatedPageDrawing(tab);
         tab.pendingRestoreUrl = null;
         tab.evictedPendingRequestIds.clear();
         const prevCommittedGen = tab.committedNavGeneration;
@@ -5269,6 +5314,11 @@ function createBuiltInBrowserWindowService(args: {
     wc.on("before-input-event", (_event, input) => {
       if (input.type === "keyDown") noteHumanInput();
     });
+    wc.on("focus", () => {
+      const tab = tabForWebContents(wc);
+      if (tab && tabIsAttendedOnScreen(tab.id)) keyboardTabId = tab.id;
+      else scheduleStrayFocusReturn();
+    });
     // A sleeping tab sent anywhere new (an agent's navigate, a load from
     // elsewhere) is awake on that page: forget the remembered one, or status
     // would keep reporting it and the next wake would restore it over this.
@@ -5342,6 +5392,7 @@ function createBuiltInBrowserWindowService(args: {
       if (tab?.id === lastSelectedTabId) {
         clearSelectionInternal();
       }
+      if (tab) tabCapabilities.syncEmulationScale(tab);
       scheduleStatusEmit();
     });
     wc.on("page-title-updated", () => {
@@ -5467,6 +5518,10 @@ function createBuiltInBrowserWindowService(args: {
     sandbox: true,
     webSecurity: true,
     backgroundThrottling: false,
+    // By default every load takes the keyboard, drawn or not: a background
+    // agent's page took it from the chat box. `focusPageForPerson` gives it to
+    // the page when a person navigates.
+    focusOnNavigation: false,
     // Chromium's own PDF viewer, as in Chrome: a PDF link opens the document
     // in the tab instead of downloading it. Electron gates the viewer on this.
     plugins: true,
@@ -5552,6 +5607,7 @@ function createBuiltInBrowserWindowService(args: {
       findRequestId: null,
       findWaiters: new Set(),
       lastPanelRect: null,
+      agentCurrentAtMs: Date.now(),
     };
     tabsByWebContentsId.set(wc.id, tab);
     return tab;
@@ -5592,8 +5648,13 @@ function createBuiltInBrowserWindowService(args: {
     copyTabOwner(opener, tab);
     copyOpenedBy(opener, tab);
     tab.agentNavigationGuard = opener?.agentNavigationGuard ? { ...opener.agentNavigationGuard } : null;
+    const openerOnScreen = Boolean(opener && tabIsAttendedOnScreen(opener.id));
+    // A page nobody is looking at must not swap the page someone is. With the
+    // pane closed, an agent's own front tab may still hand over to its popup
+    // (a sign-in window), so its next command goes there; nothing is shown.
+    const openerMayLead = Boolean(opener && opener.id === activeTabId && (openerOnScreen || isAgentWorkTab(opener)));
+    const shouldActivate = !activeTab() || (options.activate && openerMayLead);
     tabs = [...tabs, tab];
-    const shouldActivate = options.activate || !activeTab();
     if (shouldActivate) {
       // Clicks in flight and any inspect start still waiting on this tab are
       // dropped now; the teardown itself waits its turn behind them.
@@ -5606,9 +5667,11 @@ function createBuiltInBrowserWindowService(args: {
       clearSelectionInternal();
     }
     attachViewsToCurrentWindow();
-    if (shouldActivate) {
-      requestOpenPanel({ url: popupUrl, tabId: tab.id });
+    if (shouldActivate && openerOnScreen) {
+      requestOpenPanel({ url: popupUrl, tabId: tab.id, laneId: tab.ownerLaneId, chatSessionId: tab.ownerChatSessionId });
     }
+    // Chromium gives a new popup the keyboard, drawn or not.
+    if (!shouldActivate) scheduleStrayFocusReturn();
     emitStatus();
     return tab;
   };
@@ -6051,7 +6114,8 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   /**
-   * Refcounted `beginFrameSubscription` per active `WebContents` on Windows.
+   * Refcounted `beginFrameSubscription` per `WebContents`: held by captures
+   * on Windows, and by `--keep-rendering` where no stand-in window can draw.
    *
    * On Windows, Chromium's Viz compositor throttles `BeginMainFrame` to 1 Hz
    * for a `WebContentsView` that is parked off-screen or hosted in an occluded
@@ -6063,11 +6127,8 @@ function createBuiltInBrowserWindowService(args: {
    * live — including across mid-action tab switches or occluded host windows —
    * with zero idle cost.
    */
-  const windowsFrameSubscriptionCounts = new WeakMap<WebContents, number>();
-  const acquireWindowsFrameSubscription = (tab: BrowserTabState): (() => void) => {
-    if (process.platform !== "win32") {
-      return () => {};
-    }
+  const frameSubscriptionCounts = new WeakMap<WebContents, number>();
+  const holdFrames = (tab: BrowserTabState): (() => void) => {
     const wc = tab.webContents;
     if (
       wc.isDestroyed()
@@ -6076,7 +6137,7 @@ function createBuiltInBrowserWindowService(args: {
     ) {
       return () => {};
     }
-    const current = windowsFrameSubscriptionCounts.get(wc) ?? 0;
+    const current = frameSubscriptionCounts.get(wc) ?? 0;
     if (current === 0) {
       try {
         wc.beginFrameSubscription(true, () => {});
@@ -6084,17 +6145,17 @@ function createBuiltInBrowserWindowService(args: {
         return () => {};
       }
     }
-    windowsFrameSubscriptionCounts.set(wc, current + 1);
+    frameSubscriptionCounts.set(wc, current + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const next = (windowsFrameSubscriptionCounts.get(wc) ?? 1) - 1;
+      const next = (frameSubscriptionCounts.get(wc) ?? 1) - 1;
       if (next > 0) {
-        windowsFrameSubscriptionCounts.set(wc, next);
+        frameSubscriptionCounts.set(wc, next);
         return;
       }
-      windowsFrameSubscriptionCounts.delete(wc);
+      frameSubscriptionCounts.delete(wc);
       if (!wc.isDestroyed()) {
         try {
           wc.endFrameSubscription();
@@ -6103,6 +6164,33 @@ function createBuiltInBrowserWindowService(args: {
         }
       }
     };
+  };
+
+  /** Makes a held off-screen tab draw its page once per wake or navigation. */
+  const flushTabCompositor = async (tab: BrowserTabState, afterPaint = true): Promise<void> => {
+    if (tabIsAttendedOnScreen(tab.id) || captureHoldCompositorFlushed.has(tab.id)) return;
+    if (captureHoldStartedHidden.has(tab.id) && !captureHoldWarmed.has(tab.id)) {
+      await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
+    }
+    if (afterPaint && !tab.webContents.isDestroyed()) await waitForObservationPaint(tab);
+    if (!tab.webContents.isDestroyed() && typeof tab.webContents.capturePage === "function") {
+      try {
+        await withTimeout(
+          tab.webContents.capturePage({ x: 0, y: 0, width: 1, height: 1 }),
+          COMPOSITOR_FLUSH_TIMEOUT_MS,
+          `compositor flush timed out after ${COMPOSITOR_FLUSH_TIMEOUT_MS}ms`,
+        );
+      } catch (error) {
+        surfacedTabIds.delete(tab.id);
+        logger()?.debug("built_in_browser.compositor_flush_failed", {
+          tabId: tab.id,
+          err: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
+    }
+    captureHoldCompositorFlushed.add(tab.id);
+    captureHoldWarmed.add(tab.id);
   };
 
   /**
@@ -6120,43 +6208,12 @@ function createBuiltInBrowserWindowService(args: {
     try {
       await ensureTabThawed(tab);
       await waitForWarmToFinish(tab.id);
-      releaseFrameSubscription = acquireWindowsFrameSubscription(tab);
+      if (process.platform === "win32") releaseFrameSubscription = holdFrames(tab);
       // A freshly parked or newly navigated hidden WebContentsView on
       // Electron/macOS drops CDP mouse events until its compositor commits at
       // least one frame. Flush a 1x1 frame once per wake or navigation so
       // clicks/drags land on the very first action without a prior screenshot.
-      const needsFlush = options?.flushCompositor !== false
-        && !tabIsAttendedOnScreen(tab.id)
-        && !captureHoldCompositorFlushed.has(tab.id);
-      if (needsFlush) {
-        if (captureHoldStartedHidden.has(tab.id) && !captureHoldWarmed.has(tab.id)) {
-          await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
-        }
-        if (!tab.webContents.isDestroyed()) {
-          await waitForObservationPaint(tab);
-        }
-        let flushSucceeded = true;
-        if (!tab.webContents.isDestroyed() && typeof tab.webContents.capturePage === "function") {
-          try {
-            await withTimeout(
-              tab.webContents.capturePage({ x: 0, y: 0, width: 1, height: 1 }),
-              COMPOSITOR_FLUSH_TIMEOUT_MS,
-              `compositor flush timed out after ${COMPOSITOR_FLUSH_TIMEOUT_MS}ms`,
-            );
-          } catch (error) {
-            flushSucceeded = false;
-            surfacedTabIds.delete(tab.id);
-            logger()?.debug("built_in_browser.compositor_flush_failed", {
-              tabId: tab.id,
-              err: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
-        if (flushSucceeded) {
-          captureHoldCompositorFlushed.add(tab.id);
-          captureHoldWarmed.add(tab.id);
-        }
-      }
+      if (options?.flushCompositor !== false) await flushTabCompositor(tab);
       // Parking a recording-viewport tab refits it to scale 1; a capture taken
       // before that lands is the previous pane's shrunk page.
       await settleRecordingViewport(tab);
@@ -6194,21 +6251,70 @@ function createBuiltInBrowserWindowService(args: {
     // ever meant for a window the user is already in, so a window that is not
     // the foreground one is left alone rather than raised from the background.
     //
-    // What that leaves behind, deliberately: parking neither detaches nor hides
-    // the view, so a page that had the caret keeps it while parked off screen.
-    // On a window that is not frontmost nothing else releases that focus, so
-    // when the user next activates the window Chromium restores focus to the
-    // last-focused `WebContents` — the invisible parked page — and keystrokes
-    // go there until they click something. There is no non-activating
-    // `WebContents.blur()` to fix this with; a real fix would have to hand
-    // focus back once the window next becomes focused. Raising a background
-    // window is the worse of the two, so the guard stays.
+    // Parking neither detaches nor hides the view, so a page parked meanwhile
+    // keeps the caret, and Chromium gives it the keyboard back when the user
+    // returns. `handleHostWindowFocus` takes it from there.
     if (!win.isFocused?.()) return;
     try {
       win.webContents?.focus?.();
     } catch {
       // A window mid-teardown has nothing to focus; not worth a log line.
     }
+  };
+
+  /** The page on screen that last had the keyboard; null once the app's own UI took it. */
+  let keyboardTabId: string | null = null;
+  const pageIsFocused = (tab: BrowserTabState): boolean =>
+    !tab.webContents.isDestroyed() && tab.webContents.isFocused?.() === true;
+
+  /**
+   * Take the keyboard from a page the person cannot see: one Chromium focused
+   * as it was created, loaded or parked, or one an agent's script focused. It
+   * goes back to where the person was: the page on screen, or the app.
+   */
+  const returnStrayFocus = (): void => {
+    if (disposed || !win || win.isDestroyed() || !win.isFocused?.()) return;
+    if (!tabs.some((tab) => pageIsFocused(tab) && !tabIsAttendedOnScreen(tab.id))) return;
+    const typingIn = keyboardTabId && tabIsAttendedOnScreen(keyboardTabId) ? tabById(keyboardTabId) : null;
+    if (typingIn) typingIn.webContents.focus();
+    else returnFocusToHostWindow();
+  };
+  let strayFocusCheck: ReturnType<typeof setImmediate> | null = null;
+  /** After the current turn: Chromium is still moving focus when it reports it. */
+  const scheduleStrayFocusReturn = (): void => {
+    if (strayFocusCheck) return;
+    strayFocusCheck = setImmediate(() => {
+      strayFocusCheck = null;
+      returnStrayFocus();
+    });
+  };
+
+  /** The user came back to the window: the keyboard goes to what they can see. */
+  const handleHostWindowFocus = (): void => {
+    // The page they left with the keyboard was parked while they were away.
+    if (keyboardTabId && !tabIsAttendedOnScreen(keyboardTabId)) {
+      const front = activeTab();
+      const pageOnScreenHasIt = front != null && tabIsAttendedOnScreen(front.id) && pageIsFocused(front);
+      if (win && !win.isDestroyed() && win.isFocused?.()) keyboardTabId = null;
+      if (!pageOnScreenHasIt) returnFocusToHostWindow();
+    }
+    returnStrayFocus();
+    // macOS and Wayland can settle the restored focus after this event.
+    scheduleStrayFocusReturn();
+  };
+
+  /**
+   * A person sent this page somewhere (address bar, reload, back): the keyboard
+   * goes to it, as in any browser. Now rather than when the page arrives, so a
+   * slow page never takes it from what they moved on to.
+   */
+  const focusPageForPerson = (
+    tab: BrowserTabState,
+    input: { chatSessionId?: string | null; laneId?: string | null; agentCaller?: boolean },
+  ): void => {
+    if (isAgentCall(input) || input.agentCaller === true) return;
+    if (!tabIsAttendedOnScreen(tab.id) || !win?.isFocused?.() || tab.webContents.isDestroyed()) return;
+    tab.webContents.focus?.();
   };
 
   /* ── Recording viewport (see `builtInBrowserRecordingViewport.ts`) ─────── */
@@ -6228,10 +6334,15 @@ function createBuiltInBrowserWindowService(args: {
 
   /**
    * The DAEX window draws nothing now: a page in use is drawn by the stand-in window until it is back. The pane's own
-   * page stays there after its first use, so an agent's next step does not move it again.
+   * page stays there after its first use, so an agent's next step does not move it again. A `--keep-rendering` page
+   * nobody is looking at is always drawn there.
    */
   const drawInStandIn = (tab: BrowserTabState, inPane: boolean): boolean => {
-    if (!standIn.supported || !win || win.isDestroyed() || !tab.view || hostWindowIsOnScreen()) return false;
+    if (!standIn.supported || !win || win.isDestroyed() || !tab.view) return false;
+    // A page parked in a window on screen is off that window, so Chromium all
+    // but stops its frames. That is fine for a capture, not for a page that
+    // was asked to keep running.
+    if (hostWindowIsOnScreen() && (inPane || !keepRenderingTabs.has(tab.id))) return false;
     if (!needsParkedSurface(tab.id) && !(inPane && standIn.holds(tab.view))) return false;
     const movedIn = !standIn.holds(tab.view);
     const size = parkedPreviewSize(tab);
@@ -6251,6 +6362,20 @@ function createBuiltInBrowserWindowService(args: {
     applyTabLifecycle(tab, inPane);
     parkedTabIds.add(tab.id);
     return true;
+  };
+
+  /** Stays as it is until someone says otherwise: the next `open` in the tab does not mention it. */
+  const setKeepRendering = (tab: BrowserTabState, on: boolean): void => {
+    if (!on) {
+      keepRenderingTabs.delete(tab.id);
+      keepRenderingFrameHolds.get(tab.id)?.();
+      keepRenderingFrameHolds.delete(tab.id);
+      return;
+    }
+    keepRenderingTabs.add(tab.id);
+    if (!standIn.supported && !keepRenderingFrameHolds.has(tab.id)) {
+      keepRenderingFrameHolds.set(tab.id, holdFrames(tab));
+    }
   };
 
   const attachViewsToCurrentWindow = (): void => {
@@ -6301,6 +6426,7 @@ function createBuiltInBrowserWindowService(args: {
             && (surfacedSize.width !== targetRect.width || surfacedSize.height !== targetRect.height)
           ) {
             surfacedTabIds.delete(tab.id);
+            captureHoldCompositorFlushed.delete(tab.id);
           }
           // Warm first if this view has no surface yet; the timer moves it to
           // the real park point two frames later.
@@ -6368,6 +6494,7 @@ function createBuiltInBrowserWindowService(args: {
       applyTabLifecycle(tab, true);
       if (cameOnScreen) repaintTab(tab);
     }
+    for (const tab of tabs) tabCapabilities.syncEmulationScale(tab);
   };
 
   /**
@@ -6418,6 +6545,20 @@ function createBuiltInBrowserWindowService(args: {
     }
     if (throttle) throttledTabWebContents.add(wc);
     else throttledTabWebContents.delete(wc);
+  };
+  /**
+   * Throttling is off per page, not per tab: the page a navigation brings
+   * starts hidden when the window is covered by another one, and draws no
+   * frame until it is told again.
+   */
+  const keepNavigatedPageDrawing = (tab: BrowserTabState): void => {
+    const wc = tab.webContents;
+    if (wc.isDestroyed() || throttledTabWebContents.has(wc)) return;
+    try {
+      wc.setBackgroundThrottling?.(false);
+    } catch {
+      // A page that is already going away has nothing to draw.
+    }
   };
   const detachedTabMayThrottle = (tab: BrowserTabState): boolean => {
     const wc = tab.webContents;
@@ -6740,6 +6881,9 @@ function createBuiltInBrowserWindowService(args: {
   /** The window stops drawing: a watched page moves to the stand-in window. */
   const WINDOW_CONCEAL_EVENTS = ["minimize", "hide"] as const;
   let winRevealListener: (() => void) | null = null;
+  const noteHostUiFocus = (): void => {
+    keyboardTabId = null;
+  };
 
   const WINDOW_GEOMETRY_EVENTS = [
     "resize",
@@ -6834,6 +6978,7 @@ function createBuiltInBrowserWindowService(args: {
         }
       }
     }
+    if (win && !win.isDestroyed()) asGeometryEmitter(win).removeListener?.("focus", handleHostWindowFocus);
     winGeometryListener = null;
     winRevealListener = null;
     releaseScreenGeometryWatcher?.();
@@ -6843,6 +6988,7 @@ function createBuiltInBrowserWindowService(args: {
         if (!hostWebContents.isDestroyed()) {
           hostWebContents.removeListener("render-process-gone", hostRendererGoneListener);
           hostWebContents.removeListener("destroyed", hostRendererGoneListener);
+          hostWebContents.removeListener("focus", noteHostUiFocus);
         }
       } catch {
         // ignore teardown races
@@ -6878,6 +7024,7 @@ function createBuiltInBrowserWindowService(args: {
         // A platform without one of these events is not a failure.
       }
     }
+    windowEmitter.on?.("focus", handleHostWindowFocus);
     releaseScreenGeometryWatcher = addScreenGeometryWatcher(() => scheduleParkedViewRecheck());
     const wc = nextWin.webContents ?? null;
     if (!wc || wc.isDestroyed?.()) return;
@@ -6893,6 +7040,7 @@ function createBuiltInBrowserWindowService(args: {
     try {
       wc.on("render-process-gone", hostRendererGoneListener);
       wc.once("destroyed", hostRendererGoneListener);
+      wc.on("focus", noteHostUiFocus);
     } catch {
       hostWebContents = null;
       hostWebContentsId = null;
@@ -7097,7 +7245,6 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
-  const isAgentWorkTab = (tab: BrowserTabState): boolean => tab.openedBy === "chat" && !tab.keptByPerson;
   const tabBelongsToChat = (tab: BrowserTabState, chatSessionId: string): boolean => (
     tab.ownerChatSessionId === chatSessionId
     || (!tab.ownerChatSessionId && tab.openedByChatSessionId === chatSessionId)
@@ -7795,9 +7942,14 @@ function createBuiltInBrowserWindowService(args: {
     const snapshot = handoffSnapshot(handoff)!;
     emit({ type: "handoff-started", tabId: tab.id, handoff: snapshot, startedAt: handoff.startedAt });
     // Reveal the pane through the same open-request the renderer already honours
-    // only when the window is on the Work tab — a handoff must not yank a user
-    // out of the tab they are actually looking at.
-    requestOpenPanel({ tabId: tab.id });
+    // only when this chat is the one on screen: a handoff must not yank a user
+    // out of what they are actually looking at. Elsewhere the chat's sign-in
+    // card opens the tab.
+    requestOpenPanel({
+      tabId: tab.id,
+      laneId: snapshot.requestedByLaneId ?? handoff.previousOwner.laneId,
+      chatSessionId: snapshot.requestedByChatSessionId ?? handoff.previousOwner.chatSessionId,
+    });
     emitStatus();
     notifyHandoffListener({ kind: "started", tabId: tab.id, handoff: snapshot });
     logger()?.info("built_in_browser.handoff_started", {
@@ -7946,6 +8098,8 @@ function createBuiltInBrowserWindowService(args: {
       status,
       tabId,
       url,
+      laneId: stringOrNull(input.laneId),
+      chatSessionId: stringOrNull(input.chatSessionId),
       requestedAt: new Date().toISOString(),
     });
     return scopeStatusForInput(status, input);
@@ -8076,7 +8230,11 @@ function createBuiltInBrowserWindowService(args: {
     const inRequestedSignIn = (tab: BrowserTabState): boolean => (
       (tab.isolation?.partition ?? null) === (isolation?.partition ?? null)
     );
-    const reusableOwnedTab = reuseOwnedTab ? reusableOwnedTabForInput(input, inRequestedSignIn) : null;
+    const isBackground = input.background === true;
+    // A background open never lands in a tab the person opened or took over,
+    // even one attached to this chat: they may be reading or typing in it.
+    const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab) && (!isBackground || isAgentWorkTab(tab));
+    const reusableOwnedTab = reuseOwnedTab ? reusableOwnedTabForInput(input, mayReuse) : null;
     // An isolated open never lands in whatever tab happens to be active: that
     // tab is in some other sign-in.
     let createNewTab = explicitNewTab
@@ -8113,7 +8271,7 @@ function createBuiltInBrowserWindowService(args: {
     // prompt. Deciding before the wait let each of them see "no owned tab yet"
     // and open its own — three example.com tabs for one intent.
     if (reuseOwnedTab && !reusableOwnedTab) {
-      const ownedNow = reusableOwnedTabForInput(input, inRequestedSignIn);
+      const ownedNow = reusableOwnedTabForInput(input, mayReuse);
       if (ownedNow) {
         assertHandoffAllowsAgentAction(ownedNow, input);
         assertTabLeaseAvailable(ownedNow, input);
@@ -8125,16 +8283,14 @@ function createBuiltInBrowserWindowService(args: {
     // it now would lose whatever it signs in to when the wipe lands.
     if (createNewTab && isolation) await isolatedSessions.whenReady(isolation);
     noteHumanChromeAction(input);
-    const isBackground = "background" in input && input.background === true;
     const shouldActivate = (() => {
       if (!activeTabId) return true;
       if (isBackground) return false;
       if (createNewTab) return followNewTab(input);
-      if (input.openPanel === true) return true;
-      if (visible && (input.chatSessionId || input.laneId) && (reuseOwnedTab || input.activate === false)) {
-        return !inspecting && Date.now() - lastBrowserInput > 5_000;
+      if (isAgentCall(input) && (visible || input.openPanel === true || input.activate === false)) {
+        return agentMayTakeFront(input);
       }
-      return input.activate !== false;
+      return input.openPanel === true || input.activate !== false;
     })();
     const targetTabBeforeNavigate = createNewTab ? null : existingTab ?? activeTab();
     const targetIsInspectTab = Boolean(inspecting && targetTabBeforeNavigate && targetTabBeforeNavigate.id === activeTabId);
@@ -8173,10 +8329,10 @@ function createBuiltInBrowserWindowService(args: {
       closeLocalPreview(tab.id);
       localPreviews.set(tab.id, preview);
     }
-    if (input.keepRendering === true) keepRenderingTabs.add(tab.id);
-    else keepRenderingTabs.delete(tab.id);
+    if (input.keepRendering != null) setKeepRendering(tab, input.keepRendering);
     setTabBackgroundThrottling(tab, false);
     attachViewsToCurrentWindow();
+    focusPageForPerson(tab, input);
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
     tab.pendingRestoreUrl = null;
@@ -8188,11 +8344,11 @@ function createBuiltInBrowserWindowService(args: {
     } else {
       await loadUrlSafely(wc, targetUrl);
     }
-    if (input.openPanel && !isBackground && (!createNewTab || tab.id === activeTabId)) {
+    if (input.openPanel && !isBackground) {
       requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
-    return { ...scopeStatusForInput(getStatus(), input), targetTabId: tab.id, targetTabCreated: createNewTab };
+    return { targetTabId: tab.id, targetTabCreated: createNewTab, ...scopeStatusForInput(getStatus(), input) };
   }
 
   async function createTab(input: BuiltInBrowserCreateTabArgs = {}): Promise<BuiltInBrowserStatus> {
@@ -8231,13 +8387,14 @@ function createBuiltInBrowserWindowService(args: {
     if (willActivate && followNewTab(input)) activeTabId = tab.id;
     attachViewsToCurrentWindow();
     if (normalizedUrl) {
+      focusPageForPerson(tab, input);
       await loadUrlSafely(tab.webContents, normalizedUrl);
     }
-    if (input.openPanel && tab.id === activeTabId) {
+    if (input.openPanel && input.background !== true) {
       requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
-    return { ...scopeStatusForInput(getStatus(), input), targetTabId: tab.id, targetTabCreated: true };
+    return { targetTabId: tab.id, targetTabCreated: true, ...scopeStatusForInput(getStatus(), input) };
   }
 
   /**
@@ -8278,6 +8435,15 @@ function createBuiltInBrowserWindowService(args: {
     await prepareAgentReadTabAsync(tab, input, "The agent requested access to switch to this browser tab.");
     noteHumanChromeAction(input);
     const wasDifferentTab = tab.id !== activeTabId;
+    if (wasDifferentTab && isAgentCall(input) && !agentMayTakeFront(input)) {
+      // The agent's own current tab moves; the person's page stays in front.
+      tab.agentCurrentAtMs = Date.now();
+      if (input.openPanel) {
+        requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+      }
+      emitStatus();
+      return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
+    }
     if (!wasDifferentTab && !input.openPanel && !tab.sleeping) {
       return scopeStatusForInput(getStatus(), input);
     }
@@ -8324,6 +8490,7 @@ function createBuiltInBrowserWindowService(args: {
     const index = tabs.indexOf(closing);
     if (index < 0) return { ...scopeStatusForInput(getStatus(), input), closedTab };
     const [removed] = tabs.splice(index, 1);
+    const hadKeyboard = keyboardTabId === tabId;
     if (removed) {
       parkedTabIds.delete(removed.id);
       loginOffers.forgetTab(removed.id);
@@ -8360,10 +8527,19 @@ function createBuiltInBrowserWindowService(args: {
       clearSelectionInternal();
     }
     if (activeTabId === tabId) {
-      activeTabId = tabs[Math.max(0, index - 1)]?.id ?? tabs[0]?.id ?? null;
+      // The nearest tab of the same lane, so closing one lane's page does not
+      // put another lane's in its place while this one still has its own.
+      const laneOf = (tab: BrowserTabState): string | null => tab.groupLaneId ?? tab.ownerLaneId;
+      const beside = [...tabs.slice(0, index).reverse(), ...tabs.slice(index)];
+      activeTabId = (beside.find((tab) => laneOf(tab) === laneOf(closing)) ?? beside[0])?.id ?? null;
     }
     releaseUnusedIsolatedSessions();
     attachViewsToCurrentWindow();
+    // The page that had the keyboard is gone; without this no one has it.
+    if (hadKeyboard) {
+      keyboardTabId = null;
+      returnFocusToHostWindow();
+    }
     emitStatus();
     return { ...scopeStatusForInput(getStatus(), input), closedTab };
   }
@@ -8377,8 +8553,9 @@ function createBuiltInBrowserWindowService(args: {
     reclaimTabForHumanNavigation(tab, input);
     armAgentNavigationGuard(tab, input);
     tab.webContents.reload();
+    focusPageForPerson(tab, input);
     emitStatus();
-    return scopeStatusForInput(getStatus(), input);
+    return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
   }
 
   async function goBack(input: BuiltInBrowserTabTargetArgs = {}): Promise<BuiltInBrowserStatus> {
@@ -8391,8 +8568,9 @@ function createBuiltInBrowserWindowService(args: {
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
     if (wc.canGoBack()) wc.goBack();
+    focusPageForPerson(tab, input);
     emitStatus();
-    return scopeStatusForInput(getStatus(), input);
+    return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
   }
 
   async function goForward(input: BuiltInBrowserTabTargetArgs = {}): Promise<BuiltInBrowserStatus> {
@@ -8405,8 +8583,9 @@ function createBuiltInBrowserWindowService(args: {
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
     if (wc.canGoForward()) wc.goForward();
+    focusPageForPerson(tab, input);
     emitStatus();
-    return scopeStatusForInput(getStatus(), input);
+    return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
   }
 
   /**
@@ -8617,9 +8796,16 @@ function createBuiltInBrowserWindowService(args: {
       await waitForObservationPaint(tab);
       await tabCapabilities.settleEmulation(tab);
     }
-    if (!captureHoldStartedHidden.has(tab.id)) return await captureTabPixels(tab);
+    const startedHidden = captureHoldStartedHidden.has(tab.id);
     const deadline = Date.now() + HIDDEN_TAB_PAINT_BUDGET_MS;
-    if (!captureHoldWarmed.has(tab.id)) await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
+    if (!tabIsAttendedOnScreen(tab.id)) {
+      // An animation starts with the page's first drawn frame. Chromium holds
+      // that back for 500 ms while a new page shows no content, which a page
+      // that fades in does not. Asking for a frame ends the hold.
+      await flushTabCompositor(tab, false);
+      await waitForEntranceAnimations(tab, startedHidden);
+    }
+    if (!startedHidden) return await captureTabPixels(tab);
     let pixels = await captureTabPixels(tab);
     let blank = imageLooksBlank(pixels.image);
     // `about:blank` is meant to be blank; waiting would only add a second.
@@ -8660,13 +8846,16 @@ function createBuiltInBrowserWindowService(args: {
     let emulatedCaptureError: unknown = null;
     if (tab.emulation) {
       try {
-        return await captureCdpPixels(wc);
+        return await tabCapabilities.withSteadyEmulation(tab, () => captureCdpPixels(wc));
       } catch (error) {
         emulatedCaptureError = error;
         logger()?.debug("built_in_browser.emulated_capture_failed", {
           tabId: tab.id,
           err: error instanceof Error ? error.message : String(error),
         });
+        // A render that timed out can leave its own metrics on the page.
+        tabCapabilities.reapplyTabEmulation(tab);
+        await tabCapabilities.settleEmulation(tab);
       }
     }
     try {
@@ -8722,6 +8911,47 @@ function createBuiltInBrowserWindowService(args: {
       }
     }
   };
+
+  /**
+   * Let a page nobody was watching finish appearing. Its animations start with
+   * the first frame it draws, which is this capture's, so a page that fades in
+   * was caught at its first, transparent step.
+   *
+   * Only for what ends soon: a spinner, a progress bar or a paused animation
+   * is never waited for. An animation run by script leaves no trace but the
+   * styles it writes, so those are watched too, for a page just woken.
+   */
+  async function waitForEntranceAnimations(tab: BrowserTabState, justWoken: boolean): Promise<void> {
+    if (tab.webContents.isDestroyed() || typeof tab.webContents.executeJavaScriptInIsolatedWorld !== "function") return;
+    await withTimeout(tab.webContents.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
+      code: `new Promise((done) => {
+        const until = performance.now() + ${ENTRANCE_ANIMATION_BUDGET_MS};
+        const scriptUntil = performance.now() + ${justWoken ? SCRIPTED_ENTRANCE_BUDGET_MS : 0};
+        let wrote = false;
+        let still = 0;
+        const styles = new MutationObserver(() => { wrote = true; });
+        styles.observe(document, { subtree: true, attributes: true, attributeFilter: ["style"] });
+        const finish = () => { styles.disconnect(); clearTimeout(stop); done(true); };
+        const stop = setTimeout(finish, ${ENTRANCE_ANIMATION_BUDGET_MS});
+        const ending = () => document.getAnimations().some((animation) => {
+          if (animation.playState !== "running" || animation.timeline !== document.timeline) return false;
+          const end = Number(animation.effect && animation.effect.getComputedTiming().endTime);
+          const left = (end - Number(animation.currentTime)) / Math.abs(animation.playbackRate || 1);
+          return Number.isFinite(left) && left <= until - performance.now();
+        });
+        const step = () => {
+          const moving = ending() || (wrote && performance.now() < scriptUntil);
+          wrote = false;
+          still = moving ? 0 : still + 1;
+          if (still >= 2 || performance.now() >= until) finish();
+          else requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      })`,
+    }]), ENTRANCE_ANIMATION_BUDGET_MS + 200, "Entrance animations timed out").catch((error) => {
+      logger()?.debug("built_in_browser.entrance_animation_wait_failed", { tabId: tab.id, err: String(error) });
+    });
+  }
 
   async function waitForObservationPaint(tab: BrowserTabState): Promise<void> {
     if (tab.webContents.isDestroyed() || typeof tab.webContents.executeJavaScriptInIsolatedWorld !== "function") return;
@@ -9418,7 +9648,7 @@ function createBuiltInBrowserWindowService(args: {
     // here — the single choke point for close, crash-prune and dispose — rather
     // than leaving the chat's hand raised against a tab that no longer exists.
     endHandoffForClosedTab(tab);
-    keepRenderingTabs.delete(tab.id);
+    setKeepRendering(tab, false);
     closeLocalPreview(tab.id);
     // Nothing may publish a tally or activity wakeup for a tab that is going away.
     cancelPendingTabDiagnostics(tab.id);
@@ -9989,9 +10219,10 @@ function createBuiltInBrowserWindowService(args: {
     wc: WebContents,
     dom: BuiltInBrowserDomSnapshot,
   ): Promise<BuiltInBrowserScreenshot | null> => {
-    if (!dom.elements.length) return null;
+    const inView = dom.elements.filter((element) => element.offscreen !== true);
+    if (!inView.length) return null;
     const payload = {
-      elements: dom.elements.slice(0, MAX_ELEMENT_MAP_ELEMENTS),
+      elements: inView.slice(0, MAX_ELEMENT_MAP_ELEMENTS),
     };
     await evaluateElementMapOverlay(wc, payload);
     try {
@@ -10142,9 +10373,11 @@ function createBuiltInBrowserWindowService(args: {
     viewportMetrics: Record<string, unknown> | null;
     pageGuard?: unknown;
   }> => {
-    const maxElements = normalizeObservationMaxElements(input.maxElements);
+    const wholePage = input.wholePage === true;
+    const maxElements = normalizeObservationMaxElements(input.maxElements ?? (wholePage ? MAX_OBSERVATION_MAX_ELEMENTS : undefined));
     const result = await evaluateBrowserDom(wc, {
       maxElements,
+      ...(wholePage ? { wholePage: true } : {}),
       ...(includePageGuard ? { includePageGuard: true } : {}),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
@@ -10166,6 +10399,7 @@ function createBuiltInBrowserWindowService(args: {
           wc,
           baseSnapshot,
           maxElements,
+          wholePage,
         ),
         { keepWarmMs: CDP_WARM_IDLE_MS },
       ).catch((error) => {
@@ -10640,6 +10874,11 @@ function createBuiltInBrowserWindowService(args: {
           lastUnmetReason = check.reason;
         } catch (error) {
           lastError = error instanceof Error ? error.message : String(error);
+        }
+        // A closed tab answers every wait at once: without this the loop spins
+        // on the main thread until the deadline.
+        if (tab.webContents.isDestroyed()) {
+          throw new AdeExpectedError(`Browser tab ${tab.id} closed while waiting.`, "user");
         }
         const now = Date.now();
         const remainingMs = deadline - now;
@@ -11157,6 +11396,10 @@ function createBuiltInBrowserWindowService(args: {
       else presenceHolds.releaseHoldForTab(tabId);
     },
     waitForObservationPaint: (tab) => withCaptureSurface(tab, () => waitForObservationPaint(tab), { flushCompositor: false }),
+    waitForHiddenPagePaint: async (tab) => {
+      if (tabIsAttendedOnScreen(tab.id)) return;
+      await withCaptureSurface(tab, () => waitForObservationPaint(tab), { flushCompositor: false });
+    },
     // A parked tab is boxed at its device's size (see `parkedPreviewRect`).
     onTabEmulationChanged: () => attachViewsToCurrentWindow(),
     // In front of the person: the pane's tab, in a window that has focus.
@@ -11251,6 +11494,8 @@ function createBuiltInBrowserWindowService(args: {
     /** Its pages have a window to be drawn in (on screen or parked). */
     hasWindow: (): boolean => Boolean(win && !win.isDestroyed()),
     detachFromWindow,
+    /** The window's pane is showing this collection. */
+    isShowingPane: (): boolean => visible,
     getStatus,
     getStatusForInput,
     /**

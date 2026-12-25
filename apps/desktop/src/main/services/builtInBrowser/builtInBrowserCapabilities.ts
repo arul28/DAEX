@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { resolvePathWithinRoot } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
 import { redactSecretTokens } from "../../../shared/secretTokenShapes";
@@ -547,6 +548,14 @@ function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readon
   return false;
 }
 
+/** Where a file can be put so that an upload may read it. */
+function uploadFolderHint(roots: readonly string[]): string {
+  const adeDirs: readonly string[] = ADE_DIR_NAMES;
+  const temporary = roots.filter((root) =>
+    root === path.resolve(tmpdir()) || (path.basename(root) === "tmp" && adeDirs.includes(path.basename(path.dirname(root)))));
+  return temporary.join(" or ") || roots[0] || "the project";
+}
+
 export function resolveBuiltInBrowserUploadPaths(
   rawPaths: readonly unknown[],
   roots: readonly string[],
@@ -618,7 +627,8 @@ export function resolveBuiltInBrowserUploadPaths(
       }
     }
     throw new Error(
-      `Browser upload path is outside the allowed roots (${normalizedRoots.join(", ")}): ${path.resolve(candidate)}`,
+      `Browser upload path is outside the allowed roots (${normalizedRoots.join(", ")}): ${path.resolve(candidate)}. `
+      + `Copy the file into ${uploadFolderHint(normalizedRoots)} and upload the copy.`,
     );
   });
 }

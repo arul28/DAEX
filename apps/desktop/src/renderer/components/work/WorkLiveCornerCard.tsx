@@ -73,6 +73,7 @@ import { showToast } from "../app/toast/toastStore";
 import { fgTint } from "../lanes/laneDesignTokens";
 import { cssZoomOf } from "../../lib/webZoom";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { browserOpenRequestMatchesOwner } from "../../lib/pendingRemoteBrowserOpens";
 import { useTicker } from "../../lib/ticker";
 import { useAndroidLaneDeviceCard } from "../android/useAndroidLaneDeviceCard";
 import { useAndroidRecording } from "../android/useAndroidRecording";
@@ -366,6 +367,8 @@ export function WorkLiveCornerCard({
   /** The chat on screen, for the feed handlers, which outlive a chat switch. */
   const chatSessionIdRef = useRef(chatSessionId);
   chatSessionIdRef.current = chatSessionId;
+  const sessionLaneIdRef = useRef(sessionLaneId);
+  sessionLaneIdRef.current = sessionLaneId;
 
   /**
    * Records that a tool did something.
@@ -412,8 +415,13 @@ export function WorkLiveCornerCard({
     if (event.type === "status" || event.type === "open-request") {
       const signature = chatBrowserActivitySignature(event.status, runtimePinRef.current, chatSessionIdRef.current);
       // An "open-request" is somebody asking for the browser, so it always
-      // counts; a plain status only counts when something actually changed.
-      if (event.type === "open-request" || signature !== browserSignatureRef.current) {
+      // counts, unless another chat's agent asked; a plain status only counts
+      // when something actually changed.
+      const askedHere = event.type === "open-request" && (
+        (!event.chatSessionId && !event.laneId)
+        || browserOpenRequestMatchesOwner(event, { sessionId: chatSessionIdRef.current, laneId: sessionLaneIdRef.current })
+      );
+      if (askedHere || signature !== browserSignatureRef.current) {
         browserSignatureRef.current = signature;
         bump("browser");
       }

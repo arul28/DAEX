@@ -432,7 +432,7 @@ function domElementTable(elements: JsonObject[]): string {
     ];
     if (hasContext) base.push(asString(element.context) ?? "");
     base.push(
-      x === "" || y === "" ? "" : `${x},${y}`,
+      x === "" || y === "" ? "" : `${x},${y}${element.offscreen === true ? " (off screen)" : ""}`,
       linkHint(element.href) ?? element.selector,
     );
     return base;

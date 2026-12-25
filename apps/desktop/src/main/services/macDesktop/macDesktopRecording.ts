@@ -318,19 +318,22 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     stopperChatSessionId: string | null,
     reason: MacDesktopRecordingStopReason,
     fileProof = true,
+    stopCaption: string | null = null,
   ): Promise<MacDesktopRecordingStatus> => {
+    const fileLate = (ended: MacDesktopRecordingStatus): Promise<MacDesktopRecordingStatus> =>
+      fileEndedRecording(laneId, ended, stopperChatSessionId, fileProof, stopCaption);
     const inFlight = stopping.get(laneId);
     if (inFlight) {
       return inFlight.then((ended) => {
         if (reason === "requested") uncollected.clearIfValue(laneId, ended);
-        return ended;
+        return fileLate(ended);
       });
     }
     if (!recordings.get(laneId)?.running && reason === "requested") {
       const ended = uncollected.take(laneId);
-      if (ended) return Promise.resolve(ended);
+      if (ended) return fileLate(ended);
     }
-    const run = finishUserRecording(laneId, stopperChatSessionId, reason, fileProof);
+    const run = finishUserRecording(laneId, stopperChatSessionId, reason, fileProof, stopCaption);
     stopping.set(laneId, run);
     const forget = (): void => {
       if (stopping.get(laneId) === run) stopping.delete(laneId);
@@ -339,11 +342,93 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     return run;
   };
 
+  /** Files a finished recording as proof; the id, or null when that failed. */
+  const fileAsProof = async (laneId: string, video: {
+    filePath: string;
+    chatSessionId: string | null;
+    title: string;
+    lead: string;
+    finished: MacDesktopRecordingStatus;
+    demo: DemoArtifactMetadata | null;
+    recordedTo: string;
+  }): Promise<string | null> => {
+    const { finished } = video;
+    const filed = await deps.observations.ingestProof({
+      laneId,
+      chatSessionId: video.chatSessionId,
+      toolName: "desktop record",
+      title: video.title,
+      caption: recordingProofDescription(video.lead, finished, video.demo),
+      filePath: video.filePath,
+      kind: "video_recording",
+      metadata: {
+        durationMs: finished.durationMs,
+        wallDurationMs: finished.wallDurationMs,
+        idleCutMs: finished.idleCutMs,
+        stopReason: finished.stopReason,
+        ...(video.demo ? { demo: video.demo } : {}),
+      },
+      // ADE's own recorder wrote this file between these two times. Without
+      // it the broker read an agent's recording started in an earlier turn
+      // as a video "recorded before this request".
+      provenance: {
+        source: "ade-recorder",
+        recordedFrom: finished.startedAt,
+        recordedTo: video.recordedTo,
+      },
+    }).catch((error: unknown) => {
+      deps.logger.warn("mac_desktop.recording_proof_failed", {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
+    const proofArtifactId = filed?.artifacts[0]?.id ?? null;
+    if (proofArtifactId) deps.onRecordingFiled?.();
+    return proofArtifactId;
+  };
+
+  /**
+   * A caption given to the stop of a recording that had already ended (it ran
+   * out, or another stop was first) and was filed nowhere: file it now. One
+   * that is filed keeps the title it was filed under.
+   */
+  const fileEndedRecording = async (
+    laneId: string,
+    ended: MacDesktopRecordingStatus,
+    stopperChatSessionId: string | null,
+    fileProof: boolean,
+    stopCaption: string | null,
+  ): Promise<MacDesktopRecordingStatus> => {
+    if (!stopCaption || !ended.filePath || ended.proofArtifactId || ended.lastError) return ended;
+    const startedAtMs = ended.startedAt ? Date.parse(ended.startedAt) : Number.NaN;
+    const recordedTo = Number.isFinite(startedAtMs) ? startedAtMs + (ended.wallDurationMs ?? 0) : deps.now();
+    const status: MacDesktopRecordingStatus = {
+      ...ended,
+      caption: stopCaption,
+      proofArtifactId: fileProof ? await fileAsProof(laneId, {
+        filePath: ended.filePath,
+        chatSessionId: ended.chatSessionId ?? stopperChatSessionId,
+        title: stopCaption,
+        lead: stopCaption,
+        finished: ended,
+        demo: null,
+        recordedTo: new Date(recordedTo).toISOString(),
+      }) : null,
+    };
+    if (recordings.get(laneId) === ended) {
+      recordings.set(laneId, status);
+      deps.emit({ type: "recording-changed", status });
+    }
+    return status;
+  };
+
   const finishUserRecording = async (
     laneId: string,
     stopperChatSessionId: string | null,
     reason: MacDesktopRecordingStopReason,
     fileProof: boolean,
+    stopCaption: string | null,
   ): Promise<MacDesktopRecordingStatus> => {
     const existing = recordings.get(laneId);
     if (!existing?.running) {
@@ -454,48 +539,25 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     // The pane always sends one; an agent has to write its own. The one
     // exception is the cap: a chat's recording that ran out files itself, as
     // the Apple device's does, under "Mac Desktop recording · {lane} · 0:23".
-    const capFiled = !existing.caption && (isLimitStop(reason) || (reason as string) === "interrupted") && Boolean(existing.chatSessionId);
-    const caption = existing.caption
+    const givenCaption = stopCaption ?? existing.caption;
+    const capFiled = !givenCaption && (isLimitStop(reason) || (reason as string) === "interrupted") && Boolean(existing.chatSessionId);
+    const caption = givenCaption
       ?? (capFiled
         ? `${macDesktopPaneCaption("recording", await Promise.resolve(deps.resolveLaneName?.(laneId)).catch(() => null), productName)} · ${captionDuration(finished)}`
         : null);
-    let proofArtifactId: string | null = null;
-    if (caption && filePath && fileProof) {
-      const filed = await deps.observations.ingestProof({
-        laneId,
+    const proofArtifactId = caption && filePath && fileProof
+      ? await fileAsProof(laneId, {
+        filePath,
         // The owner, not whoever stopped it: a recording started in one chat
         // and stopped from another (or by the cap) is still the first chat's.
         chatSessionId: existing.chatSessionId ?? stopperChatSessionId,
-        toolName: "desktop record",
         title: caption,
-        caption: recordingProofDescription(existing.caption ?? defaultRecordingDescription(productName), finished, demo),
-        filePath,
-        kind: "video_recording",
-        metadata: {
-          durationMs: lengths.durationMs,
-          wallDurationMs: lengths.wallDurationMs,
-          idleCutMs: lengths.idleCutMs,
-          stopReason: reason,
-          ...(demo ? { demo } : {}),
-        },
-        // ADE's own recorder wrote this file between these two times. Without
-        // it the broker read an agent's recording started in an earlier turn
-        // as a video "recorded before this request".
-        provenance: {
-          source: "ade-recorder",
-          recordedFrom: existing.startedAt,
-          recordedTo,
-        },
-      }).catch((error: unknown) => {
-        deps.logger.warn("mac_desktop.recording_proof_failed", {
-          laneId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return null;
-      });
-      proofArtifactId = filed?.artifacts[0]?.id ?? null;
-      if (proofArtifactId) deps.onRecordingFiled?.();
-    }
+        lead: givenCaption ?? defaultRecordingDescription(productName),
+        finished,
+        demo,
+        recordedTo,
+      })
+      : null;
     const status: MacDesktopRecordingStatus = {
       ...finished,
       caption,
@@ -641,8 +703,10 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       return status;
     },
 
-    async stopRecording(args: { laneId: string; chatSessionId?: string | null; proof?: boolean | null }): Promise<MacDesktopRecordingStatus> {
-      return await stopUserRecording(args.laneId.trim(), args.chatSessionId?.trim() || null, "requested", args.proof !== false);
+    async stopRecording(args: { laneId: string; caption?: string | null; chatSessionId?: string | null; proof?: boolean | null }): Promise<MacDesktopRecordingStatus> {
+      return await stopUserRecording(
+        args.laneId.trim(), args.chatSessionId?.trim() || null, "requested", args.proof !== false, args.caption?.trim() || null,
+      );
     },
 
     /**

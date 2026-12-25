@@ -436,6 +436,8 @@ export type BuiltInBrowserTabCapabilityDeps = {
   /** Remote frame reads need a surface, but never extend an agent's presence. */
   onLocalPreviewChanged?: (tabId: string, watching: boolean) => void;
   waitForObservationPaint: (tab: BrowserTabState) => Promise<void>;
+  /** The same for a tab that is off screen; returns at once for the one on screen. */
+  waitForHiddenPagePaint: (tab: BrowserTabState) => Promise<void>;
   /** A device preset changed the size this tab is drawn at, so a parked view must be re-placed. */
   onTabEmulationChanged?: (tabId: string) => void;
   /**
@@ -698,6 +700,37 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
 
   const lastEmulationChangedAtMs = (tab: BrowserTabState): number => emulationChangedAtMs.get(tab) ?? 0;
 
+  /** Chromium draws the device at another scale than the pane shows it at now. */
+  const emulationScaleIsStale = (tab: BrowserTabState): boolean => {
+    const applied = appliedEmulationScales.get(tab);
+    return applied !== undefined && applied !== clampBuiltInBrowserEmulationViewScale(emulationViewScale(tab.id));
+  };
+
+  /**
+   * Re-applies the override when the tab moved to a place with another fit:
+   * into the pane, or out of it, by a tab switch that changed no pane size.
+   */
+  const syncEmulationScale = (tab: BrowserTabState): void => {
+    if (tab.emulation && !emulationChains.has(tab) && emulationScaleIsStale(tab)) reapplyTabEmulation(tab);
+  };
+
+  /**
+   * Run a CDP screenshot with no override change under it. Chromium saves the
+   * device metrics, renders, and puts them back, so an override that lands in
+   * between is lost, and the page stays at the old size.
+   */
+  const withSteadyEmulation = <T>(tab: BrowserTabState, task: () => Promise<T>): Promise<T> => {
+    const run = (emulationChains.get(tab) ?? Promise.resolve()).then(task);
+    const settled = run.then(() => undefined, () => undefined);
+    emulationChains.set(tab, settled);
+    void settled.finally(() => {
+      if (emulationChains.get(tab) !== settled) return;
+      emulationChains.delete(tab);
+      syncEmulationScale(tab);
+    });
+    return run;
+  };
+
   /**
    * Re-applies the tab's override after a navigation or fit-scale resize.
    *
@@ -714,6 +747,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       if (!tab.emulation) return;
       if (tab.webContents.isDestroyed() || !tab.webContents.debugger.isAttached()) return;
       await sendEmulationCommands(tab, tab.emulation);
+      // The pane can change its fit, or the tab leave it, while that was sent.
+      if (emulationScaleIsStale(tab)) await sendEmulationCommands(tab, tab.emulation);
       deps.onTabEmulationChanged?.(tab.id);
     }).catch((error) => {
       logger()?.debug("built_in_browser.emulation_reapply_failed", {
@@ -868,6 +903,9 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     return runTracedTabCapability(tab, "readText", input, async () => {
       const wc = tab.webContents;
       if (wc.isDestroyed()) throw new Error(`Browser tab ${tab.id} is closed.`);
+      // Off screen the page may have drawn nothing yet, and streamed content
+      // is put in place by a frame: without one, the text is the app's shell.
+      await deps.waitForHiddenPagePaint(tab);
       const raw = await wc.executeJavaScriptInIsolatedWorld(
         READ_TEXT_ISOLATED_WORLD_ID,
         [{ code: readTextSource(selector) }],
@@ -2509,6 +2547,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   return {
     setEmulation,
     reapplyTabEmulation,
+    syncEmulationScale,
+    withSteadyEmulation,
     settleEmulation,
     lastEmulationChangedAtMs,
     emulationInputScale,

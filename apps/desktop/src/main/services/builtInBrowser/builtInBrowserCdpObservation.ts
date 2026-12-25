@@ -111,6 +111,7 @@ export async function collectCdpSupplementalElements(
   wc: WebContents,
   baseSnapshot: BuiltInBrowserDomSnapshot,
   maxElements: number,
+  wholePage = false,
 ): Promise<BuiltInBrowserElementSnapshot[]> {
   const { sendDebuggerCommand, ensurePageEnabled, normalizeDomWithContext, logger, preserveAutoAttach } = deps;
   const extras: BuiltInBrowserElementSnapshot[] = [];
@@ -118,6 +119,15 @@ export async function collectCdpSupplementalElements(
   if (remaining() <= 0) return extras;
   const viewportW = baseSnapshot.viewport.width || 1280;
   const viewportH = baseSnapshot.viewport.height || 800;
+
+  /** Same rule as the in-page list: in view, or in a whole-page read, scrolled to vertically. */
+  const placeInPage = (frame: { x: number; y: number; width: number; height: number }): { offscreen?: boolean } | null => {
+    if (frame.x + frame.width < 0 || frame.x > viewportW) return null;
+    const offscreen = frame.y + frame.height < 0 || frame.y > viewportH;
+    if (offscreen && !wholePage) return null;
+    return wholePage ? { offscreen } : {};
+  };
+  const collectorInput = () => JSON.stringify({ maxElements: remaining(), ...(wholePage ? { wholePage: true } : {}) });
 
   const isNearDuplicate = (tagName: string | null, center: { x: number; y: number }): boolean => {
     const matches = (b: BuiltInBrowserElementSnapshot) =>
@@ -163,7 +173,7 @@ export async function collectCdpSupplementalElements(
           if (typeof world.executionContextId !== "number") continue;
           const evalRes = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate", {
             contextId: world.executionContextId,
-            expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({ maxElements: remaining() })})`,
+            expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${collectorInput()})`,
             returnByValue: true,
             silent: true,
           });
@@ -174,11 +184,13 @@ export async function collectCdpSupplementalElements(
             if (remaining() <= 0) break;
             const fx = el.frame.x + offsetX;
             const fy = el.frame.y + offsetY;
-            if (fx + el.frame.width < 0 || fy + el.frame.height < 0 || fx > viewportW || fy > viewportH) continue;
+            const place = placeInPage({ x: fx, y: fy, width: el.frame.width, height: el.frame.height });
+            if (!place) continue;
             const center = { x: el.center.x + offsetX, y: el.center.y + offsetY };
             if (isNearDuplicate(el.tagName, center)) continue;
             extras.push({
               ...el,
+              ...place,
               index: baseSnapshot.elements.length + extras.length + 1,
               cdpFrameId: frameId,
               frame: { x: fx, y: fy, width: el.frame.width, height: el.frame.height },
@@ -328,7 +340,7 @@ export async function collectCdpSupplementalElements(
                 wc,
                 "Runtime.evaluate",
                 {
-                  expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${JSON.stringify({ maxElements: remaining() })})`,
+                  expression: `(${AGENT_DOM_COLLECTOR_FUNCTION})(${collectorInput()})`,
                   returnByValue: true,
                   silent: true,
                 },
@@ -341,15 +353,12 @@ export async function collectCdpSupplementalElements(
                 if (remaining() <= 0) break;
                 const mappedFrame = frameToParentRect(el.frame, viewportTransform);
                 const mappedCenter = frameToParentPoint(el.center, viewportTransform);
-                if (
-                  mappedFrame.x + mappedFrame.width < 0
-                  || mappedFrame.y + mappedFrame.height < 0
-                  || mappedFrame.x > viewportW
-                  || mappedFrame.y > viewportH
-                ) continue;
+                const place = placeInPage(mappedFrame);
+                if (!place) continue;
                 if (isNearDuplicate(el.tagName, mappedCenter)) continue;
                 extras.push({
                   ...el,
+                  ...place,
                   index: baseSnapshot.elements.length + extras.length + 1,
                   cdpFrameId: frameInfo.frameId,
                   frame: mappedFrame,
@@ -379,7 +388,8 @@ export async function collectCdpSupplementalElements(
           const bounds = cdpQuadBounds(box.model?.border);
           if (!bounds) continue;
           const { x, y, width, height, center } = bounds;
-          if (width <= 0 || height <= 0 || x + width < 0 || y + height < 0 || x > viewportW || y > viewportH) continue;
+          const place = width > 0 && height > 0 ? placeInPage(bounds) : null;
+          if (!place) continue;
           const tagName = (item.node.localName || item.node.nodeName || "").toLowerCase();
           if (isNearDuplicate(tagName, center)) continue;
           const label =
@@ -406,6 +416,7 @@ export async function collectCdpSupplementalElements(
             disabled: "disabled" in item.attrs || item.attrs["aria-disabled"] === "true",
             ...(editable ? { editable: true } : {}),
             cdpBackendNodeId: backendNodeId,
+            ...place,
             frame: { x, y, width, height },
             center,
           });

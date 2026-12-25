@@ -24,6 +24,7 @@ import type {
   BuiltInBrowserTabMachine,
 } from "../../../../desktop/src/shared/types/builtInBrowser";
 import { DesktopBridgeTimeoutError, DesktopBridgeUnavailableError } from "./desktopBridgeClient";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { createRemoteBrowserBroadcaster } from "./remoteBrowserBroadcast";
 import { nameTabOwners, type DescribeOwners } from "./remoteBrowserOwnerNames";
 import { receiveRemoteCallFiles } from "./remoteBrowserReceivedFiles";
@@ -843,7 +844,16 @@ export function createRemoteBrowserForwarder(args: {
         );
       }
       const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
-      return notTaken.acknowledged ? notTaken : await openOnOwnScreenInstead(notTaken, record);
+      if (notTaken.acknowledged) return notTaken;
+      // Asked to stay out of sight: a window on the lane's screen is not that,
+      // and a tab opened there is not one the next `daex browser` can drive.
+      if (record.background === true) {
+        const next = args.noDesktopNextStep?.(stringOrNull(record.url) ?? "");
+        throw markExpected(new Error(
+          `${BRAND.NAME} Desktop is not running, so no background tab was opened (--background needs its browser). Open ${BRAND.NAME} Desktop and run the command again.${next ? ` To use this machine's own lane screen instead: ${next}` : ""}`,
+        ), "environment");
+      }
+      return await openOnOwnScreenInstead(notTaken, record);
     }
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {
       // Also put it on the other screen: the one the user is talking from,

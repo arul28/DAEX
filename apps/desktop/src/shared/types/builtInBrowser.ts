@@ -81,6 +81,8 @@ export type BuiltInBrowserNavigateArgs = BuiltInBrowserClaimArgs & BuiltInBrowse
   tabId?: string | null;
   newTab?: boolean;
   activate?: boolean;
+  /** Never in front, never the panel, and never a tab the person opened or took over. */
+  background?: boolean;
   reuseOwnedTab?: boolean;
   openPanel?: boolean;
 };
@@ -1033,6 +1035,8 @@ export type BuiltInBrowserSessionsResult = {
 export type BuiltInBrowserCreateTabArgs = BuiltInBrowserClaimArgs & BuiltInBrowserIsolationArgs & {
   url?: string | null;
   activate?: boolean;
+  /** Never in front, never the panel, whatever is on screen. */
+  background?: boolean;
   openPanel?: boolean;
 };
 
@@ -1055,6 +1059,8 @@ export type BuiltInBrowserObservationArgs = BuiltInBrowserTabTargetArgs & {
   includeElementMap?: boolean;
   includeDiagnostics?: boolean;
   maxElements?: number | null;
+  /** List the controls scrolling would reach too, each marked `offscreen` or not. */
+  wholePage?: boolean;
   /**
    * Fail the observation when no screenshot can be captured. Off by default:
    * an observation of a tab whose pixels are unavailable (host window
@@ -1368,6 +1374,12 @@ export type BuiltInBrowserEventPayload =
       status: BuiltInBrowserStatus;
       url: string | null;
       tabId: string | null;
+      /**
+       * The agent that asked; both null when a person did. A pane answers an
+       * agent only for the chat or lane it shows (`browserOpenRequestMatchesOwner`).
+       */
+      laneId: string | null;
+      chatSessionId: string | null;
       requestedAt: string;
     }
   | { type: "selection"; item: BuiltInBrowserContextItem }

@@ -32,6 +32,7 @@ import {
   navigateUrlInAdeBrowser,
   type OpenBuiltInBrowserDetail,
 } from "../../lib/openExternal";
+import { useAgentBrowserOpens } from "../../lib/agentBrowserOpens";
 import { useAppStore } from "../../state/appStore";
 import { BRAND } from "../../../shared/brand";
 
@@ -216,6 +217,14 @@ export function BrowserPage() {
       unsubscribe?.();
     };
   }, []);
+
+  // The docked chat's agent shows its page (`--panel`, a sign-in): this is the pane.
+  useAgentBrowserOpens({
+    enabled: dock.open && dockChatId != null,
+    sessionId: dockChatId,
+    laneId: null,
+    scope: PERSONAL_SCOPE,
+  });
 
   const ambientTurnContext = useCallback((): string | null => {
     const tab = frontTabRef.current;
