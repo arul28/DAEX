@@ -4,11 +4,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBotTexting, type BotTextingDeps } from "./botTexting";
 import type { CloudScoutTextEvent, CloudScoutTexts, CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
-import type { AgentChatEvent, PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
+import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEvent, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
 import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
 import type { BotId } from "../../../../desktop/src/shared/types/bots";
 
 const SCOUT = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa" as BotId;
+const OTHER = "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" as BotId;
 const CHAT = "chat-scout";
 const HOOK = "hook-1";
 
@@ -29,8 +30,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. */
-  const line = { hangs: false, hung: 0, failSend: false, failHost: false };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `opened`: how often a chat was asked for. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0 };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -46,14 +47,17 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   /** What the account says, before this computer has heard it. */
   let news: Row = null;
   let run = 1;
+  /** The scouts whose home this computer is. */
+  const homes = new Set<BotId>([SCOUT]);
   const start = () => {
     const texting = createBotTexting({
       runId: `run-${run}`,
       texting: () => row,
       pull: async () => { if (news) row = news; return true; },
-      isHere: (botId) => botId === SCOUT,
+      isHere: (botId) => homes.has(botId),
       isDeleted: () => false,
       host: async () => {
+        line.opened += 1;
         if (line.failHost) throw new Error("the project didn't open");
         return { chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir };
       },
@@ -87,16 +91,17 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   let texting = start();
   let at = 1;
   return {
-    sent, open, chat, held, account, line,
+    sent, open, chat, held, account, line, homes,
     texting: () => texting,
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
     /** A text or tap arrives; the row goes and comes back, which reconnects and drains. */
     async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
       held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
-      const same = row ?? { botId: SCOUT, at: String(at) };
+      const botId = (event.botId ?? SCOUT) as BotId;
+      const next = row?.botId === botId ? row : { botId, at: String(row ? at += 1 : at) };
       row = null;
       texting.refresh();
-      row = same;
+      row = next;
       texting.refresh();
       await vi.waitFor(() => expect(held.size).toBe(0));
     },
@@ -443,9 +448,53 @@ describe("texting a scout from its home computer", () => {
 
   it("leaves a text for the scout that has just moved to another computer on the relay", async () => {
     const scout = setup();
-    await scout.moved("bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" as BotId, { id: "t9", text: "hi, new scout" });
+    await scout.moved(OTHER, { id: "t9", text: "hi, new scout" });
     expect(scout.held.has("d-t9")).toBe(true);
     expect(scout.chat.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("never gives one scout's text to another when texting moves while the text is on its way", async () => {
+    const scout = setup();
+    scout.homes.add(OTHER);
+    const taken = () => scout.chat.sendMessage.mock.calls.map(([args]) => args.text);
+    // It waited behind a question, and the scout's chat refuses it after the move.
+    scout.open.push(question("q1"));
+    await scout.arrive({ id: "t1", text: "only for the first" });
+    let refuse = (_error: Error): void => {};
+    scout.chat.sendMessage.mockImplementationOnce(() => new Promise<object>((_resolve, reject) => { refuse = reject; }));
+    scout.open.splice(0);
+    scout.emit({ type: "pending_input_resolved", itemId: "q1" });
+    await vi.waitFor(() => expect(taken()).toEqual(["only for the first"]));
+    const said = scout.words();
+    const moved = scout.arrive({ id: "t2", botId: OTHER, text: "hi, other scout" });
+    refuse(new Error("busy"));
+    await moved;
+    expect(taken()).toEqual(["only for the first", "hi, other scout"]);
+    expect(scout.words()).toEqual(said);
+    scout.restart();
+    await scout.arrive({ id: "t3", botId: OTHER, text: "still there?" });
+    expect(taken().slice(2)).toEqual(["still there?"]);
+
+    // A newer text that waited for that one still goes to its own scout, and the other one owes it nothing: what it says in the app stays there.
+    scout.open.push(question("q2"));
+    await scout.arrive({ id: "t4", text: "first again" });
+    let take = (_taken: object): void => {};
+    scout.chat.sendMessage.mockImplementationOnce(() => new Promise<object>((resolve) => { take = resolve; }));
+    scout.open.splice(0);
+    scout.emit({ type: "pending_input_resolved", itemId: "q2" });
+    await vi.waitFor(() => expect(taken().slice(3)).toEqual(["first again"]));
+    const { opened } = scout.line;
+    const newer = scout.arrive({ id: "t5", text: "and this" });
+    await vi.waitFor(() => expect(scout.line.opened).toBeGreaterThan(opened));
+    const other = scout.arrive({ id: "t6", botId: OTHER, text: "hi again" });
+    take({});
+    await Promise.all([newer, other]);
+    expect(taken().slice(4)).toEqual(["and this", "hi again"]);
+    scout.emit(read("t6"), text("Hi.", "m1"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.words().at(-1)).toBe("Hi."));
+    scout.emit({ type: "user_message", text: "typed in the app" }, { type: "text", phase: "partial_answer", messageId: `${CTO_INTERIM_REPLY_ID_PREFIX}1`, text: "App only." });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(scout.words().at(-1)).toBe("Hi.");
   });
 
   it("never asks or answers a card that only the person may answer by text", async () => {
