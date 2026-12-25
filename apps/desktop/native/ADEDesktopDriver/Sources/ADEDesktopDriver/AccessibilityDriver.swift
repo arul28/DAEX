@@ -76,6 +76,41 @@ struct ObservedElement {
         ]
     }
 
+    /// The position of the element that keys go to, of `pid` when it is given.
+    ///
+    /// Every window of an app that is not in front can report a focused
+    /// element, and keys go to the key window, so that window's comes first.
+    /// A clicked web page also reports its scroll area and its web area as
+    /// focused, above the field that has the caret. So the innermost focused
+    /// element is the answer: the first one alone was the scroll area, and
+    /// typing into that took the caret away.
+    static func keyboardFocus(
+        in records: [ObservedElement],
+        pid: pid_t? = nil,
+        keyWindows: [pid_t: CGWindowID] = [:]
+    ) -> Int? {
+        let focused = records.indices.filter { records[$0].focused && (pid == nil || records[$0].pid == pid) }
+        let inKeyWindow = focused.first { offset in
+            records[offset].windowId.map { $0 == keyWindows[records[offset].pid] } ?? false
+        }
+        guard var found = inKeyWindow ?? focused.first else { return nil }
+        let offsets = Dictionary(records.enumerated().map { ($1.index, $0) }, uniquingKeysWith: { first, _ in first })
+        func isInside(_ inner: Int, _ outer: Int) -> Bool {
+            var current = records[inner].parentIndex.flatMap { offsets[$0] }
+            for _ in records.indices {
+                guard let node = current else { return false }
+                if node == outer { return true }
+                current = records[node].parentIndex.flatMap { offsets[$0] }
+            }
+            return false
+        }
+        // The walk lists a parent before its children, so one pass goes inwards.
+        for offset in focused where offset > found && isInside(offset, found) {
+            found = offset
+        }
+        return found
+    }
+
     /// What `text` targeting matches against.
     func matches(text: String) -> Bool {
         let needle = text.lowercased()
@@ -632,14 +667,21 @@ final class AccessibilityDriver {
         let elements = elementsByObservation[observationId] ?? []
         let records = recordsByObservation[observationId] ?? []
         lock.unlock()
-        for (offset, record) in records.enumerated() where record.focused {
-            guard offset < elements.count else { continue }
-            return (elements[offset], record)
+        if let offset = ObservedElement.keyboardFocus(in: records, keyWindows: keyWindows(ofFocused: records)), offset < elements.count {
+            return (elements[offset], records[offset])
         }
         throw DriverError(
             code: DriverErrorCode.invalidArgument,
             message: "Nothing has keyboard focus in the latest observation. Name a target: a handle from observe, or --target \"<label>\"."
         )
+    }
+
+    /// The key window of each app that reports a focused element.
+    private func keyWindows(ofFocused records: [ObservedElement], pid: pid_t? = nil) -> [pid_t: CGWindowID] {
+        let pids = Set(records.filter { $0.focused && (pid == nil || $0.pid == pid) }.map(\.pid))
+        return Dictionary(uniqueKeysWithValues: pids.compactMap { pid in
+            focusedWindow(pid: pid).flatMap(AXWindowBridge.windowId(of:)).map { (pid, $0) }
+        })
     }
 
     private static func children(of element: AXUIElement) -> [AXUIElement] {
@@ -803,10 +845,16 @@ final class AccessibilityDriver {
     ///
     /// Trying the element's own action list beats guessing when no preferred
     /// action answers.
-    func click(_ element: AXUIElement, record: ObservedElement) throws {
+    func click(_ element: AXUIElement, record: ObservedElement, makeKeyWindow: () -> Void = {}) throws {
         // A key that follows goes to this field; `pageFocusRole` checks it still has the focus.
         if ObservedElement.typedRoles.contains(record.role), Self.isInWebKitPage(element) {
             lastPageField = (record.pid, element)
+            // A mouse click gives the field its window's keyboard, then the
+            // page hears the click. `AXPress` sends the click alone: a text
+            // area got no caret, and the next text went into the field, or
+            // the window, that had the keyboard before.
+            _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            _ = takeKeyboard(element, pid: record.pid, makeKeyWindow: makeKeyWindow)
         }
         // `NSOpenPanel` / `NSSavePanel` sidebar items and file-list rows
         // (`AXRow`, `AXOutlineRow`, `AXCell`) select via `AXSelected = true`
@@ -1051,7 +1099,8 @@ final class AccessibilityDriver {
         var candidates = lastPageField?.pid == pid ? [lastPageField!.element] : []
         lock.lock()
         for observationId in handles.newestObservationIds {
-            guard let index = recordsByObservation[observationId]?.firstIndex(where: { $0.focused && $0.pid == pid }),
+            let records = recordsByObservation[observationId] ?? []
+            guard let index = ObservedElement.keyboardFocus(in: records, pid: pid, keyWindows: keyWindows(ofFocused: records, pid: pid)),
                   let element = elementsByObservation[observationId]?[index] else { continue }
             candidates.append(element)
         }

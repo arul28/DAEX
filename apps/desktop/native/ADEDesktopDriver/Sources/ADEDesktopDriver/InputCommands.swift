@@ -145,7 +145,7 @@ extension DriverRuntime {
                 return ["resolvedIndex": .int(record.index)]
             }
             do {
-                try accessibility.click(element, record: record)
+                try accessibility.click(element, record: record, makeKeyWindow: { [self] in makeKeyWindow(of: record) })
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
                 // No press action at all, as on a custom-drawn view or a web
                 // group: click where it is drawn instead. Its answer, or its

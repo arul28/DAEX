@@ -268,7 +268,8 @@ import {
   sharedXcodeBuildGate,
   type XcodeBuildGateOwner,
 } from "./xcodeBuildGate";
-import { runStreamedCommand, StalledCommandError } from "./xcodebuildProcess";
+import { runStreamedCommand, StalledCommandError, XCODEBUILD_STALL_MS } from "./xcodebuildProcess";
+import { requestSignal } from "../runtime/callerScope";
 import {
   appleTypingPace,
   createSimRecordingService,
@@ -1108,12 +1109,6 @@ async function firstCompilerErrors(output: string, logPath: string | null, logge
   return errors;
 }
 
-/**
- * A simulator build runs as long as it keeps printing, and is stopped only
- * after this long with no output (a hang): a fixed total cut off healthy
- * cold Release builds, which take over 10 minutes (10.4 on a Mac Studio, 2026-12-08).
- */
-const XCODEBUILD_STALL_MS = 10 * 60_000;
 /** How many full build logs a project keeps, newest first (`.ade/cache/ios-simulator/build-logs`). */
 const XCODEBUILD_LOGS_KEPT = 5;
 
@@ -1137,7 +1132,7 @@ async function formatXcodeBuildFailure(error: unknown, context: { projectPath: s
   const logPath = typeof failure?.logPath === "string" ? failure.logPath : null;
   if (error instanceof StalledCommandError) {
     return new Error([
-      `Building ${context.scheme} for ${context.deviceName} printed nothing for ${Math.round(XCODEBUILD_STALL_MS / 60_000)} minutes, so ${BRAND.NAME} stopped it as stuck.`,
+      `Building ${context.scheme} for ${context.deviceName} ${error.reason}, so ${BRAND.NAME} stopped it as stuck.`,
       `Project: ${context.projectPath}`,
       `Scheme: ${context.scheme}`,
       logPath ? `Full build log: ${logPath}` : null,
@@ -3365,16 +3360,24 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * An explicit lane always wins. Failing that the CALLING CHAT decides: a chat
    * that launched on lane B and then ran a bare `tap` means lane B, and the old
    * project-wide state made that accidentally true. Next the caller's PATH: a
-   * `projectRoot` inside a lane worktree names that lane. Only when none of
-   * those says anything does the one busy lane, or else the un-laned bucket,
-   * answer — the bucket is also what a fresh process with no sessions returns.
+   * `projectRoot` inside a lane worktree names that lane. Only a caller that
+   * says none of those gets the one busy lane, or else the un-laned bucket —
+   * the bucket is also what a fresh process with no sessions returns. A chat or
+   * a folder that names no lane is somebody else: driving the busy lane's
+   * simulator for it would tap, or install over, another lane's app.
    */
   const resolveRuntimeUntracked = (
     scope: { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null } = {},
   ): LaneRuntime => {
     const identified = identifyRuntime(scope);
     if (identified) return identified;
-    // Neither said anything, and exactly one lane is running something: that is
+    if (scope.chatSessionId?.trim() || scope.projectRoot?.trim()) return runtimeForKey("");
+    return oneBusyRuntime() ?? runtimeForKey("");
+  };
+
+  /** The one lane that is running something, or null when none or several are. */
+  const oneBusyRuntime = (): LaneRuntime | null => {
+    // Nobody was named, and exactly one lane is running something: that is
     // what the caller means. This is what keeps the cooperative ownership rule
     // intact across the move to per-lane state — an anonymous `shutdown` still
     // reaches the one running session and is still REFUSED by its owner guard,
@@ -3383,8 +3386,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const occupied = [...runtimes.values()].filter((runtime) => (
       runtime.activeSession || runtime.streamStatus.running || runtime.hub?.getDeviceSession()
     ));
-    if (occupied.length === 1) return occupied[0];
-    return runtimeForKey("");
+    return occupied.length === 1 ? occupied[0]! : null;
   };
 
   /**
@@ -7887,7 +7889,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     shutdownArgs: IosSimulatorShutdownArgs = {},
     options: { preserveLaunchId?: string } = {},
   ): Promise<AppleShutdownResult> => {
-    const runtime = resolveRuntime(shutdownArgs);
+    // A chat that names no lane means the one busy lane here, unlike for a tap:
+    // the owner guard below refuses it, which says who holds the simulator.
+    const runtime = identifyRuntime(shutdownArgs) ?? oneBusyRuntime() ?? runtimeForKey("");
     // Same single-owner rule as `launch` above, checked before any teardown so
     // a refused shutdown leaves the stream of the owning chat untouched.
     // Without it, `daex apple shutdown` — a step in every chat's own
@@ -9989,7 +9993,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const agentCaller = deviceArgs.agentCaller === true;
     let laneDevice = laneDevices.get(laneId);
     // Said in the answer: an agent once reported that ADE "created" a
-    // simulator it had attached (a remote chat borrows an installed one).
+    // simulator it had attached.
     let laneDeviceAction: AppleDeviceStartDeviceAction = "reused";
     if (!laneDevice) {
       if (wantsCreate) {
@@ -10009,8 +10013,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         // An agent gets its lane's own device rather than an error it has to
         // translate into a second command: a new, empty one, the same one
         // `device-create` makes, so nobody else's device is booted or used.
-        // A chat on another machine's work copy borrows a free simulator of
-        // the user's first (`ensure`), as `launch` does.
         laneDevice = await laneDevices.ensure({ laneId });
       } else {
         throw new AdeExpectedError(
@@ -10502,11 +10504,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const testController = new AbortController();
     const unlinkTestDispose = linkAbortSignal(disposeController.signal, testController);
+    // A stopped `daex apple test` leaves nobody to read the result, and its
+    // xcodebuild held the one test slot and this lane's device until the limit.
+    const request = requestSignal();
+    const stopForCaller = (): void => testController.abort(makeAbortError(
+      `The command that started these tests stopped waiting, so ${BRAND.NAME} stopped xcodebuild.`,
+    ));
+    if (request?.aborted) stopForCaller();
+    else request?.addEventListener("abort", stopForCaller, { once: true });
     testRunInFlight = { laneKey: runtime.key, controller: testController };
     try {
       return await runTestsClaimed(testArgs, runtime, testController.signal, testClaim.updateLabel);
     } finally {
       unlinkTestDispose();
+      request?.removeEventListener("abort", stopForCaller);
       if (testRunInFlight?.controller === testController) {
         testRunInFlight = null;
       }

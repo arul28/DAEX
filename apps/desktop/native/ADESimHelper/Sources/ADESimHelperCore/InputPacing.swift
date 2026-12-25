@@ -511,3 +511,60 @@ public enum FrameSettler {
         }
     }
 }
+
+/// A wheel-like scroll as finger drags, for a digitizer that has no wheel (a
+/// foldable's CoreDevice input).
+public enum ScrollDrag {
+    static let steps = 14
+    static let maxStrokes = 8
+
+    /// The finger's positions for each stroke, one move apart: touch down on the
+    /// first, lift on the last.
+    ///
+    /// The deltas are framebuffer pixels, as on the wheel path, and the
+    /// positions are device points. A scroll longer than the safe area takes
+    /// several strokes. Every stroke starts slowly, because iOS drops what the
+    /// finger moved before it saw a drag, and slows down to a stop, so the list
+    /// does not glide on after the lift and swallow the next tap.
+    public static func plan(
+        deltaX: Double,
+        deltaY: Double,
+        anchor: DevicePoint?,
+        metrics: DeviceMetrics
+    ) -> [[DevicePoint]] {
+        let scale = metrics.scale > 0 ? metrics.scale : 1
+        // The finger moves opposite to the content.
+        let travelX = -deltaX / scale
+        let travelY = -deltaY / scale
+        guard travelX.isFinite, travelY.isFinite, travelX != 0 || travelY != 0 else { return [] }
+        // Inside the content area: a drag that starts or ends in the status bar,
+        // the Dynamic Island or the Home Indicator opens a system surface.
+        let minX = min(24.0, metrics.pointWidth * 0.1)
+        let maxX = max(minX + 1, metrics.pointWidth - 24.0)
+        let minY = min(96.0, metrics.pointHeight * 0.2)
+        let maxY = max(minY + 1, metrics.pointHeight - 64.0)
+        let spans = max(abs(travelX) / (maxX - minX), abs(travelY) / (maxY - minY))
+        let strokes = min(maxStrokes, max(1, Int(min(spans / 0.85, Double(maxStrokes)).rounded(.up))))
+        let x = axis(travelX / Double(strokes), around: anchor?.x ?? metrics.pointWidth / 2, from: minX, to: maxX)
+        let y = axis(travelY / Double(strokes), around: anchor?.y ?? metrics.pointHeight / 2, from: minY, to: maxY)
+        let stroke = (0...steps).map { step -> DevicePoint in
+            let at = Double(step) / Double(steps)
+            let t = at * at * (3 - 2 * at)
+            return DevicePoint(x: x.start + x.travel * t, y: y.start + y.travel * t)
+        }
+        return Array(repeating: stroke, count: strokes)
+    }
+
+    /// One axis of a stroke: centered on the anchor, moved where the whole
+    /// travel fits.
+    private static func axis(
+        _ travel: Double,
+        around anchor: Double,
+        from low: Double,
+        to high: Double
+    ) -> (start: Double, travel: Double) {
+        let travel = min(max(travel, low - high), high - low)
+        let start = min(max(anchor - travel / 2, low - min(travel, 0)), high - max(travel, 0))
+        return (start, travel)
+    }
+}

@@ -1145,11 +1145,12 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     const at = (y: number, height: number) => ({ x: 16, y, width: 358, height });
     const row = makeElement({ id: "accessibility:0.4", role: "Button", label: "Item 5", frame: { x: 0, y: 380, width: 390, height: 80 } });
     const pinned = makeElement({ id: "accessibility:0.9", role: "Button", label: "Continue", frame: at(396, 50) });
-    const run = async (target: IosScreenElement, over: IosScreenElement, scrolls: boolean, { answers = Infinity, others = [] as IosScreenElement[], othersLeave = false, index = 0 } = {}) => {
+    const run = async (target: IosScreenElement, over: IosScreenElement, scrolls: boolean, { answers = Infinity, others = [] as IosScreenElement[], othersLeave = false, index = 0, act = "tap" as "tap" | "press" | "fill" } = {}) => {
       let reads = 0;
       let offset = 0;
       let scrolled = 0;
       const tapped: number[] = [];
+      const typed: string[] = [];
       const now = () => ({ ...target, frame: { ...target.frame, y: target.frame.y - offset } });
       const hub = createIosDeviceHub({
         run: async () => ({ stdout: "", stderr: "" }),
@@ -1160,9 +1161,9 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
         getScreenSnapshot: async () => makeSnapshot([...(othersLeave && scrolled ? [] : others), now(), over]),
         screenshot: async () => SCREENSHOT,
         tap: async ({ y }) => { tapped.push(y); return { ok: true }; },
-        longPress: async () => ({ ok: true }),
+        longPress: async ({ y }) => { tapped.push(y); return { ok: true }; },
         scroll: async ({ direction }) => { scrolled += 1; if (scrolls) offset += direction === "down" ? 160 : -160; return { ok: true }; },
-        typeText: async () => ({ ok: true }),
+        typeText: async ({ text }) => { typed.push(text); return { ok: true }; },
         readElementAt: async (_udid, _x, y) => (reads += 1) > answers ? null : [y >= over.frame.y && y <= over.frame.y + over.frame.height ? over : now()],
         resolveBuildRoot: async () => BUILD_ROOT,
         getAppSessionOwner: () => null,
@@ -1173,10 +1174,13 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
         logger: { info: () => {}, debug: () => {} },
         now: () => FIXED_NOW,
       });
-      const answer = hub.tapElement({ query: { label: target.label!, index } });
+      const query = { label: target.label!, index };
+      const answer = act === "fill"
+        ? hub.fillElement({ query, text: "ada@example.com" })
+        : hub.tapElement({ query, ...(act === "press" ? { holdMs: 600 } : {}) });
       await vi.runAllTimersAsync();
       const { ok, message } = await answer;
-      return { ok, message, tapped, scrolled };
+      return { ok, message, tapped, typed, scrolled };
     };
 
     vi.useFakeTimers();
@@ -1184,6 +1188,11 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
       const stuck = await run(row, pinned, false);
       expect(stuck).toMatchObject({ ok: false, tapped: [] });
       expect(stuck.message).toMatch(/"Continue".* covers .*"Item 5".*target was not tapped/);
+      // A long press and a fill touch the same point, and a fill would type into what covers it.
+      expect(await run(row, pinned, false, { act: "press" })).toMatchObject({ ok: false, tapped: [] });
+      const field = makeElement({ id: "accessibility:0.4", role: "TextField", label: "Email", value: "", frame: at(410, 60) });
+      expect(await run(field, pinned, false, { act: "fill" })).toMatchObject({ ok: false, tapped: [], typed: [] });
+      expect(await run(field, pinned, true, { act: "fill" })).toMatchObject({ scrolled: 1, typed: ["ada@example.com"] });
       const cleared = await run(row, pinned, true);
       expect(cleared).toMatchObject({ ok: true, scrolled: 1 });
       expect(cleared.tapped).toHaveLength(1);
@@ -1223,6 +1232,25 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("sends nothing for an element that is not there, and says when a tap closed the keyboard", async () => {
+    const heading = makeElement({ role: "StaticText", label: "Profile", frame: { x: 20, y: 100, width: 200, height: 30 } });
+    const keyboard = makeElement({ role: "Keyboard", label: null, frame: { x: 0, y: 500, width: 390, height: 344 } });
+    const save = makeElement({ role: "Button", label: "Save", frame: { x: 20, y: 700, width: 300, height: 44 } });
+    const { hub, interactions, queueSnapshots } = createHarness({ device: { state: "Booted" }, elements: [heading, keyboard] });
+
+    // The keyboard can hide a target, but a guess tapped another control.
+    const missed = await hub.tapElement({ query: { label: "Missing Control" } });
+    expect(interactions).toEqual([]);
+    expect(missed).toMatchObject({ ok: false, effect: { reason: "nothing was sent" } });
+    expect(missed.message).toMatch(/keyboard is open/i);
+
+    // The target was there, and it left after the tap that closed the keyboard.
+    queueSnapshots([makeSnapshot([heading, keyboard, save]), makeSnapshot([heading])]);
+    expect(await hub.tapElement({ query: { label: "Save" } }))
+      .toMatchObject({ ok: false, effect: { reason: "the keyboard was closed, and nothing else was sent" } });
+    expect(interactions).toEqual([{ kind: "tap", detail: "120,115" }]);
   });
 
   // Shapes captured from SwiftUI on iOS 27: a Toggle is one CheckBox the width

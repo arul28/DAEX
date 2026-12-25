@@ -1377,3 +1377,124 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
     )
   }
 }
+
+// MARK: - Spawn nesting
+
+/// Which rows the Work list files under a chat, and which stay rows of their
+/// own. Mirrors desktop `sessionSpawnNesting.ts`: a row that waits on the user
+/// or still works must never leave the list with a quiet chat.
+extension WorkSessionCanonicalStateTests {
+  private func row(
+    _ id: String,
+    toolType: String = "claude-chat",
+    under parentId: String? = nil,
+    shellOf chatId: String? = nil,
+    configure: (inout TerminalSessionSummary) -> Void = { _ in }
+  ) -> TerminalSessionSummary {
+    var session = makeSession(status: "idle", runtimeState: "idle", toolType: toolType, startedAt: silentFor(600))
+    session.id = id
+    session.lastActivityAt = session.startedAt
+    session.orchestrationParentSessionId = parentId
+    session.spawnKind = parentId == nil ? nil : .subagent
+    session.chatSessionId = chatId
+    configure(&session)
+    return session
+  }
+
+  private func settled(_ session: inout TerminalSessionSummary) { session.settleOverride = "settled" }
+  private func working(_ session: inout TerminalSessionSummary) {
+    session.status = "running"
+    session.runtimeState = "running"
+  }
+  private func asking(_ session: inout TerminalSessionSummary) { session.pendingInputItemId = "item-1" }
+
+  private func nesting(_ sessions: [TerminalSessionSummary]) -> WorkSpawnNestingIndex {
+    workIndexNestedSubagents(sessions: sessions, chatSummaries: [:], now: now, visibleParentIds: Set(sessions.map(\.id)))
+  }
+  private func rootById(_ sessions: [TerminalSessionSummary]) -> [String: String] {
+    nesting(sessions).nestedChildToRootParentId
+  }
+
+  /// The rows the by-lane list draws at the top level.
+  private func topLevelIds(_ sessions: [TerminalSessionSummary]) -> Set<String> {
+    let index = nesting(sessions)
+    let shells = workAttachedShellGroupsByParentId(
+      sessions: sessions,
+      nestedChildToRootParentId: index.nestedChildToRootParentId,
+      chatSummaries: [:],
+      now: now
+    )
+    let listed = Set(sessions.map(\.id)).subtracting(index.nestedChildIds).subtracting(shells.filedShellIds)
+    // The count that decides a lane's header reads the same rule.
+    let rosterById = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+    let counted = sessions.filter {
+      workIsTopLevelWorkSession(session: $0, rosterById: rosterById, nesting: index, chatSummaries: [:], now: now)
+    }
+    XCTAssertEqual(Set(counted.map(\.id)), listed)
+    return listed
+  }
+
+  func testUnfinishedDescendantsLeaveAQuietRootInAnyOrder() {
+    let tree = [
+      row("root", configure: settled),
+      row("done-child", under: "root"),
+      row("working", under: "done-child", configure: working),
+      row("its-done-child", under: "working"),
+      row("its-asking-grandchild", under: "its-done-child", configure: asking),
+      row("done-grandchild", under: "done-child"),
+    ]
+    let expected = [
+      "done-child": "root",
+      "done-grandchild": "root",
+      // A pulled-up row keeps its own tree: it is not quiet itself.
+      "its-done-child": "working",
+      "its-asking-grandchild": "working",
+    ]
+    for sessions in [tree, tree.reversed(), [tree[4], tree[2], tree[5], tree[0], tree[3], tree[1]]] {
+      XCTAssertEqual(rootById(sessions), expected, "\(sessions.map(\.id))")
+      XCTAssertEqual(topLevelIds(sessions), ["root", "working"])
+    }
+
+    // An awake root keeps the whole tree.
+    let awake = [row("root")] + tree.dropFirst()
+    XCTAssertEqual(Set(rootById(awake).values), ["root"])
+
+    // Two chats that name each other never nest, and never loop.
+    XCTAssertEqual(rootById([row("a", under: "b"), row("b", under: "a"), row("c", under: "a", configure: working)]), [:])
+  }
+
+  func testAChatIsNeverAnAttachedShell() {
+    let sessions = [
+      row("chat"),
+      row("claude", shellOf: "chat"),
+      row("cursor", toolType: "cursor", shellOf: "chat"),
+      row("shell", toolType: "shell", shellOf: "chat"),
+      row("remote-shell", toolType: "shell", shellOf: "remote:device-1:chat-9"),
+    ]
+    XCTAssertEqual(topLevelIds(sessions), ["chat", "claude", "cursor"])
+  }
+
+  func testAShellThatAsksLeavesOnlyAQuietChat() {
+    let shells = [
+      row("asking", toolType: "shell", shellOf: "child", configure: asking),
+      row("calm", toolType: "shell", shellOf: "child"),
+      row("archived", toolType: "shell", shellOf: "child") {
+        self.asking(&$0)
+        $0.archivedAt = $0.startedAt
+      },
+    ]
+    // The shell's chat is itself filed under the root, so the root decides.
+    let quiet = [row("root", configure: settled), row("child", under: "root")] + shells
+    XCTAssertEqual(topLevelIds(quiet), ["root", "asking"])
+    let awake = [row("root"), row("child", under: "root")] + shells
+    XCTAssertEqual(topLevelIds(awake), ["root"])
+    let drawer = workAttachedShellGroupsByParentId(
+      sessions: awake,
+      nestedChildToRootParentId: rootById(awake),
+      chatSummaries: [:],
+      now: now
+    ).groupsByParentId["root"]
+    XCTAssertEqual(drawer?.children.map(\.id), ["asking", "calm"])
+    XCTAssertEqual(drawer?.status, .needsYou)
+  }
+}

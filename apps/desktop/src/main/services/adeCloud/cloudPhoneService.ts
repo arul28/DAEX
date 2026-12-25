@@ -63,6 +63,7 @@ import {
   CLOUD_PHONE_STATE_NAME,
   cloudPhoneActionAbility,
   cloudPhoneControlAbility,
+  cloudPhoneIdleMinutesOf,
   isCloudPhoneDevice,
   type CloudPhoneStatusView, CLOUD_BUILD_CONFIGURATION, CLOUD_XCODE_VERSION } from "../../../shared/cloudPhone";
 import type { ComputerUseArtifactIngestionRequest } from "../../../shared/types";
@@ -85,6 +86,7 @@ import {
 import {
   cloudPhoneCallerChat,
   cloudPhoneEndLine,
+  cloudPhoneEndWords,
   cloudPhoneStartLine,
   type CloudPhoneRun,
   type CloudPhoneRunEnd,
@@ -2168,6 +2170,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         return !needed || abilities.includes(needed);
       });
       const chatUse = chatUseOf(state, cloudPhoneCallerChat(args));
+      // No phone runs: why the newest one ended (`recent` is newest first).
+      const lastEndReason = state.phone?.state === "ended" ? state.phone.endReason
+        : !state.phone && slot === CLOUD_PHONE_DEFAULT_SLOT ? state.recent?.[0]?.ended ?? null : null;
+      const lastStoppedWhy = lastEndReason ? cloudPhoneEndWords(lastEndReason, cloudPhoneIdleMinutesOf(state.phone)) : null;
       const latestHeld = heldFor(slot);
       // A Duo's posture as this brain last folded it (it boots closed); null for any other model.
       const fold = state.phone && state.phone.state !== "ended" && state.phone.device === "iphone-duo"
@@ -2176,7 +2182,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // A build this brain follows on the live phone: how long it runs and what it last said.
       const running = state.phone && state.phone.state !== "ended" ? buildProgressByPhone.get(state.phone.id) : undefined;
       const build = running ? { tool: running.tool, seconds: Math.round((Date.now() - running.startedAt) / 1000), line: running.line, logLink: running.logLink } : null;
-      return { ...state, fold, phone: withoutProvider(state.phone), abilities, lacks: state.access === "on" ? lacks : [], capabilities, controlActions: CLOUD_PHONE_CONTROL_ACTIONS, supported: state.access === "on", reason, lastActivityAt, chatSessionId, build, ...(chatUse ? { chatUse } : {}) };
+      return { ...state, fold, phone: withoutProvider(state.phone), abilities, lacks: state.access === "on" ? lacks : [], capabilities, controlActions: CLOUD_PHONE_CONTROL_ACTIONS, supported: state.access === "on", reason, lastEndReason, lastStoppedWhy, lastActivityAt, chatSessionId, build, ...(chatUse ? { chatUse } : {}) };
     },
 
     /** Starts the account's phone (or answers the live one); `needs`: abilities it must have (`CLOUD_PHONE_ABILITIES`). */

@@ -33,6 +33,8 @@ import {
 } from "../expo/expoProjectDetect";
 import { isCodesignDetritusError } from "../ios/appleTestRun";
 import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
+import { StalledCommandError, XCODEBUILD_STALL_MS } from "../ios/xcodebuildProcess";
+import { readSigningKeychains, SIGNING_KEY_UNUSABLE, signingKeychainCheck, signingKeyFailure } from "./appleSigningKeychains";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
 import {
@@ -164,7 +166,6 @@ const NOT_CONNECTED_MESSAGE = [
 const MONOREPO_APP_PARENTS = ["apps", "packages"];
 const INSTALL_STALL_MS = 5 * 60_000;
 const PREBUILD_STALL_MS = 10 * 60_000;
-const XCODEBUILD_STALL_MS = 15 * 60_000;
 const SCHEME_LIST_TIMEOUT_MS = 120_000;
 const BUILD_SETTINGS_TIMEOUT_MS = 120_000;
 
@@ -382,7 +383,8 @@ async function releaseStageFailure(
   error: unknown,
   stage: "archive" | "export",
   logPath: string,
-  logger: AppleLocalReleaseDeps["logger"],
+  deps: Pick<AppleLocalReleaseDeps, "logger" | "run">,
+  teamId: string | null,
 ): Promise<AppleLocalReleaseError> {
   const failure = error as { stdout?: unknown; stderr?: unknown };
   const output = [error instanceof Error ? error.message : String(error), failure?.stderr, failure?.stdout]
@@ -392,17 +394,24 @@ async function releaseStageFailure(
   try {
     const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
     for await (const line of lines) {
-      if (isCodesignDetritusError(line) || /\berror:/i.test(line) || CODE_SIGN_FAILURE.test(line)) {
+      if (isCodesignDetritusError(line) || SIGNING_KEY_UNUSABLE.test(line) || /\berror:/i.test(line) || CODE_SIGN_FAILURE.test(line)) {
         diagnostic = redactAscOutput(line.trim()).slice(0, 800);
         break;
       }
     }
   } catch (readError) {
-    logger.warn("apple.release.log_read_failed", { stage, logPath, error: redactAscOutput(String(readError)) });
+    deps.logger.warn("apple.release.log_read_failed", { stage, logPath, error: redactAscOutput(String(readError)) });
   } finally {
     stream.destroy();
   }
-  const message = diagnoseAppleReleaseError(`${output}\n${diagnostic}`, stage);
+  const text = `${output}\n${diagnostic}`;
+  const message = error instanceof StalledCommandError
+    // codesign waits with no output while macOS asks for the keychain password.
+    ? `The ${stage} ${error.reason}, so ${BRAND.NAME} stopped it. Look at that Mac's screen: a keychain question that waits for an answer stops a release like this. Answer it with "Always Allow", then release again.`
+    : SIGNING_KEY_UNUSABLE.test(text)
+      // Read now: the failure is the moment to see which keychains Xcode could take.
+      ? signingKeyFailure(await readSigningKeychains({ run: deps.run, teamId }))
+      : diagnoseAppleReleaseError(text, stage);
   return new AppleLocalReleaseError(
     [message, diagnostic && !message.includes(diagnostic) ? diagnostic : "", `Full log: ${logPath}`].filter(Boolean).join("\n"),
     stage === "archive" ? "archive_failed" : "export_failed",
@@ -1526,6 +1535,7 @@ async function runAppleLocalReleaseSerialized(
         }
         : { id: "developmentTeam", status: "fail", detail: noSigningTeamMessage(projectKind, appleAnswer) });
     }
+    check({ id: "signingKeychain", ...signingKeychainCheck(await readSigningKeychains({ run: deps.run, teamId, signal: deps.signal })) });
     check(await infoPlistCheck({
       appDir,
       sourceRoot,
@@ -1563,6 +1573,12 @@ async function runAppleLocalReleaseSerialized(
 
   // A real release threw on a credential problem above; this narrows the type.
   if (!credential) throw credentialError ?? new AppleLocalReleaseError(NOT_CONNECTED_MESSAGE, "not_connected");
+
+  const keychain = signingKeychainCheck(await readSigningKeychains({ run: deps.run, teamId, signal: deps.signal }));
+  if (keychain.status === "warn") {
+    warnings.push(keychain.detail);
+    deps.logger.warn("apple.release.other_signing_keychain", { runId });
+  }
 
   // Real build & export/upload inside ephemeral 0700 key dir (guaranteed wipe in finally + signals)
   await fs.promises.mkdir(derivedData, { recursive: true });
@@ -1620,7 +1636,7 @@ async function runAppleLocalReleaseSerialized(
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        throw await releaseStageFailure(error, "archive", archiveLogPath, deps.logger);
+        throw await releaseStageFailure(error, "archive", archiveLogPath, deps, teamId);
       } finally {
         if (releaseArchiveGate) {
           const release = releaseArchiveGate;
@@ -1671,7 +1687,7 @@ async function runAppleLocalReleaseSerialized(
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        throw await releaseStageFailure(error, "export", exportLogPath, deps.logger);
+        throw await releaseStageFailure(error, "export", exportLogPath, deps, teamId);
       } finally {
         if (releaseExportGate) {
           const release = releaseExportGate;

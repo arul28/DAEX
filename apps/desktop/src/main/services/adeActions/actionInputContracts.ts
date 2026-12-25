@@ -1629,9 +1629,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run ios_simulator.getStatus --json",
     },
     plan: {
-      publicKeys: ["intent", "ask", "path", "projectRoot", "cwd", "targetPreference", "laneId", "planId", "timeoutMs", "change", "why", "surface"],
+      publicKeys: ["intent", "ask", "path", "projectRoot", "cwd", "targetPreference", "scheme", "configuration", "laneId", "planId", "timeoutMs", "change", "why", "surface"],
       description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
-      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, projectRoot?: string, cwd?: string, targetPreference?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean, why?: string, surface?: 'desktop-host' | 'desktop-remote' | 'web' | 'mobile' | 'headless' }",
+      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, projectRoot?: string, cwd?: string, targetPreference?: string, scheme?: string (ship), configuration?: string (ship), laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean, why?: string, surface?: 'desktop-host' | 'desktop-remote' | 'web' | 'mobile' | 'headless' }",
       example: "daex apple plan preview --ask --json",
     },
     getPlanPreferences: {

@@ -30,7 +30,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../ios/simulatorMemoryReclaim.ts` | Pure memory-guard rules (`classifySimulatorForMemoryReclaim`) and the "a tool uses this device" check. |
 | `apps/ade-cli/src/services/runtime/simulatorMemoryReclaimer.ts` | The brain's memory guard: warnings and idle shutdowns. |
 | `.../ios/appleSimulatorCatalog.ts`, `appleRuntimeManager.ts`, `shared/appleRuntimeVersions.ts` | `simctl` parsing and picks; runtime list/install/delete; the "newest runtime that runs this model" rule. |
-| `.../ios/xcodeDerivedData.ts`, `xcodeGenProjects.ts`, `appleTestRun.ts`, `xcodeBuildGate.ts`, `xcodebuildProcess.ts` | Xcode's machine-wide DerivedData; XcodeGen generation before a build; `xcodebuild test`; process-wide FIFO `xcodebuild` serialization gate (`sharedXcodeBuildGate`); detached process-group `SIGTERM`→`SIGKILL` teardown. |
+| `.../ios/xcodeDerivedData.ts`, `xcodeGenProjects.ts`, `appleTestRun.ts`, `xcodeBuildGate.ts`, `xcodebuildProcess.ts` | Xcode's machine-wide DerivedData; XcodeGen generation before a build; `xcodebuild test`; process-wide FIFO `xcodebuild` serialization gate (`sharedXcodeBuildGate`); detached process-group `SIGTERM`→`SIGKILL` teardown; the stall watchdog (`XCODEBUILD_STALL_MS`: 15 minutes with no output and no CPU use in the process tree). |
 | `apps/desktop/src/main/services/expo/expoProjectDetect.ts` | Static Expo detection: SDK major, dev client, native folders, bundle ID, `likelyNeedsDevBuild` (an `ios/` that `.gitignore` lists is prebuild output and does not count). |
 | `.../expo/expoGoCache.ts` | Expo Go for the iOS Simulator, per SDK, under `<DAEX home>/cache/expo-go`: from `sdkVersions["N.0.0"].iosClientUrl` (never the legacy top-level `iosUrl`), the flat archive unpacked into `ExpoGo-<ver>.app`, staged + renamed with a `.complete` sentinel, newest cached release used offline. |
 | `.../expo/expoNodeRuntime.ts`, `expoMetroService.ts` | Headless `expo start` per key on DAEX's pinned Node 24 (PATH Node `^22.13 \|\| >=24.3` next). Stdin closed and `CI` removed so Fast Refresh stays on; no `--tunnel` (an optional `packagerProxyUrl` becomes `EXPO_PACKAGER_PROXY_URL`); readiness and the URL to open come from `GET /_expo/open?platform=ios` (`availableRuntimes` says Expo Go vs a dev build); stop ends the process group. |
@@ -39,8 +39,9 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../expo/cloudExpoPreview.ts` | `daex expo preview --machine cloud` finds the app, opens a reverse tunnel for Metro, and starts Expo Go with Fast Refresh. |
 | `.../apple/appDropShareService.ts` (account pinning, lane fence, badges), `.../apple/appDropShareProvider.ts` (AppDrop HTTP), `.../apple/appDropVault.ts` (key storage), `.../apple/unsignedIpaBuilder.ts`, `apps/ade-cli/src/cliAppleShare.ts`, `apps/ade-cli/src/cliStrictFlags.ts` | `daex apple share` ($0 AppDrop link from an unsigned `.ipa`). The parser is strict: an unknown flag or a misplaced `crashes`/`revoke` exits 2 and never uploads. `--dry-run` reads the project or `.ipa` and the saved link and sends nothing; `share revoke` asks AppDrop to delete the link (`DELETE /api/drops/<id>`) and drops DAEX's saved key only when that worked or with `--forget`. Manage keys live in the account vault under an origin-keyed scope (same link from every computer; the older path key is read once and moved), else this computer's encrypted store; they are never in a result. The `.ipa` is read once and its ZIP directory parsed once; a clean archive is uploaded from the read bytes, and a cleaned one is never rebuilt whole (each request copies at most its own part: 90 MB single PUT, 50 MB chunks). `--dry-run` is its own read-only action (`shareDryRun`), so an older runtime refuses it instead of publishing. Saved links are read merged from both stores and every key; any unreadable store stops the share. A share whose lane is archived or whose account switches stops before its next request to AppDrop. Links are scoped by the lane that ran the share; a share run through `--machine` uses that machine's work-copy lane, so revoke and crashes for it run there too. |
 | `.../apple/xcodeProjectFile.ts` | The one `project.pbxproj` reader (OpenStep and XML, plain JavaScript, so Windows too): targets, settings with xcconfig files and `$(NAME)` filled in, team and bundle ID. The planner, the launch list and the cloud phone use it. A file it can't read (a merge conflict) stops a preview or test plan with `unreadable_xcode_project`. |
-| `.../apple/appleLocalRelease.ts`, `.../apple/appleReleasePreflight.ts`, `apps/ade-cli/src/cliAppleRelease.ts` | `daex apple release` on this Mac or `--machine "<Mac>"`. `--dry-run` is a preflight checklist (`checks`: Xcode, App Store Connect, project, scheme, bundle id, version, Developer team, Info.plist, app icon, export compliance) that keeps going past a failure and exits 1 when anything would stop a real release. A release with no Developer Team ID stops before the archive (`no_signing_team`); the plan reads the team from the project each time, else asks Apple (the certificates' team, then the App ID prefix) and passes `--team-id`, and remembers none. `--bundle-id` renames the app target only. The project's bound App Store Connect team comes from `resolveProjectKeysForRoot` (same keys on a peer Mac's synced copy). `--machine cloud` is parsed strictly and refused when the project is bound to a team other than the account default, which is the only key the cloud signs with. `--machine cloud --dry-run` checks the App Store Connect connection and team, the app and its bundle ID here, and builds and sends nothing. Flags are parsed before the macOS check, so a typo is the answer on Windows too. |
+| `.../apple/appleLocalRelease.ts`, `.../apple/appleReleasePreflight.ts`, `apps/ade-cli/src/cliAppleRelease.ts` | `daex apple release` on this Mac or `--machine "<Mac>"`. `--dry-run` is a preflight checklist (`checks`: Xcode, App Store Connect, project, scheme, bundle id, version, Developer team, signing keychain, Info.plist, app icon, export compliance) that keeps going past a failure and exits 1 when anything would stop a real release. A release with no Developer Team ID stops before the archive (`no_signing_team`); the plan reads the team from the project each time, else asks Apple (the certificates' team, then the App ID prefix) and passes `--team-id`, and remembers none. `--bundle-id` renames the app target only. The project's bound App Store Connect team comes from `resolveProjectKeysForRoot` (same keys on a peer Mac's synced copy). `--machine cloud` is parsed strictly and refused when the project is bound to a team other than the account default, which is the only key the cloud signs with. `--machine cloud --dry-run` checks the App Store Connect connection and team, the app and its bundle ID here, and builds and sends nothing. Flags are parsed before the macOS check, so a typo is the answer on Windows too. |
 | `apps/ade-cli/src/services/sync/expoMetroTunnelHost.ts` | The relay link DAEX Mobile opens in Expo Go. A simulator preview publishes it only with `--phone` (`physicalPreview`, Expo Go route only); `apple expo-tunnel-start` asks for it outright. Each link closes after 4 hours; an agent's result carries `phonePreview` (ready, SDK fit) and never the URL or token, which only the controller-only `apple.previewLink` returns. A Metro that `expo-tunnel-start` started is stopped again if the tunnel does not open. A person can also publish it for a lane's running preview: DAEX Mobile's **Open on this iPhone** (`apple.sendPreviewToPhone`, controller-only, never queued, no device lock; `apple.status` reports `expoPreview.running`) and the desktop iOS tool's **Send to my iPhone** (`AppleExpoPhoneBar.tsx`, also on a non-Mac lane's machine picker) both call the person-only `expoSendToPhone` with the `previewId` they saw (a restart since is refused, not published). Concurrent asks for one preview share one publish. It never starts a Metro, checks `expoGoPhysicalCompat` (and Metro's own `supportsExpoGo`) before and after opening, takes the link down if the final verdict is a development build, keeps a live link for the same Metro, opens a new one through `expoTunnelStart` (its generation tokens) otherwise, and returns no link: the phone then fetches it with `apple.previewLink`. `expoPreview` and `expoTunnelStart` results never carry the link for any caller; a lane's `expoPreviewStop` closes only the stopped Metros' link. |
+| `.../apple/appleSigningKeychains.ts` | The keychains `codesign` can sign from: the release preflight's `signingKeychain` check and the text for `errSecInternalComponent`. |
 | `.../apple/applePlanSimulatorLine.ts` | The Apple plan card's "Simulator: <model> · Change" line: option matching, installed model list, and saving an explicit pick to `sim_model`. |
 | `.../apple/applePhysicalDevice.ts` | `devicectl` discovery; `summarizePhysicalDeliveryReadiness` is the one verdict `apple devices --physical`, status and the planner share. A paired phone with no USB or Wi-Fi link is never ready and says how to connect it. |
 | `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client and brain-wide refcounted pool (`acquireSharedSimHelperClient`) that shares one helper across open projects. |
@@ -234,6 +235,11 @@ route's receipt names the model a new device will be.
 Settings › Apple Development › Default simulator sets or clears the same
 preference.
 
+`apple plan ship --scheme <name> --configuration <name>` names what to archive.
+Each release command carries both flags and the card names them. The plan
+answers with the same `build`; the CLI refuses an answer without it, because an
+older brain would release the default scheme. Other intents refuse the flags.
+
 ## Per-lane devices
 
 A lane gets no device until asked (the pane, or an agent's `launch`,
@@ -261,6 +267,11 @@ holds moves the binding: the old lane's stream and session are released, its
 row is re-keyed (with `origin` and `ade_installed_bundle_ids`), the simulator
 stays on, and the old lane gets `apple.device.state` `phase: "released"`. The
 picker asks first, naming the lane being interrupted.
+
+A command without a device never takes a simulator that it was not given.
+`ensure` always makes a new one, for a chat on another machine too. A chat or a
+folder that names no lane does not fall back to the one busy lane; only
+`shutdown` does, so its owner guard can name who holds the simulator.
 
 ### Extra devices
 
@@ -626,7 +637,7 @@ Behavior worth knowing:
   shot there (`copyAppleScreenshotTo`). `proof-bundle --out` must stay inside
   the build root (`IOS_SIMULATOR_OUT_PATH_OUTSIDE_ROOT`).
 - `snapshot --text` prints each element's stable `ref` (from identifier, else
-  label), role, label and frame. `--label` matches exactly first, then a unique
+  label), role, label, `#accessibilityIdentifier` and frame. `--label` matches exactly first, then a unique
   prefix (`wait`/`assert-visible` take exact only). A bare `--text` means text
   output; use `--text-match` or `--contains` for the element query. A fill
   alone also takes a unique field that shows exactly that text: iOS reads an
@@ -644,6 +655,15 @@ Behavior worth knowing:
 - `type` checks keyboard focus first (`focus: "none"` when nothing has it);
   `--submit` presses Return. `key` presses a real HID key with modifiers, and
   always releases them.
+- A foldable takes no wheel events, so its scroll is a finger drag
+  (`ScrollDrag`): one stroke or more inside the safe area, each slowed to a
+  stop. The list moves by about the distance asked for and does not glide on.
+- A build or a release stops as stuck only after 15 minutes with no output and
+  no CPU use. A large link step prints nothing for a long time, but it works.
+- `test` passes `-collect-test-diagnostics never`: Xcode otherwise collects a
+  simulator diagnosis for up to 10 minutes after the last test. The result
+  bundle keeps the failures. When the command that started the tests stops,
+  DAEX stops `xcodebuild` too.
 - `launch` builds `Debug` unless `--configuration`; args after `--` go to the
   app (`--launch-arg=<v>` for dash-leading values).
 - `frame` needs a running stream (`APPLE_STREAM_NOT_RUNNING`); `screenshot`
@@ -826,13 +846,17 @@ for the next.
 
 - `fill-element` reads the field back with one `ax-hit` and answers `typed`:
   `verified`, `not-seen` or `unknown`.
-- `tap-element` reads the point first (`ax-hit`). When another control, a bar
-  or a keyboard key is on top there, at any height, it scrolls the target clear,
-  and refuses the tap when that does not help. It names both elements. The
-  target's own parts and unnamed layers never count (`coveringElement`).
+- `tap-element`, its long press and `fill-element` read the point first
+  (`ax-hit`). When another control, a bar or a keyboard key is on top there, at
+  any height, DAEX scrolls the target clear, and refuses when that does not
+  help. It names both elements. The target's own parts and unnamed layers never
+  count (`coveringElement`).
 - When a Tab Bar exposes no items, tab slices are inferred from the lane's
   SwiftUI `TabView` sources (`metadata.synthetic`, shown `(inferred)`), and
   `tap-element` refuses them with the point to tap.
+- A miss sends nothing, also with the keyboard open: the message says that the
+  keyboard can hide the element. When the element is there, DAEX closes the
+  keyboard first, only at a point that no control claims, and `effect` says so.
 - The helper's walk stops at 500 elements, depth 80, 600 grid probes
   (`truncated: true`).
 - A miss names the closest match's field and the flag that queries it.

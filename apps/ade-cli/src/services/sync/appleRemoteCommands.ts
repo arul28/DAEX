@@ -122,7 +122,7 @@ export type AppleDeviceRemoteService = {
     ref?: string;
     label?: string;
     noRecord?: boolean | null;
-  }): Promise<unknown>;
+  }): Promise<{ ok: boolean; message?: string | null }>;
   openUrl(args: {
     deviceUdid?: string | null;
     laneId?: string | null;
@@ -818,8 +818,8 @@ export function createAppleRemoteCommandHandlers(deps: {
               anchorY: asNumber(payload.anchorY),
             });
             return { ok: true };
-          case "tap-element":
-            await service.tapElement({
+          case "tap-element": {
+            const tapped = await service.tapElement({
               laneId,
               deviceUdid,
               chatSessionId,
@@ -828,7 +828,9 @@ export function createAppleRemoteCommandHandlers(deps: {
               ...(asString(payload.ref) ? { ref: asString(payload.ref)! } : {}),
               ...(asString(payload.label) ? { label: asString(payload.label)! } : {}),
             });
-            return { ok: true };
+            // A miss or a covered element is an answer, not an error: nothing was tapped.
+            return tapped.ok ? { ok: true } : { ok: false, message: tapped.message ?? "The element was not tapped." };
+          }
           case "open-url":
             await service.openUrl({
               laneId,

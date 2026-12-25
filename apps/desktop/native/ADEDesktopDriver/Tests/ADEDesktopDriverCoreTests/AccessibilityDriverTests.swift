@@ -56,6 +56,30 @@ final class AccessibilityDriverTests: XCTestCase {
         XCTAssertEqual(ObservedElement.bestTextMatch(in: [heading, label], text: "open"), 1)
     }
 
+    /// Text with no target went to the scroll area of a clicked page, which
+    /// took the caret away, or to the other window of the same app.
+    func testKeysGoToTheInnermostFocusOfTheKeyWindow() {
+        func element(_ index: Int, _ role: String, in parent: Int?, window: CGWindowID, focused: Bool) -> ObservedElement {
+            var element = observedElement(role: role)
+            (element.index, element.parentIndex, element.windowId, element.focused) = (index, parent, window, focused)
+            return element
+        }
+        let records = [
+            element(0, kAXWindowRole, in: nil, window: 1, focused: false),
+            element(1, kAXTextAreaRole, in: 0, window: 1, focused: true),
+            element(2, kAXWindowRole, in: nil, window: 2, focused: false),
+            element(3, kAXScrollAreaRole, in: 2, window: 2, focused: true),
+            element(4, "AXWebArea", in: 3, window: 2, focused: true),
+            element(5, kAXGroupRole, in: 4, window: 2, focused: false),
+            element(6, kAXTextFieldRole, in: 5, window: 2, focused: true),
+        ]
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: records, keyWindows: [0: 2]), 6)
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: records, keyWindows: [0: 1]), 1)
+        // A key window that the lane does not see changes nothing.
+        XCTAssertEqual(ObservedElement.keyboardFocus(in: records, keyWindows: [0: 9]), 1)
+        XCTAssertNil(ObservedElement.keyboardFocus(in: records, pid: 7))
+    }
+
     func testMenuTypeRolesKeepAXShowMenu() {
         for role in ["AXMenuBarItem", "AXMenuButton", "AXPopUpButton"] {
             XCTAssertTrue(

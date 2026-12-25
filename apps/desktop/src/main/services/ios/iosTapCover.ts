@@ -5,6 +5,8 @@ import { isUnplacedElement } from "./iosSemanticActions";
 const PRESS_ROLE_RE = /button|link|tabitem|menuitem|switch|toggle|checkbox|radio|segment|popup/iu;
 /** Other things a tap is meant for: a row can hold its own button, a field its own controls. */
 const TAP_TARGET_ROLE_RE = /cell|slider|stepper|combobox|textfield|searchfield|textarea|statictext|heading/iu;
+/** Of those, and beside them, what a tap changes: a row opens, a field takes the focus, a web page can do anything. */
+const ACTIVE_ROLE_RE = /cell|slider|stepper|combobox|textfield|searchfield|textarea|textview|picker|incrementor|webview|webarea/iu;
 /** Bars and keyboard keys take the touch; what is behind them does not. */
 const BAR_ROLE_RE = /toolbar|tabbar|navigationbar/iu;
 const KEY_ROLE_RE = /^(?:key|keyboard\w*)$/iu;
@@ -27,7 +29,13 @@ function frameHolds(outer: IosScreenElement["frame"], inner: IosScreenElement["f
 export const holdsPoint = (element: IosScreenElement, point: { x: number; y: number }): boolean =>
   frameHolds(element.frame, { ...point, width: 0, height: 0 });
 
-const nested = (a: IosScreenElement, b: IosScreenElement): boolean =>
+/** Whether a tap at `point` falls on no control, so it does nothing but close the keyboard. */
+export const isInertPoint = (elements: IosScreenElement[], point: { x: number; y: number }): boolean =>
+  !elements.some((element) =>
+    (hasRole(element, PRESS_ROLE_RE) || hasRole(element, KEY_ROLE_RE) || hasRole(element, ACTIVE_ROLE_RE)) && holdsPoint(element, point));
+
+/** Whether one of the two frames holds the other. */
+export const nested = (a: IosScreenElement, b: IosScreenElement): boolean =>
   frameHolds(a.frame, b.frame) || frameHolds(b.frame, a.frame);
 
 /**

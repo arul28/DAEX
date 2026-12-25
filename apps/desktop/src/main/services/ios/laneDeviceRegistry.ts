@@ -1028,42 +1028,6 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
   /** A lane row holds this udid right now. Read fresh: the pass awaits between devices. */
   const heldNow = (udid: string): boolean => readAllHeld().some((device) => device.udid === udid);
 
-  /**
-   * A free simulator for a work-copy lane: one of the user's own that no lane
-   * holds (never an ADE device: attaching one makes it the lane's ADE device,
-   * deleted when the lane ends, and a kept one must stay). Shut-down ones
-   * before booted ones (a booted one may be in use), this project's usual
-   * model first. Attached, so ADE never deletes it: the lane's end gives it
-   * back and uninstalls only what ADE put on it.
-   */
-  const borrowFreeDevice = async (laneId: string): Promise<AppleLaneDevice | null> => {
-    const installed = (await deps.listInstalledSimulators()).filter((sim) => sim.isAvailable);
-    const ownership = new Map(ownershipFor(installed).map((info) => [info.udid, info]));
-    const usual = [preferredDeviceType(), lastDeviceType()];
-    const rank = (sim: AppleInstalledSimulator): number => {
-      const at = sim.deviceTypeIdentifier ? usual.indexOf(sim.deviceTypeIdentifier) : -1;
-      return at < 0 ? usual.length : at;
-    };
-    const candidates = installed
-      .filter((sim) => {
-        const info = ownership.get(sim.udid);
-        if (!info || heldNow(sim.udid)) return false;
-        // A booted one no lane holds is someone's at this Mac (Simulator,
-        // Xcode, a script): never borrowed out from under them.
-        if (sim.state.toLowerCase() !== "shutdown") return false;
-        return info.ownership === "unknown" && !info.looksLikeAde;
-      })
-      .sort((a, b) => rank(a) - rank(b));
-    for (const sim of candidates) {
-      try {
-        return await attach({ laneId, simulator: sim.udid, agentCaller: true });
-      } catch {
-        // Taken meanwhile, or another project's: try the next one.
-      }
-    }
-    return null;
-  };
-
   const reconcile = async (): Promise<AppleDeviceCleanupResult> => {
     const result: AppleDeviceCleanupResult = { deleted: [], poweredOff: [], forgottenRows: [], released: [], errors: [] };
     const root = dataRoot();
@@ -1426,17 +1390,10 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     async ensure(args: { laneId: string }) {
       const laneId = requireLaneId(args.laneId);
       const existing = readOne(laneId, { fresh: true });
-      if (existing) return existing;
-      // A chat on another machine borrows a free simulator here before ADE
-      // makes a new one: nothing to install, and less disk on this machine.
-      if (isRemoteWorkLaneId(laneId)) {
-        const borrowed = await borrowFreeDevice(laneId).catch((error: unknown) => {
-          deps.logger.warn?.("apple.remote_work_borrow_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
-          return null;
-        });
-        if (borrowed) return borrowed;
-      }
-      return create({ laneId });
+      // Always a new device, for a chat on another machine too. A simulator ADE
+      // did not make can be the person's, or one another project's lane
+      // attached, which leaves no mark on it: only a named attach takes one.
+      return existing ?? create({ laneId });
     },
     reconcile,
     tracksInstallsOn: (udid: string) => attachedHolder(udid) !== null,

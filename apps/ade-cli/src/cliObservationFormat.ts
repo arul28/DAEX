@@ -174,17 +174,23 @@ export function firstRecord(value: unknown, keys: string[]): JsonObject | null {
   return null;
 }
 
+/** The accessibility identifier that the label cell prints: one that only repeats the label says nothing new. */
+function iosSnapshotIdentifier(element: JsonObject): string | null {
+  const identifier = asString(element.identifier);
+  return identifier && identifier !== asString(element.label) ? identifier : null;
+}
+
 /**
- * The snapshot table's label cell. Only a real label is printed bare: an
- * element without one shows its accessibility identifier as `#name`, its
- * component id as `component:name`, or its value as `value:text`, so the
- * reader knows which query flag finds it.
+ * The snapshot table's label cell. Only a real label is printed bare. The
+ * accessibility identifier follows it as `#name`, because a query by
+ * identifier survives a change of text or language. An element with neither
+ * shows its component id as `component:name`, or its value as `value:text`,
+ * so the reader knows which query flag finds it.
  */
 function iosSnapshotLabelCell(element: JsonObject): string {
-  const label = asString(element.label);
-  if (label) return label;
-  const identifier = asString(element.identifier);
-  if (identifier) return `#${identifier}`;
+  const identifier = iosSnapshotIdentifier(element);
+  const named = [asString(element.label), identifier ? `#${identifier}` : null].filter(Boolean).join("  ");
+  if (named) return named;
   const componentId = asString(element.componentId);
   if (componentId) return `component:${componentId}`;
   const value = asString(element.value);
@@ -261,7 +267,7 @@ export function formatIosSimSnapshot(value: unknown): string {
     // Said once, above the table, only when a row uses it: a bare
     // "BackButton" in the label column was an identifier, and `--label
     // BackButton` then found nothing.
-    elements.some((element) => !asString(element.label) && asString(element.identifier))
+    elements.some((element) => iosSnapshotIdentifier(element))
       ? "label: #name is an accessibility identifier, not a label; query it with --identifier name."
       : "",
     truncatedProvider

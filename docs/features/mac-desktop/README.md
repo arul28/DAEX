@@ -396,12 +396,17 @@ launch says not to. `BackgroundInput.keepFront` watches the front for five secon
 and gives it back to the user's app; a switch the user makes ends the watch.
 
 **A background app can have no key window**, and then drops every key. `press`
-makes the lane's window the key window first.
+makes the lane's window the key window first. A background app also keeps its old
+key window until that window gets a "lost focus" record, so a change between two
+windows of one app sends that record first (`makeKeyWindow(_:replacing:)`).
 
 **A field in a WebKit page (Safari, a web view) is typed into, never set.** Set by
 value, the page shows the text but gets no `input` event, so a sign-in form
 submits an empty password. `typeInPage` gives the field the keyboard, posts keys,
-and reads the field back. `cua:smoke --start-screen` signs in to a page on the
+and reads the field back. A click on a web field does the same, because
+`AXPress` clicks there but gives no caret. A web page reports its scroll area,
+the page and the field as focused at one time; `keyboardFocus` takes the
+innermost one. `cua:smoke --start-screen` signs in to a page on the
 screen and asks its server what arrived.
 
 ### A new window is not drivable at once

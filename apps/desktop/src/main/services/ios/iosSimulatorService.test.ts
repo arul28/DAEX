@@ -1247,10 +1247,8 @@ describe("iosSimulatorService device tool targeting", () => {
   it("resolves lane-less callers from their worktree before active lanes", async () => {
     // A shell with no ADE_LANE_ID — every OpenCode agent, because a shared
     // `opencode serve` cannot carry a per-chat environment — sends its
-    // workspace as projectRoot and no lane id. The service used that path for
-    // the BUILD root and then resolved the lane by "the one lane running
-    // something", so lane-b's screenshot was filed against lane-a. That is a
-    // cross-lane leak of an agent's own proof.
+    // workspace as projectRoot and no lane id. The service read that path only as
+    // the BUILD root, so lane-b's screenshot was filed against the busy lane-a.
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const runMock = vi.fn(async (command: string, commandArgs: string[]) => {
       if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
@@ -1279,8 +1277,10 @@ describe("iosSimulatorService device tool targeting", () => {
       const status = await service.getStatus({ projectRoot: path.join(laneRoots["lane-b"]!, "apps", "ios") } as never);
       expect(status.laneId).toBe("lane-b");
 
-      // And a caller standing nowhere in particular still reaches the one
-      // occupied lane, which is the behaviour that guard was added for.
+      // A chat, or a folder in no lane, is somebody else: never the busy lane-a's simulator.
+      expect((await service.getStatus({ chatSessionId: "chat-c" } as never)).laneId).toBeNull();
+      expect((await service.getStatus({ projectRoot: path.join(os.tmpdir(), "elsewhere") } as never)).laneId).toBeNull();
+      // Only a caller standing nowhere in particular reaches the one occupied lane.
       expect((await service.getStatus()).laneId).toBe("lane-a");
     } finally {
       service.dispose();

@@ -153,8 +153,9 @@ survive between runs. A new copy waits up to 20 s, else answers
   kept? }`; each `kept` copy has its reason (unpushed work without `--force`, a
   command still running) and the CLI exits 1.
 - **The simulator.** `daex apple … --machine <name>` with no `--lane` uses the
-  copy as its lane (`remoteWorkLaneIdFor`), preferring one of the user's own free
-  simulators; a device DAEX made is held while the copy exists.
+  copy as its lane (`remoteWorkLaneIdFor`) and makes a new simulator for it,
+  held while the copy exists. It never takes one that is there already: a
+  simulator another project's lane attached has no mark on it.
 - **Where it shows.** The chat's brain records each forwarded shell and
   simulator call and saves it with the chat (`noteRemoteWork`), so a restart
   keeps it; the chat's row and header show

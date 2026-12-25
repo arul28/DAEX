@@ -1,12 +1,29 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { BRAND } from "../../../shared/brand";
 import { destroyChildProcessStreams, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 import { abortErrorFromSignal, linkAbortSignal, makeAbortError } from "./xcodeBuildGate";
 
 /** What a streamed command keeps in memory of each stream for its error summary; the log file has all of it. */
 const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
+/**
+ * An `xcodebuild` build runs as long as it prints or its compilers work, and is
+ * stopped only after this long with neither (a hang): a fixed total cut off
+ * healthy cold Release builds, which take over 10 minutes (10.4 on a Mac
+ * Studio, 2026-12-08). The one limit for a simulator, Expo and release build.
+ */
+export const XCODEBUILD_STALL_MS = 15 * 60_000;
 const STALL_CHECK_MS = 15_000;
+/**
+ * Processor time a quiet command's processes must use between two checks to
+ * count as work: a tenth of one core. One Swift module or a link step of a
+ * large app prints nothing for many minutes and uses a full core or more.
+ */
+const STALL_BUSY_CPU_MS = STALL_CHECK_MS / 10;
+/** Work without output holds the stop off up to this many stall limits, so a tool in an endless loop ends too. */
+const STALL_MAX_QUIET_LIMITS = 4;
+const PROCESS_TIMES_TIMEOUT_MS = 5_000;
 /** How much of the end of stderr `runCommandWithLimit` puts in its error message. */
 const LIMITED_ERROR_STDERR_CHARS = 4_000;
 /** From SIGTERM on abort/cancel to SIGKILL escalation on the detached process group. */
@@ -15,9 +32,65 @@ export const ABORT_SIGKILL_GRACE_MS = 5_000;
 export const POST_SIGKILL_CONFIRM_MS = 2_000;
 const POST_SIGKILL_POLL_MS = 50;
 
-/** A streamed command stopped because it printed nothing for its stall limit. */
+/** A streamed command stopped because it printed nothing and did no work for its stall limit. */
 export class StalledCommandError extends Error {
   readonly stalled = true;
+  /** Why it was stopped, for a caller that writes its own message. */
+  readonly reason: string;
+
+  constructor(command: string, quietMs: number, busy: boolean) {
+    const reason = `printed nothing for ${Math.round(quietMs / 60_000)} minutes${busy ? "" : " and used no processor time"}`;
+    super(`Command failed: ${command}\nIt ${reason}, so ${BRAND.NAME} stopped it as stuck.`);
+    this.reason = reason;
+  }
+}
+
+/** `ps` TIME (`12:03.45`, `1:02:03` or `2-01:02:03`) in milliseconds. */
+function processTimeMs(text: string): number {
+  const [clock = "", days = "0"] = text.split("-").reverse();
+  const seconds = clock.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+  return (Number(days) * 86_400 + seconds) * 1_000;
+}
+
+/**
+ * Processor time of a command and every process under it, by pid. `listing` is
+ * `ps -A -o pid=,ppid=,pgid=,time=`. A tool whose parent already ended is
+ * still found by its process group.
+ */
+export function processTreeCpuMs(listing: string, rootPid: number): Map<number, number> {
+  const rows = listing.split("\n")
+    .map((line) => line.trim().split(/\s+/u))
+    .filter((fields) => fields.length === 4)
+    .map(([pid, ppid, pgid, time]) => ({ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), cpuMs: processTimeMs(time!) }));
+  const childrenOf = new Map<number, typeof rows>();
+  for (const row of rows) childrenOf.set(row.ppid, [...(childrenOf.get(row.ppid) ?? []), row]);
+  const tree = new Map<number, number>();
+  const pending = rows.filter((row) => row.pid === rootPid || row.pgid === rootPid);
+  for (let row = pending.pop(); row; row = pending.pop()) {
+    if (tree.has(row.pid)) continue;
+    tree.set(row.pid, Number.isFinite(row.cpuMs) ? row.cpuMs : 0);
+    pending.push(...(childrenOf.get(row.pid) ?? []));
+  }
+  return tree;
+}
+
+/** Null when the process table cannot be read (Windows has no `ps`): only output counts as work then. */
+function readProcessTreeCpuMs(rootPid: number): Promise<Map<number, number> | null> {
+  return new Promise((resolve) => {
+    execFile(
+      process.platform === "darwin" ? "/bin/ps" : "ps",
+      ["-A", "-o", "pid=,ppid=,pgid=,time="],
+      { timeout: PROCESS_TIMES_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+      (error, stdout) => resolve(error ? null : processTreeCpuMs(stdout, rootPid)),
+    );
+  });
+}
+
+/** What the tree used since `before`: a process that is new since then counts in full. */
+function cpuUsedSince(before: Map<number, number>, now: Map<number, number>): number {
+  let used = 0;
+  for (const [pid, cpuMs] of now) used += Math.max(0, cpuMs - (before.get(pid) ?? 0));
+  return used;
 }
 
 export type DetachedChildTeardownHandle = {
@@ -215,6 +288,8 @@ export type RunStreamedCommandOptions = {
   platform?: NodeJS.Platform;
   spawnProcess?: typeof spawn;
   signalChildTree?: typeof signalChildProcessTree;
+  /** Processor time of the command's processes, by pid; null when it cannot be read. */
+  readTreeCpuMs?: (rootPid: number) => Promise<Map<number, number> | null>;
   /**
    * Called on mid-run abort or stall with a promise that resolves once the
    * aborted child group is confirmed exited or the post-`SIGKILL` confirmation
@@ -264,7 +339,8 @@ export async function runCommandWithLimit(
 
 /**
  * Runs a long command, streaming its output to `logPath`, and stops it only
- * when it printed nothing for `stallTimeoutMs` or when `signal` aborts. Fails
+ * when `signal` aborts, or when it printed nothing for `stallTimeoutMs` and its
+ * processes used no processor time in that time. Fails
  * like `execFile` does (`code`, `stdout`, `stderr`); a stop fails with a
  * `StalledCommandError` or an `AbortError`.
  */
@@ -314,8 +390,12 @@ export function runStreamedCommand(
     child.stderr?.on("error", () => {});
     let stdout = "";
     let stderr = "";
-    let lastOutputAt = Date.now();
-    let stalled = false;
+    // Counted in checks, not from the clock: a Mac that sleeps in the middle of
+    // a build must not find it stuck when it wakes.
+    let quietMs = 0;
+    let idleMs = 0;
+    let cpuBefore: Map<number, number> | null = null;
+    let stalled: StalledCommandError | null = null;
     let aborted = false;
     let stallForceCloseTimer: NodeJS.Timeout | null = null;
     const clearStallForceCloseTimer = (): void => {
@@ -329,13 +409,28 @@ export function runStreamedCommand(
       const next = text + chunk;
       return next.length > STREAMED_OUTPUT_KEEP_CHARS * 2 ? next.slice(-STREAMED_OUTPUT_KEEP_CHARS) : next;
     };
-    child.stdout?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stdout = keep(stdout, chunk); log?.write(chunk); });
-    child.stderr?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stderr = keep(stderr, chunk); log?.write(chunk); });
+    // The next check comes less than a full step after this output, so it counts for nothing.
+    const onOutput = (): void => { quietMs = idleMs = -STALL_CHECK_MS; cpuBefore = null; };
+    child.stdout?.on("data", (chunk: string) => { onOutput(); stdout = keep(stdout, chunk); log?.write(chunk); });
+    child.stderr?.on("data", (chunk: string) => { onOutput(); stderr = keep(stderr, chunk); log?.write(chunk); });
+    // Read only while the command is quiet; the answer counts at the next check.
+    const checkCpu = async (rootPid: number): Promise<void> => {
+      const now = await (options.readTreeCpuMs ?? readProcessTreeCpuMs)(rootPid);
+      if (!now) return;
+      if (cpuBefore && cpuUsedSince(cpuBefore, now) >= STALL_BUSY_CPU_MS) idleMs = Math.min(idleMs, 0);
+      cpuBefore = now;
+    };
     const stallTimer = options.stallTimeoutMs
       ? setInterval(() => {
-        if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
         if (stalled || aborted) return;
-        stalled = true;
+        quietMs += STALL_CHECK_MS;
+        idleMs += STALL_CHECK_MS;
+        const idle = idleMs >= options.stallTimeoutMs!;
+        if (!idle && quietMs < options.stallTimeoutMs! * STALL_MAX_QUIET_LIMITS) {
+          if (ownGroup && quietMs > 0 && child.pid) void checkCpu(child.pid);
+          return;
+        }
+        stalled = new StalledCommandError(`${command} ${args.join(" ")}`, quietMs, !idle);
         // Keep SIGKILL scheduled and hold the caller's build gate until the
         // whole detached process group is actually gone, even if xcodebuild's
         // own pipes close while a background compiler or script stays alive.
@@ -347,7 +442,7 @@ export function runStreamedCommand(
         stallForceCloseTimer = setTimeout(() => {
           stallForceCloseTimer = null;
           destroyChildProcessStreams(child);
-          finish(Object.assign(new StalledCommandError(`Command failed: ${command} ${args.join(" ")}`), { code: child.exitCode, signal: child.signalCode, killed: true }));
+          finish(Object.assign(stalled!, { code: child.exitCode, signal: child.signalCode, killed: true }));
         }, 20_000);
         stallForceCloseTimer.unref?.();
       }, STALL_CHECK_MS)
@@ -381,8 +476,10 @@ export function runStreamedCommand(
     child.on("error", (error) => finish(error));
     child.on("close", (code, signal) => {
       if (code === 0 && !stalled && !aborted) return finish(null);
-      const message = `Command failed: ${command} ${args.join(" ")}`;
-      finish(Object.assign(stalled ? new StalledCommandError(message) : new Error(message), { code, signal, killed: stalled || aborted || signal !== null }));
+      finish(Object.assign(
+        stalled ?? new Error(`Command failed: ${command} ${args.join(" ")}`),
+        { code, signal, killed: Boolean(stalled) || aborted || signal !== null },
+      ));
     });
   });
 }

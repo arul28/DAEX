@@ -25,6 +25,7 @@ import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScr
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, expoAppDisplayName, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
 import { linkAbortSignal, makeAbortError, sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
+import { XCODEBUILD_STALL_MS } from "../ios/xcodebuildProcess";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 /**
@@ -132,7 +133,6 @@ const OPEN_ALERT_ATTEMPTS = 2;
 const INSTALL_STALL_MS = 5 * 60_000;
 const INSTALL_PROGRESS_LOG_MS = 15_000;
 const PREBUILD_STALL_MS = 10 * 60_000;
-const XCODEBUILD_STALL_MS = 10 * 60_000;
 /**
  * Metro's `/_expo/open` names the host a phone on the LAN would use. The
  * simulator shares this Mac's loopback, so the link points there instead:
