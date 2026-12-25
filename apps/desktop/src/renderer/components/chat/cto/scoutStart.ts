@@ -8,7 +8,12 @@ import { createContext, useContext } from "react";
  */
 export type ScoutStart = {
   /** What it waits for now, in a cloud chat's words, and since when (epoch ms). Null: nothing starts. */
-  waiting: { label: string; sinceMs: number } | null;
+  waiting: {
+    label: string;
+    sinceMs: number;
+    /** A text woke it: a turn that runs says the rest itself. */
+    yieldsToTurn?: boolean;
+  } | null;
   /** The start that failed. `retry` answers why it could not start again, or null. */
   failure: { reason: string; retry: () => Promise<string | null> } | null;
 };

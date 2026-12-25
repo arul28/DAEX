@@ -437,7 +437,9 @@ struct BotScreen: View {
     // drop cut off goes again on the next link.
     let held = store.hasHeldFirstMessage(for: bot.id)
     let link = held ? view.fleetKey.flatMap { syncService.botChatLink(machineKey: $0)?.generation } : nil
-    return "\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(bot.status?.sessionId ?? "")|\(held)|\(link ?? 0)|\(attempt)"
+    // A resting chat is filed anew once this phone knows its computer as a cloud one.
+    let filed = held ? nil : syncService.botChatFleetKey(view)
+    return "\(view.kind)|\(view.fleetKey ?? "")|\(filed ?? "")|\(view.live)|\(bot.status?.sessionId ?? "")|\(held)|\(link ?? 0)|\(attempt)"
   }
 
   private func wireLive(_ bot: BotSummary) {

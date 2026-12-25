@@ -125,7 +125,10 @@ struct ScoutTextWake: Equatable {
   let botId: String
   /// The computer as the scout's resting chat is filed (`botChatFleetKey`).
   let fleetKey: String
+  /// By the server's clock.
   let textedAt: Date
+  /// By this phone's clock.
+  let since: Date
 }
 
 extension SyncService {
@@ -147,39 +150,42 @@ extension SyncService {
   func watchScoutTextWake(botId: String, fleetKey: String) async {
     var before: ScoutTexts?
     while !Task.isCancelled {
+      // A computer that lost its sign-in doesn't answer a text; its own banner says so.
+      var signedOut: Bool { cloudServerInstance(fleetKey: fleetKey)?.signedOut == true }
+      let account = cloudWakeAccountEpoch
       if let client = await cloudServerClient(), let texts = try? await client.scoutTexts() {
         guard !Task.isCancelled else { return }
-        if let textedAt = Self.newText(before: before, now: texts, botId: botId) {
+        if account == cloudWakeAccountEpoch, !signedOut, let textedAt = newText(before: before, now: texts, botId: botId) {
           // This phone's clock can be off from the server's.
-          scoutTextWake = ScoutTextWake(botId: botId, fleetKey: fleetKey, textedAt: min(.now, max(textedAt, .now - Self.freshText)))
-          endScoutTextWake(of: botId, after: Self.textWakeLimit)
+          let since = min(.now, max(textedAt, .now - Self.freshText))
+          clearCloudWakeFailure(fleetKey: fleetKey)
+          scoutTextWake = ScoutTextWake(botId: botId, fleetKey: fleetKey, textedAt: textedAt, since: since)
+          endScoutTextWake(of: botId, after: Self.textWakeLimit - .seconds(Date.now.timeIntervalSince(since)))
         }
         before = texts
       }
       if scoutTextWake?.botId == botId {
         // The chat joins its computer once the account's list says it is up (`CloudLaneAutoConnect`).
         if cloudServerInstance(fleetKey: fleetKey)?.isAwake != true { await refreshCloudServerInstances() }
-        // A computer that lost its sign-in doesn't answer a text; its own banner says so.
-        if cloudServerInstance(fleetKey: fleetKey)?.signedOut == true { endScoutTextWake(of: botId) }
+        if signedOut { endScoutTextWake(of: botId) }
       }
       try? await Task.sleep(for: before?.line?.botId == botId ? Self.textRead : Self.textReadIdle)
     }
   }
 
   /// When the text that is new in `now` came, or nil.
-  private static func newText(before: ScoutTexts?, now texts: ScoutTexts, botId: String) -> Date? {
-    guard case .on(let line) = texts, line.botId == botId, let textedAt = line.lastTextAt else { return nil }
-    guard let before else { return -textedAt.timeIntervalSinceNow < freshText ? textedAt : nil }
-    // Texting that was just turned on, or moved here, brought no text to this scout.
-    guard case .on(let last) = before, last.botId == botId else { return nil }
-    return textedAt > last.lastTextAt ?? .distantPast ? textedAt : nil
+  private func newText(before: ScoutTexts?, now texts: ScoutTexts, botId: String) -> Date? {
+    guard case .on(let line) = texts, line.botId == botId, let textedAt = line.lastTextAt,
+          textedAt > scoutTextsDone[botId] ?? .distantPast else { return nil }
+    if case .on(let last) = before, last.botId == botId { return textedAt > last.lastTextAt ?? .distantPast ? textedAt : nil }
+    return -textedAt.timeIntervalSinceNow < Self.freshText ? textedAt : nil
   }
 
   /// Its computer opened the chat: the scout's own turn says the rest. It can
   /// have answered already.
   func scoutTextWakeOpened(botId: String, chat: AgentChatSessionSummary) {
     guard let wake = scoutTextWake, wake.botId == botId else { return }
-    let answered = chat.status != "active" && (workParsedDate(chat.lastActivityAt) ?? .distantPast) > wake.textedAt
+    let answered = chat.status != "active" && (workParsedDate(chat.lastActivityAt) ?? .distantPast) > wake.since
     endScoutTextWake(of: botId, after: answered ? nil : Self.textWakeOpenGrace)
   }
 
@@ -189,6 +195,7 @@ extension SyncService {
     scoutTextWakeEnd?.cancel()
     scoutTextWakeEnd = nil
     guard let wait else {
+      scoutTextsDone[wake.botId] = wake.textedAt
       scoutTextWake = nil
       return
     }
