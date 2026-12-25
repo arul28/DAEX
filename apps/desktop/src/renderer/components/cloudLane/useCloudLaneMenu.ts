@@ -7,7 +7,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { useCloudMachineWakeInFlight } from "../../lib/cloudMachineWake";
 import { adeCloudLaneMachineKey, wakeAdeCloudLane } from "../../state/adeCloudLaneWake";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
+import { rootAppStoreApi } from "../../state/appStore";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { subscribeCloudConnectionTargets, subscribeSavedChatLocations } from "../../state/cloudSavedChats";
 import { cloudComputerGone, cloudMachineKeyAtRest, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
@@ -86,7 +86,11 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
     () => cloudMachineKeyAtRest(pin) != null,
     () => false,
   );
-  const gone = useRootAppStore(() => cloudComputerGone(pin));
+  const gone = useSyncExternalStore(
+    subscribeAtRest,
+    () => cloudComputerGone(pin),
+    () => false,
+  );
   const { lanes: keptLanes, known: keptKnown } = useCloudLanesWithoutComputer(gone);
   const found = laneId && !gone ? cloudLaneComputerOfLane(pin, laneId, computers) : null;
   const computer = found ? computers.find((entry) => entry.instanceId === found.instanceId) ?? null : null;

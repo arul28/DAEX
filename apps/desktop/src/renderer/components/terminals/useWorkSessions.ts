@@ -142,7 +142,8 @@ import {
 } from "../../state/workGroupWrites";
 import { assignSessionWorkGroup } from "./WorkGroupUi";
 import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
-import { isSavedTerminalSession } from "../../state/cloudSavedTerminals";
+import { machineOnline } from "../../state/cloudSavedChatsSync";
+import { isSavedTerminalSession, savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
@@ -380,7 +381,7 @@ export type WorkBoardBuckets = Record<WorkBoardColumn, TerminalSessionSummary[]>
 import type { WorkBoardWaitingReason } from "../../../shared/types/chat";
 import { lanePrWaitingReason } from "../../../shared/sessionCanonicalState";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { accountReadStamp } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { isReadStillOwned, useAccountOwnedReadEpoch, useOnAccountOwnedDrop } from "../../state/accountOwnedCaches";
 import { useRemoteTargetPhase } from "../../state/projectMachines";
 import { noChatMachineError } from "../chat/chatMachinePin";
@@ -3221,6 +3222,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -3297,6 +3299,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -4046,6 +4049,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const boundRestingRowsRef = useRef<{
     projectStateKey: string;
     targetId: string;
+    accountStamp: ReturnType<typeof accountReadStamp>;
     rows: Map<string, TerminalSessionSummary>;
   } | null>(null);
   const boundRemoteTargetId = projectBinding?.kind === "remote" ? projectBinding.targetId : null;
@@ -4059,9 +4063,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // When the active remote cloud tab wakes up, `crossMachineLanes.ts` drops
     // its resting saved-copy slice so live RPCs take over immediately. Carry any
     // open/active saved chat from that dropped slice into local hydrated rows
-    // and revalidate it against the woken computer so older settled chats outside
+    // (and remap open saved terminal tabs to their live session ID) and
+    // revalidate against the woken computer so older settled rows outside
     // page 1 are never closed on wake.
     const wakeProtectedIds = new Set<string>();
+    const wakeSwaps = new Map<string, string>();
     const boundRestingSlice = boundRemoteTargetId
       ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
       : null;
@@ -4069,6 +4075,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       boundRestingRowsRef.current = {
         projectStateKey,
         targetId: boundRemoteTargetId,
+        accountStamp: accountReadStamp(),
         rows: new Map(boundRestingSlice.sessions.map((row) => [row.id, row])),
       };
     } else if (
@@ -4076,23 +4083,36 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       && !boundRestingSlice
       && boundRestingRowsRef.current?.projectStateKey === projectStateKey
       && boundRestingRowsRef.current.targetId === boundRemoteTargetId
+      && isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      && machineOnline(boundRemoteTargetId)
     ) {
       const droppedRows = boundRestingRowsRef.current.rows;
       boundRestingRowsRef.current = null;
       const openState = appStore.getState().workViewByProject[projectStateKey];
       if (openState && droppedRows.size > 0) {
-        const openCandidates = new Set<string>(openState.openItemIds);
-        if (openState.activeItemId) openCandidates.add(openState.activeItemId);
-        if (openState.selectedItemId) openCandidates.add(openState.selectedItemId);
+        // Add selected/active tabs last so LRU eviction keeps them protected.
+        const orderedOpenIds: string[] = [];
+        for (const id of openState.openItemIds) {
+          if (id !== openState.activeItemId && id !== openState.selectedItemId) orderedOpenIds.push(id);
+        }
+        if (openState.selectedItemId && openState.selectedItemId !== openState.activeItemId) {
+          orderedOpenIds.push(openState.selectedItemId);
+        }
+        if (openState.activeItemId) orderedOpenIds.push(openState.activeItemId);
         const carriedRows: TerminalSessionSummary[] = [];
-        for (const id of openCandidates) {
+        for (const id of orderedOpenIds) {
           if (sessionsById.has(id)) continue;
           const dropped = droppedRows.get(id);
-          if (!dropped || dropped.archivedAt || isSavedTerminalSession(dropped)) continue;
-          const { cloudSavedCopy: _saved, ...carried } = dropped;
-          touchLruMapEntry(hydratedLocalSessionsRef.current, id, carried, MAX_HYDRATED_SESSIONS_PER_SCOPE);
-          pendingHydratedRevalidationIdsRef.current.add(id);
-          wakeProtectedIds.add(id);
+          if (!dropped || dropped.archivedAt) continue;
+          const savedTerminal = isSavedTerminalSession(dropped) ? savedTerminalAddress(id) : null;
+          const targetId = savedTerminal?.sessionId ?? id;
+          if (savedTerminal) wakeSwaps.set(id, targetId);
+          wakeProtectedIds.add(targetId);
+          if (sessionsById.has(targetId)) continue;
+          const { cloudSavedCopy: _saved, ...carriedBase } = dropped;
+          const carried = targetId === id ? carriedBase : { ...carriedBase, id: targetId };
+          touchLruMapEntry(hydratedLocalSessionsRef.current, targetId, carried, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+          pendingHydratedRevalidationIdsRef.current.add(targetId);
           carriedRows.push(carried);
         }
         if (carriedRows.length > 0) {
@@ -4102,8 +4122,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }
     } else if (
       !boundRemoteTargetId
+      || boundRestingSlice?.computerGone === true
       || boundRestingRowsRef.current?.projectStateKey !== projectStateKey
       || boundRestingRowsRef.current.targetId !== boundRemoteTargetId
+      || !isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      || !boundRestingSlice
     ) {
       boundRestingRowsRef.current = null;
     }
@@ -4112,7 +4135,24 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // and later leaves is not misclassified as an unseen row in its grace window.
     const seen = seenSessionIdsRef.current;
     for (const sessionId of sessionsById.keys()) seen.add(sessionId);
-    if (!hasAuthoritativeSessionsRef.current) return;
+    if (!hasAuthoritativeSessionsRef.current) {
+      if (wakeSwaps.size > 0) {
+        setProjectViewState((prev) => {
+          const nextOpen = Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)));
+          const nextActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+          const nextSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+          if (
+            arraysEqual(prev.openItemIds, nextOpen)
+            && prev.activeItemId === nextActive
+            && prev.selectedItemId === nextSelected
+          ) {
+            return prev;
+          }
+          return { ...prev, openItemIds: nextOpen, activeItemId: nextActive, selectedItemId: nextSelected };
+        });
+      }
+      return;
+    }
     // Open Work tabs are the cross-machine union, not just the active
     // project's refresh result. A foreign chat can stay open while the local
     // session list refreshes, so prune against the same combined index used to
@@ -4141,23 +4181,28 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
 
     setProjectViewState((prev) => {
+      const mappedOpen = wakeSwaps.size > 0
+        ? Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)))
+        : prev.openItemIds;
+      const mappedActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+      const mappedSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
       if (!unseenOpenRowGraceOver) {
-        for (const id of prev.openItemIds) if (!seen.has(id)) validIds.add(id);
-        if (prev.selectedItemId && !seen.has(prev.selectedItemId)) validIds.add(prev.selectedItemId);
+        for (const id of mappedOpen) if (!seen.has(id)) validIds.add(id);
+        if (mappedSelected && !seen.has(mappedSelected)) validIds.add(mappedSelected);
       }
-      const nextOpen = prev.openItemIds.filter((id) => validIds.has(id));
-      const userIsViewingDraft = prev.activeItemId == null && prev.selectedItemId == null;
+      const nextOpen = mappedOpen.filter((id) => validIds.has(id));
+      const userIsViewingDraft = mappedActive == null && mappedSelected == null;
       const nextActive =
         userIsViewingDraft
           ? null
-          : prev.activeItemId && validIds.has(prev.activeItemId) && nextOpen.includes(prev.activeItemId)
-            ? prev.activeItemId
+          : mappedActive && validIds.has(mappedActive) && nextOpen.includes(mappedActive)
+            ? mappedActive
             : nextOpen[0] ?? null;
       const nextSelected =
         userIsViewingDraft
           ? null
-          : prev.selectedItemId && validIds.has(prev.selectedItemId)
-            ? prev.selectedItemId
+          : mappedSelected && validIds.has(mappedSelected)
+            ? mappedSelected
             : nextActive;
 
       if (

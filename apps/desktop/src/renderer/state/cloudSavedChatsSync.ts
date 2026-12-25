@@ -1403,7 +1403,10 @@ export function goneCloudMachineKey(machineId: string): string | null {
 
 /** Whether the cloud computer behind `pin` was deleted: only its saved copies are left. */
 export function cloudComputerGone(pin: OpenProjectBinding | null | undefined): boolean {
-  return pin?.kind === "remote" && rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId]?.computerGone === true;
+  if (pin?.kind !== "remote") return false;
+  if (rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId]?.computerGone === true) return true;
+  const key = savedChatsMachineKey(pin.targetId) ?? cloudConnectionMachineKey(pin.targetId);
+  return key != null && goneMachineKeys.has(key.toLowerCase());
 }
 
 /**

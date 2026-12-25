@@ -2311,6 +2311,8 @@ onKeptSlicesForgotten(() => {
   const store = rootAppStoreApi.getState();
   const machineIds = Object.keys(store.crossMachineLanesByMachineId);
   if (machineIds.length > 0) store.dropCrossMachineLanes(machineIds);
+  restingCloud.machineIds.clear();
+  publishCloudConnectionStates();
   clearRetainedSlots();
   hydratedForeignSessionsByBinding.clear();
   clearForeignSettledPagingState();
@@ -4393,6 +4395,12 @@ function probeRestingCloudComputers(): void {
     () => undefined,
   ).finally(() => {
     restingCloud.probing = false;
+    // A detach+reattach bumped `lifecycle` while this probe was in flight, so
+    // the new lifecycle's `probeRestingCloudComputers()` bailed on `probing`.
+    if (lifecycle !== runtime.lifecycle) {
+      if (runtime.refCount > 0 && isDocumentVisible()) probeRestingCloudComputers();
+      return;
+    }
     // The last reader left or the window hid: the next attach or show asks again.
     if (!cloudReadsWanted(lifecycle)) return;
     if (droppedCloudConnections(Date.now()).length === 0 && asleepConnectedCloudConnections().length === 0) return;
@@ -4830,7 +4838,7 @@ function detach(): void {
     clearTimeout(runtime.refreshTimer);
     runtime.refreshTimer = null;
   }
-  resetMachineTracking({ preserveSessionHistory: true });
+  resetMachineTracking({ preserveSessionHistory: true, preserveRestingCloud: true });
   runtime.refreshQueued = false;
   runtime.refreshQueuedStatus = false;
   runtime.refreshInFlight = false;
@@ -5114,6 +5122,10 @@ function joinScope(scope: CrossMachineLaneScope): void {
   // The saved copy came back while the union was detached on this same scope.
   if (!scopeChanged && takeSavedSeedPending()) seedKeptSlices(scope, undefined, { savedOnly: true });
   if (scopeChanged || first) {
+    if (restingCloud.machineIds.size > 0) {
+      probeRestingCloudComputers();
+      syncCloudTurnWatch();
+    }
     scheduleRefresh("status");
     // Before a first connection snapshot every saved computer would look deleted.
     if (connectionSnapshotSeen) {
@@ -5126,6 +5138,7 @@ function joinScope(scope: CrossMachineLaneScope): void {
 /** Test seam — the sync engine is a module singleton. */
 export function resetCrossMachineLaneSyncForTest(): void {
   detach();
+  restingCloud.machineIds.clear();
   unpairedCloudConnectGen += 1;
   clearUnpairedCloudConnectTimer();
   backgroundUnpairedCloudConnects.clear();
