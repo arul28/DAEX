@@ -1,3 +1,4 @@
+import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_INSTANCE_HEADER,
   CLOUD_PATHS,
@@ -15,7 +16,9 @@ import {
   cloudWorkGroupOf,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql } from "./http";
+import type { CloudProvider } from "./provider";
 import { inList, projectKeysOf } from "./repositoryAddresses";
+import { releaseComputersOfEndedCopies } from "./runnerComputers";
 import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } from "./seal";
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, type CloudEnv, type ComputerRow } from "./store";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload, type SweepTarget } from "./storageSweeps";
@@ -644,7 +647,7 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
   return fail("session_changed", "This CLI's saved copy changed while it moved. Try again.", 409);
 }
 
-export async function routeSessionCopies(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number): Promise<Response> {
+export async function routeSessionCopies(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil, provider?: CloudProvider | null): Promise<Response> {
   const bucket = env.CLOUD_CHATS;
   if (!bucket) {
     logCloud("cloud.session_bucket_missing", { userId });
@@ -674,6 +677,9 @@ export async function routeSessionCopies(request: Request, url: URL, path: strin
   if (segments.length !== 2) return notFound();
   if (request.method === "GET") return handleGet(env, bucket, userId, machineKey, sessionId, now);
   if (request.method === "PUT") return handlePut(request, env, bucket, userId, machineKey, sessionId, now);
-  if (request.method === "DELETE") return json({ deleted: await deleteSessionCopy(env, userId, machineKey, sessionId) });
+  if (request.method === "DELETE") {
+    return await releaseComputersOfEndedCopies(url, env, userId, { chatId: sessionId }, { provider, now, waitUntil })
+      ?? json({ deleted: await deleteSessionCopy(env, userId, machineKey, sessionId) });
+  }
   return notFound();
 }

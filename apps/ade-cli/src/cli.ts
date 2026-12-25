@@ -633,6 +633,8 @@ import {
   parseAccountProjectSelector,
   recordMatchesAccountProject,
   resolveAccountProject,
+  type AccountProjectSelector,
+  type FoundAccountProject,
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
@@ -1121,6 +1123,11 @@ export type GlobalOptions = {
    * again, since that lookup would mark it as just opened.
    */
   registeredProjectId?: string | null;
+  /**
+   * With `--all-machines`: the account project `machineProject` names, so this
+   * machine's folders of it are found by the same rule as another machine's.
+   */
+  accountProject?: FoundAccountProject | null;
   /**
    * `--project-root ap_<id>` or `--project-root owner/name` (no such folder):
    * the account project. Resolved after machine targeting: to this
@@ -6140,6 +6147,7 @@ ${ASC_HELP}`,
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
     $ daex cloud jobs [cancel <id>]               Launches, moves and copies ${BRAND.NAME}'s server runs now
     $ daex cloud runner [status|stop|delete]      Inspect, sleep, or delete this chat's borrowed ${BRAND.CLOUD_NAME} runner
+                                                    (a cloud chat may borrow the other OS only; runs at full price)
     $ daex cloud project [--origin <origin>]      One project's whole ${BRAND.CLOUD_NAME} view
 
   Computers
@@ -30441,8 +30449,9 @@ function runLocalCommand(
   });
   return {
     ok: result.status === 0,
-    stdout: result.stdout.trim(),
-    stderr: result.stderr.trim(),
+    // Null when the command never started: no such program, or its folder is gone.
+    stdout: result.stdout?.trim() ?? "",
+    stderr: result.stderr?.trim() ?? "",
   };
 }
 
@@ -33214,7 +33223,10 @@ async function createConnection(
         close: () => socketClient.close(),
       };
       await initializeConnection(connection, options);
-      if (autoRegisterProject) {
+      if (autoRegisterProject && options.registeredProjectId) {
+        // Already a project there; `projects.add` would mark it as just opened.
+        activeProjectId = options.registeredProjectId;
+      } else if (autoRegisterProject) {
         activeProjectId = await resolveDesktopSocketProjectId(
           connection,
           roots.projectRoot,
@@ -38321,6 +38333,8 @@ async function runServe(
   let releaseRemoteWorkDevices: ((event: RemoteWorkTurnRelease) => void) | null = null;
   /** Bound with the bridge (below): removes what an archived or deleted chat added on other machines. */
   let releaseRemoteWorkOfEndedChat: ((event: RemoteWorkChatEnded) => void) | null = null;
+  /** Bound below (non-embedded brains): sleeps or deletes borrowed DAEX Cloud computers when a chat or lane ends. */
+  let cloudRunnerRelease: { stop(): void } | null = null;
   // DAEX Scouts (`services/bots/`): the account's registry (machine settings
   // rows, read from the cache), the bots scope for the scouts this machine
   // hosts outside a project, and the router every chat service sends scout
@@ -39188,6 +39202,15 @@ async function runServe(
         logAnswered: { keepUnsynced },
       });
     };
+    const { startBrainCloudRunnerRelease } = await import("./services/account/brainCloudRunnerRelease");
+    cloudRunnerRelease = startBrainCloudRunnerRelease({
+      adeDir: layout.adeDir,
+      appVersion: VERSION,
+      auth: brainAccountAuthService,
+      cloudAccess: getCloudBrainAccess,
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+      logger: headlessProjectLogger,
+    });
   }
 
   if (!embedded) {
@@ -39236,15 +39259,26 @@ async function runServe(
   // project's chat service hands such completions to its router.
   let crossScopeChats: import("./services/chat/crossScopeChats").CrossScopeChats | null = null;
   if (!embedded) {
-    const [{ createCrossScopeChats }, externalChats, machineIdentity, { createCloudLaunchParents }, { setCloudLaneLaunchParents }] = await Promise.all([
+    const [{ createCrossScopeChats }, externalChats, machineIdentity, { createCloudLaunchParents }, { createCloudLaunchCancel }, { setCloudLaneLaunchParents }] = await Promise.all([
       import("./services/chat/crossScopeChats"),
       import("../../desktop/src/main/services/chat/externalChats"),
       import("../../desktop/src/main/services/account/localMachineIdentity"),
       import("./services/chat/cloudLaunchParents"),
+      import("./services/chat/cloudLaunchCancel"),
       import("../../desktop/src/main/services/adeCloud/cloudLaneLaunchBrainHost"),
     ]);
     const crossMachineStateDir = path.join(layout.adeDir, "cross-machine");
     externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"), { logger: headlessProjectLogger });
+    const cancelCloudLaunch = createCloudLaunchCancel(async ({ launchId, parentChatSessionId }) => {
+      const cloud = (await machineAccountDomains()).cloud as Record<string, ((args?: unknown) => Promise<unknown>) | undefined> | undefined;
+      const cancel = cloud?.lane_launch_cancel;
+      if (typeof cancel !== "function") return null;
+      return await cancel({
+        launchId,
+        approval: { by: "agent", chatSessionId: parentChatSessionId },
+      });
+    }, headlessProjectLogger);
+    let cloudLaunchParents: ReturnType<typeof createCloudLaunchParents> | null = null;
     crossScopeChats = createCrossScopeChats({
       projectRegistry,
       scopeRegistry: {
@@ -39272,6 +39306,10 @@ async function runServe(
         caller: { chatSessionId: callerChatSessionId, permissionLevel: null },
         wake: false,
       })).result,
+      cancelCloudLaunch,
+      onDeleteParents: (parentSessionIds) => {
+        cloudLaunchParents?.discardPendingForParents(parentSessionIds);
+      },
       stateDir: crossMachineStateDir,
       // Brains sharing this home keep one outbox file each, named by their
       // endpoint; the machine's own brain also takes over the old shared one.
@@ -39281,8 +39319,9 @@ async function runServe(
     });
     externalChats.setExternalParentRouter(crossScopeChats.router);
     // A chat started on DAEX Cloud from a chat here reports back to it.
-    setCloudLaneLaunchParents(createCloudLaunchParents({
+    cloudLaunchParents = createCloudLaunchParents({
       chats: crossScopeChats,
+      cancelCloudLaunch,
       thisMachine: async () => {
         const { deviceId, machineKey } = machineIdentity.getOrCreateLocalAccountMachineIdentity();
         if (!deviceId || !machineKey) return null;
@@ -39291,7 +39330,8 @@ async function runServe(
         return { deviceId, machineKey, name: (own && accountMachineDisplayName(own)) || os.hostname() };
       },
       logger: headlessProjectLogger,
-    }));
+    });
+    setCloudLaneLaunchParents(cloudLaunchParents);
     crossScopeChatsForPower = crossScopeChats;
     crossScopeChats.start();
     // Register the cross-scope cloud card locator before starting scouts so
@@ -40876,6 +40916,8 @@ async function runServe(
     for (const cleanup of cloudBusyWatchCleanups) cleanup();
     cloudBusyWatchCleanups.clear();
     cloudKeepAwake?.dispose();
+    cloudRunnerRelease?.stop();
+    cloudRunnerRelease = null;
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();
     const { cloudExternalApprovalBroker } = await import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker");
@@ -52069,6 +52111,17 @@ function signedInAccountUserIdForSelector(secretsDir: string): string | null | u
   }
 }
 
+/** The project a selector names when this computer has no account list: its own id or address, and nothing more. */
+function accountProjectBySelectorAlone(selector: AccountProjectSelector): FoundAccountProject {
+  return {
+    kind: "found",
+    project: null,
+    ids: new Set(selector.kind === "id" ? [selector.id] : []),
+    repoKeys: new Set(selector.kind === "repo" ? [selector.repoKey] : []),
+    name: selector.kind === "id" ? selector.id : selector.name,
+  };
+}
+
 async function applyAccountProjectSelector(options: GlobalOptions): Promise<void> {
   const remote = Boolean(options.machine?.trim()) || Boolean(options.allMachines);
   const typed = options.projectSelector?.trim() || (remote ? options.machineProject?.trim() : null) || null;
@@ -52076,14 +52129,15 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
   if (isLocalProjectId(typed)) {
     // A project id of a machine's own registry: the other machine matches it
     // against its projects; here it is this computer's project with that id.
+    const { ProjectRegistry } = await import("./services/projects/projectRegistry");
+    const findRecord = () => new ProjectRegistry(resolveMachineAdeLayout()).getFollowingMoves(typed);
     if (remote) {
-      options.machineProject = typed;
+      // `--all-machines` reads this computer too, where a moved folder has a new id.
+      options.machineProject = (options.allMachines ? findRecord()?.projectId : null) ?? typed;
       options.projectSelector = null;
       return;
     }
-    const { ProjectRegistry } = await import("./services/projects/projectRegistry");
-    const registry = new ProjectRegistry(resolveMachineAdeLayout());
-    const record = registry.getFollowingMoves(typed);
+    const record = findRecord();
     if (!record) {
       throw new CliUsageError(
         `--project-root ${typed}: there is no folder and no project with that id on this computer. \`daex projects list\` shows the ids.`,
@@ -52110,6 +52164,7 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     // repository of the current folder.
     options.machineProject = typed;
     options.projectSelector = null;
+    if (options.allMachines) options.accountProject = accountProjectBySelectorAlone(selector);
     return;
   }
   if (selector.kind === "id" && !listed) {
@@ -52129,6 +52184,7 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     // The other machine matches the final id or the repository address.
     options.machineProject = resolved.project ? resolved.project.id : typed;
     options.projectSelector = null;
+    if (options.allMachines) options.accountProject = resolved;
     return;
   }
   const { ProjectRegistry } = await import("./services/projects/projectRegistry");

@@ -53,6 +53,7 @@ import {
   CLOUD_MENTION_MAX_PER_MESSAGE,
   parseCloudMentions,
 } from "../../../shared/cloudMentions";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import type {
   ChatMentionDetail,
   ChatMentionKind,
@@ -1423,10 +1424,11 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
   const renderCloudMentionBlocks = (text: string): string[] => {
     const seen = new Set<string>();
     const out: string[] = [];
+    const hostCloudOs = adeCloudComputerOs();
     for (const mention of parseCloudMentions(text)) {
       if (seen.has(mention.token)) continue;
       seen.add(mention.token);
-      out.push(renderChatMentionBlock(buildCloudMentionDetail(mention)));
+      out.push(renderChatMentionBlock(buildCloudMentionDetail(mention, { hostCloudOs })));
       if (out.length >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
     }
     return out;

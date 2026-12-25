@@ -185,6 +185,7 @@ export const CLOUD_PHONE_AD_TIME_HOLDS_LINE = "The phone keeps the price with ad
 export function cloudFullPriceReasonLine(
   price: Pick<CloudPrice, "now" | "reason"> & Partial<Pick<CloudPrice, "rateMilli" | "otherRateMilli">>,
   view: CloudAdsView | null,
+  options?: { cloudChatRunner?: boolean },
 ): string | null {
   if (!view || !view.available) return null;
   // One price (a paid plan's Small, the iPhone started before Pricing v3): the two prices are the same, so no reason.
@@ -203,6 +204,7 @@ export function cloudFullPriceReasonLine(
     case "outside_agent":
       return "Full price: an outside agent works here";
     case "not_in_use": {
+      if (options?.cloudChatRunner) return "Full price: this chat's ads cover its own computer";
       const span = windowWords(view.windowMinutes);
       return span ? `Full price: no chat in use ${span}` : "Full price: no chat in use lately";
     }
@@ -399,12 +401,14 @@ export function cloudPriceWhyLine(
   view: CloudAdsView | null,
   timeText: (ms: number) => string,
   chat: { words: CloudUnitWords; unit: CloudRateUnit } | null = null,
+  options?: { cloudChatRunner?: boolean },
 ): string | null {
   if (!view || !view.available) return null;
   if (price.rateMilli === price.otherRateMilli) return null;
   if (price.now === "ad") {
     const until = price.adUntil != null && Number.isFinite(price.adUntil) ? timeText(price.adUntil) : null;
     if (!view.on) return until ? `Price with ads until ${until}.` : CLOUD_AD_TIME_HOLDS_LINE;
+    if (options?.cloudChatRunner) return until ? `Price with ads until ${until}.` : "Price with ads.";
     return until ? `Price with ads until ${until}, or later while you keep chatting.` : "Price with ads.";
   }
   switch (price.reason as CloudFullPriceReason | null) {
@@ -413,6 +417,9 @@ export function cloudPriceWhyLine(
     case "no_ads_here":
       return null;
     case "not_in_use": {
+      if (options?.cloudChatRunner) {
+        return "Full price: this chat's ads cover its own computer.";
+      }
       if (chat && view.on) {
         const adRate = price.otherRateMilli <= 0 ? "free" : cloudPriceNowRate({ rateMilli: price.otherRateMilli }, chat.words, chat.unit);
         return `Full price until your next message. Then ${adRate} with ads.`;
@@ -421,7 +428,7 @@ export function cloudPriceWhyLine(
       return span ? `Full price: no chat used it ${span}.` : "Full price: no chat used it lately.";
     }
     default: {
-      const line = cloudFullPriceReasonLine({ ...price, now: "full" }, { ...view, on: true });
+      const line = cloudFullPriceReasonLine({ ...price, now: "full" }, { ...view, on: true }, options);
       return line ? `${line}.` : "Full price.";
     }
   }

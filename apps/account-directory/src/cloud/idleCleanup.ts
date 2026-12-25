@@ -450,7 +450,7 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
       text: [
         `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
         ...(sooner ? [sooner] : []),
-        `Your local chat and code on your own computer stay untouched.`,
+        `Your chat and its code stay untouched.`,
         `To keep it, open ${BRAND.NAME} and choose Keep it in the chat header or Settings › ${BRAND.CLOUD_NAME}.`,
       ].join("\n"),
     };
@@ -515,7 +515,7 @@ function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept
       subject: `${label} was deleted after ${daysText(idleMs)} unused`,
       text: [
         `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use.`,
-        `Your local chat and code on your own computer stay untouched. Run a tool with --machine cloud again whenever you need a fresh runner.`,
+        `Your chat and its code stay untouched. Run a tool with --machine cloud again whenever you need a fresh runner.`,
       ].join("\n"),
     };
   }

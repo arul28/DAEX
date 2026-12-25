@@ -23,7 +23,14 @@ import type {
   AgentLedgerStatusResponse,
 } from "./agentLedger";
 import { ConditionalEtagCache, InFlightGetCoalescer, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
-import { cloudSavedChatLaneUrl, cloudSavedSessionEditsUrl } from "./cloudSavedChats";
+import {
+  cloudChatsEndedSuffix,
+  cloudSavedChatLaneUrl,
+  cloudSavedChatUrl,
+  cloudSavedSessionEditsUrl,
+  type CloudSavedChatDeleteArgs,
+  type CloudSavedLaneDeleteArgs,
+} from "./cloudSavedChats";
 import {
   CLOUD_CAPSULE_UPLOAD_HEADER,
   CLOUD_CHAT_PROOF_MIME,
@@ -794,11 +801,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         throw error;
       }
     },
-    deleteSavedChat: (machineKey: string, chatId: string) =>
-      request<{ deleted?: boolean }>("DELETE", `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}`),
+    deleteSavedChat: ({ machineKey, chatId, ended }: CloudSavedChatDeleteArgs) =>
+      request<{ deleted?: boolean }>("DELETE", `${cloudSavedChatUrl("", machineKey, chatId)}${cloudChatsEndedSuffix(ended)}`),
     /** Deletes a lane's saved chats, CLI/shell copies, capsules, Git summary and `@` menu under one machine key. */
-    deleteSavedChatsForLane: (machineKey: string, laneId: string) =>
-      request<{ deleted?: number }>("DELETE", cloudSavedChatLaneUrl("", machineKey, laneId)),
+    deleteSavedChatsForLane: ({ machineKey, laneId, ended }: CloudSavedLaneDeleteArgs) =>
+      request<{ deleted?: number }>("DELETE", `${cloudSavedChatLaneUrl("", machineKey, laneId)}${cloudChatsEndedSuffix(ended)}`),
     /** Settles or unsettles saved chats under one machine key without waking a computer (ADE-325). */
     settleSavedChats: (machineKey: string, chatIds: string[], settled: boolean) =>
       request<{ ok: true; chatIds: string[]; settledAt: string | null }>(
@@ -842,8 +849,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** One copy; null when the server has none (or predates copies). */
     savedSession: (machineKey: string, sessionId: string) =>
       orNullOn404(() => request<CloudSessionCopy>("GET", cloudSessionPath(machineKey, sessionId))),
-    deleteSavedSession: (machineKey: string, sessionId: string) =>
-      request<{ deleted: boolean }>("DELETE", cloudSessionPath(machineKey, sessionId)),
+    /** `ended`: the CLI ends with its copy (its computer is gone), and what it borrowed goes too. */
+    deleteSavedSession: (machineKey: string, sessionId: string, { ended }: { ended?: boolean } = {}) =>
+      request<{ deleted: boolean }>("DELETE", `${cloudSessionPath(machineKey, sessionId)}${cloudChatsEndedSuffix(ended)}`),
     /** A continued CLI's copy and queued messages go to the new computer's key. */
     moveSavedSession: (fromMachineKey: string, sessionId: string, move: CloudChatMoveRequest) =>
       request<CloudSessionMoveResult>("POST", `${cloudSessionPath(fromMachineKey, sessionId)}/move`, { body: move }),

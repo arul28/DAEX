@@ -40,12 +40,17 @@
  * `&mockMacLane=running|queued|starting|stopped` (with `mockCloudLaneMachine=1`) makes the chat's
  * lane computer (checkout-redesign) a Mac in that state. With `&mockPricing=`, the Mac carries its
  * ad price too and each Mac its price row.
+ * `&mockCloudRunner=mac` (with `mockCloudLaneMachine=1` or `mockCloudChatLane=awake`) attaches a
+ * borrowed DAEX Cloud Mac to that cloud lane's chat (full price by default under `&mockPricing=on`;
+ * add `&mockRunnerAdPrice=1` for the sidebar-card ad-price state). Use `mockCloudRunner=mac:<chatId>`
+ * to attach a borrowed Mac to any specific chat id.
  *
  * It runs after the sign-ins preview (`?mockSignIns=`), keeping its sign-in
  * calls and replacing only the account and computer reads.
  */
 import { mockUpstreamChats, mockUpstreamCredits } from "./browserMockUpstream";
 import { BRAND } from "../shared/brand";
+import { CLOUD_MAC_NAME } from "../shared/cloudMac";
 import {
   CLOUD_MACHINE_DEFAULT_NAME,
   cloudFreeGithubSentence,
@@ -822,6 +827,7 @@ export function applyBrowserMockCloud(ade: any): void {
   });
   if (macParam === "1") machines.push(...mockMacMachines(now));
   const runnerParam = param("mockCloudRunner");
+  const runnerIsMac = runnerParam === "mac" || Boolean(runnerParam?.startsWith("mac:"));
   const runnerSpec: LaneSpec | null = runnerParam
     ? {
       id: "r7u9n2e4",
@@ -833,15 +839,29 @@ export function applyBrowserMockCloud(ade: any): void {
       createdAgoMs: 46 * 60_000,
     }
     : null;
+  const runnerOnCloudChat = Boolean(
+    runnerParam && (param("mockCloudLaneMachine") === "1" || param("mockCloudChatLane") === "awake"),
+  );
   if (runnerParam && runnerSpec) {
-    const runnerChatId = runnerParam === "1" ? "demo-chat-tax" : runnerParam;
-    machines.push({
+    const runnerChatId = runnerParam === "mac"
+      ? (param("mockCloudLaneMachine") === "1" ? "cloud-chat-1" : "mock-session-codex-1")
+      : runnerParam.startsWith("mac:")
+        ? (runnerParam.slice(4) || "cloud-chat-1")
+        : runnerParam === "1"
+          ? "demo-chat-tax"
+          : runnerParam;
+    const baseRunner: CloudLaneMachine = {
       ...machine(runnerSpec, now),
-      name: BRAND.CLOUD_NAME,
+      name: runnerIsMac ? CLOUD_MAC_NAME : BRAND.CLOUD_NAME,
       lane: null,
       runnerChatId,
       runnerProjectOrigin: "github.com/acme/web",
-    });
+    };
+    machines.push(
+      runnerIsMac
+        ? asMockMac(baseRunner, { state: "running", status: "running", usedGb: 8.2, agoMs: 14 * 60_000 }, now)
+        : baseRunner,
+    );
   }
   let state = account(fix, machines, now);
   // `&mockUpstream=`: the account DAEX Upstream is open for (`browserMockUpstream.ts`).
@@ -860,7 +880,7 @@ export function applyBrowserMockCloud(ade: any): void {
     state = { ...state, freePlan: next.freePlan, hours: next.hours, ...(state.freeModels ? { freeModels: { ...state.freeModels, locked: undefined } } : {}) };
     for (const listener of statusListeners) listener();
   };
-  if (macParam === "1" || macParam === "offer" || macParam === "broke" || macLaneState) state = { ...state, catalog: { ...state.catalog, mac: MOCK_MAC_OFFER } };
+  if (macParam === "1" || macParam === "offer" || macParam === "broke" || macLaneState || runnerIsMac) state = { ...state, catalog: { ...state.catalog, mac: MOCK_MAC_OFFER } };
   // Credits: the iPhone has used some of the balance.
   const withCredits = (next: CloudAccountState): CloudAccountState => {
     let out = next;
@@ -943,7 +963,10 @@ export function applyBrowserMockCloud(ade: any): void {
       const full = macRate ? macRate.creditMilliPerMinute * 60 : size?.multiplierMilli ?? 0;
       const ad = macRate ? (macRate.adCreditMilliPerMinute ?? macRate.creditMilliPerMinute) * 60 : size?.adMultiplierMilli ?? full;
       const awake = box.state === "running";
-      const picked = awake && reasonsParam ? reasons[awakeIndex++ % reasons.length]! : null;
+      const cloudChatBorrowed = Boolean(box.runnerChatId && runnerOnCloudChat);
+      const picked = cloudChatBorrowed
+        ? (param("mockRunnerAdPrice") === "1" ? null : "not_in_use" as const)
+        : (awake && reasonsParam ? reasons[awakeIndex++ % reasons.length]! : null);
       const reason: CloudFullPriceReason | null = !ads.available ? "no_ads_here" : !ads.on ? "ads_off" : !awake ? "not_in_use" : picked;
       const now = reason == null ? "ad" as const : "full" as const;
       return { instanceId: box.instanceId, now, reason, adUntil: now === "ad" ? Date.now() + 40 * 60_000 : null, rateMilli: now === "ad" ? ad : full, otherRateMilli: now === "ad" ? full : ad };

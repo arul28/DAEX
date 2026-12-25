@@ -11,6 +11,7 @@ import {
   LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { ipcInvokeTimeoutMs } from "./ipcTimeouts";
+import { authorizeRecentProjectRuntimeRoot } from "../projects/recentProjectRuntimeAuthorization";
 import type {
   OpenProjectBinding,
   RemoteRuntimeTarget,
@@ -504,68 +505,56 @@ describe("registerRuntimeBridge", () => {
     );
   });
 
-  it("allows a caller-authorized unopened checkout without expanding path authority", async () => {
-    const localRuntimeConnectionPool = {
-      callActionForRoot: vi.fn(async () => ({
-        ok: true,
-        domain: "lane",
-        action: "list",
-        result: [],
-        statusHints: {},
-      })),
-    };
-    const authorizeLocalRuntimeRoot = vi.fn((_session, requestedRootPath: string) =>
-      requestedRootPath === localRoot("/same-repo") ? requestedRootPath : null
-    );
-    registerRuntimeBridge({
-      appVersion: "1.0.0",
-      globalStatePath: "/tmp/ade-state.json",
-      localRuntimeConnectionPool: localRuntimeConnectionPool as any,
-      authorizeLocalRuntimeRoot,
-      getWindowSession: () => ({
-        windowId: 7,
-        project: null,
-        binding: {
-          kind: "remote",
-          key: "remote:studio:ade",
-          targetId: "studio",
-          projectId: "ade",
-          rootPath: "/Users/arul/ADE",
-          displayName: "ADE",
-          runtimeName: "Studio",
-          hostname: "studio.local",
-        },
-      }),
-    });
+  // The bridge and the real authorizer together: the registry keeps real paths, a page can hold a link.
+  it("routes a link to an unopened checkout to its registered root, under the page's own event key, and no other repository", async () => {
+    const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-bridge-root-")));
+    try {
+      const checkout = (name: string, repo: string) => {
+        const root = path.join(temp, name);
+        fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+        fs.writeFileSync(path.join(root, ".git", "config"), `[remote "origin"]\n\turl = https://github.com/example/${repo}.git\n`);
+        fs.symlinkSync(root, path.join(temp, `${name}-link`), "junction");
+        return { root, link: path.join(temp, `${name}-link`), gitOriginUrl: `https://github.com/example/${repo}.git` };
+      };
+      const clone = checkout("clone", "repo");
+      const other = checkout("other", "other");
+      const page = sender(101);
+      const pool = {
+        callActionForRoot: vi.fn(async () => ({ ok: true, domain: "lane", action: "list", result: [], statusHints: {} })),
+        subscribeEventsForRoot: vi.fn(async (_root: string, _request: unknown, onEvent: (event: unknown) => void, _onEnded: unknown, onSubscribed: (result: unknown) => void) => {
+          onSubscribed({ nextCursor: 0, hasMore: false });
+          onEvent({ id: 1, timestamp: new Date().toISOString(), category: "runtime", payload: { type: "lanes" } });
+          return vi.fn();
+        }),
+      };
+      registerRuntimeBridge({
+        appVersion: "1.0.0",
+        globalStatePath: path.join(temp, "state.json"),
+        localRuntimeConnectionPool: pool as any,
+        authorizeLocalRuntimeRoot: (_session, requestedRootPath) => authorizeRecentProjectRuntimeRoot({
+          requestedRootPath,
+          activeGitOriginUrl: "git@github.com:example/repo.git",
+          localRecentProjects: [clone, other].map(({ root, gitOriginUrl }) => ({
+            rootPath: root, displayName: "Repo", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl,
+          })),
+        }),
+        getWindowSession: () => ({ windowId: 7, project: null, binding: localBinding("/repo") }),
+      });
+      const call = (rootPath: string) => ipcHandlers.get(IPC.localRuntimeCallAction)!(
+        eventForSender(page), { rootPath, request: { domain: "lane", action: "list", args: {} } });
 
-    await expect(
-      ipcHandlers.get(IPC.localRuntimeCallAction)?.(
-        eventForSender(sender(101)),
-        {
-          rootPath: "/same-repo",
-          request: { domain: "lane", action: "list", args: {} },
-        },
-      ),
-    ).resolves.toMatchObject({ result: [] });
+      await expect(call(clone.link)).resolves.toMatchObject({ result: [] });
+      expect(pool.callActionForRoot).toHaveBeenCalledWith(clone.root, expect.objectContaining({ action: "list" }));
+      await ipcHandlers.get(IPC.localRuntimeStreamEvents)!(eventForSender(page), { rootPath: clone.link, request: { cursor: 0, limit: 10 } });
+      expect(pool.subscribeEventsForRoot.mock.calls[0]![0]).toBe(clone.root);
+      expect(page.send).toHaveBeenCalledWith(IPC.runtimeEvent, expect.objectContaining({ bindingKey: `local:${clone.link}` }));
+      await expect(ipcHandlers.get(IPC.runtimeEventsRelease)!(eventForSender(page), { rootPath: clone.link })).resolves.toEqual({ released: 1 });
 
-    expect(authorizeLocalRuntimeRoot).toHaveBeenCalledWith(
-      expect.objectContaining({ windowId: 7 }),
-      localRoot("/same-repo"),
-    );
-    expect(localRuntimeConnectionPool.callActionForRoot).toHaveBeenCalledWith(
-      localRoot("/same-repo"),
-      expect.objectContaining({ domain: "lane", action: "list" }),
-    );
-
-    await expect(
-      ipcHandlers.get(IPC.localRuntimeCallAction)?.(
-        eventForSender(sender(101)),
-        {
-          rootPath: "/different-repo",
-          request: { domain: "lane", action: "list", args: {} },
-        },
-      ),
-    ).rejects.toThrow(/not available/i);
+      for (const refused of [other.link, other.root, path.join(temp, "missing")]) await expect(call(refused)).rejects.toThrow(/not available/i);
+      expect(pool.callActionForRoot).toHaveBeenCalledTimes(1);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
   });
 
   it("rejects explicit local runtime roots that are not bound to the window session", async () => {

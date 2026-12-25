@@ -382,9 +382,10 @@ enum KeptCloudLane {
   /// One label in every case, as on the desktop: the confirm says what goes.
   static let deleteLabel = "Delete lane"
 
-  static func deleteMessage(chatCount: Int) -> String {
+  static func deleteMessage(chatCount: Int, borrowed: [CloudServerInstance] = []) -> String {
     let what = chatCount == 0 ? "any saved chats it has" : chatCount == 1 ? "its chat" : "its \(chatCount) chats"
-    return "Deletes \(what) and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."
+    let base = "Deletes \(what) and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."
+    return cloudPrependingBorrowedDelete(borrowed, subject: .lane, to: base)
   }
 
   /// New computer: a lane launch on the same branch, at the old size.
@@ -728,7 +729,8 @@ struct CloudKeptLaneRow: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(KeptCloudLane.deleteMessage(chatCount: chats.count))
+      let borrowed = syncService.cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [lane.laneId])
+      Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
     }
   }
 }
@@ -853,7 +855,8 @@ struct CloudKeptLaneActionsCard: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(KeptCloudLane.deleteMessage(chatCount: chats.count))
+      let borrowed = syncService.cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [lane.laneId])
+      Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
     }
   }
 }

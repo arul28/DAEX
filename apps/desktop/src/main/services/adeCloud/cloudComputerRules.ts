@@ -19,8 +19,8 @@ import fs from "node:fs";
 import os from "node:os";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
-import { CLOUD_MAC_SHAPE } from "../../../../../account-directory/src/cloud/contract";
-import { isCloudMacInstanceId } from "../../../shared/cloudMac";
+import { CLOUD_MAC_SHAPE, type CloudComputerOs } from "../../../../../account-directory/src/cloud/contract";
+import { canBorrowCloudRunnerOs, isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { cloudMemoryKillResizeHint } from "./cloudMemoryKillNotice";
 
 /** Whether a cloud computer's id is a DAEX Cloud Mac's. */
@@ -28,15 +28,36 @@ export function isCloudMacId(id: string): boolean {
   return isCloudMacInstanceId(id);
 }
 
+const cloudInstanceIdOf = (env: NodeJS.ProcessEnv): string => (env.DAEX_CLOUD_INSTANCE_ID || env.ADE_CLOUD_INSTANCE_ID)?.trim() ?? "";
+
 /** Whether this ADE runs on an ADE Cloud computer (the machine template sets the variable): a Linux one or a Mac. */
 export function isAdeCloudComputer(env: NodeJS.ProcessEnv = process.env): boolean {
-  const id = env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "";
+  const id = cloudInstanceIdOf(env);
   return /^[a-z0-9]{10}$/.test(id) || isCloudMacInstanceId(id);
 }
 
 /** Whether this ADE runs on a DAEX Cloud Mac (its drive's `boot.sh` sets the id). */
 export function isAdeCloudMac(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isCloudMacInstanceId(env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "");
+  return isCloudMacInstanceId(cloudInstanceIdOf(env));
+}
+
+/** Which OS this DAEX Cloud computer runs, or null on the person's own machine. */
+export function adeCloudComputerOs(env: NodeJS.ProcessEnv = process.env): CloudComputerOs | null {
+  if (!isAdeCloudComputer(env)) return null;
+  return isAdeCloudMac(env) ? "mac" : "linux";
+}
+
+/**
+ * Why this computer refuses borrowing a DAEX Cloud runner of `targetOs`, or
+ * null when it may. `sentence` is the same everywhere (`daex devices use`,
+ * `--machine cloud`, `cloud.runner_ensure`); each caller adds its own way on,
+ * with `borrowOther` where the other OS would do.
+ */
+export function cloudRunnerSameOsRefusal(targetOs: CloudComputerOs): { sentence: string; borrowOther: string } | null {
+  if (canBorrowCloudRunnerOs(targetOs, adeCloudComputerOs())) return null;
+  return targetOs === "mac"
+    ? { sentence: `This chat already runs on ${BRAND.CLOUD_NAME} (Mac).`, borrowOther: `--os linux to borrow a ${BRAND.CLOUD_NAME} Linux computer` }
+    : { sentence: `This chat already runs on ${BRAND.CLOUD_NAME} (Linux).`, borrowOther: `--os mac to borrow a ${BRAND.CLOUD_NAME} Mac` };
 }
 
 /**

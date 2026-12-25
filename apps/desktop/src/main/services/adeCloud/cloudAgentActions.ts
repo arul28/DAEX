@@ -94,6 +94,7 @@ import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
 import type { CloudLaneAccount } from "./cloudLaneAccount";
 import { buildCloudLaneVerbs } from "./cloudLaneVerbs";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
 import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
@@ -271,6 +272,8 @@ export type CloudAgentActionDeps = {
     client: () => Promise<CloudProvider>;
     api: () => CloudApiClient | null;
   } | null;
+  /** True when a chat has been deleted while its borrowed runner is still starting (`cloudRunnerActions.ts`). */
+  chatEnded?: ((chatSessionId: string) => boolean) | null;
   logger?: CloudLogger;
 };
 
@@ -991,7 +994,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     logger,
   });
 
-  // Borrowed DAEX Cloud runners scoped to the calling local chat (`cloudRunnerActions.ts`).
+  // Borrowed DAEX Cloud runners scoped to the calling chat (`cloudRunnerActions.ts`).
   const runnerActions = buildCloudRunnerActions({
     accountScope: deps.accountScope,
     machines: deps.machines,
@@ -1005,6 +1008,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     notice: (chatId, message) => deps.approvals?.notice(chatId, message),
     declineError: (message) => new CloudDeclined(message),
     projectOriginUrl: deps.projectOriginUrl,
+    chatEnded: deps.chatEnded,
     logger,
   });
 
@@ -1727,10 +1731,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       await approve(approval, {
         action: "delete",
         title: `Delete "${box.name ?? box.instanceId}"`,
-        body: `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+        body: async () => withBorrowedLead(
+          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer({ machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
+          `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+        ),
         confirm: "Delete it",
         madeByThisChat: approval.by === "agent" && approval.chatSessionId != null
-          && instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId,
+          // Or it borrowed it: a chat that moved has a new id, which only the link knows.
+          && (instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId || box.runnerChatId === approval.chatSessionId),
       });
       return await runAction(box, {
         instanceId: box.instanceId,

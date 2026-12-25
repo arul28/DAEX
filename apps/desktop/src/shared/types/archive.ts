@@ -34,7 +34,7 @@ export type ArchivedItem = {
    * plain shell and on older hosts.
    */
   toolLabel?: string | null;
-  /** Shell: the chat it was attached to, if any. */
+  /** The chat whose subagent this is, else the chat a shell was attached to. Older hosts send it for shells only. */
   parentChatId?: string | null;
   /** Lane: the worktree folder is still on disk. */
   worktreePresent?: boolean;

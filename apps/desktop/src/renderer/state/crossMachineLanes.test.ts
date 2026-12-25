@@ -7,9 +7,9 @@ import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "..
 import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
-import { AppStoreProvider, createProjectAppStore, useAppStore } from "./appStore";
+import { AppStoreProvider, createProjectAppStore, useAppStore, type CrossMachineMachineLanes } from "./appStore";
 import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRouting";
-import { rowShowsConnected } from "./cloudRestingRows";
+import { rowShowsConnected, sessionOwnerBindings } from "./cloudRestingRows";
 import { machineOnline, refreshCloudSavedChats, shouldHoldThreadCommentOnDevice } from "./cloudSavedChatsSync";
 import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import {
@@ -21,6 +21,7 @@ import {
   retainCrossMachineHydratedSession,
   selectOtherMachineBranchStates,
   startCrossMachineLaneSync,
+  unionSlotIdForBinding,
   useCloudViewOnScreen,
   useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
@@ -190,6 +191,51 @@ describe("selectOtherMachineBranchStates", () => {
     });
   });
 
+  // Two clones on one computer both have a `primary` lane.
+  it.each<[string, "a" | "b", string]>([
+    ["the tab's own clone", "a", "b"],
+    ["the other clone, from a chat pinned to it", "b", "a"],
+  ])("warns %s about the unpushed clone beside it, never about itself", (_label, pushing, other) => {
+    const binding = (name: string): OpenProjectBinding =>
+      ({ kind: "local", key: `local:/repo-${name}`, rootPath: `/repo-${name}`, displayName: name });
+    const primary = (ahead: number) => makeLane({
+      id: "primary",
+      branchRef: "main",
+      status: { dirty: false, ahead, behind: 0, remoteBehind: 0, rebaseInProgress: false },
+    });
+    const aheadOf = { a: 2, b: 3 };
+    useAppStore.setState({
+      projectBinding: binding("a"),
+      lanes: [primary(aheadOf.a)],
+      crossMachineLanesByMachineId: {
+        "this-mac#checkout:/repo-b": {
+          machineId: "this-mac#checkout:/repo-b", machineName: "This computer", targetId: null, projectId: null, online: true,
+          binding: binding("b"), lanes: [primary(aheadOf.b)], sessions: [], prs: [], lastSyncedAtMs: 1, lanesSyncedAtMs: 1, error: null,
+        },
+      },
+    });
+    const guard = binding(pushing);
+    const others = selectOtherMachineBranchStates(useAppStore.getState(), "primary", guard);
+    expect(others.map((entry) => entry.ahead)).toEqual([aheadOf[other as "a" | "b"]]);
+    expect(detectPushDivergence({
+      current: { machineId: unionSlotIdForBinding(guard), machineName: "This computer", branchRef: "main", headSha: null, ahead: aheadOf[pushing], behind: 0 },
+      others,
+    })).toMatchObject({ aheadBy: aheadOf[other as "a" | "b"] });
+  });
+});
+
+describe("sessionOwnerBindings", () => {
+  it("keeps the tab's own chat on the tab when a clone with a copied .ade lists the same id", () => {
+    const own: OpenProjectBinding = { kind: "local", key: "local:/repo-a", rootPath: "/repo-a", displayName: "a" };
+    const clone: OpenProjectBinding = { kind: "local", key: "local:/repo-b", rootPath: "/repo-b", displayName: "b" };
+    const slice: CrossMachineMachineLanes = {
+      machineId: "this-mac#checkout:/repo-b", machineName: "This computer", targetId: null, projectId: null, online: true, binding: clone,
+      lanes: [], sessions: [makeSession({ id: "copied" }), makeSession({ id: "clone-only" })], prs: [], lastSyncedAtMs: 1, lanesSyncedAtMs: 1, error: null,
+    };
+    const owners = sessionOwnerBindings([slice], { binding: own, sessionIds: new Set(["copied"]) });
+    expect(owners.get("copied")).toBe(own);
+    expect(owners.get("clone-only")).toBe(clone);
+  });
 });
 
 /** One pinned machine read, as the union issues it: which list, with what arguments. */

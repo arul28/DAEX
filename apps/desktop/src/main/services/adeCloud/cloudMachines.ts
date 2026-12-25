@@ -35,6 +35,7 @@ import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../sha
 import { getErrorMessage } from "../shared/utils";
 import { withDeadline } from "../shared/withTimeout";
 import { pushWorkCommand } from "../../../../../account-directory/src/cloud/computerCommands";
+import type { CloudRunnerChatMoveRequest, CloudRunnerChatMoveResponse } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 
 type Logger = {
@@ -608,6 +609,12 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   return {
     list,
     run,
+    /** What a chat borrowed follows it to its new chat id. Throws the server's refusal, and with no access. */
+    moveRunnerChat: async (ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse> => {
+      const client = await deps.client();
+      if (!client) throw new Error((await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.`);
+      return await client.moveRunnerChat(ask);
+    },
     /**
      * One computer's live status (`GET .../status`): never a wake. Null when
      * the account can't be read or an older server has no status read.

@@ -12,7 +12,8 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { captureError } from "../../shared/sentry/capture";
 import type { RecentProjectSummary } from "../../shared/types";
-import { normalizePathForComparison } from "../lib/pathUtils";
+import { rememberCatalogOrigins } from "../components/lanes/laneMachines";
+import { localPathKey } from "../lib/pathUtils";
 import { isWebClientMode } from "../lib/webClientMode";
 
 const NO_FOLDERS: readonly RecentProjectSummary[] = [];
@@ -50,8 +51,10 @@ function snapshot(): readonly RecentProjectSummary[] {
 
 /** The local brain as this window last heard of it ("connected:<pid>" or its state); null before the first report. */
 let brainIdentity: string | null = null;
-/** The brain identity the last catalog read went to. */
+/** The brain identity that answered the last catalog read; null when that read got no answer. */
 let catalogReadIdentity: string | null = null;
+/** The brain identity whose failed read was reported: a heartbeat retries, and one report says it. */
+let failureReportedFor: string | null = null;
 
 /**
  * Reads the catalog, and answers the folders after it. One read at a time: a
@@ -88,10 +91,17 @@ export function readThisComputerCatalog(change?: unknown): Promise<readonly Rece
           catalogReadIdentity = null;
         } else if (!sameFolders(folders, next)) {
           folders = next;
+          rememberCatalogOrigins(next);
           for (const listener of listeners) listener();
         }
       } catch (error: unknown) {
-        captureError(error, { fingerprint: ["home-projects", "this-computer-folders-read"], level: "warning", handled: true });
+        // No answer either: the brain's next heartbeat reads again.
+        if (startedIn === epoch) catalogReadIdentity = null;
+        const failedFor = brainIdentity ?? "unknown";
+        if (failureReportedFor !== failedFor) {
+          failureReportedFor = failedFor;
+          captureError(error, { fingerprint: ["home-projects", "this-computer-folders-read"], level: "warning", handled: true });
+        }
       }
     } while (readAgain);
     return folders;
@@ -110,6 +120,8 @@ export function resetThisComputerCatalogForTest(): void {
   readAgain = false;
   brainIdentity = null;
   catalogReadIdentity = null;
+  failureReportedFor = null;
+  rememberCatalogOrigins(NO_FOLDERS);
 }
 
 let brainWatchers = 0;
@@ -202,14 +214,40 @@ export async function findThisComputerProject(
   return folders.find(match) ?? (await readThisComputerCatalog()).find(match) ?? null;
 }
 
-/** The recents, then each catalog folder the recents do not have (the recents keep order and pins). */
+/** A recents row with what only the brain knew of its folder. The row's own facts win; it is the same object when nothing was missing. */
+function withCatalogFacts(recent: RecentProjectSummary, folder: RecentProjectSummary): RecentProjectSummary {
+  const missing: Partial<RecentProjectSummary> = {
+    ...(!recent.gitOriginUrl && folder.gitOriginUrl ? { gitOriginUrl: folder.gitOriginUrl } : {}),
+    ...(!recent.worktreeOf && folder.worktreeOf ? { worktreeOf: folder.worktreeOf } : {}),
+    ...(!recent.isMain && folder.isMain ? { isMain: true } : {}),
+    ...(!recent.holdsCto && folder.holdsCto ? { holdsCto: true } : {}),
+  };
+  return Object.keys(missing).length > 0 ? { ...recent, ...missing } : recent;
+}
+
+/**
+ * The recents, then each catalog folder the recents do not have (the recents
+ * keep order and pins). A recents row with less known about it than the
+ * catalog's row for the same folder takes the rest from there.
+ */
 export function withCatalogFolders(
   recents: readonly RecentProjectSummary[],
   catalog: readonly RecentProjectSummary[],
 ): readonly RecentProjectSummary[] {
   if (catalog.length === 0) return recents;
-  // Two writers can spell one Windows path in two ways; compare by the shared key.
-  const listed = new Set(recents.filter((recent) => recent.kind !== "remote").map((recent) => normalizePathForComparison(recent.rootPath)));
-  const extra = catalog.filter((folder) => !listed.has(normalizePathForComparison(folder.rootPath)));
-  return extra.length > 0 ? [...recents, ...extra] : recents;
+  // Two writers can spell one folder in two ways; compare by the shared key.
+  const byPath = new Map(catalog.map((folder) => [localPathKey(folder.rootPath), folder]));
+  let enriched = false;
+  const rows = recents.map((recent) => {
+    if (recent.kind === "remote") return recent;
+    const key = localPathKey(recent.rootPath);
+    const folder = byPath.get(key);
+    if (!folder) return recent;
+    byPath.delete(key);
+    const row = withCatalogFacts(recent, folder);
+    if (row !== recent) enriched = true;
+    return row;
+  });
+  if (byPath.size > 0) return [...rows, ...byPath.values()];
+  return enriched ? rows : recents;
 }

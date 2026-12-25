@@ -770,7 +770,7 @@ function FilesWorkbenchOnCopy({
       const options = () => lanes.map((row) => {
         const value = `lane-on-machine:${targets.size}`;
         targets.set(value, { machineId: machine.machineId, laneId: row.lane.id });
-        return { value, name: row.lane.name, branchRef: row.lane.branchRef ?? null };
+        return { value, name: row.lane.name, laneType: row.lane.laneType, branchRef: row.lane.branchRef ?? null };
       });
       if (machine.isAdeCloud) {
         if (!machine.online || !machine.routable) {
@@ -785,7 +785,7 @@ function FilesWorkbenchOnCopy({
         continue;
       }
       groups.push({
-        machine: machineChipFor(machine),
+        machine: { ...machineChipFor(machine), machineName: machine.checkoutLabel },
         disabledReason: machineBlockedReason(machine),
         lanes: options(),
       });

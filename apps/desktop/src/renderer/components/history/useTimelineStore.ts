@@ -27,7 +27,7 @@ import {
 } from "./historyActivitySources";
 import { withMachineTimeout } from "../../state/projectMachines";
 import { rootAppStoreApi } from "../../state/appStore";
-import { foreignLaneKey, machineBlockedReason, personMachineCount, shouldShowMachineChips } from "../../state/laneMachineRouting";
+import { foreignLaneKey, machineBlockedReason } from "../../state/laneMachineRouting";
 import { machineScopedId, type MachineReadLoad } from "../../state/foreignMachineReads";
 
 // ── Machines ─────────────────────────────────────────────────────
@@ -397,15 +397,16 @@ const createTimelineState: StateCreator<TimelineStore> = (set, get) => {
 
     // Extract unique lanes & categories for filter dropdowns
     const laneMap = new Map<string, { name: string; machineName: string | null }>();
+    // Every lane names its source once there is more than one to tell apart:
+    // two computers, or two checkouts of one. All of DAEX Cloud is one name.
+    const namesSource = new Set(get().machines.map((machine) => machine.machineName)).size > 1;
     const catSet = new Set<EventCategory>();
     for (const e of enriched) {
       const laneKey = timelineLaneKey(e);
       if (laneKey && e.laneName) {
         laneMap.set(laneKey, {
           name: e.laneName,
-          // Same chip rule as the rows: every lane names its machine once the
-          // timeline spans more than one.
-          machineName: e.machine && shouldShowMachineChips(personMachineCount(get().machines)) ? e.machine.machineName : null,
+          machineName: namesSource ? e.machine?.machineName ?? null : null,
         });
       }
       catSet.add(e.category);

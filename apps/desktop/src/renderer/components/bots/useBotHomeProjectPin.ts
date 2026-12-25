@@ -3,6 +3,7 @@ import type { BotSummary } from "../../../shared/types/bots";
 import { BOTS_SCOPE_PROJECT_ID, botScreenPin, type BotComputerSeat } from "../../../shared/botScreen";
 import type { OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { normalizeGitRemoteIdentity, pickCtoCheckout } from "../../../shared/crossMachineHandoff";
+import { isLinkedWorktree } from "../../../shared/linkedWorktree";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { captureError } from "../../../shared/sentry/capture";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
@@ -40,14 +41,16 @@ export function useBotHomeProjectPin(bot: BotSummary, home: BotHomeView): OpenPr
     const origins = [origin, ...addressKey.split(" ").filter(Boolean).map((address) => `https://${address.slice("repo:".length)}`)];
     if (home.kind === "this") {
       const here = (localProjects ?? []).filter((row) => origins.some((at) => resolveThisMachineBindingForOrigin([row], at)));
-      const folder = here.find((row) => row.holdsCto) ?? here.find((row) => row.isMain) ?? here[0];
+      // The folder the CTO lives in, whatever it is; else a real checkout, never a Git worktree of one.
+      const checkouts = here.filter((row) => !isLinkedWorktree(row));
+      const folder = here.find((row) => row.holdsCto) ?? checkouts.find((row) => row.isMain) ?? checkouts[0];
       return folder ? resolveThisMachineBindingForOrigin([folder], folder.gitOriginUrl) : null;
     }
     const targetId = home.target?.machineId ?? null;
     const connection = targetId ? snapshot?.connections.find((entry) => entry.target.id === targetId) ?? null : null;
     const identities = origins.map(normalizeGitRemoteIdentity);
     const project = pickCtoCheckout((connection?.projects ?? []).filter((entry) =>
-      entry.exists !== false && identities.includes(normalizeGitRemoteIdentity(entry.gitOriginUrl))));
+      entry.exists !== false && (entry.holdsCto === true || !isLinkedWorktree(entry)) && identities.includes(normalizeGitRemoteIdentity(entry.gitOriginUrl))));
     if (!connection || !project) return null;
     return {
       kind: "remote",

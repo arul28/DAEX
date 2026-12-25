@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +9,8 @@ vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
-    spawnSync: ((_command: string, args: string[]) => {
+    spawnSync: ((command: string, args: string[], options: Parameters<typeof actual.spawnSync>[2]) => {
+      if (command === "git") return actual.spawnSync(command, args, options);
       const host = args[args.length - 1];
       return {
         status: 0,
@@ -143,6 +145,56 @@ describe("authorizeRecentProjectRuntimeRoot", () => {
       if (answer) {
         expect(answer).toBe(requestedRootPath);
         expect(fs.existsSync(answer)).toBe(true);
+      }
+    });
+
+    it("knows the folder through a link to it, and answers with the registered root", () => {
+      const link = path.join(temp, "link");
+      fs.symlinkSync(ade, link, "junction");
+      const authorize = (requestedRootPath: string, recentRoot: string | null) => authorizeRecentProjectRuntimeRoot({
+        requestedRootPath,
+        activeGitOriginUrl: "git@github.com:arul28/ADE.git",
+        localRecentProjects: recentRoot
+          ? [{ rootPath: recentRoot, displayName: "ADE", lastOpenedAt: "", exists: true, kind: "local", gitOriginUrl: null }]
+          : [],
+        findRegisteredProject: recentRoot ? undefined : registered(ade),
+      });
+      expect(authorize(link, null)).toBe(ade);
+      expect(authorize(ade, link)).toBe(link);
+      // A link to another repository is that repository.
+      const elsewhere = path.join(temp, "elsewhere");
+      fs.symlinkSync(repointed, elsewhere, "junction");
+      expect(authorize(elsewhere, elsewhere)).toBeNull();
+    });
+
+    it("reads an origin that an included config file sets, over the one recorded", () => {
+      const root = path.join(temp, "included");
+      execFileSync("git", ["init", "-q", root]);
+      fs.appendFileSync(path.join(root, ".git", "config"), "[include]\n\tpath = origin.inc\n");
+      const setOrigin = (url: string) => fs.writeFileSync(path.join(root, ".git", "origin.inc"), `[remote "origin"]\n\turl = ${url}\n`);
+      const authorize = () => authorizeRecentProjectRuntimeRoot({
+        requestedRootPath: root,
+        activeGitOriginUrl: "git@github.com:arul28/ADE.git",
+        localRecentProjects: [],
+        findRegisteredProject: () => ({ rootPath: root, gitOriginUrl: "git@github.com:arul28/ADE.git" }),
+      });
+      setOrigin("https://github.com/arul28/ade.git");
+      expect(authorize()).toBe(root);
+      setOrigin("https://github.com/arul28/another-repository.git");
+      // Git is not asked again for every call: its answer stands a few seconds.
+      expect(authorize()).toBe(root);
+      const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_001);
+      try {
+        expect(authorize()).toBeNull();
+        // Nor does a git that will not start leave the recorded origin to vouch
+        // for the folder, on the first call or on those its failure stands for.
+        later.mockReturnValue(Date.now() + 5_001);
+        vi.stubEnv("PATH", temp);
+        expect(authorize()).toBeNull();
+        expect(authorize()).toBeNull();
+      } finally {
+        vi.unstubAllEnvs();
+        later.mockRestore();
       }
     });
 

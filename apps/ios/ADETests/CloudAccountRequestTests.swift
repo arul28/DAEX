@@ -946,6 +946,17 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(newerPhone.toolchains.first?.lacks, ["metal"])
     XCTAssertEqual(newerPhone.chatUse?.phones, 1)
     XCTAssertEqual(newerPhone.recent.map(\.minutes), [14], "odd entries drop alone; the valid run stays")
+
+    // Borrowed computers: older servers omit `runnerChatId`; newer ones send it.
+    let instance = { (json: String) in try JSONDecoder().decode(CloudServerInstance.self, from: Data(json.utf8)) }
+    let own = try instance(#"{"id":"inst-lane","name":"Fix wake","status":"running","pastDue":false,"metadata":{"ade_lane_id":"lane-1"}}"#)
+    XCTAssertFalse(own.isBorrowed)
+    let borrowed = try instance(#"{"id":"inst-mac-1","name":"DAEX Cloud Mac","status":"running","pastDue":false,"metadata":{},"os":"mac","resources":{"cpu":6,"memory":8,"disk":20},"runnerChatId":"chat-borrowed-1","runnerProjectOrigin":"github.com/Acme/App"}"#)
+    let machine = try XCTUnwrap(cloudPhoneMachine(from: borrowed))
+    XCTAssertEqual(machine.runnerChatId, "chat-borrowed-1")
+    XCTAssertEqual(machine.runnerProjectOrigin, "github.com/acme/app")
+    XCTAssertTrue(machine.isBorrowed)
+    XCTAssertFalse(machine.noLane, "a borrowed computer must not read as a legacy no-lane computer")
   }
 
   /// Contract: a chat link or push notification for a resting (asleep/stopped)
