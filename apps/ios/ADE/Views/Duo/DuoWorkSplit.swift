@@ -230,14 +230,8 @@ extension WorkRootListScreen {
     // A row from another machine opens through that machine, exactly as the
     // pushed route does.
     let remoteChat: WorkChatCrossProjectContext? = isWorkRemoteLaneId(session.laneId) && remoteTerminal == nil
-      ? syncService.remoteMachineChat(sessionId: session.id).map { remote in
-        WorkChatCrossProjectContext(
-          projectId: remote.projectId,
-          projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
-          displayName: "",
-          machineKey: remote.machineKey
-        )
-      }
+      ? (syncService.remoteMachineChat(sessionId: session.id)
+        ?? syncService.focusedMachineOtherCheckoutChat(sessionId: session.id)).map(WorkChatCrossProjectContext.init(remote:))
       : nil
     // The chat already in the column stays: opened again, it would load again.
     let isOpen = openRoute.map {

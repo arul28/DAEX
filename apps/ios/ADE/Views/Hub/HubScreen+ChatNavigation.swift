@@ -50,6 +50,18 @@ struct WorkChatCrossProjectContext: Hashable {
   var machineKey: String? = nil
 }
 
+extension WorkChatCrossProjectContext {
+  /// A chat of another checkout, by where it lives.
+  init(remote: SyncRemoteMachineChat) {
+    self.init(
+      projectId: remote.projectId,
+      projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
+      displayName: "",
+      machineKey: remote.machineKey
+    )
+  }
+}
+
 /// How the hub decided to open a chat: still switching/hydrating its project,
 /// activated and ready to open, or failed with a Retry affordance.
 private enum HubChatOpenMode: Equatable {

@@ -1117,6 +1117,12 @@ export type GlobalOptions = {
   /** The project on the other machine, by id, display name, root path, account project id or GitHub `owner/name`. */
   machineProject?: string | null;
   /**
+   * Set by a list that reads another folder of the repository on this computer:
+   * its project id, as the brain registers it. The folder is not looked up
+   * again, since that lookup would mark it as just opened.
+   */
+  registeredProjectId?: string | null;
+  /**
    * `--project-root ap_<id>` or `--project-root owner/name` (no such folder):
    * the account project. Resolved after machine targeting: to this
    * computer's copy, or to the project on the `--machine` machine.
@@ -33025,7 +33031,9 @@ async function createConnection(
           ),
         close: () => socketClient?.close(),
       };
-      if (autoRegisterProject) {
+      if (autoRegisterProject && options.registeredProjectId) {
+        activeProjectId = options.registeredProjectId;
+      } else if (autoRegisterProject) {
         const registered = await connection.request(
           "projects.add",
           automaticProjectRegistrationParams(roots.projectRoot),

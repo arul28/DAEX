@@ -91,8 +91,10 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
       isLive: syncService.presentedLink.showsLive
     ))
   }
+  // One option a computer: it starts in the main checkout, the first of its.
+  var listed = Set<String>()
   let others = syncService.remoteReposForActiveProject()
-    .filter { !syncService.isCloudFleetKey($0.machineKey) }
+    .filter { !syncService.isCloudFleetKey($0.machineKey) && listed.insert($0.machineKey).inserted }
     .map { repo in
     WorkNewChatMachineOption(
       machineKey: repo.machineKey,

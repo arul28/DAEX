@@ -125,7 +125,10 @@ import {
   type WorkGroupChanges,
   type WorkGroupHoldState,
 } from "./workGroupWrites";
+import { captureError } from "../../shared/sentry/capture";
 import { isAdeAvailable } from "../lib/adeAvailability";
+import { normalizePathForComparison } from "../lib/pathUtils";
+import { useLiveThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
 import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
@@ -421,6 +424,11 @@ registerAccountOwnedCache("crossMachineLanes: hydrated foreign sessions", () => 
 
 const NO_LINKED_ROOTS: ReadonlySet<string> = new Set();
 
+/** One folder on this computer, however a writer spelled its path (Windows: case and separators). */
+function sameFolder(left: string, right: string | null | undefined): boolean {
+  return !!right && normalizePathForComparison(left) === normalizePathForComparison(right);
+}
+
 /**
  * Whether a recent project is a checkout of the tab's repository: the same
  * origin, or a folder the account lists as a copy of the tab's account project
@@ -428,6 +436,8 @@ const NO_LINKED_ROOTS: ReadonlySet<string> = new Set();
  * origins, and this computer's checkouts can hold either; the account project
  * joins them, as it joins other machines' copies (`otherMatchedCheckouts`).
  * A linked folder must be a checkout of its own, never a worktree.
+ * `linkedRoots` holds `normalizePathForComparison` keys: the account list and
+ * the folder catalog can spell one Windows path in two ways.
  */
 function isCheckoutOfRepository(
   candidate: RecentProjectSummary,
@@ -436,7 +446,7 @@ function isCheckoutOfRepository(
 ): boolean {
   if (candidate.kind === "remote" || candidate.exists === false) return false;
   if (originIdentity && normalizeGitRemoteIdentity(candidate.gitOriginUrl) === originIdentity) return true;
-  return linkedRoots.has(candidate.rootPath) && !candidate.worktreeOf;
+  return linkedRoots.has(normalizePathForComparison(candidate.rootPath)) && !candidate.worktreeOf;
 }
 
 export function resolveThisMachineBindingForOrigin(
@@ -497,7 +507,7 @@ function resolveThisMachineCheckoutsForOrigin(
   return projects
     .filter((candidate) =>
       !candidate.worktreeOf
-      && candidate.rootPath !== exceptRootPath
+      && !sameFolder(candidate.rootPath, exceptRootPath)
       && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
     .map((candidate) => ({
       kind: "local" as const,
@@ -5100,6 +5110,33 @@ export function resetCrossMachineLaneSyncForTest(): void {
 
 // ── React entry point ───────────────────────────────────────────────────────
 
+/** What the active tab's repository is, and this computer's checkouts of it. */
+type RepoIdentity = {
+  scopeKey: string | null;
+  originUrl: string | null;
+  /** The bound remote checkout's account project id. Local recents do not carry one yet. */
+  accountProjectId?: string | null;
+  thisMachineBinding: Extract<OpenProjectBinding, { kind: "local" }> | null;
+  thisMachineOtherBindings?: readonly Extract<OpenProjectBinding, { kind: "local" }>[];
+};
+
+/**
+ * This computer's folder catalog, held by what decides a checkout: a folder
+ * opened again (a new `lastOpenedAt`) keeps the same list, so it does not
+ * restart the identity read.
+ */
+function useCheckoutCatalog(active: boolean): readonly RecentProjectSummary[] {
+  const catalog = useLiveThisComputerCatalog(active);
+  const held = useRef<{ key: string; folders: readonly RecentProjectSummary[] }>({ key: "[]", folders: [] });
+  return useMemo(() => {
+    const key = JSON.stringify(catalog.map((folder) => [
+      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.isMain === true, folder.worktreeOf != null,
+    ]));
+    if (held.current.key !== key) held.current = { key, folders: catalog };
+    return held.current.folders;
+  }, [catalog]);
+}
+
 /**
  * Joins the shared, ref-counted union sync for the active project tab's repo,
  * without deriving any rows. Every surface that shows other machines' lanes
@@ -5121,14 +5158,7 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
   const scopeKey = useAppStore((state) => selectActiveProjectStateKey(state));
   const projectRoot = useAppStore((state) => state.project?.rootPath ?? null);
   const projectDisplayName = useAppStore((state) => state.project?.displayName ?? null);
-  const [localRepoIdentity, setLocalRepoIdentity] = useState<{
-    scopeKey: string | null;
-    originUrl: string | null;
-    /** The bound remote checkout's account project id. Local recents do not carry one yet. */
-    accountProjectId?: string | null;
-    thisMachineBinding: Extract<OpenProjectBinding, { kind: "local" }> | null;
-    thisMachineOtherBindings?: readonly Extract<OpenProjectBinding, { kind: "local" }>[];
-  } | null>(null);
+  const [localRepoIdentity, setLocalRepoIdentity] = useState<RepoIdentity | null>(null);
 
   const repoDisplayName = projectBinding?.displayName ?? projectDisplayName;
   const boundTargetId = projectBinding?.kind === "remote" ? projectBinding.targetId : null;
@@ -5159,14 +5189,18 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
   );
   const thisMachineAccountCopies = useMemo(
     () => new Map<string, ReadonlySet<string>>(
-      (JSON.parse(thisMachineAccountCopiesKey) as Array<[string, string[]]>).map(([id, roots]) => [id, new Set(roots)]),
+      (JSON.parse(thisMachineAccountCopiesKey) as Array<[string, string[]]>).map(([id, roots]) => [id, new Set(roots.map(normalizePathForComparison))]),
     ),
     [thisMachineAccountCopiesKey],
   );
+  // Every folder this computer's brain registers. It can arrive after this
+  // mounts (Work restored before the brain connected), and the identity effect
+  // below runs again then.
+  const catalogFolders = useCheckoutCatalog(Boolean(projectRoot));
   const listedAccountProjectId = useMemo(() => {
     if (!isLocalTab || !thisMachineKey || !projectRoot || accountProjectList.state !== "ready") return null;
     return accountProjectList.projects.find((project) =>
-      project.copies.some((copy) => copy.machineKey === thisMachineKey && copy.rootPath === projectRoot))?.id ?? null;
+      project.copies.some((copy) => copy.machineKey === thisMachineKey && sameFolder(copy.rootPath, projectRoot)))?.id ?? null;
   }, [accountProjectList, isLocalTab, projectRoot, thisMachineKey]);
   const repoAccountProjectId = localRepoIdentity?.scopeKey === scopeKey
     ? localRepoIdentity.accountProjectId ?? listedAccountProjectId
@@ -5194,21 +5228,20 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
     // Only write when something the sync scope keys on actually changed. The
     // scope effect depends on `thisMachineBinding`'s identity, so an unguarded
     // write would tear down and restart the whole union on every connection tick.
-    const commitIdentity = (identity: {
-      originUrl: string | null;
-      accountProjectId?: string | null;
-      thisMachineBinding: Extract<OpenProjectBinding, { kind: "local" }> | null;
-      thisMachineOtherBindings?: readonly Extract<OpenProjectBinding, { kind: "local" }>[];
-    }) => {
-      setLocalRepoIdentity((current) =>
-        current
-        && current.scopeKey === scopeKey
-        && current.originUrl === identity.originUrl
-        && (current.accountProjectId ?? null) === (identity.accountProjectId ?? null)
-        && current.thisMachineBinding?.key === identity.thisMachineBinding?.key
-        && bindingKeysOf(current.thisMachineOtherBindings) === bindingKeysOf(identity.thisMachineOtherBindings)
+    // `resolve` answers from the identity this tab holds now; null keeps it.
+    const commitIdentity = (resolve: (current: RepoIdentity | null) => Omit<RepoIdentity, "scopeKey"> | null) => {
+      setLocalRepoIdentity((held) => {
+        const current = held?.scopeKey === scopeKey ? held : null;
+        const identity = resolve(current);
+        if (!identity) return held;
+        return current
+          && current.originUrl === identity.originUrl
+          && (current.accountProjectId ?? null) === (identity.accountProjectId ?? null)
+          && current.thisMachineBinding?.key === identity.thisMachineBinding?.key
+          && bindingKeysOf(current.thisMachineOtherBindings) === bindingKeysOf(identity.thisMachineOtherBindings)
           ? current
-          : { scopeKey, ...identity });
+          : { scopeKey, ...identity };
+      });
     };
     // Every local checkout of the repository: the first is the one a remote
     // tab reads as this computer, the rest get slices of their own.
@@ -5232,11 +5265,11 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
       projects: readonly RecentProjectSummary[],
     ) => {
       if (!boundTargetId || !boundProjectId) {
-        const project = projects.find((candidate) => candidate.rootPath === projectRoot);
-        commitIdentity({
+        const project = projects.find((candidate) => candidate.kind !== "remote" && sameFolder(candidate.rootPath, projectRoot));
+        commitIdentity(() => ({
           originUrl: project?.gitOriginUrl ?? null,
           ...localCheckouts(projects, project?.gitOriginUrl, projectRoot, listedAccountProjectId),
-        });
+        }));
         return;
       }
       if (snapshot == null || snapshot.updatedAt < latestAppliedSnapshotUpdatedAt) return;
@@ -5274,32 +5307,32 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
         // binding, or the one the recents and account copies remembered):
         // seed the identity from it, so this computer's copy and other
         // machines' copies stay listed while the tab's own copy is offline.
+        // An identity already resolved for this tab keeps its origin; only this
+        // computer's folders are looked up again, since the catalog can answer
+        // after the first pass.
         const knownOrigin = tabOrigin ?? originUrlForBinding(tabBindingRef.current);
-        if (!knownOrigin) return;
-        setLocalRepoIdentity((current) =>
-          current && current.scopeKey === scopeKey && current.originUrl
-            ? current
-            : {
-              scopeKey,
-              originUrl: knownOrigin,
-              accountProjectId: null,
-              ...localCheckouts(projects, knownOrigin, null, null),
-            });
+        commitIdentity((current) => {
+          const originUrl = current?.originUrl ?? knownOrigin;
+          if (!originUrl) return null;
+          const accountProjectId = current?.accountProjectId ?? null;
+          return { originUrl, accountProjectId, ...localCheckouts(projects, originUrl, null, accountProjectId) };
+        });
         return;
       }
-      commitIdentity({
+      commitIdentity(() => ({
         originUrl: boundProject?.gitOriginUrl ?? null,
         accountProjectId: boundProject?.accountProjectId ?? null,
         ...localCheckouts(projects, boundProject?.gitOriginUrl, null, boundProject?.accountProjectId),
-      });
+      }));
     };
     // Recents are stable for the life of this effect — opening a local project
-    // changes `projectRoot`/`scopeKey` and re-runs it — so the snapshot
-    // subscription reuses this promise instead of re-reading on every tick.
+    // changes `projectRoot`/`scopeKey` and re-runs it, and a changed catalog
+    // re-runs it too — so the snapshot subscription reuses this promise instead
+    // of re-reading on every tick. The recents alone miss a checkout only the
+    // brain knows (opened by the CLI or the phone, or past the recents' cap).
     const projectsPromise = listRecent().then((projects) => {
-      if (cancelled) return projects;
-      rememberProjectOriginSummaries(projects, { replace: true });
-      return projects;
+      if (!cancelled) rememberProjectOriginSummaries(projects, { replace: true });
+      return withCatalogFolders(projects, catalogFolders);
     });
     const resolveAndApply = (snapshotOverride?: RemoteRuntimeConnectionSnapshot) => {
       void (async () => {
@@ -5311,8 +5344,9 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
           if (cancelled) return;
         }
         applySnapshotIdentity(snapshot, projects);
-      })().catch(() => {
+      })().catch((error: unknown) => {
         if (cancelled) return;
+        captureError(error, { fingerprint: ["cross-machine-lanes", "repo-identity-read"], level: "warning", handled: true });
         // A failed read must not clobber an identity already resolved for this
         // scope; only seed the empty one on a first-run failure.
         setLocalRepoIdentity((current) =>
@@ -5337,7 +5371,7 @@ export function useCrossMachineLaneSync(active = true, front = false): void {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [boundProjectId, boundTargetId, listedAccountProjectId, projectRoot, scopeKey, tabOrigin, thisMachineAccountCopies]);
+  }, [boundProjectId, boundTargetId, catalogFolders, listedAccountProjectId, projectRoot, scopeKey, tabOrigin, thisMachineAccountCopies]);
 
   useEffect(
     () => {

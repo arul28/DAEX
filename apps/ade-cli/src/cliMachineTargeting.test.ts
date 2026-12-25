@@ -49,10 +49,6 @@ afterEach(async () => {
 async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, hold?: Promise<void>, kickoffError?: { code: string; message: string }) {
   const created: Array<Record<string, unknown>> = [];
   const calls: Array<{ name: string; wake: unknown }> = [];
-  // Windows serves a named pipe, never a socket file.
-  const socketPath = process.platform === "win32"
-    ? `\\\\.\\pipe\\${path.basename(dir)}`
-    : path.join(dir, "b.sock");
   const answer = async (method: string, params: Record<string, any>): Promise<unknown> => {
     if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
     if (method === "ade/actions/call" && params.arguments?.action === "land") {
@@ -85,6 +81,17 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     }
     return { machine: { name: "Box" }, result: {} };
   };
+  const socketPath = await serveBrain(answer);
+  const options = parseCliArgs(["--socket", socketPath, "chat", "create"]).options;
+  return { created, calls, options };
+}
+
+/** A brain at a socket of its own, answering every request with `answer`. */
+async function serveBrain(answer: (method: string, params: Record<string, any>) => Promise<unknown>): Promise<string> {
+  // Windows serves a named pipe, never a socket file.
+  const socketPath = process.platform === "win32"
+    ? `\\\\.\\pipe\\${path.basename(dir)}`
+    : path.join(dir, "b.sock");
   server = net.createServer((socket) => {
     let buffer = "";
     socket.on("data", (chunk) => {
@@ -102,9 +109,77 @@ async function startBrain(lanesThere: Array<{ id: string; laneType: string }>, h
     });
   });
   await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
-  const options = parseCliArgs(["--socket", socketPath, "chat", "create"]).options;
-  return { created, calls, options };
+  return socketPath;
 }
+
+it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
+  const origin = "https://github.com/example/repo.git";
+  const main = path.join(dir, "main");
+  const second = path.join(dir, "second");
+  fs.mkdirSync(main);
+  execFileSync("git", ["init", "-q", main]);
+  execFileSync("git", ["-C", main, "remote", "add", "origin", origin]);
+  const registered: string[] = [];
+  const chatsByProject: Record<string, string[]> = {
+    "p-main": ["here-main", "shared"],
+    "p-second": ["shared", "here-second"],
+    "r-main": ["box-main"],
+    "r-second": ["box-second"],
+  };
+  const sessionsOf = (projectId: unknown, action: unknown) => ({
+    structuredContent: {
+      domain: "chat",
+      action,
+      result: action === "listSessions" ? (chatsByProject[String(projectId)] ?? []).map((sessionId) => ({ sessionId })) : [],
+    },
+  });
+  const project = (projectId: string, rootPath: string, extra: Record<string, unknown> = {}) =>
+    ({ projectId, rootPath, displayName: "repo", gitOriginUrl: origin, exists: true, lastOpenedAt: 1, ...extra });
+  const socketPath = await serveBrain(async (method, params) => {
+    if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+    if (method === "projects.add") {
+      registered.push(params.rootPath);
+      return project("p-main", main);
+    }
+    if (method === "projects.list") {
+      return [
+        project("p-second", second, { lastOpenedAt: 9 }),
+        project("p-main", main, { isMain: true }),
+        project("p-gone", path.join(dir, "gone"), { exists: false }),
+        project("p-other", path.join(dir, "other"), { gitOriginUrl: "https://github.com/example/other.git" }),
+      ];
+    }
+    if (method === "machines.list") {
+      const there = (projectId: string, extra: Record<string, unknown> = {}) =>
+        ({ projectId, name: "repo", rootPath: `/box/${projectId}`, origin: "github.com/example/repo", lastOpenedAt: 1, exists: true, ...extra });
+      return {
+        state: "ok",
+        machines: [
+          { machineKey: "here", name: "Here", isThisMachine: true, online: true },
+          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-main", { isMain: true })] },
+        ],
+      };
+    }
+    if (method === "machines.call") {
+      const request = params.request?.params ?? {};
+      return { machine: { name: "Box" }, result: sessionsOf(params.scope.selector, request.arguments?.action) };
+    }
+    if (method === "ade/actions/call") return sessionsOf(params.projectId, params.arguments?.action);
+    return {};
+  });
+
+  const answer = await runCli(["--socket", socketPath, "--project-root", main, "chat", "list", "--all-machines", "--json"]);
+  const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
+  expect(rows.map((row) => [row.machine, row.machineProject, row.sessionId])).toEqual([
+    ["Here", "repo", "here-main"],
+    ["Here", "repo", "shared"],
+    ["Here", `repo (${second})`, "here-second"],
+    ["Box", "repo", "box-main"],
+    ["Box", "repo (/box/r-second)", "box-second"],
+  ]);
+  // Reading the other clone must not mark it as just opened.
+  expect(new Set(registered)).toEqual(new Set([main]));
+});
 
 const createChat = (args: Record<string, unknown>) => ({
   name: "run_ade_action",

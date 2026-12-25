@@ -511,11 +511,11 @@ struct WorkRootSyncInputs: Equatable {
   var workOlderSessionsMode: WorkOlderSessionsMode = .none
   var workHasMoreOlderSessions = false
   var workLoadingMoreSessions = false
-  /// Machine keys of matched `remoteMachineRepos` whose live connection still
-  /// has unloaded older roster chats.
-  var remoteOlderChatMachineKeys: Set<String> = []
-  /// Machine keys of matched `remoteMachineRepos` currently paging older chats.
-  var remoteLoadingOlderChatMachineKeys: Set<String> = []
+  /// The `remoteMachineRepos` (by `id`) whose live connection still has
+  /// unloaded older roster chats.
+  var remoteOlderChatRepoIds: Set<String> = []
+  /// The `remoteMachineRepos` (by `id`) currently paging older chats.
+  var remoteLoadingOlderChatRepoIds: Set<String> = []
 
   init() {}
 
@@ -608,37 +608,31 @@ struct WorkRootSyncInputs: Equatable {
     // Every paired machine with a copy whose rows show: live, reconnecting,
     // or an ADE Cloud computer. An offline, parked or disconnected computer's
     // rows are not listed.
+    // The focused computer's other folders of the repository are listed first,
+    // for as long as its own rows show.
     remoteMachineReposProjectId = activeProject?.id
+    let focusedOthers = primaryListsWork ? sync.focusedMachineOtherCheckouts() : []
+    remoteMachineRepos = focusedOthers
     let shownMachines = fleet?.shownMachines ?? []
     if let fleet, !shownMachines.isEmpty, let activeProject {
       let identity = workRepoIdentity(owner: activeProject.repoOwner, name: activeProject.repoName)
         ?? workRepoIdentity(originUrl: sync.rosterProject(for: activeProject)?.repoOriginUrl)
-      remoteMachineRepos = workRemoteMachineRepos(
+      remoteMachineRepos += workRemoteMachineRepos(
         machines: shownMachines,
         identity: identity,
         folderKey: hubProjectFolderKey(activeProject.rootPath, displayName: activeProject.displayName),
         account: sync.accountCopiesOfActiveProject()
       )
-      var remoteHasMoreKeys: Set<String> = []
-      var remoteLoadingKeys: Set<String> = []
-      for repo in remoteMachineRepos {
+      for repo in remoteMachineRepos where repo.machineKey != sync.focusedMachineKey {
         awayMachines[repo.machineKey] = fleet.machine(for: repo.machineKey).flatMap { WorkAwayMachine($0) }
-        guard let connection = fleet.connection(for: repo.machineKey) else { continue }
-        if connection.hasMoreOlderRosterChats(projectId: repo.projectId) {
-          remoteHasMoreKeys.insert(repo.machineKey)
-        }
-        if connection.isLoadingOlderRosterChats(projectId: repo.projectId) {
-          remoteLoadingKeys.insert(repo.machineKey)
-        }
       }
-      remoteOlderChatMachineKeys = remoteHasMoreKeys
-      remoteLoadingOlderChatMachineKeys = remoteLoadingKeys
-      // Do NOT eagerly download `all: true` older Done chats from every fleet
-      // machine on Work open — `rosterChatPagesV1` already delivered all
-      // running, waiting, failed, pinned, and 30 most recent chats per machine.
-      // Older remote chats page in one page at a time via user Load More (or a
-      // single bounded page on search).
     }
+    // Do NOT eagerly download `all: true` older Done chats of every checkout on
+    // Work open — `rosterChatPagesV1` already delivered all running, waiting,
+    // failed, pinned, and 30 most recent chats per project. Older ones page in
+    // one page at a time via user Load More (or a single bounded page on search).
+    remoteOlderChatRepoIds = Set(remoteMachineRepos.filter(sync.hasMoreOlderChats(in:)).map(\.id))
+    remoteLoadingOlderChatRepoIds = Set(remoteMachineRepos.filter(sync.isLoadingOlderChats(in:)).map(\.id))
     cloudRowFacts = workCloudRowFacts(repos: remoteMachineRepos, sync: sync, fleet: fleet)
     // The filter says "offline" from when the rows stop to open, not before.
     machineFilterOptions = workMachineFilterOptions(
@@ -648,6 +642,7 @@ struct WorkRootSyncInputs: Equatable {
       isLive: { fleet?.machine(for: $0)?.rowState.countsOnline ?? false },
       isCloud: { sync.isCloudFleetKey($0) },
       primaryIsCloud: sync.isCloudFleetKey(sync.focusedMachineKey),
+      primaryMachineKey: sync.focusedMachineKey,
       includePrimary: !sync.isAccountProjectScope
     )
     #if DEBUG
@@ -791,14 +786,9 @@ struct WorkRootListScreen: View, Equatable {
     guard hasActiveFilters,
           let scopeKey = inputs.activeProjectId ?? inputs.accountScopeProjectId
     else { return nil }
-    let fleet = syncService.machineFleet
     let reposKey = inputs.remoteMachineRepos
       .map { repo -> String in
-        let connection = fleet?.connection(for: repo.machineKey)
-        let shouldPrefetch = connection.map {
-          $0.hasMoreOlderRosterChats(projectId: repo.projectId)
-            && !$0.hasLoadedOlderRosterChats(projectId: repo.projectId)
-        } ?? false
+        let shouldPrefetch = syncService.hasMoreOlderChats(in: repo) && !syncService.hasLoadedOlderChats(in: repo)
         return "\(repo.machineKey)/\(repo.projectId):\(shouldPrefetch ? 1 : 0)"
       }
       .sorted()
@@ -828,8 +818,7 @@ struct WorkRootListScreen: View, Equatable {
 
   private func loadOlderRemoteChatsForSearch() async {
     guard hasActiveFilters,
-          !inputs.remoteMachineRepos.isEmpty,
-          let fleet = syncService.machineFleet
+          !inputs.remoteMachineRepos.isEmpty
     else { return }
     let requestedProjectId = inputs.activeProjectId
     let requestedAccountScopeId = inputs.accountScopeProjectId
@@ -840,13 +829,10 @@ struct WorkRootListScreen: View, Equatable {
             syncService.activeProjectId == requestedProjectId,
             syncService.activeAccountProjectId == requestedAccountScopeId
       else { return }
-      guard let connection = fleet.connection(for: repo.machineKey),
-            connection.hasMoreOlderRosterChats(projectId: repo.projectId),
-            !connection.hasLoadedOlderRosterChats(projectId: repo.projectId)
-      else { continue }
+      guard syncService.hasMoreOlderChats(in: repo), !syncService.hasLoadedOlderChats(in: repo) else { continue }
       // Bounded single-page prefetch on search; users can pull more pages
       // explicitly with the Load More control without unbounded eager fetches.
-      await connection.loadOlderRosterChats(projectId: repo.projectId, all: false)
+      await syncService.loadOlderChats(in: repo)
     }
   }
 
@@ -871,11 +857,15 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var filteredRemoteOlderChatRepos: [WorkRemoteMachineRepo] {
-    guard !inputs.remoteOlderChatMachineKeys.isEmpty else { return [] }
+    filteredRemoteRepos(inputs.remoteOlderChatRepoIds)
+  }
+
+  /// The listed checkouts among `ids` that the Machine filter shows.
+  private func filteredRemoteRepos(_ ids: Set<String>) -> [WorkRemoteMachineRepo] {
+    guard !ids.isEmpty else { return [] }
     let filter = expandedMachineFilter
     return inputs.remoteMachineRepos.filter { repo in
-      inputs.remoteOlderChatMachineKeys.contains(repo.machineKey)
-        && (filter.isEmpty || filter.contains(repo.machineKey))
+      ids.contains(repo.id) && (filter.isEmpty || filter.contains(repo.machineKey))
     }
   }
 
@@ -888,11 +878,8 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var isLoadingAnyMoreOlderWorkSessions: Bool {
-    let filter = expandedMachineFilter
-    let remoteLoading = inputs.remoteLoadingOlderChatMachineKeys.contains { key in
-      filter.isEmpty || filter.contains(key)
-    }
-    return (primaryMachineIncludedInFilter && inputs.workLoadingMoreSessions) || remoteLoading
+    (primaryMachineIncludedInFilter && inputs.workLoadingMoreSessions)
+      || !filteredRemoteRepos(inputs.remoteLoadingOlderChatRepoIds).isEmpty
   }
 
   /// True when older sessions can include non-settled rows (focused host hit
@@ -909,7 +896,6 @@ struct WorkRootListScreen: View, Equatable {
     let remoteRepos = filteredRemoteOlderChatRepos
     guard loadFocused || !remoteRepos.isEmpty else { return }
     let syncService = self.syncService
-    let fleet = syncService.machineFleet
     let requestedProjectId = inputs.activeProjectId
     let requestedAccountScopeId = inputs.accountScopeProjectId
     let accountGeneration = syncService.accountDataGeneration
@@ -922,17 +908,13 @@ struct WorkRootListScreen: View, Equatable {
           await syncService.loadOlderWorkSessions()
         }
       }
-      if let fleet {
-        for repo in remoteRepos {
-          guard let connection = fleet.connection(for: repo.machineKey) else { continue }
-          let remoteProjectId = repo.projectId
-          group.addTask { @MainActor in
-            guard syncService.accountDataGeneration == accountGeneration,
-                  syncService.activeProjectId == requestedProjectId,
-                  syncService.activeAccountProjectId == requestedAccountScopeId
-            else { return }
-            await connection.loadOlderRosterChats(projectId: remoteProjectId, all: false)
-          }
+      for repo in remoteRepos {
+        group.addTask { @MainActor in
+          guard syncService.accountDataGeneration == accountGeneration,
+                syncService.activeProjectId == requestedProjectId,
+                syncService.activeAccountProjectId == requestedAccountScopeId
+          else { return }
+          await syncService.loadOlderChats(in: repo)
         }
       }
     }

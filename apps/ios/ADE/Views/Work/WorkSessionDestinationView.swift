@@ -363,11 +363,12 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     )
     let isRemoteOnlyChat = isCrossProject || personalChat
     let isRemoteMachineChatOfOpenProject: Bool = {
-      guard isRemoteMachineChat, let context = chatContext, let machineKey = context.machineKey,
-            let repo = syncService.remoteLaneRepo(machineKey: machineKey) else { return false }
-      if repo.projectId == context.projectId { return true }
-      guard let root = context.projectRootPath, !root.isEmpty else { return false }
-      return root == repo.rootPath
+      guard isRemoteMachineChat, let context = chatContext, let machineKey = context.machineKey else { return false }
+      return syncService.isCheckoutOfActiveProject(
+        machineKey: machineKey,
+        projectId: context.projectId,
+        rootPath: context.projectRootPath
+      )
     }()
     let threadKey = syncService.chatThreadKey(for: sessionId)
     let savedCloudCopyAccountKey = threadKey.flatMap { syncService.savedCloudChatAccountKey(forThreadKey: $0) }
@@ -2001,14 +2002,15 @@ struct WorkSessionDestinationContent: View {
     return laneId
   }
 
-  /// A chat on another machine in that machine's copy of the open project
-  /// (the Lanes and Work rows of another machine), not another project.
+  /// A chat on another machine in one of that machine's copies of the open
+  /// project (the Lanes and Work rows of another machine), not another project.
   var isRemoteMachineChatOfOpenProject: Bool {
-    guard isRemoteMachineChat, let context = chatContext, let machineKey = context.machineKey,
-          let repo = syncService.remoteLaneRepo(machineKey: machineKey) else { return false }
-    if repo.projectId == context.projectId { return true }
-    guard let root = context.projectRootPath, !root.isEmpty else { return false }
-    return root == repo.rootPath
+    guard isRemoteMachineChat, let context = chatContext, let machineKey = context.machineKey else { return false }
+    return syncService.isCheckoutOfActiveProject(
+      machineKey: machineKey,
+      projectId: context.projectId,
+      rootPath: context.projectRootPath
+    )
   }
 
   /// The chat's lane for the ⋯ menu's "Share lane…" (the main checkout too),

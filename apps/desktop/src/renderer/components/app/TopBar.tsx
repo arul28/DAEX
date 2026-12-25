@@ -76,6 +76,7 @@ import {
 } from "../../state/adeCloudTabs";
 import { isHostedRepositoryOrigin, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { useActiveRepositoryReader, useActiveRepositoryTab } from "../../state/repositoryScope";
+import { readThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
@@ -2527,7 +2528,11 @@ export function TopBar({
       const freshRecents = await listRecentProjectsCached({ force: true }).catch(() => null);
       if (freshRecents) setRecentProjects(freshRecents);
       notifyProjectCopiesChanged();
-      const copySources = { recents: freshRecents ?? [], snapshot: remoteSnapshotRef.current };
+      // Another folder of it that only the brain knows is a copy that remains.
+      const copySources = {
+        recents: withCatalogFolders(freshRecents ?? [], webMode ? [] : await readThisComputerCatalog()),
+        snapshot: remoteSnapshotRef.current,
+      };
       const clearRecord = result.scope !== "this"
         && recordScope !== null
         && repoKey !== null

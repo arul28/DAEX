@@ -215,6 +215,11 @@ See also [internal architecture](internal-architecture.md) and
 - **`crossMachineLanesByMachineId` lives only in the root store.** Use
   `useRootAppStore` hooks; `useLanesForPin` is the only lane list a pinned lane
   id may resolve against (lane ids are unique per machine).
+- **List this computer's folders with `listProjectsWithCatalog` or
+  `useWithCatalogFolders`** (`state/thisComputerCatalog.ts`), never
+  `project.listRecent` alone. The recents are capped and miss a clone only the
+  brain registered, and its lanes and chats then show nowhere. Compare folders
+  with `normalizePathForComparison`.
 - **An account-answered pin never dials.** A resting DAEX Cloud lane is read
   from the account server; opening it never wakes the computer
   (`CloudComputerAsleepError` opens the DAEX Cloud tab instead). See

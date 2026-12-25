@@ -443,10 +443,12 @@ final class MachineFleet: ObservableObject {
   }
 
   /// Scope steady-state fleet `roster_delta` pushes to the open project's copy
-  /// on each machine while inside a project, and clear the scope on the Hub so
+  /// on each machine while inside a project (a machine with several copies
+  /// keeps sending all: the feed takes one project), and clear the scope on the Hub so
   /// every other project catches up in one delta.
   func syncFleetRosterFocusScope() {
     guard let syncService else { return }
+    syncService.syncFocusedRosterFocusScope()
     if syncService.shouldShowProjectHub {
       for connection in connections.values {
         connection.setRosterFocusProjectId(nil)
@@ -454,7 +456,8 @@ final class MachineFleet: ObservableObject {
       return
     }
     let repos = syncService.remoteReposForActiveProject()
-    let focusByMachine = Dictionary(repos.map { ($0.machineKey, $0.projectId) }, uniquingKeysWith: { first, _ in first })
+    let focusByMachine = Dictionary(grouping: repos, by: \.machineKey)
+      .compactMapValues { $0.count == 1 ? $0[0].projectId : nil }
     for (key, connection) in connections {
       // Only narrow when this machine holds a known copy of the active project;
       // machines with no matching copy keep nil or stay quiet without losing Hub state.

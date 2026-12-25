@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import type { RecentProjectSummary, RemoteRuntimeConnectionSnapshot } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
@@ -18,46 +18,19 @@ export function accountProjectForOrigin(projects: readonly AccountProjectView[],
     cachedGitRemoteIdentity(key.startsWith("repo:") ? key.slice("repo:".length) : key) === origin)) ?? null;
 }
 
-/** The local brain as this window last heard of it ("connected:<pid>" or its state); null before the first report. */
-let brainIdentity: string | null = null;
-/** The brain identity the last catalog read went to. */
-let catalogReadIdentity: string | null = null;
-
-/**
- * Counts the times a connected local brain answers that the last catalog read
- * did not reach: Home opened before the brain connected (the read answered
- * nothing), or the brain restarted. The status report also comes as a
- * heartbeat; a heartbeat of the same brain changes nothing.
- */
-function useBrainConnects(desktop: boolean): number {
-  const [connects, setConnects] = useState(0);
-  useEffect(() => {
-    const subscribe = window.ade?.app?.onRuntimeStatusChanged;
-    if (!desktop || typeof subscribe !== "function") return undefined;
-    return subscribe((status) => {
-      brainIdentity = status.connectionState === "connected" ? `connected:${status.pid ?? ""}` : status.connectionState;
-      if (status.connectionState === "connected" && catalogReadIdentity !== brainIdentity) setConnects((count) => count + 1);
-    });
-  }, [desktop]);
-  return connects;
-}
-
 /**
  * This computer's folders as its brain registers them. The desktop's recents
  * stop at 24; the catalog has every folder. Read when Home opens and each time
  * the recents change (an open or a forget changes both), and when a brain the
- * last read missed connects. The read waits for Home's first recents read
+ * last read missed connects (the store's own watch). The read waits for Home's first recents read
  * (`ready`), so one open reads the catalog once; the last catalog shows until
  * then. Desktop only.
  */
 function useThisComputerFolders(desktop: boolean, ready: boolean, recentsVersion: unknown): readonly RecentProjectSummary[] {
   const folders = useThisComputerCatalog(desktop);
-  const brainConnects = useBrainConnects(desktop);
   useEffect(() => {
-    if (!desktop || !ready) return;
-    catalogReadIdentity = brainIdentity;
-    readThisComputerCatalog();
-  }, [brainConnects, desktop, ready, recentsVersion]);
+    if (desktop && ready) void readThisComputerCatalog();
+  }, [desktop, ready, recentsVersion]);
   return folders;
 }
 

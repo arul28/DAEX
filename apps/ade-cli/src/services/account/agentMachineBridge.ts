@@ -189,6 +189,9 @@ export type AgentMachineRosterEntry = {
     lastOpenedAt: number;
     catalogVisibility?: "recent" | "system";
     exists?: boolean;
+    isMain?: boolean;
+    /** The account project the folder is a copy of: it joins two folders of a renamed repository. */
+    accountProjectId?: string;
   }>;
   /** Why `projects` is missing, when it was requested. */
   note?: string | null;
@@ -1068,6 +1071,8 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
             lastOpenedAt: record.lastOpenedAt,
             ...(record.catalogVisibility ? { catalogVisibility: record.catalogVisibility } : {}),
             ...(record.exists !== undefined ? { exists: record.exists } : {}),
+            ...(record.isMain ? { isMain: true } : {}),
+            ...(record.accountProjectId ? { accountProjectId: record.accountProjectId } : {}),
           })),
         };
       } catch (error) {

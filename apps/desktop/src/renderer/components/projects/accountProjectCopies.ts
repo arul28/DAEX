@@ -1,14 +1,15 @@
 import { useSyncExternalStore } from "react";
 import { captureError } from "../../../shared/sentry/capture";
 import { arePathsEqual } from "../../lib/pathUtils";
+import { listProjectsWithCatalog } from "../../state/thisComputerCatalog";
 
 /** Legacy type retained for callers migrating off copy-to checkboxes. */
 export type CopyPlace = { targetId: string | null; name: string };
 
-/** The GitHub origin of a folder on this computer, read from its recents row; null when it has none. */
+/** The GitHub origin of a folder on this computer, read from its recents or catalog row; null when it has none. */
 export async function localOriginOf(rootPath: string): Promise<string | null> {
-  const rows = await window.ade.project.listRecent().catch((error: unknown) => {
-    captureError(error, { fingerprint: ["add-project", "copy-origin-read"], level: "warning", handled: true });
+  const rows = await listProjectsWithCatalog().catch((error: unknown) => {
+    captureError(error, { fingerprint: ["local-origin", "projects-read"], level: "warning", handled: true });
     return [];
   });
   return rows.find((row) => row.kind !== "remote" && arePathsEqual(row.rootPath, rootPath))?.gitOriginUrl ?? null;

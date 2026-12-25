@@ -766,6 +766,17 @@ tabs or a tab gets new content.
   acted on. Activity, widgets and automatic failover keep the 20 s window (45 s on
   cellular/expensive links). DAEX Cloud rows always list and never wake. Older remote roster chats load on demand when
   searching or filtering instead of downloading all historical chats on open.
+- **Several checkouts on one machine.** A second clone of the open repository
+  is one Hub card with the first, so Work, Lanes, Files and PRs list it too:
+  `workRemoteMachineRepos` returns every checkout of each other machine, and
+  `focusedMachineOtherCheckouts()` the focused machine's (matched by account
+  copy or Git origin, never by folder name). Their lane ids carry the machine
+  (`fleet|<machineKey>|<laneId>`, the focused one's key too).
+  `remoteLaneRepo(laneId:)` finds the checkout that holds a lane, and every
+  command, file read and chat route uses that checkout's project id and root.
+  `remoteLaneRepo(machineKey:)`, the main copy, is only for new work. The
+  Machine filter shows a machine once. A CLI or shell row of the focused
+  machine's second checkout opens that project first.
 - **Safety.** Chat commands go to the chat's machine and fail while it is
   offline; they never queue or fall back to the focused machine. Profiles never
   merge across device identities. Bonjour matches a saved machine by device id

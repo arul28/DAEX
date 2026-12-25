@@ -53,6 +53,7 @@ struct PrLaneMachine: Identifiable, Equatable {
 /// What the PR screens know about the machines holding the focused repository.
 struct PrMachineContext: Equatable {
   var focusedName: String
+  var focusedMachineKey: String? = nil
   /// Names of the other machines with a checkout, by machine key. Empty when
   /// the project is on one machine only: then no screen names a machine.
   var remoteNames: [String: String] = [:]
@@ -70,14 +71,15 @@ struct PrMachineContext: Equatable {
   /// machine or there is no lane.
   func machineName(forLaneId laneId: String?) -> String? {
     guard spansMachines, let laneId, !laneId.isEmpty else { return nil }
-    if let remote = workParseRemoteLaneId(laneId) { return remoteNames[remote.machineKey] }
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey { return remoteNames[remote.machineKey] }
     return focusedName
   }
 
   /// That name, only while the machine is off: the lane then takes no actions.
   func offlineMachineName(forLaneId laneId: String?) -> String? {
     guard let laneId, let name = machineName(forLaneId: laneId) else { return nil }
-    let isOffline = workParseRemoteLaneId(laneId).map { offlineKeys.contains($0.machineKey) } ?? focusedIsOffline
+    let key = workParseRemoteLaneId(laneId)?.machineKey
+    let isOffline = key == nil || key == focusedMachineKey ? focusedIsOffline : key.map(offlineKeys.contains) == true
     return isOffline ? name : nil
   }
 }
@@ -153,7 +155,8 @@ func prApplyRemoteLaneLinks(
 }
 
 /// The PRs tab's view of the other paired machines: each machine's PR ↔ lane
-/// links for its checkout of the focused repository, and a live one's lanes
+/// links for its checkouts of the focused repository (the focused machine's
+/// too, for the ones that are not the open project), and a live one's lanes
 /// (for linking a PR to one). Reads run only while the tab is visible, at most
 /// one per machine at a time, each bounded, and never hold up the GitHub list.
 @MainActor
@@ -161,15 +164,17 @@ final class PrRemoteMachinesModel: ObservableObject {
   struct Machine: Equatable, Identifiable {
     let machineKey: String
     let name: String
-    /// The project id and root of the repository's checkout on that machine.
+    /// The project id and root of the repository's main checkout on that machine.
     let projectId: String
     let rootPath: String?
     let isLive: Bool
-    let runningCount: Int
+    /// The open computer: only its other checkouts' lanes and links.
+    let isFocused: Bool
+    var runningCount: Int
     /// Its lanes from the last roster, with namespaced ids. Empty when not live.
-    let lanes: [LaneSummary]
+    var lanes: [LaneSummary]
     /// Its PR ↔ lane links, from its last answer when it is not live.
-    let links: [PrRemoteLaneLink]
+    var links: [PrRemoteLaneLink]
     var id: String { machineKey }
     /// The project id a command for this checkout carries.
     var markedProjectId: String { syncFleetMarkedProjectId(machineKey: machineKey, projectId: projectId) }
@@ -179,9 +184,11 @@ final class PrRemoteMachinesModel: ObservableObject {
   static let refreshIntervalNanoseconds: UInt64 = LaneRemoteMachinesModel.refreshIntervalNanoseconds
 
   @Published private(set) var machines: [Machine] = []
+  /// `machines` without the open computer, which every list names already.
+  var otherMachines: [Machine] { machines.filter { !$0.isFocused } }
   /// The last successful read of each machine: kept while a read fails, and
   /// for a day after the machine's last answer.
-  /// Keyed by `laneRemoteReadKey`: a read belongs to one machine's checkout.
+  /// Keyed by the checkout's `id`: a read belongs to one machine's checkout.
   private var lastRead: [String: [PrRemoteSummaryRow]] = [:]
   /// Bumped by `reset()`: a refresh from before it publishes nothing.
   private var generation = 0
@@ -250,17 +257,17 @@ final class PrRemoteMachinesModel: ObservableObject {
   }
 
   private func refreshRead(sync: SyncService, fleet: MachineFleet, generation runGeneration: Int) async {
-    let repos = sync.remoteReposForActiveProject()
+    let repos = sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject()
     var results: [String: [PrRemoteSummaryRow]] = [:]
     await withTaskGroup(of: (String, [PrRemoteSummaryRow]?).self) { group in
-      for repo in repos where fleet.isLive(repo.machineKey) {
+      for repo in repos where sync.isFocusedAndLive(repo.machineKey) || fleet.isLive(repo.machineKey) {
         group.addTask { @MainActor in
           // A failed read keeps the last one; an offline machine is not an error.
           let rows = try? await sync.fetchRemotePullRequestRows(
             repo: repo,
             timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
           )
-          return (laneRemoteReadKey(repo), rows)
+          return (repo.id, rows)
         }
       }
       for await (key, rows) in group {
@@ -271,18 +278,19 @@ final class PrRemoteMachinesModel: ObservableObject {
     // The project or the fleet may have changed while the reads ran; build
     // from the repos as they are now. A read of another checkout (the project
     // switched) matches no current key and is dropped.
-    let current = sync.remoteReposForActiveProject()
-    let currentKeys = Set(current.map(laneRemoteReadKey))
+    let current = sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject()
+    let currentKeys = Set(current.map(\.id))
     lastRead = lastRead.filter { currentKeys.contains($0.key) }
     for (key, rows) in results where currentKeys.contains(key) {
       lastRead[key] = rows
     }
     var next: [Machine] = []
     for repo in current {
-      let machine = fleet.machine(for: repo.machineKey)
-      let isLive = machine?.state == .live
-      let key = laneRemoteReadKey(repo)
-      if !isLive, machine?.answeredRecently() != true { lastRead[key] = nil }
+      let isFocused = repo.machineKey == sync.focusedMachineKey
+      let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
+      let isLive = isFocused ? sync.isFocusedAndLive(repo.machineKey) : machine?.state == .live
+      let key = repo.id
+      if !isLive, !isFocused, machine?.answeredRecently() != true { lastRead[key] = nil }
       let lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
       let names = Dictionary(lanes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
       let links: [PrRemoteLaneLink] = (lastRead[key] ?? []).compactMap { row in
@@ -302,13 +310,22 @@ final class PrRemoteMachinesModel: ObservableObject {
           machineName: repo.machineName
         )
       }
+      let runningCount = machine?.projects.first { $0.projectId == repo.projectId }?.runningCount ?? 0
+      // Another checkout of a listed machine joins that machine's entry.
+      if let index = next.firstIndex(where: { $0.machineKey == repo.machineKey }) {
+        next[index].runningCount += runningCount
+        if isLive { next[index].lanes += lanes }
+        next[index].links += links
+        continue
+      }
       next.append(Machine(
         machineKey: repo.machineKey,
         name: repo.machineName,
         projectId: repo.projectId,
         rootPath: repo.rootPath,
         isLive: isLive,
-        runningCount: machine?.projects.first { $0.projectId == repo.projectId }?.runningCount ?? 0,
+        isFocused: isFocused,
+        runningCount: runningCount,
         lanes: isLive ? lanes : [],
         links: links
       ))

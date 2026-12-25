@@ -94,6 +94,10 @@ export type RemoteProjectRecord = {
   exists?: boolean;
   /** The account project this folder is a copy of; absent from older brains. */
   accountProjectId?: string;
+  /** The repository's main folder there, which `pickLiveCheckout` prefers; absent from older brains. */
+  isMain?: boolean;
+  /** The project's CTO lives in this folder (`pickCtoCheckout`). */
+  holdsCto?: boolean;
 };
 
 export type PooledConnection = {
@@ -252,6 +256,8 @@ export function coerceProjects(value: unknown): RemoteProjectRecord[] {
       ...(typeof entry.accountProjectId === "string" && /^ap_[0-9a-f]{32}$/.test(entry.accountProjectId)
         ? { accountProjectId: entry.accountProjectId }
         : {}),
+      ...(entry.isMain === true ? { isMain: true } : {}),
+      ...(entry.holdsCto === true ? { holdsCto: true } : {}),
     }];
   });
 }

@@ -2163,8 +2163,7 @@ extension WorkSessionDestinationContent {
     // session's lane name when a remote-machine chat opens before `lanes` loads.
     let resolvedLane: LaneSummary? = {
       if let found = lanes.first(where: { $0.id == trimmed }) { return found }
-      if let remote = workParseRemoteLaneId(trimmed),
-         let repo = syncService.remoteLaneRepo(machineKey: remote.machineKey),
+      if let repo = syncService.remoteLaneRepo(laneId: trimmed),
          let rosterLane = laneRemoteRosterSnapshots(repo).map(\.lane).first(where: { $0.id == trimmed }) {
         return rosterLane
       }

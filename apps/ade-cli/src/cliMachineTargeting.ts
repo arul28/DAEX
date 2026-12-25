@@ -61,6 +61,7 @@ import type { AdeAccountMachine } from "../../desktop/src/shared/types/account";
 import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefaultNames";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
+import { sameRepositoryHere } from "./services/projects/accountProjectAliases";
 import { pathIsWithinRoot, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
@@ -2637,10 +2638,77 @@ async function withMachineBrain<T>(
   }
 }
 
+/** One folder of the repository on a machine, as a list reads it. */
+type RepositoryCheckout = { projectId: string; rootPath: string; name: string | null };
+
+/**
+ * The folders of this repository among one machine's registered projects, the
+ * one a call there is routed to first (`pickLiveCheckout`). A machine can hold
+ * two clones, and each has its own lanes and chats. The others are only folders
+ * that exist and that a person opened. A clone made before a rename on GitHub
+ * has the old address: the account project joins it.
+ */
+function repositoryCheckouts(
+  projects: JsonObject[],
+  repository: { identities: ReadonlySet<string>; accountProjectId: string | null },
+): RepositoryCheckout[] {
+  const matches = projects.flatMap((project) => {
+    const projectId = asString(project.projectId);
+    const rootPath = asString(project.rootPath);
+    if (!projectId || !rootPath) return [];
+    const origin = asString(project.gitOriginUrl);
+    // A roster row carries the identity itself, a registry row the address.
+    const identities = origin ? [gitRemoteIdentity(origin), peerGitRemoteIdentity(origin)] : [asString(project.origin)];
+    const accountProjectId = asString(project.accountProjectId);
+    const same = (accountProjectId !== null && accountProjectId === repository.accountProjectId)
+      || identities.some((theirs) => [...repository.identities].some((ours) => sameRepositoryHere(theirs, ours)));
+    if (!same) return [];
+    return [{
+      projectId,
+      rootPath,
+      name: asString(project.displayName) ?? asString(project.name),
+      lastOpenedAt: typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0,
+      catalogVisibility: project.catalogVisibility === "system" ? "system" as const : null,
+      isMain: project.isMain === true,
+      ...(typeof project.exists === "boolean" ? { exists: project.exists } : {}),
+    }];
+  });
+  const routed = pickLiveCheckout(matches);
+  if (!routed) return [];
+  return [routed, ...matches.filter((match) =>
+    match !== routed && match.exists !== false && match.catalogVisibility !== "system")];
+}
+
+/** What one row of a list is about, so a chat two folders both list shows once. */
+function listRowId(row: JsonObject): string | null {
+  return asString(row.sessionId) ?? asString(row.id);
+}
+
+/**
+ * One machine's rows from its folders, in order: a chat or lane an earlier
+ * folder already listed is left out of a later one. Rows of one folder are kept
+ * as they are (an inbox can hold two questions of one chat).
+ */
+function mergeCheckoutRows(lists: JsonObject[][]): JsonObject[] {
+  const listed = new Set<string>();
+  return lists.flatMap((rows) => {
+    const kept = rows.filter((row) => {
+      const id = listRowId(row);
+      return id === null || !listed.has(id);
+    });
+    for (const row of kept) {
+      const id = listRowId(row);
+      if (id !== null) listed.add(id);
+    }
+    return kept;
+  });
+}
+
 /**
  * `--all-machines`: run one list command on this machine and on every online
  * machine on the account, and merge the rows into one list with machine and
- * project columns. An offline or failing machine is one row saying so, never a
+ * project columns. A machine with two folders of this repository is read once
+ * per folder (`repositoryCheckouts`). An offline or failing machine is one row saying so, never a
  * failed command: the point is a picture of everything, and one dark laptop
  * must not blank it.
  */
@@ -2658,7 +2726,12 @@ async function executePlanOnAllMachines(
   const perProject = kind === "chats" || kind === "inbox" || kind === "lanes";
   const [roster, localProjects, cloudKeys] = await withMachineBrain(options, async (client) => await Promise.all([
     client.request("machines.list", { includeProjects: perProject }),
-    perProject ? client.request("projects.list", {}).catch(() => []) : Promise.resolve([]),
+    perProject
+      ? client.request("projects.list", {}).catch((error: unknown) => {
+        process.stderr.write(`daex: couldn't read this machine's projects (${failureCause(error)}). Another folder of this repository here is not listed.\n`);
+        return [];
+      })
+      : Promise.resolve([]),
     readCloudComputerKeys(client),
   ]));
   const machines = isRecord(roster) && Array.isArray(roster.machines) ? roster.machines.filter(isRecord) : [];
@@ -2671,43 +2744,35 @@ async function executePlanOnAllMachines(
   // this machine's canonical form (an ssh alias resolved) names it as well.
   const localIdentities = new Set([gitRemoteIdentity(localOrigin), peerGitRemoteIdentity(localOrigin)]
     .filter((identity): identity is string => identity !== null));
+  const registeredHere = Array.isArray(localProjects) ? localProjects.filter(isRecord) : [];
+  const isThisFolder = (rootPath: unknown): boolean =>
+    typeof rootPath === "string" && samePathOnPlatform(rootPath, roots.projectRoot);
+  const projectHere = registeredHere.find((project) => isThisFolder(project.rootPath));
+  const repository = { identities: localIdentities, accountProjectId: asString(projectHere?.accountProjectId) };
+  // The folders of this repository to read on a machine. A project the caller
+  // named (`--project`) is that one only.
+  const checkoutsOn = (projects: unknown): RepositoryCheckout[] =>
+    perProject && !options.machineProject && Array.isArray(projects)
+      ? repositoryCheckouts(projects.filter(isRecord), repository)
+      : [];
   // The project a row came from, as that machine names it. A projects list is
-  // its own project column.
-  const projectNameOn = (machine: JsonObject | null): string | null => {
-    if (kind === "projects" || kind === "usageLimits") return null;
-    if (options.machineProject) return options.machineProject;
-    if (!machine) {
-      // This machine's row names its project the way every other row does:
-      // by the registry's display name.
-      const local = Array.isArray(localProjects)
-        ? localProjects.filter(isRecord).find((project) =>
-          typeof project.rootPath === "string" && samePathOnPlatform(project.rootPath, roots.projectRoot))
-        : undefined;
-      return asString(local?.displayName) ?? path.basename(roots.projectRoot);
-    }
-    const projects = Array.isArray(machine.projects) ? machine.projects.filter(isRecord) : [];
-    // The checkout the call itself is routed to (see `pickLiveCheckout`), not
-    // the first registry entry with this origin.
-    const match = pickLiveCheckout(projects
-      .filter((project) => localIdentities.has(asString(project.origin) ?? ""))
-      .map((project) => ({
-        name: asString(project.name),
-        lastOpenedAt: typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0,
-        catalogVisibility: project.catalogVisibility === "system" ? "system" as const : null,
-        ...(typeof project.exists === "boolean" ? { exists: project.exists } : {}),
-      })));
-    return match?.name ?? null;
-  };
+  // its own project column. Two folders usually share a name, so the second
+  // one names its folder too.
+  const projectLabel = (checkout: RepositoryCheckout, first: string | null): string =>
+    checkout.name && checkout.name !== first ? checkout.name : `${checkout.name ?? path.basename(checkout.rootPath)} (${checkout.rootPath})`;
   // `machineSelector` is what `--machine` gets: the key, which two computers
   // with one display name cannot share. The name stays the label.
-  const tag = (rows: JsonObject[], machineName: string, project: string | null, remote = false, machineSelector = machineName): JsonObject[] =>
+  const tag = (rows: JsonObject[], machineName: string, project: string | null, remote: { machine: string; projectId: string | null } | null = null): JsonObject[] =>
     rows.map((row) => ({
       [MACHINE_ROW_KEY]: machineName,
       [MACHINE_PROJECT_ROW_KEY]: project,
       ...row,
       // An inbox row's answer commands must reach the machine the chat is on.
       ...(remote && kind === "inbox" && Array.isArray(row.respond)
-        ? { respond: row.respond.map((command) => `${String(command)} --machine ${JSON.stringify(machineSelector)}`) }
+        ? {
+          respond: row.respond.map((command) =>
+            `${String(command)} --machine ${JSON.stringify(remote.machine)}${remote.projectId ? ` --machine-project ${remote.projectId}` : ""}`),
+        }
         : {}),
     }));
   // A usage report's provider-wide notes and the asking chat's account ride
@@ -2724,14 +2789,33 @@ async function executePlanOnAllMachines(
   const localMachine = machines.find((machine) => machine.isThisMachine === true);
   const localKey = asString(localMachine?.machineKey);
   const localName = machineListLabel(asString(localMachine?.name) ?? THIS_MACHINE_NAME, localKey != null && cloudKeys.has(localKey));
+  // This machine's row names its project the way every other row does: by the
+  // registry's display name.
+  const nameHere = !perProject ? null
+    : options.machineProject ?? asString(projectHere?.displayName) ?? path.basename(roots.projectRoot);
   const results = await Promise.all([
-    executePlan(plan, single).then(
-      (value) => {
-        keepReportExtras(value, localName, true);
-        return tag(rowsOfListValue(kind, value), localName, projectNameOn(null));
-      },
-      (error) => [{ [MACHINE_ROW_KEY]: localName, unavailable: failureCause(error) }],
-    ),
+    Promise.all([
+      executePlan(plan, single).then(
+        (value) => {
+          keepReportExtras(value, localName, true);
+          return tag(rowsOfListValue(kind, value), localName, nameHere);
+        },
+        (error): JsonObject[] => [{ [MACHINE_ROW_KEY]: localName, unavailable: failureCause(error) }],
+      ),
+      // Another clone of this repository here has its own lanes and chats.
+      ...checkoutsOn(registeredHere).filter((checkout) => !isThisFolder(checkout.rootPath)).map((checkout) => {
+        const label = projectLabel(checkout, nameHere);
+        return executePlan(plan, {
+          ...single,
+          projectRoot: checkout.rootPath,
+          workspaceRoot: checkout.rootPath,
+          registeredProjectId: checkout.projectId,
+        }).then(
+          (value) => tag(rowsOfListValue(kind, value), localName, label),
+          (error): JsonObject[] => [{ [MACHINE_ROW_KEY]: localName, [MACHINE_PROJECT_ROW_KEY]: label, unavailable: failureCause(error) }],
+        );
+      }),
+    ]).then(mergeCheckoutRows),
     ...machines
       .filter((machine) => machine.isThisMachine !== true)
       .map(async (machine): Promise<JsonObject[]> => {
@@ -2744,13 +2828,31 @@ async function executePlanOnAllMachines(
             unavailable: `offline${lastSeen ? ` (last seen ${new Date(lastSeen).toLocaleString()})` : ""}`,
           }];
         }
-        try {
-          const value = await executePlan(plan, { ...single, machine: asString(machine.machineKey) ?? name });
-          keepReportExtras(value, name, false);
-          return tag(rowsOfListValue(kind, value), name, projectNameOn(machine), true, asString(machine.machineKey) ?? name);
-        } catch (error) {
-          return [{ [MACHINE_ROW_KEY]: name, unavailable: failureCause(error) }];
-        }
+        const selector = key ?? name;
+        const checkouts = checkoutsOn(machine.projects);
+        const [routed, ...others] = checkouts;
+        const nameThere = !perProject ? null : options.machineProject ?? routed?.name ?? null;
+        // One folder there: the call is routed as any other. Several: each is
+        // named by its id, so every one is read and none twice.
+        const reads: Array<{ label: string | null; projectId: string | null }> = others.length === 0
+          ? [{ label: nameThere, projectId: null }]
+          : [
+            { label: nameThere, projectId: routed!.projectId },
+            ...others.map((checkout) => ({ label: projectLabel(checkout, nameThere), projectId: checkout.projectId })),
+          ];
+        return mergeCheckoutRows(await Promise.all(reads.map(async ({ label, projectId }): Promise<JsonObject[]> => {
+          try {
+            const value = await executePlan(plan, { ...single, machine: selector, ...(projectId ? { machineProject: projectId } : {}) });
+            keepReportExtras(value, name, false);
+            return tag(rowsOfListValue(kind, value), name, label, { machine: selector, projectId });
+          } catch (error) {
+            return [{
+              [MACHINE_ROW_KEY]: name,
+              ...(others.length > 0 ? { [MACHINE_PROJECT_ROW_KEY]: label } : {}),
+              unavailable: failureCause(error),
+            }];
+          }
+        })));
       }),
   ]);
   const rows = results.flat();
@@ -2785,7 +2887,7 @@ export function withMachineColumns(
     rows: records.map((record) => {
       const unavailable = asString(record.unavailable);
       const machineCell = record[MACHINE_ROW_KEY];
-      const projectCells = projectColumn ? [unavailable ? "-" : record[MACHINE_PROJECT_ROW_KEY] ?? ""] : [];
+      const projectCells = projectColumn ? [record[MACHINE_PROJECT_ROW_KEY] ?? (unavailable ? "-" : "")] : [];
       if (unavailable) return [machineCell, ...projectCells, unavailable, ...headers.slice(1).map(() => "")];
       return [machineCell, ...projectCells, ...cells(record)];
     }),

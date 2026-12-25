@@ -3807,7 +3807,9 @@ No timer or poll is added. Home reads this computer's folders from the
 brain's project catalog (`project.listThisComputer`, one local IPC) on mount,
 when the recents change, and when a brain that the last read missed connects
 (one listener on the existing `app.onRuntimeStatusChanged` event; a heartbeat
-of the same brain reads nothing). The recents keep 24 folders, and the
+of the same brain reads nothing). The Work and Lanes union shares that one
+store and reads its other local folders again only when the catalog changes.
+The recents keep 24 folders, and the
 catalog lists all of them; a read that fails or finds no brain keeps the last
 catalog. Home and the top bar's copies menu build their
 copies from the snapshot and recents they already hold. The computers tag on

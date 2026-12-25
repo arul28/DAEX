@@ -1,6 +1,7 @@
 import { useAccountProjectList } from "../../state/accountProjectListStore";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import { captureError } from "../../../shared/sentry/capture";
 import type {
   LaneSummary,
   OpenProjectBinding,
@@ -9,6 +10,7 @@ import type {
 } from "../../../shared/types";
 import type { CrossMachineLaneCatalogEntry, CrossMachineMachineLanes } from "../../state/appStore";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { useLiveThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import { isAdeCloudLaneComputerMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import {
   AUTO_CREATE_LANE_OPTION_ID,
@@ -154,7 +156,15 @@ export function useDraftMachineRouting({
     useState<RemoteRuntimeConnectionSnapshot | null>(null);
   const [connectionCatalogResolved, setConnectionCatalogResolved] = useState(!enabled);
   const connectionCatalogResolvedRef = useRef(connectionCatalogResolved);
-  const [knownLocalProjects, setKnownLocalProjects] = useState<RecentProjectSummary[]>([]);
+  const [localRecents, setLocalRecents] = useState<readonly RecentProjectSummary[]>([]);
+  // The recents plus every folder this computer's brain registers: a checkout
+  // the recents miss is a place for this chat too.
+  const localCatalog = useLiveThisComputerCatalog(enabled);
+  const knownLocalProjects = useMemo(
+    () => withCatalogFolders(localRecents, localCatalog)
+      .filter((candidate) => candidate.kind !== "remote" && candidate.exists !== false),
+    [localCatalog, localRecents],
+  );
 
   useEffect(() => {
     if (!enabled) {
@@ -205,13 +215,12 @@ export function useDraftMachineRouting({
     let cancelled = false;
     void projectApi.listRecent()
       .then((projects) => {
-        if (!cancelled) {
-          setKnownLocalProjects(projects.filter(
-            (candidate) => candidate.kind !== "remote" && candidate.exists !== false,
-          ));
-        }
+        if (!cancelled) setLocalRecents(projects);
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        // The catalog still names this computer's checkouts.
+        captureError(error, { fingerprint: ["draft-machine-routing", "recent-projects-read"], level: "warning", handled: true });
+      });
     return () => {
       cancelled = true;
     };

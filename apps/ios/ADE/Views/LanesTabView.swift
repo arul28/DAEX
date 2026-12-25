@@ -78,6 +78,10 @@ struct LanesRootInputs: Equatable {
       let state = machine.state == .live ? "live" : String(describing: machine.rowState)
       return "\(machine.machineKey)=\(state)"
     }
+    // The open computer's other folders of the repository are read with them.
+    let focusedOthers = sync.focusedRowState == .off ? [] : sync.focusedMachineOtherCheckouts().map(\.id)
+    if isConnected { liveMachineKeys += focusedOthers }
+    machineStateKeys += focusedOthers.map { "\($0)=\(isConnected ? "live" : String(describing: sync.focusedRowState))" }
     focusedListsWork = sync.focusedMachineListsWork
     let origin = sync.cloudProjectOrigin
     cloudProjectOrigin = origin
@@ -281,7 +285,7 @@ struct LanesTabView: View, Equatable {
   /// a live fleet machine (or via Start on in account project scope).
   var canCreateLane: Bool {
     canRunLiveActions
-      || remoteLanes.machines.contains(where: { $0.isLive && !syncService.isCloudFleetKey($0.machineKey) })
+      || remoteLanes.otherMachines.contains(where: { $0.isLive && !syncService.isCloudFleetKey($0.machineKey) })
       || syncService.isAccountProjectScope
   }
 
@@ -447,7 +451,7 @@ struct LanesTabView: View, Equatable {
           ? syncService.isAccountProjectScope
             || syncService.isCloudFleetKey(syncService.focusedMachineKey)
             || machines.contains(where: { syncService.isCloudFleetKey($0.machineKey) })
-          : machines.contains(where: { $0.machineKey == key })
+          : machines.contains(where: { $0.machineKey == key && !$0.isFocused })
         if !stillListed { machineFilter = .all }
       }
       refreshLaneListPresentation()
@@ -555,7 +559,7 @@ struct LanesTabView: View, Equatable {
     }
     // A cloud lane's computer holds that one lane: no place to start another
     // (as `startOnCandidates`). A new cloud lane starts from Work's new chat.
-    for machine in remoteLanes.machines where machine.isLive && !syncService.isCloudFleetKey(machine.machineKey) {
+    for machine in remoteLanes.otherMachines where machine.isLive && !syncService.isCloudFleetKey(machine.machineKey) {
       machines.append(LaneCreateMachine(
         id: machine.machineKey,
         name: machine.name,

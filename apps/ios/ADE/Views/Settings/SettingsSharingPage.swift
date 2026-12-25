@@ -795,7 +795,7 @@ extension SyncService {
   func laneShareLiveMachine(accountMachineKey: String?) -> ProjectCopyMachine? {
     guard let key = accountMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return nil }
     return ProjectCopyMachine.everyLiveCopy(sync: self).first { machine in
-      let fleetKey = machine.isFocused ? focusedMachineKey : machine.id
+      let fleetKey = machine.machineKey ?? focusedMachineKey
       return AccountService.shared.accountMachineKey(forFleetKey: fleetKey)?.lowercased() == key
     }
   }

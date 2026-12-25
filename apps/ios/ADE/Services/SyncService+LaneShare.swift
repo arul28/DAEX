@@ -55,16 +55,10 @@ extension SyncService {
     let laneId = rawLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return nil }
     let shownName = isPrimary ? "Main checkout" : laneShareDisplayLaneName(laneName)
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
-      guard let repo = remoteLaneRepo(machineKey: remote.machineKey) else { return nil }
-      let machine = ProjectCopyMachine(
-        id: repo.machineKey,
-        name: repo.machineName,
-        projectId: repo.markedProjectId,
-        rootPath: repo.rootPath
-      )
+    if let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) {
+      guard let repo = remoteLaneRepo(laneId: laneId) else { return nil }
       return LaneShareTarget(
-        machine: machine,
+        machine: ProjectCopyMachine(repo: repo),
         laneId: remote.laneId,
         navigationLaneId: laneId,
         laneName: shownName,
@@ -135,32 +129,32 @@ extension SyncService {
   /// The lane's own machine answers now: the focused link for its lanes
   /// (`focusedLive`, the screen's own live check), that machine's link for another's.
   func laneShareMachineIsLive(_ machine: ProjectCopyMachine, focusedLive: Bool) -> Bool {
-    machine.isFocused ? focusedLive : machineFleet?.isLive(machine.id) == true
+    machine.machineKey.map { $0 == focusedMachineKey ? isFocusedAndLive($0) : machineFleet?.isLive($0) == true } ?? focusedLive
   }
 
-  /// The command list of the machine a lane share call goes to.
-  private func laneShareDescriptor(_ action: String, on machine: ProjectCopyMachine) -> SyncRemoteCommandDescriptor? {
-    machine.isFocused
-      ? commandDescriptor(for: action)
-      : machineFleet?.connection(for: machine.id)?.commandDescriptor(for: action)
+  /// What the machine of a copy says about `action`: the focused machine for
+  /// each of its own checkouts.
+  func commandDescriptor(for action: String, on machine: ProjectCopyMachine) -> SyncRemoteCommandDescriptor? {
+    guard let key = machine.machineKey, key != focusedMachineKey else { return commandDescriptor(for: action) }
+    return machineFleet?.connection(for: key)?.commandDescriptor(for: action)
   }
 
   /// Whether the machine can list its shares for this phone. A cloud
   /// computer's lanes can be shared too (guests get in while it is awake).
   func supportsLaneShareList(on machine: ProjectCopyMachine) -> Bool {
-    laneShareDescriptor("laneShare.list", on: machine)?.policy.allowsPhone == true
+    commandDescriptor(for: "laneShare.list", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether the machine has share links and requests (a newer host).
   func supportsLaneShareLinks(on machine: ProjectCopyMachine) -> Bool {
-    laneShareDescriptor("laneShare.links", on: machine)?.policy.allowsPhone == true
+    commandDescriptor(for: "laneShare.links", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether this phone may share lanes of the machine: it answers the
   /// list and lets this phone (a controlling device) make a share.
   func supportsLaneSharing(on machine: ProjectCopyMachine) -> Bool {
     return supportsLaneShareList(on: machine)
-      && laneShareDescriptor("laneShare.create", on: machine)?.policy.allowsPhone == true
+      && commandDescriptor(for: "laneShare.create", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether the lane can be shared from the phone: not archived, on a live
@@ -182,7 +176,7 @@ extension SyncService {
     on machine: ProjectCopyMachine,
     as type: T.Type
   ) async throws -> T {
-    guard laneShareDescriptor(action, on: machine) != nil else {
+    guard commandDescriptor(for: action, on: machine) != nil else {
       throw LaneShareFailure(
         code: "old_host",
         message: "\(machine.name) runs an older \(Brand.name). Update it to share lanes from this phone.",
@@ -280,7 +274,7 @@ extension SyncService {
   /// Returns `nil` on a transient transport/command failure so callers can retry later,
   /// or `[]` when the host doesn't support collaborator listing or isn't a GitHub repo.
   func listLaneShareCollaboratorsOrNil(on machine: ProjectCopyMachine) async -> [LaneShareCollaborator]? {
-    if laneShareDescriptor("laneShare.collaborators", on: machine) != nil {
+    if commandDescriptor(for: "laneShare.collaborators", on: machine) != nil {
       do {
         let result = try await sendLaneShareCommand(
           "laneShare.collaborators",
@@ -304,8 +298,8 @@ extension SyncService {
         }
       }
     }
-    guard laneShareDescriptor("github.detectRepo", on: machine) != nil,
-          laneShareDescriptor("github.listRepoCollaborators", on: machine) != nil else {
+    guard commandDescriptor(for: "github.detectRepo", on: machine) != nil,
+          commandDescriptor(for: "github.listRepoCollaborators", on: machine) != nil else {
       return []
     }
     let repo: LaneShareDetectedGitHubRepo

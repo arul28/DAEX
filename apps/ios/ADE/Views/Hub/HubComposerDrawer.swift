@@ -1107,7 +1107,7 @@ struct HubInlineComposer: View {
   private func finishImport(_ target: HubImportTarget, sessionId: String, laneId: String, isCli: Bool, provider: String?) {
     // Imported on another computer: the toast opens it through that one.
     let remote = workParseRemoteLaneId(laneId)
-    let repo = remote.flatMap { syncService.remoteLaneRepo(machineKey: $0.machineKey) }
+    let repo = syncService.remoteLaneRepo(laneId: laneId)
     let id = remote?.laneId ?? laneId
     let laneName = (repo?.lanes.first { $0.id == id }?.displayName) ?? target.lanes.first { $0.id == id }?.displayName
     importTarget = nil

@@ -100,7 +100,7 @@ function useThisComputer(active: boolean): ThisComputer | null {
       void readThisMachineKey().then((key) => {
         if (!cancelled && key) setMachineKey(key);
       });
-      readThisComputerCatalog();
+      void readThisComputerCatalog();
       if (typeof listRecent !== "function") return;
       const readId = ++latestRead;
       void listRecent().then(
@@ -208,7 +208,7 @@ export function useRepositoryCopySources(active: boolean, given?: GivenCopySourc
   // Given recents that change (an open, a forget, a remove) change the
   // catalog too; the own path reads it with the recents.
   useEffect(() => {
-    if (desktop && hasGiven) readThisComputerCatalog();
+    if (desktop && hasGiven) void readThisComputerCatalog();
   }, [desktop, givenRecents, hasGiven]);
   const catalog = useThisComputerCatalog(desktop);
   const accountProjects = list.state === "ready" ? list.projects : null;

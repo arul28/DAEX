@@ -1099,12 +1099,7 @@ extension WorkRootListScreen {
     let remoteChat: WorkChatCrossProjectContext? = {
       guard let parsed = workParseRemoteLaneId(session.laneId) else { return nil }
       if let remote = syncService.remoteMachineChat(sessionId: session.id) {
-        return WorkChatCrossProjectContext(
-          projectId: remote.projectId,
-          projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
-          displayName: "",
-          machineKey: remote.machineKey
-        )
+        return WorkChatCrossProjectContext(remote: remote)
       }
       if let location = syncService.fleetChatLocation(
         sessionId: session.id,
@@ -1117,7 +1112,7 @@ extension WorkRootListScreen {
           machineKey: location.machineKey
         )
       }
-      return nil
+      return syncService.focusedMachineOtherCheckoutChat(sessionId: session.id).map(WorkChatCrossProjectContext.init(remote:))
     }()
     Task { @MainActor in
       await push(WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat))
@@ -1195,12 +1190,7 @@ extension WorkRootListScreen {
     let remoteChat: WorkChatCrossProjectContext? = {
       guard let laneId = request.laneId, let parsed = workParseRemoteLaneId(laneId) else { return nil }
       if let remote = syncService.remoteMachineChat(sessionId: request.sessionId) {
-        return WorkChatCrossProjectContext(
-          projectId: remote.projectId,
-          projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
-          displayName: "",
-          machineKey: remote.machineKey
-        )
+        return WorkChatCrossProjectContext(remote: remote)
       }
       if let location = syncService.fleetChatLocation(
         sessionId: request.sessionId,
@@ -1213,7 +1203,8 @@ extension WorkRootListScreen {
           machineKey: location.machineKey
         )
       }
-      return nil
+      return syncService.focusedMachineOtherCheckoutChat(sessionId: request.sessionId)
+        .map(WorkChatCrossProjectContext.init(remote:))
     }()
     // A link to the chat already on screen is where the person is: opened
     // again, it would load again. One whose row this phone does not have is
@@ -1280,7 +1271,7 @@ extension WorkRootListScreen {
   func startedRemoteTerminalContext(for session: TerminalSessionSummary) -> WorkRemoteTerminalContext? {
     if let listed = remoteTerminalContext(for: session) { return listed }
     guard let machineKey = workParseRemoteLaneId(session.laneId)?.machineKey,
-          let repo = syncService.remoteLaneRepo(machineKey: machineKey),
+          let repo = syncService.remoteLaneRepo(laneId: session.laneId),
           let connection = syncService.machineFleet?.connection(for: machineKey),
           connection.canStreamTerminals
     else { return nil }
@@ -1361,17 +1352,25 @@ extension WorkRootListScreen {
   /// namespaced lane id names.
   @MainActor
   func openRemoteMachineTerminal(sessionId: String, laneId: String) {
+    let machineKey = workParseRemoteLaneId(laneId)?.machineKey
+    let entry = syncService.remoteMachineChat(sessionId: sessionId).flatMap { $0.machineKey == machineKey ? $0 : nil }
+    openCheckout(ofLane: laneId, projectId: entry?.projectId) { plainLaneId in
+      syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(sessionId: sessionId, laneId: plainLaneId)
+    }
+  }
+
+  /// Opens the checkout a namespaced lane is in on its own machine, waits until
+  /// it is the open project with fresh work rows, and hands over the lane's own
+  /// id there. `projectId` when the caller knows the checkout.
+  @MainActor
+  private func openCheckout(ofLane laneId: String, projectId: String?, then: @escaping @MainActor (String) -> Void) {
     guard !navigationMutationPending else { return }
     guard let lane = workParseRemoteLaneId(laneId) else { return }
     let machineKey = lane.machineKey
-    let entry = syncService.remoteMachineChat(sessionId: sessionId).flatMap { $0.machineKey == machineKey ? $0 : nil }
-    let projectId = entry?.projectId
-      ?? inputs.remoteMachineRepos.first(where: { $0.machineKey == machineKey })?.projectId
-    let project = projectId.flatMap { id in
-      syncService.machineFleet?.machine(for: machineKey)?.projects
-        .first(where: { $0.projectId == id })?
-        .asRemoteMachineProjectSummary
-    }
+    // One of the focused computer's other checkouts opens there: its rows are
+    // not on a light link that could stream them.
+    let projectId = projectId ?? syncService.remoteLaneRepo(laneId: laneId)?.projectId
+    let project = projectId.flatMap { syncService.checkoutProject(machineKey: machineKey, projectId: $0) }
     guard let project else {
       ADEHaptics.error()
       actionErrorMessage = "That machine is not paired with this phone any more."
@@ -1397,7 +1396,9 @@ extension WorkRootListScreen {
            ) {
           message = reason
         } else {
-          let machineName = syncService.machineFleet?.machine(for: machineKey)?.name ?? "that machine"
+          let machineName = machineKey == syncService.focusedMachineKey
+            ? syncService.focusedMachineDisplayName
+            : syncService.machineFleet?.machine(for: machineKey)?.name ?? "that machine"
           message = syncService.lastConnectAttemptFailure?.message
             ?? syncService.lastError
             ?? "Can’t reach \(machineName) right now."
@@ -1411,19 +1412,22 @@ extension WorkRootListScreen {
         }
         return
       }
-      // The wait leaves the Hub open. Close it so the Work root opens the
-      // session.
+      // The wait leaves the Hub open. Close it so the Work root opens what was
+      // asked for.
       syncService.closeProjectHub()
-      syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
-        sessionId: sessionId,
-        laneId: lane.laneId
-      )
+      then(lane.laneId)
     }
   }
 
   @MainActor
   func handleRequestedWorkLaneNavigation(proxy: ScrollViewProxy) async {
     guard let request = syncService.requestedWorkLaneNavigation else { return }
+    if request.startsChat {
+      syncService.requestedWorkLaneNavigation = nil
+      navigationMutationPending = false
+      pushNewChatRoute(preferredLaneId: request.laneId)
+      return
+    }
     let sectionId = "lane:\(request.laneId)"
 
     navigationMutationPending = false
@@ -1592,6 +1596,15 @@ extension WorkRootListScreen {
   // the Lanes tab already sends; nothing new reaches the host from this menu.
 
   func startChatInLane(_ lane: LaneSummary) {
+    // The new-chat page starts in the open project on this computer, so a lane
+    // of its other checkout opens that one first, as "Run on" does there.
+    if let remote = workParseRemoteLaneId(lane.id), remote.machineKey == syncService.focusedMachineKey,
+       let checkout = syncService.remoteLaneRepo(laneId: lane.id) {
+      openCheckout(ofLane: lane.id, projectId: checkout.projectId) { plainLaneId in
+        syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: plainLaneId, startsChat: true)
+      }
+      return
+    }
     pushNewChatRoute(preferredLaneId: lane.id)
   }
 
@@ -1711,8 +1724,7 @@ extension WorkRootListScreen {
       try? await Task.sleep(for: .milliseconds(450))
       do {
         let snapshots: [LaneListSnapshot]
-        if let remoteRef = workParseRemoteLaneId(lane.id),
-           let repo = inputs.remoteMachineRepos.first(where: { $0.machineKey == remoteRef.machineKey }) {
+        if let repo = syncService.remoteLaneRepo(laneId: lane.id) {
           snapshots = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
         } else {
           snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
