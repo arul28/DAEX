@@ -1164,10 +1164,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "computer_use_artifacts.ingestSceneSnapshot",
   "computer_use_artifacts.pruneBrokenArtifacts",
   "computer_use_artifacts.updateArtifactReview",
-  // Cloud iPhone stops / keepAlive must never wake a sleeping computer
+  // Cloud iPhone stop / keepAlive must never wake a sleeping computer
   "cloud_phone.stop",
-  "cloud_phone.tunnelStop",
-  "cloud_phone.expoStop",
   "cloud_phone.keepAlive",
   // Simulator / Desktop / Emulator / App Control / Browser passive UI, stops, releases
   "ios_simulator.deviceStop",
@@ -1183,7 +1181,6 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ios_simulator.expoPreviewStop",
   "ios_simulator.expoTunnelStop",
   "mac_desktop.stop",
-  "mac_desktop.stopRecording",
   "mac_desktop.unwatch",
   "mac_desktop.releaseWindow",
   "mac_desktop.returnControl",

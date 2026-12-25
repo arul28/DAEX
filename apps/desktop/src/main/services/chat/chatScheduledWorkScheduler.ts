@@ -1324,6 +1324,14 @@ export function createChatScheduledWorkScheduler(
     schedule.terminalAt = persisted.terminalAt;
     // The owner ran the check too; keep its verdict so this brain doesn't report the same news again.
     setCheckState(schedule, snapshotCheckState(persisted));
+    // Its refused runs count here too, and so does its pause: this brain's next save would undo it otherwise.
+    if (persisted.refusedRuns) schedule.refusedRuns = persisted.refusedRuns;
+    else delete schedule.refusedRuns;
+    if (persisted.pausedFlag && persisted.autoPauseReason) {
+      schedule.pausedFlag = true;
+      schedule.autoPauseReason = persisted.autoPauseReason;
+      schedule.outcomeSummary = persisted.outcomeSummary;
+    }
     if (isTerminal(schedule)) pruneTerminalHistory();
     else if (schedule.status === "scheduled") arm(schedule);
     await emitTransition(schedule, schedule.status);

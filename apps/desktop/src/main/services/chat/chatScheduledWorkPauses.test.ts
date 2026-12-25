@@ -180,12 +180,13 @@ describe("unattended scheduled-work runaway cap", () => {
     const fire = vi.fn(async () => refuses
       ? { complete: true as const, refused: true as const, outcomeSummary: "Not delivered: no scheduled runs" }
       : undefined);
-    const start = async () => {
+    const start = async (claimFire = () => true) => {
       const scheduler = createChatScheduledWorkScheduler({
         loadState: () => cloneState(state),
         saveState: (next) => { state = structuredClone(next); },
         isGlobalPaused: () => false,
         sessionState: () => "active",
+        claimFire,
         fire,
       });
       await scheduler.start();
@@ -208,6 +209,8 @@ describe("unattended scheduled-work runaway cap", () => {
     first.dispose();
 
     const second = await start();
+    // Another brain on the project: it only sees what the first one's runs came to.
+    const other = await start(() => false);
     fire.mockClear();
     await minutes(24 * 60);
     expect(fire).toHaveBeenCalledTimes(MAX_REFUSED_CRON_RUNS - 2);
@@ -218,6 +221,8 @@ describe("unattended scheduled-work runaway cap", () => {
     });
     // Nothing is due any more: this is what lets a cloud computer sleep.
     expect(second.nextWakeAt("session-1")).toBeNull();
+    expect(other.list()[0]).toMatchObject({ status: "paused", pausedFlag: true, autoPauseReason: "unattended_cap" });
+    other.dispose();
 
     refuses = false;
     await second.noteHumanActivity("session-1");
