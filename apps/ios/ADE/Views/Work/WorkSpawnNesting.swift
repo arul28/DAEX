@@ -355,19 +355,16 @@ private func workImmediateSubagentParentId(
   // Unwrap `remote:<deviceId>:<chatId>` so a Lead on one machine can tuck its
   // managed lanes even when they carry a cross-machine parent reference.
   // Mirrors `immediateSubagentParentId` in `apps/desktop/src/shared/sessionSpawnNesting.ts`.
-  let parentId: String
-  if byId[rawParentId] != nil {
-    parentId = rawParentId
-  } else if let unwrapped = workParentChatRowId(rawParentId) {
-    parentId = unwrapped
-  } else {
-    return nil
-  }
-  guard parentId != session.id,
+  let isForeign = workParseForeignCallerSessionId(rawParentId) != nil
+  guard let parentId = workParentChatRowId(rawParentId),
+        parentId != session.id,
         let parent = byId[parentId],
         // Ordinary Work chats file only same-lane subagents; a Lead also tucks
-        // its managed cross-lane children into Chat Info -> Managing.
-        (parent.laneId == session.laneId || parent.isLead),
+        // its managed cross-lane children into Chat Info -> Managing. A plain
+        // parent id is a chat of the row's own copy of the project, never the
+        // Lead with the same id in another one.
+        parent.laneId == session.laneId || (parent.isLead && (isForeign
+          || workSessionCopy(parent, focusedMachineKey: nil).mayBe(workSessionCopy(session, focusedMachineKey: nil)))),
         // Only a chat lists its subagents (Chat Info). A child of a tracked CLI or
         // a shell stays a top-level row, or nothing would show it.
         isWorkChatToolType(parent.toolType)
@@ -611,18 +608,34 @@ func workNestedSubagentMarks(
 
 /// The threads a Lead manages: every row that reports straight to it, on any
 /// machine. Its delete is about these; a thread's own subagents follow the thread.
+///
+/// A plain parent id is a chat of the thread's own copy of the project, so it
+/// names this Lead only from the Lead's copy: another copy can have a Lead with
+/// the same id. From another machine the parent id names the Lead's machine
+/// (`remote:<device>:<chat>`), and `remoteParentIsLead` says whether that is
+/// this Lead.
 func workLeadThreads(
   leadId: String,
+  leadCopy: WorkSessionCopy,
   sessions: [TerminalSessionSummary],
-  chatSummaries: [String: AgentChatSessionSummary]
+  chatSummaries: [String: AgentChatSessionSummary],
+  copyOf: (TerminalSessionSummary) -> WorkSessionCopy,
+  remoteParentIsLead: (_ deviceId: String) -> Bool
 ) -> [TerminalSessionSummary] {
   var seen: Set<String> = [leadId]
   return sessions.filter { session in
     let summary = chatSummaries[session.id]
-    return session.archivedAt == nil
-      && workSpawnKind(session, summary: summary) == .subagent
-      && workParentChatRowId(workOrchestrationParentId(session, summary: summary)) == leadId
-      && seen.insert(session.id).inserted
+    let rawParentId = workOrchestrationParentId(session, summary: summary)
+    guard session.archivedAt == nil,
+          workSpawnKind(session, summary: summary) == .subagent,
+          workParentChatRowId(rawParentId) == leadId
+    else { return false }
+    if let foreign = workParseForeignCallerSessionId(rawParentId) {
+      guard copyOf(session).machineKey != leadCopy.machineKey, remoteParentIsLead(foreign.peerDeviceId) else { return false }
+    } else {
+      guard copyOf(session) == leadCopy else { return false }
+    }
+    return seen.insert(session.id).inserted
   }
 }
 
@@ -694,8 +707,9 @@ struct WorkChatChildRoster: Equatable {
   /// Chats in another lane that report back to this chat, oldest first. Chat
   /// Info lists them under Managing. Mirrors desktop `buildChatChildRoster`.
   var managed: [TerminalSessionSummary] = []
-  /// The filed children plus every row on the chat's machine that names it as
-  /// its parent (any lane, any spawn kind), for the rows the transcript names.
+  /// The filed children plus every row of the chat's copy of the project that
+  /// names it as its parent (any lane, any spawn kind), for the rows the
+  /// transcript names.
   var childrenById: [String: TerminalSessionSummary]
   var summaries: [String: AgentChatSessionSummary]
   /// The children in `childrenById` that report back from another lane: their
@@ -742,34 +756,37 @@ func workChatChildRoster(
   now: Date
 ) -> WorkChatChildRoster {
   guard let parent = sessions.first(where: { $0.id == parentId }) else { return .empty }
-  // Nesting stays scoped to the chat's own machine: cross-machine children stay
-  // top-level rows in the Work list, while `childrenById` below still resolves
-  // them for Chat Info status, titles, and tap-to-open. The open project's rows
-  // have plain lane ids and its machine's other checkouts carry that machine's
-  // key: both are the focused machine.
-  func machineKey(of session: TerminalSessionSummary) -> String? {
-    workParseRemoteLaneId(session.laneId)?.machineKey ?? focusedMachineKey
+  // Nesting stays scoped to the chat's own copy of the project: cross-machine
+  // children stay top-level rows in the Work list, while `childrenById` below
+  // still resolves them for Chat Info status, titles, and tap-to-open. Another
+  // copy on the same machine can have a chat with this one's id, so its
+  // children are not this chat's.
+  let parentCopy = workSessionCopy(parent, focusedMachineKey: focusedMachineKey)
+  var copySessions: [TerminalSessionSummary] = []
+  var otherMachineSessions: [TerminalSessionSummary] = []
+  for session in sessions {
+    let copy = workSessionCopy(session, focusedMachineKey: focusedMachineKey)
+    if copy.machineKey != parentCopy.machineKey {
+      otherMachineSessions.append(session)
+    } else if copy.mayBe(parentCopy) {
+      copySessions.append(session)
+    }
   }
-  let parentMachineKey = machineKey(of: parent)
-  let machineSessions = sessions.filter { machineKey(of: $0) == parentMachineKey }
   let filed = workIndexNestedSubagents(
-    sessions: machineSessions,
+    sessions: copySessions,
     chatSummaries: chatSummaries,
     now: now,
-    visibleParentIds: Set(machineSessions.map(\.id))
+    visibleParentIds: Set(copySessions.map(\.id))
   ).childrenByRootParentId[parentId] ?? []
   var childrenById = Dictionary(filed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-  for session in machineSessions where session.id != parentId && childrenById[session.id] == nil {
+  for session in copySessions where session.id != parentId && childrenById[session.id] == nil {
     let launchedBy = session.launchedBySessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
     guard workOrchestrationParentId(session, summary: chatSummaries[session.id]) == parentId
       || launchedBy == parentId
     else { continue }
     childrenById[session.id] = session
   }
-  for session in sessions where session.id != parentId
-    && childrenById[session.id] == nil
-    && machineKey(of: session) != parentMachineKey
-  {
+  for session in otherMachineSessions where session.id != parentId && childrenById[session.id] == nil {
     let rawParent = workOrchestrationParentId(session, summary: chatSummaries[session.id])
     guard workParseForeignCallerSessionId(rawParent)?.chatSessionId == parentId else { continue }
     childrenById[session.id] = session

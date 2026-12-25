@@ -91,6 +91,8 @@ struct WorkListMemory {
 struct WorkSavedRemoteChat: Codable, Equatable {
   let sessionId: String
   let machineKey: String
+  /// The copy of the project it is in. Nil when an older version saved it.
+  var projectId: String?
 }
 
 /// The chat Work opens on with its first frame: the one the last session left
@@ -148,8 +150,9 @@ enum WorkLaunchChat {
     // Another computer's chat, only from what the phone already lists: a launch
     // changes no computer and wakes none.
     guard let saved: WorkSavedRemoteChat = AppRestorationStore.shared.route(.work, scope: sync.openProjectScope),
-          let found = sync.workShownRemoteChat(sessionId: saved.sessionId),
-          found.repo.machineKey == saved.machineKey
+          let found = sync.workShownRemoteChat(
+            sessionId: saved.sessionId, machineKey: saved.machineKey, projectId: saved.projectId
+          )
     else { return nil }
     let rootPath = found.repo.rootPath.flatMap { $0.isEmpty ? nil : $0 }
     return Restored(
@@ -255,9 +258,17 @@ extension SyncService {
   }
 
   /// `listedRemoteChat` for the rows Work shows, which stay longer after their
-  /// computer's link drops.
-  func workShownRemoteChat(sessionId: String) -> (repo: WorkRemoteMachineRepo, chat: RemoteRosterChat)? {
-    for repo in shownRemoteReposForActiveProject() {
+  /// computer's link drops. Two copies can have a chat with this id, so a caller
+  /// that knows the copy names it. A DAEX Cloud computer has one copy, whose
+  /// saved rows can name another project id than its live ones.
+  func workShownRemoteChat(
+    sessionId: String,
+    machineKey: String? = nil,
+    projectId: String? = nil
+  ) -> (repo: WorkRemoteMachineRepo, chat: RemoteRosterChat)? {
+    let projectId = isCloudFleetKey(machineKey) ? nil : projectId
+    for repo in shownRemoteReposForActiveProject()
+    where (machineKey ?? repo.machineKey) == repo.machineKey && (projectId ?? repo.projectId) == repo.projectId {
       if let chat = repo.chats.first(where: { $0.id == sessionId }) { return (repo, chat) }
     }
     return nil

@@ -140,7 +140,37 @@ func workRemoteChatRow(
   var session = chat.asTerminalSessionSummary(laneName: laneName)
   let tagged = workRemoteLaneId(machineKey: repo.machineKey, laneId: chat.laneId)
   session.laneId = copyLaneIds?.laneId(tagged, in: repo) ?? tagged
+  session.checkoutProjectId = repo.projectId
   return session
+}
+
+/// The copy of a project a Work row is in. A chat id says it alone only while
+/// no folder was copied with its `.ade`.
+struct WorkSessionCopy: Equatable {
+  /// Nil while no computer is focused.
+  var machineKey: String?
+  /// The open project, whose rows have plain lane ids.
+  var isOpenProject: Bool
+  /// Another copy's project; nil when the row does not say which.
+  var projectId: String?
+
+  /// Whether rows of the two can be in one list of a chat's subagents: a copy
+  /// that is not known counts as the same one.
+  func mayBe(_ other: WorkSessionCopy) -> Bool {
+    machineKey == other.machineKey && isOpenProject == other.isOpenProject
+      && (projectId == nil || other.projectId == nil || projectId == other.projectId)
+  }
+}
+
+func workSessionCopy(_ session: TerminalSessionSummary, focusedMachineKey: String?) -> WorkSessionCopy {
+  guard let lane = workParseRemoteLaneId(session.laneId) else {
+    return WorkSessionCopy(machineKey: focusedMachineKey, isOpenProject: true)
+  }
+  return WorkSessionCopy(
+    machineKey: lane.machineKey,
+    isOpenProject: false,
+    projectId: lane.checkoutProjectId ?? session.checkoutProjectId
+  )
 }
 
 /// The other machines' checkouts of the repository `identity`: every one of
@@ -279,18 +309,13 @@ func workMatchedCheckouts(
   return [first] + matches.filter { $0.projectId != first.projectId && known.contains($0.projectId) }
 }
 
-/// The checkout of one machine that holds a lane (its plain id), when that is
-/// known: its roster names the lane or a chat in it, else a reply about the
-/// lane came from it (`SyncLaneCheckouts`: an archived lane, or one made a
-/// moment ago). Nil when nothing says which, never a guess.
-func workCheckout(
-  holdingLane laneId: String,
-  in checkouts: [WorkRemoteMachineRepo],
-  answeredBy projectId: String? = nil
-) -> WorkRemoteMachineRepo? {
-  checkouts.first { $0.lanes.contains { $0.id == laneId } }
-    ?? checkouts.first { $0.chats.contains { $0.laneId == laneId } }
-    ?? projectId.flatMap { id in checkouts.first { $0.projectId == id } }
+/// The plain ids of every lane a checkout is known to have: its roster names
+/// the lane or a chat in it, or a reply about the lane came from it
+/// (`SyncLaneCheckouts`: an archived lane, or one made a moment ago).
+func workKnownLaneIds(_ repo: WorkRemoteMachineRepo) -> Set<String> {
+  Set(repo.lanes.map(\.id))
+    .union(repo.chats.map(\.laneId))
+    .union(SyncLaneCheckouts.shared.laneIds(machineKey: repo.machineKey, projectId: repo.projectId))
 }
 
 /// Everything one machine's `workRemoteMachineRepos` read uses. Keyed on the
@@ -390,45 +415,25 @@ struct WorkRemoteMachineMerge {
 /// it is not live (its reconnect window), the copy stays as the fallback.
 /// `focused` is nil while the focused roster has not loaded: then no copy is
 /// dropped, and only an id that a live remote roster lists is replaced.
-/// Lane ids shared by more than one checkout on the same machine across
-/// `remote` (and `focused` when `focusedMachineKey` matches), using the same
-/// `SyncCopyLaneIds` (`\u{1}<projectId>`) disambiguation as Lanes/Files/PRs.
-private func workMergeCopyLaneIds(
-  remote: [WorkRemoteMachineRepo],
-  focused: RemoteRosterProject?,
-  focusedMachineKey: String?
-) -> SyncCopyLaneIds {
-  var shared: [String: Set<String>] = [:]
-  for (machineKey, copies) in Dictionary(grouping: remote, by: \.machineKey) {
-    let open = machineKey == focusedMachineKey ? focused : nil
-    guard copies.count > 1 || open != nil else { continue }
-    var seen = Set(open?.lanes.map(\.id) ?? [])
-    seen.formUnion(open?.chats.map(\.laneId) ?? [])
-    for copy in copies {
-      var laneIds = Set(copy.lanes.map(\.id))
-      laneIds.formUnion(copy.chats.map(\.laneId))
-      shared[machineKey, default: []].formUnion(seen.intersection(laneIds))
-      seen.formUnion(laneIds)
-    }
-  }
-  return SyncCopyLaneIds(shared: shared)
-}
-
+/// `openLaneIds` are the lanes of the open project its roster does not list,
+/// such as the archived ones: a lane of another checkout on the focused machine
+/// with one of those ids has to name its checkout, as in Lanes, Files and PRs.
 func workMergeRemoteMachineRows(
   sessions: [TerminalSessionSummary],
   lanes: [LaneSummary],
   remote: [WorkRemoteMachineRepo],
   focused: RemoteRosterProject? = nil,
-  focusedMachineKey: String? = nil
+  focusedMachineKey: String? = nil,
+  openLaneIds: Set<String> = []
 ) -> WorkRemoteMachineMerge {
   guard !remote.isEmpty else {
     return WorkRemoteMachineMerge(sessions: sessions, lanes: lanes, remoteChats: [:])
   }
-  let copyLaneIds = workMergeCopyLaneIds(
-    remote: remote,
-    focused: focused,
-    focusedMachineKey: focusedMachineKey
-  )
+  let copyLaneIds = SyncCopyLaneIds(ofCopies: Dictionary(grouping: remote, by: \.machineKey).mapValues { copies in
+    guard copies[0].machineKey == focusedMachineKey else { return copies.map(workKnownLaneIds) }
+    let open = openLaneIds.union(focused?.lanes.map(\.id) ?? []).union(focused?.chats.map(\.laneId) ?? [])
+    return copies.map(workKnownLaneIds) + [open]
+  })
   let focusedSessionIds = Set(focused?.chats.map(\.id) ?? [])
   let focusedLaneIds = Set(focused?.lanes.map(\.id) ?? [])
   func ownedByFocused(_ session: TerminalSessionSummary) -> Bool {

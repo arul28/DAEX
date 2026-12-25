@@ -652,13 +652,13 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       id: "t-asleep",
       laneId: workRemoteLaneId(machineKey: "machine:cloud-asleep-dev", laneId: "lane-b"),
       spawnKind: .subagent,
-      parentId: leadOnGoneCloud.id
+      parentId: "remote:gone-dev:\(leadOnGoneCloud.id)"
     )
     let threadOnLiveMac = makeSession(
       id: "t-live",
       laneId: "lane-c",
       spawnKind: .subagent,
-      parentId: leadOnGoneCloud.id
+      parentId: "remote:gone-dev:\(leadOnGoneCloud.id)"
     )
     let savedCliCopyOnGoneCloud = makeSession(
       id: cloudSessionCopyRowId(machineKey: "mk-gone", sessionId: "cli-1"),
@@ -697,7 +697,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       id: "t-remote-mac",
       laneId: workRemoteLaneId(machineKey: "machine:remote-mac", laneId: "lane-mac"),
       spawnKind: .subagent,
-      parentId: focusedGoneLead.id
+      parentId: "remote:cloud-focused-gone:\(focusedGoneLead.id)"
     )
     XCTAssertEqual(service.cloudSessionRest(for: focusedGoneLead), .deleted)
     XCTAssertNil(service.cloudSessionRest(for: threadOnRemoteMac))

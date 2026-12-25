@@ -1919,7 +1919,9 @@ struct WorkRootListScreen: View, Equatable {
     let machineKey = route.remoteChat?.machineKey
     syncService.persistOpenWorkSessionRoute(sessionId: route.sessionId, machineKey: machineKey)
     store.setRoute(
-      machineKey.map { WorkSavedRemoteChat(sessionId: route.sessionId, machineKey: $0) },
+      machineKey.map {
+        WorkSavedRemoteChat(sessionId: route.sessionId, machineKey: $0, projectId: route.remoteChat?.projectId)
+      },
       for: .work,
       scope: new.scope
     )
@@ -2970,14 +2972,13 @@ struct WorkRootListScreen: View, Equatable {
 
   /// Another computer's chat, read from that computer's roster. The list's
   /// own rows exist only while the list is built, and a launch's page opens
-  /// its chat from under it. Only the computer the route names counts, so
+  /// its chat from under it. Only the copy the route names counts, so
   /// the chat's reads and sends stay with its own computer.
   private func liveRemoteRosterChat(_ route: WorkSessionRoute) -> (repo: WorkRemoteMachineRepo, chat: RemoteRosterChat)? {
-    guard let machineKey = route.remoteChat?.machineKey,
-          let found = syncService.workShownRemoteChat(sessionId: route.sessionId),
-          found.repo.machineKey == machineKey
-    else { return nil }
-    return found
+    guard let remote = route.remoteChat, let machineKey = remote.machineKey else { return nil }
+    return syncService.workShownRemoteChat(
+      sessionId: route.sessionId, machineKey: machineKey, projectId: remote.projectId
+    )
   }
 
   @ViewBuilder
@@ -2985,9 +2986,14 @@ struct WorkRootListScreen: View, Equatable {
 
     // Never another machine's terminal row: it is a roster stub with no PTY,
     // and its terminal cannot stream from the focused machine.
+    let rosterRow = liveRemoteRosterChat(route)
+    // Nor another copy's chat with the same id.
     let listedSession = optimisticSessions[route.sessionId]
-      ?? mergedSessions.first(where: { $0.id == route.sessionId && !workIsRemoteMachineTerminalRow($0) })
-    let liveRemote = listedSession == nil ? liveRemoteRosterChat(route) : nil
+      ?? mergedSessions.first(where: { row in
+        row.id == route.sessionId && !workIsRemoteMachineTerminalRow(row)
+          && (rosterRow == nil || row.checkoutProjectId == rosterRow?.repo.projectId)
+      })
+    let liveRemote = listedSession == nil ? rosterRow : nil
     let initialSession = listedSession
       ?? liveRemote.map { workRemoteChatRow($0.chat, in: $0.repo) }
       ?? syncService.chatLaunchEntry(sessionId: route.sessionId).map(workChatLaunchOptimisticSession)
@@ -3049,6 +3055,9 @@ struct WorkRootListScreen: View, Equatable {
     inColumn: Bool
   ) -> some View {
     let sessionId = handOver?.sessionId ?? route.sessionId
+    // A launch's page opens before its chat's copy is known.
+    let launched = handOver != nil || syncService.chatLaunchEntry(sessionId: sessionId) != nil
+    let remoteChat = route.remoteChat ?? (launched ? startedRemoteChat(sessionId) : nil)
     return WorkSessionDestinationView(
       sessionId: sessionId,
       initialOpeningPrompt: handOver != nil ? handOver?.openingPrompt : route.openingPrompt,
@@ -3058,17 +3067,19 @@ struct WorkRootListScreen: View, Equatable {
       initialOpeningAttachments: handOver?.attachments ?? route.openingAttachments,
       initialSession: handOver?.chat.map { makeOptimisticSession(for: $0) } ?? initialSession,
       initialChatSummary: handOver?.chat
+        // The list's summaries go by the chat's id alone, which another copy's
+        // chat can have.
+        ?? liveRemote?.chat.rosterChatSummary
         ?? effectiveChatSummaries[sessionId]
         ?? chatSummaries[sessionId]
-        ?? workRemoteMachineRosterChat(sessionId: sessionId, in: inputs.remoteMachineRepos)?.rosterChatSummary
-        ?? liveRemote?.chat.rosterChatSummary,
-      isLive: workDestinationIsLive(sessionId: sessionId, remoteChat: route.remoteChat),
+        ?? workRemoteMachineRosterChat(sessionId: sessionId, in: inputs.remoteMachineRepos)?.rosterChatSummary,
+      isLive: workDestinationIsLive(sessionId: sessionId, remoteChat: remoteChat),
       navigationChrome: inColumn ? .column : .pushedDetail,
       // `sessionPresentationTaskKey` goes nil once a screen is pushed off the
       // root, so `workOrderedLanes` stops refreshing there — fall back to the
       // live `lanes` when the presentation-derived order isn't available.
       lanes: workOrderedLanes.isEmpty ? lanes : workOrderedLanes,
-      crossProjectContext: route.remoteChat,
+      crossProjectContext: remoteChat,
       duoPane: inColumn ? duoPane : nil,
       duoPaneOpen: inColumn && duoPane.isOpen,
       duoShowsSidebar: inColumn && duoShowsSessionList,
@@ -3077,6 +3088,12 @@ struct WorkRootListScreen: View, Equatable {
     )
     .equatable()
     .machineVersionGate(laneId: initialSession?.laneId, onLeave: inColumn ? { duoClearSelection() } : nil)
+  }
+
+  /// Where a chat just started from this phone lives, when that is not the open
+  /// project: another machine, or another copy on the focused one.
+  private func startedRemoteChat(_ sessionId: String) -> WorkChatCrossProjectContext? {
+    syncService.remoteMachineChat(sessionId: sessionId).map(WorkChatCrossProjectContext.init(remote:))
   }
 
   @ViewBuilder
@@ -3103,6 +3120,7 @@ struct WorkRootListScreen: View, Equatable {
         // form.
         await showNewChatRoute(WorkSessionRoute(
           sessionId: sessionId,
+          remoteChat: startedRemoteChat(sessionId),
           openingPrompt: trimmed.isEmpty ? nil : trimmed,
           openingPromptDispatchHandled: openerDispatchHandled,
           openingDeliveryState: openerDeliveryState,
@@ -3142,7 +3160,7 @@ struct WorkRootListScreen: View, Equatable {
           Task { @MainActor in await reload(refreshRemote: true) }
           return
         }
-        await showNewChatRoute(WorkSessionRoute(sessionId: chatSessionId))
+        await showNewChatRoute(WorkSessionRoute(sessionId: chatSessionId, remoteChat: startedRemoteChat(chatSessionId)))
         Task { @MainActor in
           await reload(refreshRemote: true)
         }
@@ -3153,7 +3171,7 @@ struct WorkRootListScreen: View, Equatable {
         // gate on the route shows the lane setup until the agent starts.
         let sessionId = snapshot.chatSessionId
         guard newChatPageShows() else { return }
-        await showNewChatRoute(WorkSessionRoute(sessionId: sessionId))
+        await showNewChatRoute(WorkSessionRoute(sessionId: sessionId, remoteChat: startedRemoteChat(sessionId)))
       },
       onCloudLaunchStarted: { launchId in
         // As a launch on a computer of your own: the chat's page opens now,

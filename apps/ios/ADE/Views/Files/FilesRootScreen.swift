@@ -587,6 +587,7 @@ struct FilesRootContent: View, Equatable {
       proofErrorMessage = nil
       lastHandledProofArtifactsReloadKey = nil
     }
+    .onActiveTabChange(synced: { syncService.knownCheckoutsScope }) { _ in browser.takeOwnIds() }
     .modifier(FilesPlaceSaver(browser: browser))
     // A projection bump (often this tab's own cache writes) re-reads the
     // phone's cache only; it never asks the machine again, so it cannot loop.

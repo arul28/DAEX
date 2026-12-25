@@ -329,17 +329,30 @@ final class FilesBrowserModel: ObservableObject {
   /// computer, its workspaces go by their own ids; those of its other checkouts
   /// keep naming it.
   private func ownIds(_ route: FilesTabRoute, among local: [FilesWorkspace]) -> FilesTabRoute {
-    guard sync.activeProjectId != nil, let computer = sync.focusedMachineKey else { return route }
-    func own(_ workspaceId: String) -> String {
-      guard let remote = workParseRemoteLaneId(workspaceId), remote.machineKey == computer,
-            !sync.isLaneOfOtherCheckout(workspaceId) else { return workspaceId }
-      return local.first { $0.laneId == remote.laneId }?.id ?? remote.laneId
-    }
+    func own(_ workspaceId: String) -> String { ownId(workspaceId, among: local) ?? workspaceId }
     var next = route
     next.workspaceId = route.workspaceId.map(own)
     if let side = route.side { next.side?.workspaceId = own(side.workspaceId) }
-    next.remoteLanes = route.remoteLanes?.filter { sync.isLaneOfOtherCheckout($0.lane.id) }
+    next.remoteLanes = route.remoteLanes?.filter { sync.ownLaneId($0.lane.id) == nil }
     return next
+  }
+
+  /// The open project's own workspace id of one that names its computer.
+  private func ownId(_ workspaceId: String, among local: [FilesWorkspace]) -> String? {
+    guard let laneId = sync.ownLaneId(workspaceId) else { return nil }
+    return local.first { $0.laneId == laneId }?.id ?? laneId
+  }
+
+  /// The computer has told which copies it has (`SyncService.ownLaneId`): what
+  /// is open here goes by its own id from now on.
+  func takeOwnIds() {
+    var next = shown
+    var moved: [String: String] = [:]
+    for id in workspacesInUse { moved[id] = ownId(id, among: next.localWorkspaces) }
+    next.remoteLanes.removeAll { sync.ownLaneId($0.lane.id) != nil }
+    next.merge()
+    next.follow(moved)
+    show(next, moved: moved)
   }
 
   private func restore(_ route: FilesTabRoute, in workspaceId: String, to next: inout Shown) {

@@ -1094,7 +1094,7 @@ extension WorkRootListScreen {
     let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
     let lane = lanes.first(where: { $0.id == laneId })
     let pullRequest = pullRequests.first(where: { $0.laneId == laneId })
-    let target = syncService.laneDeeplinkTarget(laneId: laneId)
+    let target = syncService.laneDeeplinkTarget(laneId: syncService.laneId(laneId, ofChat: session.id))
     UIPasteboard.general.string = workSessionDeepLink(
       sessionId: session.id,
       laneId: target.laneId,
@@ -1838,12 +1838,16 @@ extension WorkRootListScreen {
       try? await Task.sleep(for: .milliseconds(450))
       do {
         let snapshots: [LaneListSnapshot]
-        if let repo = syncService.remoteLaneRepo(laneId: lane.id) {
-          snapshots = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+        // Throws when two copies have the lane: never the open project's then.
+        if let repo = try syncService.laneRepo(laneId: lane.id) {
+          let read = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+          snapshots = syncService.laneSnapshots(read, in: repo)
         } else {
           snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
         }
-        guard let snapshot = snapshots.first(where: { $0.lane.id == lane.id }) else {
+        // They are all one copy's rows, so the plain id finds the lane.
+        let plainId = { (id: String) in workParseRemoteLaneId(id)?.laneId ?? id }
+        guard let snapshot = snapshots.first(where: { plainId($0.lane.id) == plainId(lane.id) }) else {
           actionErrorMessage = "That lane is no longer on this machine."
           return
         }
@@ -2332,7 +2336,8 @@ func workPrepareAndBuildRootSessionPresentation(
     lanes: input.focusedListed ? activeRosterProjection.lanes : [],
     remote: input.remoteMachineRepos,
     focused: input.activeRoster,
-    focusedMachineKey: input.focusedMachineKey
+    focusedMachineKey: input.focusedMachineKey,
+    openLaneIds: Set((input.localLanes + input.localArchivedLanes).map(\.id))
   )
   var optimisticSessions = input.optimisticSessions
   let startedElsewhere = optimisticSessions.keys.filter { remoteMerge.remoteChats[$0] != nil }

@@ -1860,7 +1860,7 @@ extension WorkSessionDestinationContent {
       // active one. Its project CTO is not this project's CTO, so the link
       // opens the Hub's Scout list instead of naming the wrong CTO.
       let activeProjectId = syncService.activeProjectId
-      let inActiveProject = syncService.fleetChatLocation(sessionId: row.id)
+      let inActiveProject = syncService.relatedChatLocation(row.id, of: row.id)
         .map { syncService.isActiveProject(id: $0.projectId, rootPath: $0.rootPath) } ?? true
       let sameProject = activeProjectId != nil && inActiveProject
       // A project page needs an open project: with none, the link goes to the
@@ -1877,14 +1877,24 @@ extension WorkSessionDestinationContent {
       !rawParentId.isEmpty,
       let parentId = workParentChatRowId(rawParentId)
     else { return }
-    let isForeignParent = workParseForeignCallerSessionId(rawParentId) != nil
+    let foreignParent = workParseForeignCallerSessionId(rawParentId)
     let laneId: String?
-    if let location = syncService.fleetChatLocation(sessionId: parentId) {
+    // A plain parent id is a chat of this chat's own copy of the project;
+    // `remote:<device>:<chat>` names the parent's machine.
+    let parentLocation = foreignParent.map {
+      syncService.fleetChatLocation(
+        sessionId: parentId,
+        preferredMachineKey: HiddenMachineStore.fleetKey(deviceId: $0.peerDeviceId)
+      )
+    } ?? syncService.relatedChatLocation(parentId, of: sessionId)
+    if let location = parentLocation {
       laneId = syncService.navigationLaneId(of: location)
     } else if let remote = syncService.remoteMachineChat(sessionId: parentId),
               let rosterChat = syncService.remoteMachineRosterChat(sessionId: parentId) {
-      laneId = workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId)
-    } else if isForeignParent {
+      laneId = syncService.laneId(
+        workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId), ofChat: parentId
+      )
+    } else if foreignParent != nil {
       // Parent lives on another machine not currently in the fleet roster: let
       // external owner resolution locate its machine rather than opening on the
       // child's lane.

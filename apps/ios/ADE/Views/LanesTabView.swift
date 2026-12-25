@@ -430,6 +430,7 @@ struct LanesTabView: View, Equatable {
     }
     // The badge counts follow the focused roster (the Hub's rule) between reloads.
     .onActiveTabChange(synced: { syncService.rosterRevision }) { model.recountFromRoster(revision: $0) }
+    .onActiveTabChange(synced: { syncService.knownCheckoutsScope }) { _ in model.takeOwnIds() }
     .onChange(of: remoteLanes.hasRead) { _, _ in model.forgetRestoredLaneIfGone() }
     .activeTabTask(id: model.needsRowsForRestoredLane ? true : nil) { _ in await reload() }
     .onChange(of: remoteLanes.machines) { _, machines in
@@ -494,12 +495,24 @@ struct LanesTabView: View, Equatable {
               Button("Done") { detailSheetTarget = nil }
             }
           }
+        } else if let (machine, snapshot) = remoteLanes.lane(target.laneId) {
+          // A lane of another copy: its siblings and its reads are that copy's.
+          LaneDetailScreen(
+            laneId: target.laneId,
+            initialSnapshot: snapshot,
+            allLaneSnapshots: machine.snapshots,
+            initialPage: .git,
+            machineName: snapshot.placeName(machine.name) ?? machine.name,
+            moveAfterWake: moveAfterWake(target.laneId),
+            onRefreshRoot: { await remoteLanes.refresh(sync: syncService, fleet: machineFleet, asksAgain: true) }
+          )
         } else {
           LaneDetailScreen(
             laneId: target.laneId,
             initialSnapshot: target.snapshot,
             allLaneSnapshots: laneSnapshots,
             initialPage: .git,
+            machineName: focusedMachineName,
             moveAfterWake: moveAfterWake(target.laneId),
             onRefreshRoot: { await reload(refreshRemote: true, includeDecorations: false) }
           )

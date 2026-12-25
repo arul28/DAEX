@@ -1177,7 +1177,8 @@ enum SyncRequestTimeout {
 }
 
 private struct LaneDeletionFailure: Equatable {
-  let projectId: String
+  /// The project on screen when the delete started: where the error shows.
+  let projectId: String?
   let projectRootPath: String?
   let message: String
 }
@@ -6953,7 +6954,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Work tab's same-repo rows). Every read, write and stream for these goes
   /// through that machine's `MachineConnection`, never the focused socket.
   private var remoteMachineChatsBySession: [String: SyncRemoteMachineChat] = [:]
-  /// Lane details of other machines' lanes, by namespaced lane id. Memory
+  /// Lane details of other checkouts' lanes, by `remoteLaneDetailKey`. Memory
   /// only: `ade.db` holds the focused machine's project.
   private var remoteLaneDetails: [String: LaneDetailPayload] = [:]
   /// Remote chats registered by an open chat screen, and by the Work list's
@@ -14742,6 +14743,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     rosterPersistTask = nil
     rosterPersistDirty = false
     forgetAccountAutoPairAttempts()
+    // Where its chats and work copies live, and who opened its lanes.
+    chatCommandScopeBySession = [:]
+    remoteMachineChatsBySession = [:]
+    viewOwnedRemoteChatIds = []
+    workListRemoteChats = [:]
+    focusedCheckoutIds = nil
+    focusedCheckoutRepos = [:]
+    remoteLaneDetails = [:]
+    SyncRemoteWorkCopyProjects.shared.clear()
+    LaneShareStatusStore.shared.clear()
     leadMutationGenerationBySessionId.removeAll()
     forgetThreadComments()
     // Starts this phone runs name the account's machines, lanes and chats.
@@ -16712,15 +16723,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
   }
 
-  func refreshLaneDetail(laneId: String) async throws -> LaneDetailPayload {
-    if isLaneOfOtherCheckout(laneId) {
+  func refreshLaneDetail(laneId rawLaneId: String) async throws -> LaneDetailPayload {
+    if let key = remoteLaneDetailKey(rawLaneId) {
       // Routed to the lane's checkout by its namespaced id; the reply comes
       // back with namespaced lane ids. No signature: nothing is cached on disk.
-      let raw = try await sendCommand(action: "lanes.getDetail", args: ["laneId": laneId])
+      let raw = try await sendCommand(action: "lanes.getDetail", args: ["laneId": rawLaneId])
       let detail = try decodeHydrationPayload(raw, as: LaneDetailPayload.self, domainLabel: "lane detail", decoder: decoder)
-      remoteLaneDetails[laneId] = detail
+      remoteLaneDetails[key] = detail
       return detail
     }
+    let laneId = workParseRemoteLaneId(rawLaneId)?.laneId ?? rawLaneId
     let scope = try captureHydrationProjectScope()
     try requireCurrentHydrationProjectScope(scope)
     let statusAttempt = beginDomainHydrationAttempt([.lanes])
@@ -16799,8 +16811,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   func fetchLaneDetail(laneId: String) async throws -> LaneDetailPayload? {
-    if workParseRemoteLaneId(laneId) != nil { return remoteLaneDetails[laneId] }
-    return await readDatabaseOffMain { $0.fetchLaneDetail(laneId: laneId) }
+    if let key = remoteLaneDetailKey(laneId) { return remoteLaneDetails[key] }
+    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    return await readDatabaseOffMain { $0.fetchLaneDetail(laneId: plainLaneId) }
   }
 
   func listWorkspaces() async throws -> [FilesWorkspace] {
@@ -16939,6 +16952,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     guard let row = database.fetchSession(id: sessionId) else { return nil }
     return overlayLocalSession(row)
   }
+
+  /// The open project's lanes in the phone's database, archived ones too.
+  func localLaneIds() -> [String] { database.fetchLaneIds() }
 
   /// Whether the focused computer's open project has the lane, archived or not.
   func hasLocalLane(id laneId: String) -> Bool {
@@ -18083,7 +18099,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// paths never hit SQLite just to re-check `toolType`.
   func supportsLeadActions(sessionId: String, knownToolType: String? = nil) -> Bool {
     let toolType = knownToolType
-      ?? localSession(id: sessionId)?.toolType
+      ?? ownLocalSession(id: sessionId)?.toolType
       ?? remoteMachineRosterChat(sessionId: sessionId)?.toolType
     guard workCanBeLead(toolType: toolType) else { return false }
     return supportsChatRemoteAction("work.setLead", sessionId: sessionId)
@@ -18099,10 +18115,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// chat. The phone's rows are the open project's, so a chat of another
   /// checkout is never answered from one with the same id.
   func currentLead(sessionId: String) -> SessionLeadConfig? {
-    if leadOwner(of: sessionId).keepsPhoneRow, let local = localSession(id: sessionId) {
-      return local.lead
-    }
+    if let local = ownLocalSession(id: sessionId) { return local.lead }
     return remoteMachineRosterChat(sessionId: sessionId)?.lead
+  }
+
+  /// This phone's row of the chat, unless the chat open under this id is of
+  /// another copy of the project.
+  func ownLocalSession(id: String) -> TerminalSessionSummary? {
+    leadOwner(of: id).keepsPhoneRow ? localSession(id: id) : nil
   }
 
   /// The one copy of a project whose rows a Lead change is about. A folder
@@ -21754,7 +21774,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let shownInProjectId = activeProjectId
     var keptProjectId = targetProjectId ?? activeProjectId
     var keptRootPath = targetProjectRootPath ?? (targetProjectId == nil ? activeProjectRootPath : nil)
-    if let repo = remoteLaneRepo(laneId: laneId) {
+    let repo = remoteLaneRepo(laneId: laneId)
+    if let repo {
       keptProjectId = repo.markedProjectId
       keptRootPath = repo.rootPath
     }
@@ -21765,6 +21786,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       "remoteName": remoteName,
       "force": force,
     ], targetProjectId: targetProjectId, targetProjectRootPath: targetProjectRootPath)
+    if let repo { SyncLaneCheckouts.shared.forget(laneId: laneId, projectId: repo.projectId) }
     // A queued delete or an older host answers without it.
     guard let payload = response as? [String: Any], let savedWork = payload["savedWork"], !(savedWork is NSNull) else { return }
     let snapshot: DeletedLaneSnapshot
@@ -21968,7 +21990,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     force: Bool = false
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
-    guard let scope = try? captureHydrationProjectScope() else { return false }
+    // A namespaced lane names its own machine and copy. The open project beside
+    // it would send the delete to another copy, and it needs no open project.
+    let scope = try? captureHydrationProjectScope()
+    let target = isWorkRemoteLaneId(laneId) ? nil : scope
+    guard isWorkRemoteLaneId(laneId) || scope != nil else { return false }
+    let shownIn = (projectId: activeProjectId, rootPath: activeProjectRootPath)
 
     laneDeletionFailure = nil
     pendingLaneDeletionIds.insert(laneId)
@@ -21986,18 +22013,19 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           deleteRemoteBranch: deleteRemoteBranch,
           remoteName: remoteName,
           force: force,
-          targetProjectId: scope.projectId,
-          targetProjectRootPath: scope.rootPath
+          targetProjectId: target?.projectId,
+          targetProjectRootPath: target?.rootPath
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(
-          projectId: scope.projectId,
-          projectRootPath: scope.rootPath,
+          projectId: shownIn.projectId,
+          projectRootPath: shownIn.rootPath,
           message: "Couldn’t delete lane: \(SyncUserFacingError.message(for: error))"
         )
       }
       // Restore the optimistic lane UI on failure, or converge promptly after
       // success when CRR delivery is delayed.
+      guard let scope else { return }
       try? await self.refreshLaneSnapshots(
         includeStatus: true,
         includeDecorations: true,
@@ -23055,10 +23083,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return nil
   }
 
+  /// The project a bundle's cached parts belong to: the chat's own, else the
+  /// open one. Two copies of a project have lanes with the same ids.
+  private func openBundleProjectScope(sessionId: String?) -> String {
+    let scope = sessionId.map { chatCommandScope(for: $0) }
+    return scope?.projectId ?? scope?.rootPath ?? activeProjectId ?? ""
+  }
+
   private func openBundleAiStatusCacheKey(machineKey: String, sessionId: String) -> String {
-    let scope = chatCommandScope(for: sessionId)
-    let projectScope = scope.projectId ?? scope.rootPath ?? ""
-    return "\(machineKey)|\(projectScope)"
+    "\(machineKey)|\(openBundleProjectScope(sessionId: sessionId))"
   }
 
   /// Fresh `ai.getStatus` payload bundled by a recent `chat.openBundle`, scoped
@@ -23076,12 +23109,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private static func openBundleSlashCacheKey(
     machineKey: String,
+    projectScope: String,
     provider: String?,
     laneId: String?
   ) -> String {
     let normalizedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let normalizedLaneId = laneId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return "\(machineKey)|\(normalizedProvider)|\(normalizedLaneId)"
+    return "\(machineKey)|\(projectScope)|\(normalizedProvider)|\(normalizedLaneId)"
   }
 
   /// Fresh slash commands bundled by a recent `chat.openBundle`, if any.
@@ -23090,14 +23124,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     provider: String,
     laneId: String?
   ) -> [HostSlashCommand]? {
-    let machineKey: String?
-    if let sessionId, !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      machineKey = openBundleMachineKey(for: sessionId)
-    } else {
-      machineKey = focusedMachineKey
-    }
-    guard let machineKey else { return nil }
-    let key = Self.openBundleSlashCacheKey(machineKey: machineKey, provider: provider, laneId: laneId)
+    let sessionId = nonEmptyTrimmed(sessionId)
+    guard let machineKey = sessionId.map({ openBundleMachineKey(for: $0) }) ?? focusedMachineKey else { return nil }
+    let key = Self.openBundleSlashCacheKey(
+      machineKey: machineKey,
+      projectScope: openBundleProjectScope(sessionId: sessionId),
+      provider: provider,
+      laneId: laneId
+    )
     guard let entry = bundledSlashCommandsByKey[key] else { return nil }
     guard Date().timeIntervalSince(entry.fetchedAt) < Self.openBundleAuxCacheTTL else {
       bundledSlashCommandsByKey.removeValue(forKey: key)
@@ -23132,6 +23166,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let normalizedLaneId = laneId?.trimmingCharacters(in: .whitespacesAndNewlines)
     let slashCacheKey = Self.openBundleSlashCacheKey(
       machineKey: targetMachineKey,
+      projectScope: openBundleProjectScope(sessionId: trimmed),
       provider: normalizedProvider,
       laneId: normalizedLaneId
     )
@@ -38804,8 +38839,10 @@ extension SyncService {
     rootPath: String?,
     fleetMachines: [MachineFleet.Machine]? = nil
   ) -> (chat: RemoteRosterChat, usesSavedProjects: Bool)? {
+    let askedRoot = normalizedProjectRoot(rootPath)
     func isAsked(_ project: RemoteRosterProject) -> Bool {
-      projectId.map { $0 == project.projectId } ?? (rootPath != nil && project.rootPath == rootPath)
+      projectId.map { $0 == project.projectId }
+        ?? (askedRoot != nil && normalizedProjectRoot(project.rootPath) == askedRoot)
     }
     if let machineKey, machineKey != focusedMachineKey {
       let resolvedMachine = fleetMachines?.first(where: { $0.machineKey == machineKey })
@@ -39092,12 +39129,14 @@ extension SyncService {
     // import, the PRs tab's PR list) names lanes in its reply.
     let marked = syncFleetParseMarkedProjectId(targetProjectId)
     let replyNamesLanes = laneTarget != nil || action.hasPrefix("lanes.") || action.hasPrefix("prs.")
-    // A lane asked for in one of two copies that both have it: the reply's lanes
-    // name that copy too, as the lists do.
-    let namedLaneIds = laneTarget.flatMap { target -> Set<String>? in
-      guard target.checkoutProjectId != nil else { return nil }
-      let shared = copyLaneIds(of: checkoutsOfActiveProject(on: target.machineKey)).shared[target.machineKey] ?? []
-      return shared.union(target.lanes.filter { $0.checkoutProjectId != nil }.map(\.laneId))
+    // A deleted lane is in no copy, so its list says nothing about who has it.
+    let replyListsHeldLanes = action != "lanes.listDeleted"
+    // The reply's lanes name the copy that answered when another copy there has
+    // them too, as the lists do. A list read names them itself (`copyLaneIds`).
+    let namedLaneIds = marked.map { marked -> Set<String> in
+      guard replyNamesLanes, workCopyProject == nil, !syncListReadActions.contains(action) else { return [] }
+      return laneIdsOfOtherCopies(machineKey: marked.machineKey, projectId: marked.projectId)
+        .union(laneTarget?.lanes.filter { $0.checkoutProjectId != nil }.map(\.laneId) ?? [])
     } ?? []
     // Another checkout on the focused machine: the focused link carries it, in
     // that project. Sent now or not at all, as to another machine, and tagged.
@@ -39115,7 +39154,10 @@ extension SyncService {
         keepsProjectForRuntimeAction: true
       )
       return .routed(syncTagRemoteLaneIds(
-        in: result, machineKey: marked.machineKey, projectId: marked.projectId, namedLaneIds: namedLaneIds
+        in: result,
+        machineKey: marked.machineKey,
+        projectId: replyListsHeldLanes ? marked.projectId : nil,
+        namedLaneIds: namedLaneIds
       ))
     }
     if let route = try syncFleetRoute(
@@ -39140,7 +39182,7 @@ extension SyncService {
         in: result,
         machineKey: replyMachineKey,
         // A work copy's project is no checkout of this repository.
-        projectId: workCopyProject == nil ? route.projectId : nil,
+        projectId: workCopyProject == nil && replyListsHeldLanes ? route.projectId : nil,
         namedLaneIds: namedLaneIds
       ))
     }
