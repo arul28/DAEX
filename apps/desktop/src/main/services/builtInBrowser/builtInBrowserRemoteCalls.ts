@@ -22,14 +22,11 @@ import {
 } from "../../../shared/types/builtInBrowserRemote";
 import type { BuiltInBrowserService } from "./builtInBrowserService";
 import { dispatchBuiltInBrowserAgentCall } from "./builtInBrowserAgentDispatch";
+import { isRecord } from "../../../shared/guards";
 
 /** Every screenshot and element map the browser writes lives under a directory of this name. */
 const OBSERVATION_DIR_SEGMENT = "browser-observations";
 const MAX_POINTER_DEPTH = 5;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /**
  * The `filePath`s in a result that name an observation file on this machine,

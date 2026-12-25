@@ -30,6 +30,7 @@ import { randomUUID } from "node:crypto";
 import type { McpOAuthToken } from "../../../shared/mcpRegistry";
 import { createPkcePair } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 const CALLBACK_PATH = "/callback";
 const LOOPBACK_HOST = "127.0.0.1";
@@ -55,10 +56,6 @@ type AuthServerMetadata = {
 export type McpOAuthOutcome =
   | { ok: true; token: McpOAuthToken }
   | { ok: false; cancelled?: boolean; message: string };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;

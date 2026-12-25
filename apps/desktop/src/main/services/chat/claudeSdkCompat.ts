@@ -1,4 +1,5 @@
 import type { ClaudeCodeExecutableResolution } from "../ai/claudeCodeExecutable";
+import { readRecord } from "../../../shared/guards";
 
 export type ClaudeInterruptReceipt = {
   stillQueuedUuids: string[];
@@ -42,12 +43,6 @@ export function claudeMcpServersDeliveryForSource(
   return claudePluginDeliveryForSource(source) ?? "argv";
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 function stringOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
@@ -61,7 +56,7 @@ function normalizedStringList(value: unknown): string[] {
 
 /** Normalize fields that have moved in and out of the published Claude SDK type. */
 export function normalizeClaudeInterruptReceipt(value: unknown): ClaudeInterruptReceipt {
-  const record = asRecord(value);
+  const record = readRecord(value);
   if (!record) {
     return { stillQueuedUuids: [], cancelledUuids: [] };
   }
@@ -73,7 +68,7 @@ export function normalizeClaudeInterruptReceipt(value: unknown): ClaudeInterrupt
 
 /** Read the newer rewind result field without coupling callers to one SDK declaration. */
 export function normalizeClaudeRewindSkippedLinks(value: unknown): number | null {
-  const record = asRecord(value);
+  const record = readRecord(value);
   if (!record) return null;
   const skippedLinks = record.skippedLinks;
   return typeof skippedLinks === "number" && Number.isFinite(skippedLinks)
@@ -87,7 +82,7 @@ export function normalizeClaudeRewindSkippedLinks(value: unknown): number | null
  * `tool_use_id` starts with `hook-`.
  */
 export function claudeToolProgressDetail(value: unknown): string {
-  const record = asRecord(value);
+  const record = readRecord(value);
   const elapsed = typeof record?.elapsed_time_seconds === "number" && Number.isFinite(record.elapsed_time_seconds)
     ? Math.round(record.elapsed_time_seconds)
     : 0;
@@ -100,10 +95,10 @@ export function claudeToolProgressDetail(value: unknown): string {
 
 /** Read the model from the SDK's historical and current session-message shapes. */
 export function normalizeClaudeSdkSessionMessageModel(value: unknown): string | null {
-  const record = asRecord(value);
+  const record = readRecord(value);
   if (!record) return null;
-  const nestedMessage = asRecord(record.message);
-  const nestedApiMessage = asRecord(nestedMessage?.message);
+  const nestedMessage = readRecord(record.message);
+  const nestedApiMessage = readRecord(nestedMessage?.message);
   return stringOrNull(record.model)
     ?? stringOrNull(nestedMessage?.model)
     ?? stringOrNull(nestedApiMessage?.model);

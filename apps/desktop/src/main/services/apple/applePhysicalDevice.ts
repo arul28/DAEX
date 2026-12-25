@@ -10,6 +10,7 @@ import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
 import { isAbortError, sharedXcodeBuildGate, type XcodeBuildGateOwner } from "../ios/xcodeBuildGate";
 import { runCommandWithLimit } from "../ios/xcodebuildProcess";
+import { isRecord } from "../../../shared/guards";
 
 const execFileAsync = promisify(execFile);
 
@@ -176,10 +177,6 @@ const defaultExecCommand: ExecCommandFn = async (file, args, options) => {
   });
   return { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;

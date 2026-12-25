@@ -39,10 +39,7 @@ import { RUNNING_REQUEST_MAX_EXTENSION_MS } from "../../../shared/runningRequest
 import { LATE_TIMER_GRACE_MS } from "../../../shared/deadlineTimer";
 import { RPC_LIVENESS_PROBE_TIMEOUT_MS } from "../../../shared/rpcLiveness";
 import { CLOUD_WOKEN_PUSH_WORK_MS, WOKEN_MAC_CONNECT_WAIT_MS, WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../../shared/wokenMachine";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
+import { isRecord } from "../../../shared/guards";
 
 /**
  * The `{ request: { domain, action } }` payload every runtime `callAction`
