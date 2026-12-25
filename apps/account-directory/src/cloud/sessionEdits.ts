@@ -14,7 +14,7 @@ import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./ch
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import type { CloudProvider } from "./provider";
-import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, releaseBorrowedComputersForChats, type RunnerReleaseRuntime } from "./runnerComputers";
+import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, borrowedNotReleased, releaseBorrowedComputersForChats, type RunnerReleaseRuntime } from "./runnerComputers";
 import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
@@ -231,12 +231,18 @@ async function handleEdit(
     return fail("computer_gone", "This chat's computer was deleted, so deleting the chat can't be undone. Delete it again to confirm.", 409);
   }
   const changed: string[] = [];
+  let notReleased = false;
   for (const { computer, key, ids } of targets) {
     if (!ids.length) continue;
-    if (edit.deleted !== undefined) changed.push(...await editDelete(env, userId, computer, key, ids, edit.deleted, now, runtime));
-    else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now));
+    if (edit.deleted !== undefined) {
+      const done = await editDelete(env, userId, computer, key, ids, edit.deleted, now, runtime);
+      changed.push(...done.changed);
+      if (done.notReleased) notReleased = true;
+    } else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now));
     if (computer && edit.deleted !== false) nudge(computer);
   }
+  // An app reads a delete that names nothing as "already gone".
+  if (notReleased && !changed.length) return borrowedNotReleased();
   logCloud("cloud.sessions_edited", { userId, machineKey, fields: Object.keys(edit).join(","), requested: sessionIds.length, changed: changed.length, moved: moved.size });
   return json({ ok: true, sessionIds: changed } satisfies CloudSessionEditResponse);
 }
@@ -252,7 +258,10 @@ function releaseBorrowed(
   return releaseBorrowedComputersForChats(env, userId, () => knownCloudChatIds(env, userId, sessionIds, own.instanceId), { ...runtime, exclude: own });
 }
 
-/** Deletes, or takes back the delete of, sessions of one computer; null when it is gone and only their copies are left. */
+/**
+ * Deletes, or takes back the delete of, sessions of one computer; null when it is gone and only their copies are left.
+ * `notReleased`: some stay, because what they borrowed could not be given back.
+ */
 async function editDelete(
   env: CloudEnv,
   userId: string,
@@ -262,15 +271,16 @@ async function editDelete(
   deleted: boolean,
   now: number,
   runtime: RunnerReleaseRuntime,
-): Promise<string[]> {
+): Promise<{ changed: string[]; notReleased: boolean }> {
   if (deleted && computer) {
     const deletedIds = await markDeleted(env, userId, machineKey, sessionIds, now);
     // The computer may sleep until its next wake: borrowed computers go right now. When this
     // fails, the computer deletes them itself with the chat, or they go when it is deleted.
     await releaseBorrowed(env, userId, deletedIds, { instanceId: computer.instance_id, machineKey }, runtime);
-    return sessionIds;
+    return { changed: sessionIds, notReleased: false };
   }
   const changed: string[] = [];
+  let notReleased = false;
   for (const id of sessionIds) {
     if (!deleted) {
       if (await takeBackDelete(env, userId, machineKey, id, now)) changed.push(id);
@@ -280,7 +290,10 @@ async function editDelete(
     let gone = false;
     const members = await withSubagents(env, userId, id, now);
     // No computer is left to do it later, and these copies are how a next try finds what was borrowed.
-    if (!await releaseBorrowed(env, userId, members, { instanceId: null, machineKey }, runtime)) continue;
+    if (!await releaseBorrowed(env, userId, members, { instanceId: null, machineKey }, runtime)) {
+      notReleased = true;
+      continue;
+    }
     for (const member of [...members].reverse()) {
       for (const key of await copyKeys(env, userId, member)) {
         if (await deleteCopies(env, userId, key, member) && member === id) gone = true;
@@ -288,7 +301,7 @@ async function editDelete(
     }
     if (gone) changed.push(id);
   }
-  return changed;
+  return { changed, notReleased };
 }
 
 /**
