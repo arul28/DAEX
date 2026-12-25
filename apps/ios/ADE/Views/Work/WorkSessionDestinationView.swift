@@ -6094,7 +6094,7 @@ extension WorkSessionDestinationContent {
         providerFallback: workChatProviderFamilyFromToolType(currentSession?.toolType),
         model: summary?.model ?? "",
         modelId: summary?.modelId,
-        usageLimitTurnId: usageLimitResume?.turnId,
+        usageLimitTurnId: usageLimitResume?.isWaiting == true ? usageLimitResume?.turnId : nil,
         hasUsageLimitResume: usageLimitResume != nil,
         isLead: chatLead != nil,
         pendingInputItemId: hostPendingInputItemId,

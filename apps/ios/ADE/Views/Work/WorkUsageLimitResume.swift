@@ -69,6 +69,15 @@ struct WorkUsageLimitResumeModel: Equatable {
     }
   }
 
+  /// DAEX is waiting this limit out (`usageLimitLive` on the desktop). One with no
+  /// reset, or with auto-resume off, isn't: its turn's footer keeps saying it failed.
+  var isWaiting: Bool {
+    switch state {
+    case .armed, .resuming, .paused: return true
+    case .optedOut, .noReset, .unknown: return false
+    }
+  }
+
   /// The instant a `paused` row can next be retried at, if the provider named one.
   var retryTarget: Date? { resetAt ?? fireAt }
 }

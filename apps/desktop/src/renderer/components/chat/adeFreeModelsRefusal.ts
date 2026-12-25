@@ -19,7 +19,7 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * - `no_cards`: a long stretch of work with no ad asked for; a message sent
  *   with the chat on screen asks for one and lets them run again.
  * - `no_ads`: ads were asked for and none could be served on this connection,
- *   turn after turn, so the models only ads pay for stop; another model runs.
+ *   time after time, so the models only ads pay for stop; another model runs.
  * - `connect_github`: an account with neither GitHub nor a card used its
  *   smaller day of these models. GitHub opens the whole day; others still run.
  * - `used_up`: the account's day of these models is used; every one stops until
@@ -38,8 +38,8 @@ const LOCKED = [/free_models_locked/, /to unlock (?:ADE|DAEX) Free Models/i];
 const NO_CARDS = [/free_models_no_cards/, /(?:ADE|DAEX) Free Models are paid for by the (?:sponsored cards|ads)/i];
 /** The server's sentence for the day (`DAY_USED_MESSAGE`); the minute's limits carry the same code. */
 const USED_UP = /used today's (?:ADE|DAEX) Free Models/i;
-/** Its sentences for a day over for some models only (`FLEET_DAY_USED_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`). */
-const MODEL_DAY_OVER = /(?:comes back|resets) at midnight UTC/i;
+/** Its sentences for a day over for some models only (`FLEET_DAY_USED_MESSAGE`, `FLEET_DAY_USED_ALL_MODELS_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`). */
+const MODEL_DAY_OVER = /(comes back|resets) at midnight UTC/i;
 
 export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined>): AdeFreeModelsRefusal | null {
   const text = texts.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
@@ -84,7 +84,8 @@ export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, 
       return { title: held?.title ?? "", body: message, technicalDetail };
     }
     case "model_day_over":
-      return { title: "Today's free use is over", body: message, technicalDetail };
+      // The reset in the person's own time, as the day's card above says it.
+      return { title: "Today's free use is over", body: message.replace(MODEL_DAY_OVER, `$1 at ${adeFreeResetTime(adeFreeNextReset(at))}`), technicalDetail };
     case "other":
       return message
         ? { title: `${BRAND.NAME} Free Models can't answer right now`, body: message, technicalDetail }

@@ -14811,7 +14811,7 @@ describe("Pricing v3's ad price", () => {
 
     // The same network where only another account's computer is: it counts, and the owner is told.
     harness.exec("update cloud_computers set join_asn = null where instance_id = ?", INSTANCE);
-    seedComputer(harness, { instance_id: "cloud-else", user_id: OTHER, net_asn: CLOUD_NET });
+    seedComputer(harness, { instance_id: "cloud-else", user_id: OTHER, join_asn: CLOUD_NET });
     expect(await sent({ messageId: "m-3" }, from(CLOUD_NET))).toEqual({ counted: true });
     expect(priced()).toEqual({ rate: 0, adFull: 500 });
     expect(alerts("ad_cloud_network")).toBe(1);

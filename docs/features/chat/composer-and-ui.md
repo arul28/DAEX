@@ -234,7 +234,9 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   the one filled button. The words are never amber; only the glyph or the
   mark's dot is. Usage limits have no Retry; `UsageLimitChip` owns them from
   `AgentChatSessionSummary.usageLimitResume`: resume countdown, Cancel /
-  Resume, and **Continue on <account>** when another account has room.
+  Resume, and **Continue on <account>** when another account has room. A DAEX
+  Free Model has no chip (nor the iPhone's pill): its card says which limit it
+  was, when it ends and what to do.
 - **Deferred model handoffs:** a new model in an existing chat changes only the
   composer until the next send. A `model_handoff` divider appears only when the
   provider group changes.

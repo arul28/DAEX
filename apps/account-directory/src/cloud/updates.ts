@@ -1781,7 +1781,8 @@ export async function runCloudAutoUpdates(
         }
         const applied = await applyUpdateBootStatements(env, computer, status, now);
         if (!applied) {
-          const fallback = statusChangeStatements(env, computer, status, now, "wake");
+          // As the update's: a person's wake counted as use when it came, and a timer's never does (`timerIdle.ts`).
+          const fallback = statusChangeStatements(env, computer, status, now, "update");
           if (fallback.length) await env.DB.batch(fallback);
         }
         logCloud(reconciled ? "cloud.wake_update_cron_reconciled" : "cloud.wake_update_cron_started", {

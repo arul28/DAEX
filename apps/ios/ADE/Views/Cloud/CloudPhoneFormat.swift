@@ -164,25 +164,34 @@ func cloudIdleCleanupWhen(_ deletesAt: Double, now: Double) -> String {
 /// (`CloudIdleDeletingBanner`): what goes and when, why, and what is kept and
 /// what isn't. Nil for a computer it kept (`CloudIdleHeldWords`).
 struct CloudIdleDeletingWords: Equatable {
-  /// "pricing-page's computer", or the computer's name with no lane.
+  /// "pricing-page's computer", "Nova's computer" (a scout's), or the computer's name with no lane.
   let subject: String
   /// "in 1 day": the part of the title to see.
   let time: String
   let why: String
+  /// How to keep it from a phone that can't manage the computer.
+  let keepHint: String
   let kept: String
-  /// What the delete loses, a line each. Empty once every lane was read and none held an ignored file.
+  /// What the delete loses, a line each. Empty for a scout's, and once every lane was read and none held an ignored file.
   let lost: [String]
 
   init?(_ entry: CloudPhoneAccount.IdleCleanup, now: Double) {
     guard entry.held == nil else { return nil }
     let laneName = entry.laneName.flatMap { nonEmptyTrimmed($0) }
-    subject = laneName.map { "\($0)'s computer" } ?? entry.displayName
+    let scoutName = entry.scout.map { $0.name ?? "Your \(Brand.botNoun)" }
+    subject = (scoutName ?? laneName).map { "\($0)'s computer" } ?? entry.displayName
+    keepHint = entry.scout.map { "Send \($0.name ?? "your \(Brand.botNoun)") a message to keep it." } ?? "Send a message in the lane to keep it."
     time = cloudInHowLong(entry.deletesAt, now: now)
     let date = cloudDate(entry.deletesAt)
     let rule = entry.idleDays.map {
       "Computers\(entry.usualDays != nil ? " with a disk this size" : "") go after \($0) days unused, so this one goes on \(date)."
     } ?? "It isn't used, so it goes on \(date)."
     why = entry.timersDontCount == true ? "\(rule) On Free, schedules don't count as use." : rule
+    if entry.scout != nil {
+      kept = "Its memory, skills and routines, in your \(Brand.name) account"
+      self.lost = []
+      return
+    }
     kept = laneName != nil
       ? "The lane, its chats, and its work that isn't on GitHub"
       : "Its work that isn't on GitHub"

@@ -345,6 +345,23 @@ it("more than three Free accounts on one network in a week share the small bar, 
   await blockAccount(env, null, "free_1", "test", now + 1_200_000, undefined, { blockIp: true });
   expect(rows("select ip_prefix_hash from cloud_blocks where ip_prefix_hash is not null")).toEqual([{ ip_prefix_hash: await clientPrefixHash(env, from("203.0.113.50")) }]);
 
+  // Anyone can report a computer on this network, so a stranger's report changes nothing. One that joined from it does:
+  // its accounts still crowd each other, and no block covers an address that may be DAEX Cloud's own.
+  const online = (id: string, ip: string, asn: number) => loadAccount(env, id, now).then((account) =>
+    noteFreeNetwork(env as GravityEnv, Object.defineProperty(from(ip), "cf", { value: { asn } }), account, now));
+  const computer = (id: string, column: "net_asn" | "join_asn", asn: number) => exec(`insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli,
+    status, status_changed_at, created_at, ${column}) values (?, ?, 'default', 1, 2, 8, 1000, 'running', ?, ?, ?)`, `i_${id}`, id, now, now, asn);
+  computer("stranger", "net_asn", 7922);
+  computer("neighbour", "join_asn", 24940);
+  const blockedNetwork = async (id: string) => {
+    await blockAccount(env, null, id, "test", now, undefined, { blockIp: true });
+    return rows("select ip_prefix_hash from cloud_blocks where user_id = ?", id)[0]!.ip_prefix_hash != null;
+  };
+  for (const [name, ip, asn, covered] of [["home", "203.0.113.60", 7922, true], ["vpn", "203.0.113.61", 24940, false]] as const) {
+    for (let index = 1; index <= 4; index += 1) await online(`${name}_${index}`, ip, asn);
+    expect([name, await tight(`${name}_1`), await blockedNetwork(`${name}_2`)]).toEqual([name, true, covered]);
+  }
+
   // An account last seen before the upgrade keeps its network, unless it had a cloud computer by then: that address may be DAEX Cloud's own.
   const files = migrationFiles(join(__dirname, "../migrations"));
   const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0156"))());
