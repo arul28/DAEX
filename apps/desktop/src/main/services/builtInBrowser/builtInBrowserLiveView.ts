@@ -80,7 +80,7 @@ export function createBuiltInBrowserLiveView(deps: {
   /** Types into the frame that has focus. `tab`: the page itself has it. */
   sendToFocusedFrame: (wc: WebContents, send: (sessionId: string) => Promise<void>) => Promise<"frame" | "tab" | "failed">;
   sendDebuggerCommand: (wc: WebContents, method: string, params: Record<string, unknown>, sessionId?: string) => Promise<unknown>;
-  keepTabForPerson: (tab: BrowserTabState) => void;
+  keepTabForPerson: (tab: BrowserTabState, use: "input" | "typed" | "scroll") => void;
 }) {
   const gestures = new Map<string, Gesture>();
   /** The tabs somebody drives. */
@@ -342,7 +342,8 @@ export function createBuiltInBrowserLiveView(deps: {
             deps.logger()?.debug("built_in_browser.live_input_failed", { tabId, kind: event.t, err: errorMessage(error) });
             continue;
           }
-          if (event.t !== "ptr" || event.p === "down") deps.keepTabForPerson(tab);
+          if (event.t !== "ptr") deps.keepTabForPerson(tab, event.t === "wheel" ? "scroll" : "typed");
+          else if (event.p === "down") deps.keepTabForPerson(tab, "input");
         }
         return { ok: true };
       });

@@ -278,9 +278,9 @@ function createDeferred<T>() {
 }
 
 /** A service in a focused window, with the pane closed until `setBounds` shows it. */
-function attachedService() {
+function attachedService(overrides: Parameters<typeof createBuiltInBrowserService>[0] = {}) {
   const collector = collectEvents();
-  const service = createBuiltInBrowserService({ onEvent: collector.onEvent, stateFilePath: null, permissionFilePath: null });
+  const service = createBuiltInBrowserService({ onEvent: collector.onEvent, stateFilePath: null, permissionFilePath: null, ...overrides });
   const listeners: Array<{ event: string; handler: () => void }> = [];
   const children: unknown[] = [];
   let focused = true;
@@ -359,6 +359,8 @@ describe("built-in browser — agents beside the person", () => {
     try {
       const first = await open();
       await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      // Scrolling to read along leaves it the agent's.
+      fakes.webContentsInstances[0]!.emit("before-mouse-event", {}, { type: "mouseWheel" });
       expect(await open()).toBe(first);
       type();
       await expect(open({ tabId: first, background: true })).rejects.toThrow(/used by the person/);
@@ -368,7 +370,10 @@ describe("built-in browser — agents beside the person", () => {
       expect(service.getStatus().activeTabId).toBe(first);
       await service.showPanel(agent);
       expect(collector.events.at(-1)).toMatchObject({ type: "open-request", tabId: second });
-      // Attached to the chat, it may be loaded over, until the person uses it again.
+      // Attached to the chat, it may be loaded over: not with their text still in it, nor once they use it again.
+      service.handTabToChat({ tabId: first, ...agent });
+      expect(await open()).toBe(second);
+      await service.navigate({ tabId: first, url: "https://mine.test" });
       service.handTabToChat({ tabId: first, ...agent });
       expect(await open()).toBe(first);
       type();
@@ -385,11 +390,38 @@ describe("built-in browser — agents beside the person", () => {
     }
   });
 
+  it("chooses the agent's tab again after the person has answered its request", async () => {
+    const answered = new Set<string>();
+    const { service } = attachedService({
+      agentAccessInitialMode: "chats",
+      onAgentAccessChange: ({ prompts }) => {
+        for (const { id } of prompts.filter((prompt) => !answered.has(prompt.id))) {
+          answered.add(id);
+          fakes.webContentsInstances[0]!.emit("before-input-event", {}, { type: "keyDown" });
+          queueMicrotask(() => service.answerAgentAccessPrompt(id, "chat"));
+        }
+      },
+    });
+    const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+    try {
+      const { targetTabId } = await service.createTab({ url: "https://form.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      service.handTabToChat({ tabId: targetTabId!, ...agent });
+      const opened = await service.navigate({ ...agent, url: "https://next.test", reuseOwnedTab: true });
+      expect(answered.size).toBe(1);
+      expect(opened.targetTabId).not.toBe(targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("lists what is on screen first in a whole-page read, and keeps each handle on its own control", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-whole-page-"));
     const url = "https://long.test/";
     const at = (y: number) => ({ frame: { x: 0, y, width: 100, height: 20 }, center: { x: 50, y: y + 10 } });
-    const row = (index: number) => ({ index, tagName: "button", label: `row ${index}`, selector: "button", offscreen: index > 2, ...at(index * 30 + (index > 2 ? 2_000 : 0)) });
+    // Row 150 is a tile on screen that only the longer whole-page list has room for.
+    const below = (index: number) => index > 2 && index !== 150;
+    const row = (index: number) => ({ index, tagName: "button", label: `row ${index}`, selector: "button", offscreen: below(index), ...at(below(index) ? 2_000 + index * 30 : index) });
     let located: Record<string, unknown> | null = null;
     fakes.setSendCommand(async (method, params) => {
       if (method === "DOM.getDocument" && params?.depth === -1) {
@@ -411,6 +443,7 @@ describe("built-in browser — agents beside the person", () => {
       expect(dom!.elements).toHaveLength(200);
       expect(dom!.elements.slice(0, 4).map((element) => [element.index, element.label]))
         .toEqual([[1, "row 1"], [2, "row 2"], [3, "closed"], [4, "row 3"]]);
+      expect(new Set(dom!.elements.map((element) => element.handle)).size).toBe(200);
       const fifth = dom!.elements.find((element) => element.label === "row 5")!;
       await service.click({ tabId: targetTabId!, handle: fifth.handle!, observe: false, waitAfterMs: 0 });
       expect(located).toMatchObject({ matchIndex: 5 });

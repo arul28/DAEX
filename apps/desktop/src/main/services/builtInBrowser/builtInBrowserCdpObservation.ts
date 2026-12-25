@@ -138,6 +138,16 @@ export type CollectCdpSupplementalDeps = {
 const CLOSED_INTERACTIVE_TAGS = new Set(["input", "button", "textarea", "select", "a"]);
 
 /**
+ * How many controls open a list that starts with what is on screen. Not every
+ * one in view: the page lists more plain tiles in a whole-page read, and the
+ * added ones come among what is off screen.
+ */
+export function leadingInViewCount(elements: readonly BuiltInBrowserElementSnapshot[]): number {
+  const first = elements.findIndex((element) => element.offscreen === true);
+  return first < 0 ? elements.length : first;
+}
+
+/**
  * Supplements the in-page JS DOM snapshot with elements that JS alone cannot
  * cross: (1) sandboxed same-site `about:srcdoc` child iframes whose opaque
  * origin blocks `frameElement.contentDocument`, and (2) closed shadow roots
@@ -155,7 +165,7 @@ export async function collectCdpSupplementalElements(
   const extras: BuiltInBrowserElementSnapshot[] = [];
   // Only what is on screen counts against the list: the rest of a whole-page
   // read comes after it, and must not take the room of a control in view.
-  const inViewCount = baseSnapshot.elements.filter((element) => !element.offscreen).length;
+  const inViewCount = leadingInViewCount(baseSnapshot.elements);
   const offscreenExtras: BuiltInBrowserElementSnapshot[] = [];
   const remaining = () => Math.max(0, maxElements - inViewCount - extras.length);
   const addExtra = (element: Omit<BuiltInBrowserElementSnapshot, "index">): void => {
