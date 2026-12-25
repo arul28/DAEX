@@ -392,7 +392,9 @@ final class WindowControl {
             return Set(watched).union(Self.apps(of: ownership.all.filter { isIncluded($0.laneId) }, in: raw).map(\.pid))
         }
         let lanePids = apps { laneId == nil || $0 == laneId }
-        lazy var neighborPids = apps(ofLanes: neighbors.contains).subtracting(lanePids)
+        // Not a `lazy var`: the Swift compiler of the release build refuses one that calls a
+        // local function which uses `self`.
+        let neighborPids = neighbors.isEmpty ? [] : apps(ofLanes: neighbors.contains).subtracting(lanePids)
         var windows: [DesktopWindow] = []
         // One AX read per app, at most, and only for apps that have an entry the
         // window server says is not on screen. See `axWindowMinimizedState`.
