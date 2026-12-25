@@ -3308,8 +3308,11 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   asked (`knowsBox`).
 - **The open tab's own computer** has no rows in the machine list while it is
   awake, so no row dims when it falls asleep. The account's "asleep" answer
-  starts the read of its saved chats (`crossMachineLanes.ts`); a dropped
-  connection alone only starts that question. A comment written before those
+  starts the read of its saved chats (`crossMachineLanes.ts`). A dropped
+  connection first only starts that question. With no "asleep" answer (deleted,
+  failed, offline), the read starts after the same 40 s that another machine's
+  rows wait, and at once when the person disconnected it, when it is not paired
+  here any more, or when the last read already named it deleted. A comment written before those
   chats arrive stays on this device (`shouldHoldThreadCommentOnDevice`), because
   a comment sent to a sleeping computer wakes it.
 - **Saved rows give way to live rows** once the computer answers
