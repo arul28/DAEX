@@ -14,10 +14,12 @@ import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
 import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
-import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, pruneUnverifiedSpend, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { noteFreeNetwork } from "../src/cloud/freeNetworks";
 import type { GravityEnv } from "../src/cloud/gravity";
 import { blockAccount } from "../src/cloud/safety";
+import { pruneSignupIps, recordSignupIp } from "../src/cloud/abuseSignals";
+import { deletedAccountKey } from "../src/cloud/accountDeletion";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
@@ -387,6 +389,52 @@ it("more than three Free accounts on one network in a week share the small bar, 
   };
   expect([await held(), await held()]).toEqual([[false, false, false, false], [true, true, true, true]]);
   expect(older.rows("select user_id, ip_prefix_hash from cloud_blocks order by user_id")).toEqual([{ user_id: "cloud", ip_prefix_hash: null }, { user_id: "home", ip_prefix_hash: "net_home" }]);
+});
+
+it("deleting an account and making a new one never empties its network's week or a sign-up burst; what stays names no account and goes when its week ends", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, {
+    PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "test",
+    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+  });
+  const now = Date.now();
+  const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.50" } });
+  const use = async (id: string, at = now) => {
+    const account = await loadAccount(env, id, now);
+    await noteFreeNetwork(env as GravityEnv, request, account, at);
+    return unverifiedLimit(env, request, account, "free_model_turn", at);
+  };
+  const ids = Array.from({ length: 19 }, (_, index) => `user_made_${index}`);
+  for (const id of ids) {
+    await recordSignupIp(env, id, "203.0.113.50", now);
+    expect((await use(id)).refusal).toBeNull();
+    expect(await eraseAccountData(env, id)).toBeNull();
+  }
+  // A request and a webhook that land after the deletion go to the same rows on its next run, at the later time.
+  const late = now + 2 * 3_600_000;
+  const first = ids[0]!;
+  await noteFreeNetwork(env as GravityEnv, request, await loadAccount(env, first, now), late);
+  exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", first, late);
+  await recordSignupIp(env, first, "203.0.113.50", now);
+  for (let run = 0; run < 2; run += 1) expect(await eraseAccountData(env, first)).toBeNull();
+  const kept = (await Promise.all(ids.map(async (id) => ({ user_id: await deletedAccountKey(id), at: id === first ? late : now })))).sort((a, b) => a.user_id.localeCompare(b.user_id));
+  const network = (table: string, at: string) => rows(`select user_id, ${at} as at from ${table} order by user_id`);
+  expect(network("cloud_free_ip_accounts", "seen_at")).toEqual(kept);
+  expect(network("cloud_unverified_ip_accounts", "created_at")).toEqual(kept);
+  expect(network("cloud_signup_ips", "signed_up_at")).toEqual(kept.map((row) => ({ ...row, at: now })));
+
+  // The twentieth account on that network in a day meets the limit, and the small bar of a crowded one.
+  expect((await use("user_again")).refusal?.status).toBe(429);
+  exec("delete from cloud_unverified_ip_accounts");
+  expect((await freeAccountLimits(env, "user_again", now)).tight).toBe(true);
+
+  await use("user_again", now + day);
+  await pruneUnverifiedSpend(env, now + 7 * day + 1);
+  await pruneSignupIps(env, now + 7 * day + 1);
+  expect(network("cloud_free_ip_accounts", "seen_at")).toEqual([{ user_id: await deletedAccountKey(first), at: late }, { user_id: "user_again", at: now + day }]);
+  expect(rows("select * from cloud_signup_ips")).toEqual([]);
+  await pruneUnverifiedSpend(env, now + 9 * day);
+  expect([...rows("select * from cloud_free_ip_accounts"), ...rows("select * from cloud_unverified_ip_accounts")]).toEqual([]);
 });
 
 it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {

@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { replaceMachineCopies } from "../src/accountProjects/store";
 import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from "../src/cloud/contract";
-import { deleteCloudAccount } from "../src/cloud/accountDeletion";
+import { deleteCloudAccount, deletedAccountKey } from "../src/cloud/accountDeletion";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
@@ -445,18 +445,21 @@ it("retries Clerk failures and caches only the email hash while checking current
   expect(lookups).toBe(3);
 });
 
-it("expires a shared IP block and drops the prefix on deletion while keeping the email ban", async () => {
+it("deleting a blocked account lifts neither its email ban nor its network's, which ends a week after the block", async () => {
   const { DB, exec, rows } = sqliteD1();
   const env = { DB } as CloudEnv;
   const request = new Request("https://directory.test", { headers: { "cf-connecting-ip": "192.0.2.1" } });
-  exec("insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at) values (?, 'test', 'ban', ?, ?)",
-    owner, await clientPrefixHash(env, request), Date.now());
+  const network = await clientPrefixHash(env, request);
+  exec("insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at) values (?, 'test', 'ban', ?, ?)", owner, network, Date.now());
+  expect(await identityBlocked(env, other, request)).toBe(true);
+  for (let run = 0; run < 2; run += 1) {
+    await deleteCloudAccount({
+      DB, DIRECTORY_AUTH_SECRET: "test", PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+    }, owner);
+  }
+  expect(rows("select user_id, email_hash, ip_prefix_hash from cloud_blocks")).toEqual([{ user_id: await deletedAccountKey(owner), email_hash: "ban", ip_prefix_hash: network }]);
   expect(await identityBlocked(env, other, request)).toBe(true);
   exec("update cloud_blocks set created_at = ?", Date.now() - 7 * 86_400_000);
   expect(await identityBlocked(env, other, request)).toBe(false);
-  await deleteCloudAccount({
-    DB, DIRECTORY_AUTH_SECRET: "test", PUSH_RELAY_URL: "https://relay.test",
-    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
-  }, owner);
-  expect(rows("select email_hash, ip_prefix_hash from cloud_blocks")).toEqual([{ email_hash: "ban", ip_prefix_hash: null }]);
 });
