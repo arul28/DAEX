@@ -196,7 +196,7 @@ final class GitHubDirectClientTests: XCTestCase {
         if rejected != nil {
           // Simulates `dropToken()` clearing the client when the server answers `needs_reauth`.
           clientBox?.clear()
-          return .failure(.needsReauth)
+          return .failure(.needsReauth(nil))
         }
         return .success("ghu_expired_token")
       }
