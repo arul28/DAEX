@@ -23,8 +23,8 @@ import { onFreeUnlockCompleted } from "../src/cloud/billing";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import { alertSignupBurst, recordSignupIp } from "../src/cloud/abuseSignals";
-import { sendOwnerAlert } from "../src/cloud/blocks";
-import { deletedAccountKey } from "../src/cloud/accountDeletion";
+import { blockedUsersAmong, isCloudBlocked, newWorkRefusal, sendOwnerAlert } from "../src/cloud/blocks";
+import { deletedAccountKey } from "../src/cloud/deletedAccount";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
@@ -465,23 +465,39 @@ const relay = {
   ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
 };
 
-it("a deleted account's sign-in that still works neither writes its ID by a network nor counts it there twice, one that had GitHub included", async () => {
+it("a deleted account's sign-in that still works never writes its ID by a network, counts there once, and meets the same limits", async () => {
   const { env, exec, rows } = await setup();
   Object.assign(env, relay);
   const now = Date.now();
   const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.70" } });
-  const counted = () => rows("select user_id from cloud_unverified_ip_accounts order by user_id");
-  for (const [id, github] of [["user_plain", false], ["user_github", true]] as const) {
-    await unverifiedLimit(env, request, await loadAccount(env, id, now), "cloud_create", now);
-    if (github) exec("insert into cloud_free_github_claims values (77, ?, ?)", id, now);
+  const use = async (id: string, kind: "cloud_create" | "hosted_create" | "free_model_turn" = "cloud_create") =>
+    unverifiedLimit(env, request, await loadAccount(env, id, now), kind, now);
+  // One the network counted before its deletion, one that had GitHub (its claim is under its hash by then), and one with no row until after it.
+  const ids = ["user_plain", "user_github", "user_new_after"];
+  exec("insert into cloud_free_github_claims values (77, 'user_github', ?)", now);
+  for (const id of ids.slice(0, 2)) await use(id);
+  for (const id of ids) {
+    await recordAccountErasure(env.DB, id, now);
     expect(await eraseAccountData(env, id)).toBeNull();
-    const kept = counted();
-    for (const kind of ["cloud_create", "hosted_create", "free_model_turn"] as const) {
-      expect(await unverifiedLimit(env, request, await loadAccount(env, id, now), kind, now + 60_000)).toEqual({ refusal: null, soft: false });
-    }
-    expect(counted()).toEqual(kept);
+    for (const kind of ["cloud_create", "hosted_create", "free_model_turn"] as const) expect(await use(id, kind)).toEqual({ refusal: null, soft: false });
   }
-  expect(counted()).toEqual((await Promise.all(["user_plain", "user_github"].map(deletedAccountKey))).sort().map((user_id) => ({ user_id })));
+  expect(rows("select user_id from cloud_unverified_ip_accounts order by user_id"))
+    .toEqual((await Promise.all(ids.map(deletedAccountKey))).sort().map((user_id) => ({ user_id })));
+  expect(rows("select user_id from cloud_free_ip_accounts where user_id not like 'deleted:%'")).toEqual([]);
+  // Deleting the account is no way around a crowded network, then a full one.
+  const crowd = (count: number) => {
+    for (let index = 0; index < count; index += 1) exec("insert or ignore into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", `user_crowd_${index}`, now);
+  };
+  crowd(1);
+  expect(await use("user_plain")).toEqual({ refusal: null, soft: true });
+  crowd(17);
+  expect((await use("user_plain")).refusal?.status).toBe(429);
+  // Nor around the hourly limit, whose one record an hour has the hash too.
+  for (let index = 0; index < 15; index += 1) exec("insert into cloud_launches (launch_id, user_id, state, created_at, updated_at, expires_at) values (?, 'user_plain', 'failed', ?, ?, ?)", `launch_${index}`, now, now, now);
+  for (let index = 0; index < 2; index += 1) expect((await newWorkRefusal(env, "user_plain", "launch", now))?.status).toBe(429);
+  const key = await deletedAccountKey("user_plain");
+  expect([rows("select alert_key, user_id from cloud_owner_alerts"), rows("select user_id from cloud_abuse_events")])
+    .toEqual([[{ alert_key: `rate_limited:launches:${key}:${Math.floor(now / 3_600_000)}`, user_id: key }], [{ user_id: key }]]);
 });
 
 it("a blocked account that deletes itself stays blocked for the sign-in that still works, through the deletion's repeats and until the owner unblocks it", async () => {
@@ -504,6 +520,8 @@ it("a blocked account that deletes itself stays blocked for the sign-in that sti
   exec("update account_erasures set next_run_at = 1");
   await runAccountErasureRepeats(env, Date.now());
   expect([await launch(), rows("select user_id from cloud_blocks")]).toEqual(["account_blocked", [{ user_id: await deletedAccountKey(blocked) }]]);
+  // The minute tick finds it too, for a computer whose stop or delete failed.
+  expect(await blockedUsersAmong(env, [blocked, "user_other"])).toEqual(new Set([blocked]));
   await unblockAccount(env, null, blocked, Date.now());
   expect(await launch()).not.toBe("account_blocked");
 });
@@ -518,8 +536,8 @@ it("Clerk's sign-up webhook sent again after the account's deletion raises the b
     return Response.json({ id: "email" });
   });
   const now = Date.now();
-  const signUp = async (id: string) => {
-    const body = JSON.stringify({ type: "user.created", data: { id, created_at: now }, event_attributes: { http_request: { client_ip: "203.0.113.71" } } });
+  const signUp = async (id: string, createdAt = now) => {
+    const body = JSON.stringify({ type: "user.created", data: { id, created_at: createdAt }, event_attributes: { http_request: { client_ip: "203.0.113.71" } } });
     const at = String(Math.floor(now / 1000));
     const signature = createHmac("sha256", signingKey).update(`msg_${id}.${at}.${body}`).digest("base64");
     await handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
@@ -542,8 +560,66 @@ it("Clerk's sign-up webhook sent again after the account's deletion raises the b
 
   // The command in that email blocks the account it names, under the same key, though it never had a DAEX Cloud row.
   exec("delete from cloud_accounts where user_id = ?", gone);
-  for (const named of [key, gone]) await blockAccount(env, null, named, "signup_burst", now);
+  for (const named of [gone, key]) await blockAccount(env, null, named, "signup_burst", now);
   expect(rows("select user_id from cloud_blocks")).toEqual([{ user_id: key }]);
+
+  // More than a day late, nothing may know any more that the account is deleted: the address isn't stored.
+  await signUp("user_day_late", now - day - 60_000);
+  expect(rows("select * from cloud_signup_ips where user_id = 'user_day_late'")).toEqual([]);
+});
+
+it("an alert the account's deletion overlaps goes out once and is kept once, under the hash", async () => {
+  const { env, rows } = await setup();
+  Object.assign(env, relay, { RESEND_API_KEY: "resend", CLOUD_ALERT_EMAIL: "owner@example.test" });
+  const now = Date.now();
+  const emails: string[] = [];
+  let answer = async () => Response.json({ id: "email" });
+  vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+    emails.push(String(init?.body));
+    return answer();
+  });
+  const alert = (id: string, at = now) => sendOwnerAlert(env, {
+    key: `card_reused:${id}:c`, kind: "card_reused", userId: id, subject: "s", reason: `Tried again for account ${id}.`, counts: { Holder: id }, abuse: true,
+  }, at);
+  const keptOnce = async (id: string) => {
+    const key = await deletedAccountKey(id);
+    expect(rows("select alert_key, user_id, sent_at is not null as sent from cloud_owner_alerts where user_id in (?, ?)", id, key)).toEqual([{ alert_key: `card_reused:${key}:c`, user_id: key, sent: 1 }]);
+    expect(rows("select user_id from cloud_abuse_events where user_id in (?, ?)", id, key)).toEqual([{ user_id: key }]);
+    expect(JSON.stringify(rows("select * from cloud_abuse_events"))).not.toContain(id);
+  };
+
+  // Sent, and seen again once the deletion is recorded but hasn't run.
+  await alert("user_sent");
+  await recordAccountErasure(env.DB, "user_sent", now);
+  await alert("user_sent");
+  expect(emails).toHaveLength(1);
+  expect(await eraseAccountData(env, "user_sent")).toBeNull();
+  await keptOnce("user_sent");
+
+  // Its email fails, before the deletion and while it waits to run; the try after it is the one that lands, and it names no ID.
+  answer = async () => new Response("{}", { status: 500 });
+  await alert("user_failed");
+  await recordAccountErasure(env.DB, "user_failed", now);
+  await alert("user_failed");
+  answer = async () => Response.json({ id: "email" });
+  expect(await eraseAccountData(env, "user_failed")).toBeNull();
+  emails.length = 0;
+  await alert("user_failed");
+  expect(emails).toHaveLength(1);
+  expect(emails[0]).not.toContain("user_failed");
+  await keptOnce("user_failed");
+
+  // The deletion runs while the email is on its way: a later look, past the time an unsent try is given up, sends no second one.
+  answer = async () => {
+    await recordAccountErasure(env.DB, "user_during", now);
+    expect(await eraseAccountData(env, "user_during")).toBeNull();
+    return Response.json({ id: "email" });
+  };
+  emails.length = 0;
+  await alert("user_during");
+  await alert("user_during", now + 3_600_000);
+  expect(emails).toHaveLength(1);
+  await keptOnce("user_during");
 });
 
 it("a card page Stripe reports after the account's deletion claims no card and alarms nobody, its own earlier claim included", async () => {
@@ -600,7 +676,11 @@ it("an owner's block of a deleted account finds the block it has, adds the netwo
   vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
   await loadAccount(env, "user_has_row", now);
   for (const missing of ["user_never_had_row", "user_has_row"]) await blockAccount(env, null, missing, "spam", now);
-  const expected = [{ user_id: await deletedAccountKey("user_never_had_row") }, { user_id: "user_has_row" }];
+  // Clerk can't say: one with no row is listed as if it were gone, and is refused all the same.
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 503 }));
+  await blockAccount(env, null, "user_clerk_down", "spam", now);
+  expect(await isCloudBlocked(env, "user_clerk_down")).toBe(true);
+  const expected = [{ user_id: await deletedAccountKey("user_never_had_row") }, { user_id: "user_has_row" }, { user_id: await deletedAccountKey("user_clerk_down") }];
   expect([rows("select user_id from cloud_blocks order by id"), events()]).toEqual([expected, expected]);
 });
 

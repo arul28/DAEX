@@ -1,4 +1,5 @@
 import { pruneSignupIps } from "./abuseSignals";
+import { ACCOUNT_DELETED_SQL, deletedAccountKey } from "./deletedAccount";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
 import { NETWORK_COUNTS, noteFreeNetwork } from "./freeNetworks";
@@ -51,8 +52,8 @@ export async function clientPrefixHash(env: CloudEnv, request: Request) {
  * is also noted as the network of any Free account (`freeNetworks.ts`). A model
  * call isn't: its request is rebuilt from the viewer's address, with nothing to
  * tell DAEX Cloud's own network by, and `/seen` noted that network already.
- * A deleted account's sign-in token works for up to an hour more: its networks
- * are counted already, under its hash, so nothing is written or held here.
+ * A deleted account's sign-in token works for up to an hour more, under the same
+ * limits: it counts as the one its deletion moved to its hash, never by its ID.
  */
 export async function unverifiedLimit(
   env: CloudEnv,
@@ -63,7 +64,6 @@ export async function unverifiedLimit(
   waitUntil?: CloudWaitUntil,
 ) {
   const none = { refusal: null, soft: false };
-  if (account.deleted_at != null) return none;
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
   if (!(await isUnverifiedFreeAccount(env, account))) return none;
   let hash = await clientPrefixHash(env, request);
@@ -75,9 +75,11 @@ export async function unverifiedLimit(
   // Distinct accounts roll over the last 24h/7d by last activity. Operation
   // counts use fixed UTC hours and include rejected attempts.
   const hour = Math.floor(now / HOUR);
+  const gone = await deletedAccountKey(account.user_id);
   const [, , counts, window] = await env.DB.batch<Record<string, number>>([
-    env.DB.prepare(`insert into cloud_unverified_ip_accounts values (?,?,?)
-      on conflict(ip_prefix_hash,user_id) do update set created_at = excluded.created_at`).bind(hash, account.user_id, now),
+    env.DB.prepare(`insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)
+      select ?3, case when ${ACCOUNT_DELETED_SQL} then ?2 else ?1 end, ?4 where true
+      on conflict(ip_prefix_hash,user_id) do update set created_at = excluded.created_at`).bind(account.user_id, gone, hash, now),
     env.DB.prepare(`insert into cloud_unverified_ip_windows values (?,?,?,1)
       on conflict(ip_prefix_hash,window_hour,kind) do update set count = count + 1`).bind(hash, hour, kind),
     env.DB.prepare(`select count(*) as week, sum(created_at >= ?) as day from cloud_unverified_ip_accounts
@@ -88,7 +90,7 @@ export async function unverifiedLimit(
   const hard = day >= 20 || Number(window.results[0].count) > HOURLY_CAP[kind];
   if (hard) {
     logCloud("cloud.unverified_ip_rate_limited", { kind });
-    captureCloudSafety(env, waitUntil, account.user_id, "unverified_ip_rate_limited", kind, now, { operation: kind });
+    captureCloudSafety(env, waitUntil, account.deleted_at == null ? account.user_id : gone, "unverified_ip_rate_limited", kind, now, { operation: kind });
   }
   // A fresh network cannot undo a prior restriction or a recent global trip.
   const soft = week > CROWDED_NETWORK_ACCOUNTS || (kind === "cloud_create" && !hard && await tightUnverifiedCreates(env, account.user_id, now));

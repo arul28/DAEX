@@ -497,8 +497,8 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
   const metadata = objectOf(session.metadata);
   const userId = textOf(session.client_reference_id) ?? textOf(metadata?.ade_user_id);
   if (!userId) return false;
-  const live = await env.DB.prepare(`select 1 as one from cloud_accounts where user_id = ?1 and deleted_at is null
-    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<{ one: number }>();
+  const live = await env.DB.prepare(`select free_card_unlocked_at from cloud_accounts where user_id = ?1 and deleted_at is null
+    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<{ free_card_unlocked_at: number | null }>();
   if (!live) {
     logCloud("cloud.free_unlock_no_account", { status: textOf(session.status) });
     return false;
@@ -515,13 +515,11 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_setup_intent", { userId });
     return false;
   }
+  if (live.free_card_unlocked_at != null) return false;
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
-  const known = await env.DB.prepare(`
-    select (select kind from cloud_owner_alerts where alert_key = ?) as refused, (select free_card_unlocked_at from cloud_accounts where user_id = ?) as unlocked_at
-  `).bind(refusedKey, userId).first<{ refused: string | null; unlocked_at: number | null }>();
-  if (known?.unlocked_at != null) return false;
-  if (known?.refused != null) {
-    if (known.refused !== REFUSED_TOLD) await tellCardRefused(env, userId, refusedKey, known.refused.endsWith(":taken"));
+  const refused = await env.DB.prepare("select kind from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ kind: string }>();
+  if (refused) {
+    if (refused.kind !== REFUSED_TOLD) await tellCardRefused(env, userId, refusedKey, refused.kind.endsWith(":taken"));
     return false;
   }
   const intent = await stripeRequest(env, "GET", `/setup_intents/${encodeURIComponent(setupIntentId)}?expand[]=payment_method`);

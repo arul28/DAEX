@@ -1,4 +1,4 @@
-import { deletedAccountKey, deletedKeyOf, isDeletedAccountKey } from "./accountDeletion";
+import { deletedAccountKey, deletedKeyOf, isDeletedAccountKey } from "./deletedAccount";
 import { workerKeyedHash } from "./freePlan";
 import { clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../../../worker-common/src/crypto";
@@ -60,6 +60,7 @@ const emailHashes = new Map<string, { hash: string; until: number }>();
 
 /** The account's email as the block list keeps it (null without one), and whether Clerk has no such account. */
 export async function blockEmailOf(env: CloudEnv, userId: string): Promise<{ hash: string | null; missing: boolean }> {
+  if (isDeletedAccountKey(userId)) return { hash: null, missing: true };
   if (!env.CLERK_SECRET_KEY?.trim()) return { hash: null, missing: false };
   const cached = emailHashes.get(userId);
   if (cached && cached.until > Date.now()) return { hash: cached.hash, missing: false };
@@ -115,13 +116,15 @@ export function forgetNotBlocked(userId: string): void {
 /** SQL that is true when the account in `userIdSql` is not on the block list, for an account select. */
 export const notBlockedSql = (userIdSql: string): string => `not exists (select 1 from cloud_blocks where cloud_blocks.user_id = ${userIdSql})`;
 
-/** The accounts of `userIds` on the block list, in one read. */
+/** The accounts of `userIds` on the block list, by their ID or their key once deleted, in one read. */
 export async function blockedUsersAmong(env: CloudDb, userIds: Iterable<string>): Promise<Set<string>> {
   const ids = [...new Set(userIds)];
   if (ids.length === 0) return new Set();
+  const keys = await Promise.all(ids.map(deletedAccountKey));
   const rows = await env.DB.prepare("select distinct user_id from cloud_blocks where user_id in (select value from json_each(?))")
-    .bind(JSON.stringify(ids)).all<{ user_id: string }>();
-  return new Set((rows.results ?? []).map((row) => row.user_id));
+    .bind(JSON.stringify([...ids, ...keys])).all<{ user_id: string }>();
+  const listed = new Set((rows.results ?? []).map((row) => row.user_id));
+  return new Set(ids.filter((id, index) => listed.has(id) || listed.has(keys[index]!)));
 }
 
 /** Whether a card is on the block list. */
@@ -176,10 +179,13 @@ async function launchRateRefusal(env: CloudEnv, userId: string, now: number, wai
 
 /** Saved once per account, kind and hour: a client retrying in a loop must not write a row per try. */
 async function rateLimited(env: CloudEnv, userId: string, what: "creates" | "launches", count: number, now: number, waitUntil: CloudWaitUntil): Promise<void> {
-  captureCloudSafety(env, waitUntil, userId, "rate_limited", what, now);
+  // A deleted account's sign-in token still works for up to an hour.
+  const who = await deletedKeyOf(env, userId) ?? userId;
+  captureCloudSafety(env, waitUntil, who, "rate_limited", what, now);
+  const keyFor = (id: string): string => `rate_limited:${what}:${id}:${Math.floor(now / HOUR_MS)}`;
   // A record, not an email: it never gets `sent_at`, so it is never taken over.
-  const claimed = await claimAlertKey(env, `rate_limited:${what}:${userId}:${Math.floor(now / HOUR_MS)}`, "rate_limited", userId, now, false);
-  if (claimed) await reportCloudAbuse(env, "rate_limited", userId, { what, count }, now);
+  const claimed = await claimAlertKey(env, await alertKeysOf(keyFor(userId), userId, keyFor(who)), "rate_limited", who, now, false);
+  if (claimed) await reportCloudAbuse(env, "rate_limited", who, { what, count }, now);
 }
 
 /* ---- One free unlock per card ---- */
@@ -239,23 +245,28 @@ export async function claimCardForFreeUnlock(env: CloudEnv, userId: string, fing
 /** A claim this old with no `sent_at` belongs to a try that died before it sent or gave the key back. */
 const ABANDONED_ALERT_CLAIM_MS = 30 * 60_000;
 
+/** The key an event is kept under, and the other one it can be under: an account's deletion moves its keys to its hash (`accountDeletion.ts`). */
+type AlertKeys = { key: string; twin: string };
+
+/** `made`: the key as the event about `userId` was made. `key`: the one to write, which has the hash once the account is deleted. */
+const alertKeysOf = async (made: string, userId: string | null, key = made): Promise<AlertKeys> =>
+  ({ key, twin: key === made && userId ? made.replaceAll(userId, await deletedAccountKey(userId)) : made });
+
 /**
- * Takes `key` for one alert. False when it was taken already: the event was
+ * Takes `keys.key` for one alert. False when it was taken already: the event was
  * alerted, or another try is sending it now. A claim left unsent for
  * {@link ABANDONED_ALERT_CLAIM_MS} (its give-back failed too) is taken over,
  * so a database hiccup can't silence the alert for good. `takeOver` false
- * (a once-only record with no email) never takes a key over. An account's
- * deletion moves its keys to its hash (`accountDeletion.ts`): one there was
- * alerted too, for a sign-in token that still works after the deletion.
+ * (a once-only record with no email) never takes a key over. One under its
+ * other key (`keys.twin`) was alerted too, or is being sent.
  */
-async function claimAlertKey(env: CloudDb, key: string, kind: string, userId: string | null, now: number, takeOver = true): Promise<boolean> {
-  const keptKey = userId ? key.replaceAll(userId, await deletedAccountKey(userId)) : key;
+async function claimAlertKey(env: CloudDb, { key, twin }: AlertKeys, kind: string, userId: string | null, now: number, takeOver = true): Promise<boolean> {
   const result = await env.DB.prepare(`
     insert into cloud_owner_alerts (alert_key, kind, user_id, created_at)
     select ?1, ?2, ?3, ?4 where ?7 = ?1 or not exists (select 1 from cloud_owner_alerts where alert_key = ?7)
     on conflict (alert_key) do update set created_at = excluded.created_at
     where ?5 = 1 and cloud_owner_alerts.sent_at is null and cloud_owner_alerts.created_at < ?6
-  `).bind(key, kind, userId, now, takeOver ? 1 : 0, now - ABANDONED_ALERT_CLAIM_MS, keptKey).run();
+  `).bind(key, kind, userId, now, takeOver ? 1 : 0, now - ABANDONED_ALERT_CLAIM_MS, twin).run();
   return (result.meta.changes ?? 0) === 1;
 }
 
@@ -336,19 +347,20 @@ export type OwnerAlert = {
   abuse?: boolean;
 };
 
-/** Gives an alert's key back, so the next time the event is seen it is tried again. */
-async function giveBackAlertKey(env: CloudDb, key: string): Promise<void> {
-  await env.DB.prepare("delete from cloud_owner_alerts where alert_key = ? and sent_at is null").bind(key).run();
+/** Gives an alert's key back, so the next time the event is seen it is tried again. A deletion during the send moved it to its twin. */
+async function giveBackAlertKey(env: CloudDb, { key, twin }: AlertKeys): Promise<void> {
+  await env.DB.prepare("delete from cloud_owner_alerts where alert_key in (?, ?) and sent_at is null").bind(key, twin).run();
 }
 
 /**
  * Whether an abuse row was already saved for this alert, by an earlier try
- * whose key was given back. The row keeps a hash of the key, never the key.
+ * whose key was given back. The row keeps a hash of the key, never the key. It
+ * is still under the event's own account (`madeFor`) until its deletion moves it.
  */
-async function abuseAlreadySaved(env: CloudDb, alert: OwnerAlert, keyHash: string): Promise<boolean> {
+async function abuseAlreadySaved(env: CloudDb, alert: OwnerAlert, madeFor: string | null, keyHash: string): Promise<boolean> {
   const row = await env.DB.prepare(`
-    select 1 as one from cloud_abuse_events where user_id is ? and kind = ? and json_extract(detail_json, '$.alert') = ? limit 1
-  `).bind(alert.userId, alert.kind, keyHash).first<{ one: number }>();
+    select 1 as one from cloud_abuse_events where (user_id is ? or user_id is ?) and kind = ? and json_extract(detail_json, '$.alert') = ? limit 1
+  `).bind(alert.userId, madeFor, alert.kind, keyHash).first<{ one: number }>();
   return row != null;
 }
 
@@ -359,7 +371,7 @@ async function abuseAlreadySaved(env: CloudDb, alert: OwnerAlert, keyHash: strin
 async function withoutDeletedId(env: CloudDb, alert: OwnerAlert): Promise<OwnerAlert> {
   const { userId } = alert;
   const gone = userId ? await deletedKeyOf(env, userId) : null;
-  if (!userId || !gone) return alert;
+  if (!userId || !gone || gone === userId) return alert;
   const hide = (text: string): string => text.replaceAll(userId, gone);
   return {
     ...alert,
@@ -380,16 +392,16 @@ async function withoutDeletedId(env: CloudDb, alert: OwnerAlert): Promise<OwnerA
  * Sentry event. Never names a deleted account by its ID. Never throws.
  */
 export async function sendOwnerAlert(env: OwnerAlertEnv, event: OwnerAlert, now: number, waitUntil?: CloudWaitUntil): Promise<void> {
-  let claimed = false;
-  let alert = event;
+  let claimed: AlertKeys | null = null;
   try {
-    alert = await withoutDeletedId(env, event);
-    claimed = await claimAlertKey(env, alert.key, alert.kind, alert.userId, now);
+    const alert = await withoutDeletedId(env, event);
+    const keys = await alertKeysOf(event.key, event.userId, alert.key);
+    if (await claimAlertKey(env, keys, alert.kind, alert.userId, now)) claimed = keys;
     if (!claimed) return;
     if (alert.abuse) {
       // Of the key as the event was made, so a row saved before the account's deletion is still found after it.
       const keyHash = (await sha256Hex(event.key)).slice(0, 16);
-      if (!(await abuseAlreadySaved(env, alert, keyHash))) {
+      if (!(await abuseAlreadySaved(env, alert, event.userId, keyHash))) {
         await reportCloudAbuse(
           env,
           alert.kind,
@@ -413,20 +425,19 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, event: OwnerAlert, now:
     ].join("\n");
     const result = await sendCloudEmail(env, { owner: true, subject: alert.subject, text });
     if (result === "failed") {
-      await giveBackAlertKey(env, alert.key);
-      claimed = false;
+      await giveBackAlertKey(env, keys);
+      claimed = null;
       return;
     }
-    await env.DB.prepare("update cloud_owner_alerts set sent_at = ? where alert_key = ?").bind(now, alert.key).run();
-    claimed = false;
+    await env.DB.prepare("update cloud_owner_alerts set sent_at = ? where alert_key in (?, ?)").bind(now, keys.key, keys.twin).run();
+    claimed = null;
     // Once the key is kept, so a retried send never counts the step twice.
-    // A deleted account's counts for no person.
-    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId && isDeletedAccountKey(alert.userId) ? null : alert.userId, alert.step, alert.key, now, alert.safetyExtra);
+    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId, alert.step, alert.key, now, alert.safetyExtra);
   } catch (error) {
-    reportCloudFailure("cloud.owner_alert_failed", { alert: alert.kind, message: error instanceof Error ? error.message : "unknown" });
+    reportCloudFailure("cloud.owner_alert_failed", { alert: event.kind, message: error instanceof Error ? error.message : "unknown" });
     if (claimed) {
-      await giveBackAlertKey(env, alert.key).catch((giveBackError: unknown) => {
-        reportCloudFailure("cloud.owner_alert_give_back_failed", { alert: alert.kind, message: giveBackError instanceof Error ? giveBackError.message : "unknown" });
+      await giveBackAlertKey(env, claimed).catch((giveBackError: unknown) => {
+        reportCloudFailure("cloud.owner_alert_give_back_failed", { alert: event.kind, message: giveBackError instanceof Error ? giveBackError.message : "unknown" });
       });
     }
   }
