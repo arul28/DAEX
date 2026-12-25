@@ -943,26 +943,23 @@ type WorkGroupMember = {
 type WorkGroupChat = Pick<WorkGroupWriteTarget, "sessionId" | "binding">;
 
 /**
- * Sets one group on each chat. Answers with the chats that took it. Every call
- * names its machine: a change can wait for an earlier one, and the window can
- * show another tab by then.
+ * Sets one group on each chat. Every call names its machine: a change can wait
+ * for an earlier one, and the window can show another tab by then.
  */
 async function setWorkGroupOnEach(
   origin: WorkGroupWriteOrigin,
   chats: ReadonlyArray<WorkGroupChat>,
   group: SessionWorkGroup | null,
-): Promise<WorkGroupChanges> {
-  const landed = new Map<string, SessionWorkGroup | null>();
+  landed: Map<string, SessionWorkGroup | null>,
+): Promise<void> {
   await Promise.all(chats.map(async ({ sessionId, binding }) => {
     if (await assignSessionWorkGroup(sessionId, group, binding ?? origin.binding)) landed.set(sessionId, group);
   }));
-  return landed;
 }
 
 /**
  * Changes whole groups, with one call for each group on each machine that can
- * have part of it. Answers with the new group of each chat the change reached.
- * A chat its machine has in none of these groups stays as it is there: the
+ * have part of it. A chat its machine has in none of these groups stays as it is there: the
  * change that put it here on screen failed, and the person was told.
  */
 async function changeWorkGroupsOnMachines(args: {
@@ -971,6 +968,7 @@ async function changeWorkGroupsOnMachines(args: {
   chats: ReadonlyArray<WorkGroupChat>;
   /** The group each chat's machine has it in. */
   confirmed: WorkGroupChanges;
+  landed: Map<string, SessionWorkGroup | null>;
   /** Machines that can have chats of these groups that are not in `chats`. */
   ownerBindings: ReadonlyArray<OpenProjectBinding | null>;
   actionLabel: string;
@@ -980,7 +978,7 @@ async function changeWorkGroupsOnMachines(args: {
   invoke: (groupId: string, pin: OpenProjectBinding | null) => Promise<boolean>;
   /** What a machine turns one of these groups into. */
   changed: (groupId: string) => SessionWorkGroup | null;
-}): Promise<WorkGroupChanges> {
+}): Promise<void> {
   const machineKey = (pin: OpenProjectBinding | null) => machineOutsideTab(args.origin, pin)?.key ?? "__local__";
   const machines = new Map<string, OpenProjectBinding | null>();
   for (const pin of [...args.chats.map(({ binding }) => binding), ...args.ownerBindings]) {
@@ -995,16 +993,18 @@ async function changeWorkGroupsOnMachines(args: {
   });
 
   let firstError: unknown = null;
-  const landedCalls = new Set<string>();
   await Promise.all([...machines].flatMap(([key, pin]) => args.groupIds.map(async (groupId) => {
     const callKey = `${key}\0${groupId}`;
+    const land = () => {
+      for (const chat of reached) if (chat.callKey === callKey) args.landed.set(chat.sessionId, args.changed(groupId));
+    };
     try {
-      if (await args.invoke(groupId, pin ?? args.origin.binding)) landedCalls.add(callKey);
+      if (await args.invoke(groupId, pin ?? args.origin.binding)) land();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error ?? "");
       if (/Workstream group ['"][^'"]+['"] was not found\./i.test(message)) {
         if (args.treatNotFoundAsSuccess) {
-          landedCalls.add(callKey);
+          land();
           return;
         }
         // No listed chat is in this group on this machine, so not finding it is expected.
@@ -1021,9 +1021,6 @@ async function changeWorkGroupsOnMachines(args: {
       message: plainErrorText(firstError, args.errorFallback),
     });
   }
-  return new Map(reached
-    .filter(({ callKey }) => landedCalls.has(callKey))
-    .map(({ sessionId, groupId }) => [sessionId, args.changed(groupId)]));
 }
 
 /** Reads other machines' chats again after a change, landed or not. */
@@ -2085,13 +2082,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     tab: () => workGroupWriteOrigin(appStoreRef.current.getState()),
     keepTabRows: (changes, { projectStateKey: key, binding }) => {
       patchSessionListCacheWorkGroups(binding, key, changes);
-      appStoreRef.current.setState((prev) => {
-        const rows = key ? prev.sessionsCacheByProject[key] : undefined;
-        const next = rows && withSessionWorkGroups(rows, changes);
-        return !key || !next || next === rows
-          ? prev
-          : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
-      });
+      // The root store keeps the list of a tab that was dropped from memory.
+      for (const store of new Set([appStoreRef.current, rootAppStoreApi])) {
+        store.setState((prev) => {
+          const rows = key ? prev.sessionsCacheByProject[key] : undefined;
+          const next = rows && withSessionWorkGroups(rows, changes);
+          return !key || !next || next === rows
+            ? prev
+            : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
+        });
+      }
     },
     showTabRows: (changes, state) => {
       holdWorkGroups(pendingWorkGroupsRef.current, changes, state, Date.now());
@@ -2139,7 +2139,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (members.length === 0) return;
       const origin = workGroupWriteOrigin(appStore.getState());
       const targets = workGroupTargets(origin, members, () => nextGroup);
-      await workGroupWriter.write(origin, targets, () => setWorkGroupOnEach(origin, targets, nextGroup));
+      await workGroupWriter.write(origin, targets, ({ landed }) => setWorkGroupOnEach(origin, targets, nextGroup, landed));
       refreshForeignWorkGroups(origin, targets);
     },
     [appStore, workGroupTargets, workGroupWriter],
@@ -2156,11 +2156,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const origin = workGroupWriteOrigin(appStore.getState());
       const targets = workGroupTargets(origin, args.members, () => null);
       const api = window.ade?.sessions?.dissolveWorkGroup;
-      await workGroupWriter.write(origin, targets, (confirmed) => changeWorkGroupsOnMachines({
+      await workGroupWriter.write(origin, targets, ({ confirmed, landed }) => changeWorkGroupsOnMachines({
         origin,
         groupIds,
         chats: targets,
         confirmed,
+        landed,
         ownerBindings: args.ownerBindings,
         actionLabel: "dissolve workstream group",
         errorTitle: "Could not ungroup workstream group",
@@ -2191,17 +2192,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const origin = workGroupWriteOrigin(appStore.getState());
       const { updated } = args;
       const patch = { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null };
-      const targets = workGroupTargets(origin, args.members, (current) => ({
-        id: args.selfHealSplitIds ? updated.id : current?.id ?? updated.id,
-        ...patch,
-      }));
+      // Each chat keeps showing the id it has: an ungroup made before this lands
+      // names the ids on screen.
+      const targets = workGroupTargets(origin, args.members, (current) => ({ id: current?.id ?? updated.id, ...patch }));
       const api = window.ade?.sessions?.updateWorkGroup;
-      await workGroupWriter.write(origin, targets, async (confirmed) => {
-        const landed = await changeWorkGroupsOnMachines({
+      await workGroupWriter.write(origin, targets, async ({ confirmed, landed, signal }) => {
+        await changeWorkGroupsOnMachines({
           origin,
           groupIds,
           chats: targets,
           confirmed,
+          landed,
           ownerBindings: args.ownerBindings,
           actionLabel: "update workstream group",
           errorTitle: "Could not update workstream group",
@@ -2213,11 +2214,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           },
           changed: (id) => ({ id, ...patch }),
         });
-        if (!args.selfHealSplitIds) return landed;
+        if (!args.selfHealSplitIds || signal.aborted) return;
         // One group made on several machines has an id from each. Its chats get
         // one id here, before a change that waits for this one names the group.
         const split = targets.filter(({ sessionId }) => (landed.get(sessionId)?.id ?? updated.id) !== updated.id);
-        return new Map([...landed, ...await setWorkGroupOnEach(origin, split, { id: updated.id, ...patch })]);
+        await setWorkGroupOnEach(origin, split, { id: updated.id, ...patch }, landed);
       });
       refreshForeignWorkGroups(origin, targets, args.ownerBindings);
     },

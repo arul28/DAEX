@@ -15,6 +15,7 @@ import {
   workGroupWriteOrigin,
   type HeldWorkGroup,
   type WorkGroupChanges,
+  type WorkGroupSend,
 } from "./workGroupWrites";
 
 const machine = (name: string) => ({
@@ -59,7 +60,7 @@ function openTab() {
     },
     showForeignRows: patchCrossMachineSessionsWorkGroup,
   });
-  const move = (next: SessionWorkGroup | null, send: (confirmed: WorkGroupChanges) => Promise<WorkGroupChanges>) => writer.write(
+  const move = (next: SessionWorkGroup | null, send: WorkGroupSend) => writer.write(
     origin,
     [
       { sessionId: "own", binding: studio, current: tab.group, next },
@@ -77,13 +78,12 @@ const laptopReads = (workGroup: SessionWorkGroup | null) =>
   reconcileCrossMachineOptimisticSessions(laptop, [chat("far", workGroup)])[0]?.workGroup ?? null;
 
 function deferred() {
-  let resolve!: (landed: WorkGroupChanges) => void;
-  const promise = new Promise<WorkGroupChanges>((done) => { resolve = done; });
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
 
-const bothTook = (workGroup: SessionWorkGroup | null): WorkGroupChanges => new Map([["own", workGroup], ["far", workGroup]]);
-const nobodyTook: WorkGroupChanges = new Map();
+const both = (workGroup: SessionWorkGroup | null): WorkGroupChanges => new Map([["own", workGroup], ["far", workGroup]]);
 
 beforeEach(() => {
   resetCrossMachineLaneSyncForTest();
@@ -115,27 +115,26 @@ describe("createWorkGroupWriter", () => {
     const two = tabs === 2 ? openTab() : one;
     const slow = deferred();
     const sent: Array<[string, WorkGroupChanges]> = [];
-    const first = one.move(group("first"), (confirmed) => {
+    const first = one.move(group("first"), async ({ confirmed, landed }) => {
       sent.push(["first", confirmed]);
-      return slow.promise;
+      await slow.promise;
+      landed.set("own", group("first")).set("far", group("first"));
     });
-    const second = two.move(group("second"), async (confirmed) => {
-      sent.push(["second", confirmed]);
-      return nobodyTook;
-    });
+    const second = two.move(group("second"), async ({ confirmed }) => { sent.push(["second", confirmed]); });
     // The newest choice shows at once, but waits its turn.
     expect(two.tab.group).toEqual(group("second"));
     expect(laptopGroup()).toEqual(group("second"));
     await new Promise(setImmediate);
-    expect(sent).toEqual([["first", bothTook(group("start"))]]);
+    expect(sent).toEqual([["first", both(group("start"))]]);
 
-    slow.resolve(bothTook(group("first")));
+    slow.resolve();
     await Promise.all([first, second]);
-    expect(sent[1]).toEqual(["second", bothTook(group("first"))]);
+    expect(sent[1]).toEqual(["second", both(group("first"))]);
     expect(one.tab.group).toEqual(group("first"));
     expect(two.tab.group).toEqual(group("first"));
     expect(laptopGroup()).toEqual(group("first"));
-    expect(two.tab.held.size).toBe(0);
+    // Also in the tab whose change was overtaken: its hold would hide the newer group.
+    expect([one.tab.held.size, two.tab.held.size]).toEqual([0, 0]);
   });
 
   it.each([
@@ -149,7 +148,7 @@ describe("createWorkGroupWriter", () => {
 
     tab.shows = shows;
     tab.group = group("on screen");
-    answer.resolve(nobodyTook);
+    answer.resolve();
     await write;
 
     expect(tab.group).toEqual(onScreen);
@@ -165,36 +164,44 @@ describe("createWorkGroupWriter", () => {
     expect(tab.group).toEqual(group("start"));
     expect(laptopGroup()).toEqual(group("start"));
 
-    await move(group("next"), async () => bothTook(group("next")));
+    await move(group("next"), async ({ landed }) => { landed.set("own", group("next")).set("far", group("next")); });
     expect(tab.group).toEqual(group("next"));
     expect(laptopReads(group("start"))).toEqual(group("next"));
   });
 
-  it("gives up on an unanswered change: the next one goes out, and the machine's answers show again", async () => {
+  it("gives up on a machine that never answers: what the other one took stays, and the next change goes out", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const { tab, move } = openTab();
     const ownReads = () => applyHeldWorkGroup(tab.held, chat("own", group("start")), Date.now()).workGroup;
-    const sent: string[] = [];
-    const neverAnswers = (name: string) => () => {
-      sent.push(name);
-      return new Promise<WorkGroupChanges>(() => undefined);
-    };
-    const first = move(null, neverAnswers("first"));
-    const second = move(group("second"), neverAnswers("second"));
+    const sent: Array<Parameters<WorkGroupSend>[0]> = [];
+    const first = move(null, (write) => {
+      sent.push(write);
+      write.landed.set("own", null);
+      return new Promise(() => undefined);
+    });
+    const second = move(group("second"), (write) => {
+      sent.push(write);
+      return new Promise(() => undefined);
+    });
 
     await vi.advanceTimersByTimeAsync(WORK_GROUP_WRITE_MAX_MS - 1);
-    expect(sent).toEqual(["first"]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.signal.aborted).toBe(false);
     expect(ownReads()).toEqual(group("second"));
     expect(laptopReads(group("start"))).toEqual(group("second"));
     await vi.advanceTimersByTimeAsync(1);
     await first;
-    expect(sent).toEqual(["first", "second"]);
+    // The first one may still wake up: it is told to send nothing more.
+    expect(sent.map(({ signal }) => signal.aborted)).toEqual([true, false]);
+    expect(sent[1]!.confirmed).toEqual(new Map([["own", null], ["far", group("start")]]));
     // The change still has its own time: the wait did not use it up.
     expect(ownReads()).toEqual(group("second"));
     expect(laptopReads(group("start"))).toEqual(group("second"));
 
     await vi.advanceTimersByTimeAsync(WORK_GROUP_WRITE_MAX_MS);
     await second;
+    expect(tab.group).toBeNull();
+    expect(laptopGroup()).toEqual(group("start"));
     expect(ownReads()).toEqual(group("start"));
     expect(laptopReads(group("start"))).toEqual(group("start"));
   });

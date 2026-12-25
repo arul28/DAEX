@@ -83,6 +83,16 @@ export type WorkGroupWriteTarget = {
   next: SessionWorkGroup | null;
 };
 
+/** Sends one change to the machines that own its chats. */
+export type WorkGroupSend = (write: {
+  /** The group each chat's machine has by now: not always the one on screen when the person made this change. */
+  confirmed: WorkGroupChanges;
+  /** To fill with the new group of each chat as soon as its machine took it: another machine may never answer. */
+  landed: Map<string, SessionWorkGroup | null>;
+  /** Aborted when the change is over, also without an answer: a newer one can be on its way, so send nothing more. */
+  signal: AbortSignal;
+}) => Promise<void>;
+
 type Write = { confirmed: { workGroup: SessionWorkGroup | null }; done: Promise<void> };
 
 /** The newest unfinished write of each chat, over every Work page: two project tabs can list the same chat. */
@@ -102,7 +112,7 @@ export function createWorkGroupWriter(view: {
   showTabRows: (changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
   showForeignRows: (binding: OpenProjectBinding, changes: WorkGroupChanges, state: WorkGroupHoldState) => void;
 }) {
-  type Row = { target: WorkGroupWriteTarget; workGroup: SessionWorkGroup | null };
+  type Row = { target: WorkGroupWriteTarget; workGroup: SessionWorkGroup | null; newest: boolean };
   /** The write that decides what this page shows for each chat: its own newest. */
   const shown = new Map<string, Write>();
 
@@ -111,14 +121,16 @@ export function createWorkGroupWriter(view: {
     const kept = new Map<string, SessionWorkGroup | null>();
     const tabRows = new Map<string, SessionWorkGroup | null>();
     const foreign = new Map<string, { machine: OpenProjectBinding; changes: Map<string, SessionWorkGroup | null> }>();
-    for (const { target: { sessionId, binding }, workGroup } of rows) {
+    for (const { target: { sessionId, binding }, workGroup, newest } of rows) {
       const machine = binding ?? origin.binding;
-      const wasForeign = machineOutsideTab(origin, binding) !== null;
-      if (!wasForeign) kept.set(sessionId, workGroup);
-      const inTab = machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey;
-      if (inTab) tabRows.set(sessionId, workGroup);
-      // Also for a chat that was foreign when the change began: its hold is in that store.
-      if (machine && (wasForeign || !inTab)) {
+      if (!machineOutsideTab(origin, binding)) kept.set(sessionId, workGroup);
+      if (machine ? machine.key === tab.binding?.key : tab.projectStateKey === origin.projectStateKey) {
+        tabRows.set(sessionId, workGroup);
+      }
+      // Also for the tab's own chats: the tab can move to another machine's copy
+      // and back meanwhile, and no hold may stay behind there. Every page shares
+      // that store, so only the newest change to a chat, from any page, shows in it.
+      if (machine && newest) {
         const entry = foreign.get(machine.key) ?? { machine, changes: new Map() };
         entry.changes.set(sessionId, workGroup);
         foreign.set(machine.key, entry);
@@ -130,16 +142,11 @@ export function createWorkGroupWriter(view: {
   };
 
   return {
-    /**
-     * Shows `targets`, then calls `send` once every earlier change to the same
-     * chats has ended, with the group each chat's machine has by then: not
-     * always the one on screen when the person made this change. `send` answers
-     * with the new group of each chat that took it.
-     */
+    /** Shows `targets`, then calls `send` once every earlier change to the same chats has ended. */
     async write(
       origin: WorkGroupWriteOrigin,
       targets: ReadonlyArray<WorkGroupWriteTarget>,
-      send: (confirmed: WorkGroupChanges) => Promise<WorkGroupChanges>,
+      send: WorkGroupSend,
     ): Promise<void> {
       const earlier = targets.map(({ sessionId }) => newestWrites.get(sessionId));
       let finish!: () => void;
@@ -154,14 +161,16 @@ export function createWorkGroupWriter(view: {
         newestWrites.set(sessionId, writes[index]!);
         shown.set(sessionId, writes[index]!);
       });
+      const isNewest = (index: number) => newestWrites.get(targets[index]!.sessionId) === writes[index];
       const showNext = () => show(
         origin,
         targets
-          .filter(({ sessionId }, index) => shown.get(sessionId) === writes[index])
-          .map((target) => ({ target, workGroup: target.next })),
+          .map((target, index) => ({ target, workGroup: target.next, newest: isNewest(index) }))
+          .filter(({ target }, index) => shown.get(target.sessionId) === writes[index]),
         "writing",
       );
-      let landed: WorkGroupChanges = new Map();
+      const landed = new Map<string, SessionWorkGroup | null>();
+      const over = new AbortController();
       let giveUp: ReturnType<typeof setTimeout> | undefined;
       try {
         showNext();
@@ -170,29 +179,34 @@ export function createWorkGroupWriter(view: {
           // Several slow changes can take longer than a hold lasts.
           showNext();
         }
-        landed = await Promise.race([
-          send(new Map(targets.map(({ sessionId }, index) => [sessionId, writes[index]!.confirmed.workGroup]))),
-          new Promise<WorkGroupChanges>((resolve) => {
-            giveUp = setTimeout(() => resolve(new Map()), WORK_GROUP_WRITE_MAX_MS);
+        await Promise.race([
+          send({
+            confirmed: new Map(targets.map(({ sessionId }, index) => [sessionId, writes[index]!.confirmed.workGroup])),
+            landed,
+            signal: over.signal,
           }),
+          new Promise<void>((resolve) => { giveUp = setTimeout(resolve, WORK_GROUP_WRITE_MAX_MS); }),
         ]);
       } finally {
         clearTimeout(giveUp);
+        over.abort();
         const settled: Row[] = [];
-        const failed: Row[] = [];
+        const released: Row[] = [];
         targets.forEach((target, index) => {
           const { sessionId } = target;
           const write = writes[index]!;
           const took = landed.has(sessionId);
           if (took) write.confirmed.workGroup = landed.get(sessionId) ?? null;
-          if (newestWrites.get(sessionId) === write) newestWrites.delete(sessionId);
+          const newest = isNewest(index);
+          if (newest) newestWrites.delete(sessionId);
           if (shown.get(sessionId) !== write) return;
           shown.delete(sessionId);
-          (took ? settled : failed).push({ target, workGroup: write.confirmed.workGroup });
+          // A change that another page overtook holds nothing: the next read brings the newer one.
+          (took && newest ? settled : released).push({ target, workGroup: write.confirmed.workGroup, newest });
         });
         finish();
         show(origin, settled, "landed");
-        show(origin, failed, "released");
+        show(origin, released, "released");
       }
     },
   };
