@@ -22,17 +22,16 @@ export function createMusicMakeWay(args: {
   /** That pause was seen at the player: if it plays again now, someone started it. */
   let quiet = false;
   let touched = false;
-  /** Told to pause, and it has not answered yet: once is enough. */
-  let pausing = false;
+  /** Told to pause, and it has not answered yet: once is enough, and Play has to wait for it. */
+  let pausing: Promise<void> | null = null;
   let timer: NodeJS.Timeout | null = null;
 
   const pauseNow = () => {
     if (pausing || touched || !holds.size || !args.enabled() || !args.isPlaying()) return;
     paused = true;
     quiet = false;
-    pausing = true;
-    void args.pause().catch(() => {}).finally(() => {
-      pausing = false;
+    pausing = args.pause().then(() => {}, () => {}).finally(() => {
+      pausing = null;
     });
   };
 
@@ -49,12 +48,16 @@ export function createMusicMakeWay(args: {
       }
       holds.delete(who);
       if (holds.size) return;
-      timer = setTimeout(() => {
+      const ended = setTimeout(async () => {
+        await pausing;
+        // Held again while the pause was still on its way.
+        if (timer !== ended) return;
         timer = null;
-        if (paused && !touched && !args.isPlaying()) void args.play();
+        if (paused && !touched) void args.play();
         paused = false;
       }, RESUME_MS);
-      timer.unref?.();
+      timer = ended;
+      ended.unref?.();
     },
     /** The player reported something. A song that was still loading when the hold began pauses too. */
     playerChanged: (): void => {

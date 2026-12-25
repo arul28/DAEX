@@ -12,7 +12,7 @@ const UNREAD: ListPages = { items: [], total: null, next: 0, loading: true, erro
 
 /**
  * A long list, read page by page: the first page at once, more with `readOn()`,
- * and all of it while `whole` is true. Another `key` is another list. After an
+ * and all of it as long as `whole` is true. Another `key` is another list. After an
  * error `readOn()` goes on from where it stopped. `once`: no item comes twice in
  * this list, so one that does was moved to the next page by a new item on top.
  */

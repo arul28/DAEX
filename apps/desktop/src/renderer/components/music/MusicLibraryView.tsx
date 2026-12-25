@@ -64,11 +64,12 @@ const Tiles = React.memo(function Tiles({ items, onOpen, onPlay }: { items: Musi
 /** Library playlists and albums as a tile grid, songs as a virtual list; pages load as you scroll. */
 export function LibraryView({
   kind,
+  visible,
   nowPlayingId,
   isPlaying,
   onOpen,
   onPlayContainer,
-}: RowProps & { kind: MusicLibraryKind; onOpen: (item: MusicItem) => void; onPlayContainer: (item: MusicItem) => void }) {
+}: RowProps & { kind: MusicLibraryKind; visible: boolean; onOpen: (item: MusicItem) => void; onPlayContainer: (item: MusicItem) => void }) {
   const fields = sortFields(kind);
   const [sort, setSort] = useSort(`apple:${kind}`, fields);
   const [filter, setFilter] = React.useState("");
@@ -79,7 +80,7 @@ export function LibraryView({
   const pages = useListPages(
     `${kind}:${asked ?? ""}`,
     (offset, limit) => window.ade!.music!.library({ kind, offset, limit, sort: asked }),
-    sorted === "here" || Boolean(filter.trim()) || shuffling !== null,
+    (visible && (sorted === "here" || Boolean(filter.trim()))) || shuffling !== null,
     true,
   );
   const { error, loading, total, readOn } = pages;

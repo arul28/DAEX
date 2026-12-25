@@ -30,12 +30,12 @@ function songCount(read: number, total: number | null, done: boolean): string | 
 }
 
 /** An album or playlist: its hero and every song, virtualized. */
-export function DetailView({ item, onBack, nowPlayingId, isPlaying }: RowProps & { item: MusicItem; onBack: () => void }) {
+export function DetailView({ item, visible, onBack, nowPlayingId, isPlaying }: RowProps & { item: MusicItem; visible: boolean; onBack: () => void }) {
   const kind = item.kind === "album" ? "album" : "playlist";
   const pages = useListPages(
     `${kind}:${item.id}`,
     (offset, limit) => window.ade!.music!.tracks({ kind, id: item.id, library: item.library, offset, limit }),
-    true,
+    visible,
   );
   const { error, loading, total, readOn } = pages;
   const fields = sortFields("playlist");

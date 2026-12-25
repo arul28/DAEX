@@ -250,22 +250,22 @@ const talk = () => {
 /** The music waits a moment before it goes on. */
 const AFTER = 1_000;
 
-it("music is quiet for all of a call and a dictation, and goes on once, after the last of them", () => {
+it("music is quiet for all of a call and a dictation, and goes on once, after the last of them", async () => {
   const { player, way } = talk();
   way.hold("call:1", true);
   expect(player.playing).toBe(false);
   way.hold("dictation", true);
   way.hold("call:1", false);
-  vi.advanceTimersByTime(AFTER);
+  await vi.advanceTimersByTimeAsync(AFTER);
   expect(player.playing).toBe(false);
   way.hold("dictation", false);
   // The call moved to another window.
-  vi.advanceTimersByTime(100);
+  await vi.advanceTimersByTimeAsync(100);
   way.hold("call:2", true);
-  vi.advanceTimersByTime(AFTER);
+  await vi.advanceTimersByTimeAsync(AFTER);
   expect(player.playing).toBe(false);
   way.hold("call:2", false);
-  vi.advanceTimersByTime(AFTER);
+  await vi.advanceTimersByTimeAsync(AFTER);
   expect(player).toEqual({ playing: true, starts: 1 });
 });
 
@@ -274,12 +274,12 @@ it.each<[string, (all: ReturnType<typeof talk>) => void]>([
   ["the person touched it, or the computer went to sleep", ({ way }) => { way.hold("call", true); way.playerUsed(); }],
   ["a browser tab plays by now", ({ way }) => { way.hold("call", true); way.otherSound(); }],
   ["the tab started just after the call", ({ way }) => { way.hold("call", true); way.hold("call", false); way.otherSound(); }],
-])("music does not start by itself after a call when %s", (_why, before) => {
+])("music does not start by itself after a call when %s", async (_why, before) => {
   const all = talk();
   before(all);
   all.way.hold("call", true);
   all.way.hold("call", false);
-  vi.advanceTimersByTime(AFTER);
+  await vi.advanceTimersByTimeAsync(AFTER);
   expect(all.player).toEqual({ playing: false, starts: 0 });
 });
 

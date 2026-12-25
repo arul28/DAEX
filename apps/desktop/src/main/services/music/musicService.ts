@@ -357,6 +357,7 @@ export function createMusicService(args: {
     const prevState = p.state;
     const prevPlaying = p.isPlaying;
     const prevPosition = p.queuePosition;
+    const prevRepeat = p.repeat;
     if (typeof s.state === "string") p.state = PLAYBACK_STATES.has(s.state as MusicPlaybackState) ? (s.state as MusicPlaybackState) : "none";
     if (typeof s.isPlaying === "boolean") p.isPlaying = s.isPlaying;
     // The next song plays, so the one that failed is no longer news.
@@ -376,7 +377,7 @@ export function createMusicService(args: {
       if (id && id !== heard[0]) heard = [id, ...heard.filter((other) => other !== id)].slice(0, HEARD_SONGS);
     }
     if (typeof s.authorized === "boolean" && userToken) state.authorized = s.authorized;
-    if (p.queuePosition !== prevPosition) giveMore();
+    if (p.queuePosition !== prevPosition || p.repeat !== prevRepeat) giveMore();
     if (p.state === "completed" && prevState !== "completed" && stationAfter) {
       void command({ type: "playCollection", kind: "station", id: stationAfter });
     }
@@ -387,8 +388,9 @@ export function createMusicService(args: {
   /** Only a part of a long list is in the player: near its end comes the next part. */
   const giveMore = () => {
     const p = state.playback;
-    // A shorter queue has its whole list.
-    if (!host || !list || filling || p.queueLength < PAGE_SONGS || p.queueLength - p.queuePosition > SONGS_LEFT) return;
+    if (!host || !list || filling || p.queueLength - p.queuePosition > SONGS_LEFT) return;
+    // The player has the whole list.
+    if (list.more === null && p.queueLength >= list.songs.length) return;
     void fillQueue(host, list, false);
   };
 
@@ -731,6 +733,12 @@ export function createMusicService(args: {
     sendQueue(s, ({ ids, index }, songIsGone) =>
       h.request<HostState>("playItems", { ids, index, position: songIsGone ? 0 : s.position, play: false }));
 
+  /** Whether that much of the list was read: the song `id`, and `songs` more after it. */
+  const readPast = (l: PlayedList, id: string | undefined, songs: number) => () => {
+    const at = l.songs.findIndex((song) => song.id === id);
+    return at >= 0 && l.songs.length > at + songs;
+  };
+
   /** Read on in the list that plays until there is `enough` of it. */
   const readOn = async (l: PlayedList, enough: () => boolean): Promise<void> => {
     const { source } = l;
@@ -787,11 +795,7 @@ export function createMusicService(args: {
         const queue = await h.request<HostSnapshot>("snapshot", {}, 5_000);
         const missing = queue ? SONGS_AFTER - (queue.ids.length - 1 - queue.index) : 0;
         if (missing <= 0) return;
-        const last = lastOfList(l, queue);
-        enough = () => {
-          const at = l.songs.findIndex((song) => song.id === last);
-          return at >= 0 && l.songs.length > at + missing;
-        };
+        enough = readPast(l, lastOfList(l, queue), missing);
       }
       await readOn(l, () => overtaken() || enough());
       if (overtaken()) return;
@@ -808,10 +812,18 @@ export function createMusicService(args: {
   /** Shuffle went on or off. What was read of the list is put in order at once, the rest when it is here. */
   const changeOrder = async (h: MusicHost): Promise<void> => {
     const l = list;
+    const { shuffle } = state.playback;
     // After a new launch, or for a list that MusicKit opened, only its name is known.
-    if (l && !l.songs.length) {
+    if (l && l.more !== null && (!shuffle || !l.songs.length)) {
       try {
-        await readOn(l, () => l.songs.length >= SONGS_AFTER);
+        let enough = () => l.songs.length >= SONGS_AFTER;
+        if (!shuffle) {
+          // The list goes on after the song that plays, and that can be far down.
+          const queue = await h.request<HostSnapshot>("snapshot", {}, 5_000);
+          const from = queue && lastOfList(l, { ...queue, ids: queue.ids.slice(0, queue.index + 1) });
+          if (from) enough = readPast(l, from, 0);
+        }
+        await readOn(l, () => shuffle !== state.playback.shuffle || enough());
       } catch (error) {
         // The songs in the player can be mixed without the list, but not be put back in its order.
         if (!state.playback.shuffle) {

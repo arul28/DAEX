@@ -261,7 +261,8 @@ function AppleMusicPage() {
   });
   shown.current.add(layers[layers.length - 1]!.key);
 
-  const draw = (view: View) => {
+  /** A page under the one that is `visible` keeps its place, and reads no further. */
+  const draw = (view: View, visible: boolean) => {
     switch (view.kind) {
       case "home":
         return <HomeView onOpen={openDetail} onPlayContainer={playContainer} />;
@@ -285,12 +286,13 @@ function AppleMusicPage() {
         return <QueueView nowPlayingId={nowPlayingId} isPlaying={isPlaying} revision={queueRevision} hostStatus={hostStatus} />;
       case "library":
         return authorized ? (
-          <LibraryView kind={view.library} nowPlayingId={nowPlayingId} isPlaying={isPlaying} onOpen={openDetail} onPlayContainer={playContainer} />
+          <LibraryView kind={view.library} visible={visible} nowPlayingId={nowPlayingId} isPlaying={isPlaying} onOpen={openDetail} onPlayContainer={playContainer} />
         ) : <div className="ade-music-scroll"><ConnectHero compact /></div>;
       case "detail":
         return (
           <DetailView
             item={view.item}
+            visible={visible}
             onBack={() => setView(view.back)}
             nowPlayingId={nowPlayingId}
             isPlaying={isPlaying}
@@ -313,7 +315,7 @@ function AppleMusicPage() {
     }
   };
   const main = layers.slice(-1 - KEPT_VIEWS).filter((layer) => shown.current.has(layer.key)).map((layer) => (
-    <div key={layer.key} style={{ display: layer.view === view ? "contents" : "none" }}>{draw(layer.view)}</div>
+    <div key={layer.key} style={{ display: layer.view === view ? "contents" : "none" }}>{draw(layer.view, layer.view === view)}</div>
   ));
 
   const isActive = (kind: View["kind"], library?: MusicLibraryKind) =>

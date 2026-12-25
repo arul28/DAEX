@@ -249,8 +249,10 @@ export function createMusicRouter(args: {
       if (selected() === "apple") return args.apple.warm();
       args.spotify.refresh();
     },
-    command: (input: MusicCommand) => {
+    command: async (input: MusicCommand) => {
       if (input.type !== "volume") makeWay.playerUsed();
+      // Play for the player that is being closed would start it again.
+      await switching?.catch(() => {});
       return command(input);
     },
     /** Dictation or a voice call goes on (`on`) or ended: music pauses that long. */

@@ -89,7 +89,11 @@ export function createMusicResumeFile(file: string, logger?: { warn: (event: str
     },
     clear: (): void => {
       written = null;
-      fs.rmSync(file, { force: true });
+      try {
+        fs.rmSync(file, { force: true });
+      } catch (error) {
+        failed("music.resume_delete_failed", error);
+      }
     },
   };
 }
