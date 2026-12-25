@@ -246,7 +246,7 @@ function printAccount({ account, warnings = [] }) {
   // An older server answers no `freeModels`.
   if (account.freeModels) {
     const fm = account.freeModels;
-    lines.push(`  Free models: switch ${fm.mode} · ${fm.locked ? `locked (${fm.locked})` : "unlocked"} · ${fm.throttle ?? "running"} · ${fm.callsSinceCard} calls, ${fm.inputTokensSinceCard} input tokens since the last card request · $${((fm.ownKeyMicrosNoCard ?? 0) / 1e6).toFixed(2)} on DAEX's own key with no ad asked for · ${fm.noAdTurns ?? 0} turns in a row with no ad`);
+    lines.push(`  Free models: switch ${fm.mode} · ${fm.locked ? `locked (${fm.locked})` : "unlocked"} · ${fm.throttle ?? "running"} · ${fm.callsSinceCard} calls, ${fm.inputTokensSinceCard} input tokens since the last card request · $${((fm.ownKeyMicrosNoCard ?? 0) / 1e6).toFixed(2)} on DAEX's own key with no ad asked for · ${fm.noAdRequests ?? 0} card requests in a row with no ad`);
   }
   if (account.log.length) {
     lines.push("  Changes:");

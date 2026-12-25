@@ -1662,8 +1662,10 @@ the only caller of `inference.trygravity.ai`.
 - **No ad to show, no own-key model** (`no_fill_streak`, `noAdsHere`). Terra
   and Sol, and every model for a UK or Australian viewer, cost DAEX money on
   every call, so they need ads that really come. Each card request Gravity
-  answered with no ad counts one, a turn's own and a long turn's timed ones;
-  one real ad, for any request of the
+  answered with no ad counts one, a turn's own and a long turn's timed ones,
+  but not the server's own for a call no app asked a card for (`askFreeModelCoverage`):
+  it says little of the person's network, and only Gravity's models make one.
+  One real ad, for any request of the
   account, sets the count back to 0, so a person who gets ads now and then, on
   a VPN or not, never comes near the line. Gravity failing to answer, or a
   limit or rule of DAEX's, counts nothing. At 10 (`NO_FILL_PAUSE_STREAK`)

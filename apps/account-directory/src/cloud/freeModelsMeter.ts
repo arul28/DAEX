@@ -45,7 +45,9 @@ import type { CloudDb } from "./store";
 //
 // A second rule, for accounts that do ask but whose network never gets an ad:
 // `no_fill_streak` counts the card requests in a row, one a turn and each timed
-// one of a long turn, that Gravity answered with no ad. One real ad, for any request of the account, sets it back to 0,
+// one of a long turn, that Gravity answered with no ad. The server's own request for a call no app asked a card for
+// (`askFreeModelCoverage`) adds none: it says little of the person's network, and only Gravity's models make one.
+// One real ad, for any request of the account, sets it back to 0,
 // so a person who gets ads, on a VPN or not, never gets near the line. At
 // `NO_FILL_PAUSE_STREAK` the models only DAEX's own key runs are refused
 // (`free_models_no_ads`) until a real ad; Gravity's models go on, and each of
