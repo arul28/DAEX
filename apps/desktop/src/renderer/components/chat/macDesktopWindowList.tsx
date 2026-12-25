@@ -18,32 +18,6 @@ import { AppWindow } from "@phosphor-icons/react";
 
 import { cn } from "../ui/cn";
 
-/**
- * The app row above a group of windows: the app's name and how many it has.
- *
- * A header row rather than a repeated column: an app's name printed once per
- * row is the thing that made the picker read as a wall of text, and the count
- * is the fact the header can carry for free.
- */
-export const MAC_DESKTOP_LIST_HEADER = cn(
-  "flex h-[26px] items-center gap-2 px-2",
-  "text-[11px] font-medium text-muted-fg/85",
-);
-
-/**
- * One window. 32px, one line, never two.
- *
- * `h-8` and not `py-*`: rows that size themselves to their content make a list
- * whose rhythm depends on whether a window happens to have a subtitle.
- */
-export const MAC_DESKTOP_LIST_ROW = cn(
-  "group flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left",
-  "transition-colors duration-[120ms] ease-out",
-);
-
-/** The right-hand column: where a window is, at one fixed width. */
-export const MAC_DESKTOP_LIST_META = "w-[86px] shrink-0 truncate text-right text-[11px] text-muted-fg/80";
-
 /** The window's name. The only part of the row allowed to take the slack. */
 export const MAC_DESKTOP_LIST_TITLE = "min-w-0 flex-1 truncate text-[12px] text-fg/85";
 

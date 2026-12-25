@@ -55,35 +55,6 @@ const PROVIDERS: Record<BotProvider, ProviderVisual> = {
   devin: { label: "Devin", accent: "#2563EB", initial: "D", mark: devinMark },
 };
 
-const DETECTION_PATTERNS: Array<{ provider: BotProvider; test: (login: string) => boolean }> = [
-  { provider: "greptile", test: (l) => l.startsWith("greptile") },
-  { provider: "seer", test: (l) => l.startsWith("seer") || l.includes("seer-by-sentry") || l.startsWith("sentry") },
-  { provider: "coderabbit", test: (l) => l.startsWith("coderabbit") },
-  {
-    provider: "copilot",
-    test: (l) => l === "copilot" || l.startsWith("github-copilot") || l.startsWith("copilot-"),
-  },
-  {
-    provider: "codex",
-    test: (l) => l.startsWith("codex") || l.startsWith("chatgpt-codex") || l.includes("codex-connector"),
-  },
-  { provider: "claude", test: (l) => l === "claude" || l.startsWith("claude-") || l.startsWith("anthropic-") },
-  { provider: "sourcery", test: (l) => l.startsWith("sourcery") },
-  { provider: "vercel", test: (l) => l.startsWith("vercel") },
-  { provider: "linear", test: (l) => l === "linear" || l.startsWith("linear-") },
-  { provider: "codecov", test: (l) => l.startsWith("codecov") },
-  { provider: "cursor", test: (l) => l.startsWith("cursor") },
-  { provider: "devin", test: (l) => l === "devin" || l.startsWith("devin-") },
-];
-
-export function detectBotProvider(authorLogin: string): BotProvider | null {
-  if (!authorLogin) return null;
-  const normalized = authorLogin.toLowerCase().replace(/\[bot\]$/, "");
-  for (const { provider, test } of DETECTION_PATTERNS) {
-    if (test(normalized)) return provider;
-  }
-  return null;
-}
 import { PrAgentAvatar } from "./PrAgentAvatar";
 
 type Severity = "P0" | "P1" | "P2" | "High" | "Medium" | "Low";

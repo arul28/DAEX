@@ -4,15 +4,13 @@ import { ipcErrorMessage } from "../../lib/format";
 import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import { useAutoUpdateSnapshot } from "../app/useAutoUpdateSnapshot";
-import { confirmMachineTrackSwitch, confirmMachineUpdates, type MachineWithImpact } from "./MachineUpdateImpact";
-import { updateTrackLabel, type UpdateTrack } from "../../../shared/updateTrack";
+import { confirmMachineUpdates, type MachineWithImpact } from "./MachineUpdateImpact";
 import {
   connectedMachineFromConnection,
   connectedMachinesFromSnapshot,
   isMachineVersionCurrent,
   knownAdeVersions,
   machinesBehindOnTheirTrack,
-  machineUpdateTrack,
   type ConnectedMachine,
   type MachineUpdateTarget,
 } from "./remoteMachineModel";
@@ -238,12 +236,6 @@ function withIds(current: ReadonlySet<string>, ids: readonly string[], present: 
     else next.delete(id);
   }
   return next;
-}
-
-/** Whether this client can move another machine to the other update track. */
-export function canSwitchMachineTracks(): boolean {
-  const remoteRuntime = window.ade?.remoteRuntime as { switchUpdateTrack?: unknown } | undefined;
-  return isAdeAvailable(remoteRuntime?.switchUpdateTrack);
 }
 
 /**
@@ -764,31 +756,6 @@ export async function requestMachineUpdates(
   if (!confirmed) return null;
   // The impact just read picks the canary: the machine an update interrupts least.
   return await settleCanaryRollout(await runMachineUpdates(withImpact));
-}
-
-/**
- * "Stable / Beta" on a machine's row: names what is running there, and on yes
- * asks that machine to switch (its own database guard, then the install of
- * that track's build). The outcome shows as the row's update line.
- */
-export async function requestMachineTrackSwitch(machine: ConnectedMachine, track: UpdateTrack): Promise<void> {
-  if (!canSwitchMachineTracks() || isMachineUpdateBusy(state, machine) || machineUpdateTrack(machine) === track) return;
-  const switchUpdateTrack = window.ade.remoteRuntime.switchUpdateTrack;
-  if (!switchUpdateTrack) return;
-  setState({ checkingIds: withIds(state.checkingIds, [machine.id], true) });
-  let confirmed = false;
-  try {
-    const [withImpact] = await readMachinesUpdateImpact([machine]);
-    confirmed = withImpact ? await confirmMachineTrackSwitch(withImpact, track) : false;
-  } finally {
-    setState({ checkingIds: withIds(state.checkingIds, [machine.id], false) });
-  }
-  if (!confirmed) return;
-  await runMachineCall(
-    machine,
-    () => switchUpdateTrack(machine.id, track),
-    `${machine.name} is switching to ${updateTrackLabel(track)} — reconnecting…`,
-  );
 }
 
 /**

@@ -91,7 +91,7 @@ function WorkSurfaceTitle({ title, generating = false }: { title: string; genera
   );
 }
 
-export { WorkHeaderSidebarToggle, WorkHeaderToolsToggle } from "./WorkHeaderPaneToggles";
+export { WorkHeaderToolsToggle } from "./WorkHeaderPaneToggles";
 
 /**
  * Shared visual + behaviour primitives for any "work surface" header — the
