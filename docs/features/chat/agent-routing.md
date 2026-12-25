@@ -788,6 +788,8 @@ again), `%NAME%` in `cmd.exe`, and
 Windows. PowerShell also refuses a cmdlet option that stores its output in a
 variable, and a line that starts with a variable without `&`. `shellWords.ts`
 splits the line, `shellFolders.ts` looks at the disk.
+To `cmd.exe` a `'` is a part of a name (`'docs'`), so `argumentsFromCmd` reads the names that
+a program really gets, and the disk is looked at for them too.
 
 
 ## Model selection flow

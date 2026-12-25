@@ -251,6 +251,9 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   return segments;
 }
 
+/** `2>&1`: it writes no file. */
+const STREAM_REDIRECT = /[12]?>&[12](?=[\s&|;]|$)/g;
+
 /**
  * How `cmd.exe` may split a line: `'` quotes nothing, `^` goes away, and `;`
  * separates no commands: it is one more word (`uniq a ;` writes the file `;`). An agent that escapes the line's quotes (`\"`) ends them
@@ -260,7 +263,7 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
  */
 export function splitForCmd(command: string): Segment[] | null {
   if (/%[^%\s:]+(:([~*][^%]*|[^%]*=[^%]*)?)?%|\^[\r\n]/.test(command)) return null;
-  const line = command.replace(/["'^]/g, "").replace(/[12]?>&[12](?=[\s&|;]|$)/g, " ").replace(/;/g, " ; ");
+  const line = command.replace(/["'^]/g, "").replace(STREAM_REDIRECT, " ").replace(/;/g, " ; ");
   if (/[<>]/.test(line)) return null;
   return line.split(/[&|\r\n]+/).filter((part) => part.trim()).map((part) => {
     const words: Segment = part.trim().split(/\s+/).map((text) => ({ text, unsafe: false }));
@@ -275,12 +278,13 @@ export function splitForCmd(command: string): Segment[] | null {
  * letter, and the program splits what is left itself. Only for looks at the disk.
  */
 export function argumentsFromCmd(command: string): Segment[] {
+  const text = command.replace(STREAM_REDIRECT, " ");
   const lines = [""];
   let quoted = false;
-  for (let i = 0; i < command.length; i += 1) {
-    let char = command[i]!;
+  for (let i = 0; i < text.length; i += 1) {
+    let char = text[i]!;
     if (char === '"') quoted = !quoted;
-    else if (char === "^" && !quoted) char = command[i += 1] ?? "";
+    else if (char === "^" && !quoted) char = text[i += 1] ?? "";
     else if (/[\r\n]/.test(char) || (!quoted && /[&|]/.test(char))) {
       lines.push("");
       continue;
@@ -288,9 +292,9 @@ export function argumentsFromCmd(command: string): Segment[] {
     lines[lines.length - 1] += char;
   }
   // Before a `"`, two `\` are one, and a single one makes the `"` a letter.
-  const plain = (text: string): string => text.replace(/(\\*)"/g, (_all, { length }: string) => "\\".repeat(length >> 1) + (length % 2 ? '"' : ""));
+  const plain = (word: string): string => word.replace(/(\\*)"/g, (_all, { length }: string) => "\\".repeat(length >> 1) + (length % 2 ? '"' : ""));
   return lines.filter((line) => line.trim()).map((line) => {
-    const words: Segment = Array.from(line.matchAll(/(?:(?:\\\\)*"(?:\\.|[^"\\])*(?:"|\\?$)|\\(?:\\\\)*"|[^ \t"])+/gs), ([text]) => ({ text: plain(text), unsafe: false }));
+    const words: Segment = Array.from(line.matchAll(/(?:(?:\\\\)*"(?:\\.|[^"\\])*(?:"|\\?$)|\\(?:\\\\)*"|[^ \t"])+/gs), ([word]) => ({ text: plain(word), unsafe: false }));
     // The rest of a `cd` line is the folder's name.
     const folder = /^\s*\S+\s+(.*?)\s*$/s.exec(line)?.[1];
     return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") && folder ? [words[0]!, { text: plain(folder), unsafe: false }] : words;
