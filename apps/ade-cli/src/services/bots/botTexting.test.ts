@@ -66,7 +66,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
             return await new Promise(() => {});
           }
           if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
-          if (body.kind !== "typing") sent.push(body);
+          // The server sends a key once, however often it is asked.
+          if (body.kind !== "typing" && !sent.some((other) => "key" in other && "key" in body && other.key === body.key)) sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
       }) as never,
@@ -89,10 +90,13 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     sent, open, chat, held, account, line,
     texting: () => texting,
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
-    /** A text or tap arrives; the row changes stamp, which reconnects and drains. */
+    /** A text or tap arrives; the row goes and comes back, which reconnects and drains. */
     async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
       held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
-      row = { botId: SCOUT, at: String(at += 1) };
+      const same = row ?? { botId: SCOUT, at: String(at) };
+      row = null;
+      texting.refresh();
+      row = same;
       texting.refresh();
       await vi.waitFor(() => expect(held.size).toBe(0));
     },
@@ -110,6 +114,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     },
     off() {
       row = null;
+      texting.refresh();
+    },
+    setUpAgain() {
+      row = { botId: SCOUT, at: String(at += 1) };
       texting.refresh();
     },
     /** `within`: only the service starts again, in the same run of DAEX. */
@@ -394,10 +402,12 @@ describe("texting a scout from its home computer", () => {
     await quiet();
     expect(scout.words().slice(5)).toEqual(["Moss."]);
 
-    // Texting goes off in the wait: nothing is texted any more.
+    // Texting goes off in the wait: nothing is texted any more, nor once it is set up again.
     await scout.arrive({ id: "t12", text: "last one" });
     scout.emit(read("t12"), done("turn-21", "failed"));
     scout.off();
+    await quiet();
+    scout.setUpAgain();
     await quiet();
     expect(scout.words().slice(6)).toEqual([]);
   });

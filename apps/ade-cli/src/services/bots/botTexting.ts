@@ -125,6 +125,8 @@ type Handed = {
 type State = {
   v: 1;
   botId: BotId | null;
+  /** When texting was set up (the row's `at`). */
+  at: string | null;
   sessionId: string | null;
   /** Where the person last wrote to this scout, and when they last texted. */
   lastFrom: "text" | "app";
@@ -187,7 +189,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], typedInApp: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
+  ({ v: 1, botId, at: null, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], typedInApp: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -970,6 +972,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         if (!handed) {
           // The same, for one that waited in Claude's queue.
           if (event.status === "started" && state.typedInApp.includes(event.steerId ?? "") && state.turnIn !== runId) {
+            noteTurnRuns();
             state.snag = null;
             save();
           }
@@ -1154,6 +1157,12 @@ export function createBotTexting(deps: BotTextingDeps) {
       startedWork.clear();
       tries.clear();
       stopHeldTimer();
+    }
+    if (state.at !== here.at) {
+      // Set up again since: a turn that failed before that is old news, maybe on another phone.
+      if (state.at) state.snag = null;
+      state.at = here.at;
+      save();
     }
     void connect(key, here.botId);
   }
