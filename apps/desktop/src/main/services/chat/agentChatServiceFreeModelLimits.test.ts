@@ -127,7 +127,7 @@ describe("a DAEX Free Model's daily limit", () => {
         turnId: "turn-limited",
         updatedAt: new Date().toISOString(),
       },
-      usageLimitHeldSteers: [{ steerId: "held-1", text: "Also fix the tests." }],
+      usageLimitHeldSteers: [{ steerId: "held-1", text: "Also fix the tests.", reasoningEffort: "high" }],
     });
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({
@@ -147,12 +147,14 @@ describe("a DAEX Free Model's daily limit", () => {
     });
     expect((await service.getSessionSummary(chat.sessionId))?.usageLimitResume ?? null).toBeNull();
 
-    await service.updateSession({ sessionId: chat.sessionId, modelId: PAID_MODEL_ID });
+    await service.updateSession({ sessionId: chat.sessionId, modelId: PAID_MODEL_ID, reasoningEffort: "low" });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(events.filter(({ event }) => event.type === "user_message")).toEqual([]);
 
     await service.runSessionTurn({ sessionId: chat.sessionId, text: "Go on." });
     await vi.waitFor(() => expect(JSON.stringify(mockState.openCodeServer!.client.session.prompt.mock.calls)).toContain("Also fix the tests."));
+    // Its level was picked for the free model: the switch's own one stands.
+    expect((await service.getSessionSummary(chat.sessionId))?.reasoningEffort).toBe("low");
     service.forceDisposeAll();
   });
 

@@ -1238,18 +1238,24 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   /**
    * The login whose limit a chat on `account` spends, as the spawn guard
-   * compares it: an email names its account, a copy of a login counts as that
-   * login, and an account that is gone means the default one
-   * (`newChatAccountId` in the chat service). Null for a provider with one login.
+   * compares it: an email names its account, and a copy of a login counts as
+   * that login. A new chat for an account that is gone runs on the default one
+   * (`newChatAccountId` in the chat service); a chat already stopped on that
+   * account keeps its name, because the limit was that account's.
    */
-  const limitAccountId = (provider: string, account: string | null | undefined): string | null => {
+  const limitAccountId = (
+    provider: string,
+    account: string | null | undefined,
+    options: { newChat: boolean },
+  ): string | null => {
     const named = account?.trim();
-    if (!named || !isProviderInstanceProvider(provider)) return null;
+    if (!named) return null;
+    if (!isProviderInstanceProvider(provider)) return named;
     try {
       const store = getMachineProviderInstanceStore();
       const { instance, fellBack } = store.resolve(provider, named);
       // An email this computer does not hold is no account here: starting the chat refuses it.
-      if (fellBack && named.includes("@")) return named;
+      if (fellBack && (!options.newChat || named.includes("@"))) return named;
       const used = fellBack ? store.getDefault(provider) : instance;
       return used.sameLoginAs ?? used.id;
     } catch (error) {
@@ -1283,7 +1289,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         ctoSessionId: deps.currentSessionId,
         chats: chats
           .filter((chat) => chat.orchestrationParentSessionId?.trim() === deps.currentSessionId)
-          .map((chat) => ({ ...chat, instanceId: limitAccountId(chat.provider, chat.instanceId) ?? undefined })),
+          .map((chat) => ({ ...chat, instanceId: limitAccountId(chat.provider, chat.instanceId, { newChat: false }) ?? undefined })),
         settled: (sessionId) => Boolean(readSessionLifecycle(deps, sessionId)?.settledAt),
         primaryLaneIds,
         nowMs: Date.now(),
@@ -1726,7 +1732,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         modelId: selectedModelId,
         // Another machine's account ids are its own, but an email names the same login everywhere.
         instanceId: !isRemote || instanceId?.includes("@")
-          ? limitAccountId(resolved.provider, instanceId)
+          ? limitAccountId(resolved.provider, instanceId, { newChat: true })
           : instanceId?.trim() || null,
         targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.

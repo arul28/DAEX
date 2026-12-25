@@ -100449,9 +100449,12 @@ export function createAgentChatService(args: {
       }
       releaseFallbackChainHeldReport(managed);
       // A compaction-only turn's move ends without `publishUsageLimitResumeArm`.
-      if (managed.usageLimitQueueHold && isAdeFreeModelId(managed.session.modelId) && !pendingUsageLimitMoves.has(managed.session.id)) {
-        releaseFreeModelLimitHold(managed);
-      }
+      // Any other one releases the hold itself, or leaves it to the model switch or restart that stopped it.
+      if (
+        managed.usageLimitQueueHold
+        && isAdeFreeModelId(managed.session.modelId)
+        && compactOnlyTurns.has(lastTurnIdBySession.get(managed.session.id) ?? "")
+      ) releaseFreeModelLimitHold(managed);
     },
   });
 

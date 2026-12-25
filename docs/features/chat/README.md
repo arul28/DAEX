@@ -875,7 +875,8 @@ due there does the same and starts no turn. DAEX lists the rows it paused
 a row that the person paused stays paused, and timers made on another computer
 still wait for the person's Resume. DAEX's own continues are not armed there:
 after a restart the hold is `free_model` (`restartResumeHold`), a usage limit
-shows no resume time, and a fallback chain that ends there stops. After a limit
+fails the turn and pauses nothing (no `usageLimitResume`, no held queue, so a
+model switch sends nothing), and a fallback chain that ends there stops. After a limit
 or a model move, the chat's own continue goes before an overdue wake
 (`shouldDefer`). A wake on the paid backup of a free model runs there; the
 person's next message takes the chat back.
@@ -970,7 +971,8 @@ Antigravity names in its turn outcome, `antigravityTurnOutcome.ts`),
 
 - **The limit holds the queue:** messages queued behind the limited turn move to
   `usageLimitHeldSteers` (persisted) and go with the next turn. A model or
-  account switch clears the hold and sends the queue.
+  account switch clears the hold and sends the queue. A DAEX Free Model holds
+  the queue only while a fallback chain's move is due.
 - **Limits come only from structured signals** (`rate_limit_event`, result
   error prefixes, Claude "Extra usage: Stop the turn" overage). Assistant text is
   never scanned.

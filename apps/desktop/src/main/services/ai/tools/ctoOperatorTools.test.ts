@@ -370,15 +370,17 @@ describe("createCtoOperatorTools", () => {
           usageLimitParkedUntil: nowIso,
         };
         const deps = buildDeps({
-          spawnGuard: createCtoSpawnGuard({ db: null }),
           crossMachine: {
             homeMachine: () => ({ machineId: "home-id", name: "Home", isThisMachine: true }),
             resolveMachine: vi.fn(async () => ({ machineId: "studio-id", name: "Studio", isThisMachine: false })),
           } as any,
           listChats: vi.fn().mockResolvedValue([child]),
         });
-        const spawn = (instanceId: string, machine?: string) => (createCtoOperatorTools(deps).spawnChat as any)
-          .execute({ title: "Fix the bug", modelId: "anthropic/claude-sonnet-5", instanceId, machine });
+        // A guard of its own each time: one that let a chat start refuses the next one for that alone.
+        const spawn = (instanceId: string, machine?: string) => (createCtoOperatorTools({
+          ...deps,
+          spawnGuard: createCtoSpawnGuard({ db: null }),
+        }).spawnChat as any).execute({ title: "Fix the bug", modelId: "anthropic/claude-sonnet-5", instanceId, machine });
 
         // The account itself, its email, a copy of its login, and an account that is gone (the default takes its place).
         for (const instanceId of [limited!.id, "limited@example.com", copy!.id, "removed-account"]) {
@@ -389,12 +391,17 @@ describe("createCtoOperatorTools", () => {
         expect(deps.resolveExecutionLane).not.toHaveBeenCalled();
         expect(deps.createChat).not.toHaveBeenCalled();
 
-        // Another account takes the work over, also by its email.
-        expect(await spawn("other@example.com")).toMatchObject({ success: true });
+        // Another account takes the work over, also by its email. An email nobody holds here is for the chat's start to refuse.
+        for (const instanceId of ["other@example.com", "nobody@example.com"]) {
+          expect(await spawn(instanceId), instanceId).toMatchObject({ success: true });
+        }
 
-        // A chat whose own account is gone runs on the default one next, so the same name is a copy of it.
+        // Stopped on the copy: the login itself is at that limit too.
+        child.instanceId = copy!.id;
+        expect(await spawn(limited!.id)).toMatchObject({ success: false, guardReason: "duplicate" });
+        // Stopped on an account that is gone: the limit was that one's, so the default takes over.
         child.instanceId = "removed-account";
-        expect(await spawn("removed-account")).toMatchObject({ success: false, guardReason: "duplicate" });
+        expect(await spawn(limited!.id)).toMatchObject({ success: true });
       } finally {
         accounts.setDefault(previousDefault);
         for (const account of [copy, other, limited]) accounts.remove(account!.id);
