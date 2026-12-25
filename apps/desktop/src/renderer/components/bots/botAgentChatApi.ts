@@ -1325,6 +1325,10 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
           await clearDeadCloudHome(botId);
         }
         await sendFirst(args);
+      } else {
+        // Its computer woke meanwhile and took it itself, or its full queue did not.
+        assertSendTaken(result);
+        drain.noteActive();
       }
       return;
     }

@@ -20,6 +20,7 @@ import type {
 } from "../shared/types/chat";
 import type { SlowLinkPreference } from "../shared/slowLinkMode";
 import { supportsMacPasswordAutofill } from "../shared/macPasswordAutofill";
+import { isBotsScopePin } from "../shared/botScreen";
 import { doesChatEventMutateSummaryCache } from "../shared/chatEventFilter";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
@@ -255,7 +256,7 @@ import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSi
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaneBackup, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
-import type { CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
+import type { CloudLaunchFreeModelResult, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import {
   EPHEMERAL_LOOPBACK_PORT_MIN,
   loopbackOriginLabel,
@@ -3491,14 +3492,17 @@ async function listDevServersForPin(
   pin: OpenProjectBinding | null | undefined,
 ): Promise<DevServersResult> {
   const remote = await resolveRemoteBindingForPin(pin);
+  const botsScope = isBotsScopePin(pin);
   const [runtimeServers, localServers] = await Promise.all([
-    callPinnedOrBoundRuntimeActionOr<DevServersResult>(
-      pin,
-      "work_tools",
-      "listDevServers",
-      { args },
-      async () => ({ servers: [] }),
-    ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
+    botsScope
+      ? Promise.resolve([] as DevServerRecord[])
+      : callPinnedOrBoundRuntimeActionOr<DevServersResult>(
+        pin,
+        "work_tools",
+        "listDevServers",
+        { args },
+        async () => ({ servers: [] }),
+      ).then((result) => result?.servers ?? []).catch(() => [] as DevServerRecord[]),
     remote
       ? Promise.resolve([] as DevServerRecord[])
       : (ipcRenderer.invoke(IPC.localhostGetDevServers, args) as Promise<DevServersResult>)
@@ -11698,26 +11702,38 @@ const adeBridge = {
     getStatus: async (
       pin?: OpenProjectBinding | null,
       args: Pick<IosSimulatorStatusArgs, "known"> = {},
-    ): Promise<IosSimulatorStatus> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorStatus> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          platform: process.platform,
+          supported: false,
+          tools: [],
+          activeDevice: null,
+          activeSession: null,
+        };
+      }
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorStatus>(
             pin,
             "ios_simulator",
             "getStatus",
             { args },
           )
-        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args })),
+        : iosSimulatorStatusCache.get(boundReadCacheKey(args, pin), boundCopyCacheLoad(pin, "ios_simulator", "getStatus", { args }));
+    },
     listDevices: async (
       pin?: OpenProjectBinding | null,
-    ): Promise<IosSimulatorDevice[]> =>
-      pin && !isBoundCopyPin(pin)
+    ): Promise<IosSimulatorDevice[]> => {
+      if (isBotsScopePin(pin)) return [];
+      return pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<IosSimulatorDevice[]>(
             pin,
             "ios_simulator",
             "listDevices",
             {},
           )
-        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices")),
+        : iosSimulatorDevicesCache.get(boundReadCacheKey(undefined, pin), boundCopyCacheLoad(pin, "ios_simulator", "listDevices"));
+    },
     listLaunchTargets: async (
       args: IosSimulatorListLaunchTargetsArgs = {},
       pin?: OpenProjectBinding | null,
@@ -11937,10 +11953,19 @@ const adeBridge = {
     deviceList: async (
       args: AppleDeviceListArgs = {},
       pin?: OpenProjectBinding | null,
-    ): Promise<AppleDeviceListResult> =>
-      callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
+    ): Promise<AppleDeviceListResult> => {
+      if (isBotsScopePin(pin)) {
+        return {
+          installed: [],
+          lane: null,
+          owners: [],
+          laneId: args.laneId ?? null,
+        };
+      }
+      return callIosSimulatorActionOr(pin, "deviceList", { args }, () =>
         ipcRenderer.invoke(IPC.iosSimulatorDeviceList, args),
-      ),
+      );
+    },
     deviceDelete: (
       args: AppleDeviceDeleteArgs = {},
       pin?: OpenProjectBinding | null,
@@ -13358,6 +13383,7 @@ const adeBridge = {
      */
     probePort: async (port: number, pin?: OpenProjectBinding | null): Promise<boolean> => {
       if (await resolveRemoteBindingForPin(pin)) {
+        if (isBotsScopePin(pin)) return false;
         try {
           return Boolean(await callPinnedOrBoundRuntimeActionOr<boolean>(
             pin,
@@ -15569,6 +15595,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.cloudLaunchSignInCode, args),
     /** A launch waiting in its sign-in step starts on DAEX Free Models instead: account-level, by its id, no pin. */
     launchFreeModel: (args: { launchId: string }): Promise<CloudLaunchFreeModelResult> => ipcRenderer.invoke(IPC.cloudLaunchFreeModel, args),
+    /** A launch waiting in its sign-in step switches to any available provider/model on the same computer. */
+    launchSwitchModel: (args: { launchId: string; provider: string; modelId: string }): Promise<CloudLaunchSwitchModelResult> =>
+      ipcRenderer.invoke(IPC.cloudLaunchSwitchModel, args),
     /** The account's message queue for an existing ADE Cloud chat: account-level, by the chat's machine key, so no pin. */
     sendChatMessage: (args: CloudChatSendRequest): Promise<CloudChatSendAnswer> => ipcRenderer.invoke(IPC.cloudChatMessageSend, args),
     /** A launch the queue started, by its id: account-level, no pin. */

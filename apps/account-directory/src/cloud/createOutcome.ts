@@ -35,6 +35,12 @@ export type CreateComputerExtras = {
   setupDiskGb?: number | null;
   /** Pricing v3: a person's first message for the new computer, its proof (`adProof.ts` `firstMessageRate`). */
   adProof?: FirstMessageProof;
+  /**
+   * An app's own create: no new computer at a legacy size. Checked after the
+   * replay, so a create that worked while the size was offered still answers its
+   * computer. The launcher checks its own (a lane may come back at the legacy size it ran at).
+   */
+  refuseLegacySize?: boolean;
   /** The server launcher's Mac lane (`os: "mac"`): the only create that may make a Mac. */
   mac?: boolean;
   /**

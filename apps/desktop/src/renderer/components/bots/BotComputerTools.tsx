@@ -3,6 +3,7 @@ import { Globe, Monitor } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { BotSummary } from "../../../shared/types/bots";
 import type { BotComputerScreen, BotComputerSeat } from "../../../shared/botScreen";
+import { isBotsScopePin } from "../../../shared/botScreen";
 import type { SessionToolUse } from "../../../shared/sessionToolUse";
 import type { ToolHold } from "../../../shared/types/toolHolds";
 import type { AgentChatRemoteWorkUse, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
@@ -271,7 +272,11 @@ export function botToolPanelProps(args: {
     runtimePin: args.runtimePin,
     panelSessionId: args.sessionId,
     terminalOwnerSessionId: null,
-    toolContext: { supportsIosSimulator: true, isWebClient: isWebClientMode(), hostPlatform: remoteMachineHostPlatform(args.hostPlatform) },
+    toolContext: {
+      supportsIosSimulator: !isBotsScopePin(args.runtimePin),
+      isWebClient: isWebClientMode(),
+      hostPlatform: remoteMachineHostPlatform(args.hostPlatform),
+    },
     deviceMachines: args.deviceMachines ?? {},
     pinnedMachineOffline: false,
     pinnedMachineName: null,

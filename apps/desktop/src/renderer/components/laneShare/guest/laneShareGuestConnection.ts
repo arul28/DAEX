@@ -175,6 +175,8 @@ const GUEST_ACTIONS: Readonly<Record<string, "lane" | "session" | "none">> = Obj
   "chat.getSummary": "session",
   "chat.listThreadComments": "session",
   "chat.createThreadComment": "session",
+  "chat.updateThreadComment": "session",
+  "chat.deleteThreadComment": "session",
   "work.startCliSession": "lane",
 });
 

@@ -291,10 +291,14 @@ export type ComputerRow = {
   last_active_at?: number | null;
   /** Its lane's work (`CloudLaneWork`), as JSON. */
   lane_work_json?: string | null;
-  /** Idle cleanup (migration 0034, `idleCleanup.ts`): the warning, the delete time it announced, the last email. */
+  /** Idle cleanup (migration 0034, `idleCleanup.ts`): the warning, the delete time it announced, the last warning email that went out. */
   idle_warned_at?: number | null;
   idle_deletes_at?: number | null;
   idle_emailed_at?: number | null;
+  /** A warning email claimed and not out yet (`cloud_idle_email_tries`, `idleCleanup.ts`): the last try and how many. Never a column. */
+  idle_email_try?: { tried_at: number; tries: number } | null;
+  /** An event may still wake it (`idleCleanup.ts` `withEventWakes`): read for big disks only, never a column. */
+  event_wakes?: boolean;
   /** The person pressed "Keep it": the idle clock restarts here. */
   idle_kept_at?: number | null;
   /** A save-and-delete run in flight. */
@@ -1551,6 +1555,7 @@ export function closedComputerStatements(
     `).bind(COMPUTER_DELETED_MESSAGE_ERROR, COMPUTER_DELETED_CLAIMED_ERROR, now, computer.user_id, computer.instance_id),
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
     // The pull requests the server watched for it at rest (`prWakes.ts`).
     env.DB.prepare("delete from cloud_pr_wakes where instance_id = ? and user_id = ?").bind(computer.instance_id, computer.user_id),
@@ -2095,10 +2100,11 @@ export function freeShareSql(userIdSql: string, costSql: string): string {
  * about to change size). `billable` counts only disk the provider made: a
  * create or copy not yet adopted (`pending:`) counts nothing, and a computer
  * whose grow it hasn't confirmed (`disk_reserved_at`) counts its confirmed size.
+ * `largest`: the biggest of those disks, not their sum.
  */
-export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean } = {}): string {
+export function accountDiskSql(userIdSql: string, options: { except?: boolean; billable?: boolean; largest?: boolean } = {}): string {
   const disk = options.billable ? "case when dc.disk_reserved_at is null then dc.disk_gb else coalesce(dc.disk_confirmed_gb, dc.disk_gb) end" : "dc.disk_gb";
-  return `(select coalesce(sum(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
+  return `(select coalesce(${options.largest ? "max" : "sum"}(${disk}), 0) from cloud_computers dc where dc.user_id = ${userIdSql} and dc.deleted_at is null`
     // A Mac's drive comes with the Mac (its minute price); it is no disk of the plan.
     + " and dc.type <> 'mac'"
     + " and not exists (select 1 from cloud_computers dm where dm.moving_from = dc.instance_id and dm.deleted_at is null)"
@@ -2121,7 +2127,8 @@ export async function accountDiskGb(env: CloudDb, userId: string, except = ""): 
 export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "comp_plan">;
 
 /**
- * Raises today's peak disk for the account to what its computers hold now.
+ * Raises today's peak disk for the account to what its computers hold now,
+ * and its largest single disk (`largest_gb`, for the daily analytics).
  * Run once the provider has made every change that adds disk (a reservation
  * alone counts nothing), after every plan change, and when a move runs past
  * `MOVE_GRACE_MS`; the daily run writes each day's starting row. The rows
@@ -2133,13 +2140,14 @@ export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_statu
  */
 export function diskDayStatement(env: CloudDb, account: DiskDayAccount, now: number): D1PreparedStatement {
   return env.DB.prepare(`
-    insert into cloud_disk_days (user_id, day, peak_gb, plan_gb, billable, free)
-    values (?, ?, ${accountDiskSql("?", { billable: true })}, 0, 0, ?)
+    insert into cloud_disk_days (user_id, day, peak_gb, largest_gb, plan_gb, billable, free)
+    values (?, ?, ${accountDiskSql("?", { billable: true })}, ${accountDiskSql("?", { billable: true, largest: true })}, 0, 0, ?)
     on conflict (user_id, day) do update set
       peak_gb = max(peak_gb, excluded.peak_gb),
+      largest_gb = max(coalesce(largest_gb, 0), excluded.largest_gb),
       billable = 0,
       free = min(free, excluded.free)
-  `).bind(account.user_id, utcDay(now), account.user_id, accountRules(account) === "free" ? 1 : 0);
+  `).bind(account.user_id, utcDay(now), account.user_id, account.user_id, accountRules(account) === "free" ? 1 : 0);
 }
 
 /*

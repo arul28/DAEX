@@ -225,6 +225,8 @@ export type ChatScheduledWorkRecord = {
   autoPauseReason?: ChatScheduledWorkAutoPauseReason;
   /** When it was last paused or resumed. Of two brains on one project, the newer one's choice stays. */
   pauseChangedAt?: number;
+  /** When it was last set. Of two brains on one project, a cancel before that is not this row's. */
+  armedAt?: number;
   /**
    * A shell command run in the project folder before each fire of a cron.
    * The fire goes ahead only when its output differs from the last run's, or
@@ -324,6 +326,8 @@ export type ChatScheduledWorkState = {
   version: 1;
   schedules: ChatScheduledWorkRecord[];
   pausedSessionIds: string[];
+  /** When each chat's schedules were last paused or resumed together (see `pauseChangedAt`); omitted when empty. */
+  sessionPauseChanges?: Record<string, number>;
   /** Per-chat unattended-run ledger; omitted when empty. */
   unattended?: Record<string, ChatScheduledWorkUnattendedLedger>;
 };
@@ -494,6 +498,7 @@ const CHAT_BUSY_REASON = "The chat is busy. Try again when its turn finishes.";
 /** A delivery that has not returned by then no longer holds its chat's other wakes. */
 const DELIVERY_HUNG_MS = 60_000;
 const TERMINAL_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+/** Of each kind: finished and cancelled. */
 const MAX_TERMINAL_HISTORY_RECORDS = 200;
 const LEGACY_PROVISIONAL_CRON_PREFIX = "cron-tool:";
 
@@ -584,6 +589,7 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
     ...(readTimestamp(record.pauseChangedAt) != null
       ? { pauseChangedAt: readTimestamp(record.pauseChangedAt) }
       : {}),
+    ...(readTimestamp(record.armedAt) != null ? { armedAt: readTimestamp(record.armedAt) } : {}),
     ...(typeof record.check === "string" && record.check.trim() ? { check: record.check } : {}),
     ...(typeof record.checkHash === "string" && record.checkHash ? { checkHash: record.checkHash } : {}),
     ...(record.checkFailing === true ? { checkFailing: true } : {}),
@@ -608,6 +614,11 @@ function normalizeState(value: unknown): ChatScheduledWorkState {
   const pausedSessionIds = Array.isArray(record?.pausedSessionIds)
     ? record.pausedSessionIds.filter((item): item is string => typeof item === "string" && item.length > 0)
     : [];
+  const sessionPauseChanges: Record<string, number> = {};
+  for (const [sessionId, raw] of Object.entries(asRecord(record?.sessionPauseChanges) ?? {})) {
+    const at = readTimestamp(raw);
+    if (sessionId && at != null) sessionPauseChanges[sessionId] = at;
+  }
   const unattended: Record<string, ChatScheduledWorkUnattendedLedger> = {};
   const rawUnattended = asRecord(record?.unattended);
   const count = (value: unknown): number =>
@@ -629,6 +640,7 @@ function normalizeState(value: unknown): ChatScheduledWorkState {
     version: 1,
     schedules,
     pausedSessionIds: [...new Set(pausedSessionIds)],
+    ...(Object.keys(sessionPauseChanges).length > 0 ? { sessionPauseChanges } : {}),
     ...(Object.keys(unattended).length > 0 ? { unattended } : {}),
   };
 }
@@ -648,6 +660,7 @@ export function createChatScheduledWorkScheduler(
   const timers = options.timers ?? defaultTimers;
   const schedules = new Map<string, ChatScheduledWorkRecord>();
   const pausedSessionIds = new Set<string>();
+  const sessionPauseChanges = new Map<string, number>();
   /** Rows made on another computer. In memory only: the same project can be open there, and it runs there. */
   const waitingIds = new Set<string>();
   const unattendedLedgers = new Map<string, ChatScheduledWorkUnattendedLedger>();
@@ -688,12 +701,17 @@ export function createChatScheduledWorkScheduler(
       : { ...schedule }
   );
 
+  const storedSessionPauses = (): Pick<ChatScheduledWorkState, "pausedSessionIds" | "sessionPauseChanges"> => ({
+    pausedSessionIds: [...pausedSessionIds].sort(),
+    ...(sessionPauseChanges.size > 0 ? { sessionPauseChanges: Object.fromEntries(sessionPauseChanges) } : {}),
+  });
+
   const stateSnapshot = (): ChatScheduledWorkState => ({
     version: 1,
     schedules: [...schedules.values()]
       .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
       .map(storedSchedule),
-    pausedSessionIds: [...pausedSessionIds].sort(),
+    ...storedSessionPauses(),
     ...(unattendedLedgers.size > 0
       ? {
         unattended: Object.fromEntries([...unattendedLedgers.entries()]
@@ -736,11 +754,42 @@ export function createChatScheduledWorkScheduler(
     return true;
   };
 
-  const adoptSharedPauses = (shared: ChatScheduledWorkState): void => {
-    for (const row of shared.schedules) {
-      const schedule = schedules.get(row.id);
-      if (!schedule || isTerminal(schedule) || !takeNewerPause(schedule, row)) continue;
-      savedPauses.set(schedule.id, pauseOf(schedule));
+  /**
+   * Another brain finished or cancelled the row after it was last set here. A run under way here settles its
+   * own finish: a brain that starts meanwhile reads that run as over (`reconcileSchedule`).
+   */
+  const endedElsewhere = (schedule: ChatScheduledWorkRecord, shared: ChatScheduledWorkRecord): boolean =>
+    isTerminal(shared)
+    && !isTerminal(schedule)
+    && (shared.status === "cancelled" || schedule.status !== "fired")
+    && (shared.terminalAt ?? 0) >= (schedule.armedAt ?? schedule.createdAt);
+
+  /** Takes over what another brain paused, resumed, finished or cancelled since this one last looked. */
+  const adoptSharedChanges = (shared: ChatScheduledWorkState): void => {
+    const changedSessions = new Set<string>();
+    for (const [sessionId, changedAt] of Object.entries(shared.sessionPauseChanges ?? {})) {
+      if (changedAt <= (sessionPauseChanges.get(sessionId) ?? 0)) continue;
+      sessionPauseChanges.set(sessionId, changedAt);
+      if (shared.pausedSessionIds.includes(sessionId)) pausedSessionIds.add(sessionId);
+      else pausedSessionIds.delete(sessionId);
+      changedSessions.add(sessionId);
+    }
+    const sharedRows = new Map(shared.schedules.map((row) => [row.id, row]));
+    for (const schedule of schedules.values()) {
+      if (isTerminal(schedule)) continue;
+      const row = sharedRows.get(schedule.id);
+      if (row && endedElsewhere(schedule, row)) {
+        clearTimer(schedule.id);
+        schedule.status = row.status;
+        schedule.terminalAt = row.terminalAt;
+        if (row.lastFiredAt != null) schedule.lastFiredAt = row.lastFiredAt;
+        if (row.outcomeSummary) schedule.outcomeSummary = row.outcomeSummary;
+        void emitTransition(schedule, schedule.status);
+        continue;
+      }
+      const taken = row != null && takeNewerPause(schedule, row);
+      if (taken) savedPauses.set(schedule.id, pauseOf(schedule));
+      if (!taken && !changedSessions.has(schedule.sessionId)) continue;
       if (schedule.status !== "scheduled" && schedule.status !== "paused") continue;
       const status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       const changed = status !== schedule.status;
@@ -751,28 +800,50 @@ export function createChatScheduledWorkScheduler(
   };
 
   /**
-   * Every save writes all rows. With several brains on one project, a pause or
-   * a resume another one saved in the meantime is taken over first, so that
-   * this brain's older copy does not undo it.
+   * What this brain stores when the shared state holds something newer: its
+   * own rows with the newer pause, resume or end of another brain, and that
+   * brain's rows this one does not know (an ended one too, so a third brain
+   * still learns of it) or finished before they were set again.
    */
+  const withSharedChanges = (
+    snapshot: ChatScheduledWorkState,
+    shared: ChatScheduledWorkState,
+  ): ChatScheduledWorkState => {
+    const rows = new Map(snapshot.schedules.map((row) => [row.id, row]));
+    for (const sharedRow of shared.schedules) {
+      const row = rows.get(sharedRow.id);
+      if (!row) {
+        if (!sharedRow.id.startsWith(LEGACY_PROVISIONAL_CRON_PREFIX)) rows.set(sharedRow.id, sharedRow);
+      } else if (isTerminal(row)) {
+        if (!isTerminal(sharedRow) && (sharedRow.armedAt ?? 0) > (row.terminalAt ?? Infinity)) rows.set(row.id, sharedRow);
+      } else if (endedElsewhere(row, sharedRow)) {
+        rows.set(row.id, sharedRow);
+      } else {
+        takeNewerPause(row, sharedRow);
+      }
+    }
+    for (const row of rows.values()) {
+      if (row.status === "scheduled" || row.status === "paused") {
+        row.status = isPausedForEveryone(row) ? "paused" : "scheduled";
+      }
+    }
+    for (const old of oldTerminalRows(rows.values())) rows.delete(old.id);
+    return { ...snapshot, ...storedSessionPauses(), schedules: [...rows.values()] };
+  };
+
+  /** Every save writes all rows, so with several brains on one project it first takes over what another one changed. */
   const save = async (snapshot: ChatScheduledWorkState): Promise<void> => {
+    let next = snapshot;
     if (options.claimFire) {
       try {
         const shared = normalizeState(await options.loadState());
-        adoptSharedPauses(shared);
-        const sharedRows = new Map(shared.schedules.map((row) => [row.id, row]));
-        for (const row of snapshot.schedules) {
-          const sharedRow = sharedRows.get(row.id);
-          if (!sharedRow || isTerminal(row) || !takeNewerPause(row, sharedRow)) continue;
-          if (row.status === "scheduled" || row.status === "paused") {
-            row.status = isPausedForEveryone(row) ? "paused" : "scheduled";
-          }
-        }
+        adoptSharedChanges(shared);
+        next = withSharedChanges(snapshot, shared);
       } catch {
         // Unreadable shared state: this brain's own copy is the best there is.
       }
     }
-    await options.saveState(snapshot);
+    await options.saveState(next);
   };
 
   const persist = async (): Promise<void> => {
@@ -837,7 +908,8 @@ export function createChatScheduledWorkScheduler(
     status: Extract<ChatScheduledWorkStatus, "done" | "cancelled">,
   ): void => {
     schedule.status = status;
-    schedule.terminalAt = now();
+    // Never before the arm that it ends: a merge keeps the later of the two.
+    schedule.terminalAt = Math.max(now(), schedule.armedAt ?? 0);
   };
 
   const quarantineInactiveProviderSchedule = (
@@ -852,22 +924,29 @@ export function createChatScheduledWorkScheduler(
     return true;
   };
 
-  const pruneTerminalHistory = (): boolean => {
+  /** The ended rows past the history's age or count. */
+  const oldTerminalRows = (rows: Iterable<ChatScheduledWorkRecord>): ChatScheduledWorkRecord[] => {
     const cutoff = now() - TERMINAL_HISTORY_RETENTION_MS;
-    const terminal = [...schedules.values()]
+    // Counted apart: another brain that still holds a cancelled row live learns of the cancel only from here
+    // (`endedElsewhere`), so a busy project's many finished wakes must not push it out.
+    const kept = { done: 0, cancelled: 0 };
+    return [...rows]
       .filter(isTerminal)
       .sort((left, right) =>
         (right.terminalAt ?? right.createdAt) - (left.terminalAt ?? left.createdAt)
-        || right.id.localeCompare(left.id));
-    let changed = false;
-    terminal.forEach((schedule, index) => {
-      if ((schedule.terminalAt ?? schedule.createdAt) >= cutoff && index < MAX_TERMINAL_HISTORY_RECORDS) return;
+        || right.id.localeCompare(left.id))
+      .filter((schedule) => (schedule.terminalAt ?? schedule.createdAt) < cutoff
+        || (kept[schedule.status as keyof typeof kept] += 1) > MAX_TERMINAL_HISTORY_RECORDS);
+  };
+
+  const pruneTerminalHistory = (): boolean => {
+    const old = oldTerminalRows(schedules.values());
+    for (const schedule of old) {
       clearTimer(schedule.id);
       schedules.delete(schedule.id);
       savedPauses.delete(schedule.id);
-      changed = true;
-    });
-    return changed;
+    }
+    return old.length > 0;
   };
 
   const expire = async (schedule: ChatScheduledWorkRecord): Promise<void> => {
@@ -1179,14 +1258,15 @@ export function createChatScheduledWorkScheduler(
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
         };
       }
-      // In multi-brain setups, sync the shared unattended ledger before the
-      // final rapid-cap check so a surviving brain taking over a chat sees
-      // fires another brain already delivered.
-      if (options.claimFire && countsTowardUnattendedCap(schedule)) {
+      // In multi-brain setups, another brain can have paused or cancelled this
+      // row since this one last looked. The shared unattended ledger is synced
+      // too, before the final rapid-cap check, so a surviving brain taking over
+      // a chat sees fires another brain already delivered.
+      if (options.claimFire) {
         try {
           const shared = normalizeState(await options.loadState());
-          adoptSharedUnattendedLedger(schedule.sessionId, shared);
-          adoptSharedPauses(shared);
+          if (countsTowardUnattendedCap(schedule)) adoptSharedUnattendedLedger(schedule.sessionId, shared);
+          adoptSharedChanges(shared);
         } catch {
           // Best-effort refresh; fall back to local ledger if shared state cannot be read.
         }
@@ -1257,7 +1337,8 @@ export function createChatScheduledWorkScheduler(
         armBusyDeferRetry(schedule);
         throw error;
       }
-      await emitTransition(schedule, "fired");
+      // A cancel of another brain is taken over by that save: this row then did not fire.
+      if ((schedule.status as ChatScheduledWorkStatus) === "fired") await emitTransition(schedule, "fired");
 
       // A cancel (a user message, a superseding schedule) can land inside those
       // awaits. The row is the durable record of intent; once it is cancelled,
@@ -1562,6 +1643,7 @@ export function createChatScheduledWorkScheduler(
       const state = normalizeState(await options.loadState());
       schedules.clear();
       pausedSessionIds.clear();
+      sessionPauseChanges.clear();
       savedPauses.clear();
       let migrated = false;
       for (const schedule of state.schedules) {
@@ -1595,6 +1677,9 @@ export function createChatScheduledWorkScheduler(
         schedules.set(schedule.id, schedule);
       }
       for (const sessionId of state.pausedSessionIds) pausedSessionIds.add(sessionId);
+      for (const [sessionId, changedAt] of Object.entries(state.sessionPauseChanges ?? {})) {
+        if (options.sessionState(sessionId) !== "missing") sessionPauseChanges.set(sessionId, changedAt);
+      }
       unattendedLedgers.clear();
       for (const [sessionId, ledger] of Object.entries(state.unattended ?? {})) {
         // A ledger for a chat that is over is pure retention.
@@ -1650,6 +1735,8 @@ export function createChatScheduledWorkScheduler(
         status: input.status ?? existing?.status ?? "scheduled",
         pausedFlag: input.pausedFlag ?? existing?.pausedFlag ?? false,
         lateFlag: input.lateFlag ?? existing?.lateFlag ?? false,
+        // A provider's list only names the row again: that sets nothing, and undoes no cancel.
+        armedAt: upsertOptions?.fromSnapshot && existing && !isTerminal(existing) ? existing.armedAt : Math.max(now(), (existing?.terminalAt ?? 0) + 1),
       };
       delete schedule.madeElsewhere;
       if (!isTerminal(schedule) && !(upsertOptions?.fromSnapshot && waitingIds.has(schedule.id))) startHere(schedule);
@@ -1669,7 +1756,7 @@ export function createChatScheduledWorkScheduler(
       } else if (!isTerminal(schedule)) {
         delete schedule.terminalAt;
       } else if (schedule.terminalAt == null) {
-        schedule.terminalAt = now();
+        schedule.terminalAt = Math.max(now(), schedule.armedAt ?? 0);
       }
       schedules.set(schedule.id, schedule);
       try {
@@ -1748,6 +1835,14 @@ export function createChatScheduledWorkScheduler(
     async runNow(scheduleId, runOptions): Promise<{ fired: boolean; reason?: string }> {
       const byPerson = runOptions?.byPerson === true;
       await start();
+      // Another brain can have finished or cancelled it since this one last looked (as before a timer's own fire).
+      if (options.claimFire) {
+        try {
+          adoptSharedChanges(normalizeState(await options.loadState()));
+        } catch {
+          // Unreadable shared state: this brain's own copy is the best there is.
+        }
+      }
       const schedule = schedules.get(scheduleId);
       if (!schedule) return { fired: false, reason: "That scheduled item no longer exists." };
       if (isTerminal(schedule)) return { fired: false, reason: "That scheduled item has already finished." };
@@ -1807,6 +1902,13 @@ export function createChatScheduledWorkScheduler(
           fired: false,
           reason: `${BRAND.NAME} could not save the run, so nothing was sent. ${error instanceof Error ? error.message : String(error)}`,
         };
+      }
+      // That save took over another brain's cancel or finish of it.
+      if (isTerminal(schedule)) {
+        inFlight.delete(scheduleId);
+        releaseDelivery();
+        options.releaseFire?.(claimed);
+        return { fired: false, reason: "That scheduled item has already finished." };
       }
       let complete = false;
       let refused = false;
@@ -1875,6 +1977,7 @@ export function createChatScheduledWorkScheduler(
 
     async setSessionPaused(sessionId, paused): Promise<void> {
       await start();
+      sessionPauseChanges.set(sessionId, Math.max(now(), (sessionPauseChanges.get(sessionId) ?? 0) + 1));
       if (paused) pausedSessionIds.add(sessionId);
       else {
         pausedSessionIds.delete(sessionId);

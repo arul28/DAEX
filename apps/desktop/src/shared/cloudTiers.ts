@@ -250,7 +250,7 @@ const TIER_RUNS: Record<CloudTierId, string> = {
 /**
  * Whether a size can take a computer whose disk is `diskGb`. A disk never
  * shrinks, so a smaller size whose disk cap is below it is refused by the
- * server (`tierRefusal`); the pickers say so before anyone clicks. Unknown
+ * server (`holdRefusal`); the pickers say so before anyone clicks. Unknown
  * on either side counts as fitting: the server still decides.
  */
 export function cloudTierHoldsDisk(tier: Pick<CloudTier, "diskMaxGb">, diskGb: number | null | undefined): boolean {

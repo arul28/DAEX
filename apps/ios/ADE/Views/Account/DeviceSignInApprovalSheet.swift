@@ -270,6 +270,8 @@ struct DeviceSignInApprovalSheet: View {
         return "This code expired. Start the sign-in again on the computer."
       case .alreadyUsed:
         return "This code was already used. Start the sign-in again on the computer."
+      case .otherAccount:
+        return "This cloud computer belongs to another \(Brand.name) account. Use that account to approve it."
       case .unavailable:
         return "\(Brand.name) cannot approve this here right now. Continue in the browser."
       case .unfinished:

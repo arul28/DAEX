@@ -74,7 +74,10 @@ final class LaneShareGuestStore {
   private(set) var chatEventsBySession: [String: [AgentChatEventEnvelope]] = [:]
   private(set) var chatTurnActiveBySession: [String: Bool] = [:]
   private(set) var chatTruncatedBySession: [String: Bool] = [:]
-  var commentsBySession: [String: [ChatThreadComment]] = [:]
+  /// What the comment sheet shows: the host's list with this phone's unanswered writes on top.
+  private(set) var commentsBySession: [String: [ChatThreadComment]] = [:]
+  private var hostCommentsBySession: [String: [ChatThreadComment]] = [:]
+  private var pendingCommentWrites: [String: [LaneShareGuestCommentWrite]] = [:]
   var drafts: [DraftEntry] = []
   var pendingInputsBySession: [String: [LaneShareGuestPendingInput]] = [:]
 
@@ -634,6 +637,8 @@ final class LaneShareGuestStore {
     chatTurnActiveBySession = [:]
     chatTruncatedBySession = [:]
     commentsBySession = [:]
+    hostCommentsBySession = [:]
+    pendingCommentWrites = [:]
     drafts = []
     pendingInputsBySession = [:]
     gitChanges = nil
@@ -718,6 +723,13 @@ final class LaneShareGuestStore {
         self.chatTurnActiveBySession[snapshot.sessionId] = turnActive
       }
       self.chatTruncatedBySession[snapshot.sessionId] = snapshot.truncated
+      if let comments = snapshot.threadComments {
+        self.setHostComments(comments, sessionId: snapshot.sessionId)
+      }
+    }
+    conn.onThreadComments = { [weak self, weak conn] sessionId, comments in
+      guard let self, let conn, self.activeConnection === conn else { return }
+      self.setHostComments(comments, sessionId: sessionId)
     }
     conn.onChatEvent = { [weak self, weak conn] envelope in
       guard let self, let conn, self.activeConnection === conn else { return }
@@ -955,8 +967,77 @@ final class LaneShareGuestStore {
     return "\(ownerLabel) changed your access. You now have \(level)."
   }
 
+  // MARK: - Comments
+
+  func setHostComments(_ comments: [ChatThreadComment], sessionId: String) {
+    hostCommentsBySession[sessionId] = comments
+    showComments(sessionId: sessionId)
+  }
+
+  /// Shows a comment write at once and sends it. The host's list can change
+  /// while it is out: the write stays on top of it, and a failed write leaves
+  /// nothing but the host's list.
+  func writeComment(
+    _ change: LaneShareGuestCommentWrite.Change,
+    sessionId: String,
+    action: String,
+    args: [String: Any]
+  ) async throws {
+    let conn = try requireActiveConnection()
+    let grantId = activeGrantId
+    let epoch = accountEpoch
+    let write = LaneShareGuestCommentWrite(change: change)
+    pendingCommentWrites[sessionId, default: []].append(write)
+    showComments(sessionId: sessionId)
+    defer {
+      pendingCommentWrites[sessionId]?.removeAll { $0.id == write.id }
+      showComments(sessionId: sessionId)
+    }
+    let raw = try await conn.sendCommand(action: action, args: args)
+    guard activeGrantId == grantId, accountEpoch == epoch, activeConnection === conn else { return }
+    var host = hostCommentsBySession[sessionId] ?? []
+    if case .delete(let id) = change {
+      host.removeAll { $0.id == id }
+    } else {
+      let saved = try LaneShareGuestConnection.decode(raw, as: ChatThreadComment.self)
+      if let index = host.firstIndex(where: { $0.id == saved.id }) {
+        host[index] = saved
+      } else if case .create = change {
+        host.append(saved)
+      }
+    }
+    hostCommentsBySession[sessionId] = host
+  }
+
+  private func showComments(sessionId: String) {
+    let writes = pendingCommentWrites[sessionId] ?? []
+    guard hostCommentsBySession[sessionId] != nil || !writes.isEmpty || commentsBySession[sessionId] != nil else { return }
+    commentsBySession[sessionId] = writes.reduce(into: hostCommentsBySession[sessionId] ?? []) { list, write in
+      switch write.change {
+      case .create(let comment):
+        if !list.contains(where: { $0.clientId == comment.clientId }) { list.append(comment) }
+      case .edit(let id, let body):
+        if let index = list.firstIndex(where: { $0.id == id }) { list[index].body = body }
+      case .delete(let id):
+        list.removeAll { $0.id == id }
+      }
+    }
+  }
+
   private static func boundedTerminalText(_ text: String, cap: Int) -> String {
     guard text.utf8.count > cap else { return text }
     return String(text.suffix(cap / 2))
   }
+}
+
+/// One comment write of this phone the host has not answered.
+struct LaneShareGuestCommentWrite {
+  enum Change {
+    case create(ChatThreadComment)
+    case edit(id: String, body: String)
+    case delete(id: String)
+  }
+
+  let id = UUID()
+  let change: Change
 }

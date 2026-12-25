@@ -185,6 +185,9 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /^Nothing is accepting SSH connections at \S+\. /,
   // A peer (phone, web) holding a project id from another machine.
   new RegExp(String.raw`^This project is not on this ${PRODUCT_NAME_PATTERN} machine\b`),
+  // Web client: a deleted/pruned machine tab or a host that hasn't sent its lanes yet (ADE-WEB-J/1N/1Q).
+  /^That machine is no longer saved in this browser\.$/,
+  /^This machine didn't send this project's lanes\. Reconnect, or open the project again\.$/,
   // The ADE Cloud tab refusing an action that needs a lane's computer
   // (`ADE_CLOUD_NEEDS_LANE_SENTENCE`). Preload marks it "user", but the mark
   // does not survive contextBridge, so the window's report reads only the
@@ -250,6 +253,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // cover desktop IPC / older brains across RPC.
   new RegExp(String.raw`^Refusing to access ${PRODUCT_NAME_PATTERN} runtime paths$`),
   /(?:^|\bbots\.call(?: failed)?(?: \(code -?\d+\))?: )(?:no_session: )?This (?:scout|bot) has no chat yet\. Open it once to start one\.(?: Details: .*"code"\s*:\s*"no_session".*)?$/,
+  /(?:^|\b(?:bots|personalChats)\.call(?: failed)?(?: \(code -?\d+\))?: )(?:not_found: )?That picture is no longer on this computer\.(?: Details: .*"code"\s*:\s*"not_found".*)?$/,
 ];
 
 /**

@@ -1194,6 +1194,20 @@ export type AcpDialectBase = {
   readonly modelConfigOptionId?: string;
 
   /**
+   * True when the session's model choices do not name every model the agent
+   * runs, so a model missing from them is not refused. Devin's sessions list
+   * model families, while `--model` takes their variants.
+   */
+  readonly modelChoicesIncomplete?: boolean;
+
+  /**
+   * The most UTF-8 bytes of text the agent reads from one prompt request, all
+   * text blocks together. It drops the rest with no error, so DAEX keeps every
+   * prompt under it. Absent: no known limit.
+   */
+  readonly promptTextMaxBytes?: number;
+
+  /**
    * True when user messages the agent reports outside an ADE-dispatched turn
    * are real messages ADE has not seen: a replayed history on first attach, or
    * a message someone sent from the provider's own web app. Inside an ADE turn

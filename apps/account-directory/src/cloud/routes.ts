@@ -74,7 +74,7 @@ import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, 
 import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
-import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
+import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringSleep } from "./idleSleep";
 import {
   CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
   CLOUD_BLOCKED_READ_ROUTES,
@@ -132,13 +132,18 @@ import {
   AWAKE_COMPUTER_CAP,
   CLOUD_PLANS,
   DISK_STEP_GB,
+  LEGACY_SIZE_MESSAGE,
   SMALL_NO_CARDS_RATE_MILLI,
+  MOST_OFFERED_DISK_GB,
   SMALL_SHAPE,
   WAKE_PORT,
+  askedSize,
   cloudSizeFor,
+  isLegacySize,
   isMeteredStatus,
   isPaidPlanId,
   isRestingStatus,
+  keepsItsDisk,
   nextPlanOffer,
   setupStartDiskGb,
   snapshotStartDiskGb,
@@ -299,8 +304,8 @@ const noAdRoomSentence = (which: NoAdRoomKind, room: { pool: "computer" | "accou
  */
 const adDayFullSentence = (which: NoAdRoomKind, now: number): string =>
   `You're out of DAEX Cloud credits for this period, and your account reached today's limit for messages at the price with ads, so this message can't start ${which === "wake" ? "this" : "a new"} Small computer. It works again tomorrow: the day starts over at midnight UTC, ${roomWaitWords(nextProofDayAt(now), now)}.`;
-/** A Small's shape, not a Mac: the size whose price with ads Free runs at with no credits. */
-const isSmallShape = (shape: { type: string; cpu: number; memoryGb: number }): boolean => shape.type !== "mac" && shape.cpu === SMALL_SHAPE.cpu && shape.memoryGb === SMALL_SHAPE.memoryGb;
+/** A Small's shape: standard, never a Mac or a full computer (the legacy `vm-2x4` has its CPU and memory). The size whose price with ads Free runs at with no credits. */
+const isSmallShape = (shape: { type: string; cpu: number; memoryGb: number }): boolean => shape.type === "default" && shape.cpu === SMALL_SHAPE.cpu && shape.memoryGb === SMALL_SHAPE.memoryGb;
 const outOfHoursSentence = (smallFree: boolean, wayOut: keyof typeof SMALL_WAY_OUT | null): string => (smallFree
   ? "You're out of DAEX Cloud credits for this period. Small computers don't use credits, so they keep working."
   : `You're out of DAEX Cloud credits for this period.${wayOut ? SMALL_WAY_OUT[wayOut] : ""}`);
@@ -495,13 +500,27 @@ async function idleUseRefusal(env: CloudEnv, computer: ComputerRow, now: number)
   return null;
 }
 
-/** A disk past what this size's disk can grow to. `moving` is a computer whose disk is already that big. */
-function tierRefusal(size: CloudSize, diskGb: number, moving: boolean): Refused | null {
+/** A disk grown past what this size's disk can grow to. */
+function growRefusal(size: CloudSize, diskGb: number): Refused | null {
   if (diskGb <= size.diskMaxGb) return null;
-  const message = moving
-    ? `This computer's disk is ${diskGb} GB, more than a ${size.label} computer holds (${size.diskMaxGb} GB). Pick a bigger size.`
-    : `A ${size.label} computer's disk grows to ${size.diskMaxGb} GB. A bigger size holds more.`;
-  return diskRefusal("disk_limit", message, "tier_limit", "tier_limit");
+  return diskRefusal("disk_limit", `A ${size.label} computer's disk grows to ${size.diskMaxGb} GB.${size.diskMaxGb < MOST_OFFERED_DISK_GB ? " A bigger size holds more." : ""}`, "tier_limit", "tier_limit");
+}
+
+/**
+ * A size that can't hold the disk `source` has now (a disk never shrinks).
+ * Null too for a disk from before a cap came down that the size keeps
+ * (`keepsItsDisk`).
+ */
+function holdRefusal(source: Pick<ComputerRow, "type" | "cpu" | "memory_gb">, size: CloudSize, diskGb: number): Refused | null {
+  if (diskGb <= size.diskMaxGb || keepsItsDisk(source, size)) return null;
+  return diskRefusal("disk_limit", `This computer's disk is ${diskGb} GB, more than a ${size.label} computer holds (${size.diskMaxGb} GB). Pick a bigger size.`, "tier_limit", "tier_limit");
+}
+
+/** A shape kept only for the computers that run at it (`isLegacySize`): this one doesn't, so it can't change to it. */
+function legacyRefusal(source: Pick<ComputerRow, "type" | "cpu" | "memory_gb"> | null, size: CloudSize): Response | null {
+  if (!isLegacySize(size)) return null;
+  if (source && size.type === source.type && size.cpu === source.cpu && size.memoryGb === source.memory_gb) return null;
+  return badRequest(LEGACY_SIZE_MESSAGE);
 }
 
 /**
@@ -1412,13 +1431,19 @@ const onlyWakePorts = (ports: unknown): Array<{ port: number; label: string }> |
   return out;
 };
 
+/** The size a create asks for (`askedSize`); an app before `shapeId` sends `type` and `resources`. */
+function createSizeOf(body: Record<string, unknown>): CloudSize | null | undefined {
+  const resources = body.resources && typeof body.resources === "object" ? body.resources as Record<string, unknown> : null;
+  return askedSize({ shapeId: body.shapeId, type: body.type, cpu: resources?.cpu, memoryGb: resources?.memoryGb ?? resources?.memory, sizeId: body.sizeId });
+}
+
 async function handleCreate(request: Request, env: CloudEnv, userId: string, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   // Pricing v3: the app makes a new lane's computer for a person's first message (`adProof`, as on `/start`).
   const raw = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const ids = raw ? proofIds(raw.chatId, raw.messageId) : null;
-  return createAnswerOf(await createComputer(env, userId, provider, { clientRequest: request, body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
+  return createAnswerOf(await createComputer(env, userId, provider, { clientRequest: request, body, refuseLegacySize: true, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
 }
 
 /**
@@ -1440,8 +1465,7 @@ export async function createComputerSettled(env: CloudEnv, userId: string, provi
 export async function createComputer(env: CloudEnv, userId: string, provider: CloudProvider, extras: CreateComputerExtras, { now, waitUntil }: CloudRequestContext): Promise<CreateComputerOutcome> {
   const refused = (response: Response): CreateComputerOutcome => ({ kind: "refused", response });
   const { body } = extras;
-  const resources = body.resources && typeof body.resources === "object" ? body.resources as Record<string, unknown> : null;
-  const size = cloudSizeFor(body.type, resources?.cpu, resources?.memory);
+  const size = createSizeOf(body);
   if (!size) return refused(badRequest("That size isn't one DAEX Cloud offers."));
   // A Mac comes only from the server launcher's Mac lane (it checked the switch): a bare create, a move or a copy can't make one.
   if (size.type === "mac" && !extras.mac) {
@@ -1480,6 +1504,10 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const replay = await replayAndFinish(env, provider, userId, repeatedId, now, waitUntil);
     if (replay) return replay;
   }
+  // A move may still ask for a legacy full computer: apps in use move a 2 CPU, 4 GB or a 4 CPU, 32 GB computer to that very shape.
+  const isMove = body.moveFromInstanceId !== undefined;
+  const legacySize = extras.refuseLegacySize && !isMove ? legacyRefusal(null, size) : null;
+  if (legacySize) return refused(legacySize);
 
   const [onBeta, targets, accountCtx] = await Promise.all([
     asked === "beta" ? Promise.resolve(true) : accountOnBeta(env, userId, now),
@@ -1494,7 +1522,6 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     return refused(fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503));
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
-  const isMove = body.moveFromInstanceId !== undefined;
   const network = extras.clientRequest && (!isMove || size.tier !== "small") ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return refused(network.refusal);
   const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
@@ -1577,13 +1604,16 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     if (readPlanCleanupChoiceIds(account).includes(source.instance_id)) {
       return refused(fail("computer_busy", "DAEX is freeing this computer for your plan, so it can't move now.", 409));
     }
+    // Within one kind a move is a resize by another name.
+    const legacy = source.type === size.type ? legacyRefusal(source, size) : null;
+    if (legacy) return refused(legacy);
     diskGb = source.disk_gb;
     moveFromInstanceId = source.instance_id;
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
     if (source.bot_id) bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
     if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
-    const tooBig = tierRefusal(size, diskGb, true);
+    const tooBig = holdRefusal(source, size, diskGb);
     if (tooBig) return refused(refuse(tooBig));
   }
   // The adoption ends the lane's kept record, so the new computer is told where the lane's work was saved.
@@ -1750,10 +1780,15 @@ async function planFork(
   const outside = outsideAgentRefusal(account, isOutsideAgentMetadata(metadataIn));
   if (outside) return no(refuse(outside));
   const resources = body.resources && typeof body.resources === "object" ? body.resources as Record<string, unknown> : null;
-  const size = resources
-    ? cloudSizeFor(computer.type, resources.cpu, resources.memory)
+  const asked = body.shapeId != null ? askedSize({ shapeId: body.shapeId })
+    : resources ? cloudSizeFor(computer.type, resources.cpu ?? computer.cpu, resources.memoryGb ?? resources.memory ?? computer.memory_gb)
+    : body.sizeId != null ? askedSize({ sizeId: body.sizeId })
     : cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
+  // A copy is its original's kind.
+  const size = asked?.type === computer.type ? asked : null;
   if (!size) return no(badRequest("That size isn't one DAEX Cloud offers."));
+  const legacy = legacyRefusal(computer, size);
+  if (legacy) return no(legacy);
   const network = clientRequest ? await unverifiedLimit(env, clientRequest, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return no(network.refusal);
   // A queued copy runs without its original HTTP request. Recheck the
@@ -1782,7 +1817,8 @@ async function planFork(
   if (!Number.isInteger(requestedDisk)) return no(badRequest("That disk size isn't valid."));
   if (requestedDisk < computer.disk_gb) return no(badRequest("A copy's disk can't be smaller than the original's."));
   if (requestedDisk !== computer.disk_gb && requestedDisk % DISK_STEP_GB !== 0) return no(badDiskStep());
-  const tooBig = tierRefusal(size, requestedDisk, requestedDisk === computer.disk_gb);
+  // A copy holds the whole disk of its original, one over today's cap too; it never starts any bigger than that.
+  const tooBig = requestedDisk === computer.disk_gb ? holdRefusal(computer, size, requestedDisk) : growRefusal(size, requestedDisk);
   if (tooBig) return no(refuse(tooBig));
   return { ok: true, plan: { account, size, soft, diskGb: requestedDisk, track, refuse } };
 }
@@ -1906,6 +1942,11 @@ async function resizeAwake(
     const stopped = await wake();
     if (stopped) return stopped;
     woken = true;
+  } else if (isRestingStatus(computer.status)) {
+    // A resize can start a stopped one: use, never while a delete holds it. Refused by the provider, its
+    // backup mark stays off until its next rest: put back, it could let a delete past a Start running beside this.
+    const deleting = await idleUseRefusal(env, computer, now);
+    if (deleting) return { refused: deleting };
   }
   try {
     return { status: await provider.resizeInstance(computer.instance_id, resize) };
@@ -1935,8 +1976,14 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   const outside = outsideAgentRefusal(account, body.origin === "mcp");
   if (outside) return refuse(outside);
 
-  const size = cloudSizeFor(computer.type, body.cpu ?? computer.cpu, body.memory ?? computer.memory_gb);
+  const memory = body.memoryGb ?? body.memory;
+  const size = body.shapeId != null ? askedSize({ shapeId: body.shapeId })
+    : body.sizeId != null && body.cpu == null && memory == null ? askedSize({ sizeId: body.sizeId })
+    : cloudSizeFor(body.type ?? computer.type, body.cpu ?? computer.cpu, memory ?? computer.memory_gb);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
+  if (size.type !== computer.type) return badRequest("A resize keeps the computer's kind. Move it to change between standard and full.");
+  const legacy = legacyRefusal(computer, size);
+  if (legacy) return legacy;
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
   if (limited) return limited;
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
@@ -1966,7 +2013,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   }
   if (nextDisk !== currentDisk) {
     if (nextDisk % DISK_STEP_GB !== 0) return badDiskStep();
-    const tooBig = tierRefusal(size, nextDisk, false);
+    const tooBig = growRefusal(size, nextDisk);
     if (tooBig) return refuse(tooBig);
     // A disk grow restarts the computer, so only the computer can say it's safe.
     if (isMeteredStatus(computer.status) && body.computerIdle !== true) {
@@ -1988,7 +2035,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     }
   } else if (shapeChanges) {
     // A disk never shrinks, so a smaller size must still hold it.
-    const tooBig = tierRefusal(size, currentDisk, true);
+    const tooBig = holdRefusal(computer, size, currentDisk);
     if (tooBig) return refuse(tooBig);
   }
 
@@ -2031,11 +2078,14 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       statements.push(...restartStretchStatements(env, computer, now));
     }
     computer.multiplier_milli = rate;
+    // A new size or a bigger disk is use, on a computer that rests too: its idle days count again from now
+    // (a warning from before no longer holds, `idleStateOf`), so a grow never makes it due at once.
+    computer.last_awake_at = now;
     statements.push(
       // A confirmed grow is no longer a reservation, so it counts as billed disk from here.
       // Off any ad price (`ad_full_milli`): Pricing v3 puts the new size on its price right after.
-      env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, disk_gb = ?, multiplier_milli = ?, ad_full_milli = null${nextDisk !== currentDisk ? ", disk_reserved_at = null, disk_confirmed_gb = null" : ""} where instance_id = ?`)
-        .bind(size.cpu, size.memoryGb, nextDisk, rate, computer.instance_id),
+      env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, disk_gb = ?, multiplier_milli = ?, last_awake_at = ?, ad_full_milli = null${nextDisk !== currentDisk ? ", disk_reserved_at = null, disk_confirmed_gb = null" : ""} where instance_id = ?`)
+        .bind(size.cpu, size.memoryGb, nextDisk, rate, now, computer.instance_id),
       ...statusChangeStatements(env, computer, status, now, "resize"),
       ...launchStatements,
     );
@@ -2131,9 +2181,9 @@ const REWAKE_STATE_WAIT_MS = 2_000;
 const REWAKE_STATE_TRIES = 8;
 
 /**
- * After the computer's own idle sleep: a message queued for it during the
- * sleep (`queuedDuringIdleSleep`) found the computer still running, so the
- * queue only asked it to drain, and its freeze before the sleep refused that.
+ * After the computer's own idle sleep, or the person's Sleep: a message queued
+ * for it during the sleep (`queuedDuringSleep`) found the computer still
+ * running, so the queue only asked it to drain, and its freeze refused that.
  * The server wakes it again, once for that message: a real wake (a `wake`
  * row, the idle count starts over), and its brain drains the queue at the
  * wake. On Linux the start waits until the provider has the computer asleep,
@@ -2143,12 +2193,13 @@ const REWAKE_STATE_TRIES = 8;
  * `startMac` holds until the save is done (the tick starts it), and the new
  * session's brain drains at its start.
  */
-async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<void> {
-  const messageId = await queuedDuringIdleSleep(env, computer, now);
+async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number, options: { personSleep?: boolean } = {}): Promise<void> {
+  const messageId = await queuedDuringSleep(env, computer, now, options);
   if (!messageId) return;
   const current = await ownedComputer(env, computer.user_id, computer.instance_id);
-  // Still running per the server (the provider refused the sleep), or deleted meanwhile: the brain drains it.
-  if (!current || isMeteredStatus(current.status)) return;
+  // Still running per the server (the provider refused the sleep), on its way up for someone else, or deleted meanwhile:
+  // the brain drains it.
+  if (!current || (current.status !== "sleeping" && current.status !== "stopped")) return;
   // Written first: a failure below never wakes it twice for the same message.
   await powerLogStatement(env, current, IDLE_REWOKEN_ACTION, messageId, now).run();
   logCloud("cloud.idle_sleep_rewoken", { instanceId: current.instance_id, messageId });
@@ -2161,6 +2212,8 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   if (!mac) {
     for (let tries = 1; ; tries += 1) {
       const seen = await provider.getInstance(current.instance_id).then((instance) => instance.status, () => null);
+      // Someone else wakes it already: one start is enough.
+      if (seen === "starting" || seen === "waking") return;
       if (seen !== "running") break;
       if (tries >= REWAKE_STATE_TRIES) {
         // It never went down: it did not sleep, and its brain drains the queue when its freeze lifts.
@@ -2174,6 +2227,27 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   // The brain drains at the wake too; this covers an image whose brain doesn't.
   // When an image update started on wake, the freshly booted brain drains on start.
   if (!mac && !woken.updated) await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+}
+
+/** Puts a computer to rest (`handleSleepLike`), then `rewakeForQueuedMessage`: only when this call is what put it to rest. */
+async function sleepThenRewake(
+  env: CloudEnv,
+  computer: ComputerRow,
+  provider: CloudProvider,
+  { now, waitUntil }: Pick<CloudRequestContext, "now" | "waitUntil">,
+  reason: "user" | "idle_request",
+  backupReportId: string | null = null,
+): Promise<Response> {
+  const before = computer.status;
+  const slept = await handleSleepLike(env, computer, provider, now, reason, backupReportId);
+  // The status write above changes the row; a refused sleep leaves it.
+  if (computer.status === before || isMeteredStatus(computer.status)) return slept;
+  const rewake = rewakeForQueuedMessage(env, computer, provider, now, { personSleep: reason === "user" }).catch((error: unknown) => {
+    reportCloudFailure("cloud.idle_sleep_rewake_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
+  });
+  if (waitUntil) waitUntil(rewake);
+  else await rewake;
+  return slept;
 }
 
 /**
@@ -2830,7 +2904,7 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   // As its create checks: an account over its plan gets no move, and the count leaves only this source out.
   const over = overPlanLimits(env, account, computers, "move") ?? await computerLimitCheck(env, account, now, source.instance_id);
   if (over) return refuse(over);
-  const tooBig = tierRefusal(size, source.disk_gb, true);
+  const tooBig = holdRefusal(source, size, source.disk_gb);
   if (tooBig) return refuse(tooBig);
   return null;
 }
@@ -2853,7 +2927,7 @@ function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRe
 }
 
 const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext) => Promise<Response>> = {
-  "POST sleep": (_request, env, computer, provider, { now }) => handleSleepLike(env, computer, provider, now, "user"),
+  "POST sleep": (_request, env, computer, provider, ctx) => sleepThenRewake(env, computer, provider, ctx, "user"),
   // The computer's own sleep. `backupReportId` names the backup report it made just before: it rests with those backups.
   "POST idle": async (request, env, computer, provider, { now, waitUntil }) => {
     const body = await readJson(request).catch(() => null);
@@ -2864,14 +2938,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
       await noteIdleRefused(env, computer, busy, now);
       return fail("computer_busy", "This computer just got work, so it stays awake for now.", 409);
     }
-    const slept = await handleSleepLike(env, computer, provider, now, "idle_request", reportId);
-    // A message queued while the provider put it to sleep: its drain met the computer's freeze, so it wakes again.
-    const rewake = rewakeForQueuedMessage(env, computer, provider, now).catch((error: unknown) => {
-      reportCloudFailure("cloud.idle_sleep_rewake_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-    });
-    if (waitUntil) waitUntil(rewake);
-    else await rewake;
-    return slept;
+    return await sleepThenRewake(env, computer, provider, { now, waitUntil }, "idle_request", reportId);
   },
   "POST start": async (request, env, computer, provider, ctx) =>
     await wakesForNothing(env, computer) ? fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409) : await handleStart(request, env, computer, provider, ctx),

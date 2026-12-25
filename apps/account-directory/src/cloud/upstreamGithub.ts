@@ -186,13 +186,21 @@ export const repoRead = (repo: string): Read<UpstreamRepoFacts> => ({
 
 /** The project's rules on its default branch, or what is wrong with the file. No file is `gone`. */
 export const rulesRead = (repo: string): Read<UpstreamRulesAnswer> => ({
-  key: `rules:${repo.toLowerCase()}`,
+  // Versioned so rows cached before strict file/encoding validation are re-fetched instead of renewed via 304.
+  key: `rules:v2:${repo.toLowerCase()}`,
   path: `/repos/${repo}/contents/${UPSTREAM_RULES_PATH}`,
   freshMs: 5 * MINUTE,
   compact: (body) => {
     try {
-      const bytes = Uint8Array.from(atob(text((body as Json).content).replace(/\s/g, "")), (char) => char.charCodeAt(0));
-      return parseUpstreamRules(new TextDecoder().decode(bytes));
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { problem: `DAEX can't read ${UPSTREAM_RULES_PATH}.` };
+      }
+      const raw = body as Json;
+      if (raw.type !== "file" || raw.encoding !== "base64" || typeof raw.content !== "string") {
+        return { problem: `DAEX can't read ${UPSTREAM_RULES_PATH}.` };
+      }
+      const bytes = Uint8Array.from(atob(raw.content.replace(/\s/g, "")), (char) => char.charCodeAt(0));
+      return parseUpstreamRules(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     } catch {
       return { problem: `DAEX can't read ${UPSTREAM_RULES_PATH}.` };
     }

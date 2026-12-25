@@ -290,14 +290,20 @@ describe("a cloud lane launch cancelled on another device", () => {
 
 describe("a handed-off cloud lane launch cancelled here", () => {
   // This app last read the computer as unused; the server's cancel reads its use at that moment.
-  it.each<[string, { kept: boolean }]>([
+  it.each<[string, { kept: boolean; asleep?: boolean }]>([
     ["deletes the computer when the server kept nothing", { kept: false }],
     ["keeps a computer someone used since this app's last read, as the server says", { kept: true }],
-  ])("asks the server after the brain, and %s", async (_label, { kept }) => {
+    ["deletes a computer that sleeps after its launch failed", { kept: false, asleep: true }],
+    ["keeps a computer that sleeps after its launch failed, as the server says", { kept: true, asleep: true }],
+  ])("asks the server after the brain, and %s", async (_label, { kept, asleep }) => {
     const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
     fs.writeFileSync(path.join(recordsDir, `${LAUNCH_ID}.json`), JSON.stringify({
       ...HANDED_OFF_RECORD,
-      snapshot: { ...HANDED_OFF_RECORD.snapshot, cloud: { ...HANDED_OFF_RECORD.snapshot.cloud, computerInUse: false } },
+      snapshot: {
+        ...HANDED_OFF_RECORD.snapshot,
+        ...(asleep ? { phase: "failed" } : {}),
+        cloud: { ...HANDED_OFF_RECORD.snapshot.cloud, computerInUse: false },
+      },
     }));
     const server = {
       launchId: LAUNCH_ID, state: "cancelled", kind: "chat", sizeId: "medium", projectOrigin: "github.com/arul28/ade", laneId: null, laneName: null,
@@ -308,7 +314,7 @@ describe("a handed-off cloud lane launch cancelled here", () => {
     let deleted = false;
     const instance = () => ({ id: INSTANCE_ID, status: deleted ? "deleted" : "running", metadata: { ade_request_id: LAUNCH_ID } });
     const callChatAction = vi.fn(async (_binding: unknown, action: string) => {
-      if (action === "cancelLaunch") return { ...HANDED_OFF_RECORD.snapshot, phase: "cancelled" };
+      if (action === "cancelLaunch" && !asleep) return { ...HANDED_OFF_RECORD.snapshot, phase: "cancelled" };
       throw new Error(`not here (${action})`);
     });
     const service = createCloudLaneLaunchService({
@@ -1107,9 +1113,15 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
     // It fails again, and the phone's Retry moves it to a new computer. The first one was kept for its work, so its connection stays.
     await found.retry({ launchId: PHONE });
     expect(last()).toMatchObject({ phase: "failed" });
+    // Its computer can sleep by now: a press wakes it here too.
+    connectMachine.mockClear();
+    await found.retry({ launchId: PHONE });
+    expect(connectMachine.mock.calls).toEqual([["k1", { background: false, forceWakeCheck: true }]]);
     computers = [...computers, { id: "box-2", metadata: { ade_machine_key: "k2" } }];
     server = failedSetup("box-2", 4);
     // A yes to delete the first computer's work, given on the old card, names that one: the server keeps the second one's.
+    // The computer sleeps and answers nothing, so the server alone decides.
+    callChatAction.mockRejectedValueOnce(new Error("The computer doesn't answer."));
     await found.cancel({ launchId: PHONE, deleteComputer: true });
     expect(cancels).toEqual(["1", "box-1"]);
     await vi.advanceTimersByTimeAsync(100);

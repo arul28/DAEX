@@ -1077,13 +1077,26 @@ describe("lane share guest command policy", () => {
     const getSlashCommands = vi.fn().mockResolvedValue(
       Array.from({ length: 205 }, (_, i) => ({ name: `/cmd-${i}`, source: "project" })),
     );
+    const listThreadComments = vi.fn().mockReturnValue([
+      {
+        id: "tc-1",
+        sessionId: "chat-bundle-1",
+        messageKey: "msg-1",
+        messageExcerpt: "Plan",
+        anchor: { kind: "text", quote: "step one", prefix: "", suffix: "" },
+        body: "Clarify step one",
+        includeInNextSend: true,
+        createdAt: "2026-05-01T00:00:00.000Z",
+        updatedAt: "2026-05-01T00:00:00.000Z",
+      },
+    ]);
     const projectConfigGet = vi.fn().mockReturnValue({
       shared: { ai: { apiKeys: { anthropic: "sk-ant-secret-123" }, defaultProvider: "claude" } },
       local: { ai: { apiKeys: { openai: "sk-openai-secret-456" } } },
       effective: { ai: { apiKeys: { anthropic: "sk-ant-secret-123" }, defaultProvider: "claude" } },
     });
     const { service } = createService({
-      agentChatService: { getChatEventHistory, getSessionSummary, getSlashCommands },
+      agentChatService: { getChatEventHistory, getSessionSummary, getSlashCommands, listThreadComments },
       projectConfigService: { get: projectConfigGet },
     });
     expect(service.getSupportedActions()).toContain("chat.openBundle");
@@ -1093,16 +1106,20 @@ describe("lane share guest command policy", () => {
       includeSummary: true,
       includeProjectConfig: true,
       includeSlashCommands: true,
+      includeThreadComments: true,
     })) as {
       history: { sessionId: string };
       summary: { title: string } | null;
       projectConfig?: { effective?: { ai?: { defaultProvider?: string } } };
       slashCommands?: unknown[];
+      threadComments?: Array<{ id: string }>;
     };
 
     expect(result.history.sessionId).toBe("chat-bundle-1");
     expect(result.summary?.title).toBe("Bundled Chat");
     expect(result.slashCommands).toHaveLength(200);
+    expect(result.threadComments?.map((c) => c.id)).toEqual(["tc-1"]);
+    expect(listThreadComments).toHaveBeenCalledWith({ sessionId: "chat-bundle-1" });
     expect(result.projectConfig?.effective?.ai?.defaultProvider).toBe("claude");
     const serializedConfig = JSON.stringify(result.projectConfig);
     expect(serializedConfig).not.toContain("sk-ant-secret-123");

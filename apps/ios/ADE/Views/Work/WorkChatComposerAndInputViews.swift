@@ -963,14 +963,14 @@ struct WorkQueuedSteerStrip: View {
           statusLabel: statusLabel,
           capability: capability,
           draft: Binding(
-            get: { drafts[steer.id] ?? steer.text },
+            get: { drafts[steer.id] ?? steer.typedText },
             set: { drafts[steer.id] = $0 }
           ),
           isEditing: drafts[steer.id] != nil,
           busy: busy,
           isLive: isLive,
           turnActive: turnActive,
-          onBeginEdit: { drafts[steer.id] = steer.text },
+          onBeginEdit: { drafts[steer.id] = steer.typedText },
           onCancelEdit: { drafts.removeValue(forKey: steer.id) },
           onCancel: {
             cancelHapticToken &+= 1
@@ -1135,7 +1135,7 @@ struct WorkQueuedSteerRow: View {
             HStack(spacing: 8) {
               WorkQueuedSteerWaitingGlyph(waiting: turnActive)
 
-              Text(steer.text)
+              Text(steer.displayText)
                 .font(.system(size: 13.5))
                 .foregroundStyle(ADEColor.textPrimary)
                 .lineLimit(1)
@@ -1155,7 +1155,7 @@ struct WorkQueuedSteerRow: View {
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("Queued message, \(statusLabel): \(steer.text). \(dispositionText)")
+          .accessibilityLabel("Queued message, \(statusLabel): \(steer.displayText). \(dispositionText)")
           .accessibilityHint("Opens the full message and its send options")
           .accessibilityIdentifier("Work.Chat.StagedStrip.Open")
 

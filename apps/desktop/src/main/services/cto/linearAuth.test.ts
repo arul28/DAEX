@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { openLocalProjectHome } from "../projects/projectHome";
 import { createLinearClient } from "./linearClient";
 import { createLinearCredentialService } from "./linearCredentialService";
+import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createLinearOAuthService,
   LINEAR_MOBILE_OAUTH_REDIRECT_URI,
@@ -392,29 +393,36 @@ const activeServices: Array<ReturnType<typeof createLinearOAuthService>> = [];
 
 // The service binds Linear's callback on one fixed port (19836, the redirect
 // URI Linear has on file). Another process on a shared CI runner can hold it,
-// so in this file a bind of 19836 lands on a port the OS hands out, picked at
-// the test's first bind; every later bind in the same test (another service's,
-// a restart's, the free-port probe's) asks for that same port, so they collide
-// exactly as two binds of 19836 would.
+// so in this file a bind of 19836 lands on a free port picked before each test;
+// every bind in the same test (another service's, a restart's, the free-port
+// probe's) asks for that same port, so they collide exactly as two binds of
+// 19836 would. The port is below the range the OS hands out by itself, so no
+// other process gets it between a close and the next bind.
 const LINEAR_CALLBACK_PORT = 19836;
 let boundCallbackPort = 0;
 const realListen = http.Server.prototype.listen;
 beforeAll(() => {
   http.Server.prototype.listen = function (this: http.Server, ...listenArgs: unknown[]) {
-    if (listenArgs[0] === LINEAR_CALLBACK_PORT) {
-      listenArgs[0] = boundCallbackPort;
-      if (boundCallbackPort === 0) {
-        this.once("listening", () => {
-          const address = this.address();
-          if (address && typeof address === "object" && boundCallbackPort === 0) boundCallbackPort = address.port;
-        });
-      }
-    }
+    if (listenArgs[0] === LINEAR_CALLBACK_PORT) listenArgs[0] = boundCallbackPort;
     return Reflect.apply(realListen, this, listenArgs) as http.Server;
   } as typeof realListen;
 });
 afterAll(() => {
   http.Server.prototype.listen = realListen;
+});
+beforeEach(async () => {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    const free = await new Promise<boolean>((resolve) => {
+      const probe = http.createServer();
+      probe.once("error", () => resolve(false));
+      probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(true)));
+    });
+    if (!free) continue;
+    boundCallbackPort = port;
+    return;
+  }
+  throw new Error("No free port for the Linear callback of this test.");
 });
 /** The port this test's callback listener holds, as the redirect URI names it. */
 const callbackRedirect = (): string => `:${boundCallbackPort}/oauth/callback`;
@@ -464,7 +472,6 @@ afterEach(async () => {
   await Promise.all(activeServices.map((service) => service.dispose()));
   activeServices.length = 0;
   await waitForCallbackPortFree();
-  boundCallbackPort = 0;
 });
 
 describe("linearOAuthService", () => {
@@ -967,6 +974,40 @@ describe("linearCredentialService OAuth token refresh", () => {
     expect(String(fetchImpl.mock.calls[0][1]?.body ?? "")).toContain("grant_type=refresh_token");
     expect(service.getToken()).toBe("at_refreshed");
     expect(service.getStatus()).toMatchObject({ authMode: "oauth", refreshTokenStored: true });
+  });
+
+  it.each(["the disk is full", "the drive goes away"])("keeps a renewed grant when %s during the exchange, and does not send the spent token again", async (fault) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refused-"));
+    const adeDir = path.join(root, ".ade");
+    const store = new EncryptedFileCredentialStore({ secretsDir: path.join(adeDir, "secrets"), projectRoot: root });
+    let repair = () => {};
+    const fetchImpl = vi.fn(async () => {
+      if (fault === "the disk is full") {
+        const fullDisk = vi.spyOn(store, "setSync").mockImplementation(() => {
+          throw new Error("ENOSPC: no space left on device");
+        });
+        repair = () => fullDisk.mockRestore();
+      } else {
+        fs.renameSync(root, `${root}-away`);
+        repair = () => fs.renameSync(`${root}-away`, root);
+      }
+      return okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 });
+    });
+    const start = () => createLinearCredentialService({ adeDir, logger: createLogger(), credentialStore: store, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const service = start();
+    service.setOAuthToken({ accessToken: "at_1", refreshToken: "rt_1", expiresAt: new Date(Date.now() + 30_000).toISOString() });
+    await expect(service.ensureFreshToken()).rejects.toThrow();
+    await service.ensureFreshToken();
+    expect([service.getToken(), service.getRefreshToken()]).toEqual(["at_2", "rt_2"]);
+
+    repair();
+    await service.ensureFreshToken();
+    expect([start().getToken(), start().getRefreshToken()]).toEqual(["at_2", "rt_2"]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    service.clearToken();
+    await service.ensureFreshToken();
+    expect(service.getToken()).toBeNull();
+    fs.rmSync(root, { recursive: true, force: true });
   });
 
   it("does not refresh a Linear grant owned by another machine", async () => {

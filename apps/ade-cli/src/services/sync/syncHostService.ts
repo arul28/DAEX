@@ -1,4 +1,5 @@
 import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/shared/chatTranscript";
+import type { ChatThreadComment } from "../../../../desktop/src/shared/threadComments";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
@@ -1173,6 +1174,13 @@ type PeerState = SyncPairingCommitState & {
   lastSeenAt: string;
   lastAppliedAt: string | null;
   lastKnownServerDbVersion: number;
+  /**
+   * The newest position the peer itself has. The cursor above also moves over
+   * steps that hold nothing for the peer, and nobody tells the peer. The next
+   * batch starts here (`changesetBatchStart`): after a batch that failed, a
+   * phone refuses every batch that starts after its own position.
+   */
+  peerDbVersion: number;
   latencyMs: number | null;
   awaitingHeartbeatAt: string | null;
   missedHeartbeatCount: number;
@@ -4475,6 +4483,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       framesReceived: 0,
       lastAppliedAt: null,
       lastKnownServerDbVersion: 0,
+      peerDbVersion: 0,
       latencyMs: null,
       awaitingHeartbeatAt: null,
       missedHeartbeatCount: 0,
@@ -4883,20 +4892,25 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         terminalInputDedupeLedger.restore(snapshot.terminalInputDedupe ?? []);
         peer.connectedAt = snapshot.connectedAt;
         const serverDbSiteId = args.db.sync.getSiteId();
-        // Only replica peers are handed off (the depositing host closes roster
-        // sockets), so this cursor always belongs to a replica.
-        peer.lastKnownServerDbVersion = adoptedSyncHostCursorForPeer({
+        const resolvedCursor = {
           peer: snapshot.metadata,
           serverDbSiteId,
           serverDbVersion: args.db.sync.getDbVersion(),
+          hostWatermark: readPeerDeliveredWatermark(snapshot.metadata?.deviceId, serverDbSiteId),
+        };
+        // Only replica peers are handed off (the depositing host closes roster
+        // sockets), so this cursor always belongs to a replica.
+        peer.lastKnownServerDbVersion = adoptedSyncHostCursorForPeer({
+          ...resolvedCursor,
           snapshotServerDbSiteId: snapshot.serverDbSiteId,
           snapshotLastKnownServerDbVersion: snapshot.lastKnownServerDbVersion,
-          hostWatermark: readPeerDeliveredWatermark(snapshot.metadata?.deviceId, serverDbSiteId),
           // Adoption inherits a cursor the depositing owner already resolved;
           // log a clamp but do not seed a row from it, because the deposited
           // value can legitimately be ahead of anything recorded here.
           onCursorResolved: (info) => logPeerCursorRewound(snapshot.metadata?.deviceId ?? null, info),
         });
+        // The deposited cursor can be past steps the peer never heard of: its own hello is what it had for sure.
+        peer.peerDbVersion = Math.min(peer.lastKnownServerDbVersion, initialSyncHostCursorForPeer(resolvedCursor));
         // First, and with no await since the peer was registered: everything
         // below, and every batch from the pump, is about this host's database.
         if (supportsProjectSwitchInPlace(peer) && !sendProjectHostChanged(peer)) {
@@ -6222,7 +6236,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const payload = buildMobileReplicaReseedPayload({
       cache,
       deviceId,
-      fromDbVersion: peer.lastKnownServerDbVersion,
+      fromDbVersion: changesetBatchStart(peer),
     });
     if (!payload) {
       return { status: "too_large" };
@@ -7434,6 +7448,18 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       || peer.lastKnownServerDbVersion !== fromDbVersion;
   }
 
+  /** The position the peer's next batch starts after: its own, when the cursor moved on without it. */
+  function changesetBatchStart(peer: PeerState): number {
+    return Math.min(peer.peerDbVersion, peer.lastKnownServerDbVersion);
+  }
+
+  /** The peer has everything up to `throughDbVersion`. */
+  function advancePeerCursor(peer: PeerState, throughDbVersion: number): void {
+    peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, throughDbVersion);
+    peer.peerDbVersion = Math.max(peer.peerDbVersion, throughDbVersion);
+    notePeerDeliveredWatermark(peer);
+  }
+
   /** Nothing up to `throughDbVersion` is for this peer: move its cursor without a batch. */
   function advancePeerWithoutBatch(peer: PeerState, throughDbVersion: number, nowMs: number): void {
     const previousDbVersion = peer.lastKnownServerDbVersion;
@@ -7450,8 +7476,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
 
   /**
    * Send the next part of the first step after `readFromDbVersion` (see {@link LargeChangesetStep}).
-   * Steps between the peer's cursor and that one hold nothing for the peer. The parts still name the
-   * cursor: after a failed batch a phone refuses every batch that starts after its own.
+   * Steps between the peer's cursor and that one hold nothing for the peer. The parts still start at
+   * the peer's own position (`changesetBatchStart`).
    */
   async function pumpLargeChangesetStep(
     peer: PeerState,
@@ -7496,27 +7522,28 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       part = selectLargeStepPart(step.changes, maxPartBytes);
     }
     const stepDbVersion = step.dbVersion ?? scanThroughDbVersion;
+    const batchStart = changesetBatchStart(peer);
     if (part.rows === 0) {
       peer.largeChangesetStep = null;
       advancePeerWithoutBatch(peer, stepDbVersion, nowMs);
       return;
     }
-    const toDbVersion = part.rows === step.changes.length ? stepDbVersion : fromDbVersion;
+    const toDbVersion = part.rows === step.changes.length ? stepDbVersion : batchStart;
     const pending = sendChangesetBatchPayload(peer, {
       batchId: makeChangesetBatchId({
         deviceId: peer.metadata?.deviceId ?? peer.pairedDeviceId ?? "peer",
-        fromDbVersion,
+        fromDbVersion: batchStart,
         toDbVersion,
       }),
       reason: "broadcast",
-      fromDbVersion,
+      fromDbVersion: batchStart,
       toDbVersion,
       changes: step.changes.slice(0, part.rows),
     }, part.bytes);
     if (!pending) return;
     peer.changesetRecoveryNotBeforeMs = 0;
     pending.largeStepRows = part.rows;
-    if (step.partsSent === 0 && toDbVersion === fromDbVersion) {
+    if (step.partsSent === 0 && toDbVersion === batchStart) {
       args.logger.info("sync_host.large_changeset_step_started", {
         peerDeviceId: peer.metadata?.deviceId ?? null,
         fromDbVersion,
@@ -7528,8 +7555,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       peer.changesetBatchesInFlight = [];
     } else {
       finishLargeChangesetStepPart(peer, pending);
-      peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, toDbVersion);
-      notePeerDeliveredWatermark(peer);
+      advancePeerCursor(peer, toDbVersion);
     }
     finishChangesetPriorityDeferral(peer, "batch_admitted", nowMs);
     lastBroadcastAt = nowIso();
@@ -7783,7 +7809,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       const pending = sendNextChangesetBatch(
         peer,
         "broadcast",
-        peer.lastKnownServerDbVersion,
+        changesetBatchStart(peer),
         exportedThroughDbVersion,
         changes,
         batchLimits,
@@ -7795,8 +7821,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.changesetBatchesInFlight = [];
           await fillChangesetAckWindow(peer, currentDbVersion, nowMs, pollGeneration);
         } else {
-          peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, pending.toDbVersion);
-          notePeerDeliveredWatermark(peer);
+          advancePeerCursor(peer, pending.toDbVersion);
         }
         finishChangesetPriorityDeferral(peer, "batch_admitted", nowMs);
         lastBroadcastAt = nowIso();
@@ -8110,8 +8135,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     if (payload.toDbVersion < pending.toDbVersion) return;
     const recoveryLevel = peer.changesetRecoveryLevel;
     finishLargeChangesetStepPart(peer, pending);
-    peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, pending.toDbVersion);
-    notePeerDeliveredWatermark(peer);
+    advancePeerCursor(peer, pending.toDbVersion);
     // The next batch in the window becomes the pending one; its ack window
     // starts now, since the client applies batches one after another.
     const promoted = peer.changesetBatchesInFlight.shift() ?? null;
@@ -9769,6 +9793,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           hostWatermark: readPeerDeliveredWatermark(hello.peer.deviceId, ownSiteId),
           onCursorResolved: (info) => notePeerCursorResolved(hello.peer.deviceId ?? null, info),
         });
+      peer.peerDbVersion = peer.lastKnownServerDbVersion;
       // The device row carries the replica's claimed dbVersion; a roster
       // hello's value is not that, and writing it is replicated state churn.
       if (!rosterPeer) {
@@ -10450,7 +10475,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // a terminal chat_event could overtake a stale `turnActive: true`.
         // Foreign quick-looks have no live agent chat service here, so they
         // derive turn state from the streamed status events instead.
-        const resolveLiveStatusFields = async (): Promise<{ turnActive?: boolean }> => {
+        const resolveLiveStatusFields = async (): Promise<{
+          turnActive?: boolean;
+          threadComments?: ChatThreadComment[];
+        }> => {
           if (personalChatRequested) {
             const turnActive = await runWithAbortSignal(
               () => args.personalChatScope?.isTurnActive?.(sessionId).catch(() => false) ?? false,
@@ -10465,9 +10493,26 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             signal,
             "Sync operation aborted.",
           );
-          return liveSummary
-            ? { turnActive: liveSummary.status === "active" && liveSummary.silentTurn !== true }
-            : {};
+          // Last, right before the send: a comment changed while this chat
+          // hydrates is not sent on its own, so only this list carries it.
+          const threadComments = await runWithAbortSignal(
+            async () => args.agentChatService?.listThreadComments?.({ sessionId }),
+            signal,
+            "Sync operation aborted.",
+          ).catch((error: unknown) => {
+            signal?.throwIfAborted();
+            args.logger.warn("sync_host.chat_subscribe_comments_failed", {
+              sessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return undefined;
+          });
+          return {
+            ...(liveSummary
+              ? { turnActive: liveSummary.status === "active" && liveSummary.silentTurn !== true }
+              : {}),
+            ...(Array.isArray(threadComments) ? { threadComments } : {}),
+          };
         };
         // Replay buffers hold the ACTIVE project's live events — a foreign
         // quick-look whose session id collides with a local session must never

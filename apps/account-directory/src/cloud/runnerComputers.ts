@@ -1,7 +1,7 @@
 /**
  * Borrowed DAEX Cloud runners for local chats (`kind: "runner"` launches).
  *
- * A runner is a normal cloud computer (Linux small/medium/large/xlarge, or
+ * A runner is a normal cloud computer (Linux of any size, or
  * Mac) that belongs to an existing chat on the user's own machine rather than
  * to a cloud lane. It counts toward the account's plan computer limit per
  * tier, supports warm per-repo snapshots, and plugs into Pricing v3 ads:
@@ -15,10 +15,10 @@
  */
 
 import { BRAND } from "../../../desktop/src/shared/brand";
-import { CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudTierId } from "./contract";
+import { CLOUD_RUNNER_METADATA, type CloudComputerOs } from "./contract";
 import { ROW_ID } from "./http";
 import { isMacRow } from "./macProvider";
-import { isRestingStatus } from "./plans";
+import { isRestingStatus, type CloudSize } from "./plans";
 import { PENDING_TIMEOUT_MS, withBotLinks, type CloudDb, type ComputerRow } from "./store";
 
 export type CloudRunnerFacts = {
@@ -48,16 +48,12 @@ export const liveRunnerComputerBinds = (
   now: number,
 ): unknown[] => [userId, chatId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
 
-const RUNNER_TIER_RANK: Readonly<Record<CloudTierId, number>> = {
-  small: 0,
-  medium: 1,
-  large: 2,
-  xlarge: 3,
-};
+/** Whether a runner of size `has` does what one of size `wants` would: as full, with as much CPU and memory. The four tiers are in order by it. */
+export const runnerHolds = (has: CloudSize, wants: CloudSize): boolean =>
+  (has.type === "vm" || wants.type !== "vm") && has.cpu >= wants.cpu && has.memoryGb >= wants.memoryGb;
 
-export function runnerTierRank(tier: CloudTierId): number {
-  return RUNNER_TIER_RANK[tier];
-}
+/** A runner's size inside a sentence: its tier, or its shape's name. */
+export const runnerSizeName = (size: CloudSize): string => size.tier ?? size.label;
 
 const clip = (value: string | null | undefined, max = 300): string | null => {
   const trimmed = value?.trim();
@@ -117,12 +113,6 @@ export async function liveRunnerComputerForChat(
     return row;
   }
   return null;
-}
-
-export function runnerRowTier(row: Pick<ComputerRow, "type" | "cpu" | "memory_gb">): CloudTierId | null {
-  if (row.type === "mac") return null;
-  if (row.type === "vm") return row.memory_gb >= 16 ? "xlarge" : "large";
-  return row.memory_gb >= 8 ? "medium" : "small";
 }
 
 const TERMINAL_RUNNER_STATUSES: ReadonlySet<string> = new Set([

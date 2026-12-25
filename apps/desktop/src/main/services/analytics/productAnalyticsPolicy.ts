@@ -56,6 +56,8 @@ import {
   HOME_CHECKOUT_MODES,
   HOME_LANDING_GATE_MODES,
   HOME_PROMPT_DESTINATIONS,
+  WEB_NO_MACHINE_HOME_CTAS,
+  WEB_NO_MACHINE_HOME_SURFACES,
   PROJECT_COPY_OUTCOMES,
   PUBLISH_CREDENTIAL_SOURCES,
   PUBLISH_FAILURE_KINDS,
@@ -831,6 +833,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "home_prompt_sent",
   "instant_project_created",
   "cloud_chat_auto_opened",
+  "web_no_machine_home_seen",
+  "web_no_machine_cta_clicked",
   // Publish to GitHub funnel (feature "projects"): started, completed, failed
   // with closed storage_kind, credential_source, trigger, and failure_kind.
   "publish_started",
@@ -1330,6 +1334,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     ...CUA_REPLAY_OUTCOMES,
     // Focus Home prompt blocked & auto-open cloud chat outcomes.
     "blocked",
+    // Hosted web "no machine" Home surface impressions and CTA clicks.
+    ...WEB_NO_MACHINE_HOME_SURFACES,
+    ...WEB_NO_MACHINE_HOME_CTAS,
     // Artifacts auto-save skipped-file categories (never file names or paths).
     "large_file", "secret_file", "large_and_secret",
     // On-demand project copy outcomes (`project_copy`).

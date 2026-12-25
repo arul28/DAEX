@@ -34,6 +34,7 @@ import {
   cloudCatalogOf,
   cloudDiskFullLegacyReason,
   cloudDiskGrowFit,
+  idleDaysAfterGrowSentence,
   cloudDiskGrowRefusedWayOut,
   type CloudAccountState,
   type CloudDiskRefusalReason,
@@ -296,7 +297,7 @@ export function createCloudDiskGrower(deps: {
     stillIdle: () => boolean | Promise<boolean>,
     disk: { space: DiskSpace; pressure: DiskPressureState },
     signal?: AbortSignal,
-    onAsking?: (toGb: number, fromGb: number) => void | Promise<void>,
+    onAsking?: (toGb: number, fromGb: number, idleNote: string | null) => void | Promise<void>,
     ask: { toGb?: number; note?: { origin?: CloudDiskGrowOrigin; reason?: string; askedToGb?: number; chats?: CloudDiskGrowChat[]; cardId?: string } } = {},
   ): Promise<GrowStep> => {
     const client = await deps.client();
@@ -314,13 +315,14 @@ export function createCloudDiskGrower(deps: {
     if (signal?.aborted) return { state: "unavailable" };
     const { cpu, memory, disk: diskGb } = instance.resources;
     const toGb = ask.toGb ?? diskGb + catalog.diskStepGb;
+    const idleNote = account ? idleDaysAfterGrowSentence(account.plan, diskGb, toGb) : null;
     // The note is what holds the cooldown and the pending grow across the restart: no grow without it.
-    if (!writeState({ ...ask.note, v: 1, state: "growing", toGb, at: now(), instanceId: deps.instanceId, fromBytes: disk.space.totalBytes, fromGb: diskGb })) {
+    if (!writeState({ ...ask.note, ...(idleNote ? { idleNote } : {}), v: 1, state: "growing", toGb, at: now(), instanceId: deps.instanceId, fromBytes: disk.space.totalBytes, fromGb: diskGb })) {
       return { state: "unsaved" };
     }
     try {
       // Waited on (a few seconds at most): a chat's card is saved before the restart takes the computer down.
-      const said = onAsking?.(toGb, diskGb);
+      const said = onAsking?.(toGb, diskGb, idleNote);
       if (said) await Promise.race([said, new Promise((resolve) => setTimeout(resolve, 5_000).unref?.())]);
     } catch (error) {
       // Only words on a card: never in the grow's way.
@@ -414,7 +416,7 @@ export function createCloudDiskGrower(deps: {
     /** Active chats interrupted by an automatic grow; read only when a grow is actually starting. */
     activeChats?: () => Promise<CloudDiskGrowChat[]> | CloudDiskGrowChat[];
     /** Posted before the restart so the user sees a live progress card instead of a silent disconnect. */
-    onGrowing?: (grow: { fromGb: number; toGb: number; cardId: string; chats: CloudDiskGrowChat[]; reason: string }) => void | Promise<void>;
+    onGrowing?: (grow: { fromGb: number; toGb: number; idleNote: string | null; cardId: string; chats: CloudDiskGrowChat[]; reason: string }) => void | Promise<void>;
     /** Called if the grow failed/was refused after `onGrowing` posted a live card, to settle it in place. */
     onOutcome?: (outcome: {
       phase: "failed" | "limit";
@@ -523,9 +525,9 @@ export function createCloudDiskGrower(deps: {
       });
     };
     const onAsking = cardId && notice?.onGrowing
-      ? (toGb: number, fromGb: number) => {
+      ? (toGb: number, fromGb: number, idleNote: string | null) => {
         posted.card = { fromGb, toGb };
-        return notice.onGrowing!({ fromGb, toGb, cardId, chats, reason });
+        return notice.onGrowing!({ fromGb, toGb, idleNote, cardId, chats, reason });
       }
       : undefined;
     let step: GrowStep;
@@ -668,7 +670,8 @@ export function createCloudDiskGrower(deps: {
     async growToFit(ask: CloudDiskGrowAsk & {
       stillIdle: () => boolean | Promise<boolean>;
       /** Once the grow is asked for, before the restart: the chat's card goes up under `cardId`. */
-      onGrowing?: (grow: { fromGb: number; toGb: number; cardId: string }) => void | Promise<void>;
+      /** `idleNote`: how much sooner the idle cleanup comes with the bigger disk, when it does. */
+      onGrowing?: (grow: { fromGb: number; toGb: number; idleNote: string | null; cardId: string }) => void | Promise<void>;
     }): Promise<CloudDiskGrowAnswer> {
       const signal = ask.signal ?? new AbortController().signal;
       const disk = measure();
@@ -747,7 +750,7 @@ export function createCloudDiskGrower(deps: {
           ...(ask.toGb != null && targetGb < ask.toGb ? { askedToGb: ask.toGb } : {}),
           ...(ask.chat ? { chats: [ask.chat], cardId } : {}),
         });
-        const onAsking = (askedGb: number) => ask.onGrowing?.({ fromGb, toGb: askedGb, cardId });
+        const onAsking = (askedGb: number, _fromGb: number, idleNote: string | null) => ask.onGrowing?.({ fromGb, toGb: askedGb, idleNote, cardId });
         if (signal.aborted) return { state: "unavailable", message: "Cancelled before the disk grew." };
         const raceLimit: { answer: CloudDiskGrowAnswer | null } = { answer: null };
         const step = await retryOnDiskRace(
@@ -812,6 +815,7 @@ export function createCloudDiskGrower(deps: {
       askedToGb: number | null;
       reason: string | null;
       freeGb: number | null;
+      idleNote: string | null;
     } | null {
       if (!toldBeforeRestart || toldBeforeRestart.state !== "growing") return null;
       const chats = (toldBeforeRestart.chats ?? []).filter((chat) => typeof chat?.chatSessionId === "string" && chat.chatSessionId.trim());
@@ -827,6 +831,7 @@ export function createCloudDiskGrower(deps: {
         askedToGb: toldBeforeRestart.askedToGb ?? null,
         reason: toldBeforeRestart.reason ?? null,
         freeGb: space ? gbOneDecimal(space.freeBytes) : null,
+        idleNote: toldBeforeRestart.idleNote ?? null,
       };
     },
     /** Records after-restart notice delivery, retaining any undelivered recipients for a later boot. */
@@ -837,7 +842,7 @@ export function createCloudDiskGrower(deps: {
         writeState({ ...current, chats: [...remainingChats] });
         return;
       }
-      const { chats: _told, cardId: _card, ...rest } = current;
+      const { chats: _told, cardId: _card, idleNote: _idle, ...rest } = current;
       writeState(rest);
     },
     /**

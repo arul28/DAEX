@@ -1,6 +1,8 @@
 export const MANAGED_TAG = "ade-managed";
 export const SPEC_VERSION_TAG = "ade-spec:v1";
 export const SYSTEM_EVENTS = Object.freeze(["$identify"]);
+/** PostHog-generated internal events filtered out of active-user queries, never emitted by DAEX. */
+export const POSTHOG_INTERNAL_EVENTS = Object.freeze(["$anomaly_score"]);
 
 export const EVENTS = Object.freeze({
   APP_INSTALLED: "ade_app_installed",
@@ -288,6 +290,7 @@ const BACKGROUND_EVENT_NAMES = Object.freeze([
   EVENTS.RESOURCE_PRESSURE, EVENTS.GITHUB_AUTH_RESOLVED,
   EVENTS.CUA_OBSERVE, EVENTS.CUA_ACTION, EVENTS.CUA_REPLAY, EVENTS.CUA_JEV_ROUTE,
   EVENTS.MOBILE_ERROR, EVENTS.EXCEPTION, "$identify",
+  ...POSTHOG_INTERNAL_EVENTS,
 ]);
 /**
  * Feature uses that older builds sent with no `mode`, when the app ran them on
@@ -319,6 +322,16 @@ const EXCLUDE_SIGNED_OUT_WEB_LANDING = Object.freeze({
 });
 
 /**
+ * Pre-1.2.128 signed-out cron Macs emit `ade_work_session_completed` and
+ * `ade_error` with no `interactive` and no `trigger`. Builds >= 1.2.128 always
+ * stamp `interactive` ('true'|'false'), and signed-in desktop events use
+ * `distinct_id` prefixed `ade_user_` (desktop never sends `properties.signed_in`).
+ */
+const LEGACY_CRON_EVENTS = Object.freeze([EVENTS.WORK_SESSION_COMPLETED, EVENTS.ERROR]);
+const EXCLUDE_LEGACY_SIGNED_OUT_CRON_EXPR =
+  `not (event in (${hogqlList(LEGACY_CRON_EVENTS)}) and ifNull(toString(properties.${PROPERTIES.INTERACTIVE}), '') = '' and ifNull(toString(properties.${PROPERTIES.TRIGGER}), '') = '' and distinct_id not like 'ade_user_%')`;
+
+/**
  * Something a person did. A storage sweep, a regenerated chat title or a
  * daily rollup is sent by an install nobody opened, so counting it made
  * idle installs look active (208 "feature-active" installs in the week to
@@ -334,6 +347,7 @@ const PERSON_ACTIVITY = Object.freeze({
     // An automation's own sessions and model turns, as the policy's `automationRun`.
     `not (ifNull(properties.${PROPERTIES.FEATURE}, '') = 'automations' and event in (${hogqlList(AUTOMATION_RUN_EVENTS)}))`,
     EXCLUDE_SIGNED_OUT_WEB_LANDING_EXPR,
+    EXCLUDE_LEGACY_SIGNED_OUT_CRON_EXPR,
   ].join(" and "),
   value: null,
 });

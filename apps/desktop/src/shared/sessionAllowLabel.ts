@@ -11,6 +11,28 @@ export function toolSessionAllowLabel(toolName: string | null | undefined, isShe
   return tool ? `Allow ${tool} for this chat` : null;
 }
 
+/**
+ * What DAEX remembers when an ACP agent offers only a one-time allow
+ * (Antigravity), carried as `providerMetadata.sessionGrant`. The host sets it
+ * (`acpSessionGrantFor`), so the card names exactly what the grant covers.
+ */
+export type AcpSessionGrantScope =
+  | { kind: "command" }
+  /** Every file the call changes. */
+  | { kind: "files"; files: string[] }
+  | { kind: "tool"; tool: string };
+
+export function readAcpSessionGrantScope(meta: Record<string, unknown> | null | undefined): AcpSessionGrantScope | null {
+  const grant = meta?.sessionGrant;
+  if (!grant || typeof grant !== "object") return null;
+  const { kind, files, tool } = grant as { kind?: unknown; files?: unknown; tool?: unknown };
+  if (kind === "command") return { kind };
+  if (kind === "files" && Array.isArray(files) && files.length && files.every((file): file is string => typeof file === "string")) {
+    return { kind, files };
+  }
+  return kind === "tool" && typeof tool === "string" && tool ? { kind, tool } : null;
+}
+
 /** The shell tools of Claude and Pi, lowercased: both name them `bash` and `powershell`. */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "powershell"]);
 
@@ -20,7 +42,7 @@ function text(value: unknown): string | null {
 
 /**
  * The session-allow button's label for one card, for the providers whose
- * session grant DAEX keys itself (Claude, Cursor, Pi) and Codex's command
+ * session grant DAEX keys itself (Claude, Cursor, Pi, ACP) and Codex's command
  * grant. Null for any other card, which keeps its generic label.
  */
 export function sessionAllowButtonLabel(request: Pick<PendingInputRequest, "source" | "providerMetadata"> | null | undefined): string | null {
@@ -39,6 +61,11 @@ export function sessionAllowButtonLabel(request: Pick<PendingInputRequest, "sour
     }
     case "codex":
       return text(meta.command) ? toolSessionAllowLabel(null, true) : null;
+    case "acp": {
+      const grant = readAcpSessionGrantScope(meta);
+      if (grant?.kind !== "files") return grant ? toolSessionAllowLabel(grant.kind === "tool" ? grant.tool : null, grant.kind === "command") : null;
+      return `Allow changes to ${grant.files.length === 1 ? "this file" : `these ${grant.files.length} files`} for this chat`;
+    }
     default:
       return null;
   }
