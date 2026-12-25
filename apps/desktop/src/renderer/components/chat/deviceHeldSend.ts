@@ -6,10 +6,10 @@ import { withChatPin } from "./chatMachinePin";
 import { attachmentMachine } from "./draftAttachmentSources";
 import { copyDraftAttachmentsToMachine } from "./draftAttachmentTransfer";
 import { hasHeldAttachments, isHeldAttachmentPath, stageHeldAttachments } from "./heldChatAttachments";
+import { GUEST_COMMENT_CHANGED_NOT_SENT, isThreadCommentRevisionChanged } from "./threadCommentErrors";
 import { threadCommentsHeldOnDevice } from "./threadCommentsHeldOnDevice";
 import { handOverHeldThreadComments } from "./threadCommentsSend";
 import { BRAND } from "../../../shared/brand";
-import { THREAD_COMMENT_REVISION_CHANGED_MESSAGE } from "../../../shared/threadComments";
 
 /**
  * The sentence a send shows when what this device kept could not go: what
@@ -22,9 +22,7 @@ function notReached(what: "files" | "comments", machineName: string | null | und
   const reason = stripElectronErrorWrapper(error instanceof Error ? error.message : String(error));
   console.warn(`[chat] ${what} for a send did not reach the chat's machine`, reason);
   if (reason.includes(SAVED_CHAT_COMPUTER_GONE_MESSAGE)) return new Error(`Not sent. ${SAVED_CHAT_COMPUTER_GONE_MESSAGE}`);
-  if (what === "comments" && reason.includes(THREAD_COMMENT_REVISION_CHANGED_MESSAGE)) {
-    return new Error("Not sent. A guest edited a comment you ticked before your message went out. Review it and press Send again.");
-  }
+  if (isThreadCommentRevisionChanged(error)) return new Error(GUEST_COMMENT_CHANGED_NOT_SENT);
   const machine = machineName?.trim() || "the chat's computer";
   return new Error(what === "files"
     ? `Not sent. ${BRAND.NAME} couldn't copy your files to ${machine}. Your message and files are still in the box, so press Send to try again.`

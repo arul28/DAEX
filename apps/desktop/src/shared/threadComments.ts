@@ -123,7 +123,8 @@ export const THREAD_COMMENT_REVISION_CHANGED_MESSAGE = "That comment changed bef
 /** A comment's note as it is stored: line ends made `\n`, trimmed, capped. Empty when it is no note. */
 export function cleanThreadCommentBody(body: unknown): string {
   if (typeof body !== "string") return "";
-  return body.replace(/\r\n?/g, "\n").trim().slice(0, MAX_THREAD_COMMENT_BODY_CHARS);
+  // Trimmed again after the cap, so cleaning a clean note changes nothing.
+  return body.replace(/\r\n?/g, "\n").trim().slice(0, MAX_THREAD_COMMENT_BODY_CHARS).trimEnd();
 }
 
 /** The body revision of a comment (`ChatThreadComment.revision`). */
@@ -131,6 +132,14 @@ export function threadCommentRevision(comment: Pick<ChatThreadComment, "revision
   return typeof comment.revision === "number" && Number.isSafeInteger(comment.revision) && comment.revision > 0
     ? comment.revision
     : 0;
+}
+
+/** True when a tick pinned to `expectedRevision` was made for text the comment no longer has. */
+export function threadCommentMovedOn(
+  comment: Pick<ChatThreadComment, "revision">,
+  expectedRevision: number | undefined,
+): boolean {
+  return expectedRevision !== undefined && expectedRevision !== threadCommentRevision(comment);
 }
 
 export type ChatThreadCommentCreateArgs = {

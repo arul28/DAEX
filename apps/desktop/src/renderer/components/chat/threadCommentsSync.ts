@@ -6,7 +6,7 @@ import {
   isLocalThreadComment,
   newThreadCommentClientId,
   threadCommentQuoteText,
-  threadCommentRevision,
+  threadCommentMovedOn,
   type ChatThreadComment,
 } from "../../../shared/threadComments";
 import { shouldHoldThreadCommentOnDevice } from "../../state/cloudSavedChatsSync";
@@ -15,7 +15,7 @@ import { consumePendingOpenBundleThreadComments } from "./remoteChatOpenBundle";
 import { isThreadCommentGone, isTransientThreadCommentError, threadCommentError, threadCommentRawError } from "./threadCommentErrors";
 import {
   deleteHeldThreadComment,
-  dropAppliedHeldChange,
+  dropHeldChange,
   heldChat,
   holdChangeAgainst,
   holdDeleteAgainst,
@@ -38,7 +38,7 @@ import {
 } from "./threadCommentsOutbox";
 import {
   changeHostThreadComments,
-  clearHostThreadComments,
+  clearHostThreadCommentsForTests,
   currentThreadCommentId,
   hostCommentIsSettled,
   hostThreadComments,
@@ -294,10 +294,10 @@ function settleComment(sessionId: string, localId: string, copy: ChatThreadComme
   rememberSettledComment(copy.id, entry.comment.clientId!);
   runOf(sessionId).waiting.delete(localId);
   const { body, includeInNextSend } = entry.comment;
-  const clientId = copy.clientId ?? entry.comment.clientId;
   const change: HeldChange = {
     commentId: copy.id,
-    ...(clientId ? { clientId } : {}),
+    // The host's own: a send can leave out only an id the host knows.
+    clientId: copy.clientId,
     ...(entry.bodyEdited && body !== copy.body ? { body } : {}),
     ...(entry.tickEdited && includeInNextSend !== copy.includeInNextSend ? { includeInNextSend } : {}),
   };
@@ -366,11 +366,6 @@ export function addHostComment(sessionId: string, saved: ChatThreadComment): voi
   changeHostThreadComments(sessionId, (host) => [...host, saved]);
 }
 
-function removeHostComments(sessionId: string, gone: (comment: ChatThreadComment) => boolean): void {
-  if (!hostThreadComments(sessionId)?.some(gone)) return;
-  changeHostThreadComments(sessionId, (host) => host.filter((comment) => !gone(comment)));
-}
-
 /** Runs one change (an edit, a tick or a delete of a host comment) through `write` and shows its result. */
 export async function writeThreadCommentChange(
   sessionId: string,
@@ -382,7 +377,8 @@ export async function writeThreadCommentChange(
   try {
     if (!deleted) {
       const saved = await write((pin) => api.update({ sessionId, commentId, ...patch }, pin));
-      if (saved?.id && hostThreadComments(sessionId)?.some((comment) => comment.id === saved.id)) {
+      // Before the first list too: a read already out must not put the old text back.
+      if (saved?.id) {
         changeHostThreadComments(sessionId, (host) => host.map((comment) => (comment.id === saved.id ? saved : comment)));
       }
       return;
@@ -391,7 +387,7 @@ export async function writeThreadCommentChange(
   } catch (error) {
     if (!isThreadCommentGone(error)) throw error;
   }
-  removeHostComments(sessionId, (comment) => comment.id === commentId);
+  changeHostThreadComments(sessionId, (host) => host.filter((comment) => comment.id !== commentId));
 }
 
 /** A change is done (or refused), unless it changed again while the call was out. */
@@ -466,7 +462,7 @@ settleHostListsWith((sessionId, host) => {
     const current = host.find((comment) => comment.id === change.commentId);
     if (!current) return true;
     if (change.deleted) return false;
-    if (change.expectedRevision !== undefined && threadCommentRevision(current) !== change.expectedRevision) return true;
+    if (threadCommentMovedOn(current, change.expectedRevision)) return true;
     return (change.body === undefined || change.body === current.body)
       && (change.includeInNextSend === undefined || change.includeInNextSend === current.includeInNextSend);
   });
@@ -474,11 +470,8 @@ settleHostListsWith((sessionId, host) => {
     saveOutbox(sessionId, (latest) => ({ changes: latest.changes.filter((change) => !done.includes(change)) }));
   }
   for (const change of heldChat(sessionId).changes) {
-    if (change.expectedRevision === undefined) continue;
     const current = host.find((comment) => comment.id === change.commentId);
-    if (current && threadCommentRevision(current) !== change.expectedRevision) {
-      dropAppliedHeldChange(sessionId, change);
-    }
+    if (current && threadCommentMovedOn(current, change.expectedRevision)) dropHeldChange(sessionId, change);
   }
   if (hasUnsavedThreadComments(sessionId)) queueMicrotask(() => sendUnsaved(sessionId));
 });
@@ -587,11 +580,10 @@ export function deleteThreadComment(sessionId: string, commentId: string, reach:
       holdDeleteAgainst(sessionId, hostThreadComments(sessionId) ?? [], id);
       return;
     }
-    const clientId = hostThreadComments(sessionId)?.find((comment) => comment.id === id)?.clientId
-      ?? outboxChange(sessionId, id)?.clientId;
+    const clientId = hostThreadComments(sessionId)?.find((comment) => comment.id === id)?.clientId;
     run.refused.delete(id);
     saveOutbox(sessionId, (chat) => ({
-      changes: [...chat.changes.filter((other) => other.commentId !== id), { commentId: id, ...(clientId ? { clientId } : {}), deleted: true }],
+      changes: [...chat.changes.filter((other) => other.commentId !== id), { commentId: id, clientId, deleted: true }],
     }));
   }
   run.reach = reach;
@@ -702,5 +694,5 @@ export function resetThreadCommentsForTests(sessionId: string): void {
   if (run?.timer) clearTimeout(run.timer);
   runs.delete(sessionId);
   saveOutbox(sessionId, () => ({ comments: [], changes: [], deletedClientIds: [] }));
-  clearHostThreadComments(sessionId);
+  clearHostThreadCommentsForTests(sessionId);
 }

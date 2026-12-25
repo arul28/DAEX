@@ -20,7 +20,7 @@ import {
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
 } from "./threadCommentsSend";
-import { beginSendingThreadComments, changeHostThreadComments, clearHostThreadComments, setThreadComments, visibleThreadComments } from "./threadCommentsState";
+import { beginSendingThreadComments, changeHostThreadComments, clearHostThreadCommentsForTests, setThreadComments, shownThreadComments, visibleThreadComments } from "./threadCommentsState";
 import {
   changeThreadComment,
   createThreadComment,
@@ -515,15 +515,18 @@ describe("prepareDeviceHeldForSend", () => {
       // Even if an older host ignored expectedRevision and re-ticked rev 1, guestCommentsForNextSend
       // compares against what the owner saw at Enter and refuses to pick the modified text.
       const simulatedOlderHostRev1 = { ...host.list({ sessionId })[0]!, includeInNextSend: true };
-      expect(guestCommentsForNextSend(intendedAtEnter, [simulatedOlderHostRev1])).toEqual([]);
+      expect(guestCommentsForNextSend(intendedAtEnter, [simulatedOlderHostRev1])).toEqual({ picks: [], changed: true });
+      // The refused tick stops the send too: the owner must read the new text first.
+      expect(guestCommentsForNextSend(intendedAtEnter, shownThreadComments(sessionId))).toEqual({ picks: [], changed: true });
 
       // Conversely, when the owner edited the guest comment's text themselves and it landed at rev 1,
       // the text matches what the owner approved at Enter so the new revision is picked.
       const ownerApprovedEdit = { ...guestComment, body: "Owner-reviewed edit", includeInNextSend: true };
       const hostAfterOwnerEdit = { ...ownerApprovedEdit, revision: 1 };
-      expect(guestCommentsForNextSend([ownerApprovedEdit], [hostAfterOwnerEdit])).toEqual([
-        { id: guestComment.id, revision: 1 },
-      ]);
+      expect(guestCommentsForNextSend([ownerApprovedEdit], [hostAfterOwnerEdit])).toEqual({
+        picks: [{ id: guestComment.id, revision: 1 }],
+        changed: false,
+      });
 
       // A full host list with rev 1 also drops any queued stale tick for rev 0.
       linkDown = true;
@@ -572,7 +575,7 @@ describe("prepareDeviceHeldForSend", () => {
       await vi.waitFor(() => expect(threadCommentWorkInFlight(sessionId).size).toBe(0));
 
       // Simulate reload: hostBySession is unhydrated while H1's pending delete sits in localStorage in backoff.
-      clearHostThreadComments(sessionId);
+      clearHostThreadCommentsForTests(sessionId);
       expect(threadCommentClientIdsToExclude(sessionId, null)).toContain("cid-h1");
 
       // A new comment L2 saves before the full host list hydrates: must NOT wipe H1's pending delete.

@@ -100,6 +100,7 @@ import {
   formatThreadReviewBlock,
   normalizeThreadCommentAnchor,
   prependThreadReview,
+  threadCommentMovedOn,
   threadCommentRevision,
   type ChatThreadComment,
   type ChatThreadCommentCreateArgs,
@@ -12362,20 +12363,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           const current = browserMockThreadComments.get(args.sessionId) ?? [];
           const previous = current.find((comment) => comment.id === args.commentId);
           if (!previous) throw new Error(THREAD_COMMENT_MISSING_MESSAGE);
-          if (args.expectedRevision !== undefined && args.expectedRevision !== threadCommentRevision(previous)) {
-            throw new Error(THREAD_COMMENT_REVISION_CHANGED_MESSAGE);
-          }
+          if (threadCommentMovedOn(previous, args.expectedRevision)) throw new Error(THREAD_COMMENT_REVISION_CHANGED_MESSAGE);
           const body = typeof args.body === "string" ? args.body.trim() : previous.body;
           const bodyChanged = body !== previous.body;
           const next: ChatThreadComment = {
             ...previous,
             body,
             ...(bodyChanged ? { revision: threadCommentRevision(previous) + 1 } : {}),
-            ...(typeof args.includeInNextSend === "boolean"
-              ? { includeInNextSend: args.includeInNextSend }
-              : previous.author?.kind === "guest" && bodyChanged
-                ? { includeInNextSend: false }
-                : {}),
+            includeInNextSend: args.includeInNextSend
+              ?? (previous.author?.kind === "guest" && bodyChanged ? false : previous.includeInNextSend),
             updatedAt: new Date().toISOString(),
           };
           setBrowserMockThreadComments(args.sessionId, current.map((comment) => (comment.id === next.id ? next : comment)));

@@ -160,13 +160,11 @@ export function changeHostThreadComments(
   publishThreadComments([sessionId]);
 }
 
-/** Drops in-memory host state for one session (tests). */
-export function clearHostThreadComments(sessionId: string): void {
+/** Drops in-memory host state for one session, as a reload does (tests). */
+export function clearHostThreadCommentsForTests(sessionId: string): void {
   pendingReads.delete(sessionId);
   hydratedHostSessions.delete(sessionId);
   hostBySession.delete(sessionId);
-  shownBySession.delete(sessionId);
-  visibleBySession.delete(sessionId);
   sendingBySession.delete(sessionId);
   publishThreadComments([sessionId]);
 }

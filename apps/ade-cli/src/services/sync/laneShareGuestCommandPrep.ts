@@ -758,32 +758,25 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
         if (!laneShareRights || !sessionId) return laneShareRefuse("This computer cannot keep comments for a shared lane.", "lane_share_unavailable");
         const holdId = laneShareRights.holdItem(role.grantId, "comment", sessionId, LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION, true);
         if (!holdId) {
-          // At the cap, an idempotent retry for a comment already owned by this
-          // grant does not consume a new slot.
+          // At the cap: a retry of a comment this grant already has takes no new slot.
           const clientId = normalizeThreadCommentClientId(gateArgs.clientId);
-          let alreadyOwned = false;
-          if (clientId) {
-            try {
-              const existingList = await run("chat.listThreadComments", { sessionId });
-              alreadyOwned = Array.isArray(existingList) && existingList.some((entry) => {
-                if (!entry || typeof entry !== "object") return false;
-                const record = entry as { id?: unknown; clientId?: unknown };
-                return typeof record.id === "string"
-                  && record.clientId === clientId
-                  && laneShareRights.hasItem(role.grantId, "comment", record.id);
-              });
-            } catch {
-              alreadyOwned = false;
-            }
-          }
-          if (!alreadyOwned) {
+          const listed = clientId
+            ? await run("chat.listThreadComments", { sessionId }).catch((error: unknown) => {
+              deps.logger.warn("sync_host.lane_share_comment_retry_check_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
+              return null;
+            })
+            : null;
+          const owned = Array.isArray(listed) && listed.some((entry: { id?: unknown; clientId?: unknown } | null) =>
+            entry?.clientId === clientId
+            && typeof entry?.id === "string"
+            && laneShareRights.hasItem(role.grantId, "comment", entry.id)
+          );
+          if (!owned) {
             return laneShareRefuse(`You can keep ${LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION} comments on one chat.`, "lane_share_limit");
           }
-          context.author = laneShareGuestAuthor(role);
-          return { ok: true, args: gateArgs, claim: null };
         }
         context.author = laneShareGuestAuthor(role);
-        return { ok: true, args: gateArgs, claim: null, hold: { kind: "comment", holdId } };
+        return { ok: true, args: gateArgs, claim: null, ...(holdId ? { hold: { kind: "comment" as const, holdId } } : {}) };
       }
       case "chat.updateThreadComment":
       case "chat.deleteThreadComment": {

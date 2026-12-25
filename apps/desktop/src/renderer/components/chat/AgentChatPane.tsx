@@ -232,6 +232,7 @@ import {
   threadCommentsReadyToSend,
   threadCommentsUnsyncedForSend,
 } from "./threadCommentsSend";
+import { GUEST_COMMENT_CHANGED_NOT_SENT } from "./threadCommentErrors";
 import {
   beginSendingThreadComments,
   setThreadComments,
@@ -7769,8 +7770,6 @@ function AgentChatPaneContent({
   // chat pinned to another runtime (another machine, another open project) gets none.
   useClaudeModsPrompt(chatForeignPin ? null : claudeModUiSessionId, chatRuntimePin);
   // A guest's comment goes only when the owner ticked it: the send names it.
-  const threadCommentsRef = useRef(threadComments);
-  threadCommentsRef.current = threadComments;
   const threadCommentsSessionIdRef = useRef(threadCommentsSessionId);
   threadCommentsSessionIdRef.current = threadCommentsSessionId;
   const threadCommentsProp = useMemo(
@@ -22238,18 +22237,24 @@ function AgentChatPaneContent({
         setError({ message: "Your message changed while a comment was saving, so nothing was sent. Send it again.", kind: "status", sessionId: selectedSessionId });
         return;
       }
-      // Never without a comment the person meant to send, nor with its old text.
-      if (!commentsSynced) {
+      // Never without a comment the person meant to send, nor with another text than they saw.
+      const guestCommentChanged = guestCommentsForNextSend(
+        intendedCommentsAtEnter,
+        shownThreadComments(threadCommentsSessionAtSend),
+      ).changed;
+      if (!commentsSynced || guestCommentChanged) {
         clearPreWaitOptimistic();
         if (renderSelectedSessionIdRef.current === threadCommentsSessionAtSend) {
           setError({
-            message: "Your comments couldn't finish syncing to the chat's machine yet, so nothing was sent. Try Send again in a moment.",
+            message: guestCommentChanged
+              ? GUEST_COMMENT_CHANGED_NOT_SENT
+              : "Your comments couldn't finish syncing to the chat's machine yet, so nothing was sent. Try Send again in a moment.",
             kind: "failure",
             sessionId: threadCommentsSessionAtSend,
           });
         } else {
           noteUnsentElsewhere({
-            reason: "your comments didn't finish syncing",
+            reason: guestCommentChanged ? "a guest's comment you ticked changed" : "your comments didn't finish syncing",
             commentCount: intendedCommentsAtEnter.length,
           });
         }
@@ -22703,6 +22708,9 @@ function AgentChatPaneContent({
     const optimisticReview = includeThreadComments ? reviewOf(threadCommentsForSend, attachmentsSnapshot) : null;
     if (includeThreadComments && threadCommentsSessionAtSend) {
       sendingComments ??= beginSendingThreadComments(threadCommentsSessionAtSend, threadCommentsForSend);
+    } else {
+      // The ones it meant to take left or were unticked while it waited: it takes none off the list.
+      sendingComments?.restore();
     }
     // Kept for the queued bubble that may take this bubble's place (`useCloudQueuedBubbles`).
     let optimisticTimestamp: string | null = null;
@@ -22833,17 +22841,11 @@ function AgentChatPaneContent({
           : contextAttachmentsSnapshot.length || !includeThreadComments
             ? ISSUE_CONTEXT_ONLY_DISPLAY_TEXT
             : "");
-      // Match guest comments approved at Enter against the post-flush/hand-over
-      // list: an owner edit keeps the same text and picks up the new revision,
-      // while a remote guest edit changes the text and is left out.
-      const guestCommentsForSend = includeThreadComments
-        ? guestCommentsForNextSend(
-          intendedCommentsAtEnter,
-          threadCommentsSessionAtSend
-            ? threadCommentsReadyToSend(threadCommentsSessionAtSend, sendingComments)
-            : threadCommentsRef.current,
-        )
-        : [];
+      const { picks: guestCommentsForSend, changed: guestCommentChanged } = guestCommentsForNextSend(
+        intendedCommentsAtEnter,
+        includeThreadComments && threadCommentsSessionAtSend ? shownThreadComments(threadCommentsSessionAtSend) : [],
+      );
+      if (guestCommentChanged) throw new Error(GUEST_COMMENT_CHANGED_NOT_SENT);
       const excludedThreadComments = includeThreadComments && threadCommentsSessionAtSend
         ? threadCommentClientIdsToExclude(threadCommentsSessionAtSend, sendingComments)
         : [];

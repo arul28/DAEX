@@ -55,7 +55,8 @@ struct LocalThreadComment: Codable, Equatable, Sendable {
 
 struct PendingHostThreadCommentChange: Codable, Equatable, Sendable {
   var commentId: String
-  /// The host comment's client id when known, so deletes/unticks stay excluded across a cold restart.
+  /// The client id the host has for the comment: a send names it to leave out a
+  /// delete or untick, after a restart too.
   var clientId: String? = nil
   var body: String? = nil
   var includeInNextSend: Bool? = nil
@@ -63,11 +64,27 @@ struct PendingHostThreadCommentChange: Codable, Equatable, Sendable {
   var expectedRevision: Int? = nil
   var deleted: Bool = false
   var version: Int = 1
+
+  /// A change that keeps the comment from the next send.
+  var takesOut: Bool { deleted || includeInNextSend == false }
+
+  /// A tick made for text the guest's comment no longer has.
+  func isStale(for host: ChatThreadComment) -> Bool {
+    expectedRevision.map { $0 != host.bodyRevision } ?? false
+  }
+
+  func isApplied(to host: ChatThreadComment) -> Bool {
+    !deleted
+      && (body == nil || body == host.body)
+      && (includeInNextSend == nil || includeInNextSend == host.includeInNextSend)
+  }
 }
 
+/// The comments a send takes, as the user saw them at Send.
 struct SendingThreadCommentsToken: Equatable, Sendable {
   let sessionId: String
   let token: UUID
+  let comments: [ChatThreadComment]
 }
 
 /// Everything the phone knows about one chat's comments beside what it shows.
@@ -76,6 +93,10 @@ struct ThreadCommentOutboxSession {
     var token: UUID
     var ids: Set<String>
     var clientIds: Set<String>
+
+    func covers(_ comment: ChatThreadComment) -> Bool {
+      ids.contains(comment.id) || comment.clientId.map(clientIds.contains) == true
+    }
   }
 
   var route: ThreadCommentRoute?
@@ -130,6 +151,21 @@ private let threadCommentTransientCodes: Set<String> = [
   "connection_lost_outcome_unknown",
   "restoration_missing",
 ]
+
+/// A comment's note as the host stores it (`cleanThreadCommentBody` on the
+/// host): line ends made `\n`, trimmed, capped in UTF-16 units. A send compares
+/// the text the user saw with the host's, so both must be cleaned alike.
+private func threadCommentCleanBody(_ body: String) -> String {
+  let text = body
+    .replacingOccurrences(of: "\r\n", with: "\n")
+    .replacingOccurrences(of: "\r", with: "\n")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  guard let end = text.utf16.index(text.startIndex, offsetBy: 4_000, limitedBy: text.endIndex), end < text.endIndex
+  else { return text }
+  // Never half of a surrogate pair.
+  let cut = end.samePosition(in: text.unicodeScalars) ?? text.utf16.index(before: end)
+  return String(text.unicodeScalars[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+}
 
 private func threadCommentNowISO() -> String {
   let formatter = ISO8601DateFormatter()
@@ -272,9 +308,7 @@ extension SyncService {
     let host = session.host.compactMap { comment -> ChatThreadComment? in
       if let clientId = comment.clientId, session.deletedClientIds.contains(clientId) { return nil }
       guard let change = session.changes[comment.id] else { return comment }
-      if let expectedRevision = change.expectedRevision, expectedRevision != max(0, comment.revision ?? 0) {
-        return comment
-      }
+      if change.isStale(for: comment) { return comment }
       if change.deleted { return nil }
       var shown = comment
       if let body = change.body { shown.body = body }
@@ -287,9 +321,7 @@ extension SyncService {
   private func publishThreadComments(sessionId: String) {
     let session = threadCommentSession(sessionId)
     let visible = effectiveThreadComments(sessionId: sessionId).filter { comment in
-      !session.hides.contains { hide in
-        hide.ids.contains(comment.id) || (comment.clientId.map { hide.clientIds.contains($0) } ?? false)
-      }
+      !session.hides.contains { $0.covers(comment) }
     }
     var states: [String: ThreadCommentSaveState] = session.refusals.mapValues { .changeRefused($0) }
     for id in session.retrying { states[id] = .syncing }
@@ -327,61 +359,56 @@ extension SyncService {
     )
   }
 
-  /// Guest comments the owner saw ticked at send (`approved`), matched against
-  /// the live post-flush list (excluding comments another concurrent send is
-  /// taking). A guest edit made during flush changes the text, so it is left out.
-  func guestCommentsForNextSend(
-    sessionId: String,
-    approved: [ChatThreadComment]? = nil,
-    excludingToken: SendingThreadCommentsToken? = nil
-  ) -> [ChatThreadCommentSelection] {
-    let session = threadCommentSession(sessionId)
-    let otherHides = session.hides.filter { $0.token != excludingToken?.token }
-    let ready = effectiveThreadComments(sessionId: sessionId).filter { comment in
-      !otherHides.contains { hide in
-        hide.ids.contains(comment.id) || (comment.clientId.map { hide.clientIds.contains($0) } ?? false)
-      }
-    }
-    if let approved {
-      let readyById = Dictionary(ready.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-      return approved.compactMap { comment in
-        guard comment.includeInNextSend,
-              comment.author?.kind == "guest",
-              let current = readyById[comment.id],
-              current.includeInNextSend,
-              current.author?.kind == "guest",
-              current.body == comment.body
-        else { return nil }
-        return ChatThreadCommentSelection(id: current.id, revision: max(0, current.revision ?? 0))
-      }
-    }
-    return ready.compactMap { comment in
-      guard comment.includeInNextSend, comment.author?.kind == "guest" else { return nil }
-      return ChatThreadCommentSelection(id: comment.id, revision: max(0, comment.revision ?? 0))
+  /// Guest comments the owner saw ticked at Send, each with the revision it has
+  /// now. The text decides: an owner edit that landed keeps it, a guest's own
+  /// edit meanwhile does not.
+  func guestCommentsForNextSend(_ sending: SendingThreadCommentsToken) -> [ChatThreadCommentSelection] {
+    let now = effectiveThreadCommentsById(sessionId: sending.sessionId)
+    return sending.comments.compactMap { comment in
+      guard comment.isFromGuest, let current = now[comment.id],
+            current.includeInNextSend, current.body == comment.body
+      else { return nil }
+      return ChatThreadCommentSelection(id: current.id, revision: current.bodyRevision)
     }
   }
 
+  /// Throws when a send must stop for the user: a guest's comment it takes no
+  /// longer has the text the owner ticked, or nothing is left of a message made
+  /// of comments alone. Runs right before the send, after everything it waits for.
+  func confirmThreadCommentsForSend(_ sending: SendingThreadCommentsToken, hasOtherContent: Bool) throws {
+    let now = effectiveThreadCommentsById(sessionId: sending.sessionId)
+    // One that is gone was deleted meanwhile: there is nothing left to review.
+    let guestCommentChanged = sending.comments.contains { comment in
+      guard comment.isFromGuest, let current = now[comment.id] else { return false }
+      return !current.includeInNextSend || current.body != comment.body
+    }
+    if guestCommentChanged {
+      throw threadCommentUserError(
+        48,
+        "Not sent. A guest’s comment you ticked changed before your message went out. Review it and tap Send again."
+      )
+    }
+    let goes = sending.comments.contains { now[resolveSettledThreadCommentId($0.id)]?.includeInNextSend == true }
+    if !hasOtherContent && !goes {
+      throw threadCommentUserError(49, "Not sent. Your comments were sent or removed on another device.")
+    }
+  }
+
+  private func effectiveThreadCommentsById(sessionId: String) -> [String: ChatThreadComment] {
+    Dictionary(effectiveThreadComments(sessionId: sessionId).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  }
+
   /// Client ids of comments the host must leave out of a send: not saved yet,
-  /// refused, deleted or unticked here, or hidden by another concurrent send.
-  func threadCommentClientIdsToExclude(
-    sessionId: String,
-    excludingToken: SendingThreadCommentsToken? = nil
-  ) -> [String] {
-    let session = threadCommentSession(sessionId)
+  /// refused, deleted or unticked here, or taken by another send.
+  func threadCommentClientIdsToExclude(_ sending: SendingThreadCommentsToken) -> [String] {
+    let session = threadCommentSession(sending.sessionId)
     var ids = session.deletedClientIds
     ids.formUnion(session.locals.compactMap(\.comment.clientId))
-    for change in session.changes.values where change.deleted || change.includeInNextSend == false {
-      if let clientId = change.clientId {
-        ids.insert(clientId)
-      } else if let hostClientId = session.host.first(where: { $0.id == change.commentId })?.clientId {
-        ids.insert(hostClientId)
-      }
-    }
-    for hide in session.hides where hide.token != excludingToken?.token {
+    ids.formUnion(session.changes.values.filter(\.takesOut).compactMap(\.clientId))
+    ids.formUnion(session.host.filter { session.changes[$0.id]?.takesOut == true }.compactMap(\.clientId))
+    for hide in session.hides where hide.token != sending.token {
       ids.formUnion(hide.clientIds)
-      for comment in session.host where hide.ids.contains(comment.id) {
-        if let clientId = comment.clientId { ids.insert(clientId) }
-      }
+      ids.formUnion(session.host.filter(hide.covers).compactMap(\.clientId))
     }
     return Array(ids)
   }
@@ -401,16 +428,14 @@ extension SyncService {
       $0.hides.append(.init(token: token, ids: ids, clientIds: Set(comments.compactMap(\.clientId))))
     }
     publishThreadComments(sessionId: sessionId)
-    return SendingThreadCommentsToken(sessionId: sessionId, token: token)
+    return SendingThreadCommentsToken(sessionId: sessionId, token: token, comments: comments)
   }
 
   /// The host has the message: its comments are gone from the list.
   func commitSendingThreadComments(_ handle: SendingThreadCommentsToken) {
     guard let hide = removeSendHide(handle) else { return }
     mutateHostThreadComments(handle.sessionId) { host in
-      host.removeAll { comment in
-        hide.ids.contains(comment.id) || (comment.clientId.map { hide.clientIds.contains($0) } ?? false)
-      }
+      host.removeAll(where: hide.covers)
     }
     publishThreadComments(sessionId: handle.sessionId)
   }
@@ -433,10 +458,10 @@ extension SyncService {
   /// Throws when some could not get there: a send never drops a comment, or
   /// takes an old text, in silence.
   func flushThreadCommentsForSend(
-    sessionId: String,
-    intended: [ChatThreadComment],
+    _ sending: SendingThreadCommentsToken,
     timeoutSeconds: TimeInterval = 12.0
   ) async throws {
+    let sessionId = sending.sessionId
     guard hasPendingThreadCommentSync(sessionId: sessionId) else { return }
     if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // A deleted computer took its comments with it; its chat still queues the text.
@@ -460,24 +485,19 @@ extension SyncService {
       }
       guard threadCommentSession(sessionId).hasUnsyncedWork, deadline.timeIntervalSinceNow > 0 else { break }
     }
-    // A delete or untick that is still out needs no wait when we have a client id
-    // to name in `excludeThreadCommentClientIds`. Without a client id (an older
-    // host comment, or a cold restart before `session.host` hydrated without one),
-    // the change must land before the send goes out.
+    // A delete or untick that is still out needs no wait when the host has a
+    // client id for the comment: the send names it in
+    // `excludeThreadCommentClientIds`. Any other change to a comment the host
+    // would send must land first.
     let session = threadCommentSession(sessionId)
-    let intendedIds = Set(intended.map(\.id))
+    let intendedIds = Set(sending.comments.map(\.id))
     let hasBlockingChange = session.changes.values.contains { change in
-      let hostComment = session.host.first(where: { $0.id == change.commentId })
-      let knownClientId = change.clientId ?? hostComment?.clientId
-      if change.deleted {
-        if let hostComment, !hostComment.includeInNextSend { return false }
-        return knownClientId == nil
-      }
-      if change.body == nil && change.includeInNextSend == false {
-        let hostWouldSend = hostComment?.includeInNextSend ?? true
-        return hostWouldSend && knownClientId == nil
-      }
-      return true
+      let host = session.host.first { $0.id == change.commentId }
+      // Before the host's list arrives (a restart), it may send the comment.
+      let hostSends = host?.includeInNextSend ?? true
+      if !change.takesOut && (change.includeInNextSend ?? hostSends) { return true }
+      let hostClientId: String? = host.map(\.clientId) ?? change.clientId
+      return hostSends && hostClientId == nil
     }
     guard session.locals.contains(where: { intendedIds.contains($0.comment.id) }) || hasBlockingChange
     else { return }
@@ -517,20 +537,9 @@ extension SyncService {
     )
     mutateThreadCommentSession(sessionId) { session in
       for (commentId, change) in session.changes where !session.working.contains(commentId) {
-        if let host = hostById[commentId] {
-          let staleGuestTick = change.expectedRevision != nil
-            && change.expectedRevision != max(0, host.revision ?? 0)
-          if !staleGuestTick {
-            let alreadyApplied = !change.deleted
-              && (change.body == nil || change.body == host.body)
-              && (change.includeInNextSend == nil || change.includeInNextSend == host.includeInNextSend)
-            if !alreadyApplied {
-              if change.clientId == nil, let hostClientId = host.clientId {
-                session.changes[commentId]?.clientId = hostClientId
-              }
-              continue
-            }
-          }
+        if let host = hostById[commentId], !change.isStale(for: host), !change.isApplied(to: host) {
+          session.changes[commentId]?.clientId = host.clientId
+          continue
         }
         // Applied already, stale guest tick, or sent or deleted elsewhere.
         session.changes.removeValue(forKey: commentId)
@@ -568,7 +577,8 @@ extension SyncService {
     mutateThreadCommentSession(sessionId) {
       $0.changes[copy.id] = PendingHostThreadCommentChange(
         commentId: copy.id,
-        clientId: copy.clientId ?? local.comment.clientId,
+        // The host's own: a send can leave out only an id the host knows.
+        clientId: copy.clientId,
         body: body,
         includeInNextSend: include
       )
@@ -609,7 +619,7 @@ extension SyncService {
     guard supportsCreatingThreadComments(sessionId: sessionId) else {
       throw threadCommentUserError(15, "This computer’s \(Brand.name) cannot take comments from the phone. Update it to comment here.")
     }
-    let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    let text = threadCommentCleanBody(body)
     guard !text.isEmpty else { throw threadCommentUserError(16, "Write a comment first.") }
     let now = threadCommentNowISO()
     let localId = "local:\(clientId)"
@@ -643,7 +653,7 @@ extension SyncService {
     guard supportsThreadComments(sessionId: sessionId) else {
       throw threadCommentUserError(15, "This computer’s \(Brand.name) cannot edit comments. Update it to edit them here.")
     }
-    let text = body?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let text = body.map(threadCommentCleanBody)
     if let text, text.isEmpty {
       throw threadCommentUserError(16, "A comment cannot be empty. Delete it instead.")
     }
@@ -668,13 +678,9 @@ extension SyncService {
     }
     mutateThreadCommentSession(sessionId) { session in
       guard let host = session.host.first(where: { $0.id == commentId }) else { return }
-      var change = session.changes[commentId] ?? PendingHostThreadCommentChange(
-        commentId: commentId,
-        clientId: host.clientId,
-        version: 0
-      )
-      if change.clientId == nil { change.clientId = host.clientId }
-      let isGuest = host.author?.kind == "guest"
+      var change = session.changes[commentId] ?? PendingHostThreadCommentChange(commentId: commentId, version: 0)
+      change.clientId = host.clientId
+      let isGuest = host.isFromGuest
       // As the host does: a guest's comment with new text waits for a new tick.
       let guestTextChanged = isGuest && text != nil && text != (change.body ?? host.body)
       if let text { change.body = text }
@@ -682,7 +688,7 @@ extension SyncService {
       // Pin the host revision when ticking a guest comment without editing its body.
       if isGuest && change.body == nil && change.includeInNextSend == true {
         if includeInNextSend == true || change.expectedRevision == nil {
-          change.expectedRevision = max(0, host.revision ?? 0)
+          change.expectedRevision = host.bodyRevision
         }
       } else {
         change.expectedRevision = nil

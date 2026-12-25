@@ -1,22 +1,22 @@
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   THREAD_COMMENT_GONE_MESSAGE,
-  THREAD_COMMENT_REVISION_CHANGED_MESSAGE,
   isLocalThreadComment,
   threadCommentRevision,
   type ChatThreadComment,
   type ChatThreadCommentSelection,
 } from "../../../shared/threadComments";
 import { BRAND } from "../../../shared/brand";
-import { threadCommentRawError } from "./threadCommentErrors";
+import { isThreadCommentRevisionChanged, threadCommentRawError } from "./threadCommentErrors";
 import {
-  dropAppliedHeldChange,
+  dropHeldChange,
   dropHeldComment,
   forgetGoneHeldCopies,
   heldChat,
   heldComment,
   markHeldCommentTried,
   threadCommentsHeldOnDevice,
+  type HeldChange,
 } from "./threadCommentsHeldOnDevice";
 import { outboxChange, outboxChat } from "./threadCommentsOutbox";
 import {
@@ -62,6 +62,11 @@ export function threadCommentsIntendedForSend(sessionId: string): ChatThreadComm
   return visibleThreadComments(sessionId).filter(goesWithNextSend);
 }
 
+/** A change that keeps the comment from the next send: a delete or an untick. */
+function takesOut(change: HeldChange | null | undefined): boolean {
+  return change?.deleted === true || change?.includeInNextSend === false;
+}
+
 /**
  * True when a comment of this send is not on the host as shown here, or when
  * the host would add one the person took out and the send can't name it.
@@ -74,18 +79,11 @@ export function threadCommentsUnsyncedForSend(sessionId: string, intended: reado
   const host = hostThreadComments(sessionId) ?? [];
   return chat.changes.some((change) => {
     const comment = host.find((entry) => entry.id === change.commentId);
-    if (!comment) {
-      // Unhydrated after a reload: an edit/tick must land first, and a delete or
-      // untick must land first unless we have its clientId for exclusion.
-      if (change.deleted || (change.body === undefined && change.includeInNextSend === false)) {
-        return !change.clientId;
-      }
-      return true;
-    }
-    const goes = !change.deleted && (change.includeInNextSend ?? comment.includeInNextSend);
-    const knownClientId = change.clientId ?? comment.clientId;
-    // Taken out here: the send leaves it out by its client id (`threadCommentClientIdsToExclude`).
-    return goes || (comment.includeInNextSend && !knownClientId);
+    // Before the host's list arrives (a reload), it may send the comment.
+    const hostSends = comment?.includeInNextSend ?? true;
+    const goes = !takesOut(change) && (change.includeInNextSend ?? hostSends);
+    // Taken out here: the send leaves it out by the client id the host has (`threadCommentClientIdsToExclude`).
+    return goes || (hostSends && !(comment ?? change).clientId);
   });
 }
 
@@ -156,36 +154,38 @@ export function threadCommentClientIdsToExclude(
   for (const entry of outbox.comments) add(entry.comment);
   held.comments.forEach(add);
   for (const change of [...outbox.changes, ...held.changes]) {
-    if ((change.deleted || change.includeInNextSend === false) && change.clientId) ids.add(change.clientId);
+    if (takesOut(change) && change.clientId) ids.add(change.clientId);
   }
   for (const comment of hostThreadComments(sessionId) ?? []) {
-    const change = outboxChange(sessionId, comment.id);
-    if (change?.deleted || change?.includeInNextSend === false || isTakenByAnotherSend(sessionId, comment, sending)) add(comment);
+    if (takesOut(outboxChange(sessionId, comment.id)) || isTakenByAnotherSend(sessionId, comment, sending)) add(comment);
   }
   return [...ids];
 }
 
 /**
  * The lane-sharing guest comments the owner saw ticked at Enter (`approved`),
- * matched against the post-flush/hand-over list (`ready`). A guest edit made
- * while the send flushed changes the comment's text, so it is left out even if
- * a stale tick reached an older host. An owner edit that landed keeps the same
- * text and picks up the host's new revision.
+ * matched against the chat's list now. The text decides: an owner edit that
+ * landed keeps it and has the host's new revision, while a guest's own edit
+ * meanwhile changes it. `changed` is true for such an edit, or when the host
+ * refused the tick: the send stops then, so the owner reads the new text.
  */
 export function guestCommentsForNextSend(
   approved: readonly ChatThreadComment[],
-  ready: readonly ChatThreadComment[] = approved,
-): ChatThreadCommentSelection[] {
-  const readyById = new Map(ready.map((comment) => [comment.id, comment]));
-  const selections: ChatThreadCommentSelection[] = [];
+  now: readonly ChatThreadComment[],
+): { picks: ChatThreadCommentSelection[]; changed: boolean } {
+  const nowById = new Map(now.map((comment) => [comment.id, comment]));
+  const picks: ChatThreadCommentSelection[] = [];
+  let changed = false;
   for (const comment of approved) {
-    if (!comment.includeInNextSend || comment.author?.kind !== "guest") continue;
-    const current = readyById.get(comment.id);
-    if (!current || !current.includeInNextSend || current.author?.kind !== "guest") continue;
-    if (current.body !== comment.body) continue;
-    selections.push({ id: current.id, revision: threadCommentRevision(current) });
+    if (comment.author?.kind !== "guest") continue;
+    const current = nowById.get(comment.id);
+    // Deleted meanwhile: there is nothing left to review.
+    if (!current) continue;
+    if (current.includeInNextSend && current.body === comment.body) {
+      picks.push({ id: current.id, revision: threadCommentRevision(current) });
+    } else changed = true;
   }
-  return selections;
+  return { picks, changed };
 }
 
 // ── Handing over what this device holds (`threadCommentsHeldOnDevice.ts`) ──
@@ -207,13 +207,11 @@ async function applyHeldChanges(sessionId: string, api: ThreadCommentsApi, reach
       try {
         await writeThreadCommentChange(sessionId, api, change, reach);
         // Applied, unless it changed again while the call was out.
-        dropAppliedHeldChange(sessionId, change);
+        dropHeldChange(sessionId, change);
       } catch (error) {
-        if (threadCommentRawError(error).includes(THREAD_COMMENT_REVISION_CHANGED_MESSAGE)) {
-          // Guest edited the comment while this tick waited: drop the stale tick
-          // so it cannot block later sends, then abort this send for review.
-          dropAppliedHeldChange(sessionId, change);
-        }
+        // The guest edited it while this tick waited. This send stops for a
+        // review; the stale tick must not stop the next one too.
+        if (isThreadCommentRevisionChanged(error)) dropHeldChange(sessionId, change);
         throw error;
       }
     };
