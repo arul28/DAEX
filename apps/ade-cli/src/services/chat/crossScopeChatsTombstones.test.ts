@@ -475,6 +475,30 @@ describe("cross-scope deleted-parent tombstones", () => {
     fs.utimesSync(tombPath, statBefore.atime, statBefore.mtime);
     service.router.mirrorChildPendingInput?.(localCard("lead-bbbb", "item-s2"));
     expect(service.router.collectExternalChildPendingInputs?.("lead-bbbb")).toEqual([]);
+
+    // 4. A transient read failure (e.g. Windows EBUSY/EACCES) on a settled (>2s old) sibling file must be retried on the next check.
+    fs.writeFileSync(tombPath, JSON.stringify([{ parentSessionId: "lead-ebusy", deletedAt: 1_000_000 }]));
+    const settledTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(tombPath, settledTime, settledTime);
+    const origReadFileSync = fs.readFileSync;
+    let failOnce = true;
+    const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((filePath: Parameters<typeof fs.readFileSync>[0], options?: Parameters<typeof fs.readFileSync>[1]) => {
+      if (failOnce && filePath === tombPath) {
+        failOnce = false;
+        throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      }
+      return origReadFileSync.call(fs, filePath, options as never);
+    }) as typeof fs.readFileSync);
+    try {
+      // First check hits EBUSY; next check retries the unchanged settled file and picks up lead-ebusy.
+      service.router.mirrorChildPendingInput?.(localCard("lead-ebusy", "item-ebusy-1"));
+      service.router.mirrorChildPendingInput?.(localCard("lead-ebusy", "item-ebusy-2"));
+      expect(service.router.collectExternalChildPendingInputs?.("lead-ebusy")).toEqual([
+        expect.objectContaining({ childItemId: "item-ebusy-1" }),
+      ]);
+    } finally {
+      readSpy.mockRestore();
+    }
     service.stop();
   });
 });

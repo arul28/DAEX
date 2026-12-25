@@ -1482,6 +1482,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   let deletedParentsLoaded = false;
   let deletedParentsDirty = false;
   let deletedParentsCorruptPending = false;
+  let deletedParentsReadFailed = false;
   let deletedParentsTracker = createFileVersionTracker(deletedParentsPath);
   const pendingTombstonedOpens = new Map<string, symbol>();
   const readDeletedParentsArray = (): unknown[] | "unreadable" | "corrupt" => {
@@ -1502,16 +1503,19 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const rawOnDisk = readDeletedParentsArray();
     let onDisk: unknown[] | null;
     if (rawOnDisk === "unreadable") {
+      deletedParentsReadFailed = true;
       onDisk = null;
     } else if (rawOnDisk === "corrupt") {
       if (options?.setAside === true) {
         const aside = setAsideCorruptFile(deletedParentsPath, now());
         logger?.warn("cross_scope_chats.deleted_parents_file_corrupt", { setAside: aside !== null });
+        deletedParentsReadFailed = aside === null;
         onDisk = aside ? [] : null;
       } else {
         // Schedule lock-guarded repair on the next pump/shutdown without re-parsing the same corrupt file on every check.
         deletedParentsDirty = true;
         deletedParentsCorruptPending = true;
+        deletedParentsReadFailed = false;
         onDisk = null;
       }
     } else {
@@ -1591,14 +1595,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     deletedParentsLoaded = true;
     deletedParentsCorruptPending = false;
+    deletedParentsReadFailed = false;
     return true;
   };
   if (!mergeDeletedParentsFromDisk()) {
     logger?.warn("cross_scope_chats.deleted_parents_load_failed", { error: "the file could not be read at startup; will retry" });
   }
   const syncDeletedParentsFromDiskIfChanged = (): void => {
-    if (deletedParentsCorruptPending && !deletedParentsTracker.changed()) return;
-    if (deletedParentsLoaded && !deletedParentsTracker.changed()) return;
+    if (!deletedParentsReadFailed) {
+      if (deletedParentsCorruptPending && !deletedParentsTracker.changed()) return;
+      if (deletedParentsLoaded && !deletedParentsTracker.changed()) return;
+    }
     mergeDeletedParentsFromDisk({ setAside: false });
   };
   const saveDeletedParents = (): boolean =>
@@ -1617,6 +1624,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         deletedParentsDirty = false;
         deletedParentsLoaded = true;
         deletedParentsCorruptPending = false;
+        deletedParentsReadFailed = false;
         deletedParentsTracker.wrote(writtenText);
       },
     );
@@ -5115,6 +5123,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       deletedParentsDirty = false;
       deletedParentsLoaded = false;
       deletedParentsCorruptPending = false;
+      deletedParentsReadFailed = false;
       deletedParentsTracker = createFileVersionTracker(deletedParentsPath);
       activeMirroredCards.clear();
       pendingAnsweredMirroredCards.clear();
