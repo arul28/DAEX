@@ -3726,9 +3726,27 @@ private struct WorkQueuedSteerPreviewHost: View {
 
 @MainActor
 private enum WorkQueuedSteerPreviewData {
+  static let reviewBlock = workFormatThreadReviewBlock([
+    ("The block cache is keyed by the message digest", "Does this survive an edit?"),
+    ("A long reply is split into one cell per block", "Say how big a cell gets."),
+  ].map { quote, body in
+    ChatThreadComment(
+      id: quote,
+      sessionId: WorkPreviewData.chatSummary.sessionId,
+      messageKey: "item:turn-1:a1",
+      messageExcerpt: "The Work tab lagged",
+      anchor: .text(quote: quote, prefix: "", suffix: ""),
+      body: body,
+      includeInNextSend: true,
+      createdAt: WorkPreviewData.timestamp,
+      updatedAt: WorkPreviewData.timestamp
+    )
+  })
+
+  /// Leads with two sent comments: the sheet shows them above the typed words.
   static let steer = WorkPendingSteerModel(
     id: "preview-steer-1",
-    text: """
+    text: workPrependThreadReview("""
     Before you touch the transcript merge, re-read how the host writes a steered \
     message twice — `deliveryState: "queued"` when it is staged and non-queued \
     once the provider consumes it. Both rows reach the phone, so the prune has to \
@@ -3736,7 +3754,7 @@ private enum WorkQueuedSteerPreviewData {
 
     Then add the regression test for a still-pending steer: it has no graduating \
     row and must survive both prunes untouched.
-    """,
+    """, block: reviewBlock),
     attachments: [
       AgentChatFileRef(path: "apps/ios/ADE/Views/Work/WorkErrorAndMessageHelpers.swift", type: "file"),
       AgentChatFileRef(path: "docs/features/chat/README.md", type: "file"),
@@ -4976,7 +4994,7 @@ private struct WorkFreeModelsSignInPreviewHost: View {
 /// `-adePreviewScreen chat-comments`: the real chat over a long reply, with
 /// thread comments kept in memory so select, copy and comment can be driven
 /// with no computer. `-adePreviewCommentStates` starts with one comment in each
-/// save state.
+/// save state, and two sent comments as their card under the reply.
 struct WorkThreadCommentsPreviewHost: View {
   private static let showsStates = ProcessInfo.processInfo.arguments.contains("-adePreviewCommentStates")
 
@@ -5000,7 +5018,17 @@ struct WorkThreadCommentsPreviewHost: View {
   } : []
 
   var body: some View {
-    var view = workPreviewChatSessionView(transcript: WorkProofPreviewData.commentsTranscript)
+    var transcript = WorkProofPreviewData.commentsTranscript
+    if Self.showsStates {
+      let sent = workPrependThreadReview("Fix both, then run the tests.", block: WorkQueuedSteerPreviewData.reviewBlock)
+      transcript.append(WorkChatEnvelope(
+        sessionId: WorkPreviewData.chatSummary.sessionId,
+        timestamp: ISO8601DateFormatter().string(from: Date()),
+        sequence: 3,
+        event: .userMessage(text: sent, attachments: nil, turnId: "turn-2", steerId: nil, deliveryState: nil, processed: true)
+      ))
+    }
+    var view = workPreviewChatSessionView(transcript: transcript)
     view.threadComments = comments
     if Self.showsStates {
       view.threadCommentSaveStates = [
