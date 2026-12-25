@@ -12,6 +12,7 @@ import { cloudModelCatalog, resetCloudModelCatalogCache } from "../src/cloud/mod
 import { lookForRules, handleOwnerUpstream, refuseUpstreamRetry, routeUpstream, upstreamLaneStatements, upstreamReposOfComputer } from "../src/cloud/upstream";
 import { CLOUD_UPSTREAM_INCLUDED_MILLI, type AccountLaneIndexEntry, type CloudUpstreamHome } from "../src/cloud/contract";
 import { handlePublicUpstream, tellOwnerAboutJoins } from "../src/cloud/upstreamPublic";
+import { rulesRead } from "../src/cloud/upstreamGithub";
 import { parseUpstreamRules } from "../src/cloud/upstreamRules";
 import { loadAccount, ownedComputer, settleStatements, statusGuard, type CloudEnv } from "../src/cloud/store";
 import { handleGithubAppRequest } from "../src/githubApp/routes";
@@ -236,7 +237,7 @@ it("keeps a task's repository off the person's projects on the task's own comput
   expect([...await upstreamReposOfComputer(env, "user_b", "cloud-key")]).toEqual([]);
 });
 
-const rulesFile = (text: string) => { github["/repos/kite-ui/kite/contents/.github/upstream.yml"] = { content: btoa(text) }; };
+const rulesFile = (text: string) => { github["/repos/kite-ui/kite/contents/.github/upstream.yml"] = { type: "file", encoding: "base64", content: btoa(text) }; };
 
 it("keeps to the project's own rules: its labels, how many may work at once, and out when its file goes", async () => {
   open("all");
@@ -281,8 +282,19 @@ it("shows everyone the open tasks without a word about who works, and takes a pr
   // Labels that DAEX can't read never mean "every issue".
   for (const unreadable of ["labels:\n  bug\n", "- labels: [bug]\n", "labels: [bug,\n"]) expect(parseUpstreamRules(unreadable)).toHaveProperty("problem");
   expect(parseUpstreamRules(`labels: ["area]bug", 'a, b', don't] # ours\nother:\n- kept\n`)).toEqual({ rules: { labels: ["area]bug", "a, b", "don't"], openPulls: null } });
-  rulesFile("labels:\n  bug\n");
+  // A directory, symlink, submodule, >1 MB file (`encoding: "none"`), or invalid UTF-8 never fails open as "every issue".
+  for (const invalidBody of [
+    [{ name: "nested.yml", type: "file" }],
+    { type: "symlink", target: "other.yml" },
+    { type: "submodule", submodule_git_url: "https://github.com/kite-ui/sub.git" },
+    { type: "file", encoding: "none", content: "" },
+    { type: "file", encoding: "base64", content: btoa("\xff\xfe") },
+  ]) {
+    expect(rulesRead("kite-ui/kite").compact(invalidBody)).toHaveProperty("problem");
+  }
+  github["/repos/kite-ui/kite/contents/.github/upstream.yml"] = { type: "file", encoding: "none", content: "" };
   expect((await call("/projects", { repo: "kite-ui/kite" })).status).toBe(409);
+  rulesFile("labels:\n  bug\n");
   // The page was closed before the file was there: DAEX finds the file by itself, and only then hears its owner of the project.
   await lookForRules(env, Date.now() + HOUR);
   expect(await (await owner({})).json()).toMatchObject({ asking: [{ repo: "kite-ui/kite", found_at: null }] });
