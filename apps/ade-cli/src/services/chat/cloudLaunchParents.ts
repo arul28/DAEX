@@ -8,7 +8,11 @@ import { randomBytes } from "node:crypto";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isPermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
 import { foreignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
-import type { CloudLaneLaunchParents, CloudLaunchParentLink } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import type {
+  CloudLaneLaunchParents,
+  CloudLaunchParentLink,
+  CloudLaunchParentOrphaned,
+} from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
 import { errorMessage } from "../account/machineBridge";
 import type { CrossScopeChats } from "./crossScopeChats";
 
@@ -18,7 +22,7 @@ export type CloudLaunchParentLinkHandle = CloudLaunchParentLink & {
 };
 
 export type CloudLaunchParentsHandle = Omit<CloudLaneLaunchParents, "link"> & {
-  link(input: Parameters<CloudLaneLaunchParents["link"]>[0]): Promise<CloudLaunchParentLinkHandle | null>;
+  link(input: Parameters<CloudLaneLaunchParents["link"]>[0]): Promise<CloudLaunchParentLinkHandle | CloudLaunchParentOrphaned | null>;
   /**
    * Discards uncommitted subagent pending links whose parent chat was deleted
    * mid-preflight, remembering them briefly so a launch that finishes preflight
@@ -28,7 +32,8 @@ export type CloudLaunchParentsHandle = Omit<CloudLaneLaunchParents, "link"> & {
 };
 
 export function createCloudLaunchParents(deps: {
-  chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "noteRemoteChildWorking" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild" | "parentReboundSince">;
+  chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "noteRemoteChildWorking" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild" | "parentReboundSince">
+    & Partial<Pick<CrossScopeChats, "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound">>;
   /** This machine on the account; null before it has an identity. */
   thisMachine(): Promise<{ deviceId: string; machineKey: string; name: string } | null>;
   /** Optional synchronous check for parents deleted mid-preflight. */
@@ -139,29 +144,59 @@ export function createCloudLaunchParents(deps: {
   };
 
   return {
-    async link({ launchId, parentChatSessionId, permissionLevel, args }) {
-      const requestedAt = Date.now();
+    async link({ launchId, parentChatSessionId, permissionLevel, args, requestedAt: askedAt }) {
+      const requestedAt = typeof askedAt === "number" && Number.isFinite(askedAt) ? askedAt : Date.now();
       const create = args.chat?.create;
       const key = normalizeLaunchKey(launchId);
       const trimmedParentId = parentChatSessionId.trim();
       const spawnKind = create?.spawnKind === "peer" ? "peer" : "subagent";
-      const markOrphaned = (): null => {
-        if (create && key && trimmedParentId && spawnKind !== "peer") {
-          const now = Date.now();
-          orphanedPendingLaunches.delete(key);
-          orphanedPendingLaunches.set(key, { createdAt: now, parentChatSessionId: trimmedParentId });
-          pruneTracking(now);
-        }
-        return null;
-      };
       if (!create || !key || !trimmedParentId) return null;
-      if (spawnKind !== "peer" && isParentDeleted(trimmedParentId)) return markOrphaned();
+      const markOrphaned = (): CloudLaunchParentOrphaned => {
+        const now = Date.now();
+        orphanedPendingLaunches.delete(key);
+        orphanedPendingLaunches.set(key, { createdAt: now, parentChatSessionId: trimmedParentId });
+        pruneTracking(now);
+        return { orphaned: true };
+      };
+      if (spawnKind !== "peer" && isParentDeleted(currentParentId(trimmedParentId, requestedAt))) return markOrphaned();
       const machine = await deps.thisMachine();
       const parentSessionId = machine ? foreignCallerSessionId(machine.deviceId, trimmedParentId) : null;
-      const { id: parentId, located } = await locateCurrentParent(trimmedParentId, requestedAt);
-      const service = located?.runtime.agentChatService;
-      if (spawnKind !== "peer" && (isParentDeleted(parentId) || !located || !service)) {
-        return markOrphaned();
+      let { id: parentId, located } = await locateCurrentParent(trimmedParentId, requestedAt);
+      let service = located?.runtime.agentChatService;
+      if (spawnKind !== "peer" && isParentDeleted(parentId)) return markOrphaned();
+      if (spawnKind !== "peer" && (!located || !service) && chats.findChat) {
+        const onDiskScope = await chats.findChat(parentId).catch((error: unknown) => {
+          deps.logger?.warn("cloud_launch_parents.find_parent_failed", {
+            launchId: key,
+            parentChatSessionId: parentId,
+            error: errorMessage(error),
+          });
+          return undefined;
+        });
+        if (onDiskScope === null) {
+          // Re-check whether the parent graduated while scanning disk before declaring it orphaned.
+          const currentId = currentParentId(trimmedParentId, requestedAt);
+          if (currentId === parentId) return markOrphaned();
+          ({ id: parentId, located } = await locateCurrentParent(trimmedParentId, requestedAt));
+          service = located?.runtime.agentChatService;
+          if (isParentDeleted(parentId)) return markOrphaned();
+        } else if (onDiskScope && chats.locateChatBootingIfFound) {
+          located = await chats.locateChatBootingIfFound(parentId, onDiskScope).catch((error: unknown) => {
+            deps.logger?.warn("cloud_launch_parents.boot_parent_failed", {
+              launchId: key,
+              parentChatSessionId: parentId,
+              error: errorMessage(error),
+            });
+            return null;
+          });
+          service = located?.runtime.agentChatService;
+          const currentId = currentParentId(trimmedParentId, requestedAt);
+          if (currentId !== parentId) {
+            ({ id: parentId, located } = await locateCurrentParent(trimmedParentId, requestedAt));
+            service = located?.runtime.agentChatService;
+          }
+          if (isParentDeleted(parentId)) return markOrphaned();
+        }
       }
       if (!machine || !parentSessionId || !located || !service) return null;
       // The same launch sent twice at once keeps the token the first one gave out.
@@ -221,7 +256,11 @@ export function createCloudLaunchParents(deps: {
           };
           const showFailed = (error: unknown): void => {
             // The launch goes on, and its report still arrives.
-            deps.logger?.warn("cloud_launch_parents.show_child_failed", { launchId: key, error: errorMessage(error) });
+            deps.logger?.warn("cloud_launch_parents.show_child_failed", {
+              launchId: key,
+              parentChatSessionId: shownIn,
+              error: errorMessage(error),
+            });
           };
           if (shownIn !== parentId) {
             void locateCurrentParent(trimmedParentId, requestedAt)
@@ -272,7 +311,9 @@ export function createCloudLaunchParents(deps: {
       if (!child?.cloud) return;
       const childId = child.childSessionId;
       const machineKey = launch.cloud?.machineKey;
-      if (machineKey) chats.bindRemoteChild(childId, { machineKey, machineName: launch.laneName });
+      const started = launch.agentStarted || launch.phase === "completed" || launch.phase === "cancelled";
+      if (machineKey) chats.bindRemoteChild(childId, { machineKey, machineName: launch.laneName, started });
+      else if (started) chats.markRemoteChildStarted?.(childId);
       // A retried failed/stopped launch returns to `phase === "running"` before its
       // agent starts: restore durable `working: true` so the parent counts it again.
       if (launch.phase === "running" && !launch.agentStarted) {
