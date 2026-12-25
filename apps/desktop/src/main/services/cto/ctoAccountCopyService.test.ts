@@ -552,6 +552,7 @@ describe("ctoAccountCopyService across machines", () => {
       ["the copying stopped before MEMORY.md's first byte", cut("MEMORY.md", 0), true],
       ["the copying stopped inside notes made shorter since the last save", write("MEMORY.md", "- Weeks of notes\n- The l"), true],
       ["the copying stopped inside notes made longer since the last save", write("MEMORY.md", "- Months of notes, by topic\n- One more topic\n- The l"), true],
+      ["the copying may have stopped inside edited notes that end as the saved ones do", write("MEMORY.md", "- Weeks of notes\n- The last note\n"), true],
       ["the copying stopped inside a skill edited since the last save", write(path.join("skills", "deploy", "SKILL.md"), "# Deploy\nAsk first, then run the scr"), true],
       ["the copying stopped inside the open work", cut("open-work.json"), true],
       ["the copying stopped between two skills", gone(path.join("skills", "triage")), true],
@@ -566,7 +567,6 @@ describe("ctoAccountCopyService across machines", () => {
       ["notes the person cleared stay cleared", "", false],
       ["notes edited since the last save stay, when every file arrived", "- Weeks of notes\n- The l", false],
       ["notes added since the last save stay, though the copying stopped partway", "- Months of notes\n- The last note\n- Newer\n", true],
-      ["notes edited since the last save stay when their end arrived, though the copying stopped partway", "- Weeks of notes\n- The last note\n", true],
     ])("keeps the files: %s", async (_label, notes, mayBeCut) => {
       const { noted, copy } = await moveIn(write("MEMORY.md", notes), mayBeCut);
       expect(noted).toBe(true);
