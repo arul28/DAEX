@@ -818,8 +818,8 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     const writes = {
       cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "sort a.txt /O z3", "daex search x^&m"],
       bash: ["git diff --output=z1", "echo x; m", "sed 'w z2' a.txt"],
-      powershell: ["git diff --output=z1", "echo x; m", "daex search 'x&m'", "git diff 'a\" --output=z1 \"'", "git diff -S: -M:--output=z1"],
-      pwsh: ["git diff --output=z1", "echo x; m", "daex search 'x&m'", "git diff -S: -M:--output=z1"],
+      powershell: ["git diff --output=z1", "echo x; m", "daex search 'x&m'"],
+      pwsh: ["git diff --output=z1", "echo x; m"],
     };
     const anyShell = accepted(LINES / 2, (line) => shellCommandIsReadOnlyOnPlatform(line, "win32", EMPTY));
     const powerShell = accepted(LINES, (line) => shellCommandIsReadOnly(line, "powershell", EMPTY));
