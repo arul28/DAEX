@@ -236,14 +236,6 @@ export async function subagentSessionIdsUnder(
   return out;
 }
 
-/** The Workstream Group a copy's row has now; undefined when it names none, or there is no copy. */
-async function savedWorkGroup(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, sessionId: string): Promise<CloudSessionRow["workGroup"]> {
-  const row = await env.DB.prepare("select summary_sealed from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
-    .bind(userId, machineKey, sessionId).first<Pick<SessionRow, "summary_sealed">>();
-  const summary = row ? await openJson(keys, summaryAad(userId, machineKey, sessionId), row.summary_sealed) : null;
-  return cloudWorkGroupOf((summary as Record<string, unknown> | null | undefined)?.workGroup);
-}
-
 async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> {
   const summary = await openJson(keys, summaryAad(row.user_id, row.machine_key, row.session_id), row.summary_sealed);
   const record = summary && typeof summary === "object" && !Array.isArray(summary) ? summary as Record<string, unknown> : {};
@@ -303,27 +295,25 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (!keys) return unavailable();
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
-  // An older computer says nothing about the group: the copy keeps the one it has.
-  const workGroup = input.workGroup !== undefined ? input.workGroup : await savedWorkGroup(env, keys, userId, machineKey, sessionId);
-  const [sealed, summary] = await Promise.all([
-    sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text }))),
-    sealJson(keys, summaryAad(userId, machineKey, sessionId), {
-      title: input.title,
-      laneName: input.laneName,
-      toolType: input.toolType,
-      projectId: input.projectId,
-      status: input.status,
-      format,
-      ...(input.laneColor ? { laneColor: input.laneColor } : {}),
-      ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
-      ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
-      ...(input.pinned ? { pinned: true } : {}),
-      ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
-      ...(input.settledAt ? { settledAt: input.settledAt } : {}),
-      ...(workGroup !== undefined ? { workGroup } : {}),
-      ...pending.values,
-    }),
-  ]);
+  const aad = summaryAad(userId, machineKey, sessionId);
+  const sealSummary = (workGroup: CloudSessionRow["workGroup"]) => sealJson(keys, aad, {
+    title: input.title,
+    laneName: input.laneName,
+    toolType: input.toolType,
+    projectId: input.projectId,
+    status: input.status,
+    format,
+    ...(input.laneColor ? { laneColor: input.laneColor } : {}),
+    ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
+    ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
+    ...(input.pinned ? { pinned: true } : {}),
+    ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
+    ...(input.settledAt ? { settledAt: input.settledAt } : {}),
+    ...(workGroup !== undefined ? { workGroup } : {}),
+    ...pending.values,
+  });
+  const sealed = await sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text })));
+  let summary = "";
   const key = newObjectKey(userId, machineKey, sessionId);
   /** Only while the tick has not claimed this save's object: a claimed one is gone. */
   const unclaimed = unclaimedUpload(key);
@@ -332,11 +322,11 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   // Twice at most: a save, move or delete between the read and the write reads again.
   for (let attempt = 0; attempt < 2 && !written; attempt += 1) {
     const [existingResult, totalResult] = await env.DB.batch([
-      env.DB.prepare("select bytes, r2_key from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
+      env.DB.prepare("select bytes, r2_key, summary_sealed from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
         .bind(userId, machineKey, sessionId),
       env.DB.prepare("select coalesce(sum(bytes), 0) as total from cloud_session_copies where user_id = ?").bind(userId),
     ]);
-    const existing = (existingResult?.results?.[0] as { bytes: number; r2_key: string } | undefined) ?? null;
+    const existing = (existingResult?.results?.[0] as { bytes: number; r2_key: string; summary_sealed: string } | undefined) ?? null;
     // The row this save read went since (a move or a delete): a new one here would bring the copy back.
     if (!existing && hadRow) break;
     hadRow ||= existing != null;
@@ -346,6 +336,9 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       logCloud("cloud.session_account_full", { userId, limitBytes: CLOUD_SESSION_MAX_ACCOUNT_BYTES });
       return fail("account_full", "This account's saved sessions are full. Delete some to save new ones.", 413);
     }
+    // An older computer says nothing about the group: the copy keeps the one it has now.
+    const held = input.workGroup === undefined && existing ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined : null;
+    summary = await sealSummary(input.workGroup !== undefined ? input.workGroup : cloudWorkGroupOf(held?.workGroup));
     if (attempt === 0) {
       // Recorded before the upload: a save that dies before it publishes leaves no object no sweep finds.
       await sweepStatement(env, userId, objectOf(key), now).run();

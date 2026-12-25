@@ -13,7 +13,7 @@ import type { SessionWorkGroup } from "../../shared/workGroups";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { rootAppStoreApi } from "./appStore";
-import { cloudConnectionMachineKey, savedChatLocation } from "./cloudSavedChats";
+import { cloudConnectionMachineKey, goneCloudMachineKey, savedChatLocation } from "./cloudSavedChats";
 import { forgetCloudSavedChatsDeleted, machineOnline, noteCloudSavedChatsDeleted, patchCloudSavedChatRows, savedChatsDeleteTick } from "./cloudSavedChatsSync";
 import { savedTerminalAddress } from "./cloudSavedTerminals";
 
@@ -75,7 +75,7 @@ export class PartialSavedChatsSettleError extends Error {
 function slicesOfCloudMachine(machineKey: string) {
   const wanted = machineKey.toLowerCase();
   return Object.entries(rootAppStoreApi.getState().crossMachineLanesByMachineId)
-    .filter(([sliceId]) => (savedChatsMachineKey(sliceId) ?? cloudConnectionMachineKey(sliceId))?.toLowerCase() === wanted)
+    .filter(([sliceId]) => (savedChatsMachineKey(sliceId) ?? cloudConnectionMachineKey(sliceId) ?? goneCloudMachineKey(sliceId))?.toLowerCase() === wanted)
     .map(([, entry]) => entry);
 }
 

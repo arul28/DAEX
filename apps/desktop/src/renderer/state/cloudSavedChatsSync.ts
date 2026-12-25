@@ -32,6 +32,7 @@ import { SAVED_CHATS_MACHINE_PREFIX, cloudLaneColorOf, isNativeSubagentCopy, sav
 import { isAdeAvailable } from "../lib/adeAvailability";
 import {
   cloudConnectionMachineKey,
+  goneCloudMachineKey,
   isCloudPin,
   isSavedChatsMachineId,
   isSavedChatsPin,
@@ -1317,7 +1318,7 @@ export function cloudMachineKeyAtRest(pin: OpenProjectBinding | null | undefined
   const fromSynthetic = savedChatsMachineKey(pin.targetId);
   if (fromSynthetic) return fromSynthetic;
   if (!machineOnline(pin.targetId)) {
-    const fromConnection = cloudConnectionMachineKey(pin.targetId);
+    const fromConnection = cloudConnectionMachineKey(pin.targetId) ?? goneCloudMachineKey(pin.targetId);
     if (fromConnection) return fromConnection;
   }
   return null;

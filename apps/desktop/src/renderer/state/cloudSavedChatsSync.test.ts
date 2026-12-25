@@ -494,6 +494,15 @@ describe("settling a saved cloud chat with no live computer", () => {
     settle.mockClear();
     await settleSavedCloudChats("key-asleep", ["chat-moved"], true, ASLEEP);
     expect(settle).toHaveBeenCalledWith({ machineKey: "key-old", chatIds: ["chat-moved"], settled: true });
+
+    // A deleted computer whose connection this window still has: its copies are still the account's to change.
+    const gone = { ...ASLEEP, key: "remote:target-gone", targetId: "target-gone" } as typeof ASLEEP;
+    expect(cloudMachineKeyAtRest(gone)).toBeNull();
+    replaceSavedChatLocations([{
+      pinKey: gone.key,
+      location: { machineKey: "key-gone", readMachineKey: "key-gone", chatId: "chat-gone", machineId: "target-gone", computerGone: true, row: {} as never },
+    }]);
+    expect(cloudMachineKeyAtRest(gone)).toBe("key-gone");
   });
 
   it("keeps the ids the account already changed when a later batch fails", async () => {

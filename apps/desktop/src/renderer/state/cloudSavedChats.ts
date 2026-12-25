@@ -243,6 +243,14 @@ export function savedChatLocationForSession(sessionId: string): SavedChatLocatio
   return null;
 }
 
+/** The account key of a deleted computer whose connection this window still has: its saved copies show under that connection. */
+export function goneCloudMachineKey(machineId: string): string | null {
+  for (const location of locations.values()) {
+    if (location.computerGone && location.machineId === machineId) return location.machineKey;
+  }
+  return null;
+}
+
 /** The main process's refusal for a pin whose connection this window no longer has. */
 function goneConnection(error: unknown): boolean {
   const message = REMOTE_TARGET_NOT_FOUND_MESSAGE.replace(/\.$/, "");

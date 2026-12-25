@@ -259,8 +259,14 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
   if (!deps.restoreCli) return null;
   const keys = args.fromMachineKey === machineKey ? [machineKey] : [args.fromMachineKey, machineKey];
   for (const key of keys) {
+    let copyUnread = false;
+    const readCopy = () => api.savedSession(key, args.chatId);
     const [copy, foundCapsule] = await Promise.all([
-      api.savedSession(key, args.chatId).catch(() => null),
+      readCopy().catch(readCopy).catch((error: unknown) => {
+        copyUnread = true;
+        logger.warn("cloud.restore_copy_unreadable", { chatId: args.chatId, kind: "cli", error: errorText(error) });
+        return null;
+      }),
       readCapsule(api, key, args.chatId, logger, "cli"),
     ]);
     const capsule = foundCapsule?.capsule ?? null;
@@ -271,7 +277,8 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
       laneId: args.laneId,
       toolType,
       title: copy?.session.title ?? capsule?.source.title ?? null,
-      workGroup: copy?.session.workGroup,
+      // A copy that is there but could not be read may say the person took it out of the group its older capsule names.
+      workGroup: copyUnread ? null : copy?.session.workGroup,
       capsule,
       prompt: args.prompt,
       clientMessageId: args.clientMessageId,
