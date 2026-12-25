@@ -12,6 +12,7 @@ import { createCtoOpenWork } from "./ctoOpenWork";
 
 export type { CtoLinkedWorkResolver, CtoOpenWorkResult } from "./ctoOpenWork";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { clipText, nowIso, redactSecrets, writeTextAtomic } from "../shared/utils";
 import { pathKey } from "../shared/pathCompare";
 import { knowsTrackedFiles, repositoryTracks } from "../projects/trackedDataFiles";
@@ -202,8 +203,10 @@ function tryRenameAsideSync(source: string, targetDir: string): { source: string
   }
 }
 
-async function copyAndRemoveAsideAsync(source: string, target: string): Promise<void> {
+async function copyAndRemoveAsideAsync(source: string, target: string, projectRoot: string): Promise<void> {
+  if (!isAtOwnPlace(projectRoot, source)) return;
   await fs.promises.cp(source, target, { recursive: true, errorOnExist: false });
+  if (!isAtOwnPlace(projectRoot, source)) return;
   await fs.promises.rm(source, { recursive: true, force: true });
 }
 
@@ -859,18 +862,20 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
     if (inFlightV1Resets.has(resetKey)) return;
     const legacyDir = path.join(ctoDir, LEGACY_DIR);
     try {
+      const projectRoot = path.dirname(args.adeDir);
       const entries = fs.existsSync(ctoDir) ? fs.readdirSync(ctoDir) : [];
       const hasV1 = entries.some((entry) => LEGACY_ENTRIES.includes(entry) || entry.startsWith("context-store.json"));
       // git could not say which files are the repository's: the next open tries again.
-      if (hasV1 && !knowsTrackedFiles(path.dirname(args.adeDir))) return;
+      if (hasV1 && !knowsTrackedFiles(projectRoot)) return;
       const deferredCopies: Array<{ entry: string; source: string; target: string }> = [];
       for (const entry of entries) {
         const isLegacy = LEGACY_ENTRIES.includes(entry) || entry.startsWith("context-store.json")
           || (hasV1 && entry === "MEMORY.md");
-        // A file the repository tracks stays where the repository has it.
-        if (!isLegacy || repositoryTracks(path.dirname(args.adeDir), path.join(ctoDir, entry))) continue;
+        const entryPath = path.join(ctoDir, entry);
+        // A file the repository tracks or a path outside the project's own tree stays untouched.
+        if (!isLegacy || !isAtOwnPlace(projectRoot, entryPath) || repositoryTracks(projectRoot, entryPath)) continue;
         try {
-          const deferred = tryRenameAsideSync(path.join(ctoDir, entry), legacyDir);
+          const deferred = tryRenameAsideSync(entryPath, legacyDir);
           if (deferred) deferredCopies.push({ entry, ...deferred });
         } catch (error) {
           warn("cto_memory.reset_move_failed", error, { entry });
@@ -889,7 +894,7 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
         try {
           for (const item of deferredCopies) {
             try {
-              await copyAndRemoveAsideAsync(item.source, item.target);
+              await copyAndRemoveAsideAsync(item.source, item.target, projectRoot);
             } catch (error) {
               warn("cto_memory.reset_move_failed", error, { entry: item.entry });
             }

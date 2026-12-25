@@ -285,6 +285,11 @@ async function copySettingsAsync(from: string, to: string): Promise<void> {
   await fs.promises.cp(from, to, { recursive: true, filter: (source) => path.relative(from, source) !== ABOUT_FILE });
 }
 
+async function removeStagedHomeDirAsync(machineDir: string, dir: string): Promise<void> {
+  if (!isAtOwnPlace(machineDir, dir)) return;
+  await fs.promises.rm(dir, { recursive: true, force: true });
+}
+
 async function stageHomeDirAsync(
   machineDir: string,
   files: ReadonlyMap<string, Buffer>,
@@ -301,7 +306,7 @@ async function stageHomeDirAsync(
     }
     return { key, dir };
   } catch (error) {
-    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    await removeStagedHomeDirAsync(machineDir, dir).catch(() => undefined);
     throw error;
   }
 }
@@ -436,14 +441,14 @@ export async function openProjectHomeAsync(root: string, options: OpenProjectHom
     });
   } catch (error) {
     if (staged && !usedStaged) {
-      await fs.promises.rm(staged.dir, { recursive: true, force: true }).catch(() => undefined);
+      await removeStagedHomeDirAsync(machineDir, staged.dir).catch(() => undefined);
     }
     throw error;
   }
 
   if (staged && !usedStaged) {
     try {
-      await fs.promises.rm(staged.dir, { recursive: true, force: true });
+      await removeStagedHomeDirAsync(machineDir, staged.dir);
     } catch (error) {
       logger?.warn("project_home.unused_not_removed", { root, code: (error as NodeJS.ErrnoException).code ?? null });
     }

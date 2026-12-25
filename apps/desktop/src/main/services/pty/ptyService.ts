@@ -1078,8 +1078,12 @@ type PtyEntry = {
   transcriptStream: fs.WriteStream | null;
   /** Logical UTF-8 byte offset immediately after all output observed so far. */
   transcriptBytesWritten: number;
+  /** Logical UTF-16 code-unit offset immediately after all output observed so far. */
+  transcriptCharsWritten: number;
   /** Logical offset represented by byte zero of the retained transcript file. */
   transcriptBaseOffset: number;
+  /** Logical UTF-16 code-unit offset represented by char zero of the retained transcript file. */
+  transcriptBaseCharOffset: number;
   /** Bytes currently retained in the transcript file (including buffered writes). */
   transcriptRetainedBytes: number;
   transcriptRolloverInProgress: boolean;
@@ -2914,6 +2918,8 @@ type TranscriptRolloverState = {
   version: typeof TRANSCRIPT_ROLLOVER_STATE_VERSION;
   baseOffset: number;
   retainedBytes: number;
+  /** Logical UTF-16 code-unit offset represented by char zero of the retained transcript file. */
+  baseCharOffset?: number;
 };
 
 type TranscriptRolloverJournal = {
@@ -2922,6 +2928,8 @@ type TranscriptRolloverJournal = {
   previousRetainedBytes: number;
   nextBaseOffset: number;
   nextRetainedBytes: number;
+  previousBaseCharOffset?: number;
+  nextBaseCharOffset?: number;
 };
 
 type ResolvedTranscriptRolloverState = TranscriptRolloverState & {
@@ -3014,7 +3022,12 @@ function parseTranscriptRolloverState(raw: unknown): TranscriptRolloverState | n
     || !isSafeTranscriptOffset(candidate.baseOffset)
     || !isSafeTranscriptOffset(candidate.retainedBytes)
   ) return null;
-  return candidate as TranscriptRolloverState;
+  return {
+    version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
+    baseOffset: candidate.baseOffset,
+    retainedBytes: candidate.retainedBytes,
+    ...(isSafeTranscriptOffset(candidate.baseCharOffset) ? { baseCharOffset: candidate.baseCharOffset } : {}),
+  };
 }
 
 function parseTranscriptRolloverJournal(raw: unknown): TranscriptRolloverJournal | null {
@@ -3027,7 +3040,15 @@ function parseTranscriptRolloverJournal(raw: unknown): TranscriptRolloverJournal
     || !isSafeTranscriptOffset(candidate.nextBaseOffset)
     || !isSafeTranscriptOffset(candidate.nextRetainedBytes)
   ) return null;
-  return candidate as TranscriptRolloverJournal;
+  return {
+    version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
+    previousBaseOffset: candidate.previousBaseOffset,
+    previousRetainedBytes: candidate.previousRetainedBytes,
+    nextBaseOffset: candidate.nextBaseOffset,
+    nextRetainedBytes: candidate.nextRetainedBytes,
+    ...(isSafeTranscriptOffset(candidate.previousBaseCharOffset) ? { previousBaseCharOffset: candidate.previousBaseCharOffset } : {}),
+    ...(isSafeTranscriptOffset(candidate.nextBaseCharOffset) ? { nextBaseCharOffset: candidate.nextBaseCharOffset } : {}),
+  };
 }
 
 function readJsonFileBestEffort(filePath: string): unknown {
@@ -3067,6 +3088,7 @@ function loadTranscriptRolloverStateSync(
         version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
         baseOffset: journal.nextBaseOffset,
         retainedBytes,
+        ...(journal.nextBaseCharOffset !== undefined ? { baseCharOffset: journal.nextBaseCharOffset } : {}),
         recoveredJournal: true,
       };
     }
@@ -3074,6 +3096,7 @@ function loadTranscriptRolloverStateSync(
       version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
       baseOffset: journal.previousBaseOffset,
       retainedBytes,
+      ...(journal.previousBaseCharOffset !== undefined ? { baseCharOffset: journal.previousBaseCharOffset } : {}),
       recoveredJournal: true,
     };
   }
@@ -3082,6 +3105,7 @@ function loadTranscriptRolloverStateSync(
     version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
     baseOffset: state?.baseOffset ?? 0,
     retainedBytes,
+    ...(state?.baseCharOffset !== undefined ? { baseCharOffset: state.baseCharOffset } : {}),
     recoveredJournal: false,
   };
 }
@@ -3798,11 +3822,12 @@ export function createPtyService({
         logicalBytes = uncompressed;
       }
       const rollover = loadTranscriptRolloverStateSync(transcriptPath, logicalBytes);
-      if (rollover.baseOffset === 0 && logicalBytes <= maxBytes) {
+      const baseCharOffset = rollover.baseCharOffset ?? rollover.baseOffset;
+      if (rollover.baseOffset === 0 && baseCharOffset === 0 && logicalBytes <= maxBytes) {
         return 0;
       }
       const retainedChars = await countUtf16CharsInFileAsync(targetPath, compressed);
-      const totalChars = rollover.baseOffset + retainedChars;
+      const totalChars = baseCharOffset + retainedChars;
       setBoundedMapEntry(transcriptCharCountCache, cacheKey, totalChars, MAX_EXITED_TERMINAL_SNAPSHOTS);
       return totalChars;
     } catch {
@@ -7194,6 +7219,7 @@ export function createPtyService({
         const pendingBytes = entry.transcriptRolloverPendingBytes;
         const pendingTrimmed = entry.transcriptRolloverPendingTrimmed;
         const rolloverEndOffset = entry.transcriptBytesWritten;
+        const rolloverEndCharOffset = entry.transcriptCharsWritten;
         entry.transcriptRolloverPendingChunks = [];
         entry.transcriptRolloverPendingBytes = 0;
         entry.transcriptRolloverPendingTrimmed = false;
@@ -7213,10 +7239,13 @@ export function createPtyService({
           ? Buffer.concat([oldTail, pending], oldTail.length + pending.length)
           : pending;
         const nextBaseOffset = Math.max(0, rolloverEndOffset - retained.length);
+        const retainedChars = retained.toString("utf8").length;
+        const nextBaseCharOffset = Math.max(0, rolloverEndCharOffset - retainedChars);
         const state: TranscriptRolloverState = {
           version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
           baseOffset: nextBaseOffset,
           retainedBytes: retained.length,
+          baseCharOffset: nextBaseCharOffset,
         };
         const journal: TranscriptRolloverJournal = {
           version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
@@ -7224,6 +7253,8 @@ export function createPtyService({
           previousRetainedBytes: previous.size,
           nextBaseOffset,
           nextRetainedBytes: retained.length,
+          previousBaseCharOffset: entry.transcriptBaseCharOffset,
+          nextBaseCharOffset,
         };
 
         await writeFileAtomicAsync(
@@ -7242,6 +7273,7 @@ export function createPtyService({
           throw error;
         }
         entry.transcriptBaseOffset = nextBaseOffset;
+        entry.transcriptBaseCharOffset = nextBaseCharOffset;
         entry.transcriptRetainedBytes = retained.length;
         await writeFileAtomicAsync(
           transcriptRolloverStatePath(entry.transcriptPath),
@@ -7305,6 +7337,7 @@ export function createPtyService({
     try {
       const chunk = Buffer.from(data, "utf8");
       entry.transcriptBytesWritten += chunk.length;
+      entry.transcriptCharsWritten += data.length;
       if (entry.transcriptRolloverInProgress) {
         queueTranscriptRolloverChunk(entry, chunk);
         return;
@@ -10507,6 +10540,7 @@ export function createPtyService({
       let transcriptBytesWritten = 0;
       let initialTranscriptChars = 0;
       let transcriptBaseOffset = 0;
+      let transcriptBaseCharOffset = 0;
       let transcriptRetainedBytes = 0;
       let transcriptJournalRecovered = false;
       let transcriptWriteDisabled = false;
@@ -10533,18 +10567,20 @@ export function createPtyService({
             transcriptRetainedBytes = fs.existsSync(transcriptPath) ? fs.statSync(transcriptPath).size : 0;
             const rolloverState = loadTranscriptRolloverStateSync(transcriptPath, transcriptRetainedBytes);
             transcriptBaseOffset = rolloverState.baseOffset;
+            transcriptBaseCharOffset = rolloverState.baseCharOffset ?? rolloverState.baseOffset;
             transcriptBytesWritten = transcriptBaseOffset + transcriptRetainedBytes;
             transcriptJournalRecovered = rolloverState.recoveredJournal;
             if (transcriptRetainedBytes > 0) {
               const retainedChars = await countUtf16CharsInFileAsync(transcriptPath, false).catch(() => transcriptRetainedBytes);
-              initialTranscriptChars = transcriptBaseOffset + retainedChars;
+              initialTranscriptChars = transcriptBaseCharOffset + retainedChars;
             } else {
-              initialTranscriptChars = transcriptBaseOffset;
+              initialTranscriptChars = transcriptBaseCharOffset;
             }
           } catch {
             transcriptBytesWritten = 0;
             initialTranscriptChars = 0;
             transcriptBaseOffset = 0;
+            transcriptBaseCharOffset = 0;
             transcriptRetainedBytes = 0;
           }
           if (transcriptJournalRecovered) {
@@ -10554,6 +10590,7 @@ export function createPtyService({
                 version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
                 baseOffset: transcriptBaseOffset,
                 retainedBytes: transcriptRetainedBytes,
+                baseCharOffset: transcriptBaseCharOffset,
               } satisfies TranscriptRolloverState)}\n`,
             );
             await clearCompletedTranscriptRolloverTransaction(transcriptPath);
@@ -11663,7 +11700,9 @@ export function createPtyService({
         transcriptPath,
         transcriptStream,
         transcriptBytesWritten,
+        transcriptCharsWritten: initialTranscriptChars,
         transcriptBaseOffset,
+        transcriptBaseCharOffset,
         transcriptRetainedBytes,
         transcriptRolloverInProgress: false,
         transcriptRolloverPromise: null,
@@ -13741,19 +13780,34 @@ export function createPtyService({
       const maxBytes = typeof args.maxBytes === "number" && Number.isFinite(args.maxBytes)
         ? Math.max(1, Math.min(MAX_TRANSCRIPT_BYTES, Math.floor(args.maxBytes)))
         : DEFAULT_TERMINAL_READ_MAX_BYTES;
-      // Only touch the disk transcript when the in-memory ring hasn't wrapped
-      // past the beginning of this run (or when no in-memory snapshot exists).
-      // Decide before awaiting, then capture live/exited in-memory state AFTER
-      // `readTranscriptTail` settles so output emitted during the disk read
-      // never makes `diskTail` newer than `streamText`.
+      const hasSince = typeof args.since === "number" && Number.isFinite(args.since);
+      const since = hasSince ? Math.max(0, Math.floor(args.since!)) : 0;
+
+      // Only skip the disk transcript when the in-memory ring/snapshot already
+      // covers everything the caller asked for (including large `--max-bytes`
+      // requests exceeding the 440 KB exited snapshot or cursors before the
+      // live/exited window). Decide before awaiting, then capture live/exited
+      // in-memory state AFTER `readTranscriptTail` settles so output emitted
+      // during the disk read never makes `diskTail` newer than `streamText`.
       const preEntry = liveEntryBySessionId(terminalId)?.[1];
       const preSnapshot = preEntry ? null : (exitedTerminalSnapshots.get(terminalId) ?? null);
-      const skipDiskRead = preEntry
-        ? (preEntry.recentOutputChars > 0 && preEntry.recentOutputStartOffset > 0)
-        : Boolean(preSnapshot && preSnapshot.text.length > 0 && preSnapshot.startOffset > 0);
+      const preInitialChars = preEntry ? preEntry.initialTranscriptChars : (preSnapshot?.initialTranscriptChars ?? 0);
+      const preStreamStartOffset = preEntry ? preEntry.recentOutputStartOffset : (preSnapshot?.startOffset ?? 0);
+      const preWindowLen = preEntry ? preEntry.recentOutputChars : (preSnapshot?.text.length ?? 0);
+      const preWindowStart = preInitialChars + preStreamStartOffset;
+      const preWindowEnd = preWindowStart + preWindowLen;
+      const inMemoryCoversRequest = preWindowLen > 0 && (
+        hasSince
+          ? since >= preWindowStart
+          : preWindowLen >= maxBytes
+      );
+      const skipDiskRead = preStreamStartOffset > 0 && inMemoryCoversRequest;
+      const diskReadBudget = hasSince && preWindowEnd > since
+        ? Math.max(maxBytes, Math.min(MAX_TRANSCRIPT_BYTES, preWindowEnd - since))
+        : maxBytes;
       const diskTail = skipDiskRead
         ? ""
-        : await sessionService.readTranscriptTail(session.transcriptPath, maxBytes, { raw: true });
+        : await sessionService.readTranscriptTail(session.transcriptPath, diskReadBudget, { raw: true });
       const liveEntry = liveEntryBySessionId(terminalId)?.[1];
       const exitedSnapshot = liveEntry ? null : (exitedTerminalSnapshots.get(terminalId) ?? null);
       const streamText = liveEntry ? readRecentOutputTail(liveEntry) : (exitedSnapshot?.text ?? "");
@@ -13768,25 +13822,23 @@ export function createPtyService({
       let windowStart: number;
       let windowEnd: number;
       if (streamText.length > 0) {
-        let preRunPrefix = "";
-        if (diskTail.length > 0 && streamStartOffset === 0) {
-          const diskAlreadyCovered = initialTranscriptChars === 0 && (
+        let preWindowPrefix = "";
+        if (diskTail.length > 0) {
+          const diskAlreadyCovered =
             streamText.startsWith(diskTail)
             || streamText.endsWith(diskTail)
             || streamText.includes(diskTail)
-            || (diskTail.startsWith("\uFFFD") && diskTail.length > 4 && streamText.includes(diskTail.replace(/^\uFFFD+/, "")))
-          );
+            || (diskTail.startsWith("\uFFFD") && diskTail.length > 4 && streamText.includes(diskTail.replace(/^\uFFFD+/, "")));
           if (!diskAlreadyCovered) {
-            const overlap = computeSuffixPrefixOverlap(diskTail, streamText, Math.max(maxBytes, diskTail.length));
-            preRunPrefix = diskTail.slice(0, diskTail.length - overlap);
+            const overlap = computeSuffixPrefixOverlap(diskTail, streamText, Math.max(diskReadBudget, diskTail.length));
+            if (overlap > 0 || streamStartOffset === 0) {
+              preWindowPrefix = diskTail.slice(0, diskTail.length - overlap);
+            }
           }
         }
-        windowText = preRunPrefix ? `${preRunPrefix}${streamText}` : streamText;
-        const preRunBaseOffset = initialTranscriptChars > 0
-          ? Math.max(0, initialTranscriptChars - preRunPrefix.length)
-          : 0;
-        windowStart = preRunPrefix
-          ? preRunBaseOffset
+        windowText = preWindowPrefix ? `${preWindowPrefix}${streamText}` : streamText;
+        windowStart = preWindowPrefix
+          ? Math.max(0, initialTranscriptChars + streamStartOffset - preWindowPrefix.length)
           : (initialTranscriptChars + streamStartOffset);
         windowEnd = windowStart + windowText.length;
       } else {
@@ -13798,9 +13850,6 @@ export function createPtyService({
         windowEnd = Math.max(diskTail.length, knownExitedEndOffset, diskOverflowEndOffset);
         windowStart = Math.max(0, windowEnd - windowText.length);
       }
-
-      const hasSince = typeof args.since === "number" && Number.isFinite(args.since);
-      const since = hasSince ? Math.max(0, Math.floor(args.since!)) : 0;
 
       let data: string;
       let nextSince: number;

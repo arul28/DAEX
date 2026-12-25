@@ -169,6 +169,27 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
     expect(r4.truncated).toBe(false);
     expect(r4.droppedBytes).toBe(0);
     expect(r4.status).toBe("completed");
+
+    // Requesting more than the 440 KB exited snapshot merges retained disk history.
+    const big = await service.create({
+      laneId: "lane-1",
+      title: "Large Exited Scrollback",
+      cols: 80,
+      rows: 24,
+      chatSessionId: "chat-big-exit",
+    });
+    const bigPty = createdPtys[1]!;
+    const bigOutput = `HEAD${"m".repeat(599_992)}TAIL`;
+    sessionService.readTranscriptTail.mockImplementation(async (_p: string, maxBytes: number) => bigOutput.slice(-maxBytes));
+    bigPty._emitter.emit("data", bigOutput);
+    bigPty._emitter.emit("exit", { exitCode: 0 });
+    const fullExited = await service.readTerminal({ terminalId: big.sessionId, maxBytes: 700_000 });
+    expect(fullExited.data).toHaveLength(600_000);
+    expect(fullExited.data.startsWith("HEAD")).toBe(true);
+    expect(fullExited.data.endsWith("TAIL")).toBe(true);
+    expect(fullExited.nextSince).toBe(600_000);
+    expect(fullExited.truncated).toBe(false);
+    expect(fullExited.droppedBytes).toBe(0);
   });
 
   it("reports truncated and exact droppedBytes when a cursor falls behind the 2 MB live ring", async () => {
