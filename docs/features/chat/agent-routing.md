@@ -707,8 +707,11 @@ a `git diff` of two folders (`--no-index`, or two paths with one outside the
 folder), and a PowerShell listing piped into `Select-String`. A caller that knows
 the command's folder (the ACP agents) also gets a `..` path judged from there.
 A `jq` or `gh --jq` filter that reads the environment or another file is refused,
-and so is an option that starts a program (`rg --pre`, `--hostname-bin`). Long
-options match by any prefix the program accepts (`--recur`). Claude applies it in
+and so are `/proc/<process>/environ`, `gh auth status -t` and an option that starts
+a program (`rg --pre`, `--hostname-bin`). `uniq`, `sort`, `tree`, `date` and `git
+grep` pass only with the options in `READING_OPTIONS`; add a harmless option there
+when a read needs it. For the other programs, long options match by any prefix the
+program accepts (`--recur`). Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's

@@ -77,8 +77,8 @@ const GIT_READ_ONLY_FIRST_WORD: Readonly<Record<string, ReadonlySet<string>>> = 
   stash: new Set(["list", "show"]),
   worktree: new Set(["list"]),
 };
-/** Git options that run another program or change config for the call (including clustered short flags like `git grep -nOsh`). */
-const GIT_RUNNING_OPTIONS = /^(-[^-]*O|-c|--ext-diff|--open-files-in-pager|--exec|--upload-pack|--receive-pack|--config-env)/;
+/** Git options that run another program or change config for the call. */
+const GIT_RUNNING_OPTIONS = /^(-[^-]*O|-c|--ext(?!e)|--exec|--upload-pack|--receive-pack|--config-env)/;
 
 /** `gh` reads: `<group> <verb>`. `gh api` is a read only without a body or method. */
 const READ_ONLY_GH: ReadonlySet<string> = new Set([
@@ -145,10 +145,36 @@ const ADE_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["--project-root",
 
 /**
  * Options that turn a reader into a writer or a runner: `git diff --output`,
- * `sort -o`, `tree -o`, `rg --pre`, `rg --hostname-bin`. `-o` is refused for
- * every program (grep's harmless `-o` included); a narrow list errs toward refusing.
+ * `rg --pre`, `rg --hostname-bin`. `-o` is refused for every program (grep's
+ * harmless `-o` included); a narrow list errs toward refusing.
  */
 const WRITING_OPTIONS = /^(--ou|--pre|--hostname-bin|-o)/;
+/**
+ * The options that only change what a program reads or prints, for the programs
+ * that also have options to write a file, start a program or set the clock. Any
+ * other option is refused, a prefix of a long one included (`sort --outp=x`,
+ * `git grep --op=./x`).
+ */
+const READING_OPTIONS = {
+  uniq: { short: /^-([cdDiuz]*([fsw]\d*)?|\d+)$/, long: ["count", "repeated", "all-repeated", "unique", "ignore-case", "skip-fields", "skip-chars", "check-chars", "zero-terminated"] },
+  // `-Descending` and `-Unique` are PowerShell's `Sort-Object`.
+  sort: {
+    short: /^-([bcCdfghiMmnRrsuVz]*([kSt].*)?|[Dd]escending|[Uu]nique)$/,
+    long: ["reverse", "numeric-sort", "general-numeric-sort", "human-numeric-sort", "version-sort", "month-sort", "random-sort", "sort", "unique", "key", "field-separator", "ignore-case", "ignore-leading-blanks", "ignore-nonprinting", "dictionary-order", "stable", "check", "merge", "zero-terminated", "buffer-size", "parallel", "debug"],
+  },
+  // `-o` writes a file, also inside a cluster, and `-R` writes one in every folder.
+  tree: { short: /^-[ACDFJNQSUXacdfghilnpqrstuvxHILPT]+\d*$/, long: ["noreport", "dirsfirst", "filesfirst", "prune", "gitignore", "ignore-case", "matchdirs", "du", "si", "sort", "charset", "filelimit", "inodes", "device", "timefmt"] },
+  date: { short: /^-[jnRu]*(I[a-z]*|[dr].*|v.+)?$/, long: ["date", "utc", "universal", "reference", "iso-8601", "rfc-3339", "rfc-email", "rfc-2822"] },
+  // `--no-index` and `--no-exclude-standard` search files git does not track, ignored ones too.
+  "git grep": {
+    short: /^-[acEFGhHiIlLnpPqrvwWz]*([ABCefm].*|\d+)?$/,
+    long: ["cached", "untracked", "exclude-standard", "recurse-submodules", "name-only", "files-with-matches", "files-without-match", "count", "line-number", "column", "ignore-case", "invert-match", "word-regexp", "extended-regexp", "basic-regexp", "perl-regexp", "fixed-strings", "heading", "break", "show-function", "function-context", "context", "after-context", "before-context", "max-count", "max-depth", "and", "or", "not", "all-match", "quiet", "color", "no-color", "text", "null", "full-name", "threads"],
+  },
+} satisfies Readonly<Record<string, { short: RegExp; long: readonly string[] }>>;
+/** `gh auth status -t` prints the GitHub token. */
+const GH_TOKEN_OPTIONS = /^(-[^-]*t|--show-token)/;
+/** Linux keeps a program's environment, tokens included, in `/proc/<process>/environ`. */
+const PROCESS_ENVIRONMENT = /(^|=)\/+proc(\/+(self|thread-self|\d+)(\/|$)|\/*$)|(^|[\\/=])environ$/;
 /**
  * jq words that read the environment, where tokens are, or a file named inside
  * the filter (`import ".ade/secrets/x" as $x`). The field `.env` is not one.
@@ -160,11 +186,6 @@ const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*f|--from-file)/;
 const GH_JQ_OPTIONS = /^(--jq|-[^-]*q)/;
 /** Programs that move the folder the next command runs in. */
 const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location", "sl", "chdir"]);
-/**
- * `sort` clusters short options (`-uo out`) and takes any unambiguous prefix
- * of a long one (`--outp=out`, `--com=./x`).
- */
-const SORT_WRITING_OPTIONS = /^(-[A-Za-z]*o|--o|--co)/;
 /** `find` options that write, delete or run something. */
 const FIND_WRITING_OPTIONS = /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/;
 /**
@@ -195,16 +216,15 @@ const RG_VALUE_SHORT = new Set(["A", "B", "C", "d", "E", "e", "f", "g", "j", "M"
 const POWERSHELL_LISTING_PROGRAMS: ReadonlySet<string> = new Set(["get-childitem", "gci", "ls", "dir", "childitem"]);
 const POWERSHELL_FILE_SEARCH_PROGRAMS: ReadonlySet<string> = new Set(["select-string", "sls"]);
 
-/** Whether `word` is `--<name>` or a prefix of it at least `min` letters long (`--recur`). */
-function longOptionMatches(word: string, name: string, min = 3): boolean {
+/** Whether `word` is `--<name>` or a prefix of it at least `min` letters long (`--recur`, grep's `--di`). */
+function longOptionMatches(word: string, name: string, min = 2): boolean {
   const given = word.split("=")[0]!.slice(2);
   return word.startsWith("--") && given.length >= min && name.startsWith(given);
 }
 
-/** Whether an `--exclude-dir` value skips a data folder name (`.daex`, `.*`, `{.daex,.ade}`). */
+/** Whether an `--exclude-dir` value skips a data folder name (`.daex`, `.*`). grep does not expand braces. */
 function excludeDirSkips(value: string, name: string): boolean {
-  const options = /^\{(.*)\}$/.exec(value)?.[1]?.split(",") ?? [value];
-  return options.some((option) => option === name || option === ".*");
+  return value === name || value === ".*";
 }
 
 /**
@@ -280,7 +300,9 @@ function grepRecursionReachesDataFolder(args: string[]): boolean {
 }
 
 /** An rg glob (shell-style) as a regular expression; null when it cannot be read. */
-function rgGlobRegExp(glob: string, ignoreCase: boolean): RegExp | null {
+function rgGlobRegExp(glob: string): RegExp | null {
+  // An escaped character, or braces inside braces.
+  if (glob.includes("\\") || /\{[^}]*\{/.test(glob)) return null;
   let source = "";
   for (let i = 0; i < glob.length; i += 1) {
     const char = glob[i]!;
@@ -304,31 +326,35 @@ function rgGlobRegExp(glob: string, ignoreCase: boolean): RegExp | null {
   }
   try {
     // A glob with no `/` matches a name anywhere; one with a `/` matches the path.
-    return new RegExp(glob.includes("/") ? `^(?:.*/)?${source}$` : `^${source}$`, ignoreCase ? "i" : "");
+    return new RegExp(glob.includes("/") ? `^(?:.*/)?${source}$` : `^${source}$`, "i");
   } catch {
     return null;
   }
 }
 
 /** Whether an rg glob admits the data folder (`*`, `**`, `?*`): rg then walks into it, hidden or not. */
-function rgGlobAdmitsDataFolder(glob: string, ignoreCase: boolean): boolean {
+function rgGlobAdmitsDataFolder(glob: string): boolean {
   if (glob.startsWith("!")) return false;
-  const pattern = rgGlobRegExp(glob, ignoreCase);
+  // A `/` at the start ties a glob to the first folder, and one at the end to folders only.
+  const pattern = rgGlobRegExp(glob.replace(/^\/+|\/+$/g, ""));
   if (!pattern) return true;
   return DATA_FOLDER_NAMES.some((name) => pattern.test(name) || pattern.test(`${name}/secrets`) || pattern.test(`a/${name}`));
 }
 
-/** rg: hidden folders searched (`--hidden`, `-.`, `-uu`), or a glob that admits the data folder. */
+/**
+ * rg: hidden folders searched (`--hidden`, `-.`, `-uu`), or a glob that admits
+ * the data folder. A `--` can be an option's value (`--replace -- --hidden`),
+ * so the words after it are judged too.
+ */
 function rgRecursionReachesDataFolder(args: string[]): boolean {
   let unrestricted = 0;
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i]!;
-    if (word === "--") break;
     if (word.startsWith("--")) {
       if (longOptionMatches(word, "hidden") || longOptionMatches(word, "unrestricted")) return true;
       if (longOptionMatches(word, "glob", 4) || longOptionMatches(word, "iglob", 4)) {
         const value = word.includes("=") ? word.slice(word.indexOf("=") + 1) : args[++i] ?? "";
-        if (rgGlobAdmitsDataFolder(value, word.startsWith("--i"))) return true;
+        if (rgGlobAdmitsDataFolder(value)) return true;
       }
       continue;
     }
@@ -339,7 +365,7 @@ function rgRecursionReachesDataFolder(args: string[]): boolean {
       if (letter === "u") unrestricted += 1;
       if (!RG_VALUE_SHORT.has(letter)) continue;
       const value = j + 1 < word.length ? word.slice(j + 1) : args[++i] ?? "";
-      if (letter === "g" && rgGlobAdmitsDataFolder(value, false)) return true;
+      if (letter === "g" && rgGlobAdmitsDataFolder(value)) return true;
       break;
     }
   }
@@ -352,9 +378,32 @@ function recursiveReadReachesDataFolder(program: string, args: string[]): boolea
   return false;
 }
 
-/** `git grep` options that search files git does not track, ignored ones too (any accepted prefix). */
-function gitGrepSearchesUntracked(args: string[]): boolean {
-  return args.some((word) => longOptionMatches(word, "no-index", 4) || longOptionMatches(word, "no-exclude-standard", 4));
+/**
+ * The words that are not options, or null when an option is not in the
+ * program's list. Every word is judged on its own: an option's value counts as
+ * an operand, and a `--` ends nothing, because it can be a value too.
+ */
+function operandsWithReadingOptions(program: keyof typeof READING_OPTIONS, args: string[]): string[] | null {
+  const { short, long }: { short: RegExp; long: readonly string[] } = READING_OPTIONS[program];
+  const operands: string[] = [];
+  for (const word of args) {
+    if (word === "--") continue;
+    if (word === "-" || !word.startsWith("-")) operands.push(word);
+    else if (word.startsWith("--") ? !long.includes(word.slice(2).split("=")[0]!) : !short.test(word)) return null;
+  }
+  return operands;
+}
+
+/** `uniq in out` and `uniq - out` write `out`. BSD's also reads an option after `in` as the file to write. */
+function uniqCommandIsReadOnly(args: string[]): boolean {
+  const operands = operandsWithReadingOptions("uniq", args);
+  return operands !== null && (operands.length === 0 || (operands.length === 1 && operands[0] === args.at(-1)));
+}
+
+/** `date` prints the time, and sets it when an operand is a time: only `+format`, or an option's value, passes. */
+function dateCommandIsReadOnly(args: string[]): boolean {
+  if (!operandsWithReadingOptions("date", args)) return false;
+  return args.every((word, index) => /^[-+]./.test(word) || /^(-[jnRu]*[dr]|--date|--reference)$/.test(args[index - 1] ?? ""));
 }
 
 /** Null-device targets a redirection may name. */
@@ -370,7 +419,9 @@ const NULL_TARGETS: Readonly<Record<ReadOnlyShellDialect, ReadonlySet<string>>> 
  * `.ade/` keep that folder, so `.ade` stays guarded). Also a channel's own home
  * (`.daex-alpha`), and the dots and spaces that Windows drops from a name's end.
  */
-const ADE_DIR_ARGUMENT = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN}(?:-[a-z]+)?[. ]*([\\/]|$)`, "i");
+const ADE_DIR_ARGUMENT = new RegExp(String.raw`(^|[\\/=,])${ADE_DIR_NAME_PATTERN}(?:-[a-z]+)?[. ]*([\\/,]|$)`, "i");
+/** Other names of the folder: its short name on Windows (`ADE~1`), and macOS's `/.vol/<device>/<inode>`. */
+const ADE_DIR_OTHER_NAME = /[\\/]\.vol([\\/]|$)|(^|[\\/=,:])(ade[a-z-]{0,3}|daex[a-z-]{0,2}|(ad|da)[0-9a-f]{4})~\d/i;
 /** A lane's own checkout under `.daex/worktrees/<lane>/` (or `.ade/...`), which holds no DAEX data. */
 const ADE_LANE_WORKTREE = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN}[\\/]worktrees[\\/][^\\/]+([\\/]|$)`, "gi");
 
@@ -380,6 +431,7 @@ const ADE_LANE_WORKTREE = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN
  * does not; one that climbs back out of it with `..` is refused.
  */
 export function namesAdeData(word: string): boolean {
+  if (ADE_DIR_OTHER_NAME.test(word)) return true;
   if (!ADE_DIR_ARGUMENT.test(word)) return false;
   if (/(^|[\\/=])\.\.([\\/]|$)/.test(word)) return true;
   return ADE_DIR_ARGUMENT.test(word.replace(ADE_LANE_WORKTREE, "$1lane$2"));
@@ -392,7 +444,7 @@ export function namesAdeData(word: string): boolean {
 function climbsInsideAdeData(cwd: string, segments: Segment[]): boolean {
   const args = segments.flatMap((words) => words.slice(1).map((word) => word.text));
   // zsh setups alias `...` to `../..`; PowerShell takes `-Path:..`.
-  return args.some((word) => /\.\.[\\/]|(^|[\\/=:])\.{2,}$/.test(word))
+  return args.some((word) => /\.\.[\\/,]|(^|[\\/=:,])\.{2,}$/.test(word))
     && [cwd, ...args].some((word) => ADE_DIR_ARGUMENT.test(word));
 }
 /**
@@ -419,8 +471,6 @@ const POWERSHELL_PIPE_TARGETS: ReadonlySet<string> = new Set([
 ]);
 /** Programs with their own argument check, which PowerShell runs as native programs. */
 const POWERSHELL_NATIVE_PROGRAMS: ReadonlySet<string> = new Set(["ade", "git", "gh"]);
-/** Options that make a reader run another program: GNU `sort --compress-program=./x`. */
-const PROGRAM_RUNNING_OPTIONS = /^--compress-program/;
 /** Trusted directories a shell wrapper's absolute path may name (`/bin/zsh -lc ...`). */
 const TRUSTED_SHELL_DIRS = /^(\/(usr\/)?(local\/)?bin\/|\/opt\/homebrew\/bin\/|[a-z]:[\\/](windows|program files[\\/]powershell)[\\/])/i;
 
@@ -430,7 +480,9 @@ const TRUSTED_SHELL_DIRS = /^(\/(usr\/)?(local\/)?bin\/|\/opt\/homebrew\/bin\/|[
  * single quotes, or a glob (`*`, `?`, `[`). A glob could expand to a file named
  * `-delete`, or to `.ade/secrets/...` past a guard that reads the literal
  * path. Bash expands only unquoted globs; PowerShell readers expand wildcards
- * in quoted paths too, so there every glob character counts.
+ * in quoted paths too, so there every glob character counts. zsh can also
+ * expand `^` and `#` (`.^git`); only a name that starts with a dot matters
+ * there, and `HEAD^` stays a plain word.
  */
 type Word = { text: string; unsafe: boolean };
 /** One command; `piped` when a `|` feeds it. */
@@ -446,7 +498,9 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   if (/`|\$\(|\$\{[^}]*[=:]/.test(command)) return null;
   // `$'-delete'` and `$"..."` are quoting forms this check does not parse.
   if (/\$['"]/.test(command)) return null;
-  if (dialect === "powershell" && /@\(|@\{/.test(command)) return null;
+  // PowerShell also reads curly quotes as quotes and more characters as spaces,
+  // starts a here-string with `@'`, and ends quoting after `--%`.
+  if (dialect === "powershell" && /@[({'"]|--%|[\u2018-\u201e\u0085]|[^\S \t\r\n]/.test(command)) return null;
 
   const segments: Segment[] = [];
   let words: Segment = [];
@@ -485,8 +539,11 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
     const char = command[i]!;
     if (quote) {
       if (char === quote) quote = null;
-      // Inside bash double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a newline.
-      else if (char === "\\" && quote === '"' && dialect === "bash" && /[$`"\\\n]/.test(command[i + 1] ?? "")) word += command[++i];
+      // Inside bash double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a newline (which it removes).
+      else if (char === "\\" && quote === '"' && dialect === "bash" && /[$`"\\\n]/.test(command[i + 1] ?? "")) {
+        i += 1;
+        if (command[i] !== "\n") word += command[i];
+      }
       else {
         if (char === "$" && quote === '"') wordUnsafe = true;
         if (dialect === "powershell" && (char === "*" || char === "?" || char === "[")) wordUnsafe = true;
@@ -513,6 +570,8 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
     }
     if (char === "\n" || char === "\r" || char === ";") {
       if (char === "\r" && command[i + 1] === "\n") i += 1;
+      // A return on its own is part of a word in bash: `find . -not -name x\recho -delete`.
+      else if (char === "\r" && dialect === "bash") return null;
       if (words.length === 0 && !wordStarted) continue;
       if (!endSegment()) return null;
       continue;
@@ -543,7 +602,8 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
       if (command[i + 1] === ">") i += 1;
       if (command[i + 1] === "&") {
         const fd = command[i + 2];
-        if (fd !== "1" && fd !== "2") return null;
+        // `>&1file` writes `1file`.
+        if ((fd !== "1" && fd !== "2") || !/^[\s;|&]?$/.test(command[i + 3] ?? "")) return null;
         i += 2;
         continue;
       }
@@ -556,6 +616,7 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
     if (char === "#" && !wordStarted) return null;
     if (char === "$") wordUnsafe = true;
     if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
+    if ((char === "^" || char === "#") && /(^|[\\/=:])\.[^\\/]*$/.test(word)) wordUnsafe = true;
     word += char;
     wordStarted = true;
   }
@@ -825,7 +886,7 @@ function gitCommandIsReadOnly(args: string[]): boolean {
   const { rest } = gitSubcommand(args);
   if (rest.some((word) => GIT_RUNNING_OPTIONS.test(word))) return false;
   const sub = rest[0] ?? "";
-  if (sub === "grep" && gitGrepSearchesUntracked(rest.slice(1))) return false;
+  if (sub === "grep") return operandsWithReadingOptions("git grep", rest.slice(1)) !== null;
   if (READ_ONLY_GIT.has(sub)) return true;
   const firstWords = GIT_READ_ONLY_FIRST_WORD[sub];
   if (firstWords && !firstWords.has(rest[1] ?? "")) return false;
@@ -835,8 +896,10 @@ function gitCommandIsReadOnly(args: string[]): boolean {
 }
 
 function ghCommandIsReadOnly(args: string[]): boolean {
-  if (args.some((word) => GH_JQ_OPTIONS.test(word)) && args.some((word) => JQ_READING_WORDS.test(word))) return false;
+  // The filter can follow its letter with no space (`-qenv`).
+  if (args.some((word) => GH_JQ_OPTIONS.test(word)) && args.some((word) => JQ_READING_WORDS.test(word.replace(/^-[^-]*?q/, " ")))) return false;
   const [group, verb] = args;
+  if (group === "auth" && args.some((word) => GH_TOKEN_OPTIONS.test(word))) return false;
   if (group === "api") {
     return !args.slice(1).some((word) => GH_API_WRITING_OPTIONS.test(word));
   }
@@ -850,10 +913,11 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   // An argument the shell would rewrite cannot be judged from its text.
   if (words.slice(1).some((word) => word.unsafe)) return false;
   const args = words.slice(1).map((word) => word.text);
-  if (args.some((word) => PROGRAM_RUNNING_OPTIONS.test(word))) return false;
+  if (args.some((word) => PROCESS_ENVIRONMENT.test(word))) return false;
   // ADE's own folder holds the project's secrets; a read that names it, or a
   // path through it (`grep -r . ./.ade`), is refused rather than judged.
-  if (withoutGrepExclusions(program, args).some(namesAdeData)) return false;
+  // PowerShell takes a path straight after a parameter's colon (`-Path:.ade`).
+  if (withoutGrepExclusions(program, args).some((word) => namesAdeData(dialect === "powershell" ? word.replace(/^-[A-Za-z]+:/, "") : word))) return false;
   if (recursiveReadReachesDataFolder(program, args)) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
@@ -865,10 +929,11 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (FOLDER_PROGRAMS.has(program) && (args.length > 1 || /^(-|\.{3,}$)/.test(args[0] ?? ""))) return false;
   if (program === "jq") return !args.some((word) => JQ_READING_WORDS.test(word) || JQ_FILTER_FILE_OPTIONS.test(word));
   if (program === "find") return !args.some((word) => FIND_WRITING_OPTIONS.test(word));
-  if (program === "date") return !args.some((word) => /^(-s|--set)/.test(word));
-  // `uniq in out` writes `out`.
-  if (program === "uniq") return args.filter((word) => !word.startsWith("-")).length <= 1;
-  if (program === "sort") return !args.some((word) => SORT_WRITING_OPTIONS.test(word));
+  if (program === "date") return dateCommandIsReadOnly(args);
+  if (program === "tree") return operandsWithReadingOptions("tree", args) !== null;
+  if (program === "uniq") return uniqCommandIsReadOnly(args);
+  // Windows' own `sort.exe in /O out` writes `out`.
+  if (program === "sort") return operandsWithReadingOptions("sort", args)?.every((word) => dialect === "bash" || !/^\/o/i.test(word)) ?? false;
   if (program === "sed") return sedCommandIsReadOnly(args);
   if (program === "strings") return stringsCommandIsReadOnly(args);
   if (READ_ONLY_PROGRAMS.has(program)) return true;
