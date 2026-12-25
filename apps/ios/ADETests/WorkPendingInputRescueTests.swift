@@ -330,3 +330,185 @@ final class WorkQuestionAnswerBuilderTests: XCTestCase {
     XCTAssertEqual(payload.sharedFreeform, "after CI")
   }
 }
+
+final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
+  func testEmptyThreadBackfillKeyFiresOnlyWhenIdleEmptyAndPageable() {
+    XCTAssertEqual(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      ),
+      "sess-1"
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 1,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .loading,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .failed("timeout"),
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: false,
+        hasOlderHistoryError: false
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: true
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false,
+        emptyPageChainLimitReached: true
+      )
+    )
+    XCTAssertNil(
+      workChatEmptyThreadBackfillKey(
+        sessionId: "sess-1",
+        timelineCount: 0,
+        transcriptLoadState: .idle,
+        canRequestOlderHistory: true,
+        hasOlderHistoryError: false,
+        awaitingHostSnapshot: true
+      )
+    )
+  }
+
+  func testModelPickerCatalogProjectResolvesFocusedForeignAndAccountScopeProjects() {
+    let context = WorkChatCrossProjectContext(
+      projectId: "proj-a",
+      projectRootPath: "/work/a",
+      displayName: "Repo A",
+      machineKey: "mac-1"
+    )
+    // Active open project on focused machine uses nil (open-project cache).
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: (nil, nil),
+        isAccountProjectScope: false,
+        isActiveProject: { id, root in id == "proj-a" && root == "/work/a" }
+      )
+    )
+    // Account-project tab focused: still passes the chat's explicit computer project.
+    XCTAssertEqual(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: (nil, nil),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in true }
+      ),
+      SyncCatalogProject(id: "proj-a", rootPath: "/work/a")
+    )
+    // Foreign project / marked focused-machine commandScope unwraps to plain project id.
+    let markedFocused = syncFleetMarkedProjectId(machineKey: "mac-1", projectId: "proj-b")
+    XCTAssertEqual(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: nil,
+        commandScope: (markedFocused, "/work/b"),
+        isAccountProjectScope: false,
+        isActiveProject: { _, _ in false }
+      ),
+      SyncCatalogProject(id: "proj-b", rootPath: "/work/b")
+    )
+    // Marker for a different machine is never sent to the focused computer.
+    let markedOther = syncFleetMarkedProjectId(machineKey: "mac-2", projectId: "proj-b")
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: nil,
+        commandScope: (markedOther, "/work/b"),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in false }
+      )
+    )
+    // Personal chats and remote-machine chats keep nil (handled by commandScope / catalogMachine).
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: true,
+        isFocusedHost: true,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: ("proj-a", "/work/a"),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in false }
+      )
+    )
+    XCTAssertNil(
+      workModelPickerCatalogProject(
+        isPersonalChat: false,
+        isFocusedHost: false,
+        focusedMachineKey: "mac-1",
+        chatContext: context,
+        commandScope: ("proj-a", "/work/a"),
+        isAccountProjectScope: true,
+        isActiveProject: { _, _ in false }
+      )
+    )
+  }
+
+  func testModelPickerShouldStopRefreshMatchesScopeLinkAndCancellationErrorsOnly() {
+    for code in [14, 15, 26] {
+      XCTAssertTrue(
+        workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: code, userInfo: nil)),
+        "ADE code \(code)"
+      )
+    }
+    XCTAssertTrue(workModelPickerShouldStopRefresh(CancellationError()))
+    XCTAssertTrue(
+      workModelPickerShouldStopRefresh(
+        NSError(domain: "ProviderProbe", code: 500, userInfo: nil),
+        taskCancelled: true
+      )
+    )
+    XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: 500, userInfo: nil)))
+    XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "OtherDomain", code: 26, userInfo: nil)))
+  }
+}

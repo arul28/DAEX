@@ -253,18 +253,22 @@ struct WorkLocalHandoffSheet: View {
         }
       }
       .sheet(isPresented: $modelPickerPresented) {
+        let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
         WorkModelPickerSheet(
           currentModelId: modelId,
           currentProvider: provider,
           currentReasoningEffort: reasoningEffort,
           currentCodexFastMode: fastMode,
           fastModeAllowed: subject.fastModeAllowed,
+          catalogProject: pickerTarget.project,
           isBusy: false,
           modelFilter: mode == "fork"
             ? { [sourceProvider = subject.provider] option in
                 workNormalizedChatProvider(option.provider) == workNormalizedChatProvider(sourceProvider)
               }
             : nil,
+          freeModelsMachine: pickerTarget.machine,
+          catalogMachine: pickerTarget.machine,
           onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
             modelId = option.id
             provider = workNormalizedChatProvider(runtimeProvider)
@@ -563,11 +567,15 @@ struct WorkAutoHandoffSheet: View {
       }
       .task { await load() }
       .sheet(isPresented: $modelPickerPresented) {
+        let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
         WorkModelPickerSheet(
           currentModelId: form.targetModelId,
           currentProvider: form.targetProvider.isEmpty ? subject.provider : form.targetProvider,
           currentReasoningEffort: form.reasoningEffort,
+          catalogProject: pickerTarget.project,
           isBusy: false,
+          freeModelsMachine: pickerTarget.machine,
+          catalogMachine: pickerTarget.machine,
           onSelect: { option, pickedReasoning, runtimeProvider, _ in
             form.targetModelId = option.id
             form.targetProvider = workNormalizedChatProvider(runtimeProvider)
