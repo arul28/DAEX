@@ -158,11 +158,10 @@ describe("ADE Cloud iPhone: an app registered in parts", () => {
     }) as unknown as typeof fetch;
     const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null, fetch: s3 });
 
-    try {
-      await service.installApp({ appPath: app }).catch(() => null);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    // The person refuses the phone that was to start while the app was registered: the install never asks again.
+    const gate = vi.fn(async () => { throw new CloudPhoneError("No.", "declined"); });
+    await expect(service.withStartApproval(gate, () => service.installApp({ appPath: app })).finally(() => fs.rmSync(dir, { recursive: true, force: true }))).rejects.toMatchObject({ code: "declined" });
+    expect(gate).toHaveBeenCalledTimes(1);
 
     const size = Number(actions.find(({ action }) => action === "build.app_upload")?.body.file_size);
     const parts = Math.ceil(size / PART);
@@ -404,23 +403,17 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
         return { status: 409, type: "application/json", body: Buffer.from(JSON.stringify({ code: "phone_not_running" })) };
       },
     } as unknown as CloudProvider;
-    const service = createCloudPhoneService({
-      provider: async () => client,
-      whyNoProvider: async () => null,
-      fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
-    });
+    const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null, fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch });
     // First start succeeds without gate (e.g. person started it).
     await service.start({});
     expect(starts).toBe(1);
 
     // Agent runs a command that may start a phone: held phone dies (410), retry MUST consult gate and stop when declined.
-    const gate = vi.fn(async () => {
-      throw new Error("Start declined on retry");
-    });
+    const gate = vi.fn(async ({ attach }: { attach?: boolean }) => attach ? null : Promise.reject(new Error("Start declined on retry")));
     await expect(service.withStartApproval(gate, () => service.control({ action: "appearance", value: "dark" }))).rejects.toThrow(/Start declined on retry/);
     expect(gate).toHaveBeenCalledTimes(1);
-    // A command that only reads the phone never replaces the one that ended, whatever the state read still says.
-    await expect(service.look({})).rejects.toMatchObject({ code: "phone_not_running", message: expect.stringContaining("No phone was started") });
+    // A command that only reads the phone never replaces the one that ended, whatever the state read still says, and asks nobody.
+    await expect(service.withStartApproval(gate, () => service.look({}))).rejects.toMatchObject({ code: "phone_not_running", message: expect.stringContaining("No phone was started") });
     expect(starts).toBe(1);
   });
 
@@ -912,11 +905,12 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
   });
 
   it("holds concurrent multi-slot phones independently and stops only the requested slot", async () => {
+    let account = "account-1";
     const startedSlots: string[] = [];
     const stoppedSlots: string[] = [];
     const liveBySlot = new Map<string, string>();
     const client = {
-      account: "account-1",
+      get account() { return account; },
       async phoneState(input?: { slot?: string }): Promise<CloudPhoneState> {
         const slot = input?.slot ?? "default";
         const id = liveBySlot.get(slot);
@@ -960,7 +954,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
 
     // Off: a command that only reads or drives a phone is refused, and never starts a paid one.
     await expect(service.look({ slot: "b" })).rejects.toMatchObject({ code: "phone_not_running" });
-    for (const control of [{ action: "launch", app: "dev.example.App" }, { action: "list_states" }]) await expect(service.control(control)).rejects.toMatchObject({ code: "phone_not_running" });
+    for (const control of [{ action: "launch", app: "dev.example.App" }, { action: "list_states" }, { action: "storekit", value: "status" }]) await expect(service.control(control)).rejects.toMatchObject({ code: "phone_not_running" });
     expect(startedSlots).toEqual([]);
     await service.start({});
     await service.start({ slot: "b" });
@@ -977,6 +971,11 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     expect(aAgain.text).toContain("screen:phone-default");
     expect(startedSlots).toEqual(["default", "b"]);
     expect(lookedPhones).toEqual(["phone-default", "phone-b", "phone-default"]);
+
+    // The account changes at the gate, and the new one starts a phone: the old account's command never gets that phone.
+    const gate = async () => { if (account === "account-1") { account = "account-2"; await service.start({ slot: "c" }); } return null; };
+    await expect(service.withStartApproval(gate, () => service.control({ action: "appearance", value: "dark", slot: "c" }))).rejects.toMatchObject({ code: "no_account" });
+    expect(startedSlots).toEqual(["default", "b", "c"]);
   });
 
   it("never replays a NoMac command on job_status 404 and marks failed terminal jobs as failed", async () => {

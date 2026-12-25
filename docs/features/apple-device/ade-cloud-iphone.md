@@ -37,9 +37,11 @@ access, credits and limits; clients only show the answer.
   phone. A command that brings something (`start`, `launch`, `install`, `test`,
   Expo, a tunnel, `open-url`, a restored state, a setting, `record start`) starts one. A command
   that only reads or drives one (`snapshot`, `act`, `screenshot`, `logs`, `perf`, `network`,
-  `relaunch`, `state list`, …; `onlyRunning` in `ensure`) answers `phone_not_running` with none up, and
-  starts nothing: a new phone has no app of the person's. It asks the server with `attach`,
-  which never starts a phone, so one that ends at that moment is not replaced either.
+  `relaunch`, `state list`, `control storekit status`, …; `onlyRunning` in `ensure`) answers `phone_not_running`
+  with none up, and starts nothing: a new phone has no app of the person's. It asks the server with `attach`,
+  which never starts a phone, so one that ends at that moment is not replaced either, and it shows no
+  approval card. A phone that the server can't read just now (`unreadable`) is told as not answering, never as off,
+  and its tunnels stay open. An agent whose person moved iPhone work off the cloud can't use a running phone either.
   Idle minutes count, and a phone stops after 2 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`; Revyl's minimum is 5) or 2 hours
   (`CLOUD_PHONE_MAX_MINUTES`). Batch work.
 - **Not on a DAEX Cloud Mac.** That Mac runs its own simulator, so on it

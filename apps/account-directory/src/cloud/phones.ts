@@ -1360,6 +1360,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
       access,
       minutes: minutesOf(context.usage),
       phone: context.live ? summaryOfSession(context.live.session, context.live.stopNotice, context.live.personAt, slot) : null,
+      ...(context.liveRowId ? { unreadable: true } : {}),
       recent: recentPhonesOf(context.rows, now, choice !== null),
       abilities: context.live ? [...CLOUD_PHONE_PROVIDER_ABILITIES[context.live.where.provider]] : nextAbilities(env, picked),
       ...(context.live ? {} : abilitiesByRequest(env, picked, routesAsFree(context.account))),
@@ -1979,6 +1980,8 @@ async function startPhone(
   let provider: CloudPhoneProvider = context.live?.where.provider ?? "nomac";
   // `attach`: a token for the live phone only (a brain keeping it on); never a start. A client that can't
   // drive the live phone's provider (an old brain, a Revyl phone) is told it isn't running.
+  // A live phone whose provider can't answer just now may still run: never told as off.
+  if (body.attach === true && !session && context.liveRowId) return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 503);
   if (body.attach === true && (!session || !drives(provider))) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running.", 409);
   // A plain start from that client, with such a phone live: it can't drive what it would get (an empty token).
   if (session && !drives(provider)) {

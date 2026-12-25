@@ -5948,6 +5948,12 @@ export type CloudPhoneState = {
   /** The account's live phone, or null. */
   phone: CloudPhoneSummary | null;
   /**
+   * With `phone` null: a phone is on record as live, but its provider couldn't
+   * answer just now, so it may still run. Absent when that is not so, and from
+   * an older server.
+   */
+  unreadable?: boolean;
+  /**
    * This period's phones, newest first (at most `CLOUD_PHONE_RECENT_SHOWN`),
    * so a person can see where the credits went. Absent from an older server.
    */
