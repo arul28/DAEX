@@ -187,7 +187,7 @@ async function serveClones({ unplugged = false } = {}) {
   const list = async (...project: string[]) => {
     const answer = await runCli(["--socket", socketPath, "chat", "list", "--all-machines", "--json", ...project]);
     const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
-    return rows.map((row) => [row.machine, row.machineProject, row.sessionId]);
+    return rows.map((row) => [row.machine, row.machineProject, row.sessionId ?? row.unavailable]);
   };
   return { main, second, registered, list };
 }
@@ -231,7 +231,7 @@ it("reads the named project with --all-machines, not the current folder", async 
   // The folder of that id was deleted: its record still says which repository, so its clones are read.
   expect(await list("--project-root", goneId)).toEqual(mainFirst);
   // No machine has a folder of it: the id means nothing on Box, and Box is not asked for the current folder's repository.
-  expect(await list("--project-root", goneElsewhereId)).toEqual([["Box", undefined, undefined]]);
+  expect(await list("--project-root", goneElsewhereId)).toEqual([["Box", undefined, `no folder of ${goneElsewhereId} there`]]);
   // No folder of it here: nothing here is read, and the other machine is asked by name.
   expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
   expect(registered).toEqual([]);

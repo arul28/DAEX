@@ -639,7 +639,7 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import { readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -41534,7 +41534,7 @@ async function runServe(
             return accountProjectGithubRequest;
           },
         }),
-        readFolderStates: readProjectFolderStates,
+        readFolderMarks: readProjectFolderMarks,
         isDevTestMachine: () => isDevTestMachineProcess() || isDevTestMachineHome(layout.adeDir),
         logger: headlessProjectLogger,
         onListChanged: () => noteAccountProjectListChanged(),

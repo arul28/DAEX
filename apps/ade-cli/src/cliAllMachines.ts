@@ -123,9 +123,9 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
     const origin = getGitRemote(rootPath) ?? asString(registered?.gitOriginUrl);
     return { folder: { rootPath, projectId }, repository: repositoryOf(origin, registered), oneFolder: false };
   };
-  /** The repository through the clone a call here is routed to, when this machine has one. */
-  const ofRepository = (repository: ListedRepository): LocalSide => {
-    const [routed] = repositoryCheckouts(registeredHere, repository);
+  /** The repository through the clone a call here is routed to, when `folders` has one. */
+  const ofRepository = (repository: ListedRepository, folders = registeredHere): LocalSide => {
+    const [routed] = repositoryCheckouts(folders, repository);
     if (!routed) return { folder: null, repository, oneFolder: false };
     const side = ofFolder(routed.rootPath, routed.projectId);
     return {
@@ -145,9 +145,10 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
   const registered = registeredHere.filter((project) => project.exists !== false && asString(project.rootPath) && asString(project.projectId));
   const byId = registered.find((project) => project.projectId === named);
   if (byId) return ofFolder(byId.rootPath as string, byId.projectId as string);
-  // Its folder was deleted, or is on a drive that is not here: the record still says which repository.
+  // Its folder was deleted, or is on a drive that is not here: the record still
+  // says which repository. Only a folder that is there can stand for it.
   const gone = registeredHere.find((project) => project.projectId === named);
-  if (gone) return { ...ofRepository(repositoryOf(asString(gone.gitOriginUrl), gone)), goneId: true };
+  if (gone) return { ...ofRepository(repositoryOf(asString(gone.gitOriginUrl), gone), registered), goneId: true };
   // A bare name is a name: it never means the folder of that name in the current one.
   const isPath = path.isAbsolute(named) || /[\\/]/.test(named) || named === "." || named === "..";
   const byPath = isPath ? findSameFolder(registered, (project) => asString(project.rootPath), named) : null;

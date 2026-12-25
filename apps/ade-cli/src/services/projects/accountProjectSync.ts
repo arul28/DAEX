@@ -20,7 +20,7 @@ import { ACCOUNT_PROJECT_MAX_COPIES_PER_MACHINE } from "../../../../account-dire
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isInsideTempFolder } from "../../../../desktop/src/main/services/shared/pathCompare";
 import type { ProjectAccountLink, ProjectRecord, ProjectRegistry } from "./projectRegistry";
-import { readProjectFolderMarks, type ProjectFolderState } from "./projectFolderPresence";
+import type { readProjectFolderMarks } from "./projectFolderPresence";
 import type { GithubRepoLookup, GithubRepoLookupResult } from "./githubRepoLookup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree";
@@ -158,7 +158,7 @@ export type AccountProjectSyncOptions = {
   /** The account signed in on this machine now, or null. */
   getAccountUserId: () => string | null;
   lookupRepo: GithubRepoLookup;
-  readFolderStates: (records: readonly { rootPath: string }[], options: { budgetMs: number }) => Promise<ProjectFolderState[]>;
+  readFolderMarks: typeof readProjectFolderMarks;
   isDevTestMachine: () => boolean;
   fetchImpl?: typeof fetch;
   watchChanges?: boolean;
@@ -653,7 +653,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     return true;
   };
 
-  const eligibleCandidates = async (machineKey: string): Promise<Candidate[]> => {
+  const eligibleCandidates = async (machineKey: string, userId: string): Promise<Candidate[]> => {
     const withIdentity: Candidate[] = [];
     for (const record of options.registry.list()) {
       if (record.catalogVisibility !== "recent" || record.registrationSource === "test") continue;
@@ -698,16 +698,15 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     // A folder that is gone is not a copy. A drive that is not plugged in, or
     // a check that ran out of time, keeps the copy: it is still the person's.
     // Nor is a Git worktree: its repository's copy is its main checkout. A
-    // folder that can't be read may be one, so only a copy the account already
-    // has stays; any other is published once it is read.
-    const folders = withIdentity.map((candidate) => candidate.record);
-    const budget = { budgetMs: FOLDER_READ_BUDGET_MS };
-    const [states, marks] = await Promise.all([options.readFolderStates(folders, budget), readProjectFolderMarks(folders, budget)]);
+    // folder whose Git files gave no answer may be one, also when the folder
+    // itself is there. So only a copy this account already has stays; any
+    // other is published once it is read.
+    const marks = await options.readFolderMarks(withIdentity.map((candidate) => candidate.record), { budgetMs: FOLDER_READ_BUDGET_MS });
     let unread = 0;
     const eligible = withIdentity.filter(({ record }, index) => {
       const mark = marks[index]!;
-      if (states[index] === "gone" || isLinkedWorktree(mark)) return false;
-      if (states[index] === "present" || mark.worktreeOf === null || record.accountProjectId) return true;
+      if (mark.exists === false || isLinkedWorktree(mark)) return false;
+      if (mark.worktreeOf === null || (record.accountProjectId && record.accountProjectUserId === userId)) return true;
       unread += 1;
       return false;
     });
@@ -874,7 +873,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
         if (!await pull(latest, state)) throw new Error("Project refresh failed");
         if (stopped || options.getAccountUserId() !== userId) return;
         // Now, not at the next heartbeat: until then a push here goes to the frozen DAEX copy.
-        await migrateOrigins(await eligibleCandidates(latest.machineKey), state, userId);
+        await migrateOrigins(await eligibleCandidates(latest.machineKey, userId), state, userId);
         if (gen !== purgeGeneration || stopped || options.getAccountUserId() !== userId) return;
         writeState(options.adeDir, state);
         lastGate = null;
@@ -924,7 +923,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     // Signed out or switched while the read ran: drop what was read.
     if (options.getAccountUserId() !== userId) return;
 
-    const candidates = await eligibleCandidates(event.machineKey);
+    const candidates = await eligibleCandidates(event.machineKey, userId);
     if (await migrateOrigins(candidates, state, userId)) dirty = true;
     if (stopped || options.getAccountUserId() !== userId) return;
     const lookupsBefore = JSON.stringify(state.repoLookups);
@@ -1097,7 +1096,7 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     if (!userId) return { ok: false, code: "signed_out", message: `Sign in to ${BRAND.NAME} on this computer first.` };
     const loadedBefore = readAccountProjectState(options.adeDir, logger);
     const machineKeyHint = stateForAccount(loadedBefore, userId).published?.machineKey ?? "";
-    const candidates = await eligibleCandidates(machineKeyHint);
+    const candidates = await eligibleCandidates(machineKeyHint, userId);
     const target = candidates.find((candidate) => candidate.record.projectId === checkoutId);
     if (!target) {
       return { ok: false, code: "not_a_copy", message: `That folder is not a GitHub project ${BRAND.NAME} lists on this computer.` };

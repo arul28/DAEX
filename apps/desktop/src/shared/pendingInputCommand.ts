@@ -191,7 +191,7 @@ export function resolvePendingInputResponse(
   } else if (requests.length > 1) {
     throw new Error(
       `Chat ${sessionId} has ${requests.length} pending inputs; pick one with --item <id>:\n`
-      + requests.map((entry) => `  ${oneLine(`${pendingInputItemId(entry)}  ${entry.kind}  ${entry.title ?? entry.description ?? ""}`)}`).join("\n"),
+      + requests.map((entry) => `  ${[pendingInputItemId(entry), entry.kind, entry.title ?? entry.description ?? ""].map(oneLine).join("  ")}`.trimEnd()).join("\n"),
     );
   } else {
     request = requests[0] ?? null;

@@ -340,9 +340,10 @@ export function linkedWorktreeParentRoot(worktreeRoot: string): string | null {
  * `linkedWorktreeParentRoot` without a synchronous read, for a caller on an
  * event loop that must not wait on a slow disk. Null when the folder is a
  * checkout of its own, or is there and holds no `.git` (a lane's folder still
- * names its project by its path); undefined when its files don't say: they
- * can't be read, or it is a bare repository's worktree. A main checkout that
- * can't be read is still named, by the pointer: it may not be there.
+ * names its project by its path). A bare repository's worktree is one of its
+ * own too: there is no main checkout. Undefined when its files don't say. A
+ * main checkout that can't be read is still named, by the pointer: it may not
+ * be there.
  */
 export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promise<string | null | undefined> {
   let named: string | null = null;
@@ -375,7 +376,7 @@ export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promis
     // Older Git wrote no `commondir`: the admin directory sits in `<common>/worktrees/`.
     const common = (await fs.promises.readFile(path.join(adminDir, "commondir"), "utf8").catch(() => "")).trim();
     const commonGitDir = common ? path.resolve(adminDir, common) : path.dirname(path.dirname(adminDir));
-    if (!nameEquals(path.basename(commonGitDir), ".git")) return undefined;
+    if (!nameEquals(path.basename(commonGitDir), ".git")) return null;
     const parent = await fs.promises.realpath(path.dirname(commonGitDir));
     return (await fs.promises.stat(parent)).isDirectory() ? parent : undefined;
   } catch {
