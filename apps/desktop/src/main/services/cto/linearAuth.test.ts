@@ -1149,8 +1149,8 @@ describe("linearCredentialService OAuth token refresh", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("a moment without an account ends no removal and spends no shared grant", async () => {
-    const { root, vault, account, linear, connection, service } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 }));
+  it("a moment without an account or a drive loses no removal, no shared grant and no connection", async () => {
+    const { root, vault, account, linear, connection, start, service } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 }));
     vault.get.mockImplementationOnce(async () => {
       account.userId = null;
       return connection as never;
@@ -1160,6 +1160,13 @@ describe("linearCredentialService OAuth token refresh", () => {
     account.userId = "account-a";
     await service.ensureFreshToken();
     expect([service.getToken(), linear.mock.calls.length, vault.set.mock.calls.length]).toEqual(["at_2", 1, 1]);
+
+    // An empty answer while the drive is away does not stay after it is back.
+    const opened = start();
+    fs.renameSync(root, `${root}-away`);
+    expect(opened.getToken()).toBeNull();
+    fs.renameSync(`${root}-away`, root);
+    expect(opened.getToken()).toBe("at_2");
 
     vi.useFakeTimers();
     vault.remove.mockResolvedValueOnce({ ok: false, message: "offline" } as never);

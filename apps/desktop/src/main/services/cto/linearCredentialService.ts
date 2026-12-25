@@ -627,14 +627,15 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
    * A read while the OS credential store has not answered cannot open an
    * encrypted token file, so "nothing" then is "not readable yet". The answer
    * is not cached in that state: the next read after the keychain answers
-   * finds the saved token without a restart or a reconnect. A change that the
-   * store has not taken is not cached either, so each read tries it again.
+   * finds the saved token without a restart or a reconnect. The same is true
+   * while the project folder is away. A change that the store has not taken is
+   * not cached either, so each read tries it again.
    */
   const getStoredToken = (): StoredLinearToken | null => {
     if (cachedToken !== undefined) return cachedToken;
     const envToken = readEnvToken();
     const token = readConnection() ?? (envToken ? { token: envToken, authMode: "manual" as const } : null);
-    if (!isSecureStorageCheckPending() && !purgeOwed && !unsavedChange.current()) cachedToken = token;
+    if (!isSecureStorageCheckPending() && projectIsThere() && !purgeOwed && !unsavedChange.current()) cachedToken = token;
     return token;
   };
 
@@ -747,7 +748,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     if (cachedOAuthCreds !== undefined) return cachedOAuthCreds;
     // Same rule as `getStoredToken`: an unreadable-yet answer is not kept.
     const credentials = readOAuthClientCredentialsUncached();
-    if (!isSecureStorageCheckPending()) cachedOAuthCreds = credentials;
+    if (!isSecureStorageCheckPending() && projectIsThere()) cachedOAuthCreds = credentials;
     return credentials;
   };
 
