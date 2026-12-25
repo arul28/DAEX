@@ -344,7 +344,7 @@ import { hasBrowserTabMention, parseBrowserTabMentions } from "../../../shared/b
 import { hydrateBrowserTabChipsInEditor, insertBrowserTabChip } from "./composerBrowserTabChip";
 import type { ChatThreadComment } from "../../../shared/threadComments";
 import { ComposerThreadCommentsButton } from "./ThreadCommentControls";
-import { countCommentsForNextSend } from "./threadCommentsStore";
+import { countCommentsForNextSend } from "./threadCommentsSend";
 import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";

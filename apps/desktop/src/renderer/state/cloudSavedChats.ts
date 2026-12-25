@@ -1032,7 +1032,7 @@ export function withSavedChatReads(
   const refreshChangedComments = (sessionId: string, pin: OpenProjectBinding): void => {
     // A concurrent sidebar refresh can already have replaced the cloud target list.
     if (pin?.kind !== "remote" || isAccountAnsweredPin(pin) || !api.threadComments) return;
-    void import("../components/chat/threadCommentsStore")
+    void import("../components/chat/threadCommentsSync")
       .then(({ reconcileThreadComments }) => reconcileThreadComments(sessionId, pin, api.threadComments))
       .catch((error: unknown) => {
         if (!isRemoteMachineAwayError(error)) {

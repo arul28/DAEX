@@ -91,7 +91,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/devServers/*`, `renderer/lib/laneDevServers.ts` | Dev-server discovery and stop. |
 | `renderer/components/work/WorkLiveCornerCard.tsx`, `renderer/components/terminals/useNativeToolSessions.ts` | Corner card and native tool feeds. |
 | `renderer/components/chat/ChatFindLayer.tsx`, `renderer/lib/findScope.ts` | Find in a chat (⌘F). |
-| `shared/threadComments.ts`, `main/services/chat/threadCommentService.ts` | Thread comments and Add-to-chat quotes. |
+| `shared/threadComments.ts`, `main/services/chat/threadCommentService.ts`, `renderer/components/chat/threadComments*.ts` | Thread comments and Add-to-chat quotes (see [Thread comments](#thread-comments)). |
 | `shared/messageAuthor.ts`, `main/services/chat/laneShareMoveChat.ts` | Lane sharing message authors and moves. |
 | `shared/types/personalChats.ts`, `packages/sdk/` | Personal chats contract; the embeddable SDK. |
 | `main/services/ai/tools/` | DAEX tools ([tool system](tool-system.md)). |
@@ -1465,6 +1465,36 @@ the matching thread, turn and item, both ends of a move included. A grant root
 is binding, and a list this build cannot read whole still needs approval and is
 never remembered as a chat-wide grant. In modes that ask, “Allow for this
 chat” covers the requested root or the same set of files.
+
+### Thread comments
+
+The chat's host owns the comment list (`threadCommentService.ts`). Clients get it
+with `chat.openBundle` (`includeThreadComments`), in each `chat_subscribe` answer
+(snapshot and resume), and in `session_meta_updated`. An older host omits the
+field; the client then reads `chat.listThreadComments`.
+
+A comment, edit, tick or delete shows at once and waits in an outbox on the
+device until the host answers:
+
+| Part | Desktop and web (`renderer/components/chat/`) | iPhone |
+| --- | --- | --- |
+| What shows: host list plus unconfirmed work | `threadCommentsState.ts` | `SyncService+ThreadComments.swift` |
+| Outbox, kept over a restart | `threadCommentsOutbox.ts` (`localStorage`, shared by all windows) | the same file (`UserDefaults`) |
+| Sending and retries | `threadCommentsSync.ts` | the same file |
+| What a send takes | `threadCommentsSend.ts` | the same file |
+| Kept while a DAEX Cloud computer rests | `threadCommentsHeldOnDevice.ts` | the outbox |
+
+- **`clientId` is the comment's identity.** It stays the same before and after the
+  host saves the comment, and a repeated create returns the first copy.
+  `session_meta_updated` can arrive before the create's own answer.
+- **A retry never wakes a computer.** Only a send does.
+- **A send waits for its own comments only.** When one cannot reach the host,
+  nothing is sent. The send names every host copy the person does not see as
+  going with it in `excludeThreadCommentClientIds`.
+- **A refusal stays on the comment** (Retry and Discard for a new one). It never
+  holds back a later send.
+- A lane-sharing guest has no outbox: a change shows at once, and a failed one
+  goes back.
 
 ### Steer queue
 

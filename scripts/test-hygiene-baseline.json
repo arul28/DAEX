@@ -11,7 +11,7 @@
       "no-kitchen-sink-test": 17319
     },
     "apps/account-directory/test/directory.test.ts": {
-      "no-kitchen-sink-test": 1938
+      "no-kitchen-sink-test": 1937
     },
     "apps/account-directory/test/welcomeEmail.test.ts": {
       "no-splinter-test-file": 1
@@ -27,7 +27,7 @@
     },
     "apps/ade-cli/src/cli.test.ts": {
       "no-wall-clock-sleep": 3,
-      "no-kitchen-sink-test": 3018
+      "no-kitchen-sink-test": 3010
     },
     "apps/ade-cli/src/cliLedger.test.ts": {
       "no-splinter-test-file": 1
@@ -239,7 +239,7 @@
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCompaction.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 4152
+      "no-kitchen-sink-test": 4150
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCreate.test.ts": {
       "no-kitchen-sink-test": 2341
@@ -423,7 +423,7 @@
     },
     "apps/desktop/src/main/services/pty/ptyService.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 10913
+      "no-kitchen-sink-test": 10894
     },
     "apps/desktop/src/main/services/remoteRuntime/remoteConnectionPool.test.ts": {
       "no-kitchen-sink-test": 1762
@@ -495,7 +495,7 @@
       "no-kitchen-sink-test": 4814
     },
     "apps/desktop/src/preload/preload.test.ts": {
-      "no-kitchen-sink-test": 4404
+      "no-kitchen-sink-test": 3363
     },
     "apps/desktop/src/renderer/components/chat/SceneFrame.test.tsx": {
       "no-dom-render-test": 1,
@@ -602,10 +602,7 @@
       "no-kitchen-sink-test": 3000
     },
     "apps/push-relay/test/attention.test.ts": {
-      "no-kitchen-sink-test": 8308
-    },
-    "apps/push-relay/test/relay.test.ts": {
-      "no-kitchen-sink-test": 1592
+      "no-kitchen-sink-test": 8176
     },
     "apps/tunnel-relay/test/relay.test.ts": {
       "no-kitchen-sink-test": 1737
@@ -614,7 +611,7 @@
       "no-splinter-test-file": 1
     },
     "apps/webhook-relay/test/relay.test.ts": {
-      "no-kitchen-sink-test": 2571
+      "no-kitchen-sink-test": 2235
     },
     "packages/chat-ui/test/markdown.test.tsx": {
       "no-dom-render-test": 1,
