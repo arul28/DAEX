@@ -145,6 +145,13 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   catalog, and a spacious custom prompt / "Match from chat" generator; **Delete Lead**
   presents local/remote lane and DAEX Cloud computer cleanup controls; **Save as Scout**
   graduates a Lead via `adoptChatAsBot` while re-parenting live children.
+- **At rest on DAEX Cloud:** The saved row of a cloud chat carries the role
+  (`CloudChatRowInput.lead`, sealed; `redactedSessionLead` takes secrets out and leaves out
+  "drawing"). So a Lead keeps its place, its avatar and its threads while its computer sleeps
+  (`savedChatSession`), and stays a Lead when its chat is restored on a new computer. The
+  computer saves a promotion, a new look or a demotion at once (`noteFiling`) and checks again
+  before it rests. A row from an older computer names no role, and the server then keeps the
+  one it has. The menu entries that change a Lead wait for a wake.
 - **Person-only creation:** Only person-initiated starts may create a Lead; local paths
   reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
   in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,

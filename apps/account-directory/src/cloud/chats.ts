@@ -22,6 +22,7 @@ import {
   CLOUD_INSTANCE_ID,
   cloudChatRowSettingsOf,
   cloudLaneColorOf,
+  cloudSessionLeadOf,
   cloudWorkGroupOf,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
@@ -156,7 +157,7 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
 }
 
 /** The row's text fields and their lengths; the others are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup">;
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -223,6 +224,7 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
         }
       : {}),
     workGroup: cloudWorkGroupOf(record.workGroup),
+    lead: cloudSessionLeadOf(record.lead),
   };
 }
 
@@ -335,8 +337,11 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs, saysGroup: rowInput.workGroup !== undefined }, now);
   const { settledAt: editedSettle, ...edited } = pending.values;
-  // An older computer says nothing about the group: the copy keeps the one it has.
-  const workGroup = rowInput.workGroup !== undefined || !existing || pending.groupEnded ? rowInput.workGroup : cloudWorkGroupOf((await openSummary(keys, existing))?.workGroup);
+  // An older computer says nothing about the group or the Lead role: the copy keeps what it has.
+  const keepsGroup = rowInput.workGroup === undefined && !pending.groupEnded;
+  const held = existing && (keepsGroup || rowInput.lead === undefined) ? await openSummary(keys, existing) : null;
+  const workGroup = keepsGroup ? cloudWorkGroupOf(held?.workGroup) : rowInput.workGroup;
+  const lead = rowInput.lead === undefined ? cloudSessionLeadOf(held?.lead) : rowInput.lead;
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,
@@ -352,6 +357,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(rowInput.pinned ? { pinned: true } : {}),
     ...(rowInput.snoozedUntil ? { snoozedUntil: rowInput.snoozedUntil } : {}),
     ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(lead !== undefined ? { lead } : {}),
     ...edited,
   })));
   const settledAt = editedSettle !== undefined ? editedSettle : rowInput.settledAt;
@@ -602,6 +608,7 @@ async function noteFirstCloudChat(env: CloudEnv, userId: string, now: number, wa
 
 export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null): CloudChatRow {
   const workGroup = cloudWorkGroupOf(summary?.workGroup);
+  const lead = cloudSessionLeadOf(summary?.lead);
   const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
   return {
     machineKey: row.machine_key,
@@ -624,6 +631,7 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     pinned: summary?.pinned === true,
     snoozedUntil: isoTimeOf(summary?.snoozedUntil),
     ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(lead !== undefined ? { lead } : {}),
     lastSeq: row.last_seq,
     updatedAt: row.updated_at,
     parentChatId: row.parent_chat_id ?? null,
