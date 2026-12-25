@@ -705,11 +705,12 @@ once those are taken.
   count); then the person hears it. A text belongs to the scout it was sent to: when
   texting moves to another scout while one is on its way, no other scout gets it.
   Setting texting up again starts clean too, since it can be another phone: no answer or
-  failure from before goes out, and no text from before goes in. (One already being handed
-  to the scout still gets there, and its answer stays in DAEX.) The scout's computer may
-  hear of the new setup late, so the server names the phone (`CloudScoutTextsConnected.phone`,
-  a tag that says nothing about the number): every send carries it and is refused for any
-  other phone, and every text says which one it came from. A question the scout still
+  failure from before goes out, and no text from before goes in, unless the scout's chat
+  already took it (its answer stays in DAEX). The scout's computer may hear of the new
+  setup late, so the server names each setup by the time it was made (`at`, the same as in
+  the `bots.texting` setting; `scout_texts.set_up_at`): the line's connect tells it, every
+  text says which setup it came in on, and every send carries it and is refused for an
+  older one, with the same phone too. A question the scout still
   waits on is asked again at the first text, which can't reach the scout before it is
   answered. Signed out, an answer waits for the sign-in, up to 6 hours. A computer forgets
   what it kept for a scout a minute after the scout moved to another one (`LEFT_MS`).

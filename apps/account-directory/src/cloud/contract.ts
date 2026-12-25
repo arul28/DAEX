@@ -5274,15 +5274,17 @@ export type CloudScoutTextsSetup = {
 
 /**
  * `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted.
- * `phone` tells one of the person's phones from another, and nothing else about it.
+ * `at` names the setup: when it was made, as in the account's `bots.texting` setting. Missing for one from before the server kept it.
+ * `phone` tells one of the person's phones from another: only DAEX builds from between #3865 and #3877 read it, and need it to connect.
  */
-export type CloudScoutTextsConnected = { hookId: string | null; phone?: string };
+export type CloudScoutTextsConnected = { hookId: string | null; at?: string; phone?: string };
 
 /**
- * `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once per setup. `phone`: the one it is for
- * (`CloudScoutTextsConnected`). It is refused once texting is set up with another.
+ * `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once per setup. `at`: the setup it is for
+ * (`CloudScoutTextsConnected`). It is refused once texting was set up again, which can be with another phone.
+ * `phone`: the same from the builds that know only that.
  */
-export type CloudScoutTextSend = { phone?: string } & (
+export type CloudScoutTextSend = { at?: string; phone?: string } & (
   | { botId: string; kind: "typing" }
   | { botId: string; kind: "text"; text: string; key: string }
   /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
@@ -5293,8 +5295,8 @@ export type CloudScoutTextSend = { phone?: string } & (
 /** `messageId` names the question for `choices`; the tapped choice comes back with it (`CloudScoutTextEvent`). */
 export type CloudScoutTextSent = { ok: true; messageId: string | null };
 
-/** What the relay hook delivers to the scout's home, one JSON body per text or tap. `phone`: the one it came from. */
-export type CloudScoutTextEvent = { phone?: string } & (
+/** What the relay hook delivers to the scout's home, one JSON body per text or tap. `at`: the setup it came in on. */
+export type CloudScoutTextEvent = { at?: string } & (
   | {
     v: 1;
     type: "text";
