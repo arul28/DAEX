@@ -81,8 +81,9 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
-- `cloudAgentActions.ts`, `cloudRunnerActions.ts`, `cloudRunnerRelease.ts`
-  (borrowed computers go with their chat), `cloudDesktopActions.ts`,
+- `cloudAgentActions.ts`, `cloudRunnerActions.ts`, `cloudRunnerCards.ts` (their
+  approval card texts), `cloudRunnerRelease.ts` (borrowed computers go with their
+  chat), `cloudDesktopActions.ts`,
   `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
   `cloudActionArgs.ts` - CLI and agent verbs, approval cards (in-chat cards, plus
   native out-of-chat approval cards via `CloudExternalApprovalHost.tsx` and
@@ -112,7 +113,8 @@ Brain (`apps/ade-cli/src/services/`):
   (details in [remote runtime > On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
 - `account/cloudBootLaunch.ts`, `cloudBootJoin.ts`, `cloudLaunchSignInWait.ts`,
   `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
-  `cloudHeadlessApproval.ts`.
+  `cloudHeadlessApproval.ts`, `brainCloudRunnerRelease.ts` (starts the brain's one
+  `cloudRunnerRelease.ts`).
 - `github/cloudGitIdentity.ts`, `github/cliGitTokenClient.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
   `cliCloudLanes.ts`, `cliCloudHealth.ts` (`cloud health`, `cloud wake
   --wait`, `doctor --machine`).
@@ -136,7 +138,7 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `computerCommands.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
-`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, and the `sponsored*.ts` files.
+`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, `owedDeletes.ts`, and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
 account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
@@ -2419,9 +2421,9 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
 - **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **UI:** The chat header shows the chat's own cloud computer first, then one pill + `CloudMachineCard` per borrowed one ("Mac · borrowed · On"; `CloudLaneHeaderButton`, `useCloudRunnersForChat`), and its tools stream inside the Work tools pane (`workToolCatalog.ts`). The iPhone app shows the same pair (`CloudLaneHeaderStateButton.swift`) and names a borrowed computer on its Cloud page.
 - **Pricing v3 ads: one ad covers one computer.** In a chat on the person's own machine, a message counts for the computer it borrowed (`adProof.ts`, `useActiveCloudRunnerForChat`). In a chat on a DAEX Cloud computer it counts for that computer only, so the borrowed one is full price: the approval card, the header card and `cloudAdPriceWords.ts` (`cloudChatRunner`) say so. The bottom-left sidebar card (`sponsoredCards.ts`) is a separate ad for one other awake computer, a borrowed one included.
-- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; archiving puts it to sleep; reopening a chat cancels a delete that is still waiting. A chat that moved to another machine keeps its computer. The delete questions on desktop, web and iPhone name the borrowed computer first (`cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`).
+- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; archiving puts it to sleep; reopening a chat cancels a delete that is still waiting. A chat that goes on under a new id (moved to another machine, or made into a scout) takes its computer along (`chatMoved`, `POST /cloud/runner-chat`). The delete questions on desktop, web and iPhone name the borrowed computer first (`cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`).
   - The machine the chat lives on does it: `cloudRunnerRelease.ts` (one per brain) writes the delete to `cloud/runner-releases.json` in the brain's home first, so it survives a restart or a lost connection, and keeps watching until a launch still in flight could no longer add one.
-  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) marks the computer owed, which stops its meter, then deletes it; the sweep retries a refusal (`deleteOwedComputers`). It skips a chat that also lives on another computer.
+  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) marks the computer owed, which stops its meter, then deletes it; the sweep retries a refusal (`owedDeletes.ts`, `deleteOwedComputers`). It skips a chat that also lives on another computer. A borrowed computer deleted by itself is marked owed first too, so a refusal never keeps charging.
   - A move, a size change, freeing a lane's computer and the idle cleanup leave the borrowed computer alone.
 
 ### A new lane
