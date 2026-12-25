@@ -142,7 +142,7 @@ export function UsageModelDetailDialog({
       if (!result) setFailed(true);
       else {
         setMapTo(result.mapTo ?? "");
-        setEditing(result.price.unpriced);
+        setEditing(canEditPrices && result.price.unpriced);
         setDraft({
           input: result.price.unpriced ? "" : String(result.price.input),
           output: result.price.unpriced ? "" : String(result.price.output),
@@ -153,7 +153,7 @@ export function UsageModelDetailDialog({
     } catch {
       if (seq === loadSeq.current) setFailed(true);
     }
-  }, [preset, scope]);
+  }, [canEditPrices, preset, scope]);
 
   React.useEffect(() => {
     setDetail(null);
@@ -242,7 +242,7 @@ export function UsageModelDetailDialog({
 
           <div className="flex flex-col gap-2">
             <span className="kit-eyebrow">Price</span>
-            {!editing ? (
+            {!editing || !canEditPrices ? (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className={cn(USAGE_TEXT.detail, USAGE_NUMERIC_CLASS, "text-fg")}>
                   {price && !price.unpriced

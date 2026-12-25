@@ -164,6 +164,7 @@ export function BudgetCapEditor({
 }) {
   const [caps, setCaps] = useState<CapDraft[]>(() => toDrafts(rules));
   const [dirty, setDirty] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
   // The caps whose fields are open, by rule id, so a reload of the same caps keeps them open.
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
   // The draft the last Save sent, while no edit has followed it. The store
@@ -174,12 +175,13 @@ export function BudgetCapEditor({
   // The stored caps changed (a save here, or another computer, the phone or
   // the web): show them, unless this draft has edits the person has not saved.
   useEffect(() => {
-    if (dirty && caps !== submitted.current && !sameCaps(rules, caps)) return;
+    if ((dirty || saveError) && caps !== submitted.current && !sameCaps(rules, caps)) return;
     // This save is stored: its fields close again.
     if (submitted.current) setOpenIds(new Set());
     submitted.current = null;
     setCaps(toDrafts(rules));
     setDirty(false);
+    setValidationError(null);
     // Only a new `rules` resets the draft; an edit must not.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rules]);
@@ -200,6 +202,7 @@ export function BudgetCapEditor({
       if (patch.kind !== undefined && next.provider !== "any" && !canCap(next.kind, next.provider)) next.provider = "any";
       return next;
     }));
+    setValidationError(null);
     setDirty(true);
   };
 
@@ -288,6 +291,7 @@ export function BudgetCapEditor({
                       aria-label={`Remove the cap of ${title}`}
                       onClick={() => {
                         setCaps((current) => current.filter((entry) => entry.rowId !== cap.rowId));
+                        setValidationError(null);
                         setDirty(true);
                       }}
                     >
@@ -332,6 +336,7 @@ export function BudgetCapEditor({
                           min={0}
                           max={percentWindowOf(cap.kind) ? 100 : undefined}
                           step={percentWindowOf(cap.kind) ? 1 : 0.5}
+                          commitOnBlur
                           onChange={(next) => updateCap(cap.rowId, { limit: next })}
                         />
                       </Field>
@@ -366,7 +371,7 @@ export function BudgetCapEditor({
           />
         </ModernRows>
 
-        {saveError ? <InlineErrorNotice id="settings-budget-cap-save" message={saveError} /> : null}
+        {validationError || saveError ? <InlineErrorNotice id="settings-budget-cap-save" message={validationError ?? saveError!} /> : null}
 
         {/* Only while the draft differs: a half-typed cap must not stop agents,
             so it is saved by hand. */}
@@ -378,6 +383,7 @@ export function BudgetCapEditor({
               onClick={() => {
                 setCaps(toDrafts(rules));
                 setOpenIds(new Set());
+                setValidationError(null);
                 setDirty(false);
               }}
               disabled={saving}
@@ -389,6 +395,20 @@ export function BudgetCapEditor({
               className="ade-modern-btn"
               data-tone="primary"
               onClick={() => {
+                const invalid = caps.filter((cap) => {
+                  const limit = Number(cap.limit);
+                  return !Number.isFinite(limit) || limit <= 0 || (percentWindowOf(cap.kind) != null && limit > 100);
+                });
+                if (invalid.length > 0) {
+                  setOpenIds((current) => {
+                    const next = new Set(current);
+                    for (const cap of invalid) next.add(cap.id);
+                    return next;
+                  });
+                  setValidationError("Every spend cap must be greater than 0. Remove a cap if you no longer want it.");
+                  return;
+                }
+                setValidationError(null);
                 submitted.current = caps;
                 void onSave?.(caps.map(({ rowId: _rowId, ...cap }) => ({ ...cap, limit: Number(cap.limit) })));
               }}
@@ -592,6 +612,7 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
     if (!store || status !== "ready") return;
     setSaving(true);
     setError(null);
+    let wroteAny = false;
     try {
       const before = loaded?.rules ?? [];
       const rowsOf = (list: readonly CountedSpendCapRule[], counts: SpendCapCounts) => list.filter((rule) => rule.counts === counts);
@@ -599,15 +620,25 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       // zone and any newer value another computer saved.
       const changed = (counts: SpendCapCounts) => !sameCaps(rowsOf(before, counts), rowsOf(rules, counts));
       const projectChanged = changed("project");
-      for (const [scope, counts, zone] of [[writeKey, "project", loaded?.projectZone], [ACCOUNT_SCOPE_ALL, "all-projects", loaded?.allZone]] as const) {
-        if (!changed(counts)) continue;
-        const value = settingsOf(rules, counts, zone);
+      // Write non-empty scopes before removing empty ones so a partial save
+      // failure never leaves the account uncapped while replacing a scope.
+      const writes = (
+        [
+          { scope: writeKey, counts: "project" as const, zone: loaded?.projectZone },
+          { scope: ACCOUNT_SCOPE_ALL, counts: "all-projects" as const, zone: loaded?.allZone },
+        ]
+      )
+        .filter((entry) => changed(entry.counts))
+        .map((entry) => ({ ...entry, value: settingsOf(rules, entry.counts, entry.zone) }))
+        .sort((left, right) => Number(left.value == null) - Number(right.value == null));
+      for (const { scope, value } of writes) {
         const answer = value
           ? await store.set({ scope, key: SPEND_CAP_SETTING_KEY, value })
           : store.remove
             ? await store.remove({ scope, key: SPEND_CAP_SETTING_KEY })
             : await store.set({ scope, key: SPEND_CAP_SETTING_KEY, value: { v: 1, caps: [] } });
         if (!answer.ok) throw new Error(answer.message);
+        wroteAny = true;
       }
       // Older addresses of a renamed repository hold no cap of their own any
       // more. One left behind comes back when the new address is empty, so a
@@ -615,11 +646,15 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       for (const scope of projectChanged ? keysId.split("\n").slice(1) : []) {
         const removed = await store.remove?.({ scope, key: SPEND_CAP_SETTING_KEY });
         if (removed && !removed.ok) throw new Error(removed.message);
+        if (removed) wroteAny = true;
       }
       void store.sync?.();
       setReloadNonce((value) => value + 1);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not save the spend cap.`);
+      // If an earlier scope write succeeded before a later one failed, reload
+      // the true server state so Reset and dirty checks stay accurate.
+      if (wroteAny) setReloadNonce((value) => value + 1);
     } finally {
       setSaving(false);
     }

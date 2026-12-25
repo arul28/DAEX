@@ -206,13 +206,13 @@ export function AppearanceSection() {
               group="Theme"
               anchor="theme"
               title="Theme"
-              hint="Light, dark, or auto, plus colours, corners and type for the app, editor and terminal."
+              hint="Light, dark, or auto, plus colors, corners and type for the app, editor and terminal."
               actions={(
                 <>
                   <SettingsSectionAction
                     icon={<PaintBrush size={13} />}
                     label="Customize"
-                    title="Change colours and save the result as your own theme"
+                    title="Change colors and save the result as your own theme"
                     onClick={() => setCustomizerOpen(true)}
                   />
                   <ThemeImportExport />
@@ -491,12 +491,13 @@ function BackgroundPicker() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div
-        className="ade-ap-scenes"
-        role="radiogroup"
-        aria-label="Background"
-        onKeyDown={(event) => roveButtons(event, "radio")}
-      >
+      <div className="ade-ap-scenes">
+        <div
+          role="radiogroup"
+          aria-label="Background"
+          style={{ display: "contents" }}
+          onKeyDown={(event) => roveButtons(event, "radio")}
+        >
         <button
           type="button"
           role="radio"
@@ -507,7 +508,7 @@ function BackgroundPicker() {
           onClick={() => setScene({ mode: "plain" })}
         >
           <div className="ade-ap-scene-art" style={{ background: palette.bg }} />
-          <SceneLabel name="Plain" sub="Theme colours, still" active={scenePrefs.mode === "plain"} />
+          <SceneLabel name="Plain" sub="Theme colors, still" active={scenePrefs.mode === "plain"} />
         </button>
 
         <button
@@ -596,6 +597,7 @@ function BackgroundPicker() {
             }}
           />
         ))}
+        </div>
 
         <button
           type="button"
@@ -661,10 +663,10 @@ function BackgroundPicker() {
       {usingPicture ? (
         <ModernRows>
           <ModernRow
-            title="App colours"
+            title="App colors"
             control={(
               <SettingsSegmented
-                ariaLabel="Whether the picture sets the app's colours"
+                ariaLabel="Whether the picture sets the app's colors"
                 value={scenePrefs.matchTheme ? "picture" : "theme"}
                 options={SCENE_COLOR_OPTIONS}
                 onChange={(next) => setScene({ matchTheme: next === "picture" })}
@@ -673,7 +675,7 @@ function BackgroundPicker() {
           />
           <ModernRow
             title="Show"
-            hint={!scenePrefs.showImage ? "The animated gradient takes its colours from the picture." : undefined}
+            hint={!scenePrefs.showImage ? "The animated gradient takes its colors from the picture." : undefined}
             control={(
               <SettingsSegmented
                 ariaLabel="How the picture shows"
@@ -727,7 +729,7 @@ const SCENE_COLOR_OPTIONS: readonly SegmentedOption<"picture" | "theme">[] = [
 
 const SCENE_SHOW_OPTIONS: readonly SegmentedOption<"picture" | "colors">[] = [
   { value: "picture", label: "Picture" },
-  { value: "colors", label: "Colours only" },
+  { value: "colors", label: "Colors only" },
 ];
 
 const SCENE_TEXTURE_OPTIONS: readonly SegmentedOption<SceneTexture>[] = [
@@ -1050,8 +1052,14 @@ function AppearancePreview() {
         </div>
       </div>
       <div className="ade-ap-preview-foot">
-        <span className="ade-ap-preview-meta">{previewing ? `Preview · ${painted.name}` : `${painted.name} · ${painted.baseMode}`}</span>
-        <span className="ade-ap-preview-meta">{sceneLabel} · {sansFont === "geist-mono" ? "mono" : sansFont}</span>
+        <span className="ade-ap-preview-meta">
+          {previewing
+            ? `Preview · ${painted.name}`
+            : painted.name.toLowerCase().includes(painted.baseMode)
+              ? painted.name
+              : `${painted.name} · ${painted.baseMode}`}
+        </span>
+        <span className="ade-ap-preview-meta">{sceneLabel} · {SANS_FONT_LABELS[sansFont]}</span>
       </div>
     </div>
   );
@@ -1060,7 +1068,7 @@ function AppearancePreview() {
 function sceneStatus(scene: ActiveScene): string {
   if (scene.kind === "plain") return "Plain";
   if (scene.kind === "gradient") return "Gradient";
-  return scene.showImage ? scene.name : `${scene.name} colours`;
+  return scene.showImage ? scene.name : `${scene.name} colors`;
 }
 
 function PreviewBackdrop({ scene, palette }: { scene: ActiveScene; palette: ResolvedAdeThemePalette }) {

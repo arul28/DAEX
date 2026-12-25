@@ -778,16 +778,27 @@ export function createMcpWebhooks(deps: McpWebhooksDeps) {
     const problem = webhookUrlProblem(rawUrl, "Webhook URL");
     if (problem) throw new Error(problem);
     const existing = store.callback(connectionId);
+    const existingAuthMode: RemoteMcpWebhookAuthMode | null = existing
+      ? (existing.authMode ?? "standard_webhooks")
+      : null;
     const providedSecret = typeof input.secret === "string" ? input.secret.trim() : null;
-    // Empty/omitted secret when updating the same URL keeps the saved secret unless authMode is explicitly "none".
-    const existingSecret = existing?.url === rawUrl ? existing.secret : "";
-    const secret = input.authMode === "none" ? "" : (providedSecret ?? existingSecret);
+    const explicitAuthMode = isRemoteMcpWebhookAuthMode(input.authMode) ? input.authMode : null;
+    // Empty/omitted secret when updating the same URL only keeps the saved secret when the authMode matches.
+    const canKeepExistingSecret = Boolean(
+      existing
+      && existing.url === rawUrl
+      && (explicitAuthMode === null || explicitAuthMode === existingAuthMode),
+    );
+    const existingSecret = canKeepExistingSecret ? (existing?.secret ?? "") : "";
+    const secret = explicitAuthMode === "none" ? "" : (providedSecret ?? existingSecret);
     if (secret.length > 2_048) throw new Error("Webhook secret is too long.");
     let authMode: RemoteMcpWebhookAuthMode;
-    if (isRemoteMcpWebhookAuthMode(input.authMode)) {
-      authMode = input.authMode;
+    if (explicitAuthMode) {
+      authMode = explicitAuthMode;
     } else if (!secret) {
       authMode = "none";
+    } else if (providedSecret === null && canKeepExistingSecret && existingAuthMode) {
+      authMode = existingAuthMode;
     } else if (secretBytes(secret)) {
       authMode = "standard_webhooks";
     } else {

@@ -1081,10 +1081,16 @@ export function AdeUsageSection() {
 
   React.useEffect(() => {
     let mounted = true;
+    let currentScope: string | null = null;
     const applyProject = (project: { rootPath?: string | null } | null) => {
       if (!mounted) return;
+      const nextScope = cacheScopeFromProject(project);
+      // Ignore duplicate project events for the same folder so we never cancel
+      // the in-flight load or blank the page when `cacheScope` won't change.
+      if (currentScope === nextScope) return;
+      currentScope = nextScope;
       loadSeqRef.current += 1;
-      setCacheScope(cacheScopeFromProject(project));
+      setCacheScope(nextScope);
       setStats(null);
       setLoading(true);
       setError(null);
@@ -1424,7 +1430,7 @@ export function AdeUsageSection() {
             {summary && trendCost.some((value) => value > 0) ? (
               <div className="usage-lead-trend">
                 <UsageSparkline values={trendCost} label="Daily cost, last 14 days" color="var(--color-accent)" />
-                <DeltaTag delta={periodDelta(trendCost)} title={trendTitle} />
+                <DeltaTag delta={periodDelta(trendCost)} title={trendTitle} suffix="vs prev 7d" />
                 {preset !== "today" ? (
                   <span className="usage-delta">{`${formatSpend(summary.observedProviderCostTodayUsd)} today`}</span>
                 ) : null}
