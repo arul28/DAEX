@@ -2262,12 +2262,14 @@ export type CloudChatRowInput = {
   /**
    * A chat ADE started from another chat (`ade chat spawn`, a CTO child):
    * the parent chat's id on the same computer, so the saved Work tree nests
-   * it. Null from a computer that also sends `lead`: it reports to none now.
+   * it. Null with `parentKnown`: it reports to none now.
    * Else (an older computer), or left out: the server keeps the one it has.
    */
   parentChatId?: string | null;
   /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
+  /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
+  parentKnown?: boolean;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer

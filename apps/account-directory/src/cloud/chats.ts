@@ -157,7 +157,7 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
 }
 
 /** The row's text fields and their lengths; the others are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead">;
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "parentKnown">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -197,8 +197,8 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
   // Ids only: a parent id that isn't one is left out, never a refused part (an older server ignored it).
   const parentChatId = pick("parentChatId");
   const spawnKind = pick("spawnKind");
-  // Null says "none" only from a computer that also names the Lead role: an older one sends it when it doesn't know.
-  const saysNone = Object.hasOwn(record, "lead");
+  // Null says "none" only when the row says that it knows: an older computer sends null when it doesn't.
+  const saysNone = record.parentKnown === true;
   return {
     title: pick("title"),
     laneId,

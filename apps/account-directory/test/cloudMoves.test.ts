@@ -528,10 +528,12 @@ describe("one thing at a time on a computer", () => {
     expect(await setDeleted(true)).toEqual({ ok: true, sessionIds: ["chat-2"] });
     harness.exec("update cloud_computers set status = 'running' where instance_id = ?", TARGET);
     harness.net.instances.get(TARGET)!.status = "running";
-    // The app could not delete it before that: the delete is for both, and one undo takes it back.
+    // The app could not delete it before that: the delete is for both, and one undo takes it back. An earlier change that ended so shared it with another one.
+    harness.exec("update cloud_session_edits set handed_to = 'earlier123'");
     harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
     expect((await ask("delete", { reason: "moved" })).status).toBeGreaterThanOrEqual(500);
     expect(harness.rows("select machine_key from cloud_session_edits where session_id = 'chat-2' order by machine_key")).toEqual([{ machine_key: "mk_source" }, { machine_key: "mk_target" }]);
+    expect(harness.row("select handed_to from cloud_session_edits where machine_key = 'mk_source'")).toEqual({ handed_to: `earlier123\n${TARGET}` });
     // The new one is on with its projects open, and reads its edits only when it is told.
     expect(ran.filter((entry) => entry.id === TARGET && entry.command.includes("ade cloud messages drain"))).toHaveLength(1);
     harness.net.instances.delete(INSTANCE);
@@ -563,8 +565,8 @@ describe("one thing at a time on a computer", () => {
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed-agent", deleted_at: NOW, deleted_with: "stayed", updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "agent", deleted_at: NOW, taken_at: NOW, updated_at: NOW });
-    // Deletes the old one shares: with the new one, which did it since, and with one of an earlier change.
-    for (const [session_id, handed_to] of [["done-there", TARGET], ["shared-before", "earlier123"]]) harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id, deleted_at: NOW, handed_to, updated_at: NOW });
+    // Deletes the old one shares: with the new one, which did it since (also when a later change shared it once more), and with one of an earlier change.
+    for (const [session_id, handed_to] of [["done-there", TARGET], ["done-and-shared", `${TARGET}\nlater999`], ["shared-before", "earlier123"]]) harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id, deleted_at: NOW, handed_to, updated_at: NOW });
     const goTarget = () => {
       harness.exec("update cloud_computers set deleted_at = ?, lane_id = null where instance_id = ?", clock, TARGET);
       harness.net.instances.delete(TARGET);

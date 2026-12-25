@@ -134,8 +134,12 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await box.pending()).toEqual([]);
     expect(await box.ids()).toEqual(["peer", "stray"]);
     expect([...box.r2.store.keys()].some((key) => /\/(main|child|grandchild)~/.test(key))).toBe(false);
-    // This computer deleted it, so an undo stays too late.
+    // This computer deleted it, so an undo stays too late: also for a subagent that took its delete to another computer, and with another change of the chat waiting.
+    box.exec("delete from cloud_session_edits");
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, deleted_at, undo_with, updated_at) values ('user-1', 'mk-2', 'peer', ?, 'main', ?)", NOW, NOW);
+    box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) values ('user-1', 'mk-1', 'main', 1, ?)", NOW);
     expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
+    expect(await box.ids()).toEqual(["stray"]);
   });
 
   it("leaves a subagent of another project its own delete, which that project does when it next opens", async () => {
@@ -218,6 +222,9 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     resized.exec("insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, r2_key, last_activity_at, updated_at) select user_id, 'mk-2', chat_id, 'inst2', r2_key, ?, ? from cloud_chat_copies where chat_id = 'main'", NOW + 2, NOW + 2);
     expect(await resized.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } })).toMatchObject({ error: { code: "computer_gone" } });
     expect(await resized.call("POST", "", { sessionIds: ["stray"], edit: { deleted: true } })).toMatchObject({ ok: true });
+    // It says nothing of a change from the first computer itself, which the chat did go along with.
+    resized.exec("insert into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values ('inst1', 'inst3', 'user-1', ?)", NOW + 1);
+    expect(await resized.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } })).toMatchObject({ ok: true, sessionIds: ["main"] });
   });
 
   it.each([["main", "main"], ["child", "main"]])("hands a waiting delete to the new computer when %s moves there, deleted with %s, so it is not left running", async (moves, deleted) => {
@@ -328,11 +335,10 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await peer()).toMatchObject({ workGroup: sleepy, lead });
     expect(JSON.stringify((await box.env.DB.prepare("select * from cloud_chat_copies").all()).results)).not.toContain("private fox");
     // The newest part again with the same text (its answer was lost) still brings a newer row; an older part brings nothing.
-    // Null: the chat reports to nobody now; from an older computer, which names no Lead role, it says nothing.
-    await box.save("peer", { lead }, 7);
-    await box.save("peer", { parentChatId: null, spawnKind: null }, 7);
+    // Null: the chat reports to nobody now; from an older computer, which doesn't say that it knows, it says nothing.
+    await box.save("peer", { lead, parentChatId: null, spawnKind: null }, 7);
     expect(await peer()).toMatchObject({ lead, parentChatId: "main", spawnKind: "peer" });
-    await box.save("peer", { lead: null, parentChatId: null, spawnKind: null }, 7);
+    await box.save("peer", { lead: null, parentChatId: null, spawnKind: null, parentKnown: true }, 7);
     await box.save("peer", { lead, parentChatId: "main" }, 6);
     expect(await peer()).toMatchObject({ workGroup: sleepy, lead: null });
     expect((await peer()).parentChatId ?? null).toBeNull();

@@ -1644,6 +1644,9 @@ export const handOverEditsSql = (to: string, from: string): string => {
       updated_at = max(updated_at + 1, excluded.updated_at)`;
 };
 
+/** Whether the computer `id` got the deletes of the row `e` already (`cloud_session_edits.handed_to`, an id a line). */
+export const handedToSql = (id: string): string => `instr(char(10) || coalesce(e.handed_to, '') || char(10), char(10) || ${id} || char(10)) > 0`;
+
 /**
  * What clients did to the sessions of a computer that closes, and it never read, is the one's to do that took its
  * place, and a delete can still be taken back there. By the link, as a change that ended with both computers has no
@@ -1658,7 +1661,7 @@ function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user
   // The same key on both: they are under it already.
   const wentAlong = `m.machine_key <> ?3 and not ${laterWork("cloud_chat_copies", "chat_id")} and not ${laterWork("cloud_session_copies", "session_id")}`;
   return [
-    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and e.handed_to is not m.first_id and ${wentAlong}`),
+    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and not ${handedToSql("m.first_id")} and ${wentAlong}`),
     `delete from cloud_session_edits as e where e.user_id = ?1 and e.machine_key = ?3 and exists (select 1 from ${taker} where ${wentAlong})`,
   ].map((sql) => env.DB.prepare(sql).bind(computer.user_id, computer.instance_id, computer.machine_key));
 }

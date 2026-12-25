@@ -3980,6 +3980,7 @@ export async function createAdeRuntime(args: {
               // isn't known: left out, so the copy keeps what it has.
               parentChatId: summary ? summary.orchestrationParentSessionId ?? null : row.orchestrationParentSessionId || undefined,
               spawnKind: summary ? summary.spawnKind ?? null : row.spawnKind || undefined,
+              ...(summary ? { parentKnown: true } : {}),
               // The composer's settings (thinking level, Fast, access mode):
               // a client shows them while this computer rests.
               settings: cloudChatRowSettingsOf(summary),
