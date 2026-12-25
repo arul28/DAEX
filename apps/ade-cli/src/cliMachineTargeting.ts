@@ -694,8 +694,11 @@ function machineCallScopeFor(
     const cloneUrl = projectCloneUrl(selector);
     return cloneUrl ? { kind: "repo", originUrl: cloneUrl } : { kind: "project", selector };
   }
+  if (options.machineWorkCopy?.scratchProject && isScratchShellFollow(method, params, options)) {
+    return { kind: "project", selector: options.machineWorkCopy.scratchProject };
+  }
   if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)
-    || remoteWorkCopyDeleteRequest(method, params ?? {})) {
+    || isTerminalByIdCall(method, params) || remoteWorkCopyDeleteRequest(method, params ?? {})) {
     // A scratch command needs no code, so any project there can run it.
     // Code named by its id is deleted in whichever project there holds it.
     // The machine's quota is the same from every project there, so a machine
@@ -803,6 +806,21 @@ function isScratchShellFollow(method: string, params: JsonObject | undefined, op
   if (options.machineWorkCopy?.scratch !== true) return false;
   const call = actionCallParts(method, params);
   return call?.name === "run_ade_action" && call.domain === "terminal";
+}
+
+/**
+ * A call on a terminal, or a watch on one, named by its id (`shell close`,
+ * `terminal read`). A `--no-code` shell runs in any project there, so a machine
+ * without this repository can hold it; that machine still decides whose
+ * terminal it is. `terminal close` looks the id up with `session.get` first.
+ */
+function isTerminalByIdCall(method: string, params: JsonObject | undefined): boolean {
+  const call = actionCallParts(method, params);
+  if (call?.name !== "run_ade_action" || call.action === "create") return false;
+  const { ptyId, terminalId, sessionId, watchId } = call.args ?? {};
+  if (call.domain === "session") return call.action === "get" && Boolean(asString(sessionId));
+  return (call.domain === "pty" || call.domain === "terminal")
+    && [ptyId, terminalId, sessionId, watchId].some((id) => Boolean(asString(id)));
 }
 
 function isMachineWideAction(method: string, params: JsonObject | undefined): boolean {
@@ -1119,6 +1137,7 @@ export async function createMachineRemoteConnection(
         }
         options.cloneDestinations.set(targetName, rootPath);
       }
+      if (projectThere && options.machineWorkCopy && isScratchShell(method, params)) options.machineWorkCopy.scratchProject = projectThere;
       if (asFolder && scope.kind === "anyProject" && projectThere) {
         folderRoute = projectThere;
         rememberFolderRouteProject(await folderMachine(), folderId!, projectThere);

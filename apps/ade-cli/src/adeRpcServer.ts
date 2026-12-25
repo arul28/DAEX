@@ -4536,7 +4536,7 @@ function scopeAccessDenied(
   });
 }
 
-function ptyAccessDenied(method: string, session?: SessionState): never {
+function ptyAccessDenied(method: string, session?: SessionState, notRunningPtyId?: string | null): never {
   const callerChatSessionId = session?.identity.chatSessionId ?? null;
   // A chat on another machine has no lane here (lanes record no creator, so
   // one it made with `ade lanes create --machine` is not its own either). Its
@@ -4544,7 +4544,9 @@ function ptyAccessDenied(method: string, session?: SessionState): never {
   const foreignCaller = parseForeignCallerSessionId(callerChatSessionId);
   scopeAccessDenied("PTY access is limited to the caller's own terminal session and lane", method, {
     callerChatSessionId,
-    nextStep: foreignCaller
+    nextStep: notRunningPtyId
+      ? `No running terminal in this project has the id ${notRunningPtyId}. It may have ended already, or run in another project (--project <name>).`
+      : foreignCaller
       ? "A caller on another machine owns no lane here, including a lane it created. "
         + "Run `daex shell start --machine <this machine>` without --lane to use your code there, "
         + "or start a chat in that lane with `daex chat create --machine <this machine> --lane <lane> --provider <p> --model <id>` and open the terminal from it."
@@ -4572,9 +4574,12 @@ function externalSessionsAccessDenied(method: string): never {
   throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported external sessions method: ${method}`);
 }
 
-function listPtySessionsForAuthorization(runtime: AdeRuntime): TerminalSessionSummary[] {
+function listPtySessionsForAuthorization(
+  runtime: AdeRuntime,
+  args: { openOnly?: boolean; limit?: number | null } = {},
+): TerminalSessionSummary[] {
   try {
-    const rows = runtime.ptyService.list({});
+    const rows = runtime.ptyService.list(args);
     return Array.isArray(rows) ? rows.filter(isTerminalSessionSummaryLike) : [];
   } catch {
     return [];
@@ -4591,9 +4596,11 @@ function getPtySessionForAuthorization(runtime: AdeRuntime, sessionId: string | 
   }
 }
 
+/** Every open session is looked at, not a page of the newest: a long shell can be older than that page. */
 function findPtySessionByPtyId(runtime: AdeRuntime, ptyId: string | null): TerminalSessionSummary | null {
   if (!ptyId) return null;
-  return listPtySessionsForAuthorization(runtime).find((session) => session.ptyId === ptyId) ?? null;
+  return listPtySessionsForAuthorization(runtime, { openOnly: true, limit: null })
+    .find((session) => session.ptyId === ptyId) ?? null;
 }
 
 function authorizedPtyLaneIds(runtime: AdeRuntime, session: SessionState): Set<string> {
@@ -4664,12 +4671,13 @@ function ensurePtyTargetAuthorized(
   // Every id the caller names must be one it may use: services resolve the
   // two in different orders, so authorizing only the first would let an
   // allowed pty id carry someone else's terminal id.
+  const running = findPtySessionByPtyId(runtime, ptyId);
   const targets = [
-    ...(ptyId ? [findPtySessionByPtyId(runtime, ptyId)] : []),
+    ...(ptyId ? [running] : []),
     ...(sessionId ? [getPtySessionForAuthorization(runtime, sessionId)] : []),
   ];
   if (targets.length === 0 || targets.some((target) => !target || !isPtySessionAuthorized(runtime, session, target))) {
-    ptyAccessDenied(method, session);
+    ptyAccessDenied(method, session, running ? null : ptyId);
   }
 }
 

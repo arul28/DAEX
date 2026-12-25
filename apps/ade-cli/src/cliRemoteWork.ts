@@ -43,6 +43,8 @@ export type MachineWorkCopy = {
   argv?: string[] | null;
   /** `ade shell start --machine … --no-code`: no work copy and no repo; a temp folder there, removed after. */
   scratch?: boolean;
+  /** The project there that took the scratch shell, once it runs: its reads, and the commands printed for it, name that one. */
+  scratchProject?: string;
 };
 
 /**
