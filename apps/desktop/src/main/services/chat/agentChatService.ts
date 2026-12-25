@@ -15420,10 +15420,10 @@ export function createAgentChatService(args: {
    */
   cloudRunnerChats?: {
     /** Archived: they sleep. Deleted: they are deleted. */
-    ended(event: { sessionId: string; ended: "archived" | "deleted" }): void;
-    /** Unarchived or back from Recently deleted: a waiting delete is cancelled. */
+    ended(event: { sessionIds: readonly string[]; ended: "archived" | "deleted" }): void;
+    /** Unarchived, or back from Recently deleted under its own id: a waiting delete is cancelled. */
     reopened(sessionId: string): void;
-    /** It goes on under a new id (another machine, or back from Recently deleted): they go with it. */
+    /** It goes on under a new id (another machine, or back from Recently deleted): they go with it, and a waiting delete is cancelled. */
     moved(fromSessionId: string, toSessionId: string): void;
   };
   /**
@@ -74256,6 +74256,10 @@ export function createAgentChatService(args: {
         // Clearing marks the chat as ungrouped by hand, so only when it has one.
         if (group || sessionService.get(returned.session.id)?.workGroup) sessionService.setWorkGroup(returned.session.id, group);
       }
+      // The cloud computers it borrowed too, also when they never got to the copy it left: a move there may still wait here.
+      if (priorRecord?.state !== "complete") {
+        tellCloudRunners(returned.session.id, (runners) => runners.moved(capsule.source.sessionId, returned.session.id));
+      }
       const finished = await finishCrossMachineArrival(
         capsule,
         returned.session.id,
@@ -103508,8 +103512,8 @@ export function createAgentChatService(args: {
     loadDetail: (detailArgs, options) => loadExternalSessionDetail(detailArgs, options),
     reopenCli: (reopenArgs) => cliLifecycle.reopenCli(reopenArgs),
     onReopened: (deletedId, chatSessionId) => {
-      notifyCloudRunnerChatReopened(deletedId);
-      if (chatSessionId !== deletedId) tellCloudRunners(deletedId, (runners) => runners.moved(deletedId, chatSessionId));
+      if (chatSessionId === deletedId) notifyCloudRunnerChatReopened(deletedId);
+      else tellCloudRunners(deletedId, (runners) => runners.moved(deletedId, chatSessionId));
     },
     readCliTerminalTail: (transcriptPath) => cliLifecycle.readTerminalTail(transcriptPath),
     keptFiles: {
@@ -113188,13 +113192,13 @@ ${schedule.prompt}`
     return [...sessionIds];
   };
 
-  /** Tells the releaser of borrowed computers about a chat; a failure there never stops what the chat does. */
-  const tellCloudRunners = (sessionId: string, tell: (runners: NonNullable<typeof cloudRunnerChats>) => void): void => {
+  /** Tells the releaser of borrowed computers about a chat or a lane's chats; a failure there never stops what the chat does. */
+  const tellCloudRunners = (chatOrLaneId: string, tell: (runners: NonNullable<typeof cloudRunnerChats>) => void): void => {
     if (!cloudRunnerChats) return;
     try {
       tell(cloudRunnerChats);
     } catch (error) {
-      logger.warn("agent_chat.cloud_runner_release_failed", { sessionId, error: getErrorMessage(error) });
+      logger.warn("agent_chat.cloud_runner_release_failed", { chatOrLaneId, error: getErrorMessage(error) });
     }
   };
 
@@ -113206,7 +113210,7 @@ ${schedule.prompt}`
    * the move record is still here.
    */
   const releaseCloudRunnersOfEndedChat = (sessionId: string, ended: "archived" | "deleted"): void =>
-    tellCloudRunners(sessionId, (runners) => runners.ended({ sessionId, ended }));
+    tellCloudRunners(sessionId, (runners) => runners.ended({ sessionIds: [sessionId], ended }));
 
   const notifyCloudRunnerChatReopened = (sessionId: string): void =>
     tellCloudRunners(sessionId, (runners) => runners.reopened(sessionId));
@@ -113219,7 +113223,7 @@ ${schedule.prompt}`
   const prepareCloudRunnerRelease = (laneId: string, ended: "archived" | "deleted"): (() => void) => {
     const sessionIds = collectLaneEndSessionIds(laneId).filter((sessionId) => !isChatMovedAway(sessionId));
     return () => {
-      for (const sessionId of sessionIds) releaseCloudRunnersOfEndedChat(sessionId, ended);
+      if (sessionIds.length > 0) tellCloudRunners(laneId, (runners) => runners.ended({ sessionIds, ended }));
     };
   };
 

@@ -10,10 +10,11 @@
  * - Archive: puts awake/starting borrowed computers to sleep (best-effort;
  *   idle auto-sleep is the backstop).
  * - Reopen / unarchive: cancels any waiting delete and clears `isChatEnded`.
- * - A chat that goes on under a new id takes what it borrowed along (`chatMoved`).
- * - Signed out: nothing is asked; a delete waits for the account that was
- *   signed in last. No DAEX Cloud access (a blocked account can
- *   come back): waiting deletes stay and are tried again hours later.
+ * - A chat that goes on under a new id takes what it borrowed along
+ *   (`chatMoved`): a waiting move is in the same file, before any delete.
+ * - Signed out: nothing is asked; what waits is for the account that was
+ *   signed in last. No DAEX Cloud access (a blocked account can come back):
+ *   what waits stays and is tried again hours later.
  * - Never keeps a cloud computer awake: unref'd timer only, no busy hold.
  */
 
@@ -27,6 +28,7 @@ import type { CloudMachine, CloudMachineActionArgs, CloudMachineActionResult, Cl
 import type { CloudAccessState } from "../providerLogins/providerLoginSyncShared";
 import { getErrorMessage } from "../shared/utils";
 import { writeFileAtomic } from "../state/durableFile";
+import { CloudProviderError } from "./cloudProvider";
 
 /** Enough for an in-flight Mac runner launch (`MAC_READY_TIMEOUT_MS` 12 min + server create margin). */
 const LAUNCH_SETTLE_MS = 15 * 60_000;
@@ -37,11 +39,9 @@ const RETRY_MAX_MS = 15 * 60_000;
 const NO_ACCESS_RETRY_MS = 6 * 60 * 60_000;
 const MAX_PENDING_ENTRIES = 2_000;
 const MAX_RECENTLY_DELETED = 500;
-/** A delete DAEX Cloud itself still refuses after this long and this many tries is given up. */
+/** A delete or move DAEX Cloud itself still refuses after this long and this many tries is given up. */
 const MAX_ENTRY_AGE_MS = 7 * 24 * 60 * 60_000;
 const GIVE_UP_ATTEMPTS = 10;
-/** More tries for a chat's move that failed: with the pauses below they end inside `RECENTLY_DELETED_TTL_MS`. */
-const MOVE_RETRIES = 5;
 
 export type CloudRunnerReleaseMachines = {
   list(): Promise<CloudMachinesResult>;
@@ -70,10 +70,13 @@ type CloudRunnerReleaseDeps = {
   maxRetryMs?: number;
 };
 
-type PendingRunnerDelete = {
+/** What a chat borrowed is to be deleted or, with `movedTo`, given to the id the chat goes on under. */
+type PendingRunnerRelease = {
   sessionId: string;
   accountId: string;
-  deletedAt: number;
+  movedTo?: string;
+  queuedAt: number;
+  /** A delete: the last moment a launch still in flight could add a computer. */
   settleUntil: number;
   /** Every try: how long the next one waits. */
   attempts: number;
@@ -82,13 +85,20 @@ type PendingRunnerDelete = {
   nextRetryAt: number;
 };
 
-/** One read of the account's computers: `gone` when it is signed out, switched or the releaser stopped. */
+/** Why nothing can be asked now: `gone` when the account is signed out, switched or the releaser stopped. */
+type AccountClosed = { state: "gone" | "no_access" | "failed" };
+type AccountOpened = { state: "ok"; machines: CloudRunnerReleaseMachines } | AccountClosed;
+/** One read of the account's computers. */
 type AccountMachinesRead =
   | { state: "ok"; startedAt: number; machines: CloudRunnerReleaseMachines; boxes: CloudMachine[] }
-  | { state: "gone" | "no_access" | "failed" };
+  | AccountClosed;
 
 function entryKey(accountId: string, sessionId: string): string {
   return `${accountId}\u0000${sessionId}`;
+}
+
+function isDelete(entry: PendingRunnerRelease | undefined): boolean {
+  return entry != null && !entry.movedTo;
 }
 
 function normalizeText(value: unknown): string {
@@ -113,22 +123,22 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   const initialRetryMs = Math.max(100, deps.initialRetryMs ?? RETRY_INITIAL_MS);
   const maxRetryMs = Math.max(initialRetryMs, deps.maxRetryMs ?? RETRY_MAX_MS);
 
-  const pending = new Map<string, PendingRunnerDelete>();
+  const pending = new Map<string, PendingRunnerRelease>();
   const recentlyDeleted = new Map<string, number>();
   let loaded = false;
-  /** While the queue file can't be read: when to read it again, and the chats reopened since, whose deletes it may still hold. */
+  /**
+   * While the queue file can't be read: when to read it again, and the chats reopened or moved since (with the id they
+   * have now, if new), whose deletes and earlier moves it may still hold.
+   */
   let failedReads = 0;
   let readAgainAt = 0;
-  const reopenedBeforeLoad = new Set<string>();
+  const reopenedBeforeLoad = new Map<string, string | null>();
   let disposed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimerAt: number | null = null;
   let activeFlush: Promise<void> | null = null;
   let flushAgain = false;
   const activeArchives = new Set<Promise<void>>();
-  /** Moves DAEX Cloud has not taken yet: the old chat id, and the id the chat has now. */
-  const waitingMoves = new Map<string, string>();
-  const moveTimers = new Set<ReturnType<typeof setTimeout>>();
   let lastAccountId: string | null = null;
 
   const currentAccountId = (): string | null => {
@@ -169,10 +179,10 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
 
   const capPending = (): void => {
     if (pending.size <= MAX_PENDING_ENTRIES) return;
-    const oldestFirst = [...pending.entries()].sort(([, a], [, b]) => a.deletedAt - b.deletedAt);
+    const oldestFirst = [...pending.entries()].sort(([, a], [, b]) => a.queuedAt - b.queuedAt);
     for (const [key, entry] of oldestFirst.slice(0, pending.size - MAX_PENDING_ENTRIES)) {
       pending.delete(key);
-      logger.warn?.("cloud.runner_delete_dropped_over_cap", { sessionId: entry.sessionId, attempts: entry.attempts });
+      logger.warn?.("cloud.runner_release_dropped_over_cap", { sessionId: entry.sessionId, movedTo: entry.movedTo, attempts: entry.attempts });
     }
   };
 
@@ -191,42 +201,58 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       }
     }
     loaded = true;
-    const reopened = new Set(reopenedBeforeLoad);
+    // What was queued while the file couldn't be read is saved now: a restart must not run an old delete it replaced.
+    let changed = pending.size > 0;
+    const reopened = new Map(reopenedBeforeLoad);
     reopenedBeforeLoad.clear();
-    if (raw === null) return;
+    const idNow = (sessionId: string): string => {
+      let id = sessionId;
+      for (let next = reopened.get(id); next; next = reopened.get(id)) id = next;
+      return id;
+    };
+    if (raw === null) {
+      if (changed) persistToDisk();
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch (error) {
       logger.warn?.("cloud.runner_release_corrupt_file", { error: getErrorMessage(error) });
+      if (changed) persistToDisk();
       return;
     }
     const items = (parsed as { pending?: unknown } | null)?.pending;
     if (!Array.isArray(items)) return;
-    let skippedReopened = false;
     for (const item of items) {
       if (!item || typeof item !== "object") continue;
       const rec = item as Record<string, unknown>;
       const sessionId = normalizeText(rec.sessionId);
       const accountId = normalizeText(rec.accountId);
-      if (!sessionId || !accountId || !isFiniteNumber(rec.deletedAt) || !isFiniteNumber(rec.settleUntil)) continue;
+      const savedMovedTo = normalizeText(rec.movedTo);
+      const movedTo = savedMovedTo ? idNow(savedMovedTo) : undefined;
+      if (!sessionId || !accountId || !isFiniteNumber(rec.queuedAt) || !isFiniteNumber(rec.settleUntil)) continue;
       const key = entryKey(accountId, sessionId);
-      if (pending.has(key)) continue;
-      if (reopened.has(sessionId)) {
-        skippedReopened = true;
+      // The newer one counts, but a move is never lost to a delete of the old id.
+      const known = pending.get(key);
+      if (known && (known.movedTo || !movedTo)) continue;
+      if (movedTo ? movedTo === sessionId : reopened.has(sessionId)) {
+        changed = true;
         continue;
       }
+      if (movedTo && movedTo !== savedMovedTo) changed = true;
       pending.set(key, {
         sessionId,
         accountId,
-        deletedAt: rec.deletedAt,
+        movedTo,
+        queuedAt: rec.queuedAt,
         settleUntil: rec.settleUntil,
         attempts: countOf(rec.attempts),
         refusals: countOf(rec.refusals),
-        nextRetryAt: isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.deletedAt,
+        nextRetryAt: isFiniteNumber(rec.nextRetryAt) ? rec.nextRetryAt : rec.queuedAt,
       });
     }
-    if (skippedReopened) persistToDisk();
+    if (changed) persistToDisk();
   };
 
   const persistToDisk = (): void => {
@@ -268,18 +294,29 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       retryTimer = null;
       retryTimerAt = null;
       void flush();
-    }, Math.max(0, earliest - now()));
+      // Capped: a clock set far back would ask for more than a timer can wait, and that fires at once.
+    }, Math.min(Math.max(0, earliest - now()), NO_ACCESS_RETRY_MS));
     (retryTimer as { unref?: () => void } | null)?.unref?.();
   };
 
-  const readAccountMachines = async (accountId: string): Promise<AccountMachinesRead> => {
+  const openAccount = async (accountId: string): Promise<AccountOpened> => {
     try {
       const access = await deps.accessState();
       if (isGone(accountId) || access === "signed_out") return { state: "gone" };
       if (access === "no_access") return { state: "no_access" };
       if (access === "unreadable") return { state: "failed" };
       const machines = await deps.machines();
-      if (isGone(accountId)) return { state: "gone" };
+      return isGone(accountId) ? { state: "gone" } : { state: "ok", machines };
+    } catch (error) {
+      logger.warn?.("cloud.runner_release_access_failed", { error: getErrorMessage(error) });
+      return { state: "failed" };
+    }
+  };
+
+  const readAccountMachines = async (accountId: string, opened: AccountOpened): Promise<AccountMachinesRead> => {
+    if (opened.state !== "ok") return opened;
+    const { machines } = opened;
+    try {
       const startedAt = now();
       const listed = await machines.list();
       if (isGone(accountId)) return { state: "gone" };
@@ -293,24 +330,51 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
   };
 
   /** Tries an entry again later. Only one that was refused (`errors`) can be given up: offline or without access, it waits. */
-  const retryLater = (entry: PendingRunnerDelete, delayMs = retryDelayMs(entry.attempts + 1), errors: string[] = []): void => {
+  const retryLater = (entry: PendingRunnerRelease, delayMs = retryDelayMs(entry.attempts + 1), errors: string[] = []): void => {
     entry.attempts += 1;
     if (errors.length > 0) entry.refusals += 1;
-    const expired = errors.length > 0 && entry.refusals >= GIVE_UP_ATTEMPTS && now() - entry.deletedAt >= MAX_ENTRY_AGE_MS;
+    const expired = errors.length > 0 && entry.refusals >= GIVE_UP_ATTEMPTS && now() - entry.queuedAt >= MAX_ENTRY_AGE_MS;
     if (expired) pending.delete(entryKey(entry.accountId, entry.sessionId));
     else entry.nextRetryAt = now() + delayMs;
     if (errors.length > 0) {
-      logger.warn?.(expired ? "cloud.runner_delete_expired" : "cloud.runner_delete_retry", {
+      logger.warn?.(expired ? "cloud.runner_release_expired" : "cloud.runner_release_retry", {
         sessionId: entry.sessionId,
+        movedTo: entry.movedTo,
         attempts: entry.attempts,
         errors,
       });
     }
   };
 
-  /** Deletes what the list shows for one deleted chat; the entry goes once a list from after its last possible launch was clean. */
+  /** Gives what a chat borrowed to the id it goes on under. */
+  const moveRunnersOf = async (asked: PendingRunnerRelease, machines: CloudRunnerReleaseMachines): Promise<void> => {
+    const { sessionId, accountId, movedTo } = asked;
+    const key = entryKey(accountId, sessionId);
+    if (!movedTo || isGone(accountId) || pending.get(key) !== asked) return;
+    let failure: { refused: string[] } | null = null;
+    try {
+      const { moved } = await machines.moveRunnerChat({ fromChatId: sessionId, toChatId: movedTo });
+      if (moved > 0) logger.info?.("cloud.runner_chat_moved", { fromChatId: sessionId, toChatId: movedTo, moved });
+    } catch (error) {
+      const message = getErrorMessage(error);
+      // Status 0: no answer came, so nobody refused it.
+      const refused = error instanceof CloudProviderError && error.status > 0;
+      failure = { refused: refused ? [message] : [] };
+      if (!refused) logger.warn?.("cloud.runner_chat_move_failed", { fromChatId: sessionId, toChatId: movedTo, error: message });
+    }
+    const entry = pending.get(key);
+    if (!entry) return;
+    if (failure) retryLater(entry, undefined, failure.refused);
+    // Another id by now: the chat moved once more while this ran, and that move is next.
+    else if (entry.movedTo === movedTo) pending.delete(key);
+  };
+
+  /**
+   * Deletes what the list shows for one deleted chat. The entry goes once a list from after its last possible launch
+   * was clean and no move still brings the chat a computer (the file, when it can't be read, may hold one).
+   */
   const deleteRunnersOf = async (
-    { sessionId, accountId }: PendingRunnerDelete,
+    { sessionId, accountId }: PendingRunnerRelease,
     read: Extract<AccountMachinesRead, { state: "ok" }>,
   ): Promise<void> => {
     const key = entryKey(accountId, sessionId);
@@ -318,7 +382,7 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     const deletedIds: string[] = [];
     const errors: string[] = [];
     for (const box of targets) {
-      if (isGone(accountId) || !pending.has(key)) break;
+      if (isGone(accountId) || !isDelete(pending.get(key))) break;
       try {
         const result = await read.machines.run({
           action: "delete",
@@ -337,9 +401,12 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     }
     // Reopened, or deleted once more, while the calls above ran: the entry that counts is the one here now.
     const entry = pending.get(key);
-    if (!entry) return;
+    if (!entry || entry.movedTo) return;
+    const moveWaits = [...pending.values()].some((other) => other.accountId === accountId && other.movedTo === sessionId);
     if (deletedIds.length < targets.length) {
       retryLater(entry, undefined, errors);
+    } else if (moveWaits || !loaded) {
+      retryLater(entry);
     } else if (read.startedAt >= entry.settleUntil) {
       pending.delete(key);
     } else {
@@ -354,14 +421,25 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     const startMs = now();
     const due = [...pending.values()].filter((entry) => entry.accountId === accountId && entry.nextRetryAt <= startMs);
     if (accountId && due.length > 0) {
-      const read = await readAccountMachines(accountId);
+      /** The due entries that still wait, as they are now: a chat can be reopened or moved while the calls run. */
+      const waiting = (wants: (entry: PendingRunnerRelease) => boolean): PendingRunnerRelease[] => due
+        .map(({ sessionId }) => pending.get(entryKey(accountId, sessionId)))
+        .filter((entry): entry is PendingRunnerRelease => entry != null && wants(entry));
+      const opened = await openAccount(accountId);
+      // Moves first: a computer on its way to a deleted chat is then in the list below.
+      for (const entry of waiting((item) => !isDelete(item))) {
+        if (opened.state === "ok") await moveRunnersOf(entry, opened.machines);
+        else if (opened.state !== "gone") retryLater(entry, opened.state === "no_access" ? NO_ACCESS_RETRY_MS : undefined);
+      }
       // The next sign-in or access change starts it again (`kick`).
-      if (read.state === "gone") return;
-      for (const { sessionId } of due) {
-        const entry = pending.get(entryKey(accountId, sessionId));
-        if (!entry) continue;
-        if (read.state === "ok") await deleteRunnersOf(entry, read);
-        else retryLater(entry, read.state === "no_access" ? NO_ACCESS_RETRY_MS : undefined);
+      if (opened.state === "gone" || isGone(accountId)) return;
+      if (waiting(isDelete).length > 0) {
+        const read = await readAccountMachines(accountId, opened);
+        if (read.state === "gone") return;
+        for (const entry of waiting(isDelete)) {
+          if (read.state === "ok") await deleteRunnersOf(entry, read);
+          else retryLater(entry, read.state === "no_access" ? NO_ACCESS_RETRY_MS : undefined);
+        }
       }
       if (disposed) return;
       persistToDisk();
@@ -393,13 +471,13 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     return activeFlush;
   };
 
-  const sleepRunnersForArchivedChat = async (sessionId: string, accountId: string): Promise<void> => {
-    const read = await readAccountMachines(accountId);
+  const sleepRunnersForArchivedChats = async (sessionIds: ReadonlySet<string>, accountId: string): Promise<void> => {
+    const read = await readAccountMachines(accountId, await openAccount(accountId));
     if (read.state !== "ok") return;
     const awake = read.boxes.filter(
-      (box) => box.runnerChatId === sessionId && (box.state === "running" || box.state === "starting"),
+      (box) => box.runnerChatId && sessionIds.has(box.runnerChatId) && (box.state === "running" || box.state === "starting"),
     );
-    for (const { instanceId } of awake) {
+    for (const { instanceId, runnerChatId: sessionId } of awake) {
       if (isGone(accountId)) return;
       try {
         const result = await read.machines.run({ action: "sleep", instanceId });
@@ -411,71 +489,47 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     }
   };
 
-  /** Queues the delete of what this deleted chat borrowed; signed out, for the account that was signed in last. */
-  const queueDelete = (sessionId: string, accountId = currentAccountId() ?? lastAccountId): void => {
+  /** The accounts a chat's computers can be on: the one signed in (or last signed in), and any it already waits for. */
+  const accountsOf = (sessionId: string): Set<string> => {
+    const accounts = new Set<string>();
+    const accountId = currentAccountId() ?? lastAccountId;
+    if (accountId) accounts.add(accountId);
+    for (const entry of pending.values()) {
+      if (entry.sessionId === sessionId || entry.movedTo === sessionId) accounts.add(entry.accountId);
+    }
+    return accounts;
+  };
+
+  /** Queues the delete of what these deleted chats borrowed, in one write. */
+  const queueDeletes = (sessionIds: ReadonlySet<string>): void => {
     const at = now();
     pruneRecentlyDeleted(at);
-    recentlyDeleted.set(sessionId, at);
-    reopenedBeforeLoad.delete(sessionId);
-    if (!accountId) return;
     loadFromDisk();
-    const key = entryKey(accountId, sessionId);
-    const existing = pending.get(key);
-    const settleUntil = at + launchSettleMs;
-    pending.set(key, {
-      sessionId,
-      accountId,
-      deletedAt: existing ? Math.min(existing.deletedAt, at) : at,
-      settleUntil: existing ? Math.max(existing.settleUntil, settleUntil) : settleUntil,
-      attempts: 0,
-      refusals: 0,
-      nextRetryAt: at,
-    });
+    let queued = false;
+    for (const sessionId of sessionIds) {
+      recentlyDeleted.set(sessionId, at);
+      reopenedBeforeLoad.delete(sessionId);
+      for (const accountId of accountsOf(sessionId)) {
+        const key = entryKey(accountId, sessionId);
+        const existing = pending.get(key);
+        // What it borrowed is another chat's by now.
+        if (existing?.movedTo) continue;
+        const settleUntil = at + launchSettleMs;
+        pending.set(key, {
+          sessionId,
+          accountId,
+          queuedAt: existing ? Math.min(existing.queuedAt, at) : at,
+          settleUntil: existing ? Math.max(existing.settleUntil, settleUntil) : settleUntil,
+          attempts: 0,
+          refusals: 0,
+          nextRetryAt: at,
+        });
+        queued = true;
+      }
+    }
+    if (!queued) return;
     persistToDisk();
     scheduleNextFlush();
-  };
-
-  const isChatEnded = (sessionId: string): boolean => {
-    pruneRecentlyDeleted(now());
-    if (recentlyDeleted.has(sessionId)) return true;
-    loadFromDisk();
-    const accountId = currentAccountId();
-    return accountId != null && pending.has(entryKey(accountId, sessionId));
-  };
-
-  /** One try to give the moved chat what it borrowed; a failed one is tried again a few times. */
-  const moveRunners = async (fromChatId: string, accountId: string, failures: number): Promise<void> => {
-    const toChatId = waitingMoves.get(fromChatId);
-    if (disposed || !toChatId) return;
-    if (failures > 0 && isChatEnded(toChatId)) {
-      // The moved chat was deleted before it got its computers: they go too.
-      waitingMoves.delete(fromChatId);
-      queueDelete(fromChatId, accountId);
-      return;
-    }
-    try {
-      if (isGone(accountId)) throw new Error("The account is not signed in now.");
-      const { moved } = await (await deps.machines()).moveRunnerChat({ fromChatId, toChatId });
-      const nowAt = waitingMoves.get(fromChatId);
-      waitingMoves.delete(fromChatId);
-      if (moved > 0) logger.info?.("cloud.runner_chat_moved", { fromChatId, toChatId, moved });
-      // It moved once more while this ran.
-      if (nowAt && nowAt !== toChatId) {
-        waitingMoves.set(toChatId, nowAt);
-        await moveRunners(toChatId, accountId, 0);
-      }
-    } catch (error) {
-      const givenUp = failures >= MOVE_RETRIES;
-      logger.warn?.("cloud.runner_chat_move_failed", { fromChatId, toChatId, failures: failures + 1, givenUp, error: getErrorMessage(error) });
-      if (givenUp) waitingMoves.delete(fromChatId);
-      if (givenUp || disposed) return;
-      const timer = scheduleTimer(() => {
-        moveTimers.delete(timer);
-        void moveRunners(fromChatId, accountId, failures + 1);
-      }, retryDelayMs(failures + 1));
-      (timer as { unref?: () => void }).unref?.();
-      moveTimers.add(timer);
-    }
   };
 
   return {
@@ -486,18 +540,18 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       scheduleNextFlush();
     },
 
-    /** Records a deleted or archived chat and releases its borrowed computers in the background. Never throws or blocks. */
-    chatEnded(event: { sessionId: string; ended: "deleted" | "archived" }): void {
+    /** Records deleted or archived chats (a lane's all at once) and releases their borrowed computers in the background. Never throws or blocks. */
+    chatsEnded(event: { sessionIds: readonly string[]; ended: "deleted" | "archived" }): void {
       if (disposed) return;
-      const sessionId = normalizeText(event?.sessionId);
-      if (!sessionId) return;
+      const sessionIds = new Set(event.sessionIds.map(normalizeText).filter(Boolean));
+      if (sessionIds.size === 0) return;
       if (event.ended === "deleted") {
-        queueDelete(sessionId);
+        queueDeletes(sessionIds);
         return;
       }
       const accountId = currentAccountId();
       if (!accountId) return;
-      const job = sleepRunnersForArchivedChat(sessionId, accountId);
+      const job = sleepRunnersForArchivedChats(sessionIds, accountId);
       activeArchives.add(job);
       void job.finally(() => activeArchives.delete(job));
     },
@@ -508,10 +562,10 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
       if (!trimmed) return;
       recentlyDeleted.delete(trimmed);
       loadFromDisk();
-      if (!loaded) reopenedBeforeLoad.add(trimmed);
+      if (!loaded) reopenedBeforeLoad.set(trimmed, null);
       let removed = false;
       for (const [key, entry] of pending) {
-        if (entry.sessionId === trimmed) {
+        if (entry.sessionId === trimmed && isDelete(entry)) {
           pending.delete(key);
           removed = true;
         }
@@ -523,29 +577,55 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     },
 
     /**
-     * A chat goes on under a new id (on another machine, or as a scout's chat):
-     * what it borrowed is the new chat's from now. Never throws, and answers
-     * after the first try: a failed one goes on in the background. Until it
-     * works the computers stay with the old id and nothing is deleted.
+     * A chat goes on under a new id (on another machine, as a scout's chat, or
+     * back from Recently deleted): what it borrowed is the new chat's from now,
+     * and a waiting delete of the old id is off. Recorded first, then done in
+     * the background. Never throws or blocks.
      */
-    async chatMoved(fromChatId: string, toChatId: string): Promise<void> {
-      if (disposed) return;
-      // Still waiting for an earlier move: straight to the id the chat has now.
-      for (const [from, to] of waitingMoves) if (to === fromChatId) waitingMoves.set(from, toChatId);
-      const accountId = currentAccountId();
-      const access = accountId ? await deps.accessState().catch((): CloudAccessState => "unreadable") : "signed_out";
-      if (!accountId || access === "signed_out" || access === "no_access") {
-        logger.info?.("cloud.runner_chat_move_skipped", { fromChatId, toChatId, access });
-        return;
+    chatMoved(fromChatId: string, toChatId: string): void {
+      const from = normalizeText(fromChatId);
+      const to = normalizeText(toChatId);
+      if (disposed || !from || !to || from === to) return;
+      const at = now();
+      recentlyDeleted.delete(from);
+      loadFromDisk();
+      if (!loaded) reopenedBeforeLoad.set(from, to).set(to, null);
+      const accounts = accountsOf(from);
+      for (const [key, entry] of pending) {
+        if (entry.movedTo !== from) continue;
+        // Still waiting from an earlier move: straight to the id the chat has now, or nothing to do when it is back.
+        if (entry.sessionId === to) pending.delete(key);
+        else entry.movedTo = to;
       }
-      waitingMoves.set(fromChatId, toChatId);
-      await moveRunners(fromChatId, accountId, 0);
+      for (const accountId of accounts) {
+        const key = entryKey(accountId, from);
+        // Already another chat's: a Lead a scout took over, then reopened, comes back without them.
+        if (pending.get(key)?.movedTo) continue;
+        pending.set(key, {
+          sessionId: from,
+          accountId,
+          movedTo: to,
+          queuedAt: at,
+          settleUntil: at,
+          attempts: 0,
+          refusals: 0,
+          nextRetryAt: at,
+        });
+      }
+      if (accounts.size === 0) return;
+      persistToDisk();
+      scheduleNextFlush();
     },
 
     /** True while a chat deleted on this machine recently is still within its cancel/settle window. */
     isChatEnded(sessionId: string): boolean {
       const trimmed = normalizeText(sessionId);
-      return trimmed !== "" && isChatEnded(trimmed);
+      if (!trimmed) return false;
+      pruneRecentlyDeleted(now());
+      if (recentlyDeleted.has(trimmed)) return true;
+      loadFromDisk();
+      const accountId = currentAccountId();
+      return accountId != null && isDelete(pending.get(entryKey(accountId, trimmed)));
     },
 
     /** Drains due pending deletes now (also used by deterministic tests). */
@@ -554,8 +634,6 @@ export function createCloudRunnerReleaser(deps: CloudRunnerReleaseDeps) {
     dispose(): void {
       disposed = true;
       clearRetryTimer();
-      for (const timer of moveTimers) cancelTimer(timer);
-      moveTimers.clear();
     },
   };
 }

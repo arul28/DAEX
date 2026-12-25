@@ -233,8 +233,8 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     await scope!.hostScout(botId);
     const hostedOn = (await target!.listBotSessions(botId))[0]?.sessionId ?? null;
     if (hostedOn !== newSessionId) throw new Error(`the ${BRAND.BOT_NOUN} is hosted on ${hostedOn ?? "no chat"}`);
-    // The cloud computers it borrowed go on with the scout's chat; one that couldn't be handed over is kept too.
-    await cloudRunnerReleaser()?.chatMoved(args.sessionId, newSessionId);
+    // The cloud computers it borrowed go on with the scout's chat, handed over in the background.
+    cloudRunnerReleaser()?.chatMoved(args.sessionId, newSessionId);
     if (isProjectLead && typeof source!.listSessions === "function" && typeof source!.setParent === "function") {
       try {
         const allChats = await source!.listSessions(undefined, { includeArchived: false, uncapped: true });

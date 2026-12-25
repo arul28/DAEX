@@ -496,7 +496,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
 
   /**
    * Whether no cloud computer runs this copy's chat or session any more: the one that saved it is gone, and no size
-   * change moved it to another. The copy is then all that is left. False when that can't be read.
+   * change moved it to another. The copy is then all that is left. Stops the delete when that can't be read: the copy is
+   * how a later try finds what the chat borrowed.
    */
   const isComputerGone = async (row: Pick<CloudSessionRow, "instanceId" | "machineKey">): Promise<boolean> => {
     try {
@@ -506,7 +507,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         && box.status !== "deleted" && box.state !== "deleting");
     } catch (error) {
       logger.warn?.("cloud.session_computer_read_failed", { error: getErrorMessage(error) });
-      return false;
+      throw new AdeExpectedError(`${BRAND.NAME} couldn't check whether this copy's computer is still there, so nothing was deleted. Try again in a moment.`, "network");
     }
   };
 
