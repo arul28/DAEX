@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Check, Question, X } from "@phosphor-icons/react";
 import { cloudAccountComputers, formatCloudGb, type CloudAccountState } from "../../../../shared/adeCloud";
 import { ipcErrorMessage } from "../../../lib/format";
@@ -8,7 +8,7 @@ import { Dialog, confirmDialog } from "../../ui/dialog";
 import { cleanupOrder, lastRunText, type DashLane } from "./cloudDashboardModel";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane } from "../../cloudLane/cloudLaneActions";
 import { CLOUD_LANE_JOB_RESULT_MS } from "../../cloudLane/deleteCloudLane";
-import { borrowedLead } from "../../cloudLane/borrowedLead";
+import { BORROWED_COMPUTER_GOES, borrowedLead } from "../../cloudLane/borrowedLead";
 import { borrowedRunnersWarningForCloudInstances, readBorrowers } from "../../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { BRAND } from "../../../../shared/brand";
@@ -64,13 +64,18 @@ export function CloudFreeUpSpace({
     const risky = checks.filter((check) => check.unpushed !== false).map((check) => check.lane);
     if (deletes.length) await readBorrowers();
     const runnerWarning = borrowedRunnersWarningForCloudInstances(deletes.map((lane) => lane.instanceId));
+    // A computer with no lane has no lane to delete or to keep.
+    const noun = deletes.some((lane) => lane.noLane) ? "computer" : "lane";
+    const keepsWork = risky.some((lane) => !lane.noLane)
+      ? ` To keep the work, pick "Keep the lane, free its computer" instead: ${BRAND.NAME} pushes it first and keeps its chats.`
+      : "";
     if (risky.length) {
       setBusy(false);
       const ok = await confirmDialog({
-        title: risky.length === 1 ? `${risky[0]!.name} has work that isn't on GitHub` : `${risky.length} lanes have work that isn't on GitHub`,
+        title: risky.length === 1 ? `${risky[0]!.name} has work that isn't on GitHub` : `${risky.length} ${noun}s have work that isn't on GitHub`,
         message: borrowedLead(
           runnerWarning,
-          `${risky.map((lane) => lane.name).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it. To keep the work, pick "Keep the lane, free its computer" instead: ${BRAND.NAME} pushes it first and keeps its chats.`,
+          `${risky.map((lane) => lane.name).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it.${keepsWork}`,
         ),
         confirmLabel: "Delete anyway",
         destructive: true,
@@ -80,9 +85,9 @@ export function CloudFreeUpSpace({
     } else if (runnerWarning) {
       setBusy(false);
       const ok = await confirmDialog({
-        title: deletes.length === 1 ? `Delete ${deletes[0]!.name}?` : `Delete ${deletes.length} lanes?`,
+        title: deletes.length === 1 ? `Delete ${deletes[0]!.name}?` : `Delete ${deletes.length} ${noun}s?`,
         message: runnerWarning,
-        confirmLabel: deletes.length === 1 ? "Delete lane" : `Delete ${deletes.length} lanes`,
+        confirmLabel: deletes.length === 1 ? `Delete ${noun}` : `Delete ${deletes.length} ${noun}s`,
         destructive: true,
       });
       if (!ok) return;
@@ -158,8 +163,16 @@ export function CloudFreeUpSpace({
               </div>
               <div className="adecd-fl-choices" role="radiogroup" aria-label={`What to do with ${lane.name}`}>
                 <ChoiceButton on={choice === "keep"} onPick={() => set("keep")} title="Keep it" hint="Nothing changes." />
-                <ChoiceButton on={choice === "free"} onPick={() => set("free")} title="Keep the lane, free its computer" hint={`${BRAND.NAME} pushes the work, then removes the computer. The next message makes a fresh one.`} />
-                <ChoiceButton on={choice === "delete"} onPick={() => set("delete")} title="Delete the lane" hint="The lane, its computer and its chats go." tone="crit" />
+                {lane.noLane ? null : (
+                  <ChoiceButton on={choice === "free"} onPick={() => set("free")} title="Keep the lane, free its computer" hint={`${BRAND.NAME} pushes the work, then removes the computer. The next message makes a fresh one.`} />
+                )}
+                <ChoiceButton
+                  on={choice === "delete"}
+                  onPick={() => set("delete")}
+                  title={lane.noLane ? "Delete the computer" : "Delete the lane"}
+                  hint={lane.machine?.runnerChatId ? BORROWED_COMPUTER_GOES : lane.noLane ? "The computer and its chats go." : "The lane, its computer and its chats go."}
+                  tone="crit"
+                />
               </div>
             </div>
           );
@@ -177,7 +190,7 @@ function Mark({ state, yes, no }: { state: boolean | null; yes: string; no: stri
     : <span className="adecd-mark" data-state="no"><X size={11} weight="bold" />{no}</span>;
 }
 
-function ChoiceButton({ on, onPick, title, hint, tone }: { on: boolean; onPick: () => void; title: string; hint: string; tone?: "crit" }) {
+function ChoiceButton({ on, onPick, title, hint, tone }: { on: boolean; onPick: () => void; title: string; hint: ReactNode; tone?: "crit" }) {
   return (
     <button type="button" role="radio" aria-checked={on} className="adecd-choice" data-tone={tone} onClick={onPick}>
       <span className="adecd-radio" aria-hidden="true" />

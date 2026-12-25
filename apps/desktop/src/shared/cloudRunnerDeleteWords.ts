@@ -1,15 +1,16 @@
-/** What a delete question says first when the chats that go had borrowed DAEX Cloud computers. */
+/** What a delete question says first when the chats that go had borrowed DAEX Cloud computers, and what such a computer is called. */
 
 import { BRAND } from "./brand";
 import { CLOUD_MAC_NAME, type CloudComputerOs } from "./cloudMac";
 
-export type CloudRunnerDeleteSubject = "chat" | "sideChat" | "chats" | "session" | "lane" | "lanes" | "computer" | "computers" | "scout" | "items";
+export type CloudRunnerDeleteSubject = "chat" | "sideChat" | "chats" | "session" | "sessions" | "lane" | "lanes" | "computer" | "computers" | "scout" | "items";
 
 const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
   chat: "this chat borrowed",
   sideChat: "the side chat borrowed",
   chats: "these chats borrowed",
   session: "this session borrowed",
+  sessions: "these sessions borrowed",
   lane: "this lane's chats borrowed",
   lanes: "these lanes' chats borrowed",
   computer: "this computer's chats borrowed",
@@ -17,6 +18,18 @@ const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
   scout: "this scout borrowed",
   items: "they borrowed",
 };
+
+/** "borrowed Mac": what a person calls one in a sentence. */
+export function borrowedComputerNoun(os: CloudComputerOs | null | undefined): string {
+  return os === "mac" ? "borrowed Mac" : "borrowed computer";
+}
+
+/** A borrowed computer in a list of computers: the name it was given, else what it is. A launch with no name calls it by its make. */
+export function borrowedComputerName(name: string | null | undefined, os: CloudComputerOs | null | undefined): string {
+  const given = name?.trim();
+  if (given && given !== BRAND.CLOUD_NAME && given !== CLOUD_MAC_NAME) return given;
+  return os === "mac" ? "Borrowed Mac" : "Borrowed computer";
+}
 
 /** "This also deletes the DAEX Cloud Mac this chat borrowed. …"; null when none were borrowed. */
 export function cloudRunnerDeleteSentence(

@@ -12,6 +12,7 @@ import {
   type CloudLaneWork,
   type CloudMachine,
 } from "../../../../shared/adeCloud";
+import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
 import type { CloudLaneMachine, CloudLaneWithoutComputer } from "../../../../shared/cloudLaneLaunch";
 import { cloudTierHoursAt, cloudTierOfMachine, cloudTierRank, cloudTiers, type CloudTier } from "../../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, cloudWholeParts, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
@@ -244,11 +245,10 @@ export function dashLanes(input: {
 
 /** A computer with no lane: its own name when ADE gave it one, else its short id. */
 function noLaneName(machine: CloudMachine): string {
+  if (machine.runnerChatId) return borrowedComputerName(machine.name, machine.os);
   const name = machine.name?.trim();
   // Never the computer's id: ADE Cloud names lanes, not computers.
-  if (name && !isCloudMachineDefaultName(name)) return name;
-  if (machine.runnerChatId) return machine.os === "mac" ? "Borrowed Mac" : "Borrowed computer";
-  return "Computer without a lane";
+  return name && !isCloudMachineDefaultName(name) ? name : "Computer without a lane";
 }
 
 /** The plan's name, for the header tag. */

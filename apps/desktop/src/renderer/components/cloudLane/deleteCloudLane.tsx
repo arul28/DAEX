@@ -12,7 +12,7 @@ import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
-import { borrowedLead } from "./borrowedLead";
+import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
 import { borrowedRunnersWarningForCloudInstances, readBorrowers } from "./cloudRunnerDeleteNotice";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
@@ -158,7 +158,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       const { confirmed, checked } = await checkboxConfirmDialog({
         title: `Delete ${laneName}?`,
         message: (choices) => (isBorrowed
-          ? borrowedLead("Anything saved only on it is gone.", "The chat that borrowed it stays.")
+          ? BORROWED_COMPUTER_GOES
           : borrowedLead(
             choices.keepChats ? null : runnerWarning,
             noLane

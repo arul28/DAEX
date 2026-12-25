@@ -1117,7 +1117,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
       const recoverable = agentCli && !cloudComputerGone(pin);
       if (!(await readBorrowersOnce(pin))) return;
-      const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
+      const runnerWarning = borrowedRunnersWarningForChats([session.id], "session", [session]);
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
         message: borrowedLead(
@@ -1176,7 +1176,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const label = (session.goal ?? session.title).trim() || "this session";
         const agentCli = isTrackedAgentCliSession(session);
         if (!(await readBorrowersOnce(runtimePin ?? resolveSessionRuntimePin(session)))) return;
-        const runnerWarning = borrowedRunnersWarningForChats([session.id], "chat", [session]);
+        const runnerWarning = borrowedRunnersWarningForChats([session.id], "session", [session]);
         const confirmed = await confirmDialog({
           title: "Stop and delete session",
           message: borrowedLead(
@@ -1325,7 +1325,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     if (!(await readBorrowersOnce(...deletable.map(resolveSessionRuntimePin)))) return;
     const runnerWarning = borrowedRunnersWarningForChats(
       deletable.map((session) => session.id),
-      deletable.length === 1 ? "chat" : "chats",
+      deletable.length === 1 ? "session" : "sessions",
       deletable,
     );
     const confirmed = await confirmDialog({
@@ -1413,7 +1413,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       if (!(await readBorrowersOnce(...targets.map(resolveSessionRuntimePin)))) return;
       const runnerWarning = borrowedRunnersWarningForChats(
         targets.map((session) => session.id),
-        targets.length === 1 ? "chat" : "chats",
+        targets.length === 1 ? "session" : "sessions",
         targets,
       );
       const confirmed = await confirmDialog({

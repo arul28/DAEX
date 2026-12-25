@@ -937,7 +937,7 @@ type RowStatus = { state: "starting" | "failed" | "awake"; label: string; title:
 
 function deleteRowStatus(phase: CloudLaneDeletePhase): RowStatus {
   return phase === "checking"
-    ? { state: "starting", label: "Checking work", title: `${BRAND.NAME} checks that its work is on GitHub before it deletes the lane.` }
+    ? { state: "starting", label: "Checking work", title: `${BRAND.NAME} checks first that its work is on GitHub.` }
     : { state: "starting", label: "Deleting", title: null };
 }
 

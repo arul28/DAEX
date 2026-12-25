@@ -10,3 +10,6 @@ export function borrowedLead(warning: string | null | undefined, message: ReactN
     </>
   );
 }
+
+/** What the delete of a borrowed computer alone says. */
+export const BORROWED_COMPUTER_GOES = borrowedLead("Anything saved only on it is gone.", "The chat that borrowed it stays.");
