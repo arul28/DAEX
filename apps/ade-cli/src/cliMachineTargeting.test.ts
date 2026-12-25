@@ -708,8 +708,16 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
       const helpResult = await runCli(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--help"]);
       expect(helpResult.exitCode).toBe(0);
       expect(cloudActions.filter((action) => action.startsWith("runner_"))).toEqual(["runner_ensure", "runner_status"]);
+
+      // On a cloud Linux computer: another Linux one is refused, a Mac is lent.
+      process.env.ADE_CLOUD_INSTANCE_ID = "abcde12345";
+      const sameOs = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--command", "npm run dev"]));
+      await expect(ensureCloudRunnerTarget(sameOs, { mayStart: true })).rejects.toThrow(/already runs on DAEX Cloud/i);
+      const otherOs = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--os", "mac", "--command", "npm run dev"]));
+      expect((await ensureCloudRunnerTarget(otherOs, { mayStart: true })).options.machine).toBe("mk-runner-1");
     } finally {
       if (prevCloud !== undefined) process.env.ADE_CLOUD_INSTANCE_ID = prevCloud;
+      else delete process.env.ADE_CLOUD_INSTANCE_ID;
     }
   });
 

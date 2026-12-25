@@ -17,7 +17,8 @@
  * - Order, so nothing is lost and no second chat starts: the scout's chat is
  *   made first, then the registry rows (the bots scope, booted here if this
  *   is the first scout, then hosts the scout on that chat), then the plain
- *   chat is deleted, only once the scout is hosted on the new chat. A failed
+ *   chat is deleted, only once the scout is hosted on the new chat (which takes
+ *   over the DAEX Cloud computers the plain chat borrowed). A failed
  *   registry write deletes the scout's rows already written and takes the new
  *   chat away again; a failed hosting keeps the plain chat.
  * - What stays behind: the chats a plain chat started stay plain chats where
@@ -29,6 +30,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { cloudRunnerReleaser } from "../../../../desktop/src/main/services/adeCloud/cloudRunnerRelease";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { botBrainRefusal } from "../../../../desktop/src/shared/botBrain";
 import { defaultBotLookFor, newBotId, normalizeBotLook, normalizeBotName } from "../../../../desktop/src/shared/botRegistry";
@@ -231,6 +233,8 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     await scope!.hostScout(botId);
     const hostedOn = (await target!.listBotSessions(botId))[0]?.sessionId ?? null;
     if (hostedOn !== newSessionId) throw new Error(`the ${BRAND.BOT_NOUN} is hosted on ${hostedOn ?? "no chat"}`);
+    // The cloud computers it borrowed go on with the scout's chat, handed over in the background.
+    cloudRunnerReleaser()?.chatMoved(args.sessionId, newSessionId);
     if (isProjectLead && typeof source!.listSessions === "function" && typeof source!.setParent === "function") {
       try {
         const allChats = await source!.listSessions(undefined, { includeArchived: false, uncapped: true });
@@ -293,7 +297,7 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
         });
       }
     }
-    await source!.deleteSession({ sessionId: args.sessionId, keepSubagents: true });
+    await source!.deleteSession({ sessionId: args.sessionId, keepSubagents: true, keepCloudRunners: true });
   } catch (error) {
     // The scout and its chat are made; the plain chat stays so nothing is lost.
     deps.logger.warn("bots.adopt_source_kept", { botId, sessionId: args.sessionId, error: errorText(error) });

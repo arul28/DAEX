@@ -24,6 +24,7 @@ struct LaneManageSheet: View {
   @State private var tagsText: String
   @State private var deleteSelection = LaneDeleteSelection()
   @State private var deleteForce = false
+  @State private var confirmBorrowedDelete = false
   @State private var busyAction: String?
   @State private var errorMessage: String?
 
@@ -65,6 +66,11 @@ struct LaneManageSheet: View {
 
   /// The ADE Cloud computer the lane lives on, awake or asleep.
   private var cloudComputerId: String? { cloudLaneComputer(snapshot.lane.id, sync: syncService)?.id }
+
+  /// Live borrowed DAEX Cloud computers owned by chats in this lane.
+  private var borrowedComputers: [CloudServerInstance] {
+    syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id, accountMachineKey: cloudDelete?.accountMachineKey)
+  }
 
   private var availableTabs: [ManageLaneTab] {
     // Appearance and archive run on the lane's computer.
@@ -190,6 +196,14 @@ struct LaneManageSheet: View {
         }
       } message: {
         Text("Changes the display name. The git branch stays the same.")
+      }
+      .alert("Delete \(displayedName)?", isPresented: $confirmBorrowedDelete) {
+        Button("Delete lane", role: .destructive) {
+          Task { await performDelete() }
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text(cloudBorrowedDeleteSentence(borrowedComputers, subject: .lane) ?? "")
       }
       .onAppear {
         if !availableTabs.contains(activeTab) {
@@ -340,9 +354,10 @@ struct LaneManageSheet: View {
   /// and its chats with it. Its computer's page is one tap away.
   private func cloudDeleteCard(_ target: CloudLaneDeleteTarget) -> some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text(restsOnCloud
+      let base = restsOnCloud
         ? "This lane's computer is asleep. You can delete the lane or manage its computer without waking it."
-        : "This lane has its own \(Brand.cloudName) computer. Deleting the lane deletes the computer and the lane's chats too.")
+        : "This lane has its own \(Brand.cloudName) computer. Deleting the lane deletes the computer and the lane's chats too."
+      Text(cloudPrependingBorrowedDelete(borrowedComputers, subject: .lane, to: base))
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -368,6 +383,10 @@ struct LaneManageSheet: View {
 
   private var hostDeleteTab: some View {
     VStack(alignment: .leading, spacing: 12) {
+      if let borrowedWarning = cloudBorrowedDeleteSentence(borrowedComputers, subject: .lane) {
+        ADESettingsNotice(message: borrowedWarning, tone: .warn)
+      }
+
       Text("Removes what you pick. Work only this lane holds is kept for 30 days: Lanes › Archived › Recently deleted.")
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
@@ -384,7 +403,11 @@ struct LaneManageSheet: View {
         .tint(ADEColor.danger)
 
       Button {
-        Task { await performDelete() }
+        if !borrowedComputers.isEmpty {
+          confirmBorrowedDelete = true
+        } else {
+          Task { await performDelete() }
+        }
       } label: {
         Label("Delete lane", systemImage: "trash")
       }

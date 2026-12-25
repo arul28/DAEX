@@ -15418,6 +15418,19 @@ export function createAgentChatService(args: {
    */
   onRemoteWorkChatEnded?: (event: RemoteWorkChatEnded) => void;
   /**
+   * What happens to the DAEX Cloud computers a chat or tracked CLI borrowed
+   * (the brain's `cloudRunnerRelease.ts`). None is awaited. Never `ended` for
+   * a chat that moved to another machine.
+   */
+  cloudRunnerChats?: {
+    /** Archived: they sleep. Deleted: they are deleted. */
+    ended(event: { sessionIds: readonly string[]; ended: "archived" | "deleted" }): void;
+    /** Unarchived, or back from Recently deleted under its own id: a waiting delete is cancelled. */
+    reopened(sessionId: string): void;
+    /** It goes on under a new id (another machine, or back from Recently deleted): they go with it, and a waiting delete is cancelled. */
+    moved(fromSessionId: string, toSessionId: string): void;
+  };
+  /**
    * Content-free hook fired after a session-metadata generation: on request,
    * or `automatic` when ADE refreshed the status line after a turn.
    */
@@ -15577,6 +15590,7 @@ export function createAgentChatService(args: {
     onRemoteWorkStarted,
     onRemoteWorkTurnSettled,
     onRemoteWorkChatEnded,
+    cloudRunnerChats,
     onSessionMetadataRegenerated,
     onAutoResumeOutcome,
     onPendingInputDismissed,
@@ -65645,7 +65659,7 @@ export function createAgentChatService(args: {
       { sessionService, agentChatService: { readSpawnLineage }, logger },
       { includeArchived: true },
     ),
-    deleteChat: (deleteArgs) => deleteSession(deleteArgs, { remember: true }),
+    deleteChat: (deleteArgs) => deleteSession(deleteArgs, { remember: true, releaseCloudRunners: !deleteArgs.keepCloudRunners }),
     onSubagentGoing: (id) => {
       // Its last report tells a parent on its way out; it must not wake it.
       const child = managedSessions.get(id);
@@ -71453,7 +71467,7 @@ export function createAgentChatService(args: {
     },
     sideChatAsksMain: (side) => copilotQuickQuestionMainId(side) != null,
     createSession: (createArgs) => createSessionInternal(createArgs),
-    deleteSession: (deleteArgs) => deleteSession(deleteArgs),
+    deleteSession: (deleteArgs) => deleteSession(deleteArgs, { releaseCloudRunners: true }),
     sendMessage: (sendArgs, options) => sendMessage(sendArgs, options),
     steer: (steerArgs, options) => steerWithOptions(steerArgs, options),
     assertChatRuntimeOwnedHere: (sessionId, action) => assertChatRuntimeOwnedHere(sessionId, action),
@@ -74265,6 +74279,10 @@ export function createAgentChatService(args: {
         // Clearing marks the chat as ungrouped by hand, so only when it has one.
         if (group || sessionService.get(returned.session.id)?.workGroup) sessionService.setWorkGroup(returned.session.id, group);
       }
+      // The cloud computers it borrowed too, also when they never got to the copy it left: a move there may still wait here.
+      if (priorRecord?.state !== "complete") {
+        tellCloudRunners(returned.session.id, (runners) => runners.moved(capsule.source.sessionId, returned.session.id));
+      }
       const finished = await finishCrossMachineArrival(
         capsule,
         returned.session.id,
@@ -75226,6 +75244,8 @@ export function createAgentChatService(args: {
     },
     validateSource: (validateArgs) => validateCrossMachineSource(validateArgs),
     markSource: async (markArgs) => {
+      // The move is final here, and the only place that knows both ids: whatever happens to this copy next, its borrowed computers go on.
+      tellCloudRunners(markArgs.sourceSessionId, (runners) => runners.moved(markArgs.sourceSessionId, markArgs.targetSessionId));
       // A CLI has no transcript to mark: its move record is the marker, and it
       // was stopped when the move was prepared.
       if (cliMoveRow(markArgs.sourceSessionId)) {
@@ -98827,7 +98847,7 @@ export function createAgentChatService(args: {
     for (const child of ownChildren) {
       // A delete never waits by itself: many in a row would block DAEX.
       await new Promise<void>((resolve) => setImmediate(resolve));
-      await deleteSession({ sessionId: child.sessionId }, { remember: false });
+      await deleteSession({ sessionId: child.sessionId }, { remember: false, releaseCloudRunners: true });
       deleted += 1;
     }
     const scoutSessions = allSessions.filter(
@@ -98841,7 +98861,7 @@ export function createAgentChatService(args: {
       if (getBotAskRelay()?.forgetSession(session.sessionId) === false) {
         throw new Error(`Failed to clear pending asks for chat '${session.sessionId}'.`);
       }
-      await deleteSession({ sessionId: session.sessionId }, { remember: false });
+      await deleteSession({ sessionId: session.sessionId }, { remember: false, releaseCloudRunners: true });
       deleted += 1;
     }
     return deleted;
@@ -98866,7 +98886,7 @@ export function createAgentChatService(args: {
       if (getBotAskRelay()?.forgetSession(session.sessionId) === false) {
         throw new Error(`Failed to clear pending asks for chat '${session.sessionId}'.`);
       }
-      await deleteSession({ sessionId: session.sessionId }, { remember: false });
+      await deleteSession({ sessionId: session.sessionId }, { remember: false, releaseCloudRunners: true });
       deleted += 1;
     }
     return deleted;
@@ -103547,6 +103567,10 @@ export function createAgentChatService(args: {
     importSession: (importArgs, reopen) => importExternalChatSession(importArgs, reopen),
     loadDetail: (detailArgs, options) => loadExternalSessionDetail(detailArgs, options),
     reopenCli: (reopenArgs) => cliLifecycle.reopenCli(reopenArgs),
+    onReopened: (deletedId, chatSessionId) => {
+      if (chatSessionId === deletedId) notifyCloudRunnerChatReopened(deletedId);
+      else tellCloudRunners(deletedId, (runners) => runners.moved(deletedId, chatSessionId));
+    },
     readCliTerminalTail: (transcriptPath) => cliLifecycle.readTerminalTail(transcriptPath),
     keptFiles: {
       transcriptFor: (keptSessionId) => findKeptChatTranscript(layout, keptSessionId),
@@ -103676,7 +103700,7 @@ export function createAgentChatService(args: {
    */
   const deleteSession = async (
     args: AgentChatDeleteArgs = {} as AgentChatDeleteArgs,
-    deleteOptions: { remember?: boolean; localOnly?: boolean } = {},
+    deleteOptions: { remember?: boolean; localOnly?: boolean; releaseCloudRunners?: boolean } = {},
   ): Promise<AgentChatDeleteResult> => {
     const sessionId = args?.sessionId;
     const trimmedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
@@ -103707,6 +103731,12 @@ export function createAgentChatService(args: {
       // has nothing left to do, not a failure the user has to act on.
       return { recoverable: false };
     }
+    // Read before `writeMove(..., null)` clears the move record below: a chat
+    // that continues on another machine must keep any computer it borrowed.
+    const movedAway = isChatMovedAway(trimmedSessionId);
+    const shouldReleaseCloudRunners = deleteOptions.releaseCloudRunners === true
+      && !deleteOptions.localOnly
+      && !movedAway;
     if (isTrackedAgentCliRow(existing)) {
       // An agent CLI terminal deletes like a chat: stopped, kept in Recently deleted.
       await cancelScheduledWorkFor(trimmedSessionId);
@@ -103717,6 +103747,7 @@ export function createAgentChatService(args: {
       // it report there (its move record outlives the row).
       keepForwardingForDeletedMovedCopy(trimmedSessionId);
       releaseRemoteWorkOfEndedChat(trimmedSessionId, "deleted");
+      if (shouldReleaseCloudRunners) releaseCloudRunnersOfEndedChat(trimmedSessionId, "deleted");
       forgetRemoteWork(trimmedSessionId);
       try {
         // Its per-chat webhook posts `chat.deleted` once and ends (`chatWebhookRegistry.ts`).
@@ -103999,6 +104030,7 @@ export function createAgentChatService(args: {
     sessionService.deleteSession(trimmedSessionId);
     getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
     notifyChatSessionEnded(trimmedSessionId);
+    if (shouldReleaseCloudRunners) releaseCloudRunnersOfEndedChat(trimmedSessionId, "deleted");
     // `localOnly`: the row goes, but the account's saved copy of the chat stays.
     try {
       if (!deleteOptions.localOnly) {
@@ -104019,6 +104051,7 @@ export function createAgentChatService(args: {
     warmIdleCompaction.clear(trimmedSessionId);
     const existing = sessionService.get(trimmedSessionId);
     if (!existing) throw new Error(`Chat session '${trimmedSessionId}' was not found.`);
+    const movedAway = isChatMovedAway(trimmedSessionId);
     heldSends.stop(trimmedSessionId);
     if (isTrackedAgentCliRow(existing)) {
       await cancelScheduledWorkFor(trimmedSessionId);
@@ -104032,6 +104065,7 @@ export function createAgentChatService(args: {
       }
       cliLifecycle.archiveCli(existing);
       releaseRemoteWorkOfEndedChat(trimmedSessionId, "archived");
+      if (!movedAway) releaseCloudRunnersOfEndedChat(trimmedSessionId, "archived");
       return;
     }
     if (!isChatRowToolType(existing.toolType)) throw new Error(`Session '${trimmedSessionId}' is not an agent chat session.`);
@@ -104097,6 +104131,7 @@ export function createAgentChatService(args: {
     getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
     notifyChatSessionEnded(trimmedSessionId);
     releaseRemoteWorkOfEndedChat(trimmedSessionId, "archived");
+    if (!movedAway) releaseCloudRunnersOfEndedChat(trimmedSessionId, "archived");
   };
 
   const unarchiveSession = async ({ sessionId }: AgentChatArchiveArgs): Promise<void> => {
@@ -104106,10 +104141,12 @@ export function createAgentChatService(args: {
     if (!existing) throw new Error(`Chat session '${trimmedSessionId}' was not found.`);
     if (isTrackedAgentCliRow(existing)) {
       cliLifecycle.unarchiveCli(existing);
+      notifyCloudRunnerChatReopened(trimmedSessionId);
       return;
     }
     if (!isChatRowToolType(existing.toolType)) throw new Error(`Session '${trimmedSessionId}' is not an agent chat session.`);
     sessionService.unarchiveSession(trimmedSessionId);
+    notifyCloudRunnerChatReopened(trimmedSessionId);
   };
 
   /**
@@ -113184,21 +113221,79 @@ ${schedule.prompt}`
     }
   };
 
+  /** True when a chat or tracked CLI moved (or may have moved) to another machine. */
+  const isChatMovedAway = (sessionId: string): boolean => {
+    const move = readCrossMachineMove(sessionId)?.record;
+    return move?.state === "unknown" || crossMachineMoveHoldsDelivery(move);
+  };
+
+  /**
+   * Every chat and tracked agent CLI row of a lane (including archived ones),
+   * for lane archive and lane delete cleanup.
+   */
+  const collectLaneEndSessionIds = (laneId: string): string[] => {
+    const trimmed = laneId.trim();
+    if (!trimmed) return [];
+    const sessionIds = new Set<string>();
+    const rows = sessionService.list({ laneId: trimmed, limit: null, includeArchived: true });
+    for (const row of rows) {
+      if (isChatRowToolType(row.toolType) || isTrackedAgentCliRow(row)) sessionIds.add(row.id);
+    }
+    for (const [sessionId, managed] of managedSessions) {
+      if (managed.session.laneId === trimmed) sessionIds.add(sessionId);
+    }
+    for (const sessionId of remoteWorkBySession.keys()) {
+      if (sessionService.get(sessionId)?.laneId === trimmed) sessionIds.add(sessionId);
+    }
+    return [...sessionIds];
+  };
+
+  /** Tells the releaser of borrowed computers about a chat or a lane's chats; a failure there never stops what the chat does. */
+  const tellCloudRunners = (chatOrLaneId: string, tell: (runners: NonNullable<typeof cloudRunnerChats>) => void): void => {
+    if (!cloudRunnerChats) return;
+    try {
+      tell(cloudRunnerChats);
+    } catch (error) {
+      logger.warn("agent_chat.cloud_runner_release_failed", { chatOrLaneId, error: getErrorMessage(error) });
+    }
+  };
+
+  /**
+   * Sleeps (archive) or deletes (delete) any DAEX Cloud computers borrowed by
+   * `sessionId`. Does not depend on `remoteWorkUsesFor`: a borrowed runner may
+   * still be launching or have no remote-work copy entry yet. Never for a chat
+   * that moved away (`isChatMovedAway`): its callers check that first, while
+   * the move record is still here.
+   */
+  const releaseCloudRunnersOfEndedChat = (sessionId: string, ended: "archived" | "deleted"): void =>
+    tellCloudRunners(sessionId, (runners) => runners.ended({ sessionIds: [sessionId], ended }));
+
+  const notifyCloudRunnerChatReopened = (sessionId: string): void =>
+    tellCloudRunners(sessionId, (runners) => runners.reopened(sessionId));
+
+  /**
+   * What a lane archive or delete releases, in two steps: which chats and CLIs
+   * of the lane may hold borrowed computers is read now, while their rows and
+   * move records are here; the answer releases them, after a delete committed.
+   */
+  const prepareCloudRunnerRelease = (laneId: string, ended: "archived" | "deleted"): (() => void) => {
+    const sessionIds = collectLaneEndSessionIds(laneId).filter((sessionId) => !isChatMovedAway(sessionId));
+    return () => {
+      if (sessionIds.length > 0) tellCloudRunners(laneId, (runners) => runners.ended({ sessionIds, ended }));
+    };
+  };
+
+  const cancelCloudRunnerReleaseForSessions = (sessionIds: readonly string[]): void => {
+    for (const sessionId of sessionIds) notifyCloudRunnerChatReopened(sessionId);
+  };
+
   /**
    * A lane being archived or deleted: its chats' work on other machines goes
    * the same way (lane archive archives its chats; delete deletes them).
    * Called before the lane's session rows go, so their lane is still readable.
    */
   const releaseRemoteWorkForLane = (laneId: string, ended: "archived" | "deleted"): void => {
-    const trimmed = laneId.trim();
-    if (!trimmed) return;
-    // Every chat of the lane, not only those read since this brain started:
-    // the record is saved with each chat (`remoteWorkUsesFor` reads it back).
-    const sessionIds = new Set(sessionService.list({ laneId: trimmed, limit: null, toolTypes: CHAT_SESSION_TOOL_TYPES }).map((row) => row.id));
-    for (const sessionId of remoteWorkBySession.keys()) {
-      if (sessionService.get(sessionId)?.laneId === trimmed) sessionIds.add(sessionId);
-    }
-    for (const sessionId of sessionIds) releaseRemoteWorkOfEndedChat(sessionId, ended);
+    for (const sessionId of collectLaneEndSessionIds(laneId)) releaseRemoteWorkOfEndedChat(sessionId, ended);
   };
 
   return {
@@ -113976,6 +114071,8 @@ ${schedule.prompt}`
     noteRemoteWorkCleaned,
     findRemoteWorkCopyOwner,
     releaseRemoteWorkForLane,
+    prepareCloudRunnerRelease,
+    cancelCloudRunnerReleaseForSessions,
     publishToolUse,
     toolCallerIsAmbiguous,
     disposeAll,

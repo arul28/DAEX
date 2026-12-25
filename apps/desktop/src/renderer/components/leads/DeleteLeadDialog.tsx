@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import { CaretDown, CaretRight, Cloud, GitBranch, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { plainErrorText } from "../../lib/plainError";
@@ -12,6 +13,7 @@ import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSaved
 import { showToast } from "../app/toast/toastStore";
 import { withChatPin } from "../chat/chatMachinePin";
 import { cloudLanePendingPower, holdCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
+import { borrowedRunnersWarningForLead, useReadBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
 import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
 import { callCloudMachineAction } from "../remoteTargets/useCloudBoxActions";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -40,7 +42,7 @@ const PRESETS: readonly { id: DeleteLeadPreset; title: string; hint: string }[] 
   {
     id: "cleanup_finished",
     title: "Delete Lead & clean up finished lanes",
-    hint: `Deletes lanes that are merged, clean and used only by this Lead. Everything else stays, with every ${BRAND.CLOUD_NAME} computer.`,
+    hint: `Deletes lanes that are merged, clean and used only by this Lead. Everything else stays, with every ${BRAND.CLOUD_NAME} lane.`,
   },
   {
     id: "keep_in_work",
@@ -190,6 +192,16 @@ export function DeleteLeadDialog({
   };
   const awakeKept = rows.filter((row) => row.cloud?.awake && ["release", "delete_chats"].includes(actionFor(row))).length;
 
+  const rowsGoing = (...actions: LeadCleanupAction[]) => rows.filter((row) => actions.includes(actionFor(row)));
+  useReadBorrowers([binding ?? projectBinding, ...rows.map((row) => row.binding)]);
+  const cloudGoing = new Set(rowsGoing("delete_cloud").map((row) => row.cloud?.instanceId));
+  const borrowedWarning = borrowedRunnersWarningForLead(session.id, {
+    chatIds: rowsGoing("delete_chats").flatMap((row) => row.threads.map((thread) => thread.id)),
+    laneIds: rowsGoing("delete_lane", "delete_cloud").map((row) => row.laneId),
+    machineKeys: cloudComputers.filter((computer) => cloudGoing.has(computer.instanceId)).flatMap((computer) => computer.machineKey ?? []),
+    keepsThreads: !cloudComputerGone(binding ?? projectBinding ?? null),
+  }, localSessions);
+
   const pickPreset = (next: DeleteLeadPreset) => {
     setPreset(next);
     if (next === "individual") {
@@ -325,11 +337,12 @@ export function DeleteLeadDialog({
         if (!nextOpen && !executing) handleClose();
       }}
       title={`Delete Lead "${title}"?`}
-      description={
+      description={withBorrowedLead(
+        borrowedWarning,
         threadCount > 0
           ? `This Lead manages ${plural(threadCount, "thread")}. Choose what happens to them.`
-          : "Delete this Lead chat."
-      }
+          : "Delete this Lead chat.",
+      )}
       icon={session.lead ? <LeadAvatar lead={session.lead} seed={title} size={24} /> : <Trash size={16} weight="duotone" />}
       tone="error"
       size="md"

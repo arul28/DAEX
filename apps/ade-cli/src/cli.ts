@@ -6140,6 +6140,7 @@ ${ASC_HELP}`,
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
     $ daex cloud jobs [cancel <id>]               Launches, moves and copies ${BRAND.NAME}'s server runs now
     $ daex cloud runner [status|stop|delete]      Inspect, sleep, or delete this chat's borrowed ${BRAND.CLOUD_NAME} runner
+                                                    (a cloud chat may borrow the other OS only; runs at full price)
     $ daex cloud project [--origin <origin>]      One project's whole ${BRAND.CLOUD_NAME} view
 
   Computers
@@ -38321,6 +38322,8 @@ async function runServe(
   let releaseRemoteWorkDevices: ((event: RemoteWorkTurnRelease) => void) | null = null;
   /** Bound with the bridge (below): removes what an archived or deleted chat added on other machines. */
   let releaseRemoteWorkOfEndedChat: ((event: RemoteWorkChatEnded) => void) | null = null;
+  /** Bound below (non-embedded brains): sleeps or deletes borrowed DAEX Cloud computers when a chat or lane ends. */
+  let cloudRunnerRelease: { stop(): void } | null = null;
   // DAEX Scouts (`services/bots/`): the account's registry (machine settings
   // rows, read from the cache), the bots scope for the scouts this machine
   // hosts outside a project, and the router every chat service sends scout
@@ -39188,6 +39191,15 @@ async function runServe(
         logAnswered: { keepUnsynced },
       });
     };
+    const { startBrainCloudRunnerRelease } = await import("./services/account/brainCloudRunnerRelease");
+    cloudRunnerRelease = startBrainCloudRunnerRelease({
+      adeDir: layout.adeDir,
+      appVersion: VERSION,
+      auth: brainAccountAuthService,
+      cloudAccess: getCloudBrainAccess,
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+      logger: headlessProjectLogger,
+    });
   }
 
   if (!embedded) {
@@ -40876,6 +40888,8 @@ async function runServe(
     for (const cleanup of cloudBusyWatchCleanups) cleanup();
     cloudBusyWatchCleanups.clear();
     cloudKeepAwake?.dispose();
+    cloudRunnerRelease?.stop();
+    cloudRunnerRelease = null;
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();
     const { cloudExternalApprovalBroker } = await import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker");

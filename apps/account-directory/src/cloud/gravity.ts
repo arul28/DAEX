@@ -55,7 +55,7 @@ import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
 import { handleSent, handleStarted } from "./adProof";
-import { isChatRunnerComputer } from "./runnerComputers";
+import { borrowedComputerAdPlace } from "./runnerComputers";
 import { sendOwnerAlert } from "./blocks";
 import { cardRulesOf, claimCardSlot, isServerCardKey, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
 import { freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat, yesNamesOtherProviders } from "./freeModelsConsent";
@@ -824,6 +824,7 @@ async function stoppedTurnCheck(
  * uploads. Standalone peer chats spawned by CTO or another chat
  * (`spawn_kind = 'peer'`) count as a person's chat; inline/native subagents
  * stay excluded. `newChat`: a chat with no copy anywhere yet passes too.
+ * A borrowed computer runs only what `borrowedComputerAdPlace` says.
  */
 async function chatRunsOn(
   env: GravityEnv,
@@ -832,7 +833,8 @@ async function chatRunsOn(
   instanceId: string,
   { newChat = false, now }: { newChat?: boolean; now?: number } = {},
 ): Promise<boolean> {
-  if (await isChatRunnerComputer(env, userId, instanceId, chatId)) return true;
+  const borrowed = await borrowedComputerAdPlace(env, userId, instanceId, chatId);
+  if (borrowed) return borrowed === "here";
   const copies = await env.DB.prepare(`
     select count(*) as total,
       coalesce(max(parent_chat_id is not null and coalesce(spawn_kind, 'subagent') <> 'peer'), 0) as child,

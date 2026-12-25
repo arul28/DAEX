@@ -45,12 +45,17 @@ extension SyncService {
         ?? focusedMachineKey
       return isCloudFleetKey(key) ? key : nil
     }
+    let borrowedByLead = cloudBorrowedInstances(deletingChats: [lead.id], keepsSubagents: true)
+    let ownIds = Set(borrowedByLead.map(\.id))
+    let borrowedByAll = cloudBorrowedInstances(deletingChats: Set(threads.map(\.id) + [lead.id]))
     return WorkLeadDeletePlan(
       lead: lead,
       threads: threads,
       threadCount: count,
       cloudCount: Set(cloudKeys).count,
-      leadComputerGone: cloudSessionRest(lead.id) == .deleted
+      leadComputerGone: cloudSessionRest(lead.id) == .deleted,
+      borrowedByLead: borrowedByLead,
+      borrowedByThreads: borrowedByAll.filter { !ownIds.contains($0.id) }
     )
   }
 
@@ -104,18 +109,26 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
   /// True when the Lead's own DAEX Cloud computer is gone (saved copies only):
   /// server deletion cascades to all saved threads and cannot be undone.
   var leadComputerGone: Bool = false
+  /// The DAEX Cloud computers it borrowed itself: they go either way.
+  var borrowedByLead: [CloudServerInstance] = []
+  /// Those its threads borrowed: they go only with the threads.
+  var borrowedByThreads: [CloudServerInstance] = []
 
   var id: String { lead.id }
 
   var message: String {
     if leadComputerGone {
-      return "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) thread\(threadCount == 1 ? "" : "s"). This can’t be undone."
+      let base = "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) thread\(threadCount == 1 ? "" : "s"). This can’t be undone."
+      return cloudPrependingBorrowedDelete(borrowedByLead + borrowedByThreads, subject: .chats, to: base)
     }
     var line = "This Lead manages \(threadCount) thread\(threadCount == 1 ? "" : "s")"
     if cloudCount > 0 {
       line += " (including \(cloudCount) Cloud computer\(cloudCount == 1 ? "" : "s"))"
     }
-    return line + ". Lanes and computers stay either way."
+    guard let borrowed = cloudBorrowedLeadDeleteSentence(lead: borrowedByLead, threads: borrowedByThreads) else {
+      return line + ". Lanes and computers stay either way."
+    }
+    return "\(borrowed) \(line). Lanes and their own computers stay either way."
   }
 }
 

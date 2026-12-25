@@ -2582,7 +2582,8 @@ struct WorkCloudLaneApprovalCard: View {
   /// With still less room the words scroll, down to about two lines. The
   /// buttons always stay in place.
   private var shownWordsHeight: CGFloat {
-    showsScene ? wordsHeight : min(wordsHeight, max(64, room - askerHeight))
+    guard maxCardHeight > 0 else { return wordsHeight }
+    return showsScene ? wordsHeight : min(wordsHeight, max(64, room - askerHeight))
   }
 
   private func decline() {
@@ -2629,6 +2630,7 @@ struct WorkCloudLaneApprovalCard: View {
       }
       .frame(height: shownWordsHeight)
       .scrollBounceBehavior(.basedOnSize)
+      .scrollIndicators(wordsHeight > shownWordsHeight ? .visible : .automatic)
 
       controls
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }
