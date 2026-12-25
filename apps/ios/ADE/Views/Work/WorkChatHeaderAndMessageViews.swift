@@ -3686,6 +3686,12 @@ struct WorkLeadWorkingFooter: View {
   private var needsYou: Bool { waitingCount > 0 }
   private var ask: String { waitingCount > 1 ? "and \(waitingCount - 1) more need you" : "needs you" }
   private var spoken: String { needsYou ? "\(status) \(ask)" : line }
+  /// Large text puts what asks the person on its own line, so it always fits.
+  private var textLayout: AnyLayout {
+    dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+      : AnyLayout(HStackLayout(alignment: .lastTextBaseline, spacing: 4))
+  }
 
   var body: some View {
     Button {
@@ -3698,7 +3704,7 @@ struct WorkLeadWorkingFooter: View {
           appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
           size: 30
         )
-        HStack(alignment: .lastTextBaseline, spacing: 4) {
+        textLayout {
           Text(line)
             .truncationMode(.tail)
             .contentTransition(.opacity)

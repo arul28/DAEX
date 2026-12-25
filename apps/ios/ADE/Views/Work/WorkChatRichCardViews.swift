@@ -4201,6 +4201,12 @@ struct WorkChatInfoDetailsSheet: View {
     return (active, earlier, clearedCount)
   }
 
+  /// A section with a thread that needs the person stays open, also when it was collapsed before.
+  private func canCollapseThreads(active: [WorkSubagentSnapshot], earlier: [WorkSubagentSnapshot]) -> Bool {
+    if active.contains(where: { $0.needsInput }) { return false }
+    return !earlier.isEmpty || active.count > subagentsCap
+  }
+
   private func partitionScheduled(
     _ items: [WorkScheduledWorkSnapshot],
     section: String,
@@ -4302,7 +4308,7 @@ struct WorkChatInfoDetailsSheet: View {
                     failed: subagentPartition.active.count { $0.status == .failed }
                   ),
                   key: "subagents",
-                  collapsible: !subagentPartition.earlier.isEmpty || subagentPartition.active.count > subagentsCap,
+                  collapsible: canCollapseThreads(active: subagentPartition.active, earlier: subagentPartition.earlier),
                   clearIds: subagentPartition.earlier.map(\.taskId),
                   clearedCount: subagentPartition.clearedCount,
                   allClear: subagentPartition.active.isEmpty && subagentPartition.earlier.isEmpty && subagentPartition.clearedCount > 0
@@ -4354,7 +4360,7 @@ struct WorkChatInfoDetailsSheet: View {
                     failed: managedPartition.active.count { $0.status == .failed }
                   ),
                   key: "managing",
-                  collapsible: !managedPartition.earlier.isEmpty || managedPartition.active.count > subagentsCap,
+                  collapsible: canCollapseThreads(active: managedPartition.active, earlier: managedPartition.earlier),
                   clearIds: managedPartition.earlier.map(\.taskId),
                   clearedCount: managedPartition.clearedCount,
                   allClear: managedPartition.active.isEmpty && managedPartition.earlier.isEmpty && managedPartition.clearedCount > 0
