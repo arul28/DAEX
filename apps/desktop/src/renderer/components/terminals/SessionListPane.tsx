@@ -2143,6 +2143,12 @@ export const SessionListPane = React.memo(function SessionListPane({
     return { snoozed, settled, all };
   }, [allSessionsUnfiltered, localEffectiveFilingBuckets]);
   const unfilteredQuietIdSet = unfilteredQuietBuckets.all;
+  /** The part of its Workstream Group that a chat of this tab files into. */
+  const quietTierOf = useCallback((sessionId: string): "active" | "snoozed" | "settled" => (
+    unfilteredQuietBuckets.settled.has(sessionId)
+      ? "settled"
+      : unfilteredQuietBuckets.snoozed.has(sessionId) ? "snoozed" : "active"
+  ), [unfilteredQuietBuckets]);
   const prevUnfilteredSessionsByLaneRef = useRef<Map<string, TerminalSessionSummary[]>>(new Map());
   const unfilteredSessionsByLane = useMemo(() => {
     const map = new Map<string, TerminalSessionSummary[]>();
@@ -5601,11 +5607,7 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     for (const session of allSessionsUnfiltered) {
       if (!session.workGroup) continue;
-      const tier: "active" | "snoozed" | "settled" = unfilteredQuietBuckets.settled.has(session.id)
-        ? "settled"
-        : unfilteredQuietBuckets.snoozed.has(session.id)
-          ? "snoozed"
-          : "active";
+      const tier = quietTierOf(session.id);
       record(
         session,
         `local:${session.laneId}`,
@@ -5636,11 +5638,10 @@ export const SessionListPane = React.memo(function SessionListPane({
     allWorkGroups.length,
     filingBucketsForForeignSessions,
     foreignRows,
+    quietTierOf,
     unfilteredActiveLeadIdSet,
     unfilteredForeignNestingByCompositeId,
     unfilteredNesting.excludedTopLevelIds,
-    unfilteredQuietBuckets.settled,
-    unfilteredQuietBuckets.snoozed,
     workPinnedLaneIdSet,
   ]);
 
@@ -5766,11 +5767,7 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     // A quiet chat goes in the group's quiet tail and shows no live status.
     const localFiling = (session: TerminalSessionSummary) => {
-      const tier: "active" | "snoozed" | "settled" = unfilteredQuietBuckets.settled.has(session.id)
-        ? "settled"
-        : unfilteredQuietBuckets.snoozed.has(session.id)
-          ? "snoozed"
-          : "active";
+      const tier = quietTierOf(session.id);
       const status = tier === "active"
         ? classifyHeaderStatus(session, sessionStatusBucket(session), localEffectiveFilingBuckets.get(session.id))
         : { isRunning: false, isFailed: false, isNeedsYou: false, isDone: false };
@@ -6045,6 +6042,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     mainLanes,
     markersByLaneId,
     prsByLaneId,
+    quietTierOf,
     sessionsGroupedByLane,
     settledShelfForeignRows,
     settledShelfLanes,
@@ -6052,8 +6050,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     snoozedShelfLanes,
     stallNowMs,
     unfilteredNesting,
-    unfilteredQuietBuckets.settled,
-    unfilteredQuietBuckets.snoozed,
     unfilteredWorkGroupFocus.foldsByGroupKey,
     unfilteredWorkGroupFocus.waitingSessionIds,
     unfilteredWorkGroupMeta,
