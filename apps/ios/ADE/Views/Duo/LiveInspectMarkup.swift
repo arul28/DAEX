@@ -344,7 +344,7 @@ final class LiveInspectMarkupModel: ObservableObject {
       guard !Task.isCancelled, generation == loadGeneration else { return }
       let observation = reply.observation
       guard let path = observation.screenshotPath else {
-        throw LiveInspectFailure("The desktop sent no picture. Update \(Brand.name) on the computer, then try again.")
+        throw LiveInspectFailure("The desktop sent no picture. Try again. If that fails, update \(Brand.name) on the computer.")
       }
       guard let preview = try await syncService.readWorkToolsObservationPreview(path: path, laneId: laneId),
             let data = WorkToolsSheet.decodeDataUrl(preview.dataUrl),
