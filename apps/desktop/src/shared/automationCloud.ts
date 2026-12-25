@@ -11,7 +11,7 @@
  */
 
 import type { AutomationAction, AutomationExecution, AutomationCloudTarget, AutomationTrigger } from "./types/config";
-import { isCloudTierId } from "./cloudTiers";
+import { cloudSizeFieldsOf } from "./cloudTiers";
 import { CLOUD_AUTOMATION_PROMPT_VARIABLE } from "../../../account-directory/src/cloud/contract";
 import { AGENT_CLOUD_HOME_FORBIDDEN } from "./automationHome";
 import { BRAND } from "./brand";
@@ -124,10 +124,10 @@ export function automationCloudHomeProblem(rule: CloudHomeRule): string | null {
 /** The stored target, or undefined when the value isn't one. An unknown size reads as the saved size. */
 export function parseAutomationCloudTarget(value: unknown): AutomationCloudTarget | undefined {
   if (value == null || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const { sizeId, maxRunsPerHour, keepComputer } = value as { sizeId?: unknown; maxRunsPerHour?: unknown; keepComputer?: unknown };
+  const { maxRunsPerHour, keepComputer } = value as { maxRunsPerHour?: unknown; keepComputer?: unknown };
   const perHour = typeof maxRunsPerHour === "number" && Number.isInteger(maxRunsPerHour) && maxRunsPerHour >= 1 && maxRunsPerHour <= 60 ? maxRunsPerHour : null;
   return {
-    ...(isCloudTierId(sizeId) ? { sizeId } : {}),
+    ...cloudSizeFieldsOf(value),
     ...(perHour ? { maxRunsPerHour: perHour } : {}),
     ...(keepComputer === true ? { keepComputer: true } : {}),
   };

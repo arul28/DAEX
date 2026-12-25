@@ -167,6 +167,7 @@ describe("checkRemoteAdeCommand", () => {
     ["write", ["actions", "run", "ios_simulator.openDevice", "--input-json", '{"laneId":"l","openWindow":false}'], ["actions", "run", "ios_simulator.openDevice", "--input-json", '{"laneId":"l","openWindow":false}']],
     ["write", ["actions", "run", "ios_simulator.launch", "--arg", "keepSimulatorInBackground=true"], ["actions", "run", "ios_simulator.launch", "--arg", "keepSimulatorInBackground=true"]],
     ["write", ["chat", "create", "--machine", "cloud", "--size", "medium", "--prompt", "fix it"], ["chat", "create", "--machine", "cloud", "--size", "medium", "--prompt", "fix it"]],
+    ["write", ["chat", "create", "--machine", "cloud", "--type", "container", "--memory", "16", "--prompt", "fix it"], ["chat", "create", "--machine", "cloud", "--type", "container", "--memory", "16", "--prompt", "fix it"]],
     ["write", ["lanes", "create", "--machine=cloud", "--name", "x"], ["lanes", "create", "--machine=cloud", "--name", "x"]],
     ["write", ["chat", "launch-status", "l1", "--machine", "cloud"], ["chat", "launch-status", "l1", "--machine", "cloud"]],
     ["write", ["action", "run", "lane.create", "--arg", "name=x"], ["action", "run", "lane.create", "--arg", "name=x"]],
@@ -236,6 +237,7 @@ describe("isMachineAgnosticDaexCall", () => {
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--need-free", "5"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "--machine-key", "k", "resize", "--disk", "32"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--disk", "32"] })).toBe(false);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "--type", "full", "--memory", "16", "--shape", "vm-4x16", "resize", "--disk", "32"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["lanes", "list", "--text"] })).toBe(false);
   });
 });

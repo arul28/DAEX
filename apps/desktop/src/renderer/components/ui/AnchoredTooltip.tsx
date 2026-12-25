@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { usePortalContainer } from "./portalContainer";
-import { computeTooltipPosition, type TooltipPlacement, type TooltipSide } from "./tooltipPosition";
+import type { TooltipSide } from "./tooltipPosition";
+import { useTooltipPlacement } from "./useTooltipPlacement";
 import { ViewportOverlayHost } from "./ViewportOverlayHost";
 
 /**
@@ -44,7 +44,21 @@ export function AnchoredTooltip({
 }) {
   const portalContainer = usePortalContainer();
   const tooltipRef = useRef<HTMLDivElement | null>(null);
-  const placement = useTooltipPlacement({ open, triggerRef, tooltipRef, side, remeasureKey, onDismiss });
+  const placement = useTooltipPlacement({ open, triggerRef, tooltipRef, side, remeasureKey });
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = () => onDismissRef.current();
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, [open]);
+
   if (!open || typeof document === "undefined") return null;
   return createPortal(
     <ViewportOverlayHost layer="tooltip">
@@ -68,74 +82,4 @@ export function AnchoredTooltip({
     </ViewportOverlayHost>,
     portalContainer ?? document.body,
   );
-}
-
-function useTooltipPlacement({
-  open,
-  triggerRef,
-  tooltipRef,
-  side = "top",
-  gap,
-  pad,
-  remeasureKey = null,
-  onDismiss,
-}: {
-  open: boolean;
-  triggerRef: RefObject<HTMLElement | null>;
-  tooltipRef: RefObject<HTMLElement | null>;
-  side?: TooltipSide;
-  gap?: number;
-  pad?: number;
-  remeasureKey?: unknown;
-  onDismiss: () => void;
-}): TooltipPlacement | null {
-  const [placement, setPlacement] = useState<TooltipPlacement | null>(null);
-  const onDismissRef = useRef(onDismiss);
-  onDismissRef.current = onDismiss;
-
-  useEffect(() => {
-    if (!open) return;
-    const dismiss = () => onDismissRef.current();
-    window.addEventListener("scroll", dismiss, true);
-    window.addEventListener("resize", dismiss);
-    return () => {
-      window.removeEventListener("scroll", dismiss, true);
-      window.removeEventListener("resize", dismiss);
-    };
-  }, [open]);
-
-  useLayoutEffect(() => {
-    const trigger = triggerRef.current;
-    const tooltip = tooltipRef.current;
-    if (!open || !trigger || !tooltip) {
-      setPlacement(null);
-      return;
-    }
-    // Measured rects are screen px; convert the trigger, tooltip and window into
-    // the frame the tooltip is written in (the body, or a transformed dialog).
-    const frame = fixedFrameOf(tooltip.parentElement);
-    const triggerBox = fixedRect(frame, trigger.getBoundingClientRect());
-    const tooltipBox = fixedRect(frame, tooltip.getBoundingClientRect());
-    const viewport = fixedViewport(frame);
-    const next = computeTooltipPosition({
-      preferredSide: side,
-      trigger: {
-        top: triggerBox.top,
-        left: triggerBox.left,
-        right: triggerBox.right,
-        bottom: triggerBox.bottom,
-        width: triggerBox.width,
-        height: triggerBox.height,
-      },
-      tooltip: { width: tooltipBox.width, height: tooltipBox.height },
-      viewport: { width: viewport.width, height: viewport.height },
-      gap,
-      pad,
-    });
-    setPlacement((prev) => (
-      prev && prev.x === next.x && prev.y === next.y && prev.side === next.side ? prev : next
-    ));
-  }, [open, side, gap, pad, remeasureKey, triggerRef, tooltipRef]);
-
-  return placement;
 }

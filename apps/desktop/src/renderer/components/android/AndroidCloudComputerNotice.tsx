@@ -2,10 +2,9 @@ import { useState } from "react";
 import { AndroidLogo } from "@phosphor-icons/react";
 import {
   cloudAndroidNeedsVmCost,
-  cloudAndroidVmShape,
+  cloudAndroidVmSize,
   cloudCatalogOf,
   cloudDiskGrowPlan,
-  cloudFullComputerSizeLabel,
   cloudMachineKindOf,
   cloudMachineRunsAndroid,
   cloudShape,
@@ -15,7 +14,7 @@ import {
 } from "../../../shared/adeCloud";
 import { androidLowDiskSentence } from "../../../shared/androidDisk";
 import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
-import { cloudTierOfMachine, cloudTierOfShape, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeNoun, cloudTierOfMachine, type CloudSizeId } from "../../../shared/cloudTiers";
 import { confirmDialog } from "../ui/dialog";
 import { changeCloudLaneTier, cloudLaneChangesAvailable } from "../cloudLane/cloudLaneActions";
 import { cloudLaneJobFor, useCloudLaneJobs } from "../cloudLane/cloudLaneStores";
@@ -108,7 +107,7 @@ export function AndroidCloudComputerNotice({
     if (plan.grow && box.state === "running") {
       const toGb = plan.toGb;
       // Inside the size's maximum: the lane's job, whose card shows in its chats.
-      const sizeId: CloudTierId | null = cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account)))?.id ?? null;
+      const sizeId: CloudSizeId | null = cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null;
       const viaJob = cloudLaneChangesAvailable() && sizeId != null && plan.within != null;
       items.push({
         label: "Grow the disk",
@@ -138,19 +137,15 @@ export function AndroidCloudComputerNotice({
       });
     }
   } else {
-    sentence = cloudAndroidNeedsVmCost(boxShape, kind);
+    sentence = cloudAndroidNeedsVmCost(boxShape, kind, cloudCatalogOf(account));
     if (kind === "box" && canMove(box) && cloudLaneChangesAvailable()) {
-      const targetShape = cloudAndroidVmShape(boxShape);
-      const targetSizeId: CloudTierId = cloudTierOfShape(
-        { type: "vm", cpu: targetShape.cpu, memoryGb: targetShape.memoryGb },
-        cloudTiers(cloudCatalogOf(account)),
-      )?.id ?? "large";
+      const target = cloudAndroidVmSize(boxShape, cloudCatalogOf(account));
       items.push({
         label: "Move to a full computer…",
         onClick: () => void (async () => {
           const ok = await confirmDialog({
             title: `Move ${ctx.name} to a full computer?`,
-            message: `${BRAND.NAME} moves ${ctx.name} to a ${cloudFullComputerSizeLabel(targetShape)} full computer (runs Android and Docker; uses credits faster), copies every repo, lane and chat into it, then deletes the old one. Running processes stop.`,
+            message: `${BRAND.NAME} moves ${ctx.name} to a ${cloudSizeNoun(target)}, which runs Android and Docker and uses credits faster, copies every repo, lane and chat into it, then deletes the old one. Running processes stop.`,
             confirmLabel: "Move",
             destructive: true,
             size: "md",
@@ -159,7 +154,7 @@ export function AndroidCloudComputerNotice({
           try {
             setStartingJob(true);
             actions.dismissError(box.instanceId);
-            await changeCloudLaneTier({ instanceId: box.instanceId, sizeId: targetSizeId, timing: "now" });
+            await changeCloudLaneTier({ instanceId: box.instanceId, sizeId: target.id, timing: "now" });
             onDismiss?.();
           } catch (error) {
             actions.reportError(box.instanceId, plainErrorText(error, `${BRAND.NAME} couldn't move the cloud computer.`));

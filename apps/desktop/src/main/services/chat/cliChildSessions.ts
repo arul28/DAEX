@@ -22,6 +22,7 @@ import {
   type TerminalSessionSummary,
   type TrackedAgentCliToolType,
 } from "../../../shared/types/sessions";
+import { readRecord } from "../../../shared/guards";
 
 export type TrackedCliRow = TerminalSessionSummary;
 
@@ -266,16 +267,12 @@ function clipReport(text: string, max = REPORT_MAX_CHARS): string {
   return `${trimmed.slice(0, max - 3).trimEnd()}...`;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
 function textBlocks(content: unknown, types: readonly string[]): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
     .map((block) => {
-      const record = asRecord(block);
+      const record = readRecord(block);
       if (!record || typeof record.type !== "string" || !types.includes(record.type)) return "";
       return typeof record.text === "string" ? record.text : "";
     })
@@ -285,7 +282,7 @@ function textBlocks(content: unknown, types: readonly string[]): string {
 
 function parseJsonLine(line: string): Record<string, unknown> | null {
   try {
-    return asRecord(JSON.parse(line));
+    return readRecord(JSON.parse(line));
   } catch {
     return null;
   }
@@ -299,7 +296,7 @@ function parseJsonLine(line: string): Record<string, unknown> | null {
 export function extractCodexFinalMessage(lines: readonly string[]): string | null {
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const record = parseJsonLine(lines[index] ?? "");
-    const payload = asRecord(record?.payload);
+    const payload = readRecord(record?.payload);
     if (!payload) continue;
     const type = typeof payload.type === "string" ? payload.type : "";
     let text = "";
@@ -320,7 +317,7 @@ export function extractClaudeFinalMessage(lines: readonly string[]): string | nu
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const record = parseJsonLine(lines[index] ?? "");
     if (!record || record.type !== "assistant") continue;
-    const message = asRecord(record.message);
+    const message = readRecord(record.message);
     const text = textBlocks(message?.content, ["text"]);
     if (text.trim()) return clipReport(text);
   }

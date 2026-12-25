@@ -14,7 +14,7 @@ import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudAdsViewOf, cloudComputerPriceOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, cloudMacPricePerMinute, type CloudMacPhase } from "../../../../shared/cloudMac";
-import { cloudTierOfMachine, cloudTiers } from "../../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeShortLabel, cloudTierOfMachine } from "../../../../shared/cloudTiers";
 import { BRAND } from "../../../../shared/brand";
 import { formatAgo } from "../../../lib/format";
 import { copyTextToClipboard } from "../../../lib/launchPromptClipboard";
@@ -104,11 +104,11 @@ function cloudMachineIdentity(facts: CloudMachineFacts) {
     const memory = box?.resources?.memoryGb ?? offer?.memoryGb ?? null;
     return { title: CLOUD_MAC_NAME, specs: [cpu != null ? `${cpu} CPU` : null, memory != null ? `${memory} GB` : null, "Apple silicon"].filter(Boolean).join(" · "), tier: null };
   }
-  const tier = box?.resources ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
+  const tier = box?.resources ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account))) : null;
   const cpu = box?.resources?.cpu ?? null;
   const memory = box?.resources?.memoryGb ?? null;
   return {
-    title: tier ? `${tier.label} Linux` : `${BRAND.CLOUD_NAME} Linux`,
+    title: tier ? `${cloudSizeShortLabel(tier)} Linux` : `${BRAND.CLOUD_NAME} Linux`,
     specs: [cpu != null ? `${cpu} vCPU` : null, memory != null ? `${memory} GB RAM` : null].filter(Boolean).join(" · "),
     tier,
   };

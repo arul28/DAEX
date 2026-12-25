@@ -613,8 +613,14 @@ describe("the record of a lane whose setup copies packages itself", () => {
     const realRemoveBg = laneFolderRemoval.removeLaneTrashInBackground;
     const bgSpy = vi.spyOn(laneFolderRemoval, "removeLaneTrashInBackground").mockImplementationOnce((trashPath, logger, opts) => {
       expect(opts?.expectedRealPath).toBeTruthy();
+      // The swap comes whole, right before the remover's next read: one between its two steps finds no folder, and the removal ends as done.
+      const lstat = fs.promises.lstat.bind(fs.promises);
+      const swap = vi.spyOn(fs.promises, "lstat").mockImplementationOnce((async (target: fs.PathLike) => {
+        redirect(pool.poolRoot, "quarantine", elsewhere);
+        return await lstat(target);
+      }) as typeof fs.promises.lstat);
       realRemoveBg(trashPath, logger, opts);
-      redirect(pool.poolRoot, "quarantine", elsewhere);
+      swap.mockRestore();
     });
     await realBgPool.recoverAndMaintain();
     expect(bgSpy).toHaveBeenCalledTimes(1);

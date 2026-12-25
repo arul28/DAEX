@@ -447,6 +447,8 @@ export type RemoteRuntimeConnectionStatus = {
   capabilities?: RemoteRuntimeCapabilities;
   compatibilityWarnings?: string[];
   projects: RemoteRuntimeProjectRecord[];
+  /** The machine sent its whole project list, so an empty `projects` means it has none. */
+  projectsListed?: true;
   lastError: string | null;
   lastErrorInfo?: RemoteRuntimeConnectErrorInfo | null;
   lastAttemptedAt: number | null;

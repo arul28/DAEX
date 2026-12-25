@@ -2956,7 +2956,6 @@ final class DatabaseService {
       throw sqliteError("Failed to encode Lead config for session \(trimmedSessionId).")
     }
     return try withLock {
-      guard db != nil else { return false }
       let changed = try execute(
         "update terminal_sessions set lead_json = ? where id = ? and lead_json is not null"
       ) { statement in

@@ -57,8 +57,10 @@ export type ChatLaunchRecord = {
  * `memory` is an ADE Cloud computer moving up a size for its setup
  * (`cloudSetupUpsize.ts`), to the size `to` names (`CloudAutoSizeStep.to`;
  * absent from an older brain: Medium). Either restarts the computer.
+ * `checking`: that move isn't asked for yet, and may be refused, so a restart
+ * now is no sign of a bigger computer.
  */
-export type ChatLaunchRoomMark = { at: string; resumes: number; kind?: "memory"; to?: string };
+export type ChatLaunchRoomMark = { at: string; resumes: number; kind?: "memory"; to?: string; checking?: true };
 
 /** A launch waiting for room is resumed after this many restarts at most; the next one reads as interrupted. */
 export const CHAT_LAUNCH_ROOM_MAX_RESUMES = 3;
@@ -73,7 +75,7 @@ export const CHAT_LAUNCH_ROOM_MAX_AGE_MS = 60 * 60_000;
 function roomMarkOf(record: ChatLaunchRecord): ChatLaunchRoomMark | null {
   const mark = record.roomMark;
   if (mark && typeof mark.at === "string" && typeof mark.resumes === "number") {
-    return { at: mark.at, resumes: mark.resumes, ...(mark.kind === "memory" ? { kind: "memory" as const, ...(typeof mark.to === "string" ? { to: mark.to } : {}) } : {}) };
+    return { at: mark.at, resumes: mark.resumes, ...(mark.kind === "memory" ? { kind: "memory" as const, ...(typeof mark.to === "string" ? { to: mark.to } : {}), ...(mark.checking === true ? { checking: true as const } : {}) } : {}) };
   }
   if (record.awaitingRoom === true) return { at: record.snapshot.updatedAt, resumes: 0 };
   return null;
@@ -96,7 +98,7 @@ export function chatLaunchRoomVerdict(record: ChatLaunchRecord, nowMs: number): 
 }
 
 function roomRefused(kind: "cap" | "age", mark: ChatLaunchRoomMark): { stage: string; launch: string } {
-  const after = mark.kind === "memory" ? `after ${BRAND.NAME} moved the computer to a bigger size` : "after the disk grew";
+  const after = mark.kind !== "memory" ? "after the disk grew" : mark.checking ? "after it ran out of memory" : `after ${BRAND.NAME} moved the computer to a bigger size`;
   return kind === "cap"
     ? {
       stage: `Interrupted: ${BRAND.NAME} restarted ${CHAT_LAUNCH_ROOM_MAX_RESUMES + 1} times while setup ran again ${after}.`,

@@ -1139,6 +1139,45 @@ describe("automationIngressService", () => {
     expect(signal).toHaveBeenCalledWith(expect.objectContaining({ number: 44, repo: "arul28/ADE" }));
   });
 
+  it("repairs waits after an absence longer than the history the relay still holds, also when that is under a day", async () => {
+    const HOUR_MS = 60 * 60_000;
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(receivedAt) });
+    let held: Record<string, number> = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ events: [], nextCursor: "seq:1", hasMore: false, ...held }));
+    const reconcile = vi.fn(async (_repo: string, _cursor: string | null, _createdBefore?: number) => {});
+    service = createAutomationIngressService({
+      logger: makeLogger() as never,
+      automationService: {
+        updateIngressStatus: vi.fn(),
+        eventWaits: { has: () => true, start() {}, signal: vi.fn(), reconcile },
+        getIngressCursor: DRAINED_BEFORE.get,
+        setIngressCursor: DRAINED_BEFORE.set,
+      } as never,
+      secretService: { getSecret: () => null } as never,
+      githubService: {
+        detectRepo: async () => ({ owner: "arul28", name: "ADE" }),
+        getAppUserTokenForRelay: async () => "ghu_app_user_token",
+      },
+      listRules: () => [],
+    });
+    /** Whether a drain after `hours` away repairs the waits, and those older than how many hours. */
+    const drainAfter = async (hours: number, answer: Record<string, number>) => {
+      vi.setSystemTime(Date.now() + hours * HOUR_MS);
+      held = answer;
+      reconcile.mockClear();
+      await service!.pollNow();
+      return reconcile.mock.calls.map(([, , createdBefore]) => (Date.now() - createdBefore!) / HOUR_MS);
+    };
+    // A full database left four hours of history.
+    const fourHours = { retentionDays: 1, retentionMs: 4 * HOUR_MS };
+
+    expect(await drainAfter(0, fourHours), "a cold start").toEqual([4]);
+    expect(await drainAfter(3, fourHours)).toEqual([]);
+    expect(await drainAfter(6, fourHours)).toEqual([4]);
+    expect(await drainAfter(6, { retentionDays: 2 }), "a relay without retentionMs").toEqual([]);
+    expect(await drainAfter(49, { retentionDays: 2 })).toEqual([48]);
+  });
+
   it("replays stale pages when a GitHub automation rule is enabled and keeps cursor writes page-scoped", async () => {
     const cursors = new Map<string, string | null>([["github-relay", "seq:100"]]);
     const setIngressCursor = vi.fn(({ source, cursor }: { source: string; cursor: string | null }) => {

@@ -33,7 +33,7 @@ import {
   isCloudMacMachine,
   type CloudMacPhase,
 } from "../../../shared/cloudMac";
-import { cloudTierOfMachine, cloudTiers } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudTierOfMachine } from "../../../shared/cloudTiers";
 import { BRAND } from "../../../shared/brand";
 import { formatAgo } from "../../lib/format";
 import { usageLeftLevel } from "../usage/usageDesign";
@@ -220,7 +220,7 @@ export function cloudLaneStatusModel(input: {
   const job: CloudLaneStatusLine | null = presented
     ? { key: "job", text: presented.title, detail: presented.stepLine, tone: failed ? "warn" : null, hint: presented.stepLine ?? undefined }
     : null;
-  const tier = !isMac && box?.resources ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
+  const tier = !isMac && box?.resources ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account))) : null;
 
   // The setup: a computer that is on but still cloning is not ready yet.
   const setup = input.setup && (power === "awake" || power === "waking") ? input.setup : null;

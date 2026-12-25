@@ -583,9 +583,12 @@ function forgetFailedReads(): void {
   cancelRetry();
 }
 
-/** Nobody shows the list now: a try that still waits could run at the next attach before its first connection snapshot, with the old connections. That snapshot reads at once instead. */
-export function dropCloudSavedChatsRetry(): void {
-  if (!retryTimer) return;
+/** Nobody shows the list now: a read that still waits could run at the next attach before its first connection snapshot, with the old connections. That snapshot reads at once instead. */
+export function dropWaitingCloudSavedChatsRead(): void {
+  if (!retryTimer && !timer) return;
+  if (timer) clearTimeout(timer);
+  timer = null;
+  forcePending = false;
   cancelRetry();
   lastReadAtMs = 0;
 }

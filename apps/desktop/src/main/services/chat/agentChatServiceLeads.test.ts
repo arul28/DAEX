@@ -300,6 +300,15 @@ describe("DAEX Leads runtime contracts", () => {
   const eventsOf = (events: AgentChatEventEnvelope[], sessionId: string, type: string): any[] =>
     events.filter((e) => e.sessionId === sessionId && e.event.type === type).map((e) => e.event);
 
+  /** Sends each text once the turn before it has ended. */
+  async function talkThrough(service: ReturnType<typeof createService>["service"], events: AgentChatEventEnvelope[], sessionId: string, texts: string[]) {
+    for (const text of texts) {
+      const before = eventsOf(events, sessionId, "done").length;
+      await service.sendMessage({ sessionId, text });
+      await vi.waitFor(() => expect(eventsOf(events, sessionId, "done")).toHaveLength(before + 1));
+    }
+  }
+
   function createColdSession(
     sessionService: ReturnType<typeof createService>["sessionService"],
     id: string,
@@ -454,13 +463,7 @@ describe("DAEX Leads runtime contracts", () => {
       await answer.promise;
       return { ...base, text: JSON.stringify({ ...drawn, color: "#22d3a6" }) };
     }) as any);
-    const talk = async (sessionId: string, texts: string[]) => {
-      for (const text of texts) {
-        const before = eventsOf(events, sessionId, "done").length;
-        await service.sendMessage({ sessionId, text });
-        await vi.waitFor(() => expect(eventsOf(events, sessionId, "done")).toHaveLength(before + 1));
-      }
-    };
+    const talk = (sessionId: string, texts: string[]) => talkThrough(service, events, sessionId, texts);
     const avatarOf = (sessionId: string) => sessionService.get(sessionId)!.lead!.avatar;
     const messages = ["Make cloud restores survive a reboot.", "Also cover the snapshot pump retries."];
 
@@ -531,41 +534,42 @@ describe("DAEX Leads runtime contracts", () => {
       .filter(([event]) => event === "agent_chat.lead_avatar_fallback")
       .map(([, fields]) => fields as unknown as Record<string, unknown>);
     const leadId = await createLead(service);
-    const talk = async (text: string) => {
-      const before = eventsOf(events, leadId, "done").length;
-      await service.sendMessage({ sessionId: leadId, text });
-      await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(before + 1));
-    };
-
-    await talk("Make cloud restores survive a reboot.");
-    await talk("Also cover the snapshot pump retries.");
+    const talk = (...texts: string[]) => talkThrough(service, events, leadId, texts);
+    await talk("Make cloud restores survive a reboot.", "Also cover the snapshot pump retries.");
     await vi.waitFor(() => expect(fallbacks()).toHaveLength(1));
     await vi.waitFor(() => expect(sessionService.get(leadId)!.lead!.avatar.generating).toBeFalsy());
     await talk("And write the runbook for it.");
     await vi.waitFor(() => expect(fallbacks()).toHaveLength(2));
     await vi.waitFor(() => expect(sessionService.get(leadId)!.lead!.avatar.generating).toBeFalsy());
-    await talk("Then open the pull request.");
-    await talk("Then tell me when it lands.");
+    await talk("Then open the pull request.", "Then tell me when it lands.");
     expect(avatarRequests).toBe(2);
     expect(fallbacks()).toMatchObject([{ attempt: 1, reason: "invalid_spec" }, { attempt: 2, reason: "invalid_spec" }]);
     expect(sessionService.get(leadId)!.lead!.avatar.autoUpgradedAt).toBeFalsy();
   });
 
-  it("drops a Lead's old status line when the person opens a new turn, not when a child reports", async () => {
+  it("drops a Lead's old status line when the person opens a new turn, then writes a new one unless a newer message came or the agent cleared it", async () => {
     const events: AgentChatEventEnvelope[] = [];
-    mockClaudeReplies([]);
-    const { service, sessionService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
+    const lateLine = async function* () { written.resolve(); await new Promise(setImmediate); seen.push(sessionService.get(leadId)?.statusNote); yield "Done."; };
+    mockClaudeReplies(["Done.", "Done.", "Done.", lateLine, async function* () { sessionService.setStatusNote(leadId, null); yield "Cleared."; }]);
+    const { service, sessionService, aiIntegrationService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
     const leadId = await createLead(service);
     const child = await createChild(service, leadId, "Map");
     sessionService.setStatusNote(leadId, "architecture map done");
-
     await service.sendMessage({ sessionId: child, text: "Go" });
     await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(1), { timeout: 5_000 });
     expect(sessionService.get(leadId)?.statusNote).toBe("architecture map done");
-
-    await service.sendMessage({ sessionId: leadId, text: "Now do the same for the mobile app." });
-    await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(2));
-    expect(sessionService.get(leadId)?.statusNote).toBeNull();
+    vi.mocked(detectAllAuth).mockResolvedValue([{ type: "cli-subscription", cli: "claude", path: "/usr/local/bin/claude", authenticated: true, verified: true }] as any);
+    const [written, seen] = [deferred(), [] as unknown[]];
+    const text = JSON.stringify({ chatTitle: "Audit", laneName: "Audit", statusLine: "Auditing the mobile app" });
+    aiIntegrationService.summarizeTerminal.mockImplementation((() => written.promise.then(() => ({ text }))) as any);
+    await talkThrough(service, events, leadId, ["Now do the same for the mobile app.", "And the web client."]);
+    expect(seen).toEqual([null]);
+    await vi.waitFor(() => expect(sessionService.get(leadId)?.statusNote).toBe("Auditing the mobile app"));
+    await talkThrough(service, events, leadId, ["Drop your status line."]);
+    const untitled = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", lead: createDefaultLeadConfig({ seed: "new" }) });
+    await service.sendMessage({ sessionId: untitled.id, text: "Audit the mobile app." });
+    await vi.waitFor(() => expect(sessionService.get(untitled.id)?.statusNote).toBe("Auditing the mobile app"));
+    expect(sessionService.get(leadId)?.statusNote).toBeNull(); // A rewrite would have landed before the later chat's line.
   });
 
   it("clears generating flag and falls back cleanly when generateLeadAvatar runs without an online helper", async () => {

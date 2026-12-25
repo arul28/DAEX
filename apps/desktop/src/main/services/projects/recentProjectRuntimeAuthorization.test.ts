@@ -25,6 +25,8 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 import { authorizeRecentProjectRuntimeRoot } from "./recentProjectRuntimeAuthorization";
 import { readGitOriginUrlAsync, toShallowRecentProjectSummary } from "./recentProjectSummary";
+import { findProjectCopyOnMachineForRepo, findRecentProjectForRepo, localRecentsThatAnswer, projectCopiesOnMachines } from "./repoProjectResolver";
+import type { RecentProjectSummary, RemoteRuntimeConnectionStatus } from "../../../shared/types";
 
 // Taken for a clone, the folder would be offered as a copy of the repository and get its work.
 it.each<[string, (root: string) => string, string | null]>([
@@ -42,6 +44,61 @@ it.each<[string, (root: string) => string, string | null]>([
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe("the project a GitHub link opens", () => {
+  const repo = { repoOwner: "example", repoName: "app" };
+  const origin = "https://github.com/example/app.git";
+
+  // Any blocking read of a dead mount holds Electron's main thread for good.
+  it("never reads a folder here that the brain refused or that does not answer, and opens the clone", async () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-link-project-")));
+    const folder = (name: string) => {
+      const rootPath = path.join(root, name);
+      fs.mkdirSync(path.join(rootPath, ".git"), { recursive: true });
+      fs.writeFileSync(path.join(rootPath, ".git", "config"), `[remote "origin"]\n\turl = ${origin}\n`);
+      return { rootPath, displayName: name, lastOpenedAt: "" };
+    };
+    const [refused, hung, clone] = [folder("refused"), folder("hung"), folder("clone")];
+    const worktree = folder("worktree");
+    const marksOf = ({ rootPath }: { rootPath: string }) => {
+      expect(rootPath).not.toBe(refused.rootPath);
+      if (rootPath === hung.rootPath) return { exists: true, folderState: "unknown" as const };
+      return { exists: true, worktreeOf: rootPath === worktree.rootPath ? { rootPath: clone.rootPath, displayName: "clone" } : null };
+    };
+    const dead = (target: unknown) => [refused, hung].some(({ rootPath }) => String(target).startsWith(rootPath));
+    const reads = (["statSync", "existsSync", "readFileSync"] as const).map((name) => vi.spyOn(fs, name));
+    try {
+      const find = async (entries: Array<typeof clone>) =>
+        await findRecentProjectForRepo(
+          await localRecentsThatAnswer(entries, (rootPath) => rootPath === refused.rootPath, async (asked) => asked.map(marksOf)),
+          repo,
+        );
+      expect(await find([refused, hung, worktree])).toBeNull();
+      expect(await find([refused, hung, worktree, clone])).toEqual({ rootPath: clone.rootPath, displayName: "clone" });
+      expect(reads.flatMap((read) => (read.mock.calls as unknown[][]).map(([target]) => target)).filter(dead)).toEqual([]);
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("takes a connected machine's word for which copies it still has", async () => {
+    const removed: RecentProjectSummary = {
+      rootPath: "/box/removed", displayName: "removed", lastOpenedAt: "", exists: true, kind: "remote",
+      remote: { targetId: "box", projectId: "p-removed", runtimeName: "Box", gitOriginUrl: origin } as RecentProjectSummary["remote"],
+    };
+    const unplugged = { projectId: "p-unplugged", rootPath: "/box/unplugged", displayName: "unplugged", gitOriginUrl: origin, folderState: "driveMissing" };
+    const open = async (state: string, projects: unknown[], projectsListed?: true) => {
+      const box = { state, target: { id: "box", name: "Box" }, projects, projectsListed } as unknown as RemoteRuntimeConnectionStatus;
+      return (await findProjectCopyOnMachineForRepo(projectCopiesOnMachines([box], [removed]), repo))?.remote?.projectId;
+    };
+    expect(await open("connected", [unplugged], true)).toBe("p-unplugged");
+    expect(await open("connected", [], true)).toBeUndefined();
+    // Its list has not arrived, or it is not connected: the recent is all this app knows.
+    expect(await open("connected", [])).toBe("p-removed");
+    expect(await open("error", [unplugged], true)).toBe("p-removed");
+  });
 });
 
 describe("authorizeRecentProjectRuntimeRoot", () => {

@@ -16,9 +16,9 @@
 import { useMemo } from "react";
 import {
   CREDIT_SCALE,
-  HOURLY_SIZES,
   INVITE_RULES,
   PRICING_PLANS,
+  PRICING_SIZES,
   MAC_MILLI_PER_MINUTE,
   PHONE_CREDITS_PER_MINUTE,
   PHONE_MILLI_PER_MINUTE_V3,
@@ -48,8 +48,6 @@ export type Machine = {
   name: string;
   /** Specs in words. */
   specs: string;
-  /** What it is for, in a few words. */
-  use: string;
   per: "hour" | "minute";
   /** Shown credits for each hour (or minute). */
   price: ShownPrice;
@@ -57,6 +55,27 @@ export type Machine = {
   storedRate: number;
   kind: "linux" | "mac" | "iphone";
 };
+
+/** The Linux sizes as the rate table lists them. */
+export type LinuxGroup = {
+  id: "linux" | "standard" | "full";
+  /** "Linux", or "Standard Linux" and "Full Linux". */
+  title: string;
+  sizes: readonly PricingSize[];
+};
+
+/**
+ * One list while the named sizes are all there is. With more, Standard and
+ * Full apart, as the apps' size picker shows them.
+ */
+export function linuxGroupsOf(sizes: readonly PricingSize[]): LinuxGroup[] {
+  if (sizes.every((size) => size.named)) return [{ id: "linux", title: "Linux", sizes }];
+  const groups: LinuxGroup[] = [
+    { id: "standard", title: "Standard Linux", sizes: sizes.filter((size) => !size.full) },
+    { id: "full", title: "Full Linux", sizes: sizes.filter((size) => size.full) },
+  ];
+  return groups.filter((group) => group.sizes.length > 0);
+}
 
 export type PricingView = {
   v3: boolean;
@@ -70,6 +89,8 @@ export type PricingView = {
   creditsLabel: (shown: number) => string;
   /** The machines that use credits, in the order the page lists them: the hourly sizes, the Mac (when open), the iPhone. */
   machines: Machine[];
+  /** Every Linux size, Small included, as the rate table groups them. */
+  linux: LinuxGroup[];
   /** Free's Small for an hour, in shown credits: free with ads, a rate without. */
   freeSmall: ShownPrice;
   /** Small is free on Free too, with ads or not (the server's ad switch does not reach everyone): free on every plan. */
@@ -99,7 +120,6 @@ function sizeMachine(size: PricingSize, scale: number, ads: SiteAds | null, with
     id: size.id,
     name: size.machine,
     specs: size.specs,
-    use: size.use,
     per: "hour",
     price: { now, struck: withAds && ad !== full ? full : null },
     storedRate: now / scale,
@@ -112,12 +132,12 @@ function minuteMachine(id: "mac" | "iphone", storedPerMinute: number, scale: num
   const ad = ads ? adPriceOf(full, ads.discountPct) : full;
   const now = withAds ? ad : full;
   return id === "mac"
-    ? { id, name: "Mac", specs: "6 CPUs, 8 GB, Xcode", use: "Mac and iPhone builds", per: "minute", price: { now, struck: withAds && ad !== full ? full : null }, storedRate: now / scale, kind: "mac" }
-    : { id, name: "iOS Simulator", specs: "An iPhone in the cloud", use: "No Mac needed", per: "minute", price: { now, struck: withAds && ad !== full ? full : null }, storedRate: now / scale, kind: "iphone" };
+    ? { id, name: "Mac", specs: "6 CPUs, 8 GB, Xcode", per: "minute", price: { now, struck: withAds && ad !== full ? full : null }, storedRate: now / scale, kind: "mac" }
+    : { id, name: "iOS Simulator", specs: "An iPhone in the cloud", per: "minute", price: { now, struck: withAds && ad !== full ? full : null }, storedRate: now / scale, kind: "iphone" };
 }
 
 /** The view for one answer of the server and one position of the control. Pure, so the numbers table can be checked. */
-export function pricingViewFor(offer: SiteOffer, adsOnChoice: boolean): PricingView {
+export function pricingViewFor(offer: SiteOffer, adsOnChoice: boolean, sizes: readonly PricingSize[] = PRICING_SIZES): PricingView {
   const v3 = offer.v3;
   const ads = offer.v3 ? offer.ads : null;
   const withAds = ads != null && adsOnChoice;
@@ -125,7 +145,7 @@ export function pricingViewFor(offer: SiteOffer, adsOnChoice: boolean): PricingV
   const credits = (stored: number) => Math.round(stored * scale);
   const creditsLabel = (shown: number) => `${formatCount(shown)} ${shown === 1 ? "credit" : "credits"}`;
 
-  const machines: Machine[] = HOURLY_SIZES.map((size) => sizeMachine(size, scale, ads, withAds));
+  const machines: Machine[] = sizes.filter((size) => size.rate > 0).map((size) => sizeMachine(size, scale, ads, withAds));
   if (offer.v3 && offer.mac) machines.push(minuteMachine("mac", MAC_MILLI_PER_MINUTE / 1000, scale, ads, withAds));
   machines.push(minuteMachine("iphone", v3 ? PHONE_MILLI_PER_MINUTE_V3 / 1000 : PHONE_CREDITS_PER_MINUTE, scale, ads, withAds));
 
@@ -152,6 +172,7 @@ export function pricingViewFor(offer: SiteOffer, adsOnChoice: boolean): PricingV
     credits,
     creditsLabel,
     machines,
+    linux: linuxGroupsOf(sizes),
     freeSmall,
     freeSmallFree: v3 && smallFull === 0,
     timeOn,

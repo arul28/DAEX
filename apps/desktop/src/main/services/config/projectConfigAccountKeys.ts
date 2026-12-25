@@ -3,6 +3,9 @@ import { credentialKeyNames } from "../../../shared/credentialKeys";
 import type { ProjectConfigFile } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 import { TOGGLEABLE_PROVIDERS } from "../../../shared/providerEnablement";
+import { isRecord } from "../../../shared/guards";
+
+export { isRecord };
 
 /**
  * Which settings of a project's `local.yaml` follow the ADE account, and how each
@@ -87,9 +90,6 @@ type CollectionSpec = {
   path: readonly string[];
   label: (id: string, item: unknown) => string;
 };
-
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
 /**
  * The relay's cap on one setting's JSON (`MAX_SETTING_VALUE_BYTES`). A larger

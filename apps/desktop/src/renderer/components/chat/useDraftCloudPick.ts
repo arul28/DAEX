@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { useAppStore, useAppStoreApi, type WorkDraftCloudTarget } from "../../state/appStore";
 
 function draftCloudTargetOf(picked: {
   ade: boolean;
   adeLaneId: string | null;
-  adeSizeId: CloudTierId | null;
+  adeSizeId: CloudSizeId | null;
   cursor: boolean;
   devin: boolean;
 }): WorkDraftCloudTarget | null {
@@ -53,7 +53,7 @@ export function useDraftCloudPick({
   keeps: boolean;
   adePicked: boolean;
   adeLaneId: string | null;
-  adeSizeId: CloudTierId | null;
+  adeSizeId: CloudSizeId | null;
   cursorPicked: boolean;
   devinPicked: boolean;
   cursorCanLaunch: boolean;

@@ -14,7 +14,7 @@ import {
 } from "../../../../shared/adeCloud";
 import { borrowedComputerName } from "../../../../shared/cloudRunnerDeleteWords";
 import type { CloudLaneMachine, CloudLaneWithoutComputer } from "../../../../shared/cloudLaneLaunch";
-import { cloudTierHoursAt, cloudTierOfMachine, cloudTierRank, cloudTiers, type CloudTier } from "../../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeRank, cloudTierHoursAt, cloudTierOfMachine, cloudTierOfShape, cloudTiers, type CloudTier } from "../../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, cloudWholeParts, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import {
   cloudAdsViewOf,
@@ -151,7 +151,8 @@ export function dashLanes(input: {
   without: readonly CloudLaneWithoutComputer[];
   now: number;
 }): DashLane[] {
-  const tiers = cloudTiers(cloudCatalogOf(input.account));
+  // Offered or not: a row says what its computer runs at.
+  const tiers = cloudAllSizes(cloudCatalogOf(input.account));
   const words = cloudUnitWords(input.account);
   const idle = new Map((input.account?.dueForDeletion ?? []).map((entry) => [entry.instanceId, entry]));
   const priced = cloudPricingOf(input.account) != null;
@@ -182,7 +183,7 @@ export function dashLanes(input: {
         instanceId: machine.instanceId,
         name: machine.lane?.laneName ?? noLaneName(machine),
         tier,
-        tierRank: tier ? cloudTierRank(tier.id) : 1,
+        tierRank: tier ? cloudSizeRank(tier) : 0,
         // Under Pricing v3 the "Costs now" cell says the price; the size stands alone.
         rateLabel: priced ? null
           : mac ? macOffer ? cloudMacRateText(macOffer, words) : null
@@ -209,13 +210,13 @@ export function dashLanes(input: {
   const withoutComputer = input.without
     .filter((lane) => !known.has(lane.laneId))
     .map((lane): DashLane => {
-      const tier = tiers.find((entry) => entry.type === lane.type && entry.cpu === lane.cpu && entry.memoryGb === lane.memoryGb) ?? null;
+      const tier = lane.type === "mac" ? null : cloudTierOfShape(lane, tiers);
       return {
         key: `none:${lane.laneId}`,
         instanceId: null,
         name: lane.laneName,
         tier,
-        tierRank: tier ? cloudTierRank(tier.id) : 1,
+        tierRank: tier ? cloudSizeRank(tier) : 0,
         // No computer, so nothing uses credits: the size is the one its next computer starts at.
         rateLabel: null,
         price: null,

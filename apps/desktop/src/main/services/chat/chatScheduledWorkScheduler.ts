@@ -6,6 +6,7 @@ import {
 } from "../../../shared/chatAutoResume";
 import { BRAND } from "../../../shared/brand";
 import { MADE_ELSEWHERE_OUTCOME_SUMMARY, type TimersStartedHere } from "./timersStartedHere";
+import { readRecord } from "../../../shared/guards";
 
 export { nextChatScheduledCronFireAt };
 
@@ -511,12 +512,6 @@ const defaultTimers: ChatScheduledWorkTimerApi = {
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value != null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 function readTimestamp(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value !== "string") return undefined;
@@ -525,7 +520,7 @@ function readTimestamp(value: unknown): number | undefined {
 }
 
 function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
-  const record = asRecord(value);
+  const record = readRecord(value);
   if (!record) return null;
   if (typeof record.id !== "string" || !record.id) return null;
   if (typeof record.sessionId !== "string" || !record.sessionId) return null;
@@ -607,7 +602,7 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
 const UNSTARTED_FIRE_SETTLE_MS = 60_000;
 
 function normalizeState(value: unknown): ChatScheduledWorkState {
-  const record = asRecord(value);
+  const record = readRecord(value);
   const schedules = Array.isArray(record?.schedules)
     ? record.schedules.map(normalizeSchedule).filter((item): item is ChatScheduledWorkRecord => item != null)
     : [];
@@ -615,16 +610,16 @@ function normalizeState(value: unknown): ChatScheduledWorkState {
     ? record.pausedSessionIds.filter((item): item is string => typeof item === "string" && item.length > 0)
     : [];
   const sessionPauseChanges: Record<string, number> = {};
-  for (const [sessionId, raw] of Object.entries(asRecord(record?.sessionPauseChanges) ?? {})) {
+  for (const [sessionId, raw] of Object.entries(readRecord(record?.sessionPauseChanges) ?? {})) {
     const at = readTimestamp(raw);
     if (sessionId && at != null) sessionPauseChanges[sessionId] = at;
   }
   const unattended: Record<string, ChatScheduledWorkUnattendedLedger> = {};
-  const rawUnattended = asRecord(record?.unattended);
+  const rawUnattended = readRecord(record?.unattended);
   const count = (value: unknown): number =>
     typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
   for (const [sessionId, raw] of Object.entries(rawUnattended ?? {})) {
-    const entry = asRecord(raw);
+    const entry = readRecord(raw);
     if (!sessionId || !entry) continue;
     const autoResumeFailures = count(entry.autoResumeFailures);
     const ledger: ChatScheduledWorkUnattendedLedger = {

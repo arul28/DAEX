@@ -5,6 +5,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openReadOnlyDatabase } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { unansweringRootOf } from "../../../../desktop/src/main/services/state/unansweringRoots";
+import { createMultiProjectRpcRequestHandler } from "../../multiProjectRpcServer";
+import { folderIsNotAnswering } from "./projectFolderPresence";
+import { ProjectRegistry } from "./projectRegistry";
 import {
   onProjectRootStorageWaitChange,
   PROJECT_ROOT_PROBE_INTERVAL_MS,
@@ -42,6 +45,62 @@ function stallCapableDrive(): { drive: string; id: string } {
       : `/mnt/${id}`;
   return { drive, id };
 }
+
+// One blocking read of such a folder holds the brain, for every project and every client.
+it("lists a project on a mount that never answers, with its saved origin, and never reads its folder on the event loop", async () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-hung-list-")));
+  vi.stubEnv("ADE_HOME", path.join(root, "home"));
+  try {
+    const hung = path.join(root, "hung");
+    fs.mkdirSync(path.join(hung, ".git"), { recursive: true });
+    const origin = "https://github.com/example/hung.git";
+    fs.writeFileSync(path.join(hung, ".git", "config"), `[remote "origin"]\n\turl = ${origin}\n`);
+    const registry = new ProjectRegistry();
+    const { projectId } = registry.add(hung, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    registry.setFolderReadSkip((_projectId, rootPath) => folderIsNotAnswering(rootPath));
+    const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry });
+    await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { clientInfo: { name: "ade-cli" }, identity: { callerId: "cli", role: "cto" } } });
+
+    // The mount stops: a read off the event loop never ends, and one on it is recorded.
+    const heldTheBrain: string[] = [];
+    const inHung = (target: unknown): boolean => typeof target === "string" && target.startsWith(hung);
+    // Enough such reads take every thread of the pool: the project list's own file waits behind them too.
+    const waits = (target: unknown): boolean => inHung(target) || String(target).endsWith("projects.json");
+    const giveUp: Array<() => void> = [];
+    for (const name of ["stat", "lstat", "readFile", "readdir", "realpath"] as const) {
+      const real = fs.promises[name] as (...args: unknown[]) => Promise<unknown>;
+      vi.spyOn(fs.promises, name).mockImplementation(((...args: unknown[]) =>
+        waits(args[0]) ? new Promise((_resolve, reject) => giveUp.push(() => reject(Object.assign(new Error("gone"), { code: "ENOENT" })))) : real.apply(fs.promises, args)) as never);
+    }
+    for (const name of ["statSync", "lstatSync", "existsSync", "readFileSync", "readdirSync", "realpathSync"] as const) {
+      const real = fs[name] as (...args: unknown[]) => unknown;
+      vi.spyOn(fs, name).mockImplementation(Object.assign((...args: unknown[]) => {
+        if (inHung(args[0])) heldTheBrain.push(`${name} ${String(args[0])}`);
+        return real.apply(fs, args);
+      }, real) as never);
+    }
+    vi.setSystemTime(Date.now() + 60_000);
+    const list = () => handler({ jsonrpc: "2.0", id: 2, method: "projects.list", params: {} });
+    for (const answer of [await list(), await list()]) {
+      expect(answer).toMatchObject([{ projectId, gitOriginUrl: origin, folderState: "unknown", icon: { dataUrl: null } }]);
+    }
+    // Every other reader of the registry skips the folder too, from then on.
+    expect(registry.list()).toMatchObject([{ projectId, gitOriginUrl: origin }]);
+    expect(registry.get(projectId)?.gitOriginUrl).toBe(origin);
+    // The system gives up on the share much later and says "no such folder". That is still no disk that answers.
+    for (const end of giveUp.splice(0)) end();
+    await new Promise((resolve) => setImmediate(resolve));
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(registry.get(projectId)?.gitOriginUrl).toBe(origin);
+    await list();
+    expect(heldTheBrain).toEqual([]);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 describe("projectRootAccessMonitor", () => {
   afterEach(() => {

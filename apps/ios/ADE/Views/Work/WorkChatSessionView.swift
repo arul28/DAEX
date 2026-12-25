@@ -1557,6 +1557,8 @@ struct WorkChatSessionView: View, Equatable {
   /// Set on a Lead's chat only. Its live status sits above the composer
   /// (`leadWorkingFooter`) instead of in the thread.
   var leadConfig: SessionLeadConfig? = nil
+  /// The Lead's own status line, for its footer.
+  var leadStatusNote: String? = nil
   /// Set when this chat runs enough threads to be offered to become a Lead.
   var leadPromotion: WorkLeadPromotionOffer? = nil
   var onMakeLead: (@MainActor () async -> Void)? = nil
@@ -2039,6 +2041,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.workToolsEnabled == rhs.workToolsEnabled,
           lhs.ctoLive === rhs.ctoLive,
           lhs.leadConfig == rhs.leadConfig,
+          lhs.leadStatusNote == rhs.leadStatusNote,
           lhs.leadPromotion == rhs.leadPromotion,
           lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
           lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
@@ -3646,21 +3649,33 @@ struct WorkChatSessionView: View, Equatable {
     return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput }
   }
 
+  /// A child chat of the Lead that waits for the person. An open card in this
+  /// chat already says what is needed.
+  private var leadWaitingThreadName: String? {
+    guard leadConfig != nil, pendingInputs.isEmpty else { return nil }
+    return subagentSnapshots
+      .first { $0.needsInput && workChatInfoChildSessionId($0) != nil }
+      .map(workSubagentMeaningfulName)
+  }
+
   /// One quiet line above the composer while the Lead or its crew works.
   @ViewBuilder
   private var leadWorkingFooter: some View {
     if let leadConfig {
-      let crew = leadActiveCrew
+      let waitingThread = leadWaitingThreadName
       if let status = workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
-        activity: frame?.activityPresentation?.label,
-        crewNames: crew.map(workSubagentMeaningfulName)
+        waitingThread: waitingThread,
+        step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
+        statusNote: leadStatusNote,
+        crew: leadActiveCrew
       ) {
         WorkLeadWorkingFooter(
           lead: leadConfig,
           seed: session.id,
           status: status,
-          onOpen: isStreamingTurn && turnToolActivity.active != nil
+          appearance: waitingThread == nil ? .working : LeadAvatarAppearance(state: .blocked),
+          onOpen: waitingThread == nil && isStreamingTurn && turnToolActivity.active != nil
             ? { toolActivitySheet = .active }
             : onOpenChatInfo
         )
@@ -5363,6 +5378,7 @@ func workSubagentSnapshotsRenderSignature(_ snapshots: [WorkSubagentSnapshot]) -
     hasher.combine(snapshot.resultLanded)
     hasher.combine(snapshot.lastActivity)
     hasher.combine(snapshot.needsInput)
+    hasher.combine(snapshot.childStatusNote)
   }
   return hasher.finalize()
 }

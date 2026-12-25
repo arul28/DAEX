@@ -211,6 +211,8 @@ describe("lifecycle email guards", () => {
   it("launch_live: every eligible Clerk account, no holdout, the launch exclusions, a log row per send, and no send without the Product Hunt link", async () => {
     const data = sqliteD1();
     const env = environment(data.DB);
+    // More emails in one day than the free Resend plan has room for: the owner lifts the soft cap first.
+    data.exec("insert into cloud_settings (key, value, updated_at) values ('resend_daily_soft_cap', 'off', 1)");
     const [ok, optedOut, newsOut, team, winbackSent, winbackHeld, recentLifecycle, oldLifecycle, recentWelcome, pendingWelcome, oldWelcome] = await pickIds("l", false, 11, "launch_live");
     // In the 10% every other campaign holds out: this one has no holdout, so it gets the email.
     const [held] = await pickIds("lh", true, 1, "launch_live");
@@ -465,6 +467,8 @@ describe("lifecycle email guards", () => {
     vi.setSystemTime(now);
     const data = sqliteD1();
     const env = environment(data.DB);
+    // More emails in one day than the free Resend plan has room for: the owner lifts the soft cap first.
+    data.exec("insert into cloud_settings (key, value, updated_at) values ('resend_daily_soft_cap', 'off', 1)");
     const reached = ["ok", "dormantComputer", "lost", "lostAgain", ...Array.from({ length: 50 }, (_, index) => `fill${index}`)].map((name) => `user_${name}`);
     // In the 10% other campaigns hold out: this one has no holdout.
     reached.push(...await pickIds("uh", true, 1, "no_github_unlocked"));

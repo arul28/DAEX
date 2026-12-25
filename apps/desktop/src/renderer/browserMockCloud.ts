@@ -166,8 +166,15 @@ function heldReasonPreview(kind: string | null): string {
   }
 }
 
-/** The server's own catalog (Pricing v2 numbers), with every plan offered. */
-const CATALOG: CloudAccountState["catalog"] = cloudCatalog({ pro: true, max: true });
+/**
+ * The server's own catalog (Pricing v2 numbers), with every plan offered.
+ * `?mockSizes=all` offers every size but the retired ones, whatever `plans.ts` offers today.
+ */
+const CATALOG: CloudAccountState["catalog"] = (() => {
+  const catalog = cloudCatalog({ pro: true, max: true });
+  if (new URLSearchParams(INITIAL_SEARCH).get("mockSizes") !== "all") return catalog;
+  return { ...catalog, sizes: catalog.sizes.map((size) => ({ ...size, offered: !["vm-2x4", "vm-4x32"].includes(size.id!) })) };
+})();
 
 type LaneSpec = {
   id: string;

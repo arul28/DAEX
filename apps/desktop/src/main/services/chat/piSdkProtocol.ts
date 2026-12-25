@@ -9,6 +9,7 @@ import type { ProviderCompactionSettings } from "../../../shared/compactionSetti
 import type { AgentChatUsageAccountKind } from "../../../shared/types/chat";
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
 import { PI_THINKING_LEVELS } from "../../../shared/piThinkingLevels";
+import { isRecord } from "../../../shared/guards";
 
 export const PI_SDK_PROTOCOL_VERSION = 2 as const;
 export const PI_SDK_MIN_NODE = "22.19.0" as const;
@@ -475,10 +476,6 @@ export type PiSdkWorkerResponse =
       detail?: JsonValue;
     }
   | { protocolVersion: typeof PI_SDK_PROTOCOL_VERSION; type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; detail?: JsonValue };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;

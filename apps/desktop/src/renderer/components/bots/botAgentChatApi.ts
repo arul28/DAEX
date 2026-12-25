@@ -27,6 +27,7 @@ import { CLOUD_COMPUTER_MOVING_CODE } from "../../../../../account-directory/src
 import type { ChatEventWait } from "../../../shared/chatEventWait";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { BRAND } from "../../../shared/brand";
+import { cloudSizeFieldsOf, cloudSizeOfFields } from "../../../shared/cloudTiers";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { machineScopePin } from "../../../shared/machineScope";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotComputerGoneSend, isBotQueuedSend, type BotChatPushPayload, type BotId, type BotMachineTarget, type BotQueuedSend, type BotsCallMethod } from "../../../shared/types/bots";
@@ -650,11 +651,10 @@ function clearDeadCloudHome(botId: BotId): Promise<void> {
   // The launch that made it is over with it: the next start is a new one.
   noteBotActiveLaunchId(botId, null);
   const home = botsSnapshot().byId.get(botId)?.home;
-  const sizeId = home?.kind === "cloud" ? home.sizeId : null;
   return writeBotPart({
     part: "home",
     botId,
-    value: { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, ...(sizeId ? { sizeId } : {}), chosenAt: new Date().toISOString() },
+    value: { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, ...(home?.kind === "cloud" ? cloudSizeFieldsOf(home) : {}), chosenAt: new Date().toISOString() },
   });
 }
 
@@ -674,7 +674,7 @@ async function startWebLaunchFor(botId: BotId, messageId: string): Promise<boole
     name: bot?.name || BRAND.BOT_NOUN,
     projectOrigin: bot?.project?.origin ?? null,
     messageId,
-    sizeId: bot?.home?.kind === "cloud" ? bot.home.sizeId ?? null : null,
+    sizeId: bot?.home?.kind === "cloud" ? cloudSizeOfFields(bot.home) : null,
   });
   const cachedLaunchId = getBotActiveLaunchId(botId);
   let launchId = cachedLaunchId ?? makeLaunchId();
