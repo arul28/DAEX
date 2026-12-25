@@ -108,6 +108,12 @@ import { runWithConcurrency } from "../../../shared/concurrency";
 import { BRAND } from "../../../shared/brand";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
+import {
+  classifyPureLockfileNodeInstallCommand,
+  hasInstallLifecycleScripts,
+  installedDepRoot,
+  npmInstallMatchesLockfile,
+} from "./hotSpareFs";
 import type { LaneHotSparePool } from "./hotSparePool";
 import {
   resolveSetupScriptConfig,
@@ -774,126 +780,15 @@ export function createLaneEnvironmentService({
     return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
-  // Any command runs here, like the setup script beside it. Both come only
-  // from this machine's `local.yaml` (a lane template or the project's
-  // lane config), never from the repo, so an allowlist guarded nothing and
-  // only stopped tools it did not list (uv, pod, mise, make, …).
-  function classifyPureLockfileNodeInstallCommand(
-    command: string[],
-  ): { isPure: boolean; ignoreScripts: boolean } {
-    if (command.length === 0) return { isPure: false, ignoreScripts: false };
-    const bin = path.basename(command[0]!).toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "");
-    const rawArgs = command.slice(1);
-    const ignoreScripts = rawArgs.includes("--ignore-scripts");
-    const args = rawArgs.filter((a) => a !== "--ignore-scripts");
-    if (bin === "npm" && args.length === 1 && (args[0] === "ci" || args[0] === "install")) {
-      return { isPure: true, ignoreScripts };
-    }
-    if (
-      (bin === "pnpm" || bin === "yarn" || bin === "bun") &&
-      args.length === 2 &&
-      args[0] === "install" &&
-      args[1] === "--frozen-lockfile"
-    ) {
-      return { isPure: true, ignoreScripts };
-    }
-    return { isPure: false, ignoreScripts: false };
-  }
-
-  const INSTALL_LIFECYCLE_SCRIPT_KEYS = ["preinstall", "install", "postinstall", "prepare"] as const;
-
-  function packageJsonHasInstallLifecycleScripts(pkgJsonPath: string): boolean {
-    let parsed: { scripts?: Record<string, unknown>; workspaces?: unknown };
-    try {
-      parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
-        scripts?: Record<string, unknown>;
-        workspaces?: unknown;
-      };
-    } catch {
-      // Fail closed: if package.json is missing or unreadable, keep install running.
-      return true;
-    }
-    const scripts = parsed?.scripts;
-    if (scripts && typeof scripts === "object") {
-      for (const key of INSTALL_LIFECYCLE_SCRIPT_KEYS) {
-        const val = scripts[key];
-        if (typeof val === "string" && val.trim().length > 0) return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * True if `pkgDir/package.json` (or any workspace package it declares) has
-   * `preinstall` / `install` / `postinstall` / `prepare` lifecycle scripts that
-   * may generate files outside `node_modules`. Fails closed on unreadable JSON
-   * or complex workspace globs so required install-script outputs are never skipped.
-   */
-  function hasInstallLifecycleScripts(pkgDir: string): boolean {
-    const rootPkgPath = path.join(pkgDir, "package.json");
-    if (packageJsonHasInstallLifecycleScripts(rootPkgPath)) return true;
-
-    // pnpm workspaces are declared in pnpm-workspace.yaml rather than
-    // package.json; fail closed so workspace postinstall scripts still run.
-    if (
-      fs.existsSync(path.join(pkgDir, "pnpm-workspace.yaml")) ||
-      fs.existsSync(path.join(pkgDir, "pnpm-workspace.yml"))
-    ) {
-      return true;
-    }
-
-    let parsed: { workspaces?: unknown };
-    try {
-      parsed = JSON.parse(fs.readFileSync(rootPkgPath, "utf8")) as { workspaces?: unknown };
-    } catch {
-      return true;
-    }
-    const rawWorkspaces = Array.isArray(parsed.workspaces)
-      ? parsed.workspaces
-      : parsed.workspaces &&
-          typeof parsed.workspaces === "object" &&
-          Array.isArray((parsed.workspaces as { packages?: unknown }).packages)
-        ? (parsed.workspaces as { packages: unknown[] }).packages
-        : null;
-    if (!rawWorkspaces || rawWorkspaces.length === 0) return false;
-
-    for (const pattern of rawWorkspaces) {
-      if (typeof pattern !== "string") return true;
-      const trimmed = pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-      if (!trimmed || trimmed.startsWith("!")) continue;
-      if (trimmed.includes("**") || trimmed.includes("?") || trimmed.includes("[")) {
-        return true;
-      }
-      if (trimmed.endsWith("/*")) {
-        const parentRel = trimmed.slice(0, -2);
-        if (parentRel.includes("*")) return true;
-        const parentDir = path.join(pkgDir, ...parentRel.split("/"));
-        let entries: fs.Dirent[];
-        try {
-          entries = fs.readdirSync(parentDir, { withFileTypes: true });
-        } catch {
-          return true;
-        }
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          const wsPkg = path.join(parentDir, entry.name, "package.json");
-          if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
-        }
-      } else if (trimmed.includes("*")) {
-        return true;
-      } else {
-        const wsPkg = path.join(pkgDir, ...trimmed.split("/"), "package.json");
-        if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
-      }
-    }
-    return false;
-  }
-
   function seedSnapshotWorktree(worktreePath: string): boolean {
     if (!isAdeCloudComputer() || !readCloudSnapshotEnv()) return false;
     return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
   }
 
+  // Any command runs here, like the setup script beside it. Both come only
+  // from this machine's `local.yaml` (a lane template or the project's
+  // lane config), never from the repo, so an allowlist guarded nothing and
+  // only stopped tools it did not list (uv, pod, mise, make, …).
   async function installDependencies(
     worktreePath: string,
     deps: LaneDependencyInstallConfig[],
@@ -938,11 +833,12 @@ export function createLaneEnvironmentService({
       if (
         hotSparePool &&
         installClass.isPure &&
-        (installClass.ignoreScripts || !hasInstallLifecycleScripts(cwd))
+        (installClass.ignoreScripts || !hasInstallLifecycleScripts(cwd)) &&
+        // Last of these: it reads both lockfiles.
+        (installClass.manager !== "npm" || npmInstallMatchesLockfile(cwd))
       ) {
-        const relCwd = path.relative(worktreePath, cwd).split(path.sep).join("/");
-        const nodeModulesRel = relCwd && relCwd !== "." ? `${relCwd}/node_modules` : "node_modules";
-        if (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, "install")) {
+        const nodeModulesRel = installedDepRoot(dep.cwd);
+        if (nodeModulesRel && await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, "install")) {
           logger.info("lane_env_init.dependency_reused_from_spare", {
             laneId,
             command: commandLabel(dep.command.join(" ")),

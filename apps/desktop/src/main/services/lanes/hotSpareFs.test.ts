@@ -1,0 +1,240 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
+import {
+  classifyPureLockfileNodeInstallCommand,
+  cloneEntryPreservingSymlinks,
+  lockfilesDifferOnlyInLineEndings,
+  npmInstallMatchesLockfile,
+  npmInstallTime,
+} from "./hotSpareFs";
+
+const tempDirs: string[] = [];
+
+function tempDir(): string {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "daex-spare-fs-")));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function write(root: string, rel: string, content: unknown): string {
+  const file = path.join(root, ...rel.split("/"));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content));
+  return file;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
+
+describe("classifyPureLockfileNodeInstallCommand", () => {
+  it.each([
+    ["npm ci", false],
+    ["npm.cmd ci --prefer-offline --no-audit --no-fund", false],
+    ["npm --silent install --offline --no-progress --loglevel=error", false],
+    ["npm ci --no-audit --ignore-scripts", true],
+    ["pnpm install --frozen-lockfile --prefer-offline --silent", false],
+    ["yarn install --frozen-lockfile --no-progress --ignore-scripts", true],
+    ["bun install --frozen-lockfile --silent", false],
+  ])("%s installs just the lockfile", (command, ignoreScripts) => {
+    expect(classifyPureLockfileNodeInstallCommand(command.split(" "))).toMatchObject({ isPure: true, ignoreScripts });
+  });
+
+  it.each([
+    "--registry=https://example.test", "--registry https://example.test", "--prefix apps/web", "--prefix=apps/web", "-C apps/web",
+    "--workspace=web", "-w web", "--workspaces", "--include-workspace-root", "--omit=dev", "--include=optional", "--production",
+    "--only=prod", "--dev", "--legacy-peer-deps", "--strict-peer-deps", "--force", "-f", "--global", "-g", "--no-package-lock",
+    "--install-strategy=nested", "--install-links", "--os=linux", "--cpu=x64", "--dry-run", "--no-optional", "--no-bin-links",
+    "--no-ignore-scripts", "--ignore-scripts=false", "--ignore-scripts false", "--no-audit false", "--loglevel", "--loglevel=nonsense",
+    "left-pad", "./local", "-- --no-audit", "--", "&& rm -rf x", "; echo x", "| cat", "$(x)", "--NO-AUDIT", "--no-audit;x", "",
+  ])("an npm install with '%s' always runs", (extra) => {
+    for (const verb of ["ci", "install"]) {
+      expect(classifyPureLockfileNodeInstallCommand(["npm", verb, "--no-audit", ...extra.split(" ")]).isPure).toBe(false);
+    }
+  });
+
+  it.each([
+    "", "npm", "npm --silent", "npm run ci", "npx ci", "node ci", "pnpm install", "pnpm ci", "yarn --frozen-lockfile",
+    "bun install", "pnpm install --frozen-lockfile --no-audit", "pnpm install --frozen-lockfile --filter web", "constructor ci",
+  ])("'%s' is not a lockfile install", (command) => {
+    expect(classifyPureLockfileNodeInstallCommand(command ? command.split(" ") : []).isPure).toBe(false);
+  });
+});
+
+describe("cloneEntryPreservingSymlinks", () => {
+  it("copies a big tree a few files at a time, with links kept as links and no file shared", async () => {
+    const root = tempDir();
+    const src = path.join(root, "src");
+    const outside = path.join(root, "outside");
+    write(outside, "secret.txt", "outside");
+    for (let i = 0; i < 40; i += 1) write(src, `pkg-${i % 5}/lib/f${i}.js`, `content ${i}`);
+    write(src, "z-last/index.js", "z");
+    fs.mkdirSync(path.join(src, "empty"));
+    // A junction on Windows, which any user may make.
+    createTestDirectoryLink(outside, path.join(src, "a-outside"));
+    createTestDirectoryLink(path.join(root, "gone"), path.join(src, "a-dangling"));
+    if (symlinksSupported) {
+      // Made before its folder is copied: Windows needs to know it is a folder link.
+      fs.symlinkSync("z-last", path.join(src, "a-relative"), "dir");
+      fs.symlinkSync(path.join("z-last", "index.js"), path.join(src, "a-file-link"), "file");
+    }
+    if (process.platform !== "win32") fs.chmodSync(path.join(src, "z-last", "index.js"), 0o755);
+
+    let running = 0;
+    let most = 0;
+    const copyFile = fs.promises.copyFile;
+    vi.spyOn(fs.promises, "copyFile").mockImplementation(async (...args: Parameters<typeof fs.promises.copyFile>) => {
+      most = Math.max(most, (running += 1));
+      try {
+        await copyFile(...args);
+      } finally {
+        running -= 1;
+      }
+    });
+    const dst = path.join(root, "dst");
+    await cloneEntryPreservingSymlinks(src, dst, { concurrency: 4 });
+
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(4);
+    for (let i = 0; i < 40; i += 1) {
+      const rel = path.join(`pkg-${i % 5}`, "lib", `f${i}.js`);
+      expect(fs.readFileSync(path.join(dst, rel), "utf8")).toBe(`content ${i}`);
+      expect(fs.statSync(path.join(dst, rel)).nlink).toBe(1);
+    }
+    expect(fs.readdirSync(dst).sort()).toEqual(fs.readdirSync(src).sort());
+    for (const name of fs.readdirSync(src).filter((entry) => fs.lstatSync(path.join(src, entry)).isSymbolicLink())) {
+      expect(fs.lstatSync(path.join(dst, name)).isSymbolicLink()).toBe(true);
+      expect(path.resolve(fs.readlinkSync(path.join(dst, name)))).toBe(path.resolve(fs.readlinkSync(path.join(src, name))));
+    }
+    expect(fs.readFileSync(path.join(dst, "a-outside", "secret.txt"), "utf8")).toBe("outside");
+    if (symlinksSupported) {
+      // It leads into the copy, not back to the source.
+      fs.writeFileSync(path.join(dst, "z-last", "index.js"), "edited");
+      expect(fs.readFileSync(path.join(dst, "a-relative", "index.js"), "utf8")).toBe("edited");
+      expect(fs.readFileSync(path.join(dst, "a-file-link"), "utf8")).toBe("edited");
+    }
+    expect(fs.readFileSync(path.join(src, "z-last", "index.js"), "utf8")).toBe("z");
+    if (process.platform !== "win32") expect(fs.statSync(path.join(dst, "z-last", "index.js")).mode & 0o777).toBe(0o755);
+  });
+
+  it("tries a briefly refused file again, and a lasting error ends the copy with nothing still running", async () => {
+    const src = path.join(tempDir(), "src");
+    for (let i = 0; i < 30; i += 1) write(src, `f${i}.js`, String(i));
+    const copyFile = fs.promises.copyFile;
+    const refuse = (code: string) => Object.assign(new Error(code), { code });
+    const spy = vi.spyOn(fs.promises, "copyFile").mockRejectedValueOnce(refuse(process.platform === "win32" ? "EBUSY" : "EMFILE"));
+    await cloneEntryPreservingSymlinks(src, `${src}-retried`);
+    expect(fs.readdirSync(`${src}-retried`)).toHaveLength(30);
+
+    let running = 0;
+    spy.mockClear();
+    spy.mockImplementation(async (from, to, mode) => {
+      if (String(from).endsWith("f20.js")) throw refuse("ENOSPC");
+      running += 1;
+      await copyFile(from, to, mode);
+      running -= 1;
+    });
+    await expect(cloneEntryPreservingSymlinks(src, `${src}-failed`, { concurrency: 4 })).rejects.toMatchObject({ code: "ENOSPC" });
+    expect(running).toBe(0);
+    expect(spy.mock.calls.length).toBeLessThan(30);
+  });
+
+  it("stops when it is aborted", async () => {
+    const src = path.join(tempDir(), "src");
+    for (let i = 0; i < 30; i += 1) write(src, `f${i}.js`, String(i));
+    const abort = new AbortController();
+    const copyFile = fs.promises.copyFile;
+    const spy = vi.spyOn(fs.promises, "copyFile").mockImplementation(async (...args: Parameters<typeof fs.promises.copyFile>) => {
+      abort.abort(new Error("stopped"));
+      await copyFile(...args);
+    });
+    await expect(cloneEntryPreservingSymlinks(src, `${src}-dst`, { signal: abort.signal, concurrency: 4 })).rejects.toThrow("stopped");
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(4);
+  });
+});
+
+it("lockfiles of two checkouts are the same but for line endings, and only then", () => {
+  const root = tempDir();
+  const checkout = (name: string, files: Record<string, string>) => {
+    for (const [rel, content] of Object.entries(files)) write(root, `${name}/${rel}`, content);
+    return { root: path.join(root, name), relPaths: Object.keys(files) };
+  };
+  const lf = checkout("lf", { "apps/web/package-lock.json": "{\n  1\n}\n", "package-lock.json": "{}\n" });
+  expect(lockfilesDifferOnlyInLineEndings(lf, checkout("crlf", { "apps/web/package-lock.json": "{\r\n  1\r\n}\r\n", "package-lock.json": "{}\r\n" }))).toBe(true);
+  expect(lockfilesDifferOnlyInLineEndings(lf, checkout("other", { "apps/web/package-lock.json": "{\n  2\n}\n", "package-lock.json": "{}\n" }))).toBe(false);
+  expect(lockfilesDifferOnlyInLineEndings(lf, checkout("fewer", { "package-lock.json": "{}\n" }))).toBe(false);
+  // A binary lockfile has no line endings.
+  expect(lockfilesDifferOnlyInLineEndings(checkout("bin1", { "bun.lockb": "a\nb" }), checkout("bin2", { "bun.lockb": "a\r\nb" }))).toBe(false);
+});
+
+describe("an npm install a copy may stand in for", () => {
+  const LATER = new Date(Date.now() + 60_000);
+  const pkg = (version: string, extra: object = {}) => ({ version, resolved: `https://r.test/${version}.tgz`, integrity: `sha512-${version}`, ...extra });
+
+  /** A finished install: \`a\`, \`@s/b\` with its own \`a\`, and an optional package for another system left out. */
+  function installed(): string {
+    const dir = tempDir();
+    const packages = { "node_modules/a": pkg("1.0.0"), "node_modules/@s/b": pkg("2.0.0"), "node_modules/@s/b/node_modules/a": pkg("0.9.0") };
+    write(dir, "package.json", { name: "app", dependencies: { a: "^1.0.0", "@s/b": "2" } });
+    for (const folder of Object.keys(packages)) write(dir, `${folder}/index.js`, folder);
+    write(dir, "node_modules/.bin/a", "#!/bin/sh");
+    write(dir, "package-lock.json", {
+      lockfileVersion: 3,
+      packages: { "": { name: "app", dependencies: { "@s/b": "2", a: "^1.0.0" } }, ...packages, "node_modules/other-os": pkg("3.0.0", { optional: true }) },
+    });
+    write(dir, "node_modules/.package-lock.json", { lockfileVersion: 3, packages });
+    return dir;
+  }
+  const editJson = (dir: string, rel: string, edit: (value: any) => void) => {
+    const file = path.join(dir, ...rel.split("/"));
+    const { mtime } = fs.statSync(file);
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    edit(value);
+    fs.writeFileSync(file, JSON.stringify(value));
+    // The content alone must give it away.
+    fs.utimesSync(file, mtime, mtime);
+  };
+
+  it("accepts the install, also after a tool adds its cache", async () => {
+    const dir = installed();
+    const at = await npmInstallTime(dir);
+    expect(at).toBe(fs.statSync(path.join(dir, "node_modules", ".package-lock.json")).mtimeMs);
+    fs.utimesSync(write(dir, "node_modules/.vite/deps/a.js", "cache"), LATER, LATER);
+    expect(await npmInstallTime(dir)).toBe(at);
+  });
+
+  it.each<[string, (dir: string) => void]>([
+    ["the lockfile has another version", (dir) => editJson(dir, "package-lock.json", (lock) => { lock.packages["node_modules/a"] = pkg("1.0.1"); })],
+    ["the lockfile has the same version with other content", (dir) => editJson(dir, "package-lock.json", (lock) => { lock.packages["node_modules/a"].integrity = "sha512-x"; })],
+    ["the lockfile has a package more", (dir) => editJson(dir, "package-lock.json", (lock) => { lock.packages["node_modules/c"] = pkg("1.0.0"); })],
+    ["a package the lockfile dropped is still there", (dir) => editJson(dir, "package-lock.json", (lock) => { delete lock.packages["node_modules/@s/b/node_modules/a"]; })],
+    ["package.json asks for more than the lockfile", (dir) => editJson(dir, "package.json", (json) => { json.devDependencies = { c: "1" }; })],
+    ["a workspace is part of it", (dir) => editJson(dir, "package-lock.json", (lock) => { lock.packages["packages/w"] = { version: "1.0.0" }; })],
+    ["a package is a link", (dir) => editJson(dir, "package-lock.json", (lock) => { lock.packages["node_modules/a"].link = true; })],
+    ["a shrinkwrap says something else", (dir) => { write(dir, "npm-shrinkwrap.json", { packages: { "": {} } }); }],
+    ["the lockfile is from npm 6", (dir) => editJson(dir, "package-lock.json", (lock) => { delete lock.packages; })],
+    ["npm left no record", (dir) => fs.rmSync(path.join(dir, "node_modules", ".package-lock.json"))],
+    ["there is no lockfile here, as in a monorepo with one at its root", (dir) => fs.rmSync(path.join(dir, "package-lock.json"))],
+  ])("refuses it when %s", async (_why, change) => {
+    const dir = installed();
+    change(dir);
+    expect(npmInstallMatchesLockfile(dir)).toBe(false);
+    expect(await npmInstallTime(dir)).toBeNull();
+  });
+
+  it.each<[string, (dir: string) => void]>([
+    ["a file in it was edited since", (dir) => fs.utimesSync(path.join(dir, "node_modules", "@s", "b", "node_modules", "a", "index.js"), LATER, LATER)],
+    ["a file in it was added or deleted since", (dir) => fs.utimesSync(path.join(dir, "node_modules", "a"), LATER, LATER)],
+    ["a package was deleted", (dir) => fs.rmSync(path.join(dir, "node_modules", "@s", "b", "node_modules"), { recursive: true })],
+    ["the lockfile is newer and an optional package is missing", (dir) => fs.utimesSync(path.join(dir, "package-lock.json"), LATER, LATER)],
+    ["it holds code made from this checkout", (dir) => { write(dir, "node_modules/.prisma/client/index.js", "generated"); }],
+  ])("refuses to copy it when %s", async (_why, change) => {
+    const dir = installed();
+    change(dir);
+    expect(await npmInstallTime(dir)).toBeNull();
+  });
+});

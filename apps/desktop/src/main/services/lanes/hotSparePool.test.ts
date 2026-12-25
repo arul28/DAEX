@@ -18,6 +18,7 @@ import {
 import { inspectGitIndex, patchGitIndexStats } from "./gitIndexStatPatcher";
 import { checkHotSpareEligibility } from "./hotSpareEligibility";
 import {
+  configuredDepRootsFromProjectConfig,
   createLaneHotSparePool,
   renameWithWindowsRetry,
   writeDotGitFileSafe,
@@ -1060,6 +1061,93 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
 
     pool.stop();
     db.close();
+  });
+
+  it("a template's npm install is served from the spare, and runs again once a lockfile or package.json says otherwise", async () => {
+    const { repoRoot, worktreesDir } = initTestRepo("daex-deps-");
+    const web = path.join(repoRoot, "apps", "web");
+    const install = (version: string) => {
+      const packages = { "node_modules/a": { version, resolved: `https://r.test/a-${version}.tgz`, integrity: `sha512-${version}` } };
+      fs.mkdirSync(path.join(web, "node_modules", "a"), { recursive: true });
+      fs.writeFileSync(path.join(web, "node_modules", "a", "index.js"), version);
+      fs.writeFileSync(path.join(web, "node_modules", ".package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
+    };
+    const commitLockfile = (version: string) => {
+      const packages = { "": { dependencies: { a: "*" } }, "node_modules/a": { version, resolved: `https://r.test/a-${version}.tgz`, integrity: `sha512-${version}` } };
+      fs.writeFileSync(path.join(web, "package.json"), JSON.stringify({ name: "web", dependencies: { a: "*" } }));
+      fs.writeFileSync(path.join(web, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
+      gitSync(repoRoot, ["add", "-A"]);
+      gitSync(repoRoot, ["commit", "-m", `a ${version}`]);
+      return gitSync(repoRoot, ["rev-parse", "HEAD"]).trim();
+    };
+    fs.mkdirSync(web, { recursive: true });
+    commitLockfile("1.0.0");
+    install("1.0.0");
+    fs.mkdirSync(path.join(web, "node_modules", ".cache"));
+
+    const command = ["npm", "ci", "--offline", "--no-audit", "--no-fund"];
+    const effective = {
+      defaultLaneTemplate: "t",
+      laneTemplates: [{
+        id: "t",
+        name: "t",
+        dependencies: [
+          { command, cwd: "./apps/web/" },
+          // These run whatever is there, so a copy would only be deleted again.
+          { command: ["npm", "ci", "--prefix", "apps/api"] },
+          { command: ["pnpm", "install", "--frozen-lockfile"], cwd: "apps/pnpm" },
+          { command: ["npm", "ci"], cwd: "../outside" },
+        ],
+        setupScript: { commands: ["npm ci --prefix apps/other"] },
+      }],
+    } as never;
+    expect(configuredDepRootsFromProjectConfig(effective).map((root) => (typeof root === "string" ? root : root.path))).toEqual(["apps/web/node_modules"]);
+
+    const logger = createLogger();
+    const pool = createLaneHotSparePool({
+      projectRoot: repoRoot,
+      worktreesDir,
+      defaultBaseRef: "main",
+      logger,
+      getConfiguredDepRoots: () => configuredDepRootsFromProjectConfig(effective),
+      getFreeDiskBytesFn: async () => null,
+      defaultRacyWaitMs: 0,
+    });
+    const envService = createLaneEnvironmentService({ projectRoot: repoRoot, adeDir: path.join(repoRoot, ".ade"), logger, broadcastEvent: () => {}, hotSparePool: pool });
+    const claim = async (n: number) => {
+      const lane = { id: `${n}1111111-1111-4111-8111-111111111111`, name: `deps-${n}`, branchRef: `daex/deps-${n}`, worktreePath: path.join(worktreesDir, `deps-${n}`) };
+      const claimed = await pool.claimSpare({ laneId: lane.id, branchRef: lane.branchRef, startPoint: "main", targetWorktreePath: lane.worktreePath, branchPreexisted: false });
+      expect(claimed.hit).toBe(true);
+      return { lane: lane as never, web: path.join(lane.worktreePath, "apps", "web") };
+    };
+    const setUp = async (lane: never) => {
+      logger.events.length = 0;
+      const progress = await envService.initLaneEnvironment(lane, { dependencies: [{ command, cwd: "./apps/web/" }] }, {});
+      return { status: progress.overallStatus, reused: logger.events.some((e: { event: string }) => e.event === "lane_env_init.dependency_reused_from_spare") };
+    };
+
+    // The packages are in the spare, without the main checkout's cache, and the install is skipped.
+    expect(await pool.warmSpare()).toMatchObject({ warmed: true, depRoots: ["apps/web/node_modules"] });
+    const first = await claim(1);
+    expect(fs.readdirSync(path.join(first.web, "node_modules")).sort()).toEqual([".package-lock.json", "a"]);
+    expect(await setUp(first.lane)).toEqual({ status: "completed", reused: true });
+
+    // package.json asks for a package the lockfile lacks: the install runs, and here fails as npm would.
+    expect(await pool.warmSpare()).toMatchObject({ depRoots: ["apps/web/node_modules"] });
+    const second = await claim(2);
+    fs.writeFileSync(path.join(second.web, "package.json"), JSON.stringify({ name: "web", dependencies: { a: "*", b: "1" } }));
+    expect(await setUp(second.lane)).toEqual({ status: "failed", reused: false });
+
+    // A new lockfile was pulled and nobody installed: the two lockfiles match, the packages don't.
+    const spareFrom = await pool.warmSpare();
+    expect(spareFrom).toMatchObject({ depRoots: ["apps/web/node_modules"] });
+    commitLockfile("2.0.0");
+    // A spare from before the pull loses its packages when it is claimed.
+    const third = await claim(3);
+    expect(fs.existsSync(path.join(third.web, "node_modules"))).toBe(false);
+    // One made after it never gets them.
+    expect(await pool.warmSpare()).toMatchObject({ warmed: true, depRoots: [] });
+    pool.stop();
   });
 
   it("supports Windows Hidden .git file r+ truncate writes and EPERM exponential-backoff rename retry/fallback", async () => {

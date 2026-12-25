@@ -27,17 +27,23 @@ import {
 } from "./hotSpareEligibility";
 import {
   acquireExclusiveLockFile,
+  classifyPureLockfileNodeInstallCommand,
   cloneEntryPreservingSymlinks,
   cloneWorktreeTreeCow,
   defaultGetFreeDiskBytes,
   defaultSleep,
   gitPathSlash,
+  hasInstallLifecycleScripts,
   HOT_SPARE_POOL_DIR_NAME,
+  installedDepRoot,
   isAlreadyExistsBranchError,
   isHotSparePoolInPlace,
   isLockFileStale,
   isPathInsideHotSparePool,
   lockfileHashesMatch,
+  lockfilesDifferOnlyInLineEndings,
+  NODE_MODULES_CACHE_NAMES,
+  npmInstallTime,
   quarantineAndRemoveDir,
   readJsonFileSafe,
   readSpareSlotMeta,
@@ -183,12 +189,19 @@ export type ClaimSpareResult =
       fallbackReason: string;
     };
 
+/**
+ * A dependency folder to copy into a spare: a path for one the person's setup
+ * copies from the main checkout anyway, or one that stands in for an npm
+ * install, copied only when the main checkout's folder is exactly that install.
+ */
+export type SpareDepRoot = string | { path: string; npmInstall: { ignoreScripts: boolean } };
+
 export type WarmSpareOptions = {
   /** Explicit commit SHA to warm at (defaults to origin/<defaultBaseRef>, <defaultBaseRef>, or HEAD). */
   baseSha?: string;
   /** Optional source root + relative dep roots to safety-scan and CoW-clone into the spare. */
   depSourceRoot?: string;
-  depRootsToClone?: string[];
+  depRootsToClone?: SpareDepRoot[];
   /**
    * Optional POSIX CoW clone source: clones `cloneFromWorktree.root` + patches
    * `.git/index` in strict mode before falling back to `git worktree add`.
@@ -272,8 +285,8 @@ export type CreateLaneHotSparePoolDeps = {
   logger: Logger;
   /** Dynamic config provider (reads local.yaml / settings when available). */
   getConfig?: () => HotSparePoolConfig | undefined;
-  /** Optional provider for dependency roots configured via copy-paths in default template/config. */
-  getConfiguredDepRoots?: () => string[];
+  /** Optional provider for the dependency roots the default template/config copies or installs. */
+  getConfiguredDepRoots?: () => SpareDepRoot[];
   /** Optional lookup of currently active lane IDs for pruning stale lane-manifests. */
   listActiveLaneIds?: () => Set<string>;
   /** Override platform checks for unit tests. */
@@ -319,6 +332,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   let fillInFlight: Promise<void> | null = null;
   let recyclingCount = 0;
   let stopped = false;
+  /** Ends a dependency copy when the pool stops. */
+  let copyAbort = new AbortController();
   let initialWarmTimer: NodeJS.Timeout | null = null;
   let maintenanceTimer: NodeJS.Timeout | null = null;
   const freshClaimDepHandoffs = new Map<
@@ -425,14 +440,24 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const cloneSafeDepsIntoSlot = async (
     slotDir: string,
     sourceRoot: string,
-    rawDepRoots: string[],
+    rawDepRoots: SpareDepRoot[],
   ): Promise<{ depRoots: string[]; manifest: DepTreeManifest | null }> => {
+    const { signal } = copyAbort;
     const clonedRoots: string[] = [];
-    for (const raw of rawDepRoots) {
-      const rel = normalizeDepRootRelPath(raw);
+    for (const root of rawDepRoots) {
+      const rel = normalizeDepRootRelPath(typeof root === "string" ? root : root.path);
       if (!rel) continue;
       const srcPath = path.join(sourceRoot, ...rel.split("/"));
+      const dstPath = path.join(slotDir, ...rel.split("/"));
       if (!fs.existsSync(srcPath)) continue;
+
+      const npmInstall = typeof root === "string" ? null : root.npmInstall;
+      if (npmInstall) {
+        // The lane would run its install all the same, and that starts by
+        // deleting the copy. A tracked folder is the commit's own.
+        if (!npmInstall.ignoreScripts && hasInstallLifecycleScripts(path.dirname(dstPath))) continue;
+        if (fs.existsSync(dstPath)) continue;
+      }
 
       // Only clone dependencies when the source checkout's lockfiles match the
       // spare slot's checked-out commit, so mismatched packages are never
@@ -441,10 +466,24 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         computeLockfileHashes(sourceRoot, [rel]),
         computeLockfileHashes(slotDir, [rel]),
       ]);
-      if (Object.keys(slotLockHashes).length === 0 || !lockfileHashesMatch(sourceLockHashes, slotLockHashes)) {
+      const slotLockfiles = Object.keys(slotLockHashes);
+      const sameLockfiles = slotLockfiles.length > 0 && (
+        lockfileHashesMatch(sourceLockHashes, slotLockHashes) ||
+        lockfilesDifferOnlyInLineEndings(
+          { root: sourceRoot, relPaths: Object.keys(sourceLockHashes) },
+          { root: slotDir, relPaths: slotLockfiles },
+        )
+      );
+      if (!sameLockfiles) {
         logger.info("lane.hot_spare.dep_clone_skipped_lockfile_mismatch", {
           depRoot: rel,
         });
+        continue;
+      }
+
+      const installedAt = npmInstall ? await npmInstallTime(path.dirname(srcPath)) : null;
+      if (npmInstall && installedAt === null) {
+        logger.info("lane.hot_spare.dep_clone_skipped_not_the_install", { depRoot: rel });
         continue;
       }
 
@@ -457,17 +496,29 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         });
         continue;
       }
-      const dstPath = path.join(slotDir, ...rel.split("/"));
       await nonAsarFs.promises.mkdir(path.dirname(dstPath), { recursive: true });
-      if (platform === "darwin") {
-        const res = await execFileOffThread("/bin/cp", ["-cRp", srcPath, dstPath], {
-          timeoutMs: 300_000,
-        });
-        if (res.exitCode !== 0) {
-          await cloneEntryPreservingSymlinks(srcPath, dstPath);
+      try {
+        // An npm install in the lane would not bring the main checkout's caches.
+        const leaveOut = npmInstall ? NODE_MODULES_CACHE_NAMES : undefined;
+        let cloned = false;
+        if (platform === "darwin") {
+          const res = await execFileOffThread("/bin/cp", ["-cRp", srcPath, dstPath], {
+            timeoutMs: 300_000,
+          });
+          cloned = res.exitCode === 0;
+          const unwanted = cloned ? [...(leaveOut ?? [])].map((name) => path.join(dstPath, name)) : [dstPath];
+          for (const extra of unwanted) await nonAsarFs.promises.rm(extra, { recursive: true, force: true });
         }
-      } else {
-        await cloneEntryPreservingSymlinks(srcPath, dstPath);
+        if (!cloned) await cloneEntryPreservingSymlinks(srcPath, dstPath, { signal, leaveOut });
+        if (npmInstall && (await npmInstallTime(path.dirname(srcPath))) !== installedAt) {
+          throw new Error("The main checkout's packages changed during the copy.");
+        }
+      } catch (error) {
+        // The spare is still a fast worktree without the packages, but never one with half of them.
+        quarantineAndRemoveInBackground(dstPath, "partial-dep");
+        if (signal.aborted || fs.existsSync(dstPath)) throw error;
+        logger.warn("lane.hot_spare.dep_clone_dropped", { depRoot: rel, error: errorMessageOf(error) });
+        continue;
       }
       clonedRoots.push(rel);
     }
@@ -540,7 +591,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         // this in-progress warm folder or its git admin record as an orphan.
         acquiredSlotLock = acquireExclusiveLockFile(
           slotLockPath,
-          { pid: process.pid, claimedAt: new Date().toISOString(), laneId: "warm", targetWorktreePath: dir },
+          { pid: process.pid, startedAt: new Date().toISOString(), laneId: "warm", targetWorktreePath: dir },
           platform,
         );
         if (!acquiredSlotLock) {
@@ -636,7 +687,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
         const depSourceRoot = options.depSourceRoot ?? projectRoot;
         const depRootsToClone = options.depRootsToClone ?? getConfiguredDepRoots?.() ?? [];
-        const { depRoots, manifest } = await cloneSafeDepsIntoSlot(dir, depSourceRoot, depRootsToClone);
+        // A big tree can take longer to copy than a lock may be old, and a slot
+        // whose lock is too old is removed as left behind.
+        const keepLocksFresh = setInterval(() => {
+          const now = new Date();
+          for (const lock of [warmLockPath, slotLockPath]) fs.utimes(lock, now, now, () => {});
+        }, STALE_CLAIM_LOCK_MS / 5);
+        keepLocksFresh.unref();
+        const { depRoots, manifest } = await cloneSafeDepsIntoSlot(dir, depSourceRoot, depRootsToClone)
+          .finally(() => clearInterval(keepLocksFresh));
         let depManifestFile: string | undefined;
         let lockfileHashes: Record<string, string> = {};
         if (manifest) {
@@ -1504,6 +1563,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   const start = (): void => {
     stopped = false;
+    if (copyAbort.signal.aborted) copyAbort = new AbortController();
     void recoverAndMaintain()
       .then(() => {
         if (stopped) return;
@@ -1548,6 +1608,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   const stop = (): void => {
     stopped = true;
+    copyAbort.abort(new Error("The hot spare pool stopped."));
     if (initialWarmTimer) {
       clearTimeout(initialWarmTimer);
       initialWarmTimer = null;
@@ -1594,28 +1655,35 @@ export function hotSpareConfigFromProjectConfig(
 }
 
 /**
- * Extract `node_modules` copy-path targets from the effective project config
- * (and its default lane template, if set) so newly warmed spares can pre-clone
- * verified dependency directories.
+ * The `node_modules` folders a new lane gets from the effective project config
+ * and its default lane template, so a newly warmed spare can already hold them:
+ * the ones it copies from the main checkout, and the ones a plain npm install
+ * fills. Any other install (another tool, a prefix, a setup script line) runs in
+ * the lane whatever is there, so a copy for it would only be deleted again.
  */
 export function configuredDepRootsFromProjectConfig(
   effective: EffectiveProjectConfig | undefined,
-): string[] {
+): SpareDepRoot[] {
   if (!effective) return [];
-  const roots = new Set<string>();
-  const collect = (copyPaths: Array<{ source: string; dest?: string }> | undefined) => {
-    if (!copyPaths) return;
-    for (const entry of copyPaths) {
-      const target = normalizeDepRootRelPath(entry.dest ?? entry.source);
-      if (target && path.posix.basename(target) === "node_modules") {
-        roots.add(target);
-      }
+  const template = effective.defaultLaneTemplate
+    ? effective.laneTemplates?.find((t) => t.id === effective.defaultLaneTemplate)
+    : undefined;
+  const roots = new Map<string, SpareDepRoot>();
+  for (const config of [effective.laneEnvInit, template]) {
+    for (const dep of config?.dependencies ?? []) {
+      // An old template can hold any form here.
+      if (!Array.isArray(dep?.command) || !dep.command.every((part) => typeof part === "string")) continue;
+      if (dep.cwd != null && typeof dep.cwd !== "string") continue;
+      const install = classifyPureLockfileNodeInstallCommand(dep.command);
+      const target = install.manager === "npm" ? installedDepRoot(dep.cwd) : null;
+      if (target) roots.set(target, { path: target, npmInstall: { ignoreScripts: install.ignoreScripts } });
     }
-  };
-  collect(effective.laneEnvInit?.copyPaths);
-  if (effective.defaultLaneTemplate && effective.laneTemplates) {
-    const def = effective.laneTemplates.find((t) => t.id === effective.defaultLaneTemplate);
-    collect(def?.copyPaths);
   }
-  return Array.from(roots).sort();
+  for (const config of [effective.laneEnvInit, template]) {
+    for (const entry of config?.copyPaths ?? []) {
+      const target = normalizeDepRootRelPath(entry.dest ?? entry.source);
+      if (target && path.posix.basename(target) === "node_modules") roots.set(target, target);
+    }
+  }
+  return [...roots.keys()].sort().map((key) => roots.get(key)!);
 }

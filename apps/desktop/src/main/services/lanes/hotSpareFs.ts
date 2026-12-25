@@ -320,24 +320,154 @@ export function lockfileHashesMatch(
   return true;
 }
 
-export async function cloneEntryPreservingSymlinks(srcPath: string, dstPath: string): Promise<void> {
-  const stat = await nonAsarFs.promises.lstat(srcPath);
-  if (stat.isSymbolicLink()) {
-    const linkTarget = await nonAsarFs.promises.readlink(srcPath);
-    await nonAsarFs.promises.symlink(linkTarget, dstPath);
-    return;
-  }
-  if (stat.isDirectory()) {
-    await nonAsarFs.promises.mkdir(dstPath, { recursive: true });
-    for (const entry of await nonAsarFs.promises.readdir(srcPath)) {
-      await cloneEntryPreservingSymlinks(path.join(srcPath, entry), path.join(dstPath, entry));
+/**
+ * Whether two checkouts hold the same lockfiles but for line endings. Git for
+ * Windows checks files out with CRLF by default, and npm writes a new lockfile
+ * with LF, so the same lockfile can have two hashes. `relPaths` are the
+ * lockfiles found in each, sorted.
+ */
+export function lockfilesDifferOnlyInLineEndings(
+  a: { root: string; relPaths: string[] },
+  b: { root: string; relPaths: string[] },
+): boolean {
+  if (a.relPaths.join("\0") !== b.relPaths.join("\0")) return false;
+  const content = (root: string, relPath: string): string => {
+    const raw = fs.readFileSync(path.join(root, ...relPath.split("/")), "latin1");
+    return relPath.endsWith(".lockb") ? raw : raw.replace(/\r\n/g, "\n");
+  };
+  return a.relPaths.every((relPath) => content(a.root, relPath) === content(b.root, relPath));
+}
+
+/**
+ * Copies in flight at once. The copies share libuv's four threads with the
+ * process's other file work: on Windows 16 or 32 copy hardly faster than 8, and
+ * make that other work wait two to five times as long.
+ */
+const CLONE_CONCURRENCY = 8;
+/** Tracked files are small and mostly cloned, not copied (never used on Windows). */
+const TRACKED_CLONE_CONCURRENCY = 32;
+const CLONE_RETRY_DELAYS_MS = [25, 100, 400];
+
+/**
+ * Run `work` on every item of `seed` and on every item it returns, at most
+ * `concurrency` at a time. After a failure or an abort nothing new starts, and
+ * the promise settles only once the running work has ended, so a caller that
+ * removes the partial copy never races a late write.
+ */
+async function drainBounded<T>(
+  seed: readonly T[],
+  concurrency: number,
+  work: (item: T) => Promise<T[] | void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const pending = [...seed];
+  let running = 0;
+  let failure: { error: unknown } | null = null;
+  await new Promise<void>((resolve, reject) => {
+    const next = (): void => {
+      if (signal?.aborted) failure ??= { error: signal.reason };
+      while (!failure && running < concurrency && pending.length > 0) {
+        running += 1;
+        void work(pending.pop()!)
+          .then(
+            (found) => {
+              for (const item of found ?? []) pending.push(item);
+            },
+            (error: unknown) => {
+              failure ??= { error };
+            },
+          )
+          .then(() => {
+            running -= 1;
+            next();
+          });
+      }
+      if (running > 0) return;
+      if (failure) reject(failure.error);
+      else resolve();
+    };
+    next();
+  });
+}
+
+/**
+ * Copy one file, copy-on-write where the disk can. Never a hard link: an edit
+ * in one lane's `node_modules` would reach every other lane. A file another
+ * program holds for a moment (a virus scan, on Windows) is tried again.
+ */
+async function cloneFile(srcFile: string, dstFile: string, mode: number): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await nonAsarFs.promises.copyFile(srcFile, dstFile, fs.constants.COPYFILE_FICLONE);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EINVAL") {
+        await nonAsarFs.promises.copyFile(srcFile, dstFile);
+        break;
+      }
+      const passing = code === "EMFILE" || code === "ENFILE"
+        || (process.platform === "win32" && isRetryableWindowsRenameError(error));
+      const delayMs = CLONE_RETRY_DELAYS_MS[attempt];
+      if (!passing || delayMs === undefined) throw error;
+      await defaultSleep(delayMs);
     }
+  }
+  if (process.platform !== "win32") {
+    await nonAsarFs.promises.chmod(dstFile, mode & 0o777);
+  }
+}
+
+/**
+ * Copy a link as a link, never what it leads to. Windows makes a link for a
+ * file or for a folder, and Node guesses which from the target, which may not
+ * be copied yet: the source link knows. A folder link with an absolute target
+ * becomes a junction, the kind npm and pnpm make and the only one that needs no
+ * special right.
+ */
+async function cloneSymlink(srcLink: string, dstLink: string): Promise<void> {
+  const target = await nonAsarFs.promises.readlink(srcLink);
+  if (process.platform !== "win32") {
+    await nonAsarFs.promises.symlink(target, dstLink);
     return;
   }
-  await nonAsarFs.promises.copyFile(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
-  if (process.platform !== "win32") {
-    await nonAsarFs.promises.chmod(dstPath, stat.mode & 0o777);
-  }
+  const leadsTo = await nonAsarFs.promises.stat(srcLink).catch(() => null);
+  const canBeJunction = path.isAbsolute(target) && !target.startsWith("\\\\");
+  const type = canBeJunction && (!leadsTo || leadsTo.isDirectory())
+    ? "junction"
+    : leadsTo?.isDirectory() ? "dir" : "file";
+  await nonAsarFs.promises.symlink(target, dstLink, type);
+}
+
+/**
+ * Copy a file, link or whole folder, without the names in `leaveOut` directly
+ * inside it. On failure or abort the caller removes what was copied.
+ */
+export async function cloneEntryPreservingSymlinks(
+  srcPath: string,
+  dstPath: string,
+  options: { signal?: AbortSignal; concurrency?: number; leaveOut?: ReadonlySet<string> } = {},
+): Promise<void> {
+  await drainBounded(
+    [{ src: srcPath, dst: dstPath }],
+    options.concurrency ?? CLONE_CONCURRENCY,
+    async ({ src, dst }) => {
+      const stat = await nonAsarFs.promises.lstat(src);
+      if (stat.isSymbolicLink()) {
+        await cloneSymlink(src, dst);
+        return;
+      }
+      if (stat.isDirectory()) {
+        await nonAsarFs.promises.mkdir(dst, { recursive: true });
+        const names = await nonAsarFs.promises.readdir(src);
+        const kept = src === srcPath ? names.filter((name) => !options.leaveOut?.has(name)) : names;
+        return kept.map((name) => ({ src: path.join(src, name), dst: path.join(dst, name) }));
+      }
+      if (!stat.isFile()) throw new Error(`Not a file, folder or link: ${src}`);
+      await cloneFile(src, dst, stat.mode);
+    },
+    options.signal,
+  );
 }
 
 export async function cloneWorktreeTreeCow(
@@ -371,10 +501,6 @@ export async function cloneWorktreeTreeCow(
     }
   };
 
-  const relPaths = trackedRes.stdout.split("\0").filter(Boolean);
-  const CONCURRENCY = 32;
-  let index = 0;
-
   const cloneOneTracked = async (rel: string): Promise<void> => {
     const segments = rel.split("/");
     if (segments.some((s) => !s || s === "." || s === ".." || s.includes("\\"))) {
@@ -385,36 +511,258 @@ export async function cloneWorktreeTreeCow(
     await ensureParentDir(dstFile);
     const stat = await nonAsarFs.promises.lstat(srcFile);
     if (stat.isSymbolicLink()) {
-      const linkTarget = await nonAsarFs.promises.readlink(srcFile);
-      await nonAsarFs.promises.symlink(linkTarget, dstFile);
+      await cloneSymlink(srcFile, dstFile);
       return;
     }
     if (!stat.isFile()) {
       throw new Error(`Unexpected non-file tracked entry during CoW clone: ${rel}`);
     }
-    try {
-      await nonAsarFs.promises.copyFile(srcFile, dstFile, fs.constants.COPYFILE_FICLONE);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EINVAL") {
-        await nonAsarFs.promises.copyFile(srcFile, dstFile);
-      } else {
-        throw error;
-      }
-    }
-    if (process.platform !== "win32") {
-      await nonAsarFs.promises.chmod(dstFile, stat.mode & 0o777);
-    }
+    await cloneFile(srcFile, dstFile, stat.mode);
   };
 
-  const workers = Array.from({ length: Math.min(CONCURRENCY, relPaths.length) }, async () => {
-    while (index < relPaths.length) {
-      const current = index;
-      index += 1;
-      await cloneOneTracked(relPaths[current]!);
+  await drainBounded(trackedRes.stdout.split("\0").filter(Boolean), TRACKED_CLONE_CONCURRENCY, cloneOneTracked);
+}
+
+/**
+ * Flags that change what an install prints or reads first, never what it puts
+ * in `node_modules`. Each list holds only flags that tool knows. Any other
+ * argument (a registry, a prefix, a workspace, a left-out group, a package)
+ * makes it an install that a copied folder can't stand in for.
+ */
+const BENIGN_INSTALL_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["npm", new Set([
+    "--prefer-offline", "--offline", "--no-audit", "--no-fund", "--no-progress",
+    "--silent", "--loglevel=silent", "--loglevel=error", "--loglevel=warn",
+  ])],
+  ["pnpm", new Set(["--prefer-offline", "--offline", "--silent", "--loglevel=error", "--loglevel=warn"])],
+  ["yarn", new Set(["--prefer-offline", "--offline", "--no-progress", "--silent"])],
+  ["bun", new Set(["--prefer-offline", "--offline", "--no-progress", "--silent"])],
+]);
+
+/** Whether `command` installs exactly what the lockfile says, and nothing else. */
+export function classifyPureLockfileNodeInstallCommand(
+  command: string[],
+): { isPure: boolean; ignoreScripts: boolean; manager: string | null } {
+  const impure = { isPure: false, ignoreScripts: false, manager: null };
+  if (command.length === 0) return impure;
+  const manager = path.basename(command[0]!).toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "");
+  const benign = BENIGN_INSTALL_FLAGS.get(manager);
+  if (!benign) return impure;
+  const rawArgs = command.slice(1);
+  const ignoreScripts = rawArgs.includes("--ignore-scripts");
+  const args = rawArgs.filter((arg) => arg !== "--ignore-scripts" && !benign.has(arg));
+  const isPure = manager === "npm"
+    ? args.length === 1 && (args[0] === "ci" || args[0] === "install")
+    : args.length === 2 && args[0] === "install" && args[1] === "--frozen-lockfile";
+  return isPure ? { isPure, ignoreScripts, manager } : impure;
+}
+
+/** The `node_modules` an install in `cwd` fills, as a dependency root; null outside the worktree. */
+export function installedDepRoot(cwd: string | undefined): string | null {
+  const dir = (cwd ?? "").trim().replace(/\\/g, "/");
+  if (path.posix.isAbsolute(dir) || path.win32.isAbsolute(dir)) return null;
+  return normalizeDepRootRelPath(path.posix.join(dir, "node_modules"));
+}
+
+const INSTALL_LIFECYCLE_SCRIPT_KEYS = ["preinstall", "install", "postinstall", "prepare"] as const;
+
+function packageJsonHasInstallLifecycleScripts(pkgJsonPath: string): boolean {
+  let parsed: { scripts?: Record<string, unknown>; workspaces?: unknown };
+  try {
+    parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
+      scripts?: Record<string, unknown>;
+      workspaces?: unknown;
+    };
+  } catch {
+    // Fail closed: if package.json is missing or unreadable, keep install running.
+    return true;
+  }
+  const scripts = parsed?.scripts;
+  if (scripts && typeof scripts === "object") {
+    for (const key of INSTALL_LIFECYCLE_SCRIPT_KEYS) {
+      const val = scripts[key];
+      if (typeof val === "string" && val.trim().length > 0) return true;
     }
-  });
-  await Promise.all(workers);
+  }
+  return false;
+}
+
+/**
+ * True if `pkgDir/package.json` (or any workspace package it declares) has
+ * `preinstall` / `install` / `postinstall` / `prepare` lifecycle scripts that
+ * may generate files outside `node_modules`. Fails closed on unreadable JSON
+ * or complex workspace globs so required install-script outputs are never skipped.
+ */
+export function hasInstallLifecycleScripts(pkgDir: string): boolean {
+  const rootPkgPath = path.join(pkgDir, "package.json");
+  if (packageJsonHasInstallLifecycleScripts(rootPkgPath)) return true;
+
+  // pnpm workspaces are declared in pnpm-workspace.yaml rather than
+  // package.json; fail closed so workspace postinstall scripts still run.
+  if (
+    fs.existsSync(path.join(pkgDir, "pnpm-workspace.yaml")) ||
+    fs.existsSync(path.join(pkgDir, "pnpm-workspace.yml"))
+  ) {
+    return true;
+  }
+
+  let parsed: { workspaces?: unknown };
+  try {
+    parsed = JSON.parse(fs.readFileSync(rootPkgPath, "utf8")) as { workspaces?: unknown };
+  } catch {
+    return true;
+  }
+  const rawWorkspaces = Array.isArray(parsed.workspaces)
+    ? parsed.workspaces
+    : parsed.workspaces &&
+        typeof parsed.workspaces === "object" &&
+        Array.isArray((parsed.workspaces as { packages?: unknown }).packages)
+      ? (parsed.workspaces as { packages: unknown[] }).packages
+      : null;
+  if (!rawWorkspaces || rawWorkspaces.length === 0) return false;
+
+  for (const pattern of rawWorkspaces) {
+    if (typeof pattern !== "string") return true;
+    const trimmed = pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!trimmed || trimmed.startsWith("!")) continue;
+    if (trimmed.includes("**") || trimmed.includes("?") || trimmed.includes("[")) {
+      return true;
+    }
+    if (trimmed.endsWith("/*")) {
+      const parentRel = trimmed.slice(0, -2);
+      if (parentRel.includes("*")) return true;
+      const parentDir = path.join(pkgDir, ...parentRel.split("/"));
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(parentDir, { withFileTypes: true });
+      } catch {
+        return true;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const wsPkg = path.join(parentDir, entry.name, "package.json");
+        if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
+      }
+    } else if (trimmed.includes("*")) {
+      return true;
+    } else {
+      const wsPkg = path.join(pkgDir, ...trimmed.split("/"), "package.json");
+      if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
+    }
+  }
+  return false;
+}
+
+type NpmLockPackage = {
+  version?: unknown;
+  resolved?: unknown;
+  integrity?: unknown;
+  link?: unknown;
+  optional?: unknown;
+};
+
+/** The packages a lockfile of npm 7 or later names, by folder; null for any other file. */
+function readNpmLockPackages(lockPath: string): Record<string, NpmLockPackage> | null {
+  const packages = readJsonFileSafe<{ packages?: unknown }>(lockPath)?.packages;
+  return packages && typeof packages === "object" && !Array.isArray(packages)
+    ? packages as Record<string, NpmLockPackage>
+    : null;
+}
+
+/** The lockfile npm reads in `dir`: a shrinkwrap wins. */
+function npmLockfilePath(dir: string): string {
+  const shrinkwrap = path.join(dir, "npm-shrinkwrap.json");
+  return fs.existsSync(shrinkwrap) ? shrinkwrap : path.join(dir, "package-lock.json");
+}
+
+const npmInstallRecordPath = (dir: string): string => path.join(dir, "node_modules", ".package-lock.json");
+
+/** Caches tools keep in `node_modules`. npm never makes them, and they can be larger than the packages. */
+export const NODE_MODULES_CACHE_NAMES: ReadonlySet<string> = new Set([".cache", ".vite", ".vite-temp", ".vitest"]);
+
+type NpmInstallCheck = { installed: string[]; leftOutOptional: boolean };
+
+function checkNpmInstall(dir: string): NpmInstallCheck | null {
+  const wanted = readNpmLockPackages(npmLockfilePath(dir));
+  const installed = readNpmLockPackages(npmInstallRecordPath(dir));
+  const manifest = readJsonFileSafe<Record<string, unknown>>(path.join(dir, "package.json"));
+  if (!wanted || !installed || !manifest) return null;
+
+  // A package.json that asks for more than the lockfile has: npm would stop or add it.
+  const asked = (from: unknown, field: string): string =>
+    JSON.stringify(Object.entries((from as Record<string, object> | undefined)?.[field] ?? {}).sort());
+  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    if (asked(manifest, field) !== asked(wanted[""], field)) return null;
+  }
+
+  let leftOutOptional = false;
+  for (const [folder, want] of Object.entries(wanted)) {
+    if (folder === "") continue;
+    // A workspace or a linked or local folder: its content is not in the lockfile.
+    if (!folder.startsWith("node_modules/") || want.link) return null;
+    if (typeof want.resolved === "string" && want.resolved.startsWith("file:") && !want.integrity) return null;
+    const have = installed[folder];
+    if (!have) {
+      if (!want.optional) return null;
+      leftOutOptional = true;
+      continue;
+    }
+    if (have.version !== want.version || have.resolved !== want.resolved || have.integrity !== want.integrity) return null;
+  }
+  const folders = Object.keys(installed);
+  return folders.every((folder) => folder in wanted) ? { installed: folders, leftOutOptional } : null;
+}
+
+/**
+ * Whether `dir/node_modules` holds what the npm lockfile in `dir` asks for, by
+ * the record npm keeps of its last install (`node_modules/.package-lock.json`).
+ * Matching lockfiles alone don't show that: after a pull the lockfile is new and
+ * the packages are not.
+ */
+export function npmInstallMatchesLockfile(dir: string): boolean {
+  return checkNpmInstall(dir) !== null;
+}
+
+/**
+ * When npm finished the install in `dir`, or null when `node_modules` is not
+ * exactly that install, so a copy could not stand in for `npm ci`. npm writes
+ * its record last: a newer package file was edited, rebuilt or is being
+ * replaced. The same answer before and after a copy means nothing changed under it.
+ */
+export async function npmInstallTime(dir: string): Promise<number | null> {
+  const check = checkNpmInstall(dir);
+  if (!check) return null;
+  const { lstat, readdir } = nonAsarFs.promises;
+  try {
+    const installedAt = (await lstat(npmInstallRecordPath(dir))).mtimeMs;
+    // npm leaves out optional packages made for other systems. Only a run that
+    // has read this lockfile shows that a missing one is not simply new.
+    if (check.leftOutOptional && (await lstat(npmLockfilePath(dir))).mtimeMs > installedAt) return null;
+
+    const present = new Set<string>();
+    await drainBounded([{ folder: "node_modules", holdsPackages: true }], CLONE_CONCURRENCY, async ({ folder, holdsPackages }) => {
+      const found: Array<{ folder: string; holdsPackages: boolean }> = [];
+      for (const name of await readdir(path.join(dir, folder))) {
+        if (holdsPackages && name.startsWith(".")) {
+          if (name === ".bin" || name === ".package-lock.json" || NODE_MODULES_CACHE_NAMES.has(name)) continue;
+          // Such as `.prisma`: made from this checkout's own files, which a lane has at another commit.
+          throw new Error(`Not from the lockfile: ${folder}/${name}`);
+        }
+        const child = `${folder}/${name}`;
+        const stat = await lstat(path.join(dir, child));
+        // Folders that only hold packages change when a tool adds its cache.
+        const childHoldsPackages = name === "node_modules" || (holdsPackages && name.startsWith("@"));
+        if (!childHoldsPackages && stat.mtimeMs > installedAt) throw new Error(`Newer than the install: ${child}`);
+        if (!stat.isDirectory()) continue;
+        present.add(child);
+        found.push({ folder: child, holdsPackages: childHoldsPackages });
+      }
+      return found;
+    });
+    return check.installed.every((folder) => present.has(folder)) ? installedAt : null;
+  } catch {
+    return null;
+  }
 }
 
 export function removeGitAdminDirSafe(commonGitDir: string, adminId: string): void {
