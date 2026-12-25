@@ -200,7 +200,8 @@ final class LaneRemoteMachinesModel: ObservableObject {
     return sameLane.first { $0.checkoutProjectId == checkout }
   }
 
-  /// The id a listed computer's list has for a lane now.
+  /// The id a listed computer's list has now for a lane that was listed before:
+  /// one still open, or whose id names its copy.
   func listedId(_ laneId: String) -> String? {
     guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
           let machine = machines.first(where: { $0.machineKey == machineKey }) else { return nil }
@@ -228,6 +229,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
     let ids = sync.copyLaneIds(of: repos) { [lastRead] repo in
       (lastRead[repo.id] ?? []).compactMap { workParseRemoteLaneId($0.lane.id)?.laneId }
     }
+    let folders = ProjectCopyMachine.secondCopyFolders(of: repos, focusedMachineKey: sync.focusedMachineKey)
     for repo in repos {
       let isFocused = repo.machineKey == sync.focusedMachineKey
       let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
@@ -244,6 +246,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
         var next = snapshot
         next.runtime = laneRuntimeByHubRule(snapshot.runtime, rosterLaneId: rosterLaneId, chats: chats[rosterLaneId] ?? [])
         next.checkoutProjectId = repo.projectId
+        next.copyFolder = folders[repo.id]
         next.lane.id = ids.laneId(snapshot.lane.id, in: repo)
         if next.lane.id == snapshot.lane.id { listedCheckouts[next.lane.id] = repo.projectId }
         return next

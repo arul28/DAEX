@@ -423,9 +423,9 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       )
       if let remoteKey {
         if let tagged = workParseRemoteLaneId(trimmedLaneId) {
-          return tagged.machineKey == remoteKey ? trimmedLaneId : nil
+          return tagged.machineKey == remoteKey ? syncService.laneId(trimmedLaneId, ofChat: sessionId) : nil
         }
-        return workRemoteLaneId(machineKey: remoteKey, laneId: trimmedLaneId)
+        return syncService.laneId(workRemoteLaneId(machineKey: remoteKey, laneId: trimmedLaneId), ofChat: sessionId)
       }
       return trimmedLaneId
     }()
@@ -2061,9 +2061,9 @@ struct WorkSessionDestinationContent: View {
     // the open project with the same id or name.
     if let machineKey = laneMachineKey(sessionId: current.id) {
       if let tagged = workParseRemoteLaneId(laneId) {
-        return tagged.machineKey == machineKey ? laneId : nil
+        return tagged.machineKey == machineKey ? syncService.laneId(laneId, ofChat: current.id) : nil
       }
-      return workRemoteLaneId(machineKey: machineKey, laneId: laneId)
+      return syncService.laneId(workRemoteLaneId(machineKey: machineKey, laneId: laneId), ofChat: current.id)
     }
     return laneId
   }

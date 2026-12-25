@@ -18080,10 +18080,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// chat. The phone's rows are the open project's, so a chat routed to another
   /// checkout is never answered from one with the same id.
   func currentLead(sessionId: String) -> SessionLeadConfig? {
-    if chatCommandScope(for: sessionId).projectId != nil, let chat = remoteMachineRosterChat(sessionId: sessionId) {
-      return chat.lead
-    }
+    let scope = chatCommandScope(for: sessionId)
+    let listed = scope.projectId == nil ? nil : remoteMachineRosterChat(sessionId: sessionId)
+    if let listed { return listed.lead }
+    guard isOpenProject(scope.projectId, rootPath: scope.rootPath) else { return nil }
     return localSession(id: sessionId)?.lead ?? remoteMachineRosterChat(sessionId: sessionId)?.lead
+  }
+
+  /// Whether a command's project (`chatCommandScope`) is the open one, whose
+  /// rows the phone keeps. Nil is.
+  private func isOpenProject(_ projectId: String?, rootPath: String?) -> Bool {
+    guard let projectId else { return true }
+    let marked = syncFleetParseMarkedProjectId(projectId)
+    return (marked == nil || marked?.machineKey == focusedMachineKey)
+      && isActiveProject(id: marked?.projectId ?? projectId, rootPath: rootPath)
   }
 
   /// Whether the host holding `sessionId` can generate a custom `open-bot-avatar` for a Lead.
@@ -18111,11 +18121,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let targetProjectId = projectKey ?? scope.projectId
     // The phone's rows are the open project's. A folder copied with its `.ade`
     // has chats with the same ids: a change to one there is not one here.
-    let changesOwnRow = targetProjectId.map { target in
-      let marked = syncFleetParseMarkedProjectId(target)
-      return (marked == nil || marked?.machineKey == focusedMachineKey)
-        && isActiveProject(id: marked?.projectId ?? target, rootPath: scope.rootPath)
-    } ?? true
+    let changesOwnRow = isOpenProject(targetProjectId, rootPath: scope.rootPath)
     let baseline = changesOwnRow ? database.fetchSession(id: trimmedId)?.lead : nil
     if changesOwnRow {
       try database.updateSessionMeta(
@@ -38470,10 +38476,11 @@ extension SyncService {
     workListRemoteChats = next
   }
 
-  /// The roster row of a chat that is not the open project's: in the project
-  /// its routing names first (another machine's, or another one on the focused
-  /// computer), else in the focused computer's other checkouts, else on any
-  /// connected machine listing it. The open project's own rows have no answer
+  /// The roster row of a chat that is not the open project's. A chat that is
+  /// routed (to another machine, or to another project on the focused computer)
+  /// has its own project's row or none: a copied folder has chats with the same
+  /// ids. Else the focused computer's other checkouts, then any connected
+  /// machine listing it. The open project's own rows have no answer
   /// here; for the others this row names the provider, the model and the Lead.
   func remoteMachineRosterChat(sessionId: String) -> RemoteRosterChat? {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -38484,28 +38491,20 @@ extension SyncService {
       }) else { return nil }
       return project.mergingOlderChats(rosterOlderChats[project.projectId]).chats.first { $0.id == trimmed }
     }
-    func find(in machine: MachineFleet.Machine, projectId: String? = nil) -> RemoteRosterChat? {
-      // Two copies there can list a chat with one id: its own project first.
-      if let project = machine.projects.first(where: { $0.projectId == projectId }),
-         let chat = project.chats.first(where: { $0.id == trimmed }) { return chat }
-      for project in machine.projects {
-        if let chat = project.chats.first(where: { $0.id == trimmed }) { return chat }
-      }
-      return nil
-    }
     if let entry = remoteMachineChatsBySession[trimmed] {
       // The focused computer's other checkout: its rows are in the focused roster.
       if entry.machineKey == focusedMachineKey { return focusedRow(projectId: entry.projectId, rootPath: nil) }
-      if let machine = machineFleet?.machine(for: entry.machineKey), let chat = find(in: machine, projectId: entry.projectId) {
-        return chat
-      }
+      return machineFleet?.machine(for: entry.machineKey)?.projects
+        .first { $0.projectId == entry.projectId }?.chats.first { $0.id == trimmed }
     } else if case let .foreignProject(projectId, projectRootPath) = chatCommandScopeBySession[trimmed] {
       return focusedRow(projectId: projectId, rootPath: projectRootPath)
     } else if let chat = focusedOtherCheckoutChat(["sessionId": trimmed]) {
       return focusedRow(projectId: chat.projectId, rootPath: nil)
     }
     for machine in machineFleet?.machines ?? [] where machine.machineKey != focusedMachineKey {
-      if let chat = find(in: machine) { return chat }
+      for project in machine.projects {
+        if let chat = project.chats.first(where: { $0.id == trimmed }) { return chat }
+      }
     }
     return nil
   }

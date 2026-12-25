@@ -773,6 +773,17 @@ extension SyncService {
     copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey)).laneId(laneId, in: repo)
   }
 
+  /// The open lanes among `lanes`, read from `repo`, for a picker: each id leads
+  /// back to `repo`.
+  func pickerLanes(_ lanes: [LaneSummary], in repo: WorkRemoteMachineRepo) -> [LaneSummary] {
+    let ids = copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey))
+    return lanes.filter { $0.archivedAt == nil }.map { lane in
+      var lane = lane
+      lane.id = ids.laneId(lane.id, in: repo)
+      return lane
+    }
+  }
+
   /// `syncLaneCheckout` over the checkouts this phone knows. Throws when
   /// another machine no longer lists the repository.
   func laneCheckout(for target: SyncRemoteLaneTarget, namedProjectId: String?) throws -> WorkRemoteMachineRepo? {

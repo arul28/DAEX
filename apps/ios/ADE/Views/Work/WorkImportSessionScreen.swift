@@ -941,14 +941,8 @@ struct WorkImportSessionScreen: View {
         timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
       )
       guard sourceKey == machineKey else { return }
-      let copies = syncService.checkoutsOfActiveProject(on: machineKey)
-      let ids = syncService.copyLaneIds(of: copies)
       remoteLanesRepo = repo
-      remoteLanes = snapshots.map(\.lane).filter { $0.archivedAt == nil }.map { lane in
-        var lane = lane
-        lane.id = ids.laneId(lane.id, in: repo)
-        return lane
-      }
+      remoteLanes = syncService.pickerLanes(snapshots.map(\.lane), in: repo)
       if remoteLanes.isEmpty { sourceError = "\(repo.machineName) has no lanes in this project." }
     } catch {
       guard sourceKey == machineKey else { return }

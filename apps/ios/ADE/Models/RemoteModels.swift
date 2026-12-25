@@ -8265,6 +8265,14 @@ struct LaneListSnapshot: Codable, Identifiable, Equatable {
   /// The checkout another machine's row came from (its project id there). Set
   /// by the phone (`LaneRemoteMachinesModel`); a machine never sends it.
   var checkoutProjectId: String? = nil
+  /// That checkout's folder, when it is the machine's second one.
+  var copyFolder: String? = nil
+
+  /// Its machine's name, with the folder of a second copy there.
+  func placeName(_ machineName: String?) -> String? {
+    guard let copyFolder else { return machineName }
+    return machineName.map { "\($0) (\(copyFolder))" } ?? copyFolder
+  }
 }
 
 struct LaneDetailPayload: Codable, Equatable {
