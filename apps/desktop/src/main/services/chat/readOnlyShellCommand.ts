@@ -159,7 +159,9 @@ const WRITING_OPTIONS = /^(--ou|-o)/;
  * The options that only change what a program reads or prints, for the programs
  * that also have options to write a file, start a program, set the clock or
  * search hidden folders. Any other option is refused, a prefix of a long one
- * included (`sort --outp=x`, `git grep --op=./x`, `grep --recur`).
+ * included (`sort --outp=x`, `git grep --op=./x`, `grep --recur`). Claude Code
+ * runs `bfs` for `find` and `ugrep` for `grep`, so an option must also only
+ * read there (`find -rm` deletes, and `grep -5` walks folders).
  */
 const READING_OPTIONS = {
   uniq: { short: /^-([cdDiuz]*([fsw]\d*)?|\d+)$/, long: ["count", "repeated", "all-repeated", "unique", "ignore-case", "skip-fields", "skip-chars", "check-chars", "zero-terminated"] },
@@ -176,15 +178,20 @@ const READING_OPTIONS = {
     short: /^-[acEFGhHiIlLnpPqrvwWz]*([ABCefm].*|\d+)?$/,
     long: ["cached", "untracked", "exclude-standard", "recurse-submodules", "name-only", "files-with-matches", "files-without-match", "count", "line-number", "column", "ignore-case", "invert-match", "word-regexp", "extended-regexp", "basic-regexp", "perl-regexp", "fixed-strings", "heading", "break", "show-function", "function-context", "context", "after-context", "before-context", "max-count", "max-depth", "and", "or", "not", "all-match", "quiet", "color", "no-color", "text", "null", "full-name", "threads"],
   },
+  // Tests, and actions that only print. A number is a value (`-mtime -1`, `-size -10k`).
+  find: {
+    short: /^-(H|L|P|E|X|x|s|\d+[a-zA-Z]*|a|and|o|or|not|true|false|name|iname|path|ipath|wholename|iwholename|regex|iregex|regextype|lname|ilname|type|xtype|size|empty|newer([aBcm][aBcmt])?|[acmB](newer|time|min)|user|group|uid|gid|nouser|nogroup|perm|links|inum|samefile|readable|writable|executable|fstype|maxdepth|mindepth|depth|d|mount|xdev|prune|quit|print|print0|printf|ls|follow|daystart|noleaf)$/,
+    long: [],
+  },
   // Not here: `--pre`, `--hostname-bin` and `-z` start a program, `--hidden`, `-.`, `-L` and `--ignore-file`
-  // can open the data folder, `-a` and `--null-data` print a process's environment, `--trace` prints a `-f` file.
+  // can open the data folder, `-a`, `-E` and `--null-data` print a process's environment, `--trace` prints a `-f` file.
   rg: {
-    short: /^-[0bcFhHiIlnNopPqsSuUvwx]*([ABCdEefgjmMrtT].*)?$/s,
-    long: ["after-context", "before-context", "context", "context-separator", "field-match-separator", "field-context-separator", "byte-offset", "case-sensitive", "color", "colors", "column", "count", "count-matches", "crlf", "encoding", "engine", "file", "files", "files-with-matches", "files-without-match", "fixed-strings", "glob", "glob-case-insensitive", "heading", "no-heading", "iglob", "ignore-case", "include-zero", "invert-match", "json", "line-number", "no-line-number", "line-regexp", "max-columns", "max-columns-preview", "max-count", "max-depth", "max-filesize", "multiline", "multiline-dotall", "no-config", "no-ignore", "no-ignore-parent", "no-ignore-vcs", "no-messages", "null", "only-matching", "passthru", "pcre2", "pretty", "quiet", "regexp", "replace", "smart-case", "sort", "sortr", "stats", "threads", "trim", "type", "type-list", "type-not", "vimgrep", "with-filename", "no-filename", "word-regexp"],
+    short: /^-[0bcFhHiIlnNopPqsSuUvwx]*([ABCdefgjmMrtT].*)?$/s,
+    long: ["after-context", "before-context", "context", "context-separator", "field-match-separator", "field-context-separator", "byte-offset", "case-sensitive", "color", "colors", "column", "count", "count-matches", "crlf", "engine", "file", "files", "files-with-matches", "files-without-match", "fixed-strings", "glob", "glob-case-insensitive", "heading", "no-heading", "iglob", "ignore-case", "include-zero", "invert-match", "json", "line-number", "no-line-number", "line-regexp", "max-columns", "max-columns-preview", "max-count", "max-depth", "max-filesize", "multiline", "multiline-dotall", "no-config", "no-ignore", "no-ignore-parent", "no-ignore-vcs", "no-messages", "null", "only-matching", "passthru", "pcre2", "pretty", "quiet", "regexp", "replace", "smart-case", "sort", "sortr", "stats", "threads", "trim", "type", "type-list", "type-not", "vimgrep", "with-filename", "no-filename", "word-regexp"],
   },
   // Not here: `-R`, `-S`, `-d` and `--directories` can follow links or recurse.
   grep: {
-    short: /^-[abcEFGhHiIlLnopPqrsTuUvwxyzZ\d]*([ABCDefm].*)?$/s,
+    short: /^-[abcEFGhHiIlLnopPqrsTuUvwxyzZ]*([ABCDefm].*)?$/s,
     long: ["basic-regexp", "extended-regexp", "fixed-strings", "perl-regexp", "regexp", "file", "ignore-case", "word-regexp", "line-regexp", "no-messages", "invert-match", "max-count", "byte-offset", "line-number", "line-buffered", "with-filename", "no-filename", "label", "only-matching", "quiet", "silent", "binary-files", "text", "devices", "include", "exclude", "exclude-dir", "recursive", "files-without-match", "files-with-matches", "count", "initial-tab", "null", "after-context", "before-context", "context", "color", "colour"],
   },
 } satisfies Readonly<Record<string, { short: RegExp; long: readonly string[] }>>;
@@ -201,8 +208,6 @@ const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*f|--from-file)/;
 const GH_JQ_OPTIONS = /^(--jq|-[^-]*q)/;
 /** Programs that move the folder the next command runs in. */
 const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location", "sl", "chdir"]);
-/** `find` options that write, delete or run something. */
-const FIND_WRITING_OPTIONS = /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/;
 /**
  * A read that walks folders and opens the files it finds reaches DAEX's data
  * folder (`.daex/secrets`) from any root above it, though no argument names
@@ -245,11 +250,11 @@ function excludeDirSkips(value: string, name: string): boolean {
   return value === name || (/^\.[a-z-]*\*$/.test(value) && name.startsWith(value.slice(0, -1)));
 }
 
-/** grep reads files, or walks folders (`-r`) without the data folder's. */
+/** grep reads files, or walks folders without the data folder's (`-r`, and in `ugrep` a filter such as `--include` too). */
 function grepCommandIsReadOnly(args: string[]): boolean {
   if (!operandsWithReadingOptions("grep", args)) return false;
   const flags = args.map((word) => /^-([^-ABCDefm]*)/.exec(word)?.[1] ?? "").join("");
-  if (!flags.includes("r") && !args.includes("--recursive")) return true;
+  if (!flags.includes("r") && !args.some((word) => /^--(recursive|include|exclude)/.test(word))) return true;
   // A walk that prints binary files as text prints `/proc/<process>/environ` too.
   if (/[az]/.test(flags) || args.some((word) => /^--(text|binary-files)/.test(word))) return false;
   const end = args.indexOf("--");
@@ -261,12 +266,12 @@ function grepCommandIsReadOnly(args: string[]): boolean {
 
 /**
  * Whether an rg glob can match the data folder: rg then walks into it, hidden
- * or not. Only the last part of a glob decides that. A glob with `[`, `\`, or a
- * `/` or a `{` inside braces is not judged.
+ * or not. Only the last part of a glob decides that. A glob with `[`, `\`, a
+ * control character, or a `/` or a `{` inside braces is not judged.
  */
 function rgGlobAdmitsDataFolder(glob: string): boolean {
   if (glob.startsWith("!")) return false;
-  if (/[[\\]|\{[^}]*[{/]/.test(glob)) return true;
+  if (/[[\\\p{Cc}]|\{[^}]*[{/]/u.test(glob)) return true;
   const last = glob.trim().replace(/\/+$/, "").split("/").at(-1) ?? "";
   const source = last
     .replace(/[.+^$()|]/g, "\\$&")
@@ -284,7 +289,7 @@ function rgCommandIsReadOnly(args: string[]): boolean {
   let unrestricted = 0;
   for (const [index, word] of args.entries()) {
     // A short cluster up to its first letter that takes a value; `-g=x` is `-g x`.
-    const [, flags = "", short, shortValue] = /^-([^-ABCdEefgjmMrtT]*)(g=?(.*))?/s.exec(word) ?? [];
+    const [, flags = "", short, shortValue] = /^-([^-ABCdefgjmMrtT]*)(g=?(.*))?/s.exec(word) ?? [];
     const [long, , longValue] = /^--i?glob(=(.*))?$/s.exec(word) ?? [];
     unrestricted += flags.split("u").length - 1;
     if ((short || long) && rgGlobAdmitsDataFolder((shortValue || longValue) ?? args[index + 1] ?? "")) return false;
@@ -307,12 +312,14 @@ function dateCommandIsReadOnly(args: string[]): boolean {
 /**
  * Whether an argument names a process's folder on Linux (`/proc/<process>`).
  * `environ` holds its environment, tokens included, and `fd`, `cwd` and `root`
- * reach the files it has open, the data folder's too, by another name.
+ * reach the files it has open, the data folder's too, by another name. A walk
+ * that starts above those folders reaches them as well.
  */
 function namesProcessData(program: string, word: string): boolean {
   const place = path.posix.normalize(word.replace(/^-[^=]*=/, ""));
   if (/(^|\/)(proc\/(self|thread-self|\d+)(\/|$)|environ\/?$)/.test(place)) return true;
-  return FOLDER_PROGRAMS.has(program) && /(^|\/)proc\/?$/.test(place);
+  if (FOLDER_PROGRAMS.has(program)) return /(^|\/)proc\/?$|^\/$/.test(place);
+  return (program === "rg" || GREP_PROGRAMS.has(program)) && /^\/(proc\/?)?$/.test(place);
 }
 
 /** Null-device targets a redirection may name. */
@@ -342,7 +349,7 @@ const ADE_LANE_WORKTREE = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN
  */
 export function namesAdeData(word: string): boolean {
   // A path can follow a short option with no space (`-f.ade/x`), and some file systems skip invisible characters.
-  const name = word.replace(/\p{Cf}/gu, "").replace(/^-[A-Za-z]+(?=\.)/, "");
+  const name = word.replace(/\p{Cf}/gu, "").replace(/^-[A-Za-z0-9]+(?=\.)/, "");
   if (ADE_DIR_OTHER_NAME.test(name)) return true;
   if (!ADE_DIR_ARGUMENT.test(name)) return false;
   if (/(^|[\\/=])\.\.([\\/]|$)/.test(name)) return true;
@@ -423,6 +430,7 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   let wordStarted = false;
   let wordUnsafe = false;
   let wordQuoted = false;
+  let wordHash = false;
   let quote: "'" | '"' | null = null;
   // A redirection's target is the next word; it must name the null device.
   let pendingRedirect = false;
@@ -433,12 +441,13 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
       if (!NULL_TARGETS[dialect].has(word)) return false;
       pendingRedirect = false;
     } else {
-      words.push({ text: word, unsafe: wordUnsafe });
+      words.push({ text: word, unsafe: wordUnsafe || (wordHash && word.includes(".")) });
     }
     word = "";
     wordStarted = false;
     wordUnsafe = false;
     wordQuoted = false;
+    wordHash = false;
     return true;
   };
   const endSegment = (): boolean => {
@@ -538,7 +547,7 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
     if (char === "$") wordUnsafe = true;
     if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
     if ((char === "^" || char === "#") && /(^|[\\/=:])\.[^\\/]*$/.test(word)) wordUnsafe = true;
-    if (char === "." && word.includes("#")) wordUnsafe = true;
+    if (char === "#") wordHash = true;
     word += char;
     wordStarted = true;
   }
@@ -855,13 +864,14 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
   if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args);
+  // `-o` is "or" here.
+  if (program === "find") return operandsWithReadingOptions("find", args) !== null;
   if (args.some((word) => WRITING_OPTIONS.test(word))) return false;
   if (program === "git") return gitCommandIsReadOnly(args);
   if (program === "gh") return ghCommandIsReadOnly(args);
   // `cd OLD NEW` (zsh) and `cd -Path:..` go to a folder that no argument names.
   if (FOLDER_PROGRAMS.has(program) && (args.length > 1 || /^(-|\.{3,}$)/.test(args[0] ?? ""))) return false;
   if (program === "jq") return !args.some((word) => JQ_READING_WORDS.test(word) || JQ_FILTER_FILE_OPTIONS.test(word));
-  if (program === "find") return !args.some((word) => FIND_WRITING_OPTIONS.test(word));
   if (program === "date") return dateCommandIsReadOnly(args);
   if (program === "tree") return operandsWithReadingOptions("tree", args) !== null;
   if (program === "uniq") return uniqCommandIsReadOnly(args);
