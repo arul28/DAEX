@@ -640,4 +640,41 @@ describe("a push on a Mac it just started", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("keeps the newer list of computers when an older read answers after it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const answers: Array<(ids: string[]) => void> = [];
+    vi.stubGlobal("fetch", async (input: string | URL): Promise<Response> => {
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      if (!String(input).endsWith("/cloud/instances")) return json({ enabled: true, readOnly: false });
+      return await new Promise((resolve) => {
+        answers.push((ids) => resolve(json({ data: ids.map((id) => ({ id, name: id, status: "running" })) })));
+      });
+    });
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-late-list", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-late-list",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      const cloud = (await access.client())!;
+      const overdue = new AbortController();
+      const older = cloud.listInstances({ overdue: overdue.signal });
+      await vi.waitFor(() => expect(answers).toHaveLength(1));
+      overdue.abort();
+      vi.setSystemTime(Date.now() + 5_000);
+      const newer = cloud.listInstances();
+      await vi.waitFor(() => expect(answers).toHaveLength(2));
+      answers[1]!(["new"]);
+      await newer;
+      answers[0]!(["old"]);
+      await older;
+      expect((await cloud.listInstances({ maxAgeMs: 15_000 })).map((instance) => instance.id)).toEqual(["new"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
