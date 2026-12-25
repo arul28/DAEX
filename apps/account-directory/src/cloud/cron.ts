@@ -885,11 +885,15 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
   if (counts.size === 0) return;
   const accounts = await accountsOf(env, counts);
   const owned = groupByUser(computers);
+  // Six at a time, the connections a Worker opens at once: a send that queues behind a long line times out and is lost.
+  const sends: Promise<unknown>[] = [];
   for (const account of accounts) {
     const entry = counts.get(account.user_id);
     if (!entry) continue;
-    captureCloudDay(env, waitUntil, account.user_id, day, planIdOf(account), { ...entry, computers: owned.get(account.user_id)?.length ?? 0 }, isCompAccount(account));
+    captureCloudDay(env, (send) => { sends.push(send); }, account.user_id, day, planIdOf(account), { ...entry, computers: owned.get(account.user_id)?.length ?? 0 }, isCompAccount(account));
+    if (sends.length === 6) await Promise.all(sends.splice(0));
   }
+  waitUntil?.(Promise.all(sends));
 }
 
 /**
