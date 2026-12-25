@@ -1,6 +1,6 @@
 import React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowClockwise, CircleNotch, ClockCounterClockwise, MusicNotesSimple, Shuffle, WarningCircle } from "@phosphor-icons/react";
+import { ArrowClockwise, CircleNotch, ClockCounterClockwise, MusicNotesSimple, Shuffle } from "@phosphor-icons/react";
 
 import { MUSIC_MAX_COLLECTION_TRACKS, type MusicItem, type MusicLibraryKind } from "../../../shared/types/music";
 import { useLatestCallback } from "../../lib/stableIdentity";
@@ -9,7 +9,7 @@ import { CollectionTile, MusicEmpty, SONG_ROW_HEIGHT, SongRow } from "./musicPar
 import { isNowPlayingItem, queueActions, queueFromList } from "./musicQueue";
 import { librarySort, sortFields } from "./musicSort";
 import { musicActions, musicPlaybackCommands } from "./musicStore";
-import { PlacedSongRow, TileSection, useLoad, ViewHeader, type RowProps } from "./musicViewParts";
+import { MusicLoadError, PlacedSongRow, TileSection, useLoad, ViewHeader, type RowProps } from "./musicViewParts";
 import { useListPages, useShownItems, useSort } from "./useMusicList";
 
 const LIBRARY_LABELS: Record<MusicLibraryKind, string> = { playlists: "Playlists", albums: "Albums", songs: "Songs" };
@@ -26,7 +26,7 @@ export function RecentView({ nowPlayingId, isPlaying, onOpen, onPlayContainer }:
         </button>
       </ViewHeader>
       <div className="ade-music-scroll">
-        {error ? <MusicEmpty icon={<WarningCircle size={22} />} title="Couldn't load recently played" hint={error} /> : null}
+        {error ? <MusicLoadError what="recent" title="Couldn't load recently played" error={error} onRetry={reload} /> : null}
         {data && !data.containers.length && !tracks.length ? (
           <MusicEmpty icon={<ClockCounterClockwise size={22} />} title="Nothing played yet" hint="What you play anywhere with Apple Music shows up here." />
         ) : null}
@@ -138,11 +138,7 @@ export function LibraryView({
   const found = filter.trim() && pages.next === null ? `${items.length.toLocaleString()} of ` : "";
   const count = total === null ? "" : `${found}${total > MUSIC_MAX_COLLECTION_TRACKS ? `the first ${MUSIC_MAX_COLLECTION_TRACKS.toLocaleString()} of ` : ""}${total.toLocaleString()} ${kind}`;
   const loadError = error ? (
-    <MusicEmpty icon={<WarningCircle size={22} />} title={pages.items.length ? `Couldn't load all ${kind}` : `Couldn't load your ${kind}`} hint={error}>
-      <button type="button" className="kit-btn" onClick={readOn}>
-        <ArrowClockwise size={13} /> Try again
-      </button>
-    </MusicEmpty>
+    <MusicLoadError what={kind} title={pages.items.length ? `Couldn't load all ${kind}` : `Couldn't load your ${kind}`} error={error} onRetry={readOn} />
   ) : null;
 
   return (

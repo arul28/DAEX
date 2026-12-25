@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowClockwise, ArrowLeft, Broadcast, CircleNotch, Play, Shuffle, WarningCircle } from "@phosphor-icons/react";
+import { ArrowLeft, Broadcast, CircleNotch, Play, Shuffle, WarningCircle } from "@phosphor-icons/react";
 
 import type { MusicArtistPage, MusicArtistRef, MusicArtistShelf, MusicArtwork, MusicItem } from "../../../shared/types/music";
 import { MusicArtBackdrop } from "./MusicPlayer";
@@ -7,7 +7,7 @@ import { MusicArt, MusicEmpty, SongRow } from "./musicParts";
 import { isNowPlayingItem, queueActions, queueFromList } from "./musicQueue";
 import { musicActions } from "./musicStore";
 import { ArtistOpener } from "./musicArtistLink";
-import { FeatureCard, TileSection, useLoad, type RowProps } from "./musicViewParts";
+import { FeatureCard, MusicLoadError, TileSection, useLoad, type RowProps } from "./musicViewParts";
 
 /** Songs beside the latest release, before "Show all". */
 const FIRST_SONGS = 5;
@@ -78,13 +78,7 @@ export function ArtistView({
             </div>
           </div>
         </header>
-        {error ? (
-          <MusicEmpty icon={<WarningCircle size={22} />} title="Couldn't load this artist" hint={error}>
-            <button type="button" className="kit-btn" onClick={reload}>
-              <ArrowClockwise size={13} /> Try again
-            </button>
-          </MusicEmpty>
-        ) : null}
+        {error ? <MusicLoadError what="artist" title="Couldn't load this artist" error={error} onRetry={reload} /> : null}
         {!data && loading ? <div className="ade-music-more"><CircleNotch size={16} className="animate-spin" /></div> : null}
         {!data && !loading && !error ? <MusicEmpty icon={<WarningCircle size={22} />} title="Apple Music has no page for this artist" /> : null}
         {data ? (

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 import { app, BrowserWindow, ipcMain, powerMonitor, shell, systemPreferences, type WebContents } from "electron";
@@ -108,8 +109,8 @@ export function registerMusicIpc(args: {
     logger: args.logger,
   });
   const spotify = createSpotifyApp({
-    source: spotifySource(settings),
-    installed: async () => (await findSpotify()) !== null,
+    source: spotifySource(settings, args.logger),
+    installed: async () => spotifyInstalled(),
     broadcast: (state) => router?.onSpotifyState(state),
   });
   router = createMusicRouter({ apple, spotify, settings, broadcast, logger: args.logger });
@@ -185,7 +186,7 @@ export function registerMusicIpc(args: {
     service.selectProvider(provider === "spotify" ? "spotify" : "apple"));
   handle(MUSIC_IPC.openSpotify, () => shell.openExternal(SPOTIFY_LINK));
   handle(MUSIC_IPC.allowSpotify, () => spotify.allow());
-  handle(MUSIC_IPC.spotifyIcon, async () => (await findSpotify())?.icon ?? null);
+  handle(MUSIC_IPC.spotifyIcon, () => spotifyIcon());
 
   handle(MUSIC_IPC.setMakeWay, (on: boolean) => service.setMakeWay(on === true));
   // A window in a voice call holds the music. One that closes, reloads or crashes gives it back.
@@ -220,7 +221,7 @@ export function registerMusicIpc(args: {
 }
 
 /** Where Spotify's state comes from here, shared with the home page's Now Playing. */
-function spotifySource(settings: MusicSettingsStore): SpotifySource {
+function spotifySource(settings: MusicSettingsStore, logger: Parameters<typeof createMacSpotify>[0]["logger"]): SpotifySource {
   const nowPlaying = getNowPlayingService();
   if (nowPlaying?.helper) return spotifyFromHelper(nowPlaying.helper);
   const mac = createMacSpotify({
@@ -234,21 +235,29 @@ function spotifySource(settings: MusicSettingsStore): SpotifySource {
       get: () => settings.get().spotifyAllowed,
       set: (spotifyAllowed) => settings.set({ spotifyAllowed }),
     },
+    logger,
   });
   nowPlaying?.setMacSpotify(mac);
   return mac;
 }
 
-/** The Spotify app on this computer, by what opens its links. Null when nothing does. */
-async function findSpotify(): Promise<{ icon: string | null } | null> {
+const macSpotifyApps = (): string[] =>
+  ["/Applications", path.join(app.getPath("home"), "Applications")].map((folder) => path.join(folder, "Spotify.app"));
+
+/** Whether the Spotify app is on this computer: something opens its links. */
+const spotifyInstalled = (): boolean =>
+  (process.platform === "darwin" && macSpotifyApps().some((file) => fs.existsSync(file)))
+  || Boolean(app.getApplicationNameForProtocol(SPOTIFY_LINK));
+
+/** The icon of the installed Spotify app, or null. */
+async function spotifyIcon(): Promise<string | null> {
   if (process.platform === "darwin") {
-    for (const folder of ["/Applications", path.join(app.getPath("home"), "Applications")]) {
-      const icon = macAppIconDataUrl(path.join(folder, "Spotify.app"), 128);
-      if (icon) return { icon };
+    for (const file of macSpotifyApps()) {
+      const icon = macAppIconDataUrl(file, 128);
+      if (icon) return icon;
     }
   }
-  if (!app.getApplicationNameForProtocol(SPOTIFY_LINK)) return null;
-  if (process.platform !== "win32") return { icon: null };
+  if (process.platform !== "win32" || !spotifyInstalled()) return null;
   const found = await app.getApplicationInfoForProtocol(SPOTIFY_LINK).catch(() => null);
-  return { icon: found && !found.icon.isEmpty() ? found.icon.toDataURL() : null };
+  return found && !found.icon.isEmpty() ? found.icon.toDataURL() : null;
 }

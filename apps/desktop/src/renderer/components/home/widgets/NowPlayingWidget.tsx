@@ -156,7 +156,7 @@ type CardModel = {
 
 /** The scrubber and times for ADE's own player (real seeking). */
 function OwnSeek() {
-  const { shown, duration, can, onInput, onCommit, onCancel } = useMusicSeek();
+  const { shown, duration, can, onInput, onCommit, onCancel } = useMusicSeek(useWidgetVisible());
   return (
     <SeekLayout
       fraction={duration > 0 ? shown / duration : 0}

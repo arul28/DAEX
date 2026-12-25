@@ -1,11 +1,11 @@
 import React from "react";
-import { CaretRight, Queue, WarningCircle } from "@phosphor-icons/react";
+import { CaretRight, Queue } from "@phosphor-icons/react";
 
 import type { MusicItem, MusicQueue, MusicQueueEdit } from "../../../shared/types/music";
 import { MusicEmpty, SongRow } from "./musicParts";
 import { withQueueEdit } from "./musicQueue";
-import { musicActions } from "./musicStore";
-import { useLoad, ViewHeader, type RowProps } from "./musicViewParts";
+import { musicActions, useMusicState } from "./musicStore";
+import { MusicLoadError, useLoad, ViewHeader, type RowProps } from "./musicViewParts";
 
 /** Rows drawn; the rest is a count. */
 const MAX_ROWS = 100;
@@ -15,8 +15,13 @@ const MAX_ROWS = 100;
  * songs that follow can be dragged, moved to the front, removed or cleared,
  * except on a station.
  */
-export function QueueView({ nowPlayingId, isPlaying, revision, hostStatus }: RowProps & { revision: number; hostStatus: string }) {
-  const { data, error } = useLoad<MusicQueue>(() => window.ade!.music!.queue(), [revision, nowPlayingId, hostStatus]);
+export function QueueView({ nowPlayingId, isPlaying, visible, hostStatus }: RowProps & { visible: boolean; hostStatus: string }) {
+  const revision = useMusicState((s) => s?.queueRevision ?? 0);
+  /** What the queue was read for. Hidden under another page it is not read again. */
+  const now = `${revision}:${nowPlayingId}:${hostStatus}`;
+  const [readFor, setReadFor] = React.useState(now);
+  if (visible && readFor !== now) setReadFor(now);
+  const { data, error, reload } = useLoad<MusicQueue>(() => window.ade!.music!.queue(), [readFor]);
   const editable = data?.editable === true && hostStatus === "running";
   /** The list as an edit leaves it, until the player's own list lands. */
   const [edited, setEdited] = React.useState<MusicQueue | null>(null);
@@ -85,7 +90,7 @@ export function QueueView({ nowPlayingId, isPlaying, revision, hostStatus }: Row
         ) : null}
       </ViewHeader>
       <div className="ade-music-scroll">
-        {error ? <MusicEmpty icon={<WarningCircle size={22} />} title="Couldn't read the queue" hint={error} /> : null}
+        {error ? <MusicLoadError what="queue" title="Couldn't read the queue" error={error} onRetry={reload} /> : null}
         {queue && !items.length && !error ? (
           <MusicEmpty icon={<Queue size={22} />} title="Nothing queued" hint="Play a song, album or playlist and what comes next shows here." />
         ) : null}

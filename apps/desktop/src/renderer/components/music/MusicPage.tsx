@@ -116,7 +116,6 @@ function AppleMusicPage() {
   const hasState = useMusicState((s) => s !== null);
   const availability = useMusicState((s) => s?.availability ?? null);
   const message = useMusicState((s) => s?.message ?? null);
-  const queueRevision = useMusicState((s) => s?.queueRevision ?? 0);
   const hostStatus = useMusicState((s) => s?.host.status ?? "stopped");
   const authorized = useMusicState((s) => Boolean(s?.authorized));
   // Rows compare catalog ids; a library playlist plays under library ids.
@@ -170,7 +169,8 @@ function AppleMusicPage() {
   const openQueue = () => setView((current) => (current.kind === "queue" ? current : { kind: "queue", back: returnTo(drawn(current)) }));
   // Signed out, Home is the search page. Results on it stay when sign-in succeeds.
   const onSearched = React.useCallback(() => setView((current) => (current.kind === "home" ? { kind: "search" } : current)), []);
-  const shown = React.useRef(new Set<string>());
+  /** The lowest page that was on top here. One under it is drawn when Back gets there. */
+  const [lowest, setLowest] = React.useState(Infinity);
 
   const playContainer = React.useCallback((item: MusicItem, shuffle?: boolean) => {
     if (item.kind === "album" || item.kind === "playlist" || item.kind === "station") {
@@ -259,7 +259,8 @@ function AppleMusicPage() {
   layers.forEach((layer, depth) => {
     layer.key = `${depth}:${layer.key}`;
   });
-  shown.current.add(layers[layers.length - 1]!.key);
+  const from = Math.min(lowest, layers.length - 1);
+  if (from !== lowest) setLowest(from);
 
   /** A page under the one that is `visible` keeps its place, and reads no further. */
   const draw = (view: View, visible: boolean) => {
@@ -283,7 +284,7 @@ function AppleMusicPage() {
           <RecentView nowPlayingId={nowPlayingId} isPlaying={isPlaying} onOpen={openDetail} onPlayContainer={playContainer} />
         ) : <div className="ade-music-scroll"><ConnectHero compact /></div>;
       case "queue":
-        return <QueueView nowPlayingId={nowPlayingId} isPlaying={isPlaying} revision={queueRevision} hostStatus={hostStatus} />;
+        return <QueueView nowPlayingId={nowPlayingId} isPlaying={isPlaying} visible={visible} hostStatus={hostStatus} />;
       case "library":
         return authorized ? (
           <LibraryView kind={view.library} visible={visible} nowPlayingId={nowPlayingId} isPlaying={isPlaying} onOpen={openDetail} onPlayContainer={playContainer} />
@@ -314,7 +315,7 @@ function AppleMusicPage() {
         );
     }
   };
-  const main = layers.slice(-1 - KEPT_VIEWS).filter((layer) => shown.current.has(layer.key)).map((layer) => (
+  const main = layers.slice(Math.max(from, layers.length - 1 - KEPT_VIEWS)).map((layer) => (
     <div key={layer.key} style={{ display: layer.view === view ? "contents" : "none" }}>{draw(layer.view, layer.view === view)}</div>
   ));
 

@@ -123,6 +123,7 @@ export function createMacSpotify(args: {
   onAppQuit: (listener: () => void) => () => void;
   /** Whether a script worked before: macOS has asked, and the answer was yes. */
   remembered: { get: () => boolean; set: (allowed: boolean) => void };
+  logger?: { warn: (event: string, data?: Record<string, unknown>) => void };
   run?: (script: string, timeoutMs: number) => Promise<OsascriptResult>;
   now?: () => number;
 }) {
@@ -140,6 +141,8 @@ export function createMacSpotify(args: {
   let news = 0;
   /** Spotify said that it stopped; what it plays next cancels this. */
   let stopping: ReturnType<typeof setTimeout> | null = null;
+  /** The kinds of failure that are in the log. */
+  const logged = new Set<string>();
 
   const publish = () => {
     const report = { session, access };
@@ -159,7 +162,7 @@ export function createMacSpotify(args: {
     try {
       args.remembered.set(next === "allowed");
     } catch {
-      // A full disk. It counts until DAEX quits, and is learned again after that.
+      // The settings logged why. It counts until DAEX quits, and is learned again after that.
     }
   };
 
@@ -169,6 +172,12 @@ export function createMacSpotify(args: {
     // A script that found Spotify closed asked it nothing, so macOS did not ask the person either.
     if (result.ok && result.out && result.out !== "closed") setAccess("allowed");
     else if (!result.ok && NOT_ALLOWED.test(result.error)) setAccess("refused");
+    else if (!result.ok) {
+      // Only the number, once each: the text can have a song's title in it.
+      const code = /\((-?\d+)\)\s*$/.exec(result.error)?.[1] ?? "no answer";
+      if (!logged.has(code)) args.logger?.warn("music.spotify_script_failed", { code });
+      logged.add(code);
+    }
     return result;
   };
 

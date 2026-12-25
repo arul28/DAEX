@@ -4,6 +4,7 @@ import { CircleNotch, Play } from "@phosphor-icons/react";
 import type { MusicItem, MusicPage } from "../../../shared/types/music";
 import { CollectionTile, MusicArt, SongRow } from "./musicParts";
 import { queueActions } from "./musicQueue";
+import { Banner } from "../ui/notice/Banner";
 import { friendlyMusicError } from "./musicStore";
 
 /** What every view that lists songs needs to mark the playing row. */
@@ -50,6 +51,24 @@ export const PlacedSongRow = React.memo(function PlacedSongRow({
 export function errorText(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   return friendlyMusicError(raw) ?? "Something went wrong with Apple Music. Try again.";
+}
+
+/** A page, or a part of one, that Apple Music did not send. */
+export function MusicLoadError({ what, title, error, onRetry }: { what: string; title: string; error: string; onRetry: () => void }) {
+  return (
+    <Banner
+      layout="inline"
+      style={{ margin: "12px 0" }}
+      model={{
+        id: `music-${what}`,
+        tone: "error",
+        title,
+        detail: error,
+        actions: [{ label: "Try again", onClick: onRetry }],
+        report: { surface: `music_${what}` },
+      }}
+    />
+  );
 }
 
 /** Run an async read whenever `deps` change; keep the last result while the next loads. */
@@ -161,7 +180,7 @@ export function TileSection({
   const [all, setAll] = React.useState(false);
   const [rest, setRest] = React.useState<MusicItem[]>([]);
   const [loading, setLoading] = React.useState(false);
-  const [failed, setFailed] = React.useState(false);
+  const [failed, setFailed] = React.useState<string | null>(null);
   const next = React.useRef<number | null>(more?.from ?? null);
   const live = React.useRef(true);
   React.useEffect(() => {
@@ -173,7 +192,7 @@ export function TileSection({
   const readOn = async () => {
     if (!more || loading) return;
     setLoading(true);
-    setFailed(false);
+    setFailed(null);
     try {
       while (live.current && next.current !== null) {
         const page = await more.load(next.current);
@@ -182,9 +201,9 @@ export function TileSection({
         const isNew = (had: MusicItem[]) => (item: MusicItem) => ![...items, ...had].some((other) => other.id === item.id);
         if (live.current) setRest((had) => [...had, ...page.items.filter(isNew(had))]);
       }
-    } catch {
+    } catch (error) {
       // What came so far stays; trying again goes on from there.
-      if (live.current) setFailed(true);
+      if (live.current) setFailed(errorText(error));
     }
     if (live.current) setLoading(false);
   };
@@ -214,10 +233,7 @@ export function TileSection({
         ))}
       </div>
       {failed && all ? (
-        <div className="ade-music-more">
-          Couldn't load the rest.
-          <button type="button" className="ade-music-section-more" onClick={() => void readOn()}>Try again</button>
-        </div>
+        <MusicLoadError what="shelf" title="Couldn't load the rest" error={failed} onRetry={() => void readOn()} />
       ) : null}
     </section>
   );

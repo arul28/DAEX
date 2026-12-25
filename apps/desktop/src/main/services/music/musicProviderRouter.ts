@@ -74,7 +74,12 @@ function createMusicSettings(dir: string, logger?: { warn: (event: string, data?
 
   const set = (next: Partial<Settings>) => {
     const merged = { ...value, ...next };
-    writeTextAtomic(file, JSON.stringify(merged, null, 2));
+    try {
+      writeTextAtomic(file, JSON.stringify(merged, null, 2));
+    } catch (error) {
+      logger?.warn("music.settings_save_failed", { error: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
     value = merged;
     // The file has the slider's position too: whatever was pending is on disk.
     volumeDirty = false;
@@ -110,10 +115,9 @@ function createMusicSettings(dir: string, logger?: { warn: (event: string, data?
     /** The Apple Music player's remembered volume. */
     volume: {
       get: () => value.volume.apple,
-      // What arrives here is already clamped and deduped (`createVolumeMemory`).
       set: (volume) => {
         const clamped = clampVolume(volume);
-        if (clamped == null) return;
+        if (clamped == null || clamped === value.volume.apple) return;
         value = { ...value, volume: { apple: clamped } };
         volumeDirty = true;
         saveVolume(VOLUME_SAVE_MS, true);
@@ -147,12 +151,21 @@ export function createMusicRouter(args: {
   broadcast: (state: MusicState) => void;
   logger?: { info: (event: string, data?: Record<string, unknown>) => void; warn: (event: string, data?: Record<string, unknown>) => void };
 }) {
-  let apple: MusicState | null = null;
   /** The Music tab is open (it called `warm` and has not called `unload` since). */
   let tabOpen = false;
   let switching: Promise<void> | null = null;
 
   const selected = (): MusicProvider => args.settings.get().provider;
+  const player = () => (selected() === "spotify" ? args.spotify : args.apple);
+
+  // Nothing is sent when it is what every window already has.
+  let sent = "";
+  const send = (state: MusicState) => {
+    const json = JSON.stringify(state);
+    if (json === sent) return;
+    sent = json;
+    args.broadcast(state);
+  };
 
   const decorate = (state: MusicState): MusicState => {
     const { makeWay, spotifyMoved } = args.settings.get();
@@ -165,22 +178,14 @@ export function createMusicRouter(args: {
   };
 
   /** Each provider's own broadcasts land here; only the selected one's reach the renderer. */
-  const onAppleState = (state: MusicState) => {
-    apple = state;
-    if (selected() !== "apple") return;
-    args.broadcast(decorate(state));
-    makeWay.playerChanged();
-  };
-  const onSpotifyState = (state: MusicState) => {
-    if (selected() !== "spotify") return;
-    args.broadcast(decorate(state));
+  const onState = (provider: MusicProvider) => (state: MusicState) => {
+    if (selected() !== provider) return;
+    send(decorate(state));
     makeWay.playerChanged();
   };
 
-  const command = (input: MusicCommand) => (selected() === "apple" ? args.apple.command(input) : args.spotify.command(input));
-
-  const isPlaying = (): boolean =>
-    selected() === "spotify" ? args.spotify.isPlaying() : Boolean(apple?.playback.isPlaying);
+  const command = (input: MusicCommand) => player().command(input);
+  const isPlaying = (): boolean => player().isPlaying();
 
   const makeWay = createMusicMakeWay({
     enabled: () => args.settings.get().makeWay,
@@ -194,11 +199,7 @@ export function createMusicRouter(args: {
     if (selected() === "spotify" && args.settings.get().makeWay) await args.spotify.look();
   };
 
-  const getState = async (): Promise<MusicState> => {
-    if (selected() === "spotify") return decorate(await args.spotify.getState());
-    apple = await args.apple.getState();
-    return decorate(apple);
-  };
+  const getState = async (): Promise<MusicState> => decorate(await player().getState());
 
   const switchTo = async (provider: MusicProvider): Promise<void> => {
     // Two players never play at once. Unloading always stops the Apple Music player.
@@ -234,20 +235,20 @@ export function createMusicRouter(args: {
       }
     }
     const state = await getState();
-    args.broadcast(state);
+    send(state);
     return state;
   };
 
   return {
-    onAppleState,
-    onSpotifyState,
+    onAppleState: onState("apple"),
+    onSpotifyState: onState("spotify"),
     getState,
     selectProvider,
     warm: async () => {
       tabOpen = true;
       if (switching) await switching;
       if (selected() === "apple") return args.apple.warm();
-      args.spotify.refresh();
+      args.spotify.refresh(true);
     },
     command: async (input: MusicCommand) => {
       if (input.type !== "volume") makeWay.playerUsed();
@@ -264,7 +265,7 @@ export function createMusicRouter(args: {
     otherSound: () => void known().then(makeWay.otherSound),
     setMakeWay: async (on: boolean) => {
       args.settings.set({ makeWay: on });
-      args.broadcast(await getState());
+      send(await getState());
       makeWay.playerChanged();
     },
     /** The Music tab closed. The Spotify app plays on: it is not DAEX's. */

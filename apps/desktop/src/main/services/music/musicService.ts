@@ -6,10 +6,8 @@ import type {
   MusicCommand,
   MusicCommandResult,
   MusicConnectResult,
-  MusicItem,
   MusicLibraryKind,
   MusicLibrarySort,
-  MusicNowPlaying,
   MusicPage,
   MusicPlaybackState,
   MusicQueue,
@@ -17,20 +15,17 @@ import type {
   MusicRepeatMode,
   MusicSearchResult,
   MusicSearchScope,
-  MusicSongList,
   MusicState,
 } from "../../../shared/types/music";
-import { MUSIC_MAX_COLLECTION_TRACKS, musicPositionNow } from "../../../shared/types/music";
-import { readPages } from "../../../shared/musicPages";
+import { musicPositionNow } from "../../../shared/types/music";
 import { AppleMusicApiError, createAppleMusicApi } from "./appleMusicApi";
-import {
-  arrangeQueue, ask, extendQueue, lastOfList, playedList, shuffleSongs, SONGS_AFTER, uniqueSongs, without,
-  type ListSong, type PlayedList, type PlayerQueue,
-} from "./appleQueue";
+import type { PlayedList } from "./appleQueue";
+import { createQueueFeeder } from "./appleQueueFeeder";
 import { MusicTokenUnavailableError, type DeveloperTokenProvider } from "./musicDeveloperToken";
 import { MusicHostError, startMusicHost, type MusicHost, type MusicHostEvent } from "./musicHostProcess";
+import { PLAYBACK_STATES, toItem, toNowPlaying, type HostItem, type HostSnapshot, type HostState } from "./musicHostState";
 import type { MusicResumeFile } from "./musicResumeFile";
-import { clampVolume, createVolumeMemory, type MusicVolumeMemory } from "./musicVolume";
+import { clampVolume, type MusicVolumeMemory } from "./musicVolume";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -66,11 +61,6 @@ const PAUSE_TIMEOUT_MS = 3_000;
 const QUEUE_READ_MS = 1_000;
 export const MUSIC_USER_TOKEN_KEY = "music.appleMusic.userToken";
 const AUTHORIZE_TIMEOUT_MS = 10 * 60_000;
-const PAGE_SONGS = 100;
-/** The last songs played, that shuffle keeps for later. */
-const HEARD_SONGS = 1_000;
-/** With this many songs left of a part of a long list, the player gets the next part. */
-const SONGS_LEFT = 20;
 
 type Logger = {
   info: (event: string, data?: Record<string, unknown>) => void;
@@ -81,88 +71,6 @@ type AsyncCredentialStore = {
   get: (key: string) => Promise<string | null>;
   set: (key: string, value: string) => Promise<void>;
   delete: (key: string) => Promise<void>;
-};
-
-type HostSnapshot = {
-  ids: string[];
-  index: number;
-  position: number;
-  nowPlaying: HostItem | null;
-};
-
-type HostItem = {
-  id: string;
-  type: string | null;
-  title: string;
-  artist: string;
-  album: string;
-  artwork: MusicNowPlaying["artwork"];
-  durationMs: number | null;
-  catalogId: string | null;
-  artistId?: string | null;
-  isLibrary: boolean;
-};
-
-type HostState = {
-  ready?: boolean;
-  authorized?: boolean;
-  state?: string;
-  isPlaying?: boolean;
-  time?: number;
-  duration?: number;
-  queuePosition?: number;
-  queueLength?: number;
-  repeat?: number;
-  volume?: number;
-  nowPlaying?: HostItem | null;
-};
-
-const PLAYBACK_STATES = new Set<MusicPlaybackState>([
-  "none", "loading", "playing", "paused", "stopped", "ended", "seeking", "waiting", "stalled", "completed",
-]);
-
-const toNowPlaying = (item: HostItem | null | undefined): MusicNowPlaying | null =>
-  item
-    ? {
-      id: item.id,
-      title: item.title,
-      artist: item.artist,
-      album: item.album,
-      artwork: item.artwork ?? null,
-      durationMs: item.durationMs ?? null,
-      library: item.isLibrary,
-      catalogId: item.catalogId ?? null,
-      artistId: item.artistId ?? null,
-    }
-    : null;
-
-const toItem = (item: HostItem): MusicItem => ({
-  id: item.id,
-  kind: "song",
-  title: item.title,
-  subtitle: item.artist,
-  album: item.album || null,
-  artwork: item.artwork ?? null,
-  durationMs: item.durationMs ?? null,
-  library: item.isLibrary,
-  catalogId: item.catalogId ?? null,
-  trackCount: null,
-  releaseYear: null,
-  explicit: false,
-});
-
-/** The id a song is queued by, as `player.js` says it. */
-const songId = (item: HostItem): string => item.catalogId ?? item.id;
-
-/** A song of the person's own, that Apple's catalog does not have. */
-const isOwnSong = (id: string): boolean => id.startsWith("i.");
-
-/** Where a song that was moved in Up Next is now: among the ones put next, the ones put last, or anywhere. */
-const placeOf = (list: PlayedList, id: string, queue: { position: number; items: HostItem[] }): "next" | "last" | null => {
-  const upNext = queue.items.slice(queue.position + 1).map(songId);
-  const at = upNext.indexOf(id);
-  if (upNext.slice(0, at).every((other) => list.next.includes(other))) return "next";
-  return upNext.slice(at + 1).every((other) => list.last.includes(other)) ? "last" : null;
 };
 
 const errorMessage = (error: unknown): string =>
@@ -193,8 +101,6 @@ export function createMusicService(args: {
   fetchImpl?: typeof fetch;
 }) {
   const idleUnloadMs = args.idleUnloadMs ?? IDLE_UNLOAD_MS;
-  /** The slider's position: the host starts there (see `configure`). */
-  const volume = createVolumeMemory(args.volume);
   let userToken: string | null = null;
   let userTokenLoaded: Promise<void> | null = null;
   let host: MusicHost | null = null;
@@ -215,15 +121,9 @@ export function createMusicService(args: {
   /** What the running player last said its queue is. A player that crashed or hangs cannot be asked. */
   let lastQueue: HostSnapshot | null = null;
   let queueReadTimer: NodeJS.Timeout | null = null;
-  /** The list the player's songs come from; null for a station, or a queue made by hand. */
-  let list: PlayedList | null = null;
-  /** The songs played last, newest first. */
-  let heard: string[] = [];
   /** What a pick takes the place of, until its songs are in the player: a pick that fails gives it back. */
   let picks = 0;
   let replaced: { list: PlayedList | null; snapshot: HostSnapshot | null; playback: MusicState["playback"] } | null = null;
-  /** The read that will give the player more songs of its list; a newer one takes over. */
-  let filling: object | null = null;
   /** A station that was put back: only the songs it had are in the player, and it goes on after them. */
   let stationAfter: string | null = null;
   let playbackErrors = 0;
@@ -247,25 +147,20 @@ export function createMusicService(args: {
       queueLength: 0,
       shuffle: false,
       repeat: 0,
-      volume: volume.saved ?? 1,
+      // Where the slider was left: the host starts there (see `configure`).
+      volume: clampVolume(args.volume?.get()) ?? 1,
     },
     queueRevision: 0,
   };
 
   const snapshotState = (): MusicState => JSON.parse(JSON.stringify(state)) as MusicState;
 
-  // Coalesce bursts (MusicKit fires several events per transition) into one IPC
-  // message, and send nothing when the state is what every window already has.
-  let lastBroadcast = "";
+  // Coalesce bursts (MusicKit fires several events per transition) into one IPC message.
   const emit = () => {
     if (broadcastTimer) return;
     broadcastTimer = setTimeout(() => {
       broadcastTimer = null;
-      if (disposed) return;
-      const json = JSON.stringify(state);
-      if (json === lastBroadcast) return;
-      lastBroadcast = json;
-      args.broadcast(JSON.parse(json) as MusicState);
+      if (!disposed) args.broadcast(snapshotState());
     }, 30);
   };
 
@@ -277,6 +172,17 @@ export function createMusicService(args: {
       void dropUserToken();
     },
     fetchImpl: args.fetchImpl,
+  });
+
+  const feeder = createQueueFeeder({
+    api,
+    host: () => host,
+    playback: () => state.playback,
+    stillShuffled: () => {
+      state.playback.shuffle = true;
+      emit();
+    },
+    logger: args.logger,
   });
 
   const loadUserToken = () => {
@@ -374,24 +280,15 @@ export function createMusicService(args: {
       if (next || p.state === "none" || p.state === "stopped") p.nowPlaying = next;
       if (next && (!p.duration || p.duration <= 0) && next.durationMs) p.duration = next.durationMs / 1000;
       const id = next && p.isPlaying ? next.catalogId ?? next.id : null;
-      if (id && id !== heard[0]) heard = [id, ...heard.filter((other) => other !== id)].slice(0, HEARD_SONGS);
+      if (id) feeder.played(id);
     }
     if (typeof s.authorized === "boolean" && userToken) state.authorized = s.authorized;
-    if (p.queuePosition !== prevPosition || p.repeat !== prevRepeat) giveMore();
+    if (p.queuePosition !== prevPosition || p.repeat !== prevRepeat) feeder.giveMore();
     if (p.state === "completed" && prevState !== "completed" && stationAfter) {
       void command({ type: "playCollection", kind: "station", id: stationAfter });
     }
     scheduleIdleUnload();
     emit();
-  };
-
-  /** Only a part of a long list is in the player: near its end comes the next part. */
-  const giveMore = () => {
-    const p = state.playback;
-    if (!host || !list || filling || p.queueLength - p.queuePosition > SONGS_LEFT) return;
-    // The player has the whole list.
-    if (list.more === null && p.queueLength >= list.songs.length) return;
-    void fillQueue(host, list, false);
   };
 
   const scheduleIdleUnload = () => {
@@ -450,8 +347,8 @@ export function createMusicService(args: {
       repeat: state.playback.repeat,
       shuffle: state.playback.shuffle,
       nowPlaying,
-      list,
-      heard,
+      list: feeder.list,
+      heard: feeder.heard,
     });
   };
 
@@ -469,8 +366,7 @@ export function createMusicService(args: {
       position: saved.position,
       nowPlaying: { ...nowPlaying, type: null, isLibrary: nowPlaying.library },
     };
-    list = saved.list;
-    heard = saved.heard;
+    feeder.use(saved.list, saved.heard);
     state.playback = {
       ...state.playback,
       state: "paused",
@@ -703,169 +599,23 @@ export function createMusicService(args: {
     }
   };
 
-  /**
-   * Hand the player a queue. One song that left the catalog fails all of it;
-   * asking Apple about each list first would make every play wait, so that is
-   * asked only after a failure. So does a song of the person's own (`i.…`)
-   * between others, unless the player has it already.
-   */
-  const sendQueue = async <T>(
-    queue: PlayerQueue,
-    send: (queue: PlayerQueue, songIsGone: boolean) => Promise<T>,
-    inPlayer: ReadonlySet<string> = new Set(),
-  ): Promise<T> => {
-    try {
-      return await send(queue, false);
-    } catch (error) {
-      const sold = new Set(await api.availableSongIds(queue.ids).catch(() => queue.ids));
-      const gone = queue.ids.filter((id) => !sold.has(id));
-      if (list) ask(list, gone, "removed");
-      const isGone = (id: string) => !sold.has(id) || (isOwnSong(id) && queue.ids.length > 1 && !inPlayer.has(id));
-      const left = without(queue, isGone);
-      if (!left.ids.length) throw new Error("NOT_FOUND");
-      if (left.ids.length === queue.ids.length) throw error;
-      return send(left, isGone(queue.ids[queue.index]!));
-    }
-  };
-
   /** Put a kept queue back, paused. */
   const restoreQueue = (h: MusicHost, s: HostSnapshot): Promise<HostState> =>
-    sendQueue(s, ({ ids, index }, songIsGone) =>
+    feeder.sendQueue(s, ({ ids, index }, songIsGone) =>
       h.request<HostState>("playItems", { ids, index, position: songIsGone ? 0 : s.position, play: false }));
-
-  /** Whether that much of the list was read: the song `id`, and `songs` more after it. */
-  const readPast = (l: PlayedList, id: string | undefined, songs: number) => () => {
-    const at = l.songs.findIndex((song) => song.id === id);
-    return at >= 0 && l.songs.length > at + songs;
-  };
-
-  /** Read on in the list that plays until there is `enough` of it. */
-  const readOn = async (l: PlayedList, enough: () => boolean): Promise<void> => {
-    const { source } = l;
-    if (!source) return;
-    const done = () => list !== l || enough();
-    while (l.more !== null && !done()) {
-      for await (const { page, from, next } of readPages((offset, limit) => api.songPage(source, offset, limit), l.more)) {
-        // Two readers of the same list: the other one was faster.
-        if (l.more !== from) break;
-        l.songs = uniqueSongs([...l.songs, ...page.songs]);
-        l.more = next;
-        if (done()) break;
-      }
-    }
-  };
-
-  /**
-   * Change the player's queue around the song that plays: `all` of it, or only
-   * more songs behind the ones it has. A station has no list, and the player
-   * leaves it as it is.
-   */
-  const arrangePlayer = async (h: MusicHost, all: boolean): Promise<void> => {
-    for (let tries = 0; tries < 4; tries += 1) {
-      const { shuffle, repeat } = state.playback;
-      const queue = await h.request<HostSnapshot>("snapshot", {}, 5_000);
-      if (!queue || queue.index < 0 || !queue.ids.length || host !== h) return;
-      const has = new Set(queue.ids);
-      const next = all ? arrangeQueue(list, queue, shuffle, heard) : list && extendQueue(list, queue, repeat === 2, heard);
-      const wanted = next && without(next, (id) => isOwnSong(id) && !has.has(id));
-      if (!wanted || wanted.ids.join() === queue.ids.join()) return;
-      const { moved } = await sendQueue(wanted, ({ ids, index }) => h.request<{ moved: boolean }>("arrange", { ids, index }), has);
-      // Shuffle was pressed again while the player loaded the songs.
-      if (!moved && shuffle === state.playback.shuffle) return;
-      // Up Next changed meanwhile, or another song is about to start: look again.
-      if (moved) await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-  };
-
-  /**
-   * Read what the player still needs of its list, and hand it over. To shuffle
-   * that is the whole list, which is then mixed `again`; when the songs of a
-   * part come to an end, the next part goes behind them.
-   */
-  const fillQueue = async (h: MusicHost, l: PlayedList, again: boolean): Promise<void> => {
-    const { shuffle } = state.playback;
-    const unread = l.more !== null;
-    if (shuffle && again && !unread) return;
-    const mine = {};
-    filling = mine;
-    const overtaken = () => filling !== mine || list !== l || host !== h || shuffle !== state.playback.shuffle;
-    try {
-      let enough = () => false;
-      if (!shuffle) {
-        const queue = await h.request<HostSnapshot>("snapshot", {}, 5_000);
-        const missing = queue ? SONGS_AFTER - (queue.ids.length - 1 - queue.index) : 0;
-        if (missing <= 0) return;
-        enough = readPast(l, lastOfList(l, queue), missing);
-      }
-      await readOn(l, () => overtaken() || enough());
-      if (overtaken()) return;
-      // The songs read just now are not in the mix yet.
-      if (shuffle && (unread || !l.mix)) l.mix = [];
-      await arrangePlayer(h, shuffle && again);
-    } catch (error) {
-      args.logger?.warn("music.queue_fill_failed", { error: errorMessage(error) });
-    } finally {
-      if (filling === mine) filling = null;
-    }
-  };
-
-  /** Shuffle went on or off. What was read of the list is put in order at once, the rest when it is here. */
-  const changeOrder = async (h: MusicHost): Promise<void> => {
-    const l = list;
-    const { shuffle } = state.playback;
-    // After a new launch, or for a list that MusicKit opened, only its name is known.
-    if (l && l.more !== null && (!shuffle || !l.songs.length)) {
-      try {
-        let enough = () => l.songs.length >= SONGS_AFTER;
-        if (!shuffle) {
-          // The list goes on after the song that plays, and that can be far down.
-          const queue = await h.request<HostSnapshot>("snapshot", {}, 5_000);
-          const from = queue && lastOfList(l, { ...queue, ids: queue.ids.slice(0, queue.index + 1) });
-          if (from) enough = readPast(l, from, 0);
-        }
-        await readOn(l, () => shuffle !== state.playback.shuffle || enough());
-      } catch (error) {
-        // The songs in the player can be mixed without the list, but not be put back in its order.
-        if (!state.playback.shuffle) {
-          state.playback.shuffle = true;
-          emit();
-          throw error;
-        }
-      }
-    }
-    await arrangePlayer(h, true);
-    if (l && l === list) void fillQueue(h, l, true);
-  };
 
   /** A pick did not get its songs into the player: DAEX has again what it had before. */
   const giveBack = () => {
     if (!replaced) return;
     const old = replaced;
     replaced = null;
-    list = old.list;
+    feeder.use(old.list);
     state.playback.shuffle = old.playback.shuffle;
     if (old.snapshot) {
       snapshot = old.snapshot;
       state.playback = { ...old.playback, volume: state.playback.volume };
     }
     emit();
-  };
-
-  /**
-   * A list, and the songs to start it with: none when it has none that can be
-   * queued. With shuffle on they come from any part of the list, so that the
-   * music starts now and not after a long list was read.
-   */
-  const openList = async (source: MusicSongList): Promise<{ list: PlayedList; start: ListSong[] }> => {
-    const first = await api.songPage(source, 0);
-    const opened = playedList({ songs: uniqueSongs(first.songs), source, more: first.nextOffset });
-    let start = opened.songs;
-    if (state.playback.shuffle && first.nextOffset !== null && first.total) {
-      const at = Math.floor(Math.random() * Math.min(first.total, MUSIC_MAX_COLLECTION_TRACKS));
-      const page = at < PAGE_SONGS ? first : await api.songPage(source, at - (at % PAGE_SONGS)).catch(() => first);
-      if (page.songs.length) start = uniqueSongs(page.songs);
-    }
-    return { list: opened, start: start.filter((song) => !isOwnSong(song.id)) };
   };
 
   // The restore in flight. Every caller waits for it, so a command sent while
@@ -889,10 +639,11 @@ export function createMusicService(args: {
           // Kept until the player has it, so closing meanwhile, or a network
           // that is not back yet, does not lose the queue.
           if (host === h && snapshot === s) snapshot = null;
+          const { list } = feeder;
           stationAfter = list?.station ?? null;
           // Shuffle was pressed while there was no player, and no list to put in order.
           if (list?.source && Boolean(list.mix) !== state.playback.shuffle) {
-            void changeOrder(h).catch((error) => args.logger?.warn("music.queue_order_failed", { error: errorMessage(error) }));
+            void feeder.changeOrder(h).catch((error) => args.logger?.warn("music.queue_order_failed", { error: errorMessage(error) }));
           }
         } catch (error) {
           args.logger?.warn("music.queue_restore_failed", { error: errorMessage(error) });
@@ -938,7 +689,7 @@ export function createMusicService(args: {
         if (cmd.type === "pause" && !host) return { ok: true } as const;
         if (cmd.type === "volume" && !host) {
           state.playback.volume = clampVolume(cmd.value) ?? state.playback.volume;
-          volume.remember(state.playback.volume);
+          args.volume?.set(state.playback.volume);
           emit();
           return { ok: true } as const;
         }
@@ -946,8 +697,7 @@ export function createMusicService(args: {
           state.playback.shuffle = cmd.on;
           emit();
           if (!host && !hostStarting) {
-            // With only the name of the list, that waits for the player (`ensurePlayer`).
-            if (snapshot && (!list?.source || list.songs.length)) snapshot = { ...snapshot, ...arrangeQueue(list, snapshot, cmd.on, heard) };
+            if (snapshot) snapshot = { ...snapshot, ...feeder.inOrder(snapshot, cmd.on) };
             saveResume();
             return { ok: true } as const;
           }
@@ -956,7 +706,7 @@ export function createMusicService(args: {
         await loadUserToken();
         if (overtaken()) return { ok: true } as const;
         if (fresh) {
-          replaced ??= { list, snapshot, playback: { ...state.playback } };
+          replaced ??= { list: feeder.list, snapshot, playback: { ...state.playback } };
           snapshot = null;
         }
         const h = await ensurePlayer(!fresh);
@@ -989,74 +739,38 @@ export function createMusicService(args: {
             result = await h.request<HostState>("volume", { value: cmd.value });
             break;
           case "shuffle":
-            await changeOrder(h);
+            await feeder.changeOrder(h);
             break;
           case "repeat":
             result = await h.request<HostState>("repeat", { mode: cmd.mode });
             state.playback.repeat = cmd.mode;
-            giveMore();
+            feeder.giveMore();
             break;
           case "playAt":
             result = await h.request<HostState>("playAt", { index: cmd.index });
             break;
           case "playItems":
-          case "playCollection": {
+          case "playCollection":
             if (cmd.shuffle !== undefined) state.playback.shuffle = cmd.shuffle;
-            let start: ListSong[] = [];
-            let chosen: string | undefined;
-            let opened: PlayedList;
-            if (cmd.type === "playItems") {
-              start = uniqueSongs(cmd.ids.map((id, i) => ({ id, artist: cmd.artists?.[i] ?? "" })));
-              opened = playedList({ songs: start, source: cmd.source ?? null, more: cmd.more ?? null });
-              if (cmd.index !== undefined) chosen = cmd.ids[cmd.index];
-            } else if (cmd.kind === "station") {
-              opened = playedList({ station: cmd.id });
-            } else {
-              const source: MusicSongList = { kind: cmd.kind, id: cmd.id, library: cmd.kind === "songs" || /^[lp]\./.test(cmd.id) };
-              opened = playedList({ source, more: 0 });
-              if (state.playback.shuffle || cmd.kind === "songs") {
-                ({ list: opened, start } = await openList(source));
-                if (overtaken()) return { ok: true } as const;
-              }
-            }
-            list = opened;
-            const { shuffle } = state.playback;
-            if (start.length) {
-              chosen ??= (shuffle ? shuffleSongs(start, heard) : start)[0]!.id;
-              const queue = arrangeQueue(opened, { ids: [chosen], index: 0 }, shuffle, heard, start);
-              result = await sendQueue(queue, async ({ ids, index }) => {
-                if (overtaken()) return undefined;
-                const playing = await h.request<HostState>("playItems", { ids, index }, 60_000);
-                loaded = true;
-                return playing;
-              });
-            } else {
-              if (cmd.type === "playItems" || cmd.kind === "songs") throw new Error("NOT_FOUND");
-              // In its own order MusicKit starts it one request sooner. It has only
-              // the first songs of a long playlist then; the rest is read behind it.
-              result = await h.request<HostState>("playCollection", { kind: cmd.kind, id: cmd.id }, 60_000);
+            result = await feeder.play(h, cmd, overtaken, () => {
               loaded = true;
-            }
+              stationAfter = null;
+            });
             if (overtaken()) return { ok: true } as const;
-            stationAfter = null;
-            // Shuffle was pressed while the songs loaded.
-            if (shuffle !== state.playback.shuffle) await changeOrder(h);
-            else if (start.length || (result?.queueLength ?? 0) >= PAGE_SONGS) void fillQueue(h, opened, true);
             break;
-          }
           case "playNext":
             await h.request("playNext", { ids: cmd.ids });
-            if (list) ask(list, cmd.ids, "next");
+            feeder.asked(cmd.ids, "next");
             break;
           case "playLater":
             await h.request("playLater", { ids: cmd.ids });
-            if (list) ask(list, cmd.ids, "last");
+            feeder.asked(cmd.ids, "last");
             break;
           case "editQueue": {
             const { edit } = cmd;
             const changed = await h.request<{ position: number; items: HostItem[]; song?: string }>("editQueue", edit);
-            if (edit.op === "clear") list = stationAfter = null;
-            else if (list && changed.song) ask(list, [changed.song], edit.op === "remove" ? "removed" : placeOf(list, changed.song, changed));
+            if (edit.op === "clear") stationAfter = null;
+            feeder.edited(edit.op, changed);
             break;
           }
         }
@@ -1066,7 +780,7 @@ export function createMusicService(args: {
         applyHostState(result, { positionIsNews: cmd.type === "seek" });
         // The host's reply carries the volume it now plays at; that is the
         // position to start from next time.
-        if (cmd.type === "volume") volume.remember(state.playback.volume);
+        if (cmd.type === "volume") args.volume?.set(state.playback.volume);
         return { ok: true } as const;
       });
     } catch (error) {
@@ -1143,8 +857,7 @@ export function createMusicService(args: {
     await unload("disconnect");
     snapshot = null;
     replaced = null;
-    list = null;
-    heard = [];
+    feeder.use(null, []);
     args.resume?.clear();
     await dropUserToken();
     state.playback = { ...state.playback, nowPlaying: null, isPlaying: false, state: "none", position: 0, duration: 0, queueLength: 0, queuePosition: -1 };
@@ -1175,6 +888,7 @@ export function createMusicService(args: {
   };
 
   return {
+    isPlaying: () => state.playback.isPlaying,
     getState: async (): Promise<MusicState> => {
       // From memory. The home page and the top tab read this at every launch,
       // also for people who never open Music, so it asks no server. `warm` does.

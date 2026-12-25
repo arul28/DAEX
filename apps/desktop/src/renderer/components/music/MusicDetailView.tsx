@@ -1,10 +1,9 @@
 import React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowClockwise, ArrowLeft, Play, Shuffle, WarningCircle } from "@phosphor-icons/react";
+import { ArrowLeft, Play, Shuffle } from "@phosphor-icons/react";
 
 import type { MusicItem } from "../../../shared/types/music";
 import { useLatestCallback } from "../../lib/stableIdentity";
-import { Banner } from "../ui/notice/Banner";
 import { ArtistName } from "./musicArtistLink";
 import { MusicListTools, ReadingList } from "./MusicListTools";
 import { MusicArtBackdrop } from "./MusicPlayer";
@@ -12,7 +11,7 @@ import { MusicArt, MusicCoverArt, MusicEmpty, SONG_ROW_HEIGHT, coverArts, loadab
 import { isNowPlayingItem, queueFromList } from "./musicQueue";
 import { sortFields } from "./musicSort";
 import { musicActions } from "./musicStore";
-import { PlacedSongRow, type RowProps } from "./musicViewParts";
+import { MusicLoadError, PlacedSongRow, type RowProps } from "./musicViewParts";
 import { useListPages, useShownItems, useSort } from "./useMusicList";
 
 function formatDuration(ms: number): string {
@@ -106,13 +105,7 @@ export function DetailView({ item, visible, onBack, nowPlayingId, isPlaying }: R
         {kind === "playlist" && pages.items.length ? (
           <MusicListTools what="songs" fields={fields} sort={sort} onSort={setSort} filter={filter} onFilter={setFilter} />
         ) : null}
-        {error && !tracks.length ? (
-          <MusicEmpty icon={<WarningCircle size={22} />} title="Couldn't load the songs" hint={error}>
-            <button type="button" className="kit-btn" onClick={readOn}>
-              <ArrowClockwise size={13} /> Try again
-            </button>
-          </MusicEmpty>
-        ) : null}
+        {error && !tracks.length ? <MusicLoadError what="tracks" title="Couldn't load the songs" error={error} onRetry={readOn} /> : null}
         {loading && !tracks.length ? <ReadingList pages={pages} what="songs" /> : null}
         {!loading && !error && filter.trim() && !tracks.length ? <MusicEmpty icon={null} title="No songs match the filter" /> : null}
         <div ref={listRef} className="ade-music-songs" role="table" style={{ height: virtual.getTotalSize(), position: "relative" }}>
@@ -133,18 +126,7 @@ export function DetailView({ item, visible, onBack, nowPlayingId, isPlaying }: R
             );
           })}
         </div>
-        {error && tracks.length ? (
-          <Banner
-            layout="inline"
-            model={{
-              id: "music-tracks-partial",
-              tone: "warning",
-              title: "Couldn't load the rest of the songs",
-              detail: error,
-              actions: [{ label: "Try again", onClick: readOn }],
-            }}
-          />
-        ) : null}
+        {error && tracks.length ? <MusicLoadError what="tracks" title="Couldn't load the rest of the songs" error={error} onRetry={readOn} /> : null}
       </div>
     </div>
   );

@@ -53,6 +53,8 @@ type Logger = { warn: (event: string, data?: Record<string, unknown>) => void };
 const COMMAND_TIMEOUT_MS = 5_000;
 /** A helper that dies while someone listens is started again, a few times. */
 const RESTART_MS = [1_000, 10_000, 60_000];
+/** One that ran this long works: when it dies, it gets all its tries again. */
+const STEADY_MS = 60_000;
 
 /** NDJSON lines from a stream, one callback per complete line. */
 function onLines(stream: NodeJS.ReadableStream, handle: (line: string) => void) {
@@ -81,6 +83,7 @@ export function createMediaHelper(args: {
   let child: ChildProcessWithoutNullStreams | null = null;
   let latest: MediaSnapshot | null = null;
   let restarts = 0;
+  let startedAt = 0;
   let restartTimer: NodeJS.Timeout | null = null;
   /** Commands the helper has not answered yet; it answers in order. */
   let waiting: Array<(ok: boolean) => void> = [];
@@ -97,6 +100,7 @@ export function createMediaHelper(args: {
     waiting = [];
     for (const answer of unanswered) answer(false);
     publish({ sessions: [], error });
+    if (Date.now() - startedAt >= STEADY_MS) restarts = 0;
     const delay = RESTART_MS[restarts];
     if (delay === undefined || !listeners.size) return;
     restarts += 1;
@@ -114,6 +118,7 @@ export function createMediaHelper(args: {
     }
     const running = spawn(program.file, program.args ?? [], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     child = running;
+    startedAt = Date.now();
     // The helper sends artwork, icon and name only when they change; keep the last ones per player.
     const kept = new Map<string, Pick<MediaSession, "artwork" | "icon" | "name">>();
     running.on("error", (error) => {
@@ -140,7 +145,6 @@ export function createMediaHelper(args: {
       } else if (message.type === "error") {
         args.logger?.warn("home.now_playing.helper_message", { message: message.message });
       } else if (message.type === "sessions" && Array.isArray(message.sessions)) {
-        restarts = 0;
         const sessions: MediaSnapshot["sessions"] = [];
         for (const raw of message.sessions) {
           const id = String(raw.id ?? raw.app ?? "");

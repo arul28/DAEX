@@ -13,6 +13,7 @@ import {
   type MusicSongList,
   type MusicState,
 } from "../../../shared/types/music";
+import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { BRAND } from "../../../shared/brand";
@@ -45,6 +46,12 @@ type Store = {
 };
 
 const useMusicStore = create<Store>(() => ({ state: null, lastError: null, lastErrorFromConnect: false, likes: {}, likesEpoch: 0 }));
+
+const rawError = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** What the tab says went wrong; null: nothing. Raw text becomes plain words. */
+const setError = (error: unknown, fromConnect = false): void =>
+  useMusicStore.setState({ lastError: error === null ? null : friendlyMusicError(rawError(error)), lastErrorFromConnect: fromConnect });
 
 /** The last state the main process sent. `state` is this, unless a dev preview is on. */
 let realState: MusicState | null = null;
@@ -108,7 +115,7 @@ function ensureSubscription(): void {
       realState = state;
       publish();
     },
-    (error: unknown) => useMusicStore.setState({ lastError: friendlyMusicError(error instanceof Error ? error.message : String(error)), lastErrorFromConnect: false }),
+    (error: unknown) => setError(error),
   );
   if (import.meta.env.DEV) installDevPreview();
 }
@@ -168,18 +175,21 @@ export function useMusicNowPlaying(): MusicNowPlayingView {
   };
 }
 
-/** The playback position in seconds, re-rendering every `intervalMs` while playing. */
-export function useMusicPosition(intervalMs = 500): number {
+/** The playback position in seconds, re-rendering every `intervalMs` while it plays and can be seen (`live`). */
+export function useMusicPosition(intervalMs = 500, live = true): number {
   const playback = useMusicState((s) => s?.playback ?? null);
   // The time is state, not read while drawing: the React Compiler keeps the
   // result until an input changes, and the clock would stand still.
   const [now, setNow] = useState(() => Date.now());
-  const playing = Boolean(playback?.isPlaying);
+  const windowVisible = useDocumentVisible();
+  const ticking = Boolean(playback?.isPlaying) && live && windowVisible;
   useEffect(() => {
-    if (!playing) return undefined;
-    const id = window.setInterval(() => setNow(Date.now()), intervalMs);
+    if (!ticking) return undefined;
+    const tick = () => setNow(Date.now());
+    tick();
+    const id = window.setInterval(tick, intervalMs);
     return () => window.clearInterval(id);
-  }, [playing, intervalMs]);
+  }, [ticking, intervalMs]);
   // A position that came after the last tick is newer than `now`.
   return playback ? musicPositionNow(playback, Math.max(now, playback.positionAt)) : 0;
 }
@@ -191,12 +201,12 @@ export function useMusicPosition(intervalMs = 500): number {
  */
 export function friendlyMusicError(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  if (realState?.provider === "spotify") {
-    const clean = raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "").trim();
-    return /[{}<>]|\bat \S+ \(|^TypeError|^Error:|exception/i.test(clean) || clean.length > 300
-      ? "Something went wrong with Spotify. Try again." : clean;
-  }
+  // Not the class name of an error: it is how raw text is told from a sentence.
   const text = raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "").trim();
+  if (realState?.provider === "spotify") {
+    return /[{}<>]|\bat \S+ \(|^TypeError|^Error:|exception/i.test(text) || text.length > 300
+      ? "Something went wrong with Spotify. Try again." : text;
+  }
   const rules: Array<[RegExp, string]> = [
     [/safeStorage|decrypt|ciphertext|credential/i, `${BRAND.NAME} couldn't read your saved Apple Music sign-in. Connect again to fix it.`],
     [/cancel/i, "Sign-in was cancelled."],
@@ -240,9 +250,9 @@ async function run(command: MusicCommand): Promise<MusicCommandResult> {
   if (!bridge) return { ok: false, error: "Music isn't available in this window." };
   const result = await bridge.command(command).catch((error: unknown) => ({
     ok: false as const,
-    error: error instanceof Error ? error.message : String(error),
+    error: rawError(error),
   }));
-  useMusicStore.setState({ lastError: result.ok ? null : friendlyMusicError(result.error), lastErrorFromConnect: false });
+  setError(result.ok ? null : result.error);
   // Playback was asked for and the player took it.
   if (result.ok && (
     command.type === "play"
@@ -254,7 +264,6 @@ async function run(command: MusicCommand): Promise<MusicCommandResult> {
   return result;
 }
 
-
 async function updateMusic(action: () => Promise<unknown>, returnsState = false): Promise<void> {
   try {
     const result = await action();
@@ -263,7 +272,7 @@ async function updateMusic(action: () => Promise<unknown>, returnsState = false)
     likeReads.clear();
     publish();
   } catch (error) {
-    useMusicStore.setState({ lastError: friendlyMusicError(error instanceof Error ? error.message : String(error)), lastErrorFromConnect: false });
+    setError(error);
   }
 }
 
@@ -282,15 +291,15 @@ export const musicActions = {
   },
   /** Bring the Spotify app to the front, or start it. */
   openSpotify: () => {
-    void musicBridge()?.openSpotify().catch(() => useMusicStore.setState({ lastError: "The Spotify app didn't open. Is it installed?", lastErrorFromConnect: false }));
+    void musicBridge()?.openSpotify().catch(() => setError("The Spotify app didn't open. Is it installed?"));
   },
   /** macOS: ask the person now whether DAEX may control Spotify. */
   allowSpotify: async (): Promise<void> => {
     const result = await musicBridge()?.allowSpotify().catch((error: unknown) => ({
       ok: false as const,
-      error: error instanceof Error ? error.message : String(error),
+      error: rawError(error),
     }));
-    if (result) useMusicStore.setState({ lastError: result.ok ? null : friendlyMusicError(result.error), lastErrorFromConnect: false });
+    if (result) setError(result.ok ? null : result.error);
   },
   toggle: () => run({ type: "toggle" }),
   /** Play or pause; with no song loaded there is nothing to play, so show the Music tab. */
@@ -319,11 +328,11 @@ export const musicActions = {
     if (!bridge) return { ok: false, error: "Music isn't available in this window." };
     const result = await bridge.connect().catch((error: unknown) => ({
       ok: false as const,
-      error: error instanceof Error ? error.message : String(error),
+      error: rawError(error),
       cancelled: false,
     }));
     const failed = !result.ok && !result.cancelled;
-    useMusicStore.setState({ lastError: failed ? friendlyMusicError(result.error) : null, lastErrorFromConnect: failed });
+    setError(failed ? result.error : null, failed);
     return result;
   },
   /** Bring Apple's sign-in window to the front (it can open behind ADE). */
@@ -343,7 +352,7 @@ export const musicActions = {
   },
   /** Start the player ahead of a play. Cheap when it is already running. */
   warm: () => {
-    void musicBridge()?.warm().catch((error: unknown) => useMusicStore.setState({ lastError: friendlyMusicError(error instanceof Error ? error.message : String(error)), lastErrorFromConnect: false }));
+    void musicBridge()?.warm().catch((error: unknown) => setError(error));
   },
   /** Whether music pauses for dictation, voice calls and browser tabs with sound. */
   setMakeWay: (on: boolean) => void musicBridge()?.setMakeWay(on).catch(() => {}),
@@ -351,11 +360,11 @@ export const musicActions = {
   open: () => {
     musicTab?.open();
   },
-  clearError: () => useMusicStore.setState({ lastError: null, lastErrorFromConnect: false }),
+  clearError: () => setError(null),
   /** "Try again" on the error banner: Connect again after a failed Connect, otherwise re-read the state. */
   retry: () => {
     const fromConnect = useMusicStore.getState().lastErrorFromConnect;
-    useMusicStore.setState({ lastError: null, lastErrorFromConnect: false });
+    setError(null);
     void (fromConnect ? musicActions.connect() : musicActions.refresh());
   },
   /** Check again that Music works, for example after a fixed connection, and read the state. */
@@ -398,7 +407,7 @@ export function useMusicLike(): MusicLikeView {
         ?.setRating({ id: ratingId, library: ratingLibrary, liked: next })
         .catch((error: unknown) => {
           setLike(ratingId, before);
-          useMusicStore.setState({ lastError: friendlyMusicError(error instanceof Error ? error.message : String(error)), lastErrorFromConnect: false });
+          setError(error);
         });
     },
   };

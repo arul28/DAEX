@@ -228,8 +228,8 @@ export function MusicSlider({ value, onInput, onCommit, onCancel, disabled, labe
 const SEEK_SETTLE_MS = 90;
 
 /** Where the song is and how to move it: the place under a dragging pointer counts until the player has taken it. */
-export function useMusicSeek() {
-  const position = useMusicPosition(500);
+export function useMusicSeek(live = true) {
+  const position = useMusicPosition(500, live);
   const duration = useMusicState((s) => s?.playback.duration ?? 0);
   const can = useMusicCan("seek");
   const [scrub, setScrubState] = React.useState<number | null>(null);

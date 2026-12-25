@@ -112,7 +112,8 @@ export function createSpotifyApp(args: {
         state: !song ? "none" : playing ? "playing" : "paused",
         isPlaying: playing,
         position: Math.max(0, song?.positionMs ?? 0) / 1000,
-        positionAt: song?.updatedAtMs || Date.now(),
+        // Without a song it stands still, so that the same state looks the same.
+        positionAt: song ? song.updatedAtMs || Date.now() : 0,
         duration,
         nowPlaying: song ? {
           id: [song.title, song.artist, song.album].join("\u001f"),
@@ -157,11 +158,12 @@ export function createSpotifyApp(args: {
     await checkInstalled();
   };
 
-  /** The person looks again: what Spotify does not tell by itself may have changed. */
-  const refresh = () => {
+  /** The person looks again (`opened` the page): what Spotify does not tell by itself may have changed. */
+  const refresh = (opened = false) => {
     if (!stop) return;
     args.source.refresh?.();
-    if (!session) void checkInstalled();
+    // Linux starts a program to answer this, so not each time a window gets the focus.
+    if (!session && (opened || !installed)) void checkInstalled();
   };
 
   return {

@@ -28,11 +28,13 @@ moves music to that machine.
 | `apps/desktop/src/shared/musicPages.ts` | `readPages`: a long list page by page, in order, without a hole. The page and the player both read with it. |
 | `apps/desktop/src/main/services/music/musicService.ts` | Apple Music state, on-demand host start, idle unload and resume, Connect/Disconnect, browse calls. |
 | `apps/desktop/src/main/services/music/appleQueue.ts` | The list that plays and the order of its songs (`arrangeQueue`, `extendQueue`, `shuffleSongs`). |
+| `apps/desktop/src/main/services/music/appleQueueFeeder.ts` | Reads that list from Apple and hands the player its part of it: at a pick, when shuffle changes, and when its songs come to an end. |
+| `apps/desktop/src/main/services/music/musicHostState.ts` | What the player process reports, as types, and the same in DAEX's own words. |
 | `apps/desktop/src/main/services/music/musicResumeFile.ts` | The queue between two launches (`<userData>/music-player/resume.json`). |
 | `apps/desktop/src/main/services/music/musicMakeWay.ts` | Pauses the music for dictation, voice calls and browser tabs with sound. |
 | `apps/desktop/src/main/services/music/musicHostProcess.ts` | Spawns the host, request/reply over stdio, quit-then-kill-tree stop. |
 | `apps/desktop/src/main/services/music/appleMusicApi.ts` | Apple Music API client and item normalization. |
-| `apps/desktop/src/main/services/music/answerCache.ts` | The 60 s cache of Apple's answers; it empties when the player unloads. |
+| `apps/desktop/src/main/services/music/answerCache.ts` | The 60 s cache of Apple's answers; old ones leave by themselves, and all of them when the player unloads. |
 | `apps/desktop/src/main/services/music/musicDeveloperToken.ts` | Dev-only local minting and the account-server fetch. |
 | `apps/desktop/src/main/services/music/musicTokenStore.ts` | The encrypted Music-User-Token file. |
 | `apps/desktop/src/main/services/music/spotifyApp.ts` | The Spotify app's state and commands, wherever they come from. |
@@ -96,13 +98,13 @@ moves music to that machine.
   songs left it hands over the next part (`extendQueue`), so a long list plays to
   its end and every song comes once. `arrange` in `player.js` changes the order
   around the song that plays, without a gap. When Up Next changed while it loaded
-  songs, it answers `moved` and `musicService` works the order out again.
+  songs, it answers `moved` and `appleQueueFeeder` works the order out again.
 - **What the person did in Up Next stays.** The list remembers the songs that were
   put next, put last and taken out (`next`, `last`, `removed`), because shuffle and
   a longer part make the queue again from the list. After a launch the file has
   only the list's name; the songs are read again when shuffle needs them.
 - **A song of the person's own (`i.…`) loads only with its playlist.** Between other
-  songs it fails the whole queue, so `musicService` leaves it out there.
+  songs it fails the whole queue, so `appleQueueFeeder` leaves it out there.
 - **Apple's pages can be short or missing.** Where the next page starts is what
   `next` says, not how many songs came, and "not found" in the middle of a list is
   asked again before it is an error. Counting songs lost or repeated some.

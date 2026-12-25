@@ -36,8 +36,10 @@ export function createMusicResumeFile(file: string, logger?: { warn: (event: str
       let text: string;
       try {
         text = fs.readFileSync(file, "utf8");
-      } catch {
-        return null; // Nothing was played yet.
+      } catch (error) {
+        // No file: nothing was played yet.
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failed("music.resume_unreadable", error);
+        return null;
       }
       try {
         const saved = JSON.parse(text) as Partial<MusicResume>;

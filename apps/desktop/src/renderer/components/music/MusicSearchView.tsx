@@ -1,10 +1,10 @@
 import React from "react";
-import { CircleNotch, MagnifyingGlass, WarningCircle, X } from "@phosphor-icons/react";
+import { CircleNotch, MagnifyingGlass, X } from "@phosphor-icons/react";
 
 import type { MusicItem, MusicSearchResult, MusicSearchScope } from "../../../shared/types/music";
 import { MusicEmpty, SongRow } from "./musicParts";
 import { isNowPlayingItem, queueActions, queueFromList } from "./musicQueue";
-import { FeatureCard, TileSection, useLoad, type RowProps } from "./musicViewParts";
+import { FeatureCard, MusicLoadError, TileSection, useLoad, type RowProps } from "./musicViewParts";
 import { MusicSignedOutHome } from "./MusicWelcome";
 
 /** Quick searches for the empty search page: a tap fills the field. */
@@ -35,7 +35,6 @@ export function SearchView({
   React.useEffect(() => {
     lastSearch = { term, scope };
   }, [term, scope]);
-  const inputRef = React.useRef<HTMLInputElement>(null);
   React.useEffect(() => {
     const id = window.setTimeout(() => setDebounced(term.trim()), 280);
     return () => window.clearTimeout(id);
@@ -43,13 +42,8 @@ export function SearchView({
   React.useEffect(() => {
     if (debounced) onSearched();
   }, [debounced, onSearched]);
-  // Not when coming back to earlier results: Space plays and pauses there.
-  React.useEffect(() => {
-    if (focusOnOpen) inputRef.current?.focus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
   const effectiveScope: MusicSearchScope = authorized ? scope : "catalog";
-  const { data, error, loading } = useLoad<MusicSearchResult>(
+  const { data, error, loading, reload } = useLoad<MusicSearchResult>(
     debounced ? () => window.ade!.music!.search({ term: debounced, scope: effectiveScope, limit: 20 }) : null,
     [debounced, effectiveScope],
   );
@@ -64,7 +58,8 @@ export function SearchView({
         <label className="ade-music-search-field">
           <MagnifyingGlass size={16} />
           <input
-            ref={inputRef}
+            // Not when coming back to earlier results: Space plays and pauses there.
+            autoFocus={focusOnOpen}
             value={term}
             onChange={(event) => setTerm(event.target.value)}
             placeholder={effectiveScope === "library" ? "Search your library" : "Search Apple Music"}
@@ -91,7 +86,7 @@ export function SearchView({
         </div>
       </div>
       <div className="ade-music-scroll">
-        {error ? <MusicEmpty icon={<WarningCircle size={22} />} title="Search failed" hint={error} /> : null}
+        {error ? <MusicLoadError what="search" title="Search failed" error={error} onRetry={reload} /> : null}
         {!debounced ? (
           authorized ? (
             <div className="ade-music-search-start">

@@ -296,10 +296,15 @@ export function createAppleMusicApi(args: {
     return search.toString();
   };
 
-  /**
-   * One page of a list. Where the next one starts is what Apple says, not how
-   * many items came: a page can be short.
-   */
+  /** Where the next page starts, or null after the last. That is what Apple says, not how many items came: a page can be short. */
+  const nextOffsetOf = (next: string | undefined, offset: number, count: number): number | null => {
+    if (!next) return null;
+    const said = Number(new URLSearchParams(next.split("?")[1]).get("offset"));
+    const at = said > offset ? said : offset + count;
+    return at > offset ? at : null;
+  };
+
+  /** One page of a list. */
   const listPage = async (
     path: string,
     params: Record<string, string | number | undefined> & { offset: number; limit: number },
@@ -322,12 +327,9 @@ export function createAppleMusicApi(args: {
       if (tries >= PAGE_RETRY_MS.length) throw new AppleMusicApiError("Apple Music didn't send all of this list. Try again.", 404);
       await new Promise((resolve) => setTimeout(resolve, PAGE_RETRY_MS[tries]));
     }
-    const count = body?.data?.length ?? 0;
-    const said = body?.next ? Number(new URLSearchParams(body.next.split("?")[1]).get("offset")) : 0;
-    const next = said > offset ? said : offset + count;
     return {
       items: normalizeAll(body?.data),
-      nextOffset: body?.next && next > offset ? next : null,
+      nextOffset: nextOffsetOf(body?.next, offset, body?.data?.length ?? 0),
       total: typeof body?.meta?.total === "number" ? body.meta.total : null,
     };
   };
@@ -405,8 +407,10 @@ export function createAppleMusicApi(args: {
         }, { user: true, keep: input.keep });
       } catch (error) {
         if (!(error instanceof AppleMusicApiError) || error.status !== 400) throw error;
+        // Without the tags: the list matters more than which playlist holds the favorites.
+        if (input.kind === "playlists") return listPage(path, page, { user: true, keep: input.keep });
         if (input.sort) throw new AppleMusicApiError("Apple Music can't sort this list that way. Pick another order.", 400);
-        return listPage(path, page, { user: true, keep: input.keep });
+        throw error;
       }
     },
 
@@ -437,7 +441,7 @@ export function createAppleMusicApi(args: {
     /**
      * The catalog song ids that are still available in this storefront, in
      * the order given. MusicKit refuses a whole queue when one id is gone (a
-     * pulled or region-locked song), so a queue is filtered through this first.
+     * pulled or region-locked song), so this is asked about a queue it refused.
      * Library ids (`i.…`) are not catalog ids and are passed through as is.
      */
     async availableSongIds(ids: readonly string[]): Promise<string[]> {
@@ -511,7 +515,7 @@ export function createAppleMusicApi(args: {
       const view = (name: string) => normalizeAll(resource.views?.[name]?.data);
       const longView = (name: string): MusicPage => ({
         items: view(name),
-        nextOffset: resource.views?.[name]?.next ? resource.views[name]?.data?.length ?? null : null,
+        nextOffset: nextOffsetOf(resource.views?.[name]?.next, 0, resource.views?.[name]?.data?.length ?? 0),
         total: null,
       });
       return {
@@ -533,8 +537,7 @@ export function createAppleMusicApi(args: {
         `/v1/catalog/${await storefrontId()}/artists/${encodeURIComponent(input.id)}/view/${ARTIST_VIEWS[input.shelf]}?${qs({ offset })}`,
         { user: false },
       );
-      const count = body.data?.length ?? 0;
-      return { items: normalizeAll(body.data), nextOffset: body.next && count ? offset + count : null, total: null };
+      return { items: normalizeAll(body.data), nextOffset: nextOffsetOf(body.next, offset, body.data?.length ?? 0), total: null };
     },
 
     async rating(input: { id: string; library: boolean }): Promise<boolean | null> {

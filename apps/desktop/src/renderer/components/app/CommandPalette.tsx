@@ -926,11 +926,11 @@ function CommandPaletteBody({
         group: "Navigation",
         run: () => navigate("/history"),
       },
+      ...musicPaletteCommands(),
       // Automations is the one tab the web client hides outright: the host
       // registers no `automations.*` action, so its page is a coming-soon
       // screen there. Offering a command that leads to it would be the palette
       // disagreeing with the nav.
-      ...musicPaletteCommands(),
       ...(isWebClientMode()
         ? []
         : [
