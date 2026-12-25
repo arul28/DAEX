@@ -48289,9 +48289,11 @@ export function createAgentChatService(args: {
     // ── Read-only commands in plan or a side chat ──
     // Both postures still read. A command the agent asks about that only reads
     // (`git log`, `ade linear issue ADE-296`) runs once without a card; any
-    // other still reaches the user. After the policy, so its refusal wins.
+    // other still reaches the user. After the policy: a refusal or an "ask" of
+    // the host wins.
     if (
-      (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
+      !hostPolicyRequiresAsk
+      && (runtime.permissionMode === "plan" || managed.session.sideChatParentSessionId)
       && !permissionPolicyDeniesByFallback(managed.session)
       && acpToolCallOnlyReads(pending.toolCall, runtime.sessionCwd)
     ) {
@@ -68745,34 +68747,31 @@ export function createAgentChatService(args: {
     }
     // An ACP agent answers an unknown model on its own default with no error.
     // `default` asks for that, and a preset brings its own model. A saved key
-    // can too, so its name is not refused, but it still names no other provider's.
+    // can too, so its name is not refused, and it moves the chat nowhere.
     const requestedName = (rawModelId || normalizedInputModel).trim();
-    if (
-      isAcpChatProvider(launchingProvider)
-      && !trimmedPresetId
-      && requestedName.toLowerCase() !== "default"
-    ) {
+    if (!trimmedPresetId && requestedName.toLowerCase() !== "default") {
+      const keyBringsModel = Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
+      const listed = isAcpChatProvider(launchingProvider) ? listedAcpModel(launchingProvider, requestedName) : null;
       // Other providers register some of the same names. Only a full id
       // (`openai/gpt-5.5`) moves the chat to the provider that owns it.
       const found = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
-      const keepsFound = found !== undefined
-        && (requestedName.includes("/") || resolveProviderGroupForModel(found) === launchingProvider);
-      const keyBringsModel = Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
-      const row = resolveAcpModelDescriptor(launchingProvider, requestedName)
-        ?? (keepsFound ? found : undefined)
-        ?? (keyBringsModel
-          ? undefined
-          : acpDialectFor(launchingProvider).modelChoicesIncomplete
-            ? getModelById(acpRegistryIdFor(launchingProvider, requestedName))
-            : await resolveAcpModelByName(launchingProvider, requestedName) ?? undefined);
-      if (!row && !keyBringsModel) {
-        throw new AdeExpectedError(
-          `${handoffProviderLabel(launchingProvider)} has no model '${requestedName}' for this account. ${unknownModelHint(launchingProvider)}`,
-          "user",
-        );
+      const moves = !listed && !keyBringsModel && found && (requestedName.includes("/") || !launchingProvider);
+      const owner = moves ? resolveProviderGroupForModel(found) : launchingProvider;
+      if (isAcpChatProvider(owner)) {
+        const row = listed ?? (keyBringsModel
+          ? null
+          : acpDialectFor(owner).modelChoicesIncomplete
+            ? unprovenAcpModel(owner, requestedName)
+            : await resolveAcpModelByName(owner, requestedName));
+        if (!row && !keyBringsModel) {
+          throw new AdeExpectedError(
+            `${handoffProviderLabel(owner)} has no model '${requestedName}' for this account. ${unknownModelHint(owner)}`,
+            "user",
+          );
+        }
+        requestedModelDescriptor = row ?? undefined;
+        resolvedModelId = row?.id;
       }
-      requestedModelDescriptor = row;
-      resolvedModelId = row?.id;
     }
 
     const resolvedDescriptor = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
@@ -74902,10 +74901,16 @@ export function createAgentChatService(args: {
     const trimmed = typeof value === "string" ? value.trim() : "";
     if (!trimmed) return null;
     const storedId = resolveModelIdFromStoredValue(trimmed, provider);
-    const descriptor = getModelById(trimmed)
+    const acp = isAcpChatProvider(provider) ? provider : null;
+    const descriptor = (acp ? resolveAcpModelDescriptor(acp, trimmed) ?? resolveAcpModelDescriptor(acp, acpModelName(acp, trimmed)) : undefined)
+      ?? getModelById(trimmed)
       ?? resolveModelAlias(trimmed)
       ?? (storedId ? getModelById(storedId) : undefined);
-    if (descriptor && !descriptor.deprecated && resolveProviderGroupForModel(descriptor) === provider) {
+    // The registry builds a row for any `antigravity/<name>`, and an offline
+    // row can be a model the account lacks: an ACP provider's own list decides.
+    const offered = !acp || acpDialectFor(acp).modelChoicesIncomplete
+      || listAcpModelDescriptorsForProvider(acp).some((row) => row.id === descriptor?.id);
+    if (descriptor && offered && !descriptor.deprecated && resolveProviderGroupForModel(descriptor) === provider) {
       return descriptor;
     }
     // A name another provider also registers (Pi's `openai/gpt-5.2`).
@@ -74923,6 +74928,27 @@ export function createAgentChatService(args: {
       : resolveImportFamilyModel(provider, recorded);
   };
 
+  /** A model name without the family DAEX puts before it: `antigravity/gemini-4-neon` is `gemini-4-neon`. */
+  const acpModelName = (provider: AcpChatProvider, name: string): string => {
+    const family = acpRegistryIdFor(provider, "");
+    return name.startsWith(family) ? name.slice(family.length) : name;
+  };
+
+  /** The row of a model on an ACP provider's list, by its id, an alias or the provider's name for it. */
+  const listedAcpModel = (provider: AcpChatProvider, name: string): ReturnType<typeof resolveImportFamilyModel> => {
+    const plainId = acpDialectFor(provider).modelIdFromAgent;
+    return resolveImportFamilyModel(provider, name)
+      // Qwen lists `gpt-5.5(openai)` and records `gpt-5.5`.
+      ?? (plainId ? listAcpModelDescriptorsForProvider(provider).find((row) => plainId(row.providerModelId) === name) : undefined)
+      ?? null;
+  };
+
+  /** A row for a name that no list proves or refuses. */
+  const unprovenAcpModel = (provider: AcpChatProvider, name: string): ReturnType<typeof resolveImportFamilyModel> => {
+    const modelName = acpModelName(provider, name);
+    return resolveAcpModelDescriptor(provider, modelName) ?? getModelById(acpRegistryIdFor(provider, modelName)) ?? null;
+  };
+
   /**
    * An ACP provider's model by the name the provider gives it. A list that
    * misses it can be old, so only a list the provider gives now proves that
@@ -74933,18 +74959,12 @@ export function createAgentChatService(args: {
     provider: AcpChatProvider,
     recorded: string,
   ): Promise<ReturnType<typeof resolveImportFamilyModel>> => {
-    const plainId = acpDialectFor(provider).modelIdFromAgent;
-    const listed = () => resolveImportFamilyModel(provider, recorded)
-      // Qwen lists `gpt-5.5(openai)` and records `gpt-5.5`.
-      ?? (plainId ? listAcpModelDescriptorsForProvider(provider).find((row) => plainId(row.providerModelId) === recorded) : undefined)
-      ?? null;
-    const row = listed();
+    const row = listedAcpModel(provider, recorded);
     if (row) return row;
     const listedNow = await refreshAcpModelCatalog(provider, { logger, force: true });
     // A model the person added in Qwen's own settings is not in Qwen's list.
     if (provider === "qwen") await mergeQwenSettingsModels().catch(() => []);
-    return listed()
-      ?? (listedNow ? null : getModelById(acpRegistryIdFor(provider, recorded)) ?? null);
+    return listedAcpModel(provider, recorded) ?? (listedNow ? null : unprovenAcpModel(provider, recorded));
   };
 
   /**

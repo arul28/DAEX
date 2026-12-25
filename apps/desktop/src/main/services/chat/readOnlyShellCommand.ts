@@ -403,8 +403,8 @@ const POWERSHELL_PIPE_TARGETS: ReadonlySet<string> = new Set([
 ]);
 /** Programs with their own argument check, which PowerShell runs as native programs. */
 const POWERSHELL_NATIVE_PROGRAMS: ReadonlySet<string> = new Set(["ade", "git", "gh"]);
-/** Trusted directories a shell wrapper's absolute path may name (`/bin/zsh -lc ...`). */
-const TRUSTED_SHELL_DIRS = /^(\/(usr\/)?(local\/)?bin\/|\/opt\/homebrew\/bin\/|[a-z]:[\\/](windows|program files[\\/]powershell)[\\/])/i;
+/** Trusted directories a shell wrapper's absolute path may name (`/bin/zsh -lc ...`), with no `..` back out of them. */
+const TRUSTED_SHELL_DIRS = /^(?!.*[\\/]\.\.[\\/])(\/(usr\/)?(local\/)?bin\/|\/opt\/homebrew\/bin\/|[a-z]:[\\/](windows|program files[\\/]powershell)[\\/])/i;
 
 /**
  * One word of a command. `unsafe` marks a word the shell would rewrite before
@@ -421,6 +421,14 @@ type Word = { text: string; unsafe: boolean };
 type Segment = Word[] & { piped?: boolean };
 
 /**
+ * A word that PowerShell does not hand to a program as it reads: Windows
+ * PowerShell drops an empty one and leaves a `"` or an ending `\` to break the
+ * quotes around it (`'a" --output=x "'` is three arguments), and every version
+ * cuts `-M./x` into `-M` and `./x`.
+ */
+const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|^[-\u2013-\u2015][^-.:][^.:]*\./s;
+
+/**
  * Splits a command into its commands' words, honoring quotes. Returns null
  * for any construct this check refuses outright.
  */
@@ -433,8 +441,9 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   // bash keeps a return in the word: `find . -not -name x\recho -delete`.
   if (dialect === "bash" && command.includes("\r")) return null;
   // PowerShell also reads curly quotes as quotes and more characters as spaces,
-  // starts a here-string with `@'`, and ends quoting after `--%`.
-  if (dialect === "powershell" && /@[({'"]|--%|[\u2018-\u201e\u0085]|[^\S \t\r\n]/.test(command)) return null;
+  // starts a here-string with `@'`, puts a variable's items in place of `@name`,
+  // and ends quoting after `--%`.
+  if (dialect === "powershell" && /@[({'"]|(^|[\s,;|&])@|--%|[\u2018-\u201e\u0085]|[^\S \t\r\n]/.test(command)) return null;
 
   const segments: Segment[] = [];
   let words: Segment = [];
@@ -454,6 +463,7 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
       if (!NULL_TARGETS[dialect].has(word)) return false;
       pendingRedirect = false;
     } else {
+      if (dialect === "powershell" && POWERSHELL_RESPLIT_WORD.test(word)) return false;
       words.push({ text: word, unsafe: wordUnsafe || (wordHash && word.includes(".")) });
     }
     word = "";
@@ -466,6 +476,8 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   const endSegment = (): boolean => {
     if (!endWord() || pendingRedirect) return false;
     if (words.length === 0) return false;
+    // After a comma, PowerShell reads the next line as more of the same command.
+    if (dialect === "powershell" && words[words.length - 1]!.text.endsWith(",")) return false;
     if (piped) words.piped = true;
     piped = false;
     segments.push(words);
@@ -476,7 +488,19 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   for (let i = 0; i < command.length; i += 1) {
     const char = command[i]!;
     if (quote) {
-      if (char === quote) quote = null;
+      if (char === quote) {
+        if (dialect === "powershell") {
+          // A doubled quote is one quote character of the text.
+          if (command[i + 1] === quote) {
+            word += quote;
+            i += 1;
+            continue;
+          }
+          // The end of a quote can end the word: `'a'--output=x` is two words, and `'a'#` starts a comment.
+          if (!/^[ \t\r\n;|&]?$/.test(command[i + 1] ?? "")) return null;
+        }
+        quote = null;
+      }
       // Inside bash double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a newline (which it removes).
       else if (char === "\\" && quote === '"' && dialect === "bash" && /[$`"\\\n]/.test(command[i + 1] ?? "")) {
         i += 1;
@@ -490,6 +514,8 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
       continue;
     }
     if (char === "'" || char === '"') {
+      // `.'x'` is PowerShell's dot operator and a string.
+      if (dialect === "powershell" && word.endsWith(".")) return null;
       quote = char;
       wordStarted = true;
       wordQuoted = true;
@@ -554,9 +580,11 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
       continue;
     }
     if (char === "<" || char === "(" || char === ")" || char === "{" || char === "}") return null;
+    // `]--output=x` is two words to PowerShell.
+    if (char === "]" && dialect === "powershell") return null;
     // `#` starting a word opens a comment, and a quote inside it would hide
     // the lines after it from this parser while the shell runs them.
-    if (char === "#" && !wordStarted) return null;
+    if (char === "#" && (!wordStarted || (dialect === "powershell" && word.endsWith(",")))) return null;
     if (char === "$") wordUnsafe = true;
     if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
     if ((char === "^" || char === "#") && /(^|[\\/=:])\.[^\\/]*$/.test(word)) wordUnsafe = true;
@@ -570,6 +598,24 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   }
   if (!endSegment()) return null;
   return segments;
+}
+
+/**
+ * How `cmd.exe` may split a line: `'` quotes nothing, `^` goes away, and `;`
+ * separates nothing. An agent that escapes the line's quotes (`\"`) ends them
+ * early there, so no quote counts, and each word is judged on its own. Null
+ * when the line writes a file, or names a variable that `cmd.exe` replaces
+ * (`%GITHUB_TOKEN%`, but not git's `%h%x09%an`).
+ */
+function splitForCmd(command: string): Segment[] | null {
+  if (/%(?!x[\da-f]{2}%)[^%\s:,]{3,}(:[^%]*)?%|\^[\r\n]/i.test(command)) return null;
+  const line = command.replace(/["'^]/g, "").replace(/;|[12]?>&[12](?=[\s&|;]|$)/g, " ");
+  if (/[<>]/.test(line)) return null;
+  return line.split(/[&|\r\n]+/).filter((part) => part.trim()).map((part) => {
+    const words: Segment = part.trim().split(/\s+/).map((text) => ({ text, unsafe: false }));
+    // The rest of a `cd` line is the folder's name.
+    return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") ? words.slice(0, 2) : words;
+  });
 }
 
 /**
@@ -806,33 +852,50 @@ function gitSubcommand(args: string[]): { rest: string[]; folders: string[] } {
   return { rest, folders };
 }
 
-/** Whether an argument names a place outside the chat's folder. With no known folder, its text decides. */
+/**
+ * Whether a place may be outside the chat's folder. A `..` always may: after a
+ * link, or after a `cd` that failed, it does not end where its text says. With
+ * no known folder, only a lane's own checkout is a safe absolute path.
+ */
 function leavesFolder(place: string, options: ReadOnlyShellOptions): boolean {
-  if (/^(~|\.{3,}$)/.test(place)) return true;
-  if (options.cwd !== undefined) return !isPathInside(path.resolve(options.cwd, place), options.root ?? options.cwd);
-  return /^([\\/]|[A-Za-z]:|\.\.([\\/]|$))/.test(place) && place.replace(ADE_LANE_WORKTREE, "") === place;
+  const name = place.replace(/\\/g, "/");
+  if (/^~|(^|\/)\.{2,}(\/|$)/.test(name)) return true;
+  if (!/^(\/|[A-Za-z]:)/.test(name)) return false;
+  if (options.cwd !== undefined) return !isPathInside(path.resolve(options.cwd, name), options.root ?? options.cwd);
+  return name.replace(ADE_LANE_WORKTREE, "") === name;
 }
 
+/** Revisions that no folder in a workspace is named like: `HEAD~2`, `HEAD:src`, `@{u}`, `main...HEAD`. */
+const GIT_REVISION = /^(HEAD|@)([~^]\d*)*(:|$)|@\{[^}]+\}|[^\\/.]\.{2,3}([^\\/.]|$)/;
+/** `git diff` options that never take the next word as their value (`-S main..x a b` compares `a` with `b`). */
+const GIT_DIFF_FLAG = /^(--(stat|shortstat|numstat|summary|name-only|name-status|cached|staged|merge-base|raw|patch|check|quiet|exit-code|color|no-color|word-diff|no-ext-diff|no-renames|minimal|ignore-all-space|ignore-space-change|ignore-blank-lines)|--[a-z-]+=.*|-[pwbuRWaz]|-[UMCB]\d*)$/s;
+
 /**
- * Whether a `git diff` can compare two folders instead of two revisions. Git
- * does that for `--no-index`, and also for any two paths when one is outside
- * the repository or the command runs outside one. It then prints every file
- * below them, the data folder's too, like `grep -r`.
+ * Whether a `git diff` can compare two folders instead of two revisions. It
+ * then prints every file below them, the data folder's too, like `grep -r`.
+ * Git does that for `--no-index`, and for any two paths, with or without a
+ * `--`, when one is outside the repository or the command runs outside one.
+ * This check cannot see whether a folder is in a repository. So two operands
+ * pass only inside the chat's folder, when one of them can only be a revision.
  */
 function gitDiffWalksFolders(segments: Segment[], options: ReadOnlyShellOptions): boolean {
-  const knowsFolder = options.cwd !== undefined;
-  let moved = knowsFolder && leavesFolder(".", options);
+  let moved = options.cwd !== undefined && !isPathInside(options.cwd, options.root ?? options.cwd);
   for (const words of segments) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
-    if (knowsFolder && FOLDER_PROGRAMS.has(program) && (args[0] === undefined || leavesFolder(args[0], options))) moved = true;
+    if (FOLDER_PROGRAMS.has(program) && (args[0] === undefined || leavesFolder(args[0], options))) moved = true;
     if (program !== "git") continue;
     const { rest, folders } = gitSubcommand(args);
     if (rest[0] !== "diff") continue;
     if (rest.some((word) => word.length > 5 && "--no-index".startsWith(word))) return true;
-    const places = rest.slice(1).filter((word) => word === "-" || !word.startsWith("-"));
-    const outside = moved || (knowsFolder && folders.some((folder) => leavesFolder(folder, options)));
-    if (places.length >= 2 && (outside || places.some((place) => leavesFolder(place, options)))) return true;
+    // After a `--` every word is a path, also one that starts with `-`.
+    const end = rest.includes("--") ? rest.indexOf("--") : rest.length;
+    const places = rest.filter((word, index) => index > 0 && (index > end || word === "-" || !word.startsWith("-")));
+    if (places.length < 2) continue;
+    const namesRevision = rest.slice(1, end).some((word, index) => GIT_REVISION.test(word)
+      && (!rest[index]!.startsWith("-") || GIT_DIFF_FLAG.test(rest[index]!)));
+    if (moved || !namesRevision) return true;
+    if ([...folders, ...places].some((place) => leavesFolder(place, options))) return true;
   }
   return false;
 }
@@ -874,6 +937,9 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   // PowerShell takes a path straight after a parameter's colon (`-Path:.ade`).
   // An `--exclude-dir=.ade` keeps a read out of it.
   if (args.some((word) => !(GREP_PROGRAMS.has(program) && word.startsWith(GREP_EXCLUDE_DIR)) && namesAdeData(dialect === "powershell" ? word.replace(/^-[A-Za-z]+:/, "") : word))) return false;
+  // On Windows the CLI is a batch file, and `cmd.exe` reads its arguments again: `daex search "x&calc"` starts `calc`.
+  const mayBeBatchFile = (dialect === "powershell" || process.platform === "win32") && (program === "ade" || /\.(cmd|bat)$/i.test(words[0]!.text));
+  if (mayBeBatchFile && args.some((word) => /[&|<>^%"\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
   if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args);
@@ -906,8 +972,11 @@ export function shellCommandIsReadOnly(
   dialect: ReadOnlyShellDialect = "bash",
   options: ReadOnlyShellOptions = {},
 ): boolean {
-  if (typeof command !== "string" || !command.trim()) return false;
-  const segments = splitCommand(command, dialect);
+  return typeof command === "string" && Boolean(command.trim())
+    && segmentsAreReadOnly(splitCommand(command, dialect), dialect, options);
+}
+
+function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
   if (!segments || segments.length === 0) return false;
   if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
   if (options.cwd !== undefined && climbsInsideAdeData(options.cwd, segments)) return false;
@@ -932,11 +1001,16 @@ function listingPipedIntoFileSearch(segments: Segment[]): boolean {
   return false;
 }
 
+/** Whether a line that `cmd.exe` may run only reads there too. PowerShell's rules know Windows' programs. */
+function cmdLineIsReadOnly(command: string, options: ReadOnlyShellOptions): boolean {
+  return segmentsAreReadOnly(splitForCmd(command), "powershell", options);
+}
+
 /**
  * The same check when the shell that will run the command is not known (a
- * Cursor or OpenCode shell tool). On Windows it may be PowerShell or a POSIX
- * shell, and the two split a command differently (`a\;b` is one word to bash
- * and two commands to PowerShell), so the command must read under both.
+ * Cursor or OpenCode shell tool). On Windows it may be PowerShell, `cmd.exe` or
+ * a POSIX shell, and they split a command differently (`a\;b` is one word to
+ * bash and two commands to PowerShell), so the command must read under each.
  */
 export function shellCommandIsReadOnlyOnPlatform(
   command: unknown,
@@ -944,7 +1018,8 @@ export function shellCommandIsReadOnlyOnPlatform(
   options: ReadOnlyShellOptions = {},
 ): boolean {
   if (!shellCommandIsReadOnly(command, "bash", options)) return false;
-  return platform !== "win32" || shellCommandIsReadOnly(command, "powershell", options);
+  return platform !== "win32"
+    || (shellCommandIsReadOnly(command, "powershell", options) && cmdLineIsReadOnly(command as string, options));
 }
 
 const POSIX_SHELLS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash"]);
@@ -971,12 +1046,23 @@ function powerShellRunsScript(options: string[]): boolean {
   return true;
 }
 
+/** The shell a command line runs and the words after it, or null when the line is not one shell invocation. */
+function shellInvocation(command: string, dialect: ReadOnlyShellDialect): { shell: string; words: Segment } | null {
+  const segments = splitCommand(command, dialect);
+  const words = segments?.length === 1 ? segments[0]! : [];
+  const shell = programName(words[0], TRUSTED_SHELL_DIRS) ?? "";
+  return POSIX_SHELLS.has(shell) || POWERSHELLS.has(shell) ? { shell, words: words.slice(1) } : null;
+}
+
 /**
  * The same check for a command line that may be a shell invocation, as a
  * provider reports it in an approval (`bash -lc "git log"`,
  * `powershell.exe -NoProfile -Command "ade linear issue ADE-296"`). The inner
  * script is judged in the dialect of the shell that runs it; a command line
  * that is not a shell invocation is judged as `shellCommandIsReadOnlyOnPlatform`.
+ *
+ * On Windows the shell that reads the outer line is not known either. A `\"`
+ * ends the script in PowerShell and `cmd.exe`, so what follows runs there.
  */
 export function shellInvocationIsReadOnly(
   command: unknown,
@@ -984,16 +1070,19 @@ export function shellInvocationIsReadOnly(
   options: ReadOnlyShellOptions = {},
 ): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
-  const segments = splitCommand(command, "bash");
-  const words = segments?.length === 1 ? segments[0]! : null;
-  const shell = words ? programName(words[0], TRUSTED_SHELL_DIRS) ?? "" : "";
-  if (words && (POSIX_SHELLS.has(shell) || POWERSHELLS.has(shell))) {
-    if (words.slice(1).some((word) => word.unsafe)) return false;
-    const flags = words.slice(1, -1).map((word) => word.text);
-    const script = words[words.length - 1]?.text;
-    if (!script || flags.length === 0) return false;
-    if (!(POSIX_SHELLS.has(shell) ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return false;
-    return shellCommandIsReadOnly(script, POSIX_SHELLS.has(shell) ? "bash" : "powershell", options);
+  const run = shellInvocation(command, "bash");
+  if (!run) return shellCommandIsReadOnlyOnPlatform(command, platform, options);
+  if (platform === "win32") {
+    const other = shellInvocation(command, "powershell");
+    if (other?.shell !== run.shell || other.words.length !== run.words.length) return false;
+    if (other.words.some((word, index) => word.text !== run.words[index]!.text)) return false;
   }
-  return shellCommandIsReadOnlyOnPlatform(command, platform, options);
+  if (run.words.some((word) => word.unsafe)) return false;
+  const flags = run.words.slice(0, -1).map((word) => word.text);
+  const script = run.words.at(-1)?.text;
+  if (!script || flags.length === 0) return false;
+  const posix = POSIX_SHELLS.has(run.shell);
+  if (!(posix ? posixShellRunsScript(flags) : powerShellRunsScript(flags))) return false;
+  return shellCommandIsReadOnly(script, posix ? "bash" : "powershell", options)
+    && (platform !== "win32" || cmdLineIsReadOnly(script, options));
 }

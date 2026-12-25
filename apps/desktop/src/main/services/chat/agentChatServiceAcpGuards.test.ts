@@ -7,7 +7,7 @@ import {
   readPersistedChatState,
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDynamicAcpModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
 import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
@@ -29,7 +29,7 @@ describe("acpToolCallOnlyReads", () => {
     ["both spellings with one text", { command: "git status", CommandLine: "git status" }],
     ["the usual ACP field", { command: "rg needle src" }],
     ["a revision range", { CommandLine: "git log main..HEAD" }],
-    ["a diff of one file", { CommandLine: `cd ${LANE}/src && git diff main -- ${LANE}/src/a.ts` }],
+    ["a diff of one file", { CommandLine: `cd ${LANE}/src && git diff main..HEAD -- ${LANE}/src/a.ts` }],
     ["Qwen's own fields", { command: "git log", directory: LANE, is_background: false, description: "Read the log" }],
   ])("lets a read run in plan mode: %s", (_name, rawInput, extra) => {
     expect(acpToolCallOnlyReads(execute(rawInput, extra), LANE)).toBe(true);
@@ -61,6 +61,7 @@ describe("acpToolCallOnlyReads", () => {
     ["a folder behind a link", { CommandLine: "cat notes.md", Cwd: `${LANE}/link/../src` }],
     ["two folders compared outside the lane", { CommandLine: "git diff empty repo", Cwd: "/" }],
     ["two folders compared after a cd", { CommandLine: "cd / && git diff empty repo" }],
+    ["two folders compared inside the chat's folder", { CommandLine: "git diff empty ." }],
     ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
     ["a command Devin replaced", { command: "git log" }, { _meta: { "cognition.ai/editableCommand": "rm -rf build" } }],
     ["a second input that differs", { CommandLine: "git log" }, { args: { CommandLine: "rm -rf build" } }],
@@ -230,6 +231,29 @@ describe("Antigravity chats", () => {
     expect(answers).toEqual(["allow", "allow", "deny", "deny"].map((optionId) => ({ outcome: { outcome: "selected", optionId } })));
   });
 
+  it("runs a read in plan mode without a card, except when the host's policy asks", async () => {
+    const answers: unknown[] = [];
+    const { service, ofType } = open(async (agent, sessionId) => {
+      answers.push(await agent.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: `read-${answers.length}`, title: "run_command", kind: "execute", rawInput: { CommandLine: "git log" } },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      }));
+    });
+    const plan = { laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "plan" } as const;
+    const plain = await service.createSession(plan);
+    await service.sendMessage({ sessionId: plain.id, text: "read" });
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    expect(ofType("approval_request")).toHaveLength(0);
+
+    const asks = await service.createSession({ ...plan, surface: "personal", permissionPolicy: { fallback: "ask" } });
+    const send = service.sendMessage({ sessionId: asks.id, text: "read" });
+    await vi.waitFor(() => expect(ofType("approval_request")).toHaveLength(1));
+    await service.respondToInput({ sessionId: asks.id, itemId: ofType("approval_request")[0]!.itemId, decision: "decline" });
+    await send;
+    await vi.waitFor(() => expect(answers.map((answer) => (answer as { outcome: { optionId: string } }).outcome.optionId)).toEqual(["allow", "deny"]));
+  });
+
   it("keeps every prompt under Antigravity's byte limit, and never sends a cut message", async () => {
     const { service, ofType, prompts, turn } = open();
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
@@ -292,6 +316,19 @@ describe("Antigravity chats", () => {
     const onKey = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "gpt-5.5", credentialId: "key-1" });
     expect(onKey.provider).toBe("qwen");
     expect((await create("gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
+    expect((await create("gemini-4-argon", "antigravity/gemini-4-argon")).modelId).toBe("antigravity/gemini-4-argon");
+    // The registry builds a row for any name after a provider's prefix, and has offline rows the account can lack.
+    const offline = getDefaultModelDescriptor("grok")!;
+    replaceDynamicAcpModelDescriptors("grok", [createDynamicAcpModelDescriptor("grok", "grok-only-this")]);
+    teardown.push(() => replaceDynamicAcpModelDescriptors("grok", []));
+    for (const id of ["antigravity/gemini-9-unknown", "xai/grok-99", "qwen/fake", "moonshot/fake", offline.id]) {
+      await expect(create(id, id)).rejects.toThrow(id);
+    }
+    await expect(service.createSession({ laneId: "lane-1", provider: "grok", model: offline.providerModelId })).rejects.toThrow("has no model");
+    // A full id moves the chat to the provider that owns it, but a saved key brings its model and moves nothing.
+    expect((await create("openai/gpt-5.5")).provider).toBe("codex");
+    const onKeyByFullId = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "openai/gpt-5.5", credentialId: "key-1" });
+    expect([onKeyByFullId.provider, onKeyByFullId.model]).toEqual(["qwen", "openai/gpt-5.5"]);
 
     // The list could not be read now: the agent's own list decides before the first turn.
     readList.mockResolvedValue(false);

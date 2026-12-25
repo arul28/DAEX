@@ -165,7 +165,21 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["git diff src ..", false],
     ["git diff src ~", false],
     ["git diff main...HEAD -- src/a.ts", true],
-    ["git diff main /repo/.ade/worktrees/lane-1/src/a.ts", true],
+    ["git diff main..dev /repo/.ade/worktrees/lane-1/src/a.ts", true],
+    ["git diff HEAD~2 HEAD -- src", true],
+    ["cd /repo/.ade/worktrees/lane-1 && git diff --stat main...HEAD -- src/a.ts", true],
+    ["cd .. && git diff --stat", true],
+    // Git compares any two folders when one is outside the repository, or when it runs outside one, `--` or not.
+    ["git diff empty .", false],
+    ["git diff empty -- repo", false],
+    ["git diff -- -empty repo", false],
+    ["git diff -S main..dev empty repo", false],
+    ["git diff main..dev src/../..", false],
+    ["git -C /tmp diff empty repo", false],
+    ["git -C /tmp diff main..dev repo", false],
+    ["cd .. && git diff main..dev repo", false],
+    ["cd && git diff main..dev repo", false],
+    ["cd src/../.. ; git diff main..dev repo", false],
     // Options and filters that start a program, or read the environment or a file no argument names.
     ["rg --hostname-bin ./deploy.sh token", false],
     ["rg --hostname-bin=./deploy.sh token", false],
@@ -360,6 +374,18 @@ describe("shellCommandIsReadOnly (bash)", () => {
   });
 });
 
+describe("a git diff of two folders from a known folder", () => {
+  it.each([
+    ["git diff main..dev a.ts", true],
+    ["cd lib && git diff main..dev /repo/src/lib/a.ts", true],
+    ["cd .. && cd .. && git diff main..dev repo", false],
+    ["cd /repo/src && git diff main..dev /other", false],
+    ["git diff empty .", false],
+  ])("%j is read-only: %s", (command, readOnly) => {
+    expect(shellCommandIsReadOnly(command, "bash", { cwd: "/repo/src", root: "/repo" })).toBe(readOnly);
+  });
+});
+
 describe("shellCommandIsReadOnly (powershell)", () => {
   it.each([
     ["& \"$env:ADE_CLI_PATH\" linear issue ADE-296 --text", true],
@@ -403,6 +429,25 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["Get-Content C:.ade\\secrets\\key.json", false],
     ["sort.exe in.txt /O package.json", false],
     ["gci | sort -Descending", true],
+    // A doubled quote is a quote character, so this sed script ends in `w pwned.txt`.
+    ["sed 's''!a''b''g;w pwned.txt!x!p' file.txt", false],
+    ["sed 's''!a''b''g;e calc;#!x!p' file.txt", false],
+    ["sed \"s\"\"!a\"\"b\"\"g;w pwned.txt!x!p\" file.txt", false],
+    ["echo 'it''s'", true],
+    // Words that PowerShell splits: after a quote, at a `]`, and at the `.` of an option.
+    ["git diff 'a'--output=x", false],
+    ["echo 'a'#'\nRemove-Item x\n#'", false],
+    ["git diff a,#'\nb --output=x\n#'", false],
+    ["git diff ]--output=x", false],
+    ["git diff -M./repo empty", false],
+    // Windows PowerShell drops an empty argument, and a `\"` inside one ends it early.
+    ["sed -n -e '' 'w pwned.txt' in.txt", false],
+    ["git log 'a\" --output=pwned \"b'", false],
+    ["git log 'a b\\' 'c --output=pwned'", false],
+    // The CLI is a batch file there, and `cmd.exe` reads its arguments again.
+    ["daex search 'x&calc'", false],
+    ["daex search 'plan mode'", true],
+    ["cd ..\\..; git diff main..dev repo", false],
   ])("%j is read-only: %s", (command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "powershell")).toBe(readOnly);
   });
@@ -415,6 +460,22 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
     expect(shellCommandIsReadOnlyOnPlatform("echo a\\;rm x", "win32")).toBe(false);
     expect(shellCommandIsReadOnlyOnPlatform("echo a\\;rm x", "linux")).toBe(true);
     expect(shellCommandIsReadOnlyOnPlatform("ade linear issue ADE-296", "win32")).toBe(true);
+  });
+
+  // `cmd.exe` has no `'` quotes, drops `^`, puts in `%name%`, and does not split at `;`.
+  it.each([
+    ["rg 'plan mode' src", true],
+    ["git log --format=%h%x09%an HEAD^ 2>&1", true],
+    ["cd src; git status", true],
+    ["echo 'a & calc'", false],
+    ["echo \"a & calc\"", false],
+    ["git diff --o^utput=x", false],
+    ["git log '--format=x --output=pwned '", false],
+    ["echo %GITHUB_TOKEN%", false],
+    ["find . ; echo -delete", false],
+  ])("on Windows %j is read-only: %s", (command, readOnly) => {
+    expect(shellCommandIsReadOnly(command, "bash")).toBe(true);
+    expect(shellCommandIsReadOnlyOnPlatform(command, "win32")).toBe(readOnly);
   });
 });
 
@@ -430,8 +491,22 @@ describe("shellInvocationIsReadOnly", () => {
     ["bash ./script.sh", false],
     ["powershell -File run.ps1", false],
     ["powershell -Command \"Remove-Item x\"", false],
+    ["pwsh -NoProfile -Command \"sed 's''!a''b''g;w pwned.txt!x!p' file.txt\"", false],
+    ["/usr/bin/../../tmp/bash -c \"git log\"", false],
   ])("%j is read-only: %s", (command, readOnly) => {
     expect(shellInvocationIsReadOnly(command, "linux")).toBe(readOnly);
+    if (readOnly) expect(shellInvocationIsReadOnly(command, "win32")).toBe(true);
+  });
+
+  // Only bash reads `\"` as a quote character. PowerShell and `cmd.exe` end the script there and run the rest.
+  it.each([
+    "powershell -Command \"echo \\\"; Remove-Item -Recurse -Force . ; echo \\\"\"",
+    "pwsh -NoProfile -Command \"echo \\\"& calc & echo \\\"\"",
+    "bash -lc \"echo \\\"; Remove-Item x; echo \\\"\"",
+    "bash -lc \"echo '& calc &'\"",
+    "powershell -Command \"echo %GITHUB_TOKEN%\"",
+  ])("on Windows %j is not read-only", (command) => {
+    expect(shellInvocationIsReadOnly(command, "win32")).toBe(false);
   });
 
   it("narrows to the named programs", () => {
