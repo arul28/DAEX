@@ -88,25 +88,18 @@ function packagePath(packageName) {
 }
 
 /**
- * The folder Node loads `packageName` from for a file in `issuerDir`: the
- * nearest `node_modules` going up to `root`. npm nests a package when another
- * version holds the top-level place (`raw-body/node_modules/iconv-lite`), so
- * the top level alone does not say whether it is installed. Null when it is not.
+ * The lockfile key of the copy of `packageName` that the package at `issuerKey`
+ * ("" for the app itself) loads: the nearest `node_modules` going up, as Node
+ * looks. npm nests a package when another version holds the top-level place
+ * (`raw-body/node_modules/iconv-lite`), so the lockfile, not the disk, says
+ * which copy is right: with the nested one gone, Node would load the other
+ * version. Null when the lockfile has none.
  */
-async function resolveInstalledPackage(packageName, issuerDir, root) {
-  for (let dir = issuerDir; ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, "node_modules", ...packageName.split("/"));
-    if (await exists(path.join(candidate, "package.json"))) return candidate;
-    if (dir === root || dir === path.dirname(dir)) return null;
-  }
-}
-
-/** The lockfile entry the same lookup finds, for a package that is not on disk. */
-function resolveLockEntry(packageName, issuerDir, root, lock) {
-  for (let dir = issuerDir; ; dir = path.dirname(dir)) {
-    const key = path.relative(root, path.join(dir, "node_modules", ...packageName.split("/"))).split(path.sep).join("/");
-    if (lock.packages?.[key]) return lock.packages[key];
-    if (dir === root || dir === path.dirname(dir)) return null;
+function resolveLockKey(packageName, issuerKey, lock) {
+  for (let holder = issuerKey; ; holder = holder.slice(0, Math.max(holder.lastIndexOf("/node_modules/"), 0))) {
+    const key = `${holder ? `${holder}/` : ""}node_modules/${packageName}`;
+    if (lock.packages?.[key]) return key;
+    if (!holder) return null;
   }
 }
 
@@ -229,40 +222,43 @@ async function collectRuntimePackages(target, root = packageRoot) {
   const appName = path.relative(path.join(packageRoot, "..", ".."), root).split(path.sep).join("/");
   const platformCursorPackage = `@cursor/sdk-${target}`;
   const queue = [...Object.keys(rootManifest.dependencies ?? {}), platformCursorPackage]
-    .map((packageName) => ({ packageName, issuerDir: root, neededBy: appName }));
+    .map((packageName) => ({ packageName, issuerKey: "", neededBy: appName }));
   const visited = new Set();
   const packages = [];
   const missing = new Map();
 
   while (queue.length > 0) {
-    const { packageName, issuerDir, neededBy } = queue.shift();
+    const { packageName, issuerKey, neededBy } = queue.shift();
     if (packageName.startsWith("@cursor/sdk-") && packageName !== platformCursorPackage) continue;
     if (isOpenCodePlatformPackage(packageName)) continue;
     if (isPackageForOtherTarget(packageName, target)) continue;
-    let directory = await resolveInstalledPackage(packageName, issuerDir, root);
-    if (!directory && installMissing && await installCrossTargetPackage(packageName, target)) {
-      directory = await resolveInstalledPackage(packageName, issuerDir, root);
-    }
-    if (!directory) {
-      if (!mayBeMissing(packageName, resolveLockEntry(packageName, issuerDir, root, lock), target)) {
-        missing.set(packageName, neededBy);
-      }
+    const key = resolveLockKey(packageName, issuerKey, lock);
+    if (key && visited.has(key)) continue;
+    const manifestPath = key && path.join(root, ...key.split("/"), "package.json");
+    const installed = Boolean(manifestPath) && (
+      await exists(manifestPath)
+      || (installMissing && await installCrossTargetPackage(packageName, target))
+    );
+    if (!installed) {
+      if (!mayBeMissing(packageName, key && lock.packages[key], target)) missing.set(key ?? packageName, neededBy);
       continue;
     }
-    if (visited.has(directory)) continue;
-    visited.add(directory);
-    if (directory === path.join(root, "node_modules", ...packageName.split("/"))) packages.push(packageName);
+    visited.add(key);
+    if (key === `node_modules/${packageName}`) packages.push(packageName);
 
-    const manifest = await readJson(path.join(directory, "package.json"));
+    // Peers are left out: the one that needs a peer at run time also gets it
+    // from an ordinary dependency, and the rest are for type declarations. The
+    // desktop app does not install them (`legacy-peer-deps`).
+    const manifest = await readJson(manifestPath);
     for (const dependencyName of Object.keys({ ...manifest.dependencies, ...manifest.optionalDependencies })) {
-      queue.push({ packageName: dependencyName, issuerDir: directory, neededBy: packageName });
+      queue.push({ packageName: dependencyName, issuerKey: key, neededBy: packageName });
     }
   }
 
   if (missing.size > 0) {
     throw new Error(
       `${missing.size} package(s) ${appName} needs for ${target} are not installed:\n` +
-        [...missing].map(([packageName, neededBy]) => `  - ${packageName} (needed by ${neededBy})\n`).join("") +
+        [...missing].map(([key, neededBy]) => `  - ${key.replace(/^node_modules\//, "")} (needed by ${neededBy})\n`).join("") +
         `Run \`npm ci\` in ${appName}. A build may only go without a package that package-lock.json marks ` +
         "optional and limits to another os, cpu or libc.",
     );
