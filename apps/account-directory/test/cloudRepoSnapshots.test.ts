@@ -18,6 +18,7 @@ import {
   type CloudLaunchRecord,
   type CloudRepoSnapshotList,
 } from "../src/cloud/contract";
+import { runCloudMinuteCron } from "../src/cloud/cron";
 import { runCloudJobs, type CloudJobDeps } from "../src/cloud/jobs";
 import { CloudProviderError, createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
 import {
@@ -67,6 +68,7 @@ type FakeA37State = {
   nextId: number;
   failTemplateCreateOnce?: string;
   failDeleteInstanceId?: string;
+  timeoutCreateOnce524?: boolean;
   timeoutForkOnceAndCreateStatus?: "provisioning" | "running";
   failAllForks?: boolean;
   execResult?: { exit_code: number; stdout: string; stderr: string };
@@ -120,6 +122,10 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
       if (state.failTemplateCreateOnce && tpl === state.failTemplateCreateOnce) {
         state.failTemplateCreateOnce = undefined;
         return jsonRes({ error: { code: "not_found", message: "Template not found" } }, 404);
+      }
+      if (state.timeoutCreateOnce524) {
+        state.timeoutCreateOnce524 = undefined;
+        return new Response("error code: 524", { status: 524 });
       }
       const id = `inst_${++state.nextId}`;
       const res = (body.resources ?? { cpu: 2, memory: 4, disk: 8 }) as { cpu: number; memory: number; disk: number };
@@ -1306,5 +1312,188 @@ describe("Agent37 per-repo cloud snapshots", () => {
     for (let i = 1; i <= 3; i += 1) await runAt(d.clock.now + 20_000);
     expect(h.state.snapshotPosts).toBe(postsBefore + 3);
     expect(h.rows("select status, revision from cloud_repo_snapshots where id = ?", rebuild.snapshotId)[0]).toEqual({ status: "saving", revision: 2 });
+  });
+
+  it("preserves snapshot state, guarded last_used_at, retry rollback, metadata stripping, and exactly-once ade_cloud_action across 524/cron/list adoptions", async () => {
+    const h = await setupHarness();
+    h.state.posthogEvents = [];
+    h.env.POSTHOG_PROJECT_TOKEN = "phc_test_token";
+    const pendingAnalytics: Promise<unknown>[] = [];
+    const waitUntil = (promise: Promise<unknown>) => { pendingAnalytics.push(promise); };
+    const flushAnalytics = async () => { await Promise.all(pendingAnalytics.splice(0)); };
+    const reqWithWait = async (userId: string, method: string, urlPath: string, body?: unknown) => {
+      const token = await mintToken({ sub: userId });
+      return await handleCloudRequest(new Request(`https://api.daex.test${urlPath}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }), h.env, waitUntil);
+    };
+    const actionEvents = () => h.state.posthogEvents!
+      .filter((event) => event.event === "ade_cloud_action")
+      .map((event) => event.properties as Record<string, unknown>);
+
+    // 1. Cold eligible launch hits 524 -> GET /cloud/launches/:id adopts it, restores snapshot_info_json,
+    //    emits ade_cloud_action once (no double-emit on replay/poll), and enqueues snapshot build on done.
+    const coldLaunchId = "22222222-2222-4222-8222-222222222291";
+    h.state.timeoutCreateOnce524 = true;
+    const coldStart = await reqWithWait(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody(coldLaunchId));
+    expect(coldStart.status).toBe(409);
+    await flushAnalytics();
+    expect(actionEvents()).toHaveLength(0);
+
+    const coldCreatePayload = h.state.creates.at(-1)!;
+    const coldInstId = "inst524cold";
+    h.state.instances.set(coldInstId, {
+      id: coldInstId,
+      name: String(coldCreatePayload.name ?? coldInstId),
+      status: "running",
+      type: "default",
+      region: "us-west",
+      resources: { cpu: 2, memory: 4, disk: 8 },
+      metadata: (coldCreatePayload.metadata ?? {}) as Record<string, string>,
+      template: "ade@170",
+      created: Math.floor(NOW / 1000),
+      createdAt: new Date(NOW).toISOString(),
+    } as unknown as CloudInstance);
+    h.exec("update cloud_launches set updated_at = updated_at - 15000 where launch_id = ?", coldLaunchId);
+
+    const coldPolled = await reqWithWait(OWNER_A, "GET", `${CLOUD_PATHS.launches}/${coldLaunchId}`);
+    expect(coldPolled.status).toBe(200);
+    expect(await coldPolled.json()).toMatchObject({
+      launchId: coldLaunchId,
+      state: "joining",
+      instanceId: coldInstId,
+      snapshot: { used: false, eligible: true, buildQueued: true },
+    });
+    // Repeat poll + replay POST must not double-emit ade_cloud_action.
+    expect((await reqWithWait(OWNER_A, "GET", `${CLOUD_PATHS.launches}/${coldLaunchId}`)).status).toBe(200);
+    expect((await reqWithWait(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody(coldLaunchId))).status).toBe(200);
+    await flushAnalytics();
+    expect(actionEvents()).toEqual([expect.objectContaining({ action: "create", cloud_snapshot: "cold_queued" })]);
+
+    const doneRes = await reqWithWait(OWNER_A, "PUT", `${CLOUD_PATHS.launches}/${coldLaunchId}/stages`, {
+      state: "done",
+      stages: [{ id: "environment", status: "done" }],
+    });
+    expect(doneRes.status).toBe(200);
+    await flushAnalytics();
+    expect(h.rows("select kind from cloud_jobs where user_id = ? and kind = 'repo_snapshot'", OWNER_A)).toHaveLength(1);
+
+    // 2. Warm snapshot launch hits 524 -> minute cron adopts it, sets snapshot.used=true, updates last_used_at
+    //    without touching updated_at or deleting rows, and emits ade_cloud_action once with cloud_snapshot="warm".
+    h.state.posthogEvents.length = 0;
+    const warmSnapName = "ade-rs-524warm000000000000000000";
+    const testNow = Date.now();
+    const seededAt = testNow - 60_000;
+    h.exec(
+      `insert into cloud_repo_snapshots (
+        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+        snapshot_name, revision, base_template_version, commit_sha, lockfile_fingerprint,
+        disk_gb, size_bytes, status, last_used_at, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "snap_524_warm", OWNER_B, "github.com/acme/webapp", "", "default", "us-west", "stable",
+      warmSnapName, 1, "ade@170", "1111111111111111111111111111111111111111", null, 8, 1_200_000_000,
+      "ready", seededAt, seededAt, seededAt,
+    );
+    h.exec(
+      `insert into cloud_repo_snapshots (
+        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+        snapshot_name, revision, base_template_version, commit_sha, lockfile_fingerprint,
+        disk_gb, size_bytes, status, last_used_at, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "snap_524_deleting", OWNER_B, "github.com/acme/other-del", "", "default", "us-west", "stable",
+      "ade-rs-524del0000000000000000000", 1, "ade@170", null, null, 8, 1_200_000_000,
+      "deleting", seededAt, seededAt, seededAt,
+    );
+    const warmLaunchId = "22222222-2222-4222-8222-222222222292";
+    h.state.timeoutCreateOnce524 = true;
+    const warmStart = await reqWithWait(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody(warmLaunchId));
+    expect(warmStart.status).toBe(409);
+
+    const warmCreatePayload = h.state.creates.at(-1)!;
+    const warmInstId = "inst524warm";
+    h.state.instances.set(warmInstId, {
+      id: warmInstId,
+      name: String(warmCreatePayload.name ?? warmInstId),
+      status: "running",
+      type: "default",
+      region: "us-west",
+      resources: { cpu: 2, memory: 4, disk: 8 },
+      metadata: (warmCreatePayload.metadata ?? {}) as Record<string, string>,
+      template: `${warmSnapName}@1`,
+      created: Math.floor(NOW / 1000),
+      createdAt: new Date(NOW).toISOString(),
+    } as unknown as CloudInstance);
+
+    const tickAt = testNow + 5_000;
+    await runCloudMinuteCron(h.env, { now: tickAt, provider: h.provider, waitUntil });
+    await flushAnalytics();
+    expect(actionEvents()).toEqual([expect.objectContaining({ action: "create", cloud_snapshot: "warm" })]);
+    expect(h.rows("select last_used_at, updated_at from cloud_repo_snapshots where id = ?", "snap_524_warm")[0]).toEqual({
+      last_used_at: tickAt,
+      updated_at: seededAt,
+    });
+    expect(h.rows("select last_used_at, updated_at from cloud_repo_snapshots where id = ?", "snap_524_deleting")[0]).toEqual({
+      last_used_at: seededAt,
+      updated_at: seededAt,
+    });
+    const warmPolled = await reqWithWait(OWNER_B, "GET", `${CLOUD_PATHS.launches}/${warmLaunchId}`);
+    expect(await warmPolled.json()).toMatchObject({
+      launchId: warmLaunchId,
+      state: "joining",
+      instanceId: warmInstId,
+      snapshot: { used: true, eligible: true, buildQueued: false },
+    });
+
+    // 3. Client metadata spoofing is stripped on POST /cloud/instances; direct /fork stamps ade_copied_from
+    //    so a timed-out fork adopted by GET /cloud/instances records action="copy" without cloud_snapshot.
+    h.state.posthogEvents.length = 0;
+    const spoofRes = await reqWithWait(OWNER_B, "POST", "/cloud/instances", {
+      type: "default",
+      resources: { cpu: 2, memory: 4 },
+      metadata: { ade_repo_snapshot: "1", ade_copied_from: "inst_fake" },
+    });
+    expect(spoofRes.status).toBe(201);
+    const spoofedSentMeta = (h.state.creates.at(-1)!.metadata ?? {}) as Record<string, string>;
+    expect(spoofedSentMeta.ade_repo_snapshot).toBeUndefined();
+    expect(spoofedSentMeta.ade_copied_from).toBeUndefined();
+    await flushAnalytics();
+    expect(actionEvents()).toEqual([expect.objectContaining({ action: "create", cloud_snapshot: "cold" })]);
+
+    h.state.posthogEvents.length = 0;
+    h.state.timeoutForkOnceAndCreateStatus = "running";
+    const forkReq = await reqWithWait(OWNER_B, "POST", `/cloud/instances/${warmInstId}/fork`, {
+      metadata: { ade_request_id: "req-direct-fork-504" },
+    });
+    expect(forkReq.status).toBe(504);
+    expect((await reqWithWait(OWNER_B, "GET", "/cloud/instances")).status).toBe(200);
+    await flushAnalytics();
+    const copyEvents = actionEvents();
+    expect(copyEvents).toHaveLength(1);
+    expect(copyEvents[0]).toMatchObject({ action: "copy" });
+    expect(copyEvents[0]?.cloud_snapshot).toBeUndefined();
+
+    // 4. Failed launch retry preserves snapshot_info_json if delete fails, and clears it once released.
+    h.exec("update cloud_launches set state = 'failed', error = 'setup failed' where launch_id = ?", warmLaunchId);
+    h.state.failDeleteInstanceId = warmInstId;
+    const retryDeleteFailed = await reqWithWait(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody(warmLaunchId, { retry: true }));
+    expect(retryDeleteFailed.status).toBe(503);
+    expect(h.rows("select state, snapshot_info_json from cloud_launches where launch_id = ?", warmLaunchId)[0]).toEqual({
+      state: "failed",
+      snapshot_info_json: JSON.stringify({ used: true, eligible: true, buildQueued: false }),
+    });
+    h.state.failDeleteInstanceId = undefined;
+    h.exec("update cloud_repo_snapshots set status = 'failed' where id = ?", "snap_524_warm");
+    const retryOk = await reqWithWait(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody(warmLaunchId, { retry: true }));
+    expect(retryOk.status).toBe(201);
+    expect(await retryOk.json()).toMatchObject({
+      launchId: warmLaunchId,
+      snapshot: { used: false, eligible: true, buildQueued: true },
+    });
+    await flushAnalytics();
   });
 });

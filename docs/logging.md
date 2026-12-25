@@ -1078,8 +1078,8 @@ Clients:
 Servers and operations:
 
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
-  `src/cloud/analytics.ts`; `apps/worker-common/src/posthogLogs.ts` for the
-  Workers.
+  `src/cloud/analytics.ts`, `src/cloud/adoptedActionAnalytics.ts`;
+  `apps/worker-common/src/posthogLogs.ts` for the Workers.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.
