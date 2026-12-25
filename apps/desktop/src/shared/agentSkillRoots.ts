@@ -305,8 +305,18 @@ let agentSkillRootFilter: ((roots: readonly string[]) => string[]) | null = null
  * Each skill is named both ways ({@link withLegacyAgentSkillNames}).
  */
 export function adeWithheldAgentSkills(): readonly string[] {
+  agentSkillAccessRefresh?.();
+  return lastKnownWithheldAgentSkills();
+}
+
+/**
+ * The same set from the last answer, without asking again. The code that
+ * handles an answer must read this one: with nobody signed in, an ask is
+ * answered at once, so asking there would go round without an end.
+ */
+export function lastKnownWithheldAgentSkills(): readonly string[] {
   return [
-    ...adeAccessWithheldAgentSkills(),
+    ...lastKnownAccessWithheldAgentSkills(),
     ...adeHostWithheldAgentSkills().filter((name) => !(adeCloudIphoneVisible && canonicalBundledAgentSkillName(name) === "daex-apple")),
   ];
 }
@@ -319,6 +329,10 @@ export function adeWithheldAgentSkills(): readonly string[] {
  */
 export function adeAccessWithheldAgentSkills(): readonly string[] {
   agentSkillAccessRefresh?.();
+  return lastKnownAccessWithheldAgentSkills();
+}
+
+function lastKnownAccessWithheldAgentSkills(): readonly string[] {
   return [...ALWAYS_WITHHELD_AGENT_SKILLS, ...(adeCloudSkillVisible ? [] : CLOUD_AGENT_SKILL_NAMES)];
 }
 
