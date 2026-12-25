@@ -352,7 +352,7 @@ private struct LaneDetailContent: View, Equatable {
       .modifier(LaneDetailReads(laneId: laneId, sync: sync, model: model, inputs: inputs) {
         openTiming.mark("laneDetail.fresh")
       })
-      .modifier(LaneDetailPresentations(content: self))
+      .modifier(LaneDetailPresentations { self })
   }
 
   /// The page's reads, only in the tab on screen. The tab is read here, so a
@@ -387,13 +387,14 @@ private struct LaneDetailContent: View, Equatable {
 
   /// The sheets and alerts. A modifier so the body's type stays small enough
   /// to type-check quickly.
+  ///
+  /// It holds a closure, not the page: SwiftUI compares a page with its `==`,
+  /// which leaves out its `@State`, and would skip the sheet that opened.
   private struct LaneDetailPresentations: ViewModifier {
-    let page: LaneDetailContent
-
-    init(content: LaneDetailContent) { page = content }
+    let page: () -> LaneDetailContent
 
     func body(content: Content) -> some View {
-      page.presentations(content)
+      page().presentations(content)
     }
   }
 
