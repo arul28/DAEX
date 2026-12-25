@@ -25,11 +25,13 @@ export const FOLDER_PROGRAMS: ReadonlySet<string> = new Set(["cd", "set-location
  * single quotes, or a glob (`*`, `?`, `[`). A glob could expand to a file named
  * `-delete`, or to `.ade/secrets/...` past a guard that reads the literal
  * path. Bash expands only unquoted globs; PowerShell readers expand wildcards
- * in quoted paths too, so there every glob character counts. zsh can also
- * expand `^` and `#` (`.^git`, `x#.ade`); only a name that starts with a dot
- * matters there, and `HEAD^` and `a#b` stay plain words.
+ * in quoted paths too, so there every glob character counts.
+ *
+ * zsh can also expand `^` and `#` (option `EXTENDED_GLOB`), but `HEAD^` and
+ * `a#b` are plain words when no file has a matching name. `globStart` is the
+ * text that such a name starts with, for a look at the disk.
  */
-export type Word = { text: string; unsafe: boolean };
+export type Word = { text: string; unsafe: boolean; globStart?: string };
 /** One command; `piped` when a `|` feeds it, `called` when PowerShell's `&` runs it. */
 export type Segment = Word[] & { piped?: boolean; called?: boolean };
 /** Longer than any read a person or an agent writes, and short enough for every pattern in this file and in `readOnlyShellCommand.ts`. */
@@ -43,14 +45,6 @@ const MAX_COMMAND_LENGTH = 8_000;
  * after a parameter that ends with a colon too (`-S: -M:x`).
  */
 const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|(^|[,:])-[^-.:][^.:]*\.|,-[^:]*:|^-[^:]*:-[^:]*:|^-.*:$/s;
-
-/** Whether zsh can expand an unquoted `^` or `#` of the word to a name that starts with a dot (`.^git`, `x#.ade`). */
-function zshMayNameDotFile(word: string): boolean {
-  return (word.includes("#") && word.includes(".")) || word.split(/[\\/]/).some((part) => {
-    const dot = part.search(/(^|[=:])\./);
-    return dot >= 0 && part.lastIndexOf("^") > dot;
-  });
-}
 
 /**
  * Splits a command into its commands' words, honoring quotes. Returns null
@@ -79,7 +73,9 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
   let wordStarted = false;
   let wordUnsafe = false;
   let wordQuoted = false;
-  let wordGlobs = false;
+  let wordGlobStart: string | undefined;
+  // Where zsh's `x~y` (x, but not y) can start; it is a glob only next to a `^` or `#`.
+  let wordTilde = Infinity;
   let wordList = false;
   let quote: "'" | '"' | null = null;
   // A redirection's target is the next word; it must name the null device.
@@ -94,13 +90,14 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
       if (dialect === "powershell" && POWERSHELL_RESPLIT_WORD.test(word)) return false;
       // After a `--`, PowerShell cuts `-M:x` too.
       if (dialect === "powershell" && /^-.*:/s.test(word) && words.some((before) => before.text === "--")) return false;
-      words.push({ text: word, unsafe: wordUnsafe || (wordGlobs && zshMayNameDotFile(word)) });
+      words.push({ text: word, unsafe: wordUnsafe, ...(wordGlobStart === undefined ? {} : { globStart: wordGlobStart.slice(0, wordTilde) }) });
     }
     word = "";
     wordStarted = false;
     wordUnsafe = false;
     wordQuoted = false;
-    wordGlobs = false;
+    wordGlobStart = undefined;
+    wordTilde = Infinity;
     wordList = false;
     return true;
   };
@@ -226,7 +223,9 @@ export function splitCommand(command: string, dialect: ReadOnlyShellDialect): Se
     if (char === "#" && (!wordStarted || (dialect === "powershell" && word.endsWith(",")))) return null;
     if (char === "$") wordUnsafe = true;
     if (char === "*" || char === "?" || char === "[") wordUnsafe = true;
-    if (char === "^" || char === "#") wordGlobs = true;
+    if (char === "~" && wordStarted) wordTilde = Math.min(wordTilde, word.length);
+    // `ab#c` is an `a`, any number of `b`, and a `c`.
+    if (dialect === "bash" && (char === "^" || char === "#")) wordGlobStart ??= char === "^" ? word : word.replace(/.$/su, "");
     if (char === ",") {
       if (listIsCut() && (!wordStarted || !/^[^\s;|&]/.test(command[i + 1] ?? ""))) return null;
       wordList = true;

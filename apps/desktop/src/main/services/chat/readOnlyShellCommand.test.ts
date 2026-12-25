@@ -264,8 +264,6 @@ describe("shellCommandIsReadOnly (bash)", () => {
     // The data folder by another name, or behind an option's value.
     ["cat /.vol/16777220/4242/secrets/key.json", false],
     ["cat ADE~1/secrets/key.json", false],
-    ["cat .^git/secrets/key.json", false],
-    ["cat .ad#e/secrets/key.json", false],
     ["git show daex/ade-cli-fix~1", true],
     ["rg -g '/**' token", false],
     ["rg -g '.a*/' -g '*.json' token", false],
@@ -282,11 +280,9 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["rg -g '.a* ' token", false],
     ["rg -g '.a*\u0085' token", false],
     ["rg -0f.ade/secrets/key.json a.txt", false],
-    ["cat x#'.ade'/secrets/key.json", false],
     ["rg -g '*.{ts,tsx}' -g='!*.md' token src", true],
     ["rg --trace -f.ade/secrets/key.json a.txt", false],
     ["grep -vf.ade/secrets/key.json a.txt", false],
-    ["cat x#.ade/secrets/key.json", false],
     ["cat '/c/repo/.ade::$INDEX_ALLOCATION/secrets/key.json'", false],
     ["grep --di=recurse token .", false],
     ["rg -g'*.ts' token src", true],
@@ -476,6 +472,16 @@ describe("folders on disk", () => {
     ["git -C src -C ../nested blame --contents notes/key README", false],
     ["git -C nested blame --contents=../other/key README", true],
     ["git -C nested/notes log", false],
+    // zsh with `EXTENDED_GLOB` puts each matching name in the place of such a word.
+    ["cat secret#s/key", false],
+    ["cat ^src/key", false],
+    ["cat secrets/key~x^y", false],
+    ["cat .^x/HEAD", false],
+    ["cat x#'.git'/HEAD", false],
+    ["git -C bar#e status", false],
+    ["cd bar^x; git status", false],
+    ["git diff HEAD^ -- src", true],
+    ["git log --oneline main^..dev HEAD~1^", true],
     // Only the shell knows these folders.
     ["cat ~+/secrets/key", false],
     ["cat ~-/key", false],
@@ -500,6 +506,10 @@ describe("folders on disk", () => {
     expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);
   });
 
+  it.runIf(process.platform === "win32").each(["bare.", "bare ", "secrets.", "secrets::$INDEX_ALLOCATION", "src."])("refuses a start in the folder %j", (folder) => {
+    expect(shellCommandIsReadOnly("git status", "bash", { cwd: `${project}\\${folder}`, root: project })).toBe(false);
+  });
+
   it("refuses a line that needs too many looks at the disk", () => {
     expect(shellCommandIsReadOnly(`cat ${"src/../".repeat(100)}x`, "bash", { cwd: project })).toBe(true);
     expect(shellCommandIsReadOnly(`cat ${"src/../".repeat(1_100)}x`, "bash", { cwd: project })).toBe(false);
@@ -515,6 +525,10 @@ describe("folders on disk", () => {
     // `gh` runs git too.
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "bare"), root: project })).toBe(false);
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "src"), root: project })).toBe(true);
+    // `git blame` opens this file from the top of the checkout.
+    for (const [word, readOnly] of [["-w", true], ["--contents=secrets/key", false], ["-S secrets/key", false]] as const) {
+      expect(shellCommandIsReadOnly(`git blame ${word} a.ts`, "bash", { cwd: path.join(project, "src"), root: project }), word).toBe(readOnly);
+    }
     // `rg` reads the folder it starts in, also when a link leads there.
     for (const [folder, readOnly] of [["src", true], ["other", true], ["secrets", false], ["nested/notes", false]] as const) {
       expect(shellCommandIsReadOnly("rg token", "bash", { cwd: path.join(project, folder), root: project }), folder).toBe(readOnly);

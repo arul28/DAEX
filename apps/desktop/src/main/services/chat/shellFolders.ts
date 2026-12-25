@@ -30,11 +30,15 @@ function spellings(place: string): string[] {
   });
 }
 
+/** The repository that git finds from a folder: the top of a checkout, or an ordinary folder that it takes for one. */
+type Repository = { top?: string; embedded?: boolean };
+
 /** Looks at the disk for one command: each place once, and no more places than `MAX_LOOKS`. */
 export class ShellFolders {
   private looks = 0;
   private readonly found = new Map<string, string[]>();
-  private readonly embedded = new Map<string, boolean>();
+  private readonly names = new Map<string, string[]>();
+  private readonly repositories = new Map<string, Repository>();
 
   private look<T>(find: () => T): T {
     this.looks += 1;
@@ -94,36 +98,54 @@ export class ShellFolders {
     return next && [...new Set([...folders, ...next])];
   }
 
-  /**
-   * Whether git, started in this folder, takes an ordinary folder of the project
-   * for its repository. A project can hold `HEAD`, `objects/` and `refs/` with a
-   * `config` that names a program, and even `git status` runs that program. Git
-   * looks in the folder and each one above it, for a `.git` first.
-   */
-  insideEmbeddedRepository(folder: string): boolean {
-    const known = this.embedded.get(folder);
-    if (known !== undefined) return known;
-    const inside = this.looksEmbedded(folder);
-    this.embedded.set(folder, inside);
-    return inside;
+  /** Whether a name on disk starts with this text, in any letter case. True when the folder cannot be read. */
+  hasName(folder: string, start: string): boolean {
+    const cut = start.lastIndexOf("/") + 1;
+    return this.realPlaces(folder, start.slice(0, cut)).some((place) => {
+      let names = this.names.get(place);
+      if (!names) {
+        try {
+          names = this.look(() => fs.readdirSync(place)).map((name) => name.toLowerCase());
+        } catch (error) {
+          if (error instanceof TooManyPlacesError) throw error;
+          return (error as NodeJS.ErrnoException).code !== "ENOTDIR";
+        }
+        this.names.set(place, names);
+      }
+      return names.some((name) => name.startsWith(start.slice(cut).toLowerCase()));
+    });
   }
 
-  private looksEmbedded(folder: string): boolean {
+  /**
+   * The repository of git, started in this folder. Git looks in the folder and
+   * each one above it, for a `.git` first. An ordinary folder of the project can
+   * hold `HEAD`, `objects/` and `refs/` with a `config` that names a program, and
+   * even `git status` runs that program.
+   */
+  repository(folder: string): Repository {
+    const known = this.repositories.get(folder);
+    if (known) return known;
+    const found = this.findRepository(folder);
+    this.repositories.set(folder, found);
+    return found;
+  }
+
+  private findRepository(folder: string): Repository {
     try {
       let place = this.look(() => fs.realpathSync(folder));
       for (;;) {
         const has = (...names: string[]): fs.Stats | undefined => this.look(() => fs.lstatSync(path.join(place, ...names), { throwIfNoEntry: false }));
-        if (has(".git")?.isFile() || has(".git", "HEAD")) return false;
+        if (has(".git")?.isFile() || has(".git", "HEAD")) return { top: place };
         const head = has("HEAD");
-        if (head && !head.isDirectory() && (has("objects") || has("commondir"))) return true;
+        if (head && !head.isDirectory() && (has("objects") || has("commondir"))) return { embedded: true };
         const above = path.dirname(place);
-        if (above === place) return false;
+        if (above === place) return {};
         place = above;
       }
     } catch (error) {
       if (error instanceof TooManyPlacesError) throw error;
       // Nothing runs in a folder that is not there.
-      return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+      return { embedded: !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") };
     }
   }
 }

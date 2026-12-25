@@ -696,7 +696,7 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     disk.realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
   const namesData = (folder: string): boolean => [folder, ...disk.realPlaces(folder, "")].some((place) => ADE_DIR_ARGUMENT.test(place));
   // Many programs read the folder they run in when no argument names one.
-  const refused = (folder: string): boolean => leadsIntoData(folder, "") || disk.insideEmbeddedRepository(folder);
+  const refused = (folder: string): boolean => leadsIntoData(folder, "") || Boolean(disk.repository(folder).embedded);
   const outsideData = !namesData(start);
   if (refused(start)) return true;
   let folders = [start];
@@ -705,12 +705,15 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     const args = words.slice(1).map((word) => word.text);
     // Only a shell knows `~+`, `~-` and `~name`.
     if (args.some((word) => /^~[^\\/]/.test(word))) return true;
+    // zsh can put a matching name in the place of `HEAD^` or `a#b`.
+    if (words.some(({ globStart }) => globStart !== undefined && folders.some((folder) => disk.hasName(folder, globStart)))) return true;
     const movesShell = FOLDER_PROGRAMS.has(program);
     const entered = movesShell ? disk.afterCd(folders, args[0]) : program === "git" ? foldersOfGit(folders, args, disk) : folders;
     if (!entered || entered.some(refused)) return true;
-    // Git reads the files that its options name from the folder of its last `-C`.
+    // Git reads the files that its options name from the folder of its last `-C`, and `git blame` from the top of the checkout.
+    const tops = program === "git" ? entered.flatMap((folder) => disk.repository(folder).top ?? []) : [];
     const places = placesIn(args);
-    if ([...new Set([...folders, ...entered])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    if ([...new Set([...folders, ...entered, ...tops])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
     if (!movesShell) continue;
     if (outsideData && entered.some(namesData)) return true;
     folders = entered;
@@ -854,6 +857,8 @@ function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellD
   if (dialect === "powershell" || process.platform === "win32") {
     if ([cwd, ...args].some((place) => WINDOWS_SHARE.test(place) && !isPathInside(place, root))) return false;
     if (process.platform === "win32" && args.some((word) => WINDOWS_OTHER_NAME.test(word))) return false;
+    // Windows starts a program in `secrets` when the folder is named `secrets.`.
+    if (process.platform === "win32" && /[. ]([\\/]|$)|:\$/.test(path.resolve(cwd))) return false;
   }
   if (startsInsideAdeData(cwd, root) || climbsInsideAdeData(cwd, segments)) return false;
   // The folder is judged like the start of a walk: `/`, `/proc` and a process's folder are refused.
@@ -959,7 +964,7 @@ export function shellInvocationIsReadOnly(
     if (other?.shell !== run.shell || other.words.length !== run.words.length) return false;
     if (other.words.some((word, index) => word.text !== run.words[index]!.text)) return false;
   }
-  if (run.words.some((word) => word.unsafe)) return false;
+  if (run.words.some((word) => word.unsafe || word.globStart !== undefined)) return false;
   const flags = run.words.slice(0, -1).map((word) => word.text);
   const script = run.words.at(-1)?.text;
   if (!script || flags.length === 0) return false;

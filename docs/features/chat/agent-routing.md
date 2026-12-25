@@ -731,9 +731,12 @@ checkout into a lane. `reachesPastItsText` then looks at the disk: it refuses a 
 that leads into the data folder (also as `~/x`, or straight after an option's letter),
 `~+` and `~name`, and a `cd`, `git -C` or start folder that git takes for a repository
 although it is an ordinary folder of the project (its `config` can name a program that
-`git status` runs). It looks at 2,000 places at most and refuses a command with more. On
-Windows a path to another computer (`\\host\share`) and another name of a file
-(`x::$DATA`) are refused.
+`git status` runs). For git it looks from each `-C` folder and from the top of the
+checkout, where `git blame` opens the files that its options name. An unquoted `^` or `#`
+(`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`).
+It looks at 2,000 places at most and refuses a command with more. On Windows a path to
+another computer (`\\host\share`), another name of a file (`x::$DATA`) and a start folder
+whose name ends in a dot or a space are refused.
 
 A `jq` or `gh --jq` filter that
 reads the environment or another file is refused, and so are
