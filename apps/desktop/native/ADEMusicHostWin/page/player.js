@@ -280,6 +280,10 @@
     if (lastStart === mine && !mine.paused && !mk.nowPlayingItem) throw new Error("PLAYBACK_FAILED");
   };
 
+  // How many new queues got into the player: DAEX has to know that also when the
+  // first song of one does not start.
+  var newQueues = 0;
+
   // `chosenId` is the song to start with. It is looked up in the queue MusicKit
   // built, not trusted to be at `c.index`: MusicKit leaves out songs it cannot
   // play. MusicKit's own shuffle is never on: ADE sends the songs in their order.
@@ -296,6 +300,7 @@
     var gen = queueGen;
     await mk.setQueue(descriptor);
     if (gen !== queueGen) return false;
+    newQueues += 1;
     var q = mk.queue;
     var at = chosenId ? q.indexForItem(chosenId) : 0;
     startIndex = at >= 0 ? at : Math.max(0, Math.min(index, q.length - 1));
@@ -698,13 +703,14 @@
     var c;
     try { c = JSON.parse(ev.data); } catch (e) { post({ reply: null, ok: false, error: "bad_json" }); return; }
     var t0 = performance.now();
+    var queuesBefore = newQueues;
     try {
       var h = handlers[c.cmd];
       if (!h) throw new Error("unknown_command:" + c.cmd);
       var result = await h(c);
       post({ reply: c.rid || null, cmd: c.cmd, ok: true, ms: Math.round(performance.now() - t0), result: result });
     } catch (e) {
-      post({ reply: c.rid || null, cmd: c.cmd, ok: false, ms: Math.round(performance.now() - t0), error: errorText(e) });
+      post({ reply: c.rid || null, cmd: c.cmd, ok: false, ms: Math.round(performance.now() - t0), error: errorText(e), newQueue: newQueues !== queuesBefore });
     }
   });
 

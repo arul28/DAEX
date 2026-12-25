@@ -42,10 +42,13 @@ const READY_TIMEOUT_MS = 20_000;
 
 export class MusicHostError extends Error {
   readonly code: string;
-  constructor(message: string, code: string) {
+  /** The songs of the pick that failed are in the player, instead of the ones before. */
+  readonly newQueue: boolean;
+  constructor(message: string, code: string, newQueue = false) {
     super(message);
     this.name = "MusicHostError";
     this.code = code;
+    this.newQueue = newQueue;
   }
 }
 
@@ -118,7 +121,7 @@ export function startMusicHost(args: {
       pending.delete(rid);
       clearTimeout(entry.timer);
       if (message.ok) entry.resolve(message.result);
-      else entry.reject(new MusicHostError(String(message.error ?? "failed"), String(message.error ?? "failed")));
+      else entry.reject(new MusicHostError(String(message.error ?? "failed"), String(message.error ?? "failed"), message.newQueue === true));
       return;
     }
     if (typeof message.event !== "string") return;

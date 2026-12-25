@@ -129,8 +129,12 @@ moves music to that machine.
   for longer would hit an expired token until the next restart.
 - **Resume after unload** restores the queue in the order it had, and repeat. A queue that cannot be put back (no
   network yet) is kept, and the next Play tries again. So is the queue that a pick
-  replaced, when the pick fails (`giveBack`). A station comes back as the songs it
-  had, and starts again after them.
+  replaced, when the pick fails before its songs are in the player (`giveBack`).
+  The player says so in its answer (`newQueue`): when they are in and the first
+  does not start, the new list stays. A station comes back as the songs it had,
+  and starts again after them.
+- **The length of the player's queue does not say whether a list is all in it.**
+  The person can add songs, so `giveMore` compares the songs themselves.
 - **A player that crashes or hangs.** `musicService` reads the queue a second
   after each change (`lastQueue`), because a dead player cannot be asked. A crash
   keeps that queue for the next Play. A Pause with no answer in 3 seconds stops

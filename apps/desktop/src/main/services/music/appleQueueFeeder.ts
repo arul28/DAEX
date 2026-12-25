@@ -6,7 +6,7 @@ import {
   arrangeQueue, ask, extendQueue, lastOfList, playedList, shuffleSongs, SONGS_AFTER, uniqueSongs, without,
   type ListSong, type PlayedList, type PlayerQueue,
 } from "./appleQueue";
-import type { MusicHost } from "./musicHostProcess";
+import { MusicHostError, type MusicHost } from "./musicHostProcess";
 import { songId, type HostItem, type HostSnapshot, type HostState } from "./musicHostState";
 
 /**
@@ -56,8 +56,9 @@ export function createQueueFeeder(args: {
     const p = args.playback();
     const host = args.host();
     if (!host || !list || filling || p.queueLength - p.queuePosition > SONGS_LEFT) return;
-    // The player has the whole list.
-    if (list.more === null && p.queueLength >= list.songs.length) return;
+    // A station, or a list whose songs are not known. How long the queue is does
+    // not tell whether the whole list is in it: the person can have added songs.
+    if (list.more === null && !list.songs.length) return;
     void fillQueue(host, list, false);
   };
 
@@ -233,22 +234,30 @@ export function createQueueFeeder(args: {
     }
     list = opened;
     const { shuffle } = args.playback();
+    const load = async (name: "playItems" | "playCollection", params: Record<string, unknown>): Promise<HostState> => {
+      try {
+        const playing = await h.request<HostState>(name, params, 60_000);
+        onLoaded();
+        return playing;
+      } catch (error) {
+        // They can be in the player also when the first of them does not start.
+        if (error instanceof MusicHostError && error.newQueue) onLoaded();
+        throw error;
+      }
+    };
     let result: HostState | undefined;
     if (start.length) {
       chosen ??= (shuffle ? shuffleSongs(start, heard) : start)[0]!.id;
       const queue = arrangeQueue(opened, { ids: [chosen], index: 0 }, shuffle, heard, start);
       result = await sendQueue(queue, async ({ ids, index }) => {
         if (overtaken()) return undefined;
-        const playing = await h.request<HostState>("playItems", { ids, index }, 60_000);
-        onLoaded();
-        return playing;
+        return load("playItems", { ids, index });
       });
     } else {
       if (cmd.type === "playItems" || cmd.kind === "songs") throw new Error("NOT_FOUND");
       // In its own order MusicKit starts it one request sooner. It has only
       // the first songs of a long playlist then; the rest is read behind it.
-      result = await h.request<HostState>("playCollection", { kind: cmd.kind, id: cmd.id }, 60_000);
-      onLoaded();
+      result = await load("playCollection", { kind: cmd.kind, id: cmd.id });
     }
     if (overtaken()) return undefined;
     // Shuffle was pressed while the songs loaded.
