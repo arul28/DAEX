@@ -315,7 +315,8 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
 
     expect(await c.handoff().adopt(ASK)).toEqual({ ok: true, scouts: [OWN, GUEST], warnings: [`from_copy:${OWN}`] });
 
-    expect(c.hostMovedScout.mock.calls).toEqual([[OWN, expect.objectContaining({ sessionId })], [GUEST, null]]);
+    // Its conversation is still on the Mac: the old computer never had it.
+    expect(c.hostMovedScout.mock.calls).toEqual([[OWN, { cloudInstanceId: null, deviceId: "dev-mac", machineKey: null, sessionId }], [GUEST, null]]);
   });
 
   it("with the old computer gone, takes a Scout whose files are broken from its account copy, and keeps the broken database aside", async () => {

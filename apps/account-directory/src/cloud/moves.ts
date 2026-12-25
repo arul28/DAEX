@@ -303,8 +303,10 @@ type MoveFacts = {
   sourceDeviceId?: string | null;
   /** Set before the new computer is asked to take the Scouts over: an undo takes back what it took. */
   handoffAt?: number;
-  /** Set once an undo knows which computer they live on after all: until then it holds the messages (`undoHolds`). */
+  /** Set once an undo knows which computer they live on after all, or gives up on it (the old one): until then it holds the messages (`undoHolds`). */
   scoutsOn?: "source" | "target";
+  /** When the move ended with a Scout left on the old computer that came there during it, and may live there on (`bringLateScouts`). */
+  scoutsStayedAt?: number;
   /** What didn't go quite right, for the end's sentence and the log. */
   warnings?: string[];
 };
@@ -402,9 +404,13 @@ const undoHolds = ({ handoffAt, scoutsOn, copyStartedAt }: MoveFacts, sourceTher
 /**
  * Where the newest move from a computer sends its messages: held, with the
  * size the move lands on (null when its params name none ADE offers), or on
- * to the computer it moved to.
+ * to the computer it moved to. A Scout may live on an old computer that is
+ * still there (`source`): `ended` once the move is over, and
+ * `scoutsStayedAt` as in `MoveFacts`.
  */
-export type MoveMessageRoute = { kind: "held"; size: CloudSize | null } | { kind: "moved"; targetInstanceId: string };
+export type MoveMessageRoute =
+  | { kind: "held"; size: CloudSize | null }
+  | { kind: "moved"; targetInstanceId: string; source: { ended: boolean; scoutsStayedAt: number | null } | null };
 
 /**
  * The newest move from this computer (by its id, or by its account key once
@@ -437,7 +443,8 @@ export async function moveMessageRouteOf(
     return { kind: "held", size: sizeOf(paramsOf(job)) };
   }
   if (job.target_instance_id && ((live && LANDED_STEPS.has(job.step)) || job.state === "done" || job.source_deleted === 1 || facts.scoutsOn === "target")) {
-    return { kind: "moved", targetInstanceId: job.target_instance_id };
+    const source = job.source_there === 1 && job.source_deleted !== 1 ? { ended: !live && job.step !== UNDO_STEP, scoutsStayedAt: facts.scoutsStayedAt ?? null } : null;
+    return { kind: "moved", targetInstanceId: job.target_instance_id, source };
   }
   return null;
 }
@@ -1064,11 +1071,11 @@ async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: M
 }
 
 /**
- * A move that took no Scout along: one the person moved onto the old computer
- * once its DAEX was paused for the copy never ran there, and all it has is its
- * account copy. The new computer takes it over from that, as from a computer
- * that is gone. Null once no Scout lives on the old computer; past the wait
- * it stays, and says why.
+ * A Scout the person moved onto the old computer once its DAEX was paused for
+ * the copy (or, in a move that took Scouts, since the account was last asked)
+ * never ran there, and all it has is its account copy. The new computer takes
+ * it over from that, as from a computer that is gone. Null once no Scout lives
+ * on the old computer; past the wait it stays, and says why.
  */
 async function bringLateScouts(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams): Promise<StepResult | null> {
   const source = { instanceId: job.source_instance_id!, machineKey: job.source_machine_key };
@@ -1077,6 +1084,7 @@ async function bringLateScouts(env: CloudEnv, job: JobRow, ctx: JobContext, para
   const target = await targetOf(env, job);
   const takes = target && namesFeature(target.ade_features, SCOUT_MOVE_FEATURE);
   if ((late !== "unread" && !takes) || ctx.now - (job.step_started_at ?? ctx.now) > HANDOFF_WAIT_MAX_MS) {
+    await ctx.save({ facts_json: withFacts(job, { scoutsStayedAt: ctx.now }) });
     return await keepSource(env, job, ctx, params, late === "unread"
       ? `DAEX couldn't check that no ${BRAND.BOT_NOUN} lives on the old computer, so it's still there. If none does, delete it from its card.`
       : `A ${BRAND.BOT_NOUN} moved onto the old computer meanwhile, so it's still there. Move that ${BRAND.BOT_NOUN}, then delete the old computer from its card.`);
@@ -1096,7 +1104,8 @@ async function deleteSource(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1 } };
   }
   const facts = factsOf(job);
-  const waits = facts.scouts ? null : await bringLateScouts(env, job, ctx, params);
+  // Before each try: one can come between two of them.
+  const waits = await bringLateScouts(env, job, ctx, params);
   if (waits) return waits;
   try {
     await deleteComputer(env, ctx.provider, source, { who: "move", reason: "moved" }, ctx.now);
@@ -1358,16 +1367,17 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
   const asked = factsOf(job).handoffAt != null;
   if (asked) await stopTakingScouts(job, ctx);
   // A Scout that went over and couldn't be brought back lives on the new computer: its computer, its messages, and what its
-  // chats borrowed (`tookPlaceStatement`) are that one's. Otherwise the new one took nobody's place.
-  const scoutsOver = asked
-    && (await scoutsHomedOn(env, job.user_id, computerAddress(target, job.target_machine_key)).catch(() => ["unread"]))?.length !== 0;
+  // chats borrowed (`tookPlaceStatement`) are that one's. Otherwise the new one took nobody's place. Null: the account
+  // didn't say. Then each keeps what it has, also as the Scout's computer, and the person is told to look.
+  const over = asked ? await scoutsHomedOn(env, job.user_id, computerAddress(target, job.target_machine_key)).catch(() => null) : [];
+  const scoutsOver = Boolean(over?.length);
   await ctx.save({ facts_json: withFacts(job, { scoutsOn: scoutsOver ? "target" : "source" }) });
   // Its DAEX was held down for the copy (`receiveHomeOnceCommand`) or for the undo (`stopTakingScouts`): it stays, so it runs.
   await tryExec(ctx, target.instance_id, `${MOVE_UNPAUSE_COMMAND}\n${cloudReleaseHoldCommand("move")}`, SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
   await env.DB.batch([
     ...(scoutsOver ? tookPlaceStatements(env, job, target.instance_id, ctx.now) : [moveEndedStatement(env, target.instance_id)]),
-    unlinkBotStatement(env, scoutsOver ? source.instance_id : target.instance_id, ctx.now),
+    ...(over ? [unlinkBotStatement(env, scoutsOver ? source.instance_id : target.instance_id, ctx.now)] : []),
   ]);
   if (scoutsOver) {
     await handOverEdits(env, job);
@@ -1378,7 +1388,9 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
   }
   await env.DB.batch(handOverQueuedMessagesStatements(env, { userId: job.user_id, fromInstanceId: target.instance_id, toInstanceId: source.instance_id, now: ctx.now }));
   await sendHeldOnSource(env, job, ctx);
-  const both = `${sourceNameOf(job)} is as it was, but DAEX couldn't delete the new computer, so both are still there. Delete the new one from its card.`;
+  const both = over
+    ? `${sourceNameOf(job)} is as it was, but DAEX couldn't delete the new computer, so both are still there. Delete the new one from its card.`
+    : `DAEX couldn't check which computer its ${BRAND.BOT_NOUN} is on, so both are still there. Look at where the ${BRAND.BOT_NOUN} lives before you delete the other one.`;
   const message = job.state === "cancelled" ? `The move was cancelled. ${both}` : (job.error ?? "").replace(asWasSentence(job), both);
   return { message, ...(job.state === "cancelled" ? {} : { error: message }) };
 }

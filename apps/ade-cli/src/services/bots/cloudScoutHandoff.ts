@@ -111,8 +111,8 @@ const LEFT_ASK_KEPT_MS = 24 * 60 * 60_000;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** One Scout on its way: its row as read, its old home, and what is wrong with its files here (null: whole). */
-type Moving = { bot: BotSummary; home: BotHome; problem: string | null };
+/** One Scout on its way: its row as read, its old home, whether it ever ran there, and what is wrong with its files here (null: whole). */
+type Moving = { bot: BotSummary; home: BotHome; settled: boolean; problem: string | null };
 /** One whose home a run wrote: it still has to be hosted here. `fromHome`: from its account copy, as its files weren't whole. */
 type TakenScout = { botId: BotId; fromHome: CtoAdoptFromHomeHint | null };
 
@@ -196,7 +196,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
       files = await router.openMovedScout(bot.id);
     } catch (error) {
       if (!sourceGone) throw new NotYet(`the ${BRAND.BOTS_NOUN} didn't open on the new computer: ${errorText(error)}`);
-      return { bot, home, problem: errorText(error) };
+      return { bot, home, settled, problem: errorText(error) };
     }
     try {
       let problem = await problemOf(bot, files);
@@ -207,7 +207,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
           .catch((error: unknown) => { throw new NotYet(errorText(error)); });
         if (!whole) problem = "its account copy has more than what arrived";
       }
-      return { bot, home, problem };
+      return { bot, home, settled, problem };
     } finally {
       await files.close().catch((error: unknown) => logger.warn("bots.cloud_handoff_close_failed", { botId: bot.id, error: errorText(error) }));
     }
@@ -300,7 +300,7 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
     });
     const fromHomes = new Map<BotId, CtoAdoptFromHomeHint>();
     const writes: BotRegistryChange[] = [];
-    for (const { bot, home: old, problem } of taken) {
+    for (const { bot, home: old, settled, problem } of taken) {
       const home: BotHome = {
         kind: "cloud",
         instanceId: deps.cloudInstanceId,
@@ -313,12 +313,11 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
       writes.push({ part: "home", botId: bot.id, value: home });
       if (problem) {
         const { instanceId, machineKey: oldKey } = old.kind === "cloud" ? old : ask.from;
-        const fromHome: CtoAdoptFromHomeHint = {
-          cloudInstanceId: instanceId,
-          deviceId: old.deviceId ?? bot.status?.homeDeviceId ?? null,
-          machineKey: oldKey,
-          sessionId: bot.status?.sessionId ?? null,
-        };
+        const sessionId = bot.status?.sessionId ?? null;
+        // One that never ran on the old computer has its conversation where it lived before, which its account copy knows.
+        const fromHome: CtoAdoptFromHomeHint = settled
+          ? { cloudInstanceId: instanceId, deviceId: old.deviceId ?? bot.status?.homeDeviceId ?? null, machineKey: oldKey, sessionId }
+          : { cloudInstanceId: null, deviceId: bot.status?.homeDeviceId ?? null, machineKey: null, sessionId };
         fromHomes.set(bot.id, fromHome);
         // The write starts a host step by itself, which must know where the copy comes from.
         deps.botsScope.expectMoveIn(bot.id, { home, fromHome });

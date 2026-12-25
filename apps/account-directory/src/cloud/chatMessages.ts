@@ -430,6 +430,8 @@ type TargetFacts = { provider: string | null; model: string | null; laneName: st
 /** What a send goes to: a saved chat, or a saved CLI session (its session id in `chat_id`). */
 type QueueTarget = Pick<CopyRow, "machine_key" | "chat_id" | "instance_id" | "project_key" | "lane_id"> & {
   kind: "chat" | "cli";
+  /** The last activity its saved copy knows of. */
+  last_activity_at?: number | null;
   /** A chat with no saved copy yet, on a computer a move took (`movedChatTarget`): the insert has no copy to find. */
   bare?: true;
   facts: (keys: UserKeys) => Promise<TargetFacts>;
@@ -452,6 +454,7 @@ function chatTarget(chat: CopyRow): QueueTarget {
     instance_id: chat.instance_id,
     project_key: chat.project_key,
     lane_id: chat.lane_id,
+    last_activity_at: chat.last_activity_at,
     facts: async (keys) => {
       const summary = await openSummary(keys, chat) as Record<string, unknown> | null;
       return {
@@ -644,11 +647,18 @@ const MOVE_HOPS = 4;
  * until the new computer has the lane (or an undo knows who has it), then (and after the move, also when
  * the old computer is gone) on to the new computer. Null with no computer:
  * the chat's computer is gone.
+ *
+ * A Scout that came to the old computer during the move, and couldn't come
+ * along, stays there with it. An agent's ask names its Scout (`botId`), whose
+ * home decides. A person's message names only the chat: one with no saved
+ * copy, or with work in it since the move ended, is the old computer's own,
+ * as the move saved each chat that it took along.
  */
 async function queueComputerOf(
   env: CloudEnv,
   userId: string,
   chat: QueueTarget,
+  botId: string | null = null,
 ): Promise<{ computer: ComputerRow | null; held: boolean; landsOn: CloudSize | null }> {
   let computer = await liveComputerOf(env, userId, chat);
   let from: { instanceId: string | null; machineKey: string | null } = {
@@ -659,6 +669,13 @@ async function queueComputerOf(
     const route = await moveMessageRouteOf(env, userId, from);
     if (route?.kind === "held") return { computer, held: true, landsOn: route.size };
     if (route?.kind !== "moved") break;
+    if (computer && route.source && botId) {
+      const homed = await scoutsHomedOn(env, userId, { instanceId: computer.instance_id, machineKey: computer.machine_key }).catch(() => null);
+      // While the move goes on, the new computer may still take it over.
+      if (homed?.includes(botId)) return route.source.ended ? { computer, held: false, landsOn: null } : { computer: null, held: true, landsOn: null };
+    }
+    const stayedAt = route.source?.scoutsStayedAt;
+    if (!botId && stayedAt != null && (chat.bare || (chat.last_activity_at ?? 0) > stayedAt)) break;
     const target = await ownedComputer(env, userId, route.targetInstanceId);
     if (!target) break;
     computer = target;
@@ -1033,7 +1050,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   if (botAsk) {
     // A bot ask goes only to that bot's own computer, never through a launch (the app starts the bot's computer
     // with `kind: "bot"`, then asks again). Nothing is stored on a refusal.
-    const target = botTarget = await queueComputerOf(env, userId, chat);
+    const target = botTarget = await queueComputerOf(env, userId, chat, botAsk.botId);
     // Never "gone" while a move holds it: the asker would clear its home and start another computer.
     if (target.held && !target.computer) return fail("computer_busy", `This ${BRAND.BOT_NOUN}'s computer is moving to a new one. Ask again in a minute.`, 409);
     await withBotLink(env, target.computer);

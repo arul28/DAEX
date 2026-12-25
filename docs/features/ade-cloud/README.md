@@ -2912,16 +2912,19 @@ no answer starts no move.
   after it, and `delete_source` runs only when the account names no live scout on
   the old computer. When the account can't be read for 15 minutes, both computers
   stay and the move says so.
-- **A scout moved onto a lane's old computer once its copy began** never ran
-  there. `delete_source` looks for one last time, and the new computer takes it
-  over from its account copy. If the new one can't, the old one stays and the
-  move says so.
+- **A scout moved onto the old computer once its copy began** never ran there.
+  `delete_source` looks before each try to delete, and the new computer takes it
+  over from its account copy, with its conversation from where it lived before.
+  If the new one can't, the old one stays and the move says so. That scout's
+  messages then go to the old computer, the lane's to the new one
+  (`queueComputerOf`).
 - **Undo.** Files that aren't whole, or a handoff that doesn't end, undo the
   move: homes never change before the check, and ones that did are taken back by
   the old computer, which still has every file, before the new one is deleted.
   The new one's DAEX is stopped first, with any handoff still running or asked
   for there, so no home is written after the account was read. An undo that can't
-  take them back keeps both computers and says so. Until the undo knows which
+  take them back keeps both computers and says so, also when the account doesn't
+  say which one has the scouts: both then stay the scout's computers. Until the undo knows which
   computer has the scouts (`scoutsOn`), or while the old computer is gone and the
   new one isn't ready, their messages wait (`undoHolds`); an undo of a plain lane
   move holds none, as the old computer works on.
