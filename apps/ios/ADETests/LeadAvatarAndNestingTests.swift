@@ -1063,14 +1063,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(secondSaved.avatar.color, "#3ecf8e")
 
     // Unpicked spec in markSaved must still converge to the authoritative saved spec (no split preview/saved state).
-    let owl = try XCTUnwrap(lookupLeadCatalogItem("owl")?.spec)
+    let lightning = try XCTUnwrap(lookupLeadCatalogItem("lightning")?.spec)
     var unpickedDraft = LeadAvatarDraft(lead: firstSaved, seed: "lead-new")
     unpickedDraft.pick(color: LeadColorPreset(id: "sky", label: "Sky", hex: "#38bdf8"))
     let colorOnlyEdit = unpickedDraft
-    var owlGenerated = firstSaved
-    owlGenerated.avatar.definition = owl
-    unpickedDraft.adoptGenerated(owlGenerated, for: colorOnlyEdit)
-    XCTAssertEqual(unpickedDraft.spec.id, "owl")
+    var lightningGenerated = firstSaved
+    lightningGenerated.avatar.definition = lightning
+    unpickedDraft.adoptGenerated(lightningGenerated, for: colorOnlyEdit)
+    XCTAssertEqual(unpickedDraft.spec.id, "lightning")
     var serverSaved = colorOnlyEdit.config()
     serverSaved.avatar.definition = rocket
     unpickedDraft.markSaved(colorOnlyEdit, saved: serverSaved)

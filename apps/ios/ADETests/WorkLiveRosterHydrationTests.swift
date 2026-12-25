@@ -61,7 +61,9 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
         let parts = id.split(separator: "@").map(String.init)
         return workRemoteLaneId(machineKey: "mac-b", laneId: parts[0], checkoutProjectId: parts.count > 1 ? parts[1] : nil)
       }
-      let target = try XCTUnwrap(syncRemoteLaneTarget(args: ["laneIds": ids]))
+      // Read first: `XCTUnwrap` records a throw as a failure, also an expected one.
+      let parsed = try syncRemoteLaneTarget(args: ["laneIds": ids])
+      let target = try XCTUnwrap(parsed)
       return try syncLaneCheckout(
         for: target,
         in: checkouts,
