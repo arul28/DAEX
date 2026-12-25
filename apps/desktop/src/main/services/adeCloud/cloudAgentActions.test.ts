@@ -1379,8 +1379,10 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
 
     // The agent asks while that no is on its way. For the same size it hears the no, so the no stands; for another one, the new card alone is open.
-    whileTelling = async () => { await expect(ask("xlarge")).resolves.toMatchObject({ requested: false }); };
+    let repeated: Promise<unknown> | null = null;
+    whileTelling = async () => { repeated = ask("xlarge"); };
     await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: true });
+    await expect(repeated).resolves.toMatchObject({ requested: false });
     expect(open()).toEqual([]);
     for (const read of transcript.values()) read.personWroteSince = true;
     const old = await ask("xlarge");

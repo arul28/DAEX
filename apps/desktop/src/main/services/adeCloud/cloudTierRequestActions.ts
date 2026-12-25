@@ -240,13 +240,13 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           // (an active/accepted turn or a human message sent after the card/reboot on this host),
           // mark the card answered and record a quiet notice instead of queueing a stale "Sends next" steer.
           if (outcome === "online" && message.via === "wake" && deps.approvals?.chatResumedSince) {
-            const alreadyResumed = await deps.approvals.chatResumedSince(chatSessionId, requestId).catch(() => false);
+            const alreadyResumed = await deps.approvals.chatResumedSince(chatSessionId, requestId, card.createdAt ?? null).catch(() => false);
             if (alreadyResumed) {
               await mark(told);
               await closeOthers();
               deps.approvals?.notice?.(chatSessionId, `${request.computerName} now runs at ${request.toLabel}.`);
-              // The notice is for the person alone: the agent reads it with its next message.
-              deps.approvals?.noteForNextTurn?.(chatSessionId, message.text);
+              // The notice is for the person alone. The agent reads this with their next message, whatever that asks and whenever it comes.
+              deps.approvals?.noteForNextTurn?.(chatSessionId, `The person said yes to your request, and ${request.computerName} was changed to ${request.toLabel}. Your files and this chat stayed.`);
               logger.info?.("cloud.tier_request_answered", { answer, outcome, via: "already_resumed" });
               return null;
             }
@@ -257,12 +257,19 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           await closeOthers();
           // Not told: a first "keep the size" asks again, so the person can retry it; a yes stays, untold.
           const firstNo = answer === "dismiss" && !answeredBefore;
+          /** True: the agent read this no meanwhile, as the answer to the same request made again, so the card stays answered. */
           const unmark = () => oneAtATime(chatSessionId, async () => {
-            if (!firstNo) return await mark(toldBefore);
+            if (dismissalsOnTheWay.get(requestKey)?.heard) return true;
+            if (!firstNo) {
+              await mark(toldBefore);
+              return false;
+            }
             // The agent can have asked for another size while this was on its way: that request took this one's place.
             const now = requestsForComputer(await readCards(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT), chatSessionId, request.instanceId);
-            const replaced = now.slice(now.findIndex((entry) => entry.request.requestId === requestId) + 1).length > 0;
+            const at = now.findIndex((entry) => entry.request.requestId === requestId);
+            const replaced = at >= 0 && at < now.length - 1;
             await postCard(chatSessionId, replaced ? buildCloudTierRequestClosedCard(card, request) : card);
+            return false;
           });
           if (deliver && firstNo) dismissalsOnTheWay.set(requestKey, { heard: false });
           return deliver ? { deliver, message, unmark } : null;
@@ -272,14 +279,15 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         try {
           await deliver(chatSessionId, message.text);
         } catch (tellError) {
-          if (dismissalsOnTheWay.get(requestKey)?.heard) {
+          // Not told: the mark goes, so the next report (or the person's try again) tells it.
+          const heard = await unmark().catch((postError: unknown) => {
+            logger.warn?.("cloud.tier_request_unmark_failed", { error: getErrorMessage(postError) });
+            return false;
+          });
+          if (heard) {
             logger.info?.("cloud.tier_request_answered", { answer, outcome, via: "asked_again" });
             return { answered: true, toldAgent: true };
           }
-          // Not told: the mark goes, so the next report (or the person's try again) tells it.
-          await unmark().catch((postError: unknown) => {
-            logger.warn?.("cloud.tier_request_unmark_failed", { error: getErrorMessage(postError) });
-          });
           logger.warn?.("cloud.tier_request_tell_failed", { answer, outcome, via: message.via, error: getErrorMessage(tellError) });
           throw tellError;
         } finally {

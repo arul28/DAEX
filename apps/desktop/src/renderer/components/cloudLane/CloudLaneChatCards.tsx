@@ -401,6 +401,8 @@ function PinnedTierRequest({
 }) {
   const [folded, setFolded] = useState(false);
   const [starting, setStarting] = useState(false);
+  /** The change started: no second answer until the jobs or the answered card close this one. */
+  const [started, setStarted] = useState(false);
   const bodyId = `adecl-tier-pinned-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const { account, computer } = useRequestFacts(request, !folded);
   // Closed by the dismissed store: the box above reads it again and lets this go.
@@ -421,6 +423,8 @@ function PinnedTierRequest({
           aria-controls={bodyId}
           aria-label={folded ? "Show the request" : "Fold the request"}
           title={folded ? "Show the request" : "Fold it to one line; it stays here until you answer"}
+          // Folded, the card below forgets that its change is starting.
+          disabled={starting}
           onClick={() => setFolded((value) => !value)}
         >
           <CaretDown size={11} weight="bold" aria-hidden data-open={folded ? "0" : "1"} />
@@ -430,7 +434,7 @@ function PinnedTierRequest({
           className="adecl-job-dismiss"
           aria-label={`Keep ${request.computerName} at its size`}
           title={`Keep the size (${BRAND.NAME} tells the agent)`}
-          disabled={answer.busy || starting}
+          disabled={answer.busy || starting || started}
           onClick={() => void answer.dismiss()}
         >
           <X size={10} weight="bold" aria-hidden />
@@ -451,10 +455,13 @@ function PinnedTierRequest({
             pickable={false}
             headless
             request={answer.changeRequest}
-            onStarted={(job) => answer.started(job)}
+            onStarted={(job) => {
+              setStarted(true);
+              answer.started(job);
+            }}
             onStartingChange={setStarting}
             notNowLabel="Keep the size"
-            notNowBusy={answer.busy}
+            notNowBusy={answer.busy || started}
             onNotNow={() => void answer.dismiss()}
           />
         </div>
