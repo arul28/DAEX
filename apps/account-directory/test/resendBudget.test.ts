@@ -222,7 +222,7 @@ it("a credits warning that didn't go out is tried again until it does, a few tim
   expect(asked).toHaveLength(5);
 });
 
-it("an owner alert that didn't go out is sent at the next check, not two days later", async () => {
+it("an owner alert that didn't go out is sent at the next check, not a day later", async () => {
   vi.useRealTimers();
   let clock = AFTERNOON;
   vi.spyOn(Date, "now").mockImplementation(() => clock);

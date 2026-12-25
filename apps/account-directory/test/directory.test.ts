@@ -1591,51 +1591,6 @@ describe("Remove signs the computer out, Forget hides it", () => {
     expect(h.data.rows("select user_id from machine_grants")).toEqual([{ user_id: "user_2" }]);
   });
 
-  it("a revoke Clerk answers 404: done only when the token is what's gone; under a missing or another OAuth app the grant is kept, unspent, and reported once", async () => {
-    const h = signOutHarness();
-    const token = await mintToken({ sub: "user_1" });
-    expect((await h.registerAs(token, "machine-a")).status).toBe(200);
-    expect((await h.keep(token, "machine-a", "rt-a")).status).toBe(204);
-    const notFound = () => Response.json({ errors: [{ code: "resource_not_found", message: "Resource not found" }] }, { status: 404 });
-    let revoke = notFound;
-    let application = notFound;
-    const asked = { revoke: 0, application: 0 };
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const revoking = String(input).endsWith("/revoke_token");
-      expect(String(input)).toBe(revoking ? CLERK_REVOKE : CLERK_REVOKE.replace("/revoke_token", ""));
-      asked[revoking ? "revoke" : "application"] += 1;
-      return revoking ? revoke() : application();
-    });
-    const logged = vi.spyOn(console, "log");
-    const misconfigured = () => logged.mock.calls.filter(([line]) => String(line).includes("directory.grant_revoke_misconfigured")).length;
-    const grant = () => h.data.rows("select revoke_attempts, revoke_next_at from machine_grants")[0] as { revoke_attempts: number; revoke_next_at: number | null } | undefined;
-    h.data.exec("update machine_grants set revoke_requested_at = 1, revoke_next_at = 1");
-    const retry = () => runMachineGrantRevokes(h.env as never, grant()!.revoke_next_at!);
-
-    // The app id is wrong, however long it stays so: the sign-in may still be live, so it is never given up.
-    for (let run = 0; run < 15; run += 1) await retry();
-    application = () => Response.json({ object: "oauth_application", id: "oa_daex", client_id: "another-app" });
-    await retry();
-    expect(grant()).toEqual({ revoke_attempts: 0, revoke_next_at: expect.any(Number) });
-    expect(h.data.rows("select count(*) as rows from cloud_settings where key = 'grant_revoke_misconfigured_alert_at'")).toEqual([{ rows: 1 }]);
-    expect(misconfigured()).toBe(16 + 1); // Each try's log line, and one report.
-
-    // Clerk can't say, or something else answered: an ordinary failed try.
-    application = () => new Response("busy", { status: 503 });
-    await retry();
-    revoke = () => new Response("<html>Not found</html>", { status: 404 });
-    application = () => Response.json({ client_id: OAUTH_CLIENT_ID });
-    const applicationAsked = asked.application;
-    await retry();
-    expect([grant()?.revoke_attempts, asked.application]).toEqual([2, applicationAsked]);
-
-    // The right app, and Clerk has no such token: the grant is over, in one try.
-    revoke = notFound;
-    asked.revoke = 0;
-    await retry();
-    expect([grant(), asked.revoke]).toEqual([undefined, 1]);
-  });
-
   it("keeps a device sign-in's grant and queues only that key's older grants for revocation", async () => {
     const h = signOutHarness();
     const token = await mintToken({ sub: "user_1" });

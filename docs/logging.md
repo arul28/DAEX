@@ -188,7 +188,11 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   missing or failed to copy). A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
-  address in the message replaced by `<address>`.
+  address in the message replaced by `<address>`. A used-up Resend quota is one
+  warning a UTC day for every sender together, `cloud.email_quota_spent`
+  (`cloud/resendBudget.ts`). `directory.grant_revoke_misconfigured`, at most once
+  a day, means `CLERK_OAUTH_APPLICATION_ID` is unset, unknown to Clerk or not the
+  app whose client id is `CLERK_OAUTH_CLIENT_ID` (`failure_code` says which).
 
 **What is a Sentry Log, not an issue.** Things the user is shown or can fix:
 
