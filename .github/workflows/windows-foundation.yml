@@ -126,6 +126,7 @@ jobs:
           cd apps/ade-cli && npx vitest run
           src/bootstrap.test.ts
           src/cli.test.ts
+          src/cliFastPath.test.ts
           src/stdioRpcDaemon.test.ts
           src/commands/deeplinks.test.ts
           src/lib/cliDelegation.test.ts
