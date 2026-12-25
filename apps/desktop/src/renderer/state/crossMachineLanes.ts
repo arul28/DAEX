@@ -3863,6 +3863,10 @@ function applyReachability(): void {
     } else if (bound?.state === "connected" && bound.reconnectingSinceMs == null && !asleepOnItsConnection(boundTargetId)) {
       runtime.dropsByMachineId.delete(boundTargetId);
       restingCloud.machineIds.delete(boundTargetId);
+    } else if (bound && bound.state !== "connected" && !runtime.dropsByMachineId.has(boundTargetId)) {
+      // It has no rows here, so the pass below records no drop for it: without
+      // this one the account is never asked whether it went to sleep.
+      runtime.dropsByMachineId.set(boundTargetId, { droppedAtMs: nowMs, sawAttempt: false, attemptFailed: false });
     }
   }
   const scopedMachineIds = new Set([
@@ -4365,6 +4369,17 @@ function cloudReadsWanted(lifecycle: number): boolean {
 }
 
 /**
+ * The account just named a computer asleep: its saved chats take over now.
+ * `applyReachability` asks for them when rows dim, but the open tab's own
+ * computer has no rows here, and its relay can stay connected, so no snapshot
+ * may come. Without this read its chat stays "working" and a send goes to a
+ * connection that no longer answers.
+ */
+function readSavedChatsOfComputersNowAsleep(): void {
+  scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
+}
+
+/**
  * Asks the account whether a dropped ADE Cloud computer went to sleep: one read
  * of the account's computers, again every few seconds while the floor runs (the
  * provider can name the box asleep a little after its brain stopped). The same
@@ -4381,6 +4396,7 @@ function probeRestingCloudComputers(): void {
     (result) => {
       if (result?.state !== "ok" || lifecycle !== runtime.lifecycle) return;
       let changed = false;
+      let fellAsleep = false;
       for (const connection of droppedCloudConnections(Date.now())) {
         const box = cloudBoxForMachine(result.machines, {
           machineKey: cloudKeyOfConnection(connection),
@@ -4389,6 +4405,7 @@ function probeRestingCloudComputers(): void {
         if (!box || !cloudMachineResting(box.state)) continue;
         restingCloud.machineIds.set(connection.target.id, null);
         changed = true;
+        fellAsleep = true;
       }
       for (const connection of asleepConnectedCloudConnections()) {
         const box = cloudBoxForMachine(result.machines, {
@@ -4401,6 +4418,7 @@ function probeRestingCloudComputers(): void {
       }
       if (changed) {
         applyReachability();
+        if (fellAsleep) readSavedChatsOfComputersNowAsleep();
         scheduleRefresh("status");
         // A computer that now rests is watched for a wake from another device.
         syncCloudTurnWatch();
@@ -4517,7 +4535,10 @@ function readCloudTurnComputers(): void {
         restingCloud.machineIds.set(connection.target.id, mark);
         changed = true;
       }
-      if (changed) applyReachability();
+      if (changed) {
+        applyReachability();
+        readSavedChatsOfComputersNowAsleep();
+      }
       // Woken elsewhere: connect now, in the background (a background connect
       // never wakes a computer). The rows and the chat read the computer as
       // asleep until that connection lands; it ends the rest (`applySnapshot`).
@@ -5164,7 +5185,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
   scopeHolders = [];
   forgetKeptSlices();
   runtime.connections = [];
-  noteCloudConnectionStates([]);
+  noteCloudConnectionStates(null);
   pendingForeignOptimisticSessionsByBinding.clear();
   hydratedForeignSessionsByBinding.clear();
   inFlightForeignPagingDropsByToken.clear();

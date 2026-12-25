@@ -3236,6 +3236,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (`asleepForUse`, `remoteCloudAsleepChecks.ts`); if asleep the link closes
   quietly and lists show saved chats. Only machines known as cloud computers are
   asked (`knowsBox`).
+- **The open tab's own computer** has no rows in the machine list while it is
+  awake, so no row dims when it falls asleep. The account's "asleep" answer
+  starts the read of its saved chats (`crossMachineLanes.ts`); a dropped
+  connection alone only starts that question.
 - **Saved rows give way to live rows** once the computer answers
   (`reconcileAgentChatSavedCopies` in `shared/chatHistoryMerge.ts`).
 - **Waking**: a send wakes it (15-30 s); the pane shows "Waking the computer...";

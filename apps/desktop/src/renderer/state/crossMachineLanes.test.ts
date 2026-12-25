@@ -10,7 +10,7 @@ import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { AppStoreProvider, createProjectAppStore, useAppStore } from "./appStore";
 import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRouting";
 import { rowShowsConnected } from "./cloudRestingRows";
-import { refreshCloudSavedChats } from "./cloudSavedChatsSync";
+import { machineOnline, refreshCloudSavedChats } from "./cloudSavedChatsSync";
 import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import {
   buildCrossMachineLaneRows,
@@ -21,6 +21,7 @@ import {
   retainCrossMachineHydratedSession,
   selectOtherMachineBranchStates,
   startCrossMachineLaneSync,
+  useCloudViewOnScreen,
   useCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
 } from "./crossMachineLanes";
@@ -433,6 +434,84 @@ describe("believing a drop before a machine dims", () => {
     stop();
   });
 
+});
+
+describe("the open tab's own ADE Cloud computer falls asleep", () => {
+  // It has no slice while awake, so no row dims. Its saved chats must still take
+  // over: the chat pane and a send read the computer as asleep only from them.
+  it.each([
+    { name: "while its relay stays connected", dropped: null },
+    { name: "and its connection drops right after a read of the saved chats", dropped: "connecting" },
+  ])("shows its saved chats $name, and leaves them when it wakes", async ({ dropped }) => {
+    vi.useFakeTimers();
+    const TARGET = "target-cloud";
+    const connection = (state: string, connectedAt: string) => ({
+      connections: [{
+        state,
+        connectedAt,
+        target: { id: TARGET, name: "Cloud", hostname: null, pairedMachine: { machineKey: "key-cloud" } },
+        projects: [{ projectId: "proj", rootPath: "/repo", displayName: "repo", gitOriginUrl: "git@github.com:acme/repo.git" }],
+      }],
+      connectedCount: 1,
+    });
+    let boxState = "running";
+    let emit!: (next: unknown) => void;
+    window.ade = {
+      cloudAccess: { read: async () => ({ enabled: true, state: "on" }), onChanged: () => () => undefined },
+      cloud: {
+        onStatusChanged: () => () => undefined,
+        listMachines: async () => ({ state: "ok", machines: [{ machineKey: "key-cloud", instanceId: "i-cloud", state: boxState }] }),
+        savedChats: {
+          list: async () => ({
+            nextCursor: null,
+            chats: [{
+              machineKey: "key-cloud", chatId: "chat-1", instanceId: "i-cloud", lastSeq: 1, updatedAt: 1, title: "Chat",
+              laneId: "lane-1", laneName: "Lane One", status: "active", toolType: "claude-chat", provider: null, model: null,
+              projectKey: "github.com/acme/repo", projectId: "proj", projectRoot: "/repo", lastActivityAt: null, computer: { state: "exists" },
+            }],
+          }),
+        },
+      },
+      remoteRuntime: {
+        callAction: vi.fn(async () => ({ result: {} })),
+        getConnectionSnapshot: async () => connection("connected", "first"),
+        onConnectionSnapshotChanged: (listener: typeof emit) => {
+          emit = listener;
+          return () => undefined;
+        },
+      },
+    } as unknown as typeof window.ade;
+    useAppStore.setState({
+      projectBinding: { kind: "remote", key: `${TARGET}:proj`, targetId: TARGET, runtimeName: "Cloud", transport: "paired", projectId: "proj", rootPath: "/repo", displayName: "repo" } as OpenProjectBinding,
+    });
+    const stop = startCrossMachineLaneSync({
+      scopeKey: `remote:${TARGET}:proj`,
+      repoDisplayName: "repo",
+      repoOriginUrl: "git@github.com:acme/repo.git",
+      boundTargetId: TARGET,
+      boundProjectId: "proj",
+    });
+    const savedCopies = () => useAppStore.getState().crossMachineLanesByMachineId[TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(machineOnline(TARGET)).toBe(true);
+    expect(savedCopies()).toBeUndefined();
+    // The open chat counts as a cloud view once the first read named its computer.
+    const view = renderHook(() => useCloudViewOnScreen(true));
+
+    boxState = "asleep";
+    if (dropped) emit(connection(dropped, "first"));
+    await vi.advanceTimersByTimeAsync(dropped ? 2_000 : 62_000);
+    expect(machineOnline(TARGET)).toBe(false);
+    expect(savedCopies()).toEqual(["chat-1"]);
+
+    boxState = "running";
+    emit(connection("connected", "second"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(machineOnline(TARGET)).toBe(true);
+    expect(savedCopies()).toBeUndefined();
+    stop();
+    view.unmount();
+  });
 });
 
 describe("pinned lane resolution reads the store that owns the union", () => {
