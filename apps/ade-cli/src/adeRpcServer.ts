@@ -165,6 +165,7 @@ import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatSto
 import { whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
 import { crossMachineMoveRelation, withoutCrossMachineCallerFields } from "../../desktop/src/shared/crossMachineHandoff";
+import { isOwnStatusAction, withOwnStatusCaller } from "../../desktop/src/main/services/adeActions/ownStatusReport";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
 import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
@@ -9356,6 +9357,13 @@ async function runTool(args: {
       if (hasOutPath && !hasCaption && scopedObjectArgs.proof !== true && scopedObjectArgs.proof !== false) {
         scopedObjectArgs = { ...scopedObjectArgs, proof: false };
       }
+    }
+    if (isOwnStatusAction(domain, action)) {
+      // Whose report this is comes from the connection, never the arguments;
+      // the registry refuses one about another chat, and any from a side chat.
+      const boundSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+      if (boundSessionId) requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
+      scopedObjectArgs = withOwnStatusCaller(scopedObjectArgs, boundSessionId);
     }
     // Who makes a lane is the runtime's to say (`callerLaneCreator`); a value
     // the caller sent is replaced across every argument envelope (object args,

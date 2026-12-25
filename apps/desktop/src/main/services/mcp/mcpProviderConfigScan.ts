@@ -293,6 +293,35 @@ export function parseCodexMcpServers(configText: string): Record<string, Record<
 }
 
 /**
+ * The command or URL of each server under `mcp_servers`, whichever way the
+ * file writes the table: headers, dotted keys or inline tables.
+ */
+export function codexServerTransports(configText: string): Map<string, { command?: string; url?: string }> {
+  const transports = new Map<string, { command?: string; url?: string }>();
+  const note = (key: string[], value: unknown): void => {
+    if (isRecord(value)) {
+      for (const [field, inner] of Object.entries(value)) note([...key, field], inner);
+    } else if (key.length === 3 && key[0] === "mcp_servers" && typeof value === "string" && (key[2] === "command" || key[2] === "url")) {
+      transports.set(key[1]!, { [key[2]]: value });
+    }
+  };
+  let table: string[] = [];
+  const lines = configText.replace(/\r\n?/g, "\n").split("\n").map((line) => stripTomlComment(line).trim());
+  for (let index = 0; index < lines.length; index += 1) {
+    let line = lines[index]!;
+    const equals = findTomlEquals(line);
+    if (equals < 0) {
+      const header = line.match(/^\[\[?\s*(.*?)\s*\]\]?$/);
+      if (header) table = splitTomlKey(header[1] ?? "");
+      continue;
+    }
+    while (tomlListIsOpen(line.slice(equals + 1)) && index + 1 < lines.length) line += ` ${lines[index += 1]!}`;
+    note([...table, ...splitTomlKey(line.slice(0, equals).trim())], parseTomlValue(line.slice(equals + 1)));
+  }
+  return transports;
+}
+
+/**
  * Codex names the env variable a token is read from instead of storing the
  * token. The registry stores values, so read the variable here; a variable
  * this process does not have leaves the header named and its value missing.
@@ -590,6 +619,8 @@ export type ProviderLoadedMcpArgs = {
   homeDir?: string;
   /** More folders a provider keys this project's own servers by (a worktree's main checkout). */
   projectRoots?: readonly string[];
+  /** Claude: read the project's files (`.mcp.json`, `.claude/`) in `cwd` only; `projectRoots` then names only `.claude.json`'s entries. */
+  ownFolderOnly?: boolean;
 };
 
 /** The paths once each, compared as the file system does. */
@@ -600,13 +631,15 @@ function distinctPaths(files: string[]): string[] {
 /**
  * The server tables Claude loads: `user` from each config home's
  * `.claude.json` (user scope and this project's local scope), `project` the
- * project `.mcp.json` servers the user approved.
+ * project `.mcp.json` servers the user approved. `folders` are the ones whose
+ * files are read, `roots` the ones `.claude.json` may key this project by.
  */
 function claudeServerTables(
   env: NodeJS.ProcessEnv,
   baseEnv: NodeJS.ProcessEnv,
   homeDir: string,
   roots: readonly string[],
+  folders: readonly string[] = roots,
 ): { user: Array<Record<string, unknown> | null>; project: Array<Record<string, unknown> | null> } {
   const configDirs = distinctPaths([env, baseEnv].map((candidate) => {
     const dir = candidate.CLAUDE_CONFIG_DIR?.trim();
@@ -629,13 +662,13 @@ function claudeServerTables(
       }
     }
   }
-  for (const root of roots) {
+  for (const root of folders) {
     for (const name of ["settings.json", "settings.local.json"]) {
       const settings = readJson(path.join(root, ".claude", name));
       if (settings) approvals.push(settings);
     }
   }
-  const project = roots.map((root) => claudeApprovedProjectServers(jsonServerTable(path.join(root, ".mcp.json"), "mcpServers"), approvals));
+  const project = folders.map((root) => claudeApprovedProjectServers(jsonServerTable(path.join(root, ".mcp.json"), "mcpServers"), approvals));
   return { user, project };
 }
 
@@ -659,6 +692,7 @@ function claudeProjectTables(args: ProviderLoadedMcpArgs): Array<Record<string, 
     args.baseEnv ?? process.env,
     args.homeDir ?? os.homedir(),
     [args.cwd, ...(args.projectRoots ?? [])],
+    args.ownFolderOnly ? [args.cwd] : undefined,
   );
   return project.filter((table): table is Record<string, unknown> => table !== null);
 }

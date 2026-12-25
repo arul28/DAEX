@@ -33,6 +33,7 @@ import { asObject, requiredString, type ObjectArgs } from "./rpcArgs";
 import { credentialStoreProviderForHarness } from "../../../../desktop/src/shared/harnessCredentialProviders";
 import { decodeRoutePresetId, isRoutePresetId } from "../../../../desktop/src/shared/harnessRoutes";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
+import { assertOwnStatusReport } from "../../../../desktop/src/main/services/adeActions/ownStatusReport";
 import { EmbeddedHostSettings } from "./embeddedHostSettings";
 import { getMachineProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import { isProviderInstanceProvider } from "../../../../desktop/src/shared/types/providerInstances";
@@ -326,11 +327,17 @@ export class PersonalChatScope {
     // user-client privilege on consent cards regardless of caller flags.
     const verifiedUserClient = this.options.runtimeProfile !== "embedded"
       && Boolean(signalOrOptions && !("aborted" in signalOrOptions) && signalOrOptions.userClient === true);
+    const callerSessionId = signalOrOptions && !("aborted" in signalOrOptions) ? signalOrOptions.callerSessionId : null;
     const action = actionValue;
     const args = asObject(argsValue);
     const runtime = await this.getRuntime();
     const service = runtime.agentChatService;
     if (!service) throw new Error("Personal chat service is not available.");
+    /** A chat's own row reports, held to that chat as a project's are. */
+    const reportsOnItself = (sessionId: string): void => assertOwnStatusReport({ action, sessionId, callerSessionId }, {
+      isSideChat: (id) => service.isSideChat?.(id) === true,
+      parentSessionId: (id) => service.getChatParentSessionId?.(id),
+    });
 
     let result: unknown;
     switch (action) {
@@ -877,6 +884,7 @@ export class PersonalChatScope {
         if (value !== null && typeof value !== "string") {
           throw new Error("setSessionActivity requires a supported string `value` or null.");
         }
+        reportsOnItself(sessionId);
         if (!runtime.sessionService.setSessionActivity(sessionId, value)) {
           throw new Error(`Personal chat session '${sessionId}' was not found.`);
         }
@@ -887,6 +895,7 @@ export class PersonalChatScope {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
         if (typeof args.note !== "string") throw new Error("setSessionStatusNote requires a string `note` field.");
+        reportsOnItself(sessionId);
         if (!runtime.sessionService.setStatusNote(sessionId, args.note || null)) {
           throw new Error(`Personal chat session '${sessionId}' was not found.`);
         }
@@ -897,6 +906,7 @@ export class PersonalChatScope {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
         const message = requiredString(args.message, "message");
+        reportsOnItself(sessionId);
         if (!runtime.sessionService.requestAttention(sessionId, message)) {
           throw new Error(`Personal chat session '${sessionId}' was not found.`);
         }
@@ -908,6 +918,7 @@ export class PersonalChatScope {
       case "clearAsk": {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
+        reportsOnItself(sessionId);
         const row = runtime.sessionService.get(sessionId);
         const raisedByAgent = Boolean(row?.attentionRequestedAt && row.attentionSource === "agent_explicit");
         const cleared = raisedByAgent

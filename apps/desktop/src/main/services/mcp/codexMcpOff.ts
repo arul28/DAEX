@@ -15,23 +15,48 @@ import os from "node:os";
 import path from "node:path";
 
 import { codexConfiguredMcpServerNames } from "../../../shared/callerMcpServers";
-import { readText } from "./mcpProviderConfigScan";
+import { codexServerTransports, readText } from "./mcpProviderConfigScan";
+
+/** The config home a Codex with this env reads: `CODEX_HOME`, else `~/.codex`. */
+export function codexHomeDir(env: NodeJS.ProcessEnv | Record<string, string | undefined>): string {
+  return env.CODEX_HOME?.trim() ? path.resolve(env.CODEX_HOME.trim()) : path.join(os.homedir(), ".codex");
+}
+
+/**
+ * Every server in the config.toml files a Codex with this home reads in `cwd`,
+ * with what to say beside `enabled=false` to turn it off. Codex refuses to
+ * start on an override that is only `enabled=false` for a server its config
+ * does not have ("invalid transport"), and it does not have a project's
+ * servers until the person trusts that project. So those name the command or
+ * URL the project gives them; the home's own need nothing more (measured on
+ * Codex 0.163). One whose command or URL cannot be read here gets the bare
+ * override: Codex then refuses to start, which is safer than the server running.
+ */
+export function codexConfiguredMcpServers(codexHome: string, cwd?: string | null): Map<string, { command?: string; url?: string }> {
+  const servers = new Map<string, { command?: string; url?: string }>();
+  const home = readText(path.join(codexHome, "config.toml"));
+  for (const name of home == null ? [] : codexConfiguredMcpServerNames(home)) servers.set(name, {});
+  const project = cwd?.trim() ? readText(path.join(cwd.trim(), ".codex", "config.toml")) : null;
+  if (project == null) return servers;
+  const transports = codexServerTransports(project);
+  for (const name of codexConfiguredMcpServerNames(project)) {
+    if (!servers.has(name)) servers.set(name, transports.get(name) ?? {});
+  }
+  return servers;
+}
 
 export function codexDisableConfiguredMcpArgs(
   env: NodeJS.ProcessEnv | Record<string, string | undefined> | undefined,
   cwd?: string | null,
 ): string[] {
   const codexHome = env?.CODEX_HOME?.trim() || process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
-  const files = [path.join(codexHome, "config.toml"), ...(cwd?.trim() ? [path.join(cwd.trim(), ".codex", "config.toml")] : [])];
-  const names = new Set<string>();
-  for (const file of files) {
-    const text = readText(file);
-    if (text != null) for (const name of codexConfiguredMcpServerNames(text)) names.add(name);
-  }
   // A bare key where TOML allows one; otherwise a basic-string key. These are
   // argv entries handed straight to Codex's own executable, not a shell line.
-  return [...names].flatMap((name) => [
-    "-c",
-    `mcp_servers.${/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name)}.enabled=false`,
-  ]);
+  return [...codexConfiguredMcpServers(codexHome, cwd)].flatMap(([name, transport]) => {
+    const table = `mcp_servers.${/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name)}`;
+    return [
+      ...Object.entries(transport).flatMap(([key, value]) => ["-c", `${table}.${key}=${JSON.stringify(value)}`]),
+      "-c", `${table}.enabled=false`,
+    ];
+  });
 }

@@ -715,15 +715,18 @@ of call to the CLI: the main agent's file edit while the CLI itself is in plan
 mode, which writes the plan file and sends any other edit to `canUseTool`. It
 also refuses `ExitPlanMode` and `AskUserQuestion` while the CLI is still in
 bypass (it would answer them itself), a subagent started with a `mode` that makes
-changes, and `EnterPlanMode` from a pinned identity. A side chat's stricter hooks
-come first.
+changes or with an `isolation` (its own worktree or a remote machine, where plan mode
+would not hold it), and `EnterPlanMode` from a pinned identity. A side chat's stricter
+hooks come first.
 
 **Plan still reads, on every provider.** One check, `shellCommandIsReadOnly`
 (`readOnlyShellCommand.ts`), decides whether a shell command only reads: known
 readers, git and `gh` reads, and DAEX's own reads (`daex linear issue`, `daex prs
 show`, `daex help`, any `--help`; the `ade` alias too), plus a chat's own status
 (`daex chat note`, `ask`, `no-reply`; not in a side chat), joined by pipes or `&&`,
-with output only to the null device. `sed` reads only with a script of
+with output only to the null device. A status report may carry only the options in
+`ADE_OWN_STATUS_OPTIONS`: anything that names another chat or wakes the Lead is
+refused, and the brain checks it again (`assertOwnStatusReport`). `sed` reads only with a script of
 print-only commands (`sed -n '1,50p' f`, `s///` with flags among `gpiImM`):
 `-i`, `-f`, `w`, `W`, `r`, `R`, `e` and the `w`/`e` flags of `s` are refused.
 Anything else is refused, so a wrong

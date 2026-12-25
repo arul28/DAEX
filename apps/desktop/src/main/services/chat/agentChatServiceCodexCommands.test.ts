@@ -5,6 +5,8 @@ import {
   createService,
   mockState,
   path,
+  readPersistedChatState,
+  writePersistedChatState,
   tmpHomeRoot,
   tmpRoot,
   waitFor,
@@ -40,6 +42,38 @@ describe("createAgentChatService", () => {
           },
         },
       });
+    });
+
+    it("answers a side chat's requests itself: a read runs, everything else is refused, and no card shows", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.dispose({ sessionId });
+      // As an older DAEX saved it: `never` refused even the reads.
+      writePersistedChatState(sessionId, {
+        ...readPersistedChatState(sessionId), sideChatParentSessionId: "main-chat",
+        codexApprovalPolicy: "never", codexSandbox: "read-only", codexConfigSource: "flags",
+      });
+      await service.sendMessage({ sessionId, text: "Why?" }, { awaitDispatch: true });
+      const opened = mockState.codexRequestPayloads.find(({ method }) => method === "thread/start" || method === "thread/resume");
+      expect(opened?.params).toMatchObject({ approvalPolicy: "on-request", sandbox: "read-only" });
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: "turn-1" } } });
+
+      const command = "item/commandExecution/requestApproval";
+      const inShell = (line: string) => process.platform === "win32"
+        ? `'C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -NoProfile -Command '${line}'`
+        : `/bin/zsh -lc '${line}'`;
+      for (const [id, method, params] of [
+        ["read", command, { command: inShell("ade linear issue ADE-296") }],
+        ["write", command, { command: inShell("ade lanes create x") }],
+        ["status", command, { command: inShell("ade chat note hi") }],
+        ["edit", "item/fileChange/requestApproval", { reason: "Edit a.ts" }],
+      ] as const) mockState.emitCodexPayload({ jsonrpc: "2.0", id, method, params: { itemId: id, turnId: "turn-1", ...params } });
+
+      const decision = (id: string) => (mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result as { decision?: string } | undefined)?.decision;
+      await vi.waitFor(() => expect(decision("edit")).toBeDefined());
+      expect(["read", "write", "status", "edit"].map(decision)).toEqual(["accept", "decline", "decline", "decline"]);
+      expect(events.some(({ event }) => event.type === "approval_request")).toBe(false);
     });
 
     it("answers the app-server external clock request with Unix seconds", async () => {

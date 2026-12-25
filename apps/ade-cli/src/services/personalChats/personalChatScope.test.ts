@@ -1236,6 +1236,13 @@ describe("PersonalChatScope", () => {
       attentionMessage: "Which file?",
     })]);
 
+    // An agent's report is held to the chat its connection runs in.
+    await scope.call("setSessionStatusNote", { sessionId: "chat-1", note: "Mine" }, { callerSessionId: "chat-1" });
+    for (const [action, more] of [["setSessionStatusNote", { note: "Theirs" }], ["requestSessionAttention", { message: "Theirs" }], ["clearAsk", {}]] as const) {
+      await expect(scope.call(action, { sessionId: "chat-1", ...more }, { callerSessionId: "chat-2" }), action).rejects.toThrow(/only report on itself/);
+    }
+    expect(row).toMatchObject({ statusNote: "Mine", attentionMessage: "Which file?" });
+
     // Every row action is refused for a chat that is not this scope's.
     await expect(scope.call("setPinned", { sessionId: "other", pinned: true })).rejects.toThrow();
     await expect(scope.call("setSessionStatusNote", { sessionId: "chat-1", note: 3 })).rejects.toThrow(/string `note`/);

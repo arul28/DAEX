@@ -52,6 +52,8 @@ export type McpLaunchRecord = {
    * had them off here: switching one back on is a change too.
    */
   blocked: ReadonlySet<string>;
+  /** The provider's own servers its config had turned off: it started none of them either way. */
+  disabled: ReadonlySet<string>;
   /**
    * The names the provider runs registry servers under: each registry name,
    * and the user's own name where Claude runs a registry server in place of
@@ -60,12 +62,18 @@ export type McpLaunchRecord = {
   knownAs: ReadonlyMap<string, string>;
 };
 
-export function mcpLaunchRecord(epoch: number, servers: CallerMcpServers, passed: Iterable<string>, blocked: Iterable<string> = []): McpLaunchRecord {
+export function mcpLaunchRecord(
+  epoch: number,
+  servers: CallerMcpServers,
+  passed: Iterable<string>,
+  native: { blocked?: Iterable<string>; disabled?: Iterable<string> } = {},
+): McpLaunchRecord {
   return {
     epoch,
     targets: new Map(Object.entries(servers).map(([name, server]) => [name, mcpLaunchTarget(server)])),
     passed: new Set(passed),
-    blocked: new Set(blocked),
+    blocked: new Set(native.blocked),
+    disabled: new Set(native.disabled),
     knownAs: new Map(Object.keys(servers).map((name) => [name, name])),
   };
 }

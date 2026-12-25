@@ -126,6 +126,67 @@ async function runAction(handler: ReturnType<typeof createAdeRpcRequestHandler>,
   return response && "result" in response ? (response.result as any) : { isError: true, error: response?.error };
 }
 
+describe("a chat's reports about itself over RPC", () => {
+  const reports: Array<[string, string, Record<string, unknown>]> = [
+    ["session", "setSessionStatusNote", { note: "Reading" }],
+    ["session", "setSessionStatusNote", { note: "Wake up", alertParent: true }],
+    ["session", "requestSessionAttention", { message: "Which one?" }],
+    ["session", "setSessionActivity", { value: "testing" }],
+    ["chat", "leadUpdate", { text: "Done" }],
+    ["chat", "leadSilent", {}],
+    ["chat", "clearAsk", {}],
+  ];
+
+  function reportFixture() {
+    const { runtime } = createFixture();
+    const written: string[] = [];
+    const wrote = (value: unknown) => {
+      written.push(typeof value === "string" ? value : (value as { sessionId: string }).sessionId);
+      return true;
+    };
+    const parents: Record<string, string> = { "child-chat": "chat-1" };
+    runtime.sessionService = {
+      get: vi.fn((id: string) => ({ id, laneId: "lane-1", title: id, toolType: "codex-chat", ...(id === "terminal-1" ? { chatSessionId: "chat-1" } : {}) })),
+      list: vi.fn(() => []),
+      setStatusNote: wrote, setSessionActivity: wrote, requestAttention: wrote,
+    };
+    runtime.agentChatService = {
+      isSideChat: (id: string) => id === "side-chat",
+      getChatParentSessionId: (id: string) => parents[id] ?? null,
+      clearAsk: wrote, postLeadUserUpdate: wrote, markLeadTurnSilent: wrote, alertParent: wrote, noteQuietReport: wrote,
+    };
+    return { runtime, written };
+  }
+
+  it("takes a chat's report on itself, its terminal's activity and its own child's answered question", async () => {
+    const { runtime, written } = reportFixture();
+    const agent = await initSession(runtime, { callerId: "chat-1", role: "agent", chatSessionId: "chat-1" });
+    for (const [action, args] of [
+      ["session.setSessionStatusNote", { sessionId: "chat-1", note: "Reading" }],
+      ["session.setSessionActivity", { sessionId: "terminal-1", value: "testing" }],
+      ["chat.clearAsk", { sessionId: "child-chat" }],
+    ] as const) {
+      const [domain, name] = action.split(".");
+      const taken = await runAction(agent, { domain, action: name, args });
+      expect(taken?.isError, `${action}: ${JSON.stringify(taken)}`).toBeFalsy();
+    }
+    expect(written).toEqual(["chat-1", "terminal-1", "child-chat"]);
+  });
+
+  it("takes no report from a side chat, about itself or from the person's terminal", async () => {
+    const { runtime, written } = reportFixture();
+    const side = await initSession(runtime, { callerId: "side-chat", role: "agent", chatSessionId: "side-chat" });
+    const terminal = await initSession(runtime, { callerId: "ade-cli", role: "cto" });
+    for (const [domain, action, more] of reports) {
+      for (const [label, handler] of [["side chat", side], ["terminal", terminal]] as const) {
+        const answer = JSON.stringify(await runAction(handler, { domain, action, args: { sessionId: "side-chat", ...more } }));
+        expect(answer, `${label} ${action}`).toMatch(/side chat is read-only/);
+      }
+    }
+    expect(written).toEqual([]);
+  });
+});
+
 const BASE_DRAFT = {
   name: "Cloud job",
   enabled: true,

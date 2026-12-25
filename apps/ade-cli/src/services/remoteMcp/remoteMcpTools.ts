@@ -23,7 +23,7 @@ import {
   readToolImage,
   shapeFileRead,
   stagedPicturesOf,
-  toolImageFromBytes,
+  type ToolImage,
 } from "./remoteMcpImages";
 
 /**
@@ -109,8 +109,8 @@ export type TypedTool = {
    * or `.ade/artifacts` are read (`readToolImage`).
    */
   image?: (value: unknown) => string | null;
-  /** A picture in the command's own JSON, as base64, sent beside the text as an image block. */
-  inlineImage?: (value: unknown) => string | null;
+  /** A picture in the command's own JSON, sent beside the text as an image block. */
+  inlineImage?: (value: unknown) => Promise<ToolImage | { error: string } | null>;
   /** Takes `images` and `attach`; the protocol saves the pictures before the run (remoteMcpImages.ts). */
   attachments?: true;
 };
@@ -655,8 +655,14 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if ("error" in lane) return lane;
       const file = word(input, "path");
       if ("error" in file) return file;
-      // The file service sends a picture up to this size inline (1 MB without it).
-      return { argv: ["files", "read", "--workspace", lane.value, file.value, "--arg", `maxImageBytes=${MAX_TOOL_IMAGE_BYTES}`, "--json"] };
+      // The file service sends a picture up to this size inline (1 MB without
+      // it), and copies a large PNG to a JPEG first, so the copy is what counts.
+      return {
+        argv: [
+          "files", "read", "--workspace", lane.value, file.value,
+          "--arg", `maxImageBytes=${MAX_TOOL_IMAGE_BYTES}`, "--arg", "compressPngForInline=true", "--json",
+        ],
+      };
     },
     // A picture's base64 rides in the JSON until it becomes an image block.
     maxOutputBytes: LARGE_OUTPUT_BYTES,
@@ -1690,11 +1696,11 @@ export async function withToolImage(
   projectRoot: string | null,
 ): Promise<RemoteMcpToolResult> {
   if (answer.isError) return answer;
-  const inline = tool.inlineImage?.(raw) ?? null;
+  const inline = await tool.inlineImage?.(raw) ?? null;
   const imagePath = inline ? null : tool.image?.(raw) ?? null;
   if (!inline && !imagePath) return answer;
   const picture = inline
-    ? await toolImageFromBytes(Buffer.from(inline, "base64"))
+    ? inline
     : projectRoot ? await readToolImage(imagePath!, projectRoot) : { error: "No project is open here to read it from." };
   if ("error" in picture) {
     return { ...answer, content: [...answer.content, { type: "text", text: `No picture attached: ${picture.error}` }] };

@@ -30,6 +30,7 @@ import { carriesMcpSignIn, sameMcpServerTarget, sameMcpServerUrl } from "../../.
 import { mcpServerDefinitionFromConfig } from "../../../shared/mcpServerImport";
 import type { NativeMcpBlock } from "../chat/mcpRegistryLaunch";
 import { pathsEqual } from "../shared/pathCompare";
+import { codexHomeDir } from "./codexMcpOff";
 import { claudeProjectServers, isRecord, parseCodexMcpServers, readJson, readText } from "./mcpProviderConfigScan";
 import { serverLaunchEnv, withDirectLaunchEnv, type NpxDirectCommand, type NpxDirectLauncher } from "./npxDirectLaunch";
 
@@ -49,9 +50,15 @@ export type NativeMcpServer = {
   name: string;
   /** In the config home the CLI itself reads. False: only in the machine login's, so it runs only when DAEX hands it over. */
   own: boolean;
-  /** Switched off here in the registry (`NativeMcpBlock`). */
+  /** Switched off here in the registry (`NativeMcpBlock`), and would start without that. */
   blocked: boolean;
+  /** Already off in the CLI's own config, so it does not start and there is nothing to keep out. */
+  disabled?: true;
 };
+
+function nativeServer(name: string, own: boolean, disabled: boolean, blocked: () => boolean): NativeMcpServer {
+  return disabled ? { name, own, blocked: false, disabled: true } : { name, own, blocked: blocked() };
+}
 
 /** Does the project's file make `name` another server than the user's entry? Then the user's is not the one that runs. */
 function projectRedefines(name: string, userEntry: unknown, projectEntry: unknown): boolean {
@@ -72,10 +79,6 @@ function direct(
 // ---------------------------------------------------------------------------
 // Codex
 // ---------------------------------------------------------------------------
-
-function codexHomeDir(env: NodeJS.ProcessEnv): string {
-  return env.CODEX_HOME?.trim() ? path.resolve(env.CODEX_HOME.trim()) : path.join(os.homedir(), ".codex");
-}
 
 function codexServers(home: string): Record<string, Record<string, unknown>> {
   const text = readText(path.join(home, "config.toml"));
@@ -117,16 +120,18 @@ export function codexNativeServers(args: CodexUserServersArgs): NativeMcpServer[
   const parsed = parseCodexMcpServers(text);
   // `codexConfiguredMcpServerNames` also reads an inline `mcp_servers = {…}`, which has names and no entries here.
   const own = new Set([...Object.keys(parsed), ...codexConfiguredMcpServerNames(text)]);
-  const servers = [...own].map((name): NativeMcpServer => ({
+  const servers = [...own].map((name) => nativeServer(
     name,
-    own: true,
-    blocked: args.blocked?.(name, parsed[name], own) === true && !projectRedefines(name, parsed[name], project[name]),
-  }));
+    true,
+    // Codex merges the project's table over this one, so the project can turn it back on.
+    parsed[name]?.enabled === false && project[name]?.enabled !== true,
+    () => args.blocked?.(name, parsed[name], own) === true && !projectRedefines(name, parsed[name], project[name]),
+  ));
   if (pathsEqual(accountHome, baseHome)) return servers;
   const login = codexServers(baseHome);
   const both = new Set([...own, ...Object.keys(login)]);
   const inherited = Object.entries(login).filter(([name]) => !own.has(name));
-  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry, both) === true }))];
+  return [...servers, ...inherited.map(([name, entry]) => nativeServer(name, false, entry.enabled === false, () => args.blocked?.(name, entry, both) === true))];
 }
 
 function codexPlan(args: CodexUserServersArgs): CodexPlan {
@@ -356,22 +361,28 @@ export function claudeNativeServers(args: ClaudeUserServersArgs): NativeMcpServe
   const accountPath = claudeGlobalConfigPath(args.env);
   const basePath = claudeGlobalConfigPath(args.baseEnv ?? process.env);
   const own = claudeEffectiveServers(readJson(accountPath), args);
-  // Without the project source Claude does not load `.mcp.json`, so nothing in it outranks a server here.
+  // Without the project source Claude does not load `.mcp.json`, so nothing in
+  // it outranks a server here. This launch reads the file in its own folder and
+  // the approvals of its own account: another login's, or the main checkout's
+  // file, says nothing about what it starts.
   const project = args.blocked && args.settingSources.includes("project")
-    ? claudeProjectServers({ cwd: args.cwd, env: args.env, ...(args.baseEnv ? { baseEnv: args.baseEnv } : {}), projectRoots: args.projectRoots ?? [] })
+    ? claudeProjectServers({ cwd: args.cwd, env: args.env, baseEnv: args.env, projectRoots: args.projectRoots ?? [], ownFolderOnly: true })
     : {};
   const ownNames = new Set(own.servers.keys());
-  const servers = [...own.servers].map(([name, entry]): NativeMcpServer => ({
+  const servers = [...own.servers].map(([name, entry]) => nativeServer(
     name,
-    own: true,
+    true,
+    own.off.has(name),
     // An approved `.mcp.json` server outranks the user scope, not the local one.
-    blocked: args.blocked?.(name, entry, ownNames) === true && (own.local.has(name) || !projectRedefines(name, entry, project[name])),
-  }));
+    () => args.blocked?.(name, entry, ownNames) === true && (own.local.has(name) || !projectRedefines(name, entry, project[name])),
+  ));
   if (pathsEqual(accountPath, basePath)) return servers;
-  const login = claudeEffectiveServers(readJson(basePath), args).servers;
-  const both = new Set([...ownNames, ...login.keys()]);
-  const inherited = [...login].filter(([name]) => !ownNames.has(name));
-  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry, both) === true }))];
+  const login = claudeEffectiveServers(readJson(basePath), args);
+  const both = new Set([...ownNames, ...login.servers.keys()]);
+  const inherited = [...login.servers].filter(([name]) => !ownNames.has(name));
+  // The names `claudePlan` never hands over.
+  const notHandedOver = new Set([...own.off, ...login.off, ...login.ambiguous]);
+  return [...servers, ...inherited.map(([name, entry]) => nativeServer(name, false, notHandedOver.has(name), () => args.blocked?.(name, entry, both) === true))];
 }
 
 type ClaudePlan = {

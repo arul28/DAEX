@@ -36,7 +36,7 @@ const START_RETRY_MS = 60_000;
 export type ImageWorkerRequest =
   | { id: number; op: "fit"; bytes: Uint8Array; isPng: boolean }
   | { id: number; op: "display"; bytes: Uint8Array; isPng: boolean; maxEdgePx: number; quality: number }
-  | { id: number; op: "jpeg"; bytes: Uint8Array; quality: number };
+  | { id: number; op: "jpeg"; bytes: Uint8Array; quality: number; maxBytes?: number };
 
 export type ImageWorkerError = { name: string; message: string; stack?: string };
 
@@ -146,8 +146,12 @@ export async function encodeDisplayCopyOffThread(
 }
 
 /** A PNG as a JPEG at its own pixel size, made on a worker. Null when no worker can take it. */
-export async function encodeFullSizeJpegOffThread(bytes: Buffer, quality: number): Promise<ImageWorkerOutcome<CodecDisplayResult> | null> {
-  return copyOutcome("jpeg", await run((id, copy) => ({ id, op: "jpeg", bytes: copy, quality }), bytes));
+export async function encodeFullSizeJpegOffThread(
+  bytes: Buffer,
+  quality: number,
+  maxBytes?: number,
+): Promise<ImageWorkerOutcome<CodecDisplayResult> | null> {
+  return copyOutcome("jpeg", await run((id, copy) => ({ id, op: "jpeg", bytes: copy, quality, maxBytes }), bytes));
 }
 
 function copyOutcome(op: "display" | "jpeg", response: ImageWorkerResponse | null): ImageWorkerOutcome<CodecDisplayResult> | null {
@@ -268,6 +272,8 @@ function assign(slot: Slot, job: Job): void {
     release(slot);
     const message = error instanceof Error ? error.message : String(error);
     job.resolve({ id: request.id, ok: false, error: { name: "Error", message } });
+    // The slot is free again and no answer will come to say so.
+    pump();
   }
 }
 

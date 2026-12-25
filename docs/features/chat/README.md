@@ -752,6 +752,8 @@ user's own MCP config. They merge with DAEX-managed servers.
   refuses injected servers. A Devin Cloud chat gets none (its relay has no MCP
   injection). The rows are each provider
   profile's `chat.mcp` ([Provider capability profiles](#provider-capability-profiles)).
+  On Codex it turns off every server in the chat account's `config.toml` and the
+  project's `.codex/config.toml` (`codexConfiguredMcpServers`).
 - Absent `strictMcpConfig` loads the user's MCP, except on the lightweight
   profile (SDK/personal chats), which is strict by default.
 - Create refuses invalid servers, reserved names (`computer_use`, `daex-cto`,
@@ -2470,9 +2472,11 @@ provider). Its model is fixed when it answers through the main chat's session
   message (`buildSideChatFirstPrompt`) to keep the prompt cache.
 - **Read-only, enforced** per provider (Claude `default` plus a `canUseTool`
   fence and `PreToolUse` hook, a shell command only if it reads (`claudeToolCallAllowedInSideChat`, `shellCommandIsReadOnly`);
-  Codex read-only sandbox; OpenCode/Copilot `plan`; Droid `read-only`; Muse
+  Codex read-only sandbox, where DAEX answers every approval request itself: a
+  read runs, the rest is refused; OpenCode/Copilot `plan`, which it cannot leave; Droid `read-only`; Muse
   `denyUnmatched`; Pi `readOnly` plus shells that run only reads; Kimi `plan` plus an ACP fence).
-  `updateSession` refuses raising access.
+  `updateSession` refuses raising access, and the brain refuses status reports
+  (`daex chat note` and the like) from or about one.
 - Hidden from lists unless `includeSideChats`.
 - **Sending to the main chat** only when the user asks: `<send_to_main>…</send_to_main>`
   blocks are delivered at turn end (`forwardSideChatSendsToMain`).

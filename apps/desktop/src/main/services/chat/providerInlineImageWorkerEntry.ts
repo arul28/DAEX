@@ -36,7 +36,7 @@ async function handle(request: ImageWorkerRequest): Promise<{ response: ImageWor
     }
     const { op } = request;
     const result = op === "jpeg"
-      ? await encodeFullSizeJpeg(bytes, request.quality, noPause)
+      ? await encodeFullSizeJpeg(bytes, request.quality, noPause, request.maxBytes)
       : await encodeDisplayCopy(bytes, request.isPng, request.maxEdgePx, request.quality, noPause);
     if (!result) return { response: { id: request.id, ok: true, op, result: null }, transfer: [] };
     const data = ownBuffer(result.data);

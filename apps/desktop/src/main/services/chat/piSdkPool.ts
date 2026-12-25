@@ -1,7 +1,7 @@
 import { captureWorkerFailure } from "../../sentry/workerFailures";
 import type { ProviderCompactionSettings } from "../../../shared/compactionSettings";
 import type { ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -192,7 +192,8 @@ type PoolEntry = {
   ref: number;
   generation: number;
   pooled: PiSdkPooled;
-  activityScope: PiWorkerActivityScope | null;
+  /** What this worker was started to allow; see `workerPolicySignature`. */
+  policySignature: string;
 };
 
 let generationCounter = 0;
@@ -346,15 +347,33 @@ function normalizedActivityScope(scope: PiWorkerActivityScope | null | undefined
   };
 }
 
-function sameActivityScope(
-  left: PiWorkerActivityScope | null | undefined,
-  right: PiWorkerActivityScope | null | undefined,
-): boolean {
-  const normalizedLeft = normalizedActivityScope(left);
-  const normalizedRight = normalizedActivityScope(right);
-  return normalizedLeft?.cliPath === normalizedRight?.cliPath
-    && normalizedLeft?.chatSessionId === normalizedRight?.chatSessionId
-    && normalizedLeft?.runtimeSocketPath === normalizedRight?.runtimeSocketPath;
+function withSortedKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withSortedKeys);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([key, entry]) => [key, withSortedKeys(entry)]));
+}
+
+/**
+ * Everything a worker is started with that decides what it may do. A worker
+ * keeps it for life, so one that can write is never handed to a read-only
+ * chat, nor the other way round. Hashed, because `mcp` carries secrets.
+ */
+function workerPolicySignature(args: AcquirePiSdkConnectionArgs): string {
+  const names = (list: readonly string[] | undefined): string[] | null => (list ? [...list].sort() : null);
+  return createHash("sha256").update(JSON.stringify(withSortedKeys({
+    readOnly: args.readOnly === true,
+    refuseOwnStatus: args.refuseOwnStatus === true,
+    // No list is Pi's own default, which is not the same as an empty one.
+    tools: names(args.tools),
+    noTools: args.noTools ?? null,
+    approvalTools: names(args.approvalTools) ?? [],
+    extensions: args.extensions === true,
+    mcp: args.mcp ?? null,
+    activityScope: normalizedActivityScope(args.activityScope),
+  })), "utf8").digest("hex");
 }
 
 function disposePiSdkPoolEntry(poolKey: string, entry: PoolEntry): Promise<void> {
@@ -377,10 +396,11 @@ export async function acquirePiSdkConnection(
   args: AcquirePiSdkConnectionArgs,
 ): Promise<{ pooled: PiSdkPooled; generation: number }> {
   if (!args.poolKey.trim()) throw new Error("Pi SDK poolKey must be non-empty.");
+  const policySignature = workerPolicySignature(args);
   for (let retries = 0; ; retries += 1) {
     const existing = pools.get(args.poolKey);
     if (existing && isAlive(existing.pooled)) {
-      if (sameActivityScope(existing.activityScope, args.activityScope)) {
+      if (existing.policySignature === policySignature) {
         existing.ref += 1;
         return { pooled: existing.pooled, generation: existing.generation };
       }
@@ -401,7 +421,7 @@ export async function acquirePiSdkConnection(
     const pooled = await init;
     const entry = pools.get(args.poolKey);
     if (!entry || entry.pooled !== pooled || !isAlive(pooled)
-      || !sameActivityScope(entry.activityScope, args.activityScope)) {
+      || entry.policySignature !== policySignature) {
       if (owner) throw new Error("Pi SDK worker was disposed during initialization.");
       if (retries >= STALE_INIT_RETRY_LIMIT) throw new Error("Pi SDK worker initialization did not settle after retries.");
       continue;
@@ -760,7 +780,7 @@ function createPiSdkConnection(args: AcquirePiSdkConnectionArgs): Promise<PiSdkP
         ref: 1,
         generation,
         pooled,
-        activityScope: normalizedActivityScope(args.activityScope),
+        policySignature: workerPolicySignature(args),
       });
       workersByGeneration.set(generation, pooled);
       void pooled.waitForExit().then(() => workersByGeneration.delete(generation));
