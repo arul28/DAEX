@@ -77,13 +77,13 @@ async function sleepingComputer() {
   return { env, exec, r2, save, call, list, ids, pending, pendingPage, nudged };
 }
 
-/** Runs `step` once, after the next edit read the words that wait and before it writes them. */
+/** Runs `step` once, after the next request read the words that wait and before it writes them. */
 function betweenReadAndWrite(box: { env: CloudEnv }, step: () => Promise<unknown>) {
   const { DB } = box.env;
   const prepare = DB.prepare.bind(DB);
   DB.prepare = (sql: string) => {
     const statement = prepare(sql);
-    if (!sql.includes("select user_id, session_id, title_sealed from cloud_session_edits")) return statement;
+    if (!sql.includes("select user_id, session_id, title_sealed")) return statement;
     DB.prepare = prepare;
     return { bind: (...values: unknown[]) => ({ all: async () => {
       const read = await statement.bind(...values).all();
@@ -332,8 +332,14 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(left).toMatchObject({ title: "New name" });
     expect(left).not.toHaveProperty("workGroup");
     expect(await peer()).not.toHaveProperty("workGroup");
+    // Nor does its answer, on its way at that save, bring the group back.
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { workGroup: old } }, "user-1", NOW + 70_000);
+    const [both] = await box.pending();
+    betweenReadAndWrite(box, () => box.save("peer", { lastActivityAt: at(80_000) }, 5));
+    await box.call("POST", "/applied", { applied: [{ sessionId: "peer", updatedAt: both!.updatedAt }] });
+    expect(await box.pending()).toEqual([]);
     // Updated, it says what the person chose there since.
-    await box.save("peer", { workGroup: { id: "wg-new", name: "New group" }, lastActivityAt: at(60_000) }, 5);
+    await box.save("peer", { workGroup: { id: "wg-new", name: "New group" }, lastActivityAt: at(80_000) }, 6);
     expect(await peer()).toMatchObject({ workGroup: { id: "wg-new" } });
   });
 

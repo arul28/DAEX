@@ -102,12 +102,14 @@ export async function pendingValuesAtSave(
   if (groupEnded) {
     delete values.workGroup;
     const edit = [userId, machineKey, sessionId, row.updated_at];
-    await env.DB.batch([
-      env.DB.prepare("update cloud_session_edits set title_sealed = ? where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?")
-        .bind(values.title === undefined ? null : await sealEditText(keys, userId, sessionId, { title: values.title }), ...edit),
+    const [ended] = await env.DB.batch([
+      env.DB.prepare("update cloud_session_edits set title_sealed = ? where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and title_sealed is ?")
+        .bind(values.title === undefined ? null : await sealEditText(keys, userId, sessionId, { title: values.title }), ...edit, row.title_sealed),
       env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
         .bind(...edit),
     ]);
+    // Changed since it was read, by an answer or another edit: what waits now decides.
+    if (!ended?.meta?.changes) return pendingValuesAtSave(env, keys, computer, saved, now);
     logCloud("cloud.session_group_outlived", { userId, machineKey, sessionId });
   }
   return { values, editedAt: row.updated_at, groupEnded };

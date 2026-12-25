@@ -339,27 +339,34 @@ const appliedKey = (edit: AppliedEdit): string => `${edit.sessionId} ${edit.upda
  * session is used there again (`pendingValuesAtSave`). Answers which edits stay.
  */
 async function keepGroupEdits(env: CloudEnv, userId: string, machineKey: string, done: AppliedEdit[], now: number): Promise<Set<string>> {
-  const asked = new Set(done.map(appliedKey));
-  const rows = !done.length ? [] : ((await env.DB.prepare(`
-    select user_id, session_id, title_sealed, updated_at from cloud_session_edits
-    where user_id = ? and machine_key = ? and session_id in (select value from json_each(?)) and deleted_at is null and title_sealed is not null
-  `).bind(userId, machineKey, JSON.stringify(done.map((edit) => edit.sessionId))).all<Pick<EditRow, "user_id" | "session_id" | "title_sealed" | "updated_at">>()).results ?? [])
-    .map((row) => ({ row, key: appliedKey({ sessionId: row.session_id, updatedAt: row.updated_at }) }))
-    .filter(({ key }) => asked.has(key));
-  if (!rows.length) return new Set();
-  const keys = await userKeys(env, userId, now);
-  // Not readable now: the edits stay whole, and the computer is asked again.
-  if (!keys) return new Set(rows.map(({ key }) => key));
   const kept = new Set<string>();
-  const writes: D1PreparedStatement[] = [];
-  for (const { row, key } of rows) {
-    const { workGroup } = await openEditText(keys, row);
-    if (workGroup === undefined) continue;
-    kept.add(key);
-    writes.push(env.DB.prepare("update cloud_session_edits set title_sealed = ?, pinned = null, snoozed_until = null, settled_at = null where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?")
-      .bind(await sealEditText(keys, userId, row.session_id, { workGroup }), userId, machineKey, row.session_id, row.updated_at));
+  let asked = new Map(done.map((edit) => [appliedKey(edit), edit.sessionId] as const));
+  while (asked.size) {
+    const rows = ((await env.DB.prepare(`
+      select user_id, session_id, title_sealed, updated_at from cloud_session_edits
+      where user_id = ? and machine_key = ? and session_id in (select value from json_each(?)) and deleted_at is null and title_sealed is not null
+    `).bind(userId, machineKey, JSON.stringify([...asked.values()])).all<Pick<EditRow, "user_id" | "session_id" | "title_sealed" | "updated_at">>()).results ?? [])
+      .map((row) => ({ row, key: appliedKey({ sessionId: row.session_id, updatedAt: row.updated_at }) }))
+      .filter(({ key }) => asked.has(key));
+    if (!rows.length) break;
+    const keys = await userKeys(env, userId, now);
+    // Not readable now: the edits stay whole, and the computer is asked again.
+    if (!keys) return new Set([...kept, ...rows.map(({ key }) => key)]);
+    const writes: { id: string; key: string; write: D1PreparedStatement }[] = [];
+    for (const { row, key } of rows) {
+      const { workGroup } = await openEditText(keys, row);
+      if (workGroup === undefined) continue;
+      writes.push({ id: row.session_id, key, write: env.DB.prepare("update cloud_session_edits set title_sealed = ?, pinned = null, snoozed_until = null, settled_at = null where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? and title_sealed is ?")
+        .bind(await sealEditText(keys, userId, row.session_id, { workGroup }), userId, machineKey, row.session_id, row.updated_at, row.title_sealed) });
+    }
+    const written = writes.length ? await env.DB.batch(writes.map(({ write }) => write)) : [];
+    // One changed since it was read, as by a save that ended its group, is read again.
+    asked = new Map();
+    writes.forEach(({ id, key }, index) => {
+      if (written[index]?.meta?.changes) kept.add(key);
+      else asked.set(key, id);
+    });
   }
-  if (writes.length) await env.DB.batch(writes);
   return kept;
 }
 
