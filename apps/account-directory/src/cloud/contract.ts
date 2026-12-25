@@ -3042,12 +3042,14 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * is not on it restores the chat's saved copy into its lane there, then sends.
  * `person_use`: it tells the server while a person works on it (`POST
  * /cloud/instances/:id/use`), so a timer's wakes can be left out of the idle
- * cleanup's clock without missing the person (`timerIdle.ts`).
+ * cleanup's clock without missing the person (`timerIdle.ts`). `scout_move`: it
+ * can hand its Scouts over to another computer of a move, and take them
+ * (`ade cloud adopt-scouts`).
  * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";

@@ -25,6 +25,7 @@ import {
   type Row,
 } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
+import { memoryBucket } from "./memoryBucket";
 
 const LAUNCH = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
 const OTHER_LAUNCH = "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a";
@@ -106,7 +107,97 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     expect(harness.row("select state from cloud_launches where launch_id = ?", LAUNCH).state).toBe("cancelled");
   });
 
-  it("supports Pricing v3 adProof, active discovery, move refusal, cancel copy, and resting wake for bot launches", async () => {
+  it("a deleted scout's computer stays while another live scout is homed on it by its device only", async () => {
+    let machineHomes = [{ botId: OTHER_BOT, deviceId: "dev-scout" }];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: { fetch: async () => Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [BOT], cloudHomes: [], machineHomes }] }) },
+    });
+    seedComputer(harness, {
+      status: "sleeping", awake_since: null, machine_key: "key-scout", bot_id: BOT,
+      backup_rest_at: NOW - HOUR, backup_report_id: "d".repeat(32), backup_report_state: "current",
+    });
+    harness.exec("update cloud_bot_computers set launched = 1 where instance_id = ?", INSTANCE);
+    harness.insert("machines", { user_id: OWNER, machine_key: "key-scout", device_id: "dev-scout", last_seen_at: NOW });
+    provide(harness, INSTANCE, "sleeping");
+    const deletedAt = async () => {
+      clock += 10 * MINUTE;
+      await runBotComputerReleases(harness.env as never, createCloudProvider("provider-key"), clock);
+      return computer(harness).deleted_at;
+    };
+    expect(await deletedAt()).toBeNull();
+
+    machineHomes = [];
+    expect(await deletedAt()).toBe(clock);
+  });
+
+  it("a deleted scout's old computer keeps the saved chats of the scouts that moved on with it, until the computer they moved to goes too", async () => {
+    const MIDDLE = "middle123456";
+    let cloudHomes = [{ botId: OTHER_BOT, instanceId: MADE, machineKey: "key-new" }];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: { fetch: async () => Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [BOT], cloudHomes }] }) },
+    });
+    // Two moves, from the scout's first computer over a second to the one that is there now.
+    seedComputer(harness, { status: "deleted", awake_since: null, deleted_at: NOW - HOUR, machine_key: "key-scout", bot_id: BOT });
+    seedComputer(harness, { instance_id: MIDDLE, status: "deleted", awake_since: null, deleted_at: NOW - MINUTE, machine_key: "key-middle" });
+    seedComputer(harness, { instance_id: MADE, machine_key: "key-new" });
+    harness.exec("update cloud_bot_computers set launched = 1");
+    for (const [from, to] of [[INSTANCE, MIDDLE], [MIDDLE, MADE]]) harness.insert("cloud_computer_moves", { source_instance_id: from, target_instance_id: to, user_id: OWNER, created_at: NOW });
+    harness.insert("cloud_chat_messages", { user_id: OWNER, machine_key: "key-scout", chat_id: "guest-chat", message_id: "m-1", instance_id: MADE, via_launch: 0, seq: 1, body_sealed: "sealed", state: "queued", created_at: NOW, updated_at: NOW });
+    const kept = async () => {
+      clock += 10 * MINUTE;
+      await runBotComputerReleases(harness.env as never, createCloudProvider("provider-key"), clock);
+      return harness.rows("select chat_id from cloud_chat_messages").length;
+    };
+    expect(await kept()).toBe(1);
+
+    cloudHomes = [];
+    harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, MADE);
+    expect(await kept()).toBe(0);
+  });
+
+  // "Gone" makes the asker clear the scout's home and start a second computer, so it is only said when it is true.
+  it.each([
+    ["another scout's computer", { bot_id: BOT }],
+    ["a lane's computer", { lane_id: "11111111-1111-4111-8111-111111111111" }],
+  ])("an ask reaches a second scout that lives on %s while it rests, and says gone only when the account does", async (_where, row) => {
+    let homes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }> | null = [{ botId: OTHER_BOT, instanceId: INSTANCE, machineKey: "key-a" }];
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: { fetch: async () => (homes ? Response.json({ ok: true, accounts: [{ userId: OWNER, deleted: [], cloudHomes: homes }] }) : Response.json({ ok: false }, { status: 503 })) },
+      CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 9).toString("base64"),
+      CLOUD_CHATS: memoryBucket(),
+    });
+    seedComputer(harness, { status: "sleeping", awake_since: null, machine_key: "key-a", ade_features: "chat_queue", ...row });
+    provide(harness, INSTANCE, "sleeping");
+    harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "key-a", chat_id: "chat-1", instance_id: INSTANCE, r2_key: "chats/chat-1", updated_at: NOW });
+    const ask = async (messageId: string, botId: string) => {
+      const response = await harness.send(OWNER, "POST", "/cloud/chats/key-a/chat-1/messages", {
+        messageId, text: "What's the status?", origin: "bot",
+        botAsk: { botId, requestId: messageId, hops: 1, from: { kind: "chat", sessionId: "s-1", machineKey: "key-b", botId: null }, replyTo: null },
+      });
+      return [response.status, ((await response.json()) as { error?: { code?: string } }).error?.code ?? null];
+    };
+
+    expect(await ask("unrelated", `bot_${"d".repeat(26)}`)).toEqual([409, "bot_computer_gone"]);
+    const read = homes;
+    homes = null;
+    expect(await ask("unread", OTHER_BOT)).toEqual([503, "unavailable"]);
+    // Its move has written the home for the new computer, and this one still holds the messages.
+    homes = [{ botId: OTHER_BOT, instanceId: MADE, machineKey: "key-new" }];
+    harness.insert("cloud_jobs", { job_id: LAUNCH, user_id: OWNER, kind: "move", state: "finishing", step: "scouts_handoff", source_instance_id: INSTANCE, target_instance_id: MADE, params_json: JSON.stringify({ to: "full" }), facts_json: "{}", next_at: NOW, created_at: NOW, updated_at: NOW, expires_at: NOW + DAY });
+    expect(await ask("held", OTHER_BOT)).toEqual([503, "unavailable"]);
+    harness.exec("delete from cloud_jobs");
+    homes = read;
+    expect(await ask("sent", OTHER_BOT)).toEqual([201, null]);
+    expect(harness.rows("select message_id, instance_id from cloud_chat_messages")).toEqual([{ message_id: "sent", instance_id: INSTANCE }]);
+  });
+
+  it("supports Pricing v3 adProof, active discovery, cancel copy, and resting wake for bot launches", async () => {
     const turnOn = () => harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
     const launch = (launchId = LAUNCH, botId = BOT) => harness.send(OWNER, "POST", "/cloud/launches", { launchId, kind: "bot", bot: { botId, name: "Ops" } });
     turnOn();
@@ -142,11 +233,6 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     const withBot = await (await harness.send(OWNER, "GET", `/cloud/launches?active=1&botId=${BOT}`)).json() as { launches: Array<{ launchId: string; bot?: { botId: string } }> };
     expect(withoutBot.launches).toEqual([]);
     expect(withBot.launches).toEqual([expect.objectContaining({ launchId: LAUNCH, bot: { botId: BOT, projectOrigin: null } })]);
-
-    // Standard <-> Full move on a scout computer is refused before creating any job.
-    const moved = await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/move`, { moveId: "11111111-2222-4333-8444-555555555555", to: "full" });
-    expect([moved.status, ((await moved.json()) as { error?: { code?: string } }).error?.code]).toEqual([409, "bot_move_unsupported"]);
-    expect(harness.rows("select job_id from cloud_jobs")).toEqual([]);
 
     // Cancelling an already-started bot launch uses scout copy, not lane copy.
     expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, { state: "done" })).status).toBe(200);

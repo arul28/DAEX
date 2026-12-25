@@ -17,6 +17,10 @@
  * A marker file keeps a restart from moving the home back after the person
  * moved the scout elsewhere; if the scout later returns to pending DAEX Cloud,
  * this computer re-claims and re-adopts it.
+ *
+ * A computer DAEX Cloud moved the scout to (`cloudScoutHandoff.ts`) was not
+ * launched with its id: its marker, written by the handoff, names the scout
+ * from then on (`ownCloudScoutId`).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -43,19 +47,51 @@ export function cloudBotHomeId(env: NodeJS.ProcessEnv = process.env): BotId | nu
   return isBotId(value) ? value : null;
 }
 
-function hasValidClaimMarker(markerPath: string, expectedBotId: BotId, logger: Logger): boolean {
+/**
+ * The scout this computer is for: the one it was launched with, else the one a
+ * move brought (its marker here names this computer). Null for none.
+ */
+export function ownCloudScoutId(args: { stateDir: string; cloudInstanceId: string; logger: Logger; env?: NodeJS.ProcessEnv }): BotId | null {
+  const launched = cloudBotHomeId(args.env);
+  if (launched) return launched;
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(args.stateDir);
+  } catch {
+    // No scout was ever here.
+  }
+  for (const name of names) {
+    const botId = /^cloud-home-(.+)\.json$/.exec(name)?.[1] ?? "";
+    if (isBotId(botId) && claimedInstanceId(claimMarkerPath(args.stateDir, botId), botId, args.logger) === args.cloudInstanceId) return botId;
+  }
+  return null;
+}
+
+/** Writes that this computer took its scout in (`cloudBotHomeClaimed`). */
+export function writeCloudBotHomeMarker(args: { stateDir: string; botId: BotId; cloudInstanceId: string; skipped?: "moved_away" }): void {
+  fs.mkdirSync(args.stateDir, { recursive: true, mode: 0o700 });
+  writeFileAtomic(
+    claimMarkerPath(args.stateDir, args.botId),
+    JSON.stringify({ botId: args.botId, instanceId: args.cloudInstanceId, ...(args.skipped ? { skipped: args.skipped } : {}), at: new Date().toISOString() }),
+    { mode: 0o600 },
+  );
+}
+
+const hasValidClaimMarker = (markerPath: string, expectedBotId: BotId, logger: Logger): boolean =>
+  claimedInstanceId(markerPath, expectedBotId, logger) !== null;
+
+/** The computer a claim marker names, or null with no readable marker of this scout. */
+function claimedInstanceId(markerPath: string, expectedBotId: BotId, logger: Logger): string | null {
   try {
     const raw = JSON.parse(fs.readFileSync(markerPath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const record = raw as { botId?: unknown; instanceId?: unknown };
-    return record.botId === expectedBotId
-      && typeof record.instanceId === "string"
-      && record.instanceId.trim().length > 0;
+    return record.botId === expectedBotId && typeof record.instanceId === "string" ? record.instanceId.trim() || null : null;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
       logger.warn("bots.cloud_home_marker_read_failed", { botId: expectedBotId, error: errorText(error) });
     }
-    return false;
+    return null;
   }
 }
 
@@ -180,12 +216,7 @@ export function startCloudBotHome(deps: {
 
   const writeMovedMarkerIfFirst = (homeKind: string | null): void => {
     if (claimedBefore) return;
-    fs.mkdirSync(deps.stateDir, { recursive: true, mode: 0o700 });
-    writeFileAtomic(
-      marker,
-      JSON.stringify({ botId, instanceId: deps.cloudInstanceId, skipped: "moved_away", at: new Date().toISOString() }),
-      { mode: 0o600 },
-    );
+    writeCloudBotHomeMarker({ stateDir: deps.stateDir, botId, cloudInstanceId: deps.cloudInstanceId, skipped: "moved_away" });
     claimedBefore = true;
     stopRetry();
     logger.info("bots.cloud_home_skipped_moved", { botId, currentHomeKind: homeKind });
@@ -310,12 +341,7 @@ export function startCloudBotHome(deps: {
         return null;
       });
       if (!adoptFailed) {
-        fs.mkdirSync(deps.stateDir, { recursive: true, mode: 0o700 });
-        writeFileAtomic(
-          marker,
-          JSON.stringify({ botId, instanceId: deps.cloudInstanceId, at: new Date().toISOString() }),
-          { mode: 0o600 },
-        );
+        writeCloudBotHomeMarker({ stateDir: deps.stateDir, botId, cloudInstanceId: deps.cloudInstanceId });
         claimedBefore = true;
         stopRetry();
       } else {

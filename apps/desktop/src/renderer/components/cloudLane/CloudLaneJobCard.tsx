@@ -298,7 +298,7 @@ export const CloudLaneJobCard = React.memo(function CloudLaneJobCard({
                 <span>{toLabel}</span>
               </Chip>
             )}
-            {job.kind === "move" ? <Chip title="A new computer gets the lane's files, then the old one goes">New computer</Chip> : null}
+            {job.kind === "move" ? <Chip title="A new computer gets the old one's files, then the old one goes">New computer</Chip> : null}
             {job.diskGb ? <Chip title="The disk grows in the same restart">Disk to {job.diskGb} GB</Chip> : null}
           </>
         ) : null}

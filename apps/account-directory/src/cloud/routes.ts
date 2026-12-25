@@ -1,3 +1,4 @@
+import { BRAND } from "../../../desktop/src/shared/brand";
 import { tightUnverifiedCreates, unverifiedLimit } from "./unverifiedBackstop";
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
@@ -86,6 +87,7 @@ import {
   type CloudLaneFacts,
 } from "./lanesWithoutComputer";
 import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, recordDiskUsage, withUseFacts } from "./diskUsage";
+import { scoutsHomedOn } from "./scoutFacts";
 import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
@@ -1654,8 +1656,13 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     } else if (!await env.DB.prepare(`select 1 as free from cloud_computers c where c.instance_id = ? and ${notMovingSql("c")}`).bind(source.instance_id).first()) {
       return refused(fail("computer_busy", COMPUTER_IN_MOVE_MESSAGE, 409));
     }
-    // As the server's own move says: a scout's chat and memory don't come along to the other kind.
-    if (source.bot_id && source.type !== size.type) return refused(botMoveRefusal());
+    // An app's own copy to the other kind leaves a scout's chat and memory behind: the computer's own scout, or one the
+    // person moved onto it, which only the account knows. The server's move takes them along.
+    if (extras.clientRequest && source.type !== size.type) {
+      const scouts = source.bot_id ? [source.bot_id] : await scoutsHomedOn(env, userId, { instanceId: source.instance_id, machineKey: source.machine_key }).catch(() => "unread" as const);
+      if (scouts === "unread") return refused(fail("unavailable", `${BRAND.NAME} couldn't check which ${BRAND.BOTS_NOUN} live on this computer, so it can't move just now. Try again soon.`, 503));
+      if (scouts?.length) return refused(botMoveRefusal());
+    }
     // A computer the person picked to free for a cheaper plan goes; moving it would race the delete.
     if (readPlanCleanupChoiceIds(account).includes(source.instance_id)) {
       return refused(fail("computer_busy", "DAEX is freeing this computer for your plan, so it can't move now.", 409));
@@ -1668,7 +1675,11 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     moveFromInstanceId = source.instance_id;
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
-    if (source.bot_id) bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+    if (source.bot_id) {
+      bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+      // A launched one's own name goes on the new computer too. A CTO's from before Scouts carries its older mark (`make` in moves.ts).
+      if (bot.launched) Object.assign(metadata, botMetadataOf({ botId: source.bot_id, projectOrigin: bot.projectOrigin }));
+    }
     if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
     const tooBig = holdRefusal(source, size, diskGb);
     if (tooBig) return refused(refuse(tooBig));

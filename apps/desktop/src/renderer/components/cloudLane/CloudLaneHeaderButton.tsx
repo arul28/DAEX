@@ -354,7 +354,7 @@ function CloudComputerHeaderPill({
           onGrowDisk={() => setSizing("disk")}
         />
       ) : null}
-      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={isRunner ? targetPhrase : cardHeading} initialMode={sizing} sameKindOnly={scout != null} onClose={() => setSizing(null)} /> : null}
+      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={isRunner ? targetPhrase : cardHeading} initialMode={sizing} onClose={() => setSizing(null)} /> : null}
       {settling ? <CloudLaneSettleWatch /> : null}
       <CloudLaneAwakeWatch awake={power === "awake"} online={online} />
     </>

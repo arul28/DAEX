@@ -133,6 +133,7 @@ import type { ServerGitCheck } from "./accountVault";
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
+import { notInMoveSql } from "./jobs";
 import { chatHasOwnCloudComputer, isBorrowedBy, liveRunnerComputerForChat, runnerSizeName } from "./runnerComputers";
 import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
@@ -1877,6 +1878,9 @@ const botLaunchUnavailable = () =>
 /** A launch that may still make or hand over a bot's computer: not ended, not expired. */
 const LIVE_BOT_LAUNCH_SQL = `state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running', 'retrying') and expires_at > ?`;
 
+/** SQL: a live launch of a bot of the account, for a write or a check that must not race one. Binds: user id, bot id, now. */
+export const liveBotLaunchSql = `exists (select 1 from cloud_launches where user_id = ? and bot_id = ? and kind = 'bot' and ${LIVE_BOT_LAUNCH_SQL})`;
+
 /** A `bot` launch's facts, kept in its `request_json`. */
 function botLaunchFactsOf(row: LaunchRow): CloudBotLaunchFacts | null {
   const raw = parseJsonColumn<Record<string, unknown> | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
@@ -1908,6 +1912,10 @@ async function liveBotLaunchAnswer(
 ): Promise<Response | null> {
   const computer = await liveBotComputer(env, userId, botId);
   if (computer) {
+    // Its move to the other kind has two computers of the scout for a while: neither is handed over or woken, and no third is made.
+    if (await env.DB.prepare(`select 1 as moving from cloud_computers c where c.instance_id = ? and not (${notInMoveSql("c")})`).bind(computer.instance_id).first()) {
+      return fail("computer_busy", BOT_COMPUTER_MOVING_MESSAGE, 409);
+    }
     // A resting scout computer (e.g. moved off cloud and back before release) must wake so its brain can re-claim home.
     if (isRestingStatus(computer.status)) {
       if (!deps.provider || !deps.wakeComputer) {
@@ -1994,7 +2002,7 @@ async function handleBotStart(request: Request, env: CloudEnv, userId: string, b
     const claimed = await env.DB.prepare(`
       insert into cloud_launches (launch_id, user_id, state, kind, size_id, request_json, join_salt, join_hash, bot_id, created_at, updated_at, expires_at)
       select ?, ?, 'making', 'bot', ?, ?, ?, ?, ?, ?, ?, ?
-      where not exists (select 1 from cloud_launches where user_id = ? and bot_id = ? and kind = 'bot' and ${LIVE_BOT_LAUNCH_SQL})
+      where not ${liveBotLaunchSql}
       on conflict (launch_id) do nothing
     `).bind(
       launchId, userId, sizeKeyOf(size), JSON.stringify(facts), salt, firstHash, botId, now, now, now + CLOUD_LAUNCH_RECORD_TTL_MS,
@@ -2086,8 +2094,10 @@ async function handleBotStart(request: Request, env: CloudEnv, userId: string, b
   return json(recordOf(after, now), outcome.kind === "made" ? 201 : 200);
 }
 
+/** The bot's computer is on either end of a move to the other kind. */
+const BOT_COMPUTER_MOVING_MESSAGE = `This ${BRAND.BOT_NOUN}'s computer is moving to a new one. Try again when the move is done.`;
 /** A bot's computer is still being made by a start whose launch record isn't readable yet. */
-const BOT_COMPUTER_BUSY_MESSAGE = `This ${BRAND.BOT_NOUN}'s computer is being made. Try again in a minute.`;
+export const BOT_COMPUTER_BUSY_MESSAGE = `This ${BRAND.BOT_NOUN}'s computer is being made. Try again in a minute.`;
 
 /* ---- A borrowed DAEX Cloud runner for a local chat (`kind: "runner"`) ---- */
 

@@ -45,6 +45,7 @@ import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
 import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
+import { scoutsHomedOn } from "./scoutFacts";
 import { sessionDeleted } from "./sessionEditRows";
 import { MOVE_HOLDS_MESSAGES_SQL, MOVE_JOB_KIND, moveMessageRouteOf } from "./moves";
 import { MAC_TEMPLATE_VERSION, channelTemplate, readUpdateTargets } from "./updates";
@@ -616,6 +617,24 @@ const botComputerGone = (isBotAsk: boolean): Response => fail(
   409,
 );
 
+/**
+ * Whether the asked scout lives on this computer: as the scout it was made
+ * for, or as another whose home names it (one a person made on that computer
+ * or moved onto it). `unknown` when the account's scouts can't be read, or a
+ * move holds the computer and may have written the home for the new one
+ * already. The asker reads "gone" as a reason to clear the scout's home and
+ * start another computer, so that is only said when it is known.
+ */
+async function scoutLivesOn(env: CloudEnv, userId: string, computer: ComputerRow, botId: string, held: boolean): Promise<boolean | "unknown"> {
+  if (computer.bot_id === botId) return true;
+  try {
+    const homed = await scoutsHomedOn(env, userId, { instanceId: computer.instance_id, machineKey: computer.machine_key });
+    return homed?.includes(botId) || (held ? "unknown" : false);
+  } catch {
+    return "unknown";
+  }
+}
+
 /** A move from a computer a move made, and so on: the queue follows at most this many. */
 const MOVE_HOPS = 4;
 
@@ -1016,9 +1035,9 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // with `kind: "bot"`, then asks again). Nothing is stored on a refusal.
     const target = botTarget = await queueComputerOf(env, userId, chat);
     await withBotLink(env, target.computer);
-    if (!target.computer || target.computer.bot_id !== botAsk.botId) {
-      return fail(CLOUD_BOT_COMPUTER_GONE_CODE, `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`, 409);
-    }
+    const lives = target.computer ? await scoutLivesOn(env, userId, target.computer, botAsk.botId, target.held) : false;
+    if (lives === "unknown") return fail("unavailable", `DAEX couldn't check where this ${BRAND.BOT_NOUN} lives right now. Ask again in a minute.`, 503);
+    if (!target.computer || !lives) return botComputerGone(true);
     // A person's message waits for "Sign in again", which they see on the chat. An agent sees nothing there, so it is told now.
     if (target.computer.signed_out_at != null) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
   }

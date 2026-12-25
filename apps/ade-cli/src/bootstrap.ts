@@ -138,6 +138,7 @@ import { createOAuthRedirectService } from "../../desktop/src/main/services/lane
 import { createRuntimeDiagnosticsService } from "../../desktop/src/main/services/lanes/runtimeDiagnosticsService";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudLaneOfMainCheckout, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudMovingOut } from "./services/power/cloudMoveMark";
 import { DAEX_CLOUD_WHERE_KEY } from "../../desktop/src/shared/whereScope";
 import { fallbackCommitIdentity } from "./services/github/cloudGitIdentity";
 import {
@@ -4679,6 +4680,7 @@ export async function createAdeRuntime(args: {
             }
           },
           cloudInstanceId: () => (isAdeCloudComputer() ? process.env.ADE_CLOUD_INSTANCE_ID?.trim() ?? null : null),
+          movingOut: () => isAdeCloudComputer() && cloudMovingOut(resolveMachineAdeDir()),
           ctoState: ctoStateService,
           ctoMemory: ctoMemoryService,
           // The project's CTO by its scout id (the same chat as no id).
