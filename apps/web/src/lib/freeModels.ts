@@ -19,7 +19,8 @@ const MAKER_LOGO: Record<AdeFreeModelMaker, string> = {
 /**
  * In the apps' catalog, but with no host yet, so the account server offers it
  * to nobody (`offeredFreeModels`). Take it out of here when it gets its row in
- * `FALLBACK_MODELS` (`freeModelsFallback.ts`).
+ * `FALLBACK_MODELS` (`freeModelsFallback.ts`), and add it to the lines that
+ * name the models by hand ("DeepSeek and GLM", and `FreeForever.tsx`).
  */
 const NOT_OFFERED_YET: ReadonlySet<string> = new Set(["muse-ember-1.1"]);
 

@@ -44,9 +44,9 @@ export { CLOUD_SMALL_FAIR_USE_SENTENCE };
 /** Pricing v3's scale, rates and ad rounding, from the server's `plans.ts` (`pricingView.ts` builds the page's numbers from them). */
 export { CREDIT_SCALE, MAC_MILLI_PER_MINUTE, PHONE_MILLI_PER_MINUTE_V3, SHOWN_CREDIT_MILLI, adRateMilli, v3FullRateMilli };
 
-/** The Free plan's ad line, on the pricing page and the home page. */
+/** Which chats show ads, on the pricing page. The Terms and Privacy pages have the full rule. */
 export const ADS_FREE_PLAN_SENTENCE =
-  `With ads enabled, a ${BRAND.CLOUD_NAME} chat may show a sponsored card under a finished reply. Chats on your own computer never show ads.`;
+  `With ads on, a chat that uses ${BRAND.CLOUD_NAME} may show a sponsored card under a finished reply. Chats with Free Models show them too, on any computer. Other chats never show ads.`;
 
 /**
  * Credits an ADE Cloud iPhone minute uses: one, as `CLOUD_CREDIT_UNIT_SENTENCE`
