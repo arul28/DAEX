@@ -147,7 +147,7 @@ extension DriverRuntime {
             do {
                 try accessibility.click(
                     element, record: record,
-                    makeKeyWindow: isUserWorking(in: record.pid, laneId: laneId) ? nil : { [self] in makeKeyWindow(of: record, laneId: laneId) },
+                    makeKeyWindow: canMoveKeyboard(of: record.pid, laneId: laneId) ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
                     pointerWindow: { [self] in pointerWindow(laneId: laneId, at: $0) }
                 )
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
@@ -856,8 +856,8 @@ extension DriverRuntime {
 
     /// The window a background command acts on.
     ///
-    /// Refused when its app is the one the user is working in (see
-    /// `isUserWorking`). The focus records make the clicked
+    /// Refused when its app is the one the user is working in — frontmost,
+    /// with a window on their own screen. The focus records make the clicked
     /// window key inside its app, so the user's next keystrokes would go to
     /// the lane's window. A real click does the same, which is why that case
     /// stays behind the lease.
@@ -873,7 +873,11 @@ extension DriverRuntime {
                 message: "No window of this lane is under (\(Int(point.x)), \(Int(point.y))). Observe first and aim inside a window."
             )
         }
-        if isUserWorking(in: hit.pid, laneId: laneId, rows: rows) {
+        if backgroundInput.frontmostPid() == hit.pid,
+           WindowHitTest.hasWindowOnUserScreen(
+               rows, pid: hit.pid, keyWindow: accessibility.keyWindowId(pid: hit.pid),
+               laneDisplays: Self.adeDisplayFrames(including: placement.frame)
+           ) {
             let appName = NSRunningApplication(processIdentifier: hit.pid)?.localizedName ?? "That app"
             throw DriverError(
                 code: DriverErrorCode.inputLeaseRequired,

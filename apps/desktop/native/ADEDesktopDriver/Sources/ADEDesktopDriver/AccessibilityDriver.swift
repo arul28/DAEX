@@ -857,16 +857,17 @@ final class AccessibilityDriver {
     /// Trying the element's own action list beats guessing when no preferred
     /// action answers.
     /// `makeKeyWindow` is nil while the user works in that app: their window
-    /// keeps the keyboard, so there is nothing to wait for. `pointerWindow`
-    /// answers which window the caller's pointer click at a point goes to.
+    /// keeps the keyboard, so there is nothing to wait for. Only a click on a
+    /// text field reads it. `pointerWindow` answers which window the caller's
+    /// pointer click at a point goes to.
     func click(
         _ element: AXUIElement,
         record: ObservedElement,
-        makeKeyWindow: (() -> Void)? = nil,
+        makeKeyWindow: @autoclosure () -> (() -> Void)? = nil,
         pointerWindow: (CGPoint) -> CGWindowID?
     ) throws {
         if ObservedElement.typedRoles.contains(record.role) {
-            return try clickTextField(element, record: record, makeKeyWindow: makeKeyWindow, pointerWindow: pointerWindow)
+            return try clickTextField(element, record: record, makeKeyWindow: makeKeyWindow(), pointerWindow: pointerWindow)
         }
         // `NSOpenPanel` / `NSSavePanel` sidebar items and file-list rows
         // (`AXRow`, `AXOutlineRow`, `AXCell`) select via `AXSelected = true`

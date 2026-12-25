@@ -24,27 +24,24 @@ extension DriverRuntime {
         } ?? laneWindows.first
     }
 
-    /// The element's window becomes its app's key window, unless the user is
-    /// working in that app: their own window keeps the keyboard.
+    /// The element's window becomes its app's key window, unless another window
+    /// must keep the keyboard.
     func makeKeyWindow(of record: ObservedElement, laneId: String) {
-        guard let windowId = record.windowId, !isUserWorking(in: record.pid, laneId: laneId) else { return }
+        guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, laneId: laneId) else { return }
         backgroundInput.makeKeyWindow(
             BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame),
             replacing: accessibility.keyWindowId(pid: record.pid)
         )
     }
 
-    /// Whether the user is working in an app: it is in front, with a window on
-    /// their own screen. An app of the lane can be in front with no such window,
-    /// as on a DAEX Cloud Mac, and its windows are all the lane's to use.
-    func isUserWorking(
-        in pid: pid_t, laneId: String, rows: @autoclosure () -> [WindowHitTest.WindowServerRow] = onScreenRows()
-    ) -> Bool {
-        guard isAppActive(pid) else { return false }
-        guard let lane = windows.placement(forLane: laneId)?.frame else { return true }
-        return WindowHitTest.hasWindowOnUserScreen(
-            rows(), pid: pid, keyWindow: accessibility.keyWindowId(pid: pid), laneDisplays: Self.adeDisplayFrames(including: lane)
-        )
+    /// Whether a lane can give the keyboard of an app to another window. In an
+    /// app that is in front, a person can be typing: in a window of their own, in
+    /// a menu bar panel, on the desktop, or in the window of another lane. Nobody
+    /// loses the keyboard when a window of this lane has it already.
+    func canMoveKeyboard(of pid: pid_t, laneId: String) -> Bool {
+        guard isAppActive(pid) else { return true }
+        guard let key = accessibility.keyWindowId(pid: pid) else { return false }
+        return windows.listWindows(laneId: laneId).contains { $0.id == key }
     }
 
     func isAppActive(_ pid: pid_t) -> Bool {
