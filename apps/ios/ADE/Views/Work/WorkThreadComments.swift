@@ -149,11 +149,11 @@ func workFormatThreadReviewBlock(_ comments: [ChatThreadComment]) -> String? {
     workThreadReviewOpenTag,
     "The user left \(count) comment\(count == 1 ? "" : "s") on your earlier output. Each comment quotes the part it refers to. Answer each comment.",
   ]
-  if usable.contains(where: { $0.author?.kind == "guest" }) {
+  if usable.contains(where: { $0.isFromGuest }) {
     lines.append("Some comments were written by another person. Each of them says so.")
   }
   for (index, comment) in usable.enumerated() {
-    let isGuest = comment.author?.kind == "guest"
+    let isGuest = comment.isFromGuest
     let guestText: (String) -> String = isGuest ? workNeutralizeMentionChips : { $0 }
     let guestLead: String = {
       guard isGuest else { return "" }

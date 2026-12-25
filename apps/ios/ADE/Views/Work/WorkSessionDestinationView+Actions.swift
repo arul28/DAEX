@@ -244,11 +244,12 @@ extension WorkSessionDestinationContent {
 
     // The comments this send carries must be on the host first, as shown here.
     // A send without comments carries none, so nothing pending holds it back.
-    if includeThreadComments {
+    if let sendingCommentsToken {
       do {
-        try await syncService.flushThreadCommentsForSend(
-          sessionId: sessionId,
-          intended: sendingThreadComments
+        try await syncService.flushThreadCommentsForSend(sendingCommentsToken)
+        try syncService.confirmThreadCommentsForSend(
+          sendingCommentsToken,
+          hasOtherContent: !text.isEmpty || !inputAttachments.isEmpty
         )
       } catch {
         sending = false
@@ -270,7 +271,7 @@ extension WorkSessionDestinationContent {
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
             dispatchMode: atomicDispatchMode,
-            includeThreadComments: includeThreadComments
+            sendingThreadComments: sendingCommentsToken
           )
         } catch where workChatErrorIndicatesUnsupportedDispatchMode(error) {
           // An older host rejects a mode this client offers. On a normal chat,
@@ -285,7 +286,7 @@ extension WorkSessionDestinationContent {
               text: text,
               attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
               dispatchMode: nil,
-              includeThreadComments: includeThreadComments
+              sendingThreadComments: sendingCommentsToken
             )
           } else {
             ADEHaptics.error()
@@ -302,7 +303,7 @@ extension WorkSessionDestinationContent {
             sessionId: sessionId,
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
-            includeThreadComments: includeThreadComments,
+            sendingThreadComments: sendingCommentsToken,
             compactFirst: compactFirst,
             cloudFiles: cloudFiles,
             cloudPicks: carriedPick.map { cloudPicksForSend($0) },
@@ -320,12 +321,16 @@ extension WorkSessionDestinationContent {
             chatSessionId: sessionId
           )
           updateLocalEchoAttachments(echoId: echoId, attachments: liveRefs.isEmpty ? nil : liveRefs)
+          // The woken computer may have sent a newer list meanwhile.
+          if let sendingCommentsToken {
+            try syncService.confirmThreadCommentsForSend(sendingCommentsToken, hasOtherContent: true)
+          }
           do {
             delivery = try await syncService.sendChatMessage(
               sessionId: sessionId,
               text: text,
               attachments: liveRefs.isEmpty ? nil : liveRefs,
-              includeThreadComments: includeThreadComments,
+              sendingThreadComments: sendingCommentsToken,
               compactFirst: compactFirst,
               clientSendId: echoId
             )
@@ -339,7 +344,7 @@ extension WorkSessionDestinationContent {
               text: text,
               attachments: liveRefs.isEmpty ? nil : liveRefs,
               dispatchMode: atomicDispatchMode,
-              includeThreadComments: includeThreadComments
+              sendingThreadComments: sendingCommentsToken
             )
           }
         } catch where workChatErrorIndicatesActiveTurn(error) {
@@ -361,7 +366,7 @@ extension WorkSessionDestinationContent {
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
             dispatchMode: atomicDispatchMode,
-            includeThreadComments: includeThreadComments
+            sendingThreadComments: sendingCommentsToken
           )
         }
       }
