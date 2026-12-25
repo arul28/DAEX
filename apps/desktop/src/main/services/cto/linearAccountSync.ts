@@ -73,6 +73,8 @@ export type LinearAccountSyncArgs = {
   readLocal: () => LinearAccountCredential | null;
   /** The account whose vault the stored connection was copied from, or null for this machine's own. */
   localAccountUserId: () => string | null;
+  /** True when a part of the stored connection came from the account: its access token or its refresh token. */
+  holdsAccountCredential: () => boolean;
   /** The account that got the connection made on this machine. Its refresh token is then shared, also while nobody can read that account. */
   sharedWith: () => string | null;
   setSharedWith: (accountUserId: string | null) => void;
@@ -201,10 +203,18 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
 
   /** Counts the sign-ins and sign-outs that ended or replaced the connection on this machine. */
   let connectionTurn = 0;
-  /** A check that stays true until the connection is replaced. Take it before an `await`. */
+  /** Counts the times that this computer left the account. */
+  let accountTurn = 0;
+  /**
+   * A check that stays true until the connection is replaced. Take it before an
+   * `await`. What came from the account ends when this computer leaves it, also
+   * while the store can't be read and still holds it. A connection made here
+   * stays: Linear has spent its old refresh token, so its renewal must be saved.
+   */
   const watchConnection = (): (() => boolean) => {
     const turn = connectionTurn;
-    return () => turn === connectionTurn;
+    const accountTurnAtStart = args.holdsAccountCredential() ? accountTurn : null;
+    return () => turn === connectionTurn && (accountTurnAtStart === null || accountTurnAtStart === accountTurn);
   };
   /** What the vault answered is adopted only when no sign-in or sign-out, of Linear or of the account, came during the read. */
   const watchAdoption = (): (() => boolean) => {
@@ -739,9 +749,10 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     connectionReplaced(): void {
       connectionTurn += 1;
     },
-    /** This computer signed out of the account. A later disconnect is not for that account. */
+    /** This computer signed out of the account. A later disconnect is not for that account, and what came from it is no longer in use. */
     accountLeft(): void {
       lastUserId = null;
+      accountTurn += 1;
     },
   };
 }

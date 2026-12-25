@@ -731,6 +731,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       return toAccountCredential(readLocalStoredToken());
     },
     localAccountUserId: () => getCredentialProvenance(MACHINE_TOKEN_KEY).accountUserId,
+    holdsAccountCredential: () => [MACHINE_TOKEN_KEY, MACHINE_REFRESH_TOKEN_KEY].some((key) => getCredentialProvenance(key).source === "account"),
     sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
     setSharedWith: (accountUserId) => accountUserId
       ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))

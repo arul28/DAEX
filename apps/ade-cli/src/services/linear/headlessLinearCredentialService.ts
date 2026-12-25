@@ -195,6 +195,7 @@ export function createHeadlessLinearCredentialService(args: {
       return readStoredCredential();
     },
     localAccountUserId: () => getCredentialProvenance(tokenKey).accountUserId,
+    holdsAccountCredential: () => [tokenKey, refreshTokenKey].some((key) => getCredentialProvenance(key).source === "account"),
     sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
     setSharedWith: (accountUserId) => accountUserId
       ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))

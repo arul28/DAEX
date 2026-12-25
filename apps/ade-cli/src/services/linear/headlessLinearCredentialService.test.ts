@@ -327,6 +327,47 @@ describe("headless Linear credential service", () => {
       }
     });
 
+    it.each([
+      { from: "the account", token: null, refreshToken: null },
+      { from: "this computer, with a refresh token of the account", token: "access-1", refreshToken: null },
+      { from: "this computer", token: "access-2", refreshToken: "refresh-2" },
+    ])("a DAEX sign-out during the exchange, with the drive away, ends only what came from the account: $from", async ({ from, token, refreshToken }) => {
+      const { root, vault, linear, start, cleanUp } = setUp();
+      try {
+        const service = start();
+        if (from === "this computer") service.setOAuthToken({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) });
+        else {
+          await vault.set("", "", "", JSON.stringify({ v: 1, authMode: "oauth", token: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) }), { refreshOwner: "this-device" });
+          await service.hydrateFromVault();
+        }
+        if (from.includes("with a refresh token")) {
+          new EncryptedFileCredentialStore({ secretsDir: path.join(root, ".ade", "secrets"), projectRoot: root })
+            .setSync("linear.credentialProvenance.v1", JSON.stringify({ "linear.refreshToken.v1": { source: "account", accountUserId: "user_ada" } }));
+        }
+        vault.set.mockClear();
+        linear.mockImplementation(async () => {
+          fs.renameSync(root, `${root}-away`);
+          service.purgeAccountCredentials();
+          return new Response(JSON.stringify({ access_token: "access-2", refresh_token: "refresh-2", expires_in: 86_399 }));
+        });
+        const renewal = service.ensureFreshToken();
+        // Only a renewal that must be kept reports that the store did not take it.
+        if (from === "this computer") await expect(renewal).rejects.toThrow("isn't there");
+        else {
+          await renewal;
+          expect(vault.set).not.toHaveBeenCalled();
+        }
+        fs.renameSync(`${root}-away`, root);
+        // The next request finishes the purge, or saves the renewal.
+        await service.ensureFreshToken();
+        expect(linear).toHaveBeenCalledTimes(1);
+        expect([service.getToken(), service.getRefreshToken()]).toEqual([token, refreshToken]);
+        expect([start().getToken(), start().getRefreshToken()]).toEqual([token, refreshToken]);
+      } finally {
+        cleanUp();
+      }
+    });
+
     it("does not put a refused sign-in over a newer one of the account", async () => {
       const { vault, start, cleanUp } = setUp();
       try {

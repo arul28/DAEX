@@ -132,6 +132,11 @@ that it spent (`writeRenewed`), so a sign-in or a disconnect that came during th
 exchange stays. While the account can't be read, the removal waits for that same
 account; after a DAEX sign-out, a disconnect stays on this computer.
 
+A DAEX sign-out ends a renewal that is still running when the connection, or its
+refresh token, came from the account, also while the project's drive is away. The
+renewal of a connection made here goes on, because Linear has already spent its
+old refresh token.
+
 ### Connecting and managing from mobile
 
 The phone works through its paired computer with the optional
