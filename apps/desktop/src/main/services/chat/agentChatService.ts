@@ -2707,6 +2707,22 @@ const _claudeSettingSourceMapIsAssignable: Record<
 > = CLAUDE_SETTING_SOURCE_MAP;
 void _claudeSettingSourceMapIsAssignable;
 
+/** The config layers a chat's Claude loads. Its query options and DAEX's own reads of those files must agree. */
+function claudeSettingSourcesFor(session: AgentChatSession): NonNullable<ClaudeSDKOptions["settingSources"]> {
+  // Set for all four values, including "none" → []. An omitted
+  // `settingSources` and an empty array are not documented to be the same
+  // thing in the Agent SDK, and which on-disk config an embedder's chat
+  // loads must be a property of ADE rather than of a dependency default.
+  if (isEmbeddedPersonalSession(session)) return [..._claudeSettingSourceMapIsAssignable[session.settingSources ?? "none"]];
+  // An assistant chat loads the user's own layer (their CLAUDE.md, MCP
+  // servers and skills) and, when it runs in a folder the user named, that
+  // folder's project layer too. Its scratch folder has no project layer.
+  if (isAssistantPersonalSession(session)) {
+    return [..._claudeSettingSourceMapIsAssignable[session.settingSources ?? (resolvePersonalHostCwd(session) ? "all" : "user")]];
+  }
+  return ["user", "project", "local"];
+}
+
 /**
  * The surfaces host session configuration applies on.
  *
@@ -15681,6 +15697,7 @@ export function createAgentChatService(args: {
     cwd: managed.laneWorktreePath,
     env: buildAgentRuntimeEnv(managed),
     blocked: nativeMcpBlockFor(managed),
+    settingSources: claudeSettingSourcesFor(managed.session),
   });
   const resolveCodexComputerUseMcp = resolveCodexComputerUseMcpOverride
     ?? resolveCodexComputerUseMcpConfig;
@@ -26349,7 +26366,7 @@ export function createAgentChatService(args: {
     // Pi's tool allowlist and extension binding are fixed when the worker is
     // created, so a session switched from default to plan would keep its write
     // tools until something else restarted it. Restart on any policy change.
-    // A side chat gets Pi's read-only allowlist (`readOnly`), whatever its mode.
+    // A side chat gets plan mode's read-only worker (`readOnly`), whatever its mode.
     const piSideChat = Boolean(managed.session.sideChatParentSessionId);
     // `process.platform` is the chat's machine: this runs in the brain that
     // owns the chat. On Windows it adds `powershell`, gated like `bash`.
@@ -26508,7 +26525,9 @@ export function createAgentChatService(args: {
         // express. Personal chats get it too — it is how the model checks in.
         askUserTool: true,
         ...(piExtensionsEnabled ? { extensions: true } : {}),
-        ...(piSideChat ? { readOnly: true } : {}),
+        // Plan mode grants the shells, and only a read-only worker checks what they run.
+        ...(piToolPolicy.readOnly ? { readOnly: true } : {}),
+        ...(piSideChat ? { refuseOwnStatus: true } : {}),
         ...(piMcp ? { mcp: piMcp } : {}),
         ...(piProviderId && piModelId ? { modelRef: { provider: piProviderId, id: piModelId } } : {}),
         // Pi accepts only its own levels; an effort carried over from another
@@ -48598,6 +48617,12 @@ export function createAgentChatService(args: {
     const readOnlyPosture = runtime.permissionMode === "plan"
       || resolveAcpPermissionMode(managed.session) === "plan"
       || Boolean(managed.session.sideChatParentSessionId);
+    const shellCallOnlyReads = (): boolean => acpToolCallOnlyReads(
+      runtime.provider,
+      pending.toolCall,
+      runtime.sessionCwd,
+      Boolean(managed.session.sideChatParentSessionId),
+    );
     const refuse = (): void => {
       const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
       if (reject) pending.select(reject.id);
@@ -48658,7 +48683,7 @@ export function createAgentChatService(args: {
         });
       const verdict = policyVerdictInPosture(managed, hostPolicy, policyVerdict, {
         planMode: readOnlyPosture,
-        reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd),
+        reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || shellCallOnlyReads(),
       });
       if (answeredByPolicy(hostPolicy, verdict)) return;
       hostPolicyRequiresAsk = true;
@@ -48673,7 +48698,7 @@ export function createAgentChatService(args: {
       !hostPolicyRequiresAsk
       && readOnlyPosture
       && !permissionPolicyDeniesByFallback(managed.session)
-      && acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd)
+      && shellCallOnlyReads()
     ) {
       const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
       if (allowOnce) {
@@ -52719,7 +52744,10 @@ export function createAgentChatService(args: {
       return input && typeof workdir === "string" ? { command: input.command, folder: folderOfCall(managed.laneWorktreePath, workdir) } : null;
     };
     const shellCall = planShellCall();
-    if (shellCall?.folder && shellCommandIsReadOnlyOnPlatform(shellCall.command, process.platform, shellCall.folder)) {
+    if (shellCall?.folder && shellCommandIsReadOnlyOnPlatform(shellCall.command, process.platform, {
+      ...shellCall.folder,
+      refuseOwnStatus: Boolean(managed.session.sideChatParentSessionId),
+    })) {
       void replyToOpenCodePendingApproval(
         runtime.handle,
         { category, requestId: ask.id, sessionId: ask.sessionID, request },
@@ -54246,7 +54274,13 @@ export function createAgentChatService(args: {
           ? params.cwd
           : managed.laneWorktreePath;
         const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
-        const planMayRun = shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS, cwd: planReadCwd, root: managed.laneWorktreePath, joinedArguments: true })
+        const planMayRun = shellInvocationIsReadOnly(params.command, process.platform, {
+          programs: CODEX_PLAN_ESCALATION_PROGRAMS,
+          cwd: planReadCwd,
+          root: managed.laneWorktreePath,
+          joinedArguments: true,
+          refuseOwnStatus: Boolean(managed.session.sideChatParentSessionId),
+        })
           && !permissionPolicyDeniesByFallback(managed.session)
           && codexCommandApprovalStaysWithinRoot(
             codexContainmentRoot(managed),
@@ -62139,7 +62173,8 @@ export function createAgentChatService(args: {
             noteClaudeShellFolder(runtime, input);
             if (!fence.inPlanMode) return thenAsk ? thenAsk(input) : { continue: true };
             const seen = (runtime.planModeToolUses ??= new Set());
-            seen.add(input.tool_use_id);
+            // `canUseTool` reads a call with no id as "", so "" in here would put every such call in plan mode.
+            if (input.tool_use_id) seen.add(input.tool_use_id);
             if (seen.size > 64) seen.delete(seen.values().next().value!);
             return { continue: true };
           }] }],
@@ -63145,13 +63180,7 @@ export function createAgentChatService(args: {
     runtime.systemPromptDirectives = null;
     if (embeddedPersonal) {
       opts.systemPrompt = resolvePersonalSystemPrompt(managed.session);
-      // Set for all four values, including "none" → []. An omitted
-      // `settingSources` and an empty array are not documented to be the same
-      // thing in the Agent SDK, and which on-disk config an embedder's chat
-      // loads must be a property of ADE rather than of a dependency default.
-      opts.settingSources = [
-        ...CLAUDE_SETTING_SOURCE_MAP[managed.session.settingSources ?? "none"],
-      ] as ClaudeSDKOptions["settingSources"];
+      opts.settingSources = claudeSettingSourcesFor(managed.session);
       // The tool gate, and ONLY when the caller supplied a policy. A personal
       // chat without one keeps the behavior it has always had — no
       // `canUseTool`, no tool lists, no `approval_request` — because installing
@@ -63312,16 +63341,7 @@ export function createAgentChatService(args: {
           }) ?? "",
         ].join("\n"),
       };
-      // An assistant chat loads the user's own layer (their CLAUDE.md, MCP
-      // servers and skills) and, when it runs in a folder the user named, that
-      // folder's project layer too. Its scratch folder has no project layer.
-      opts.settingSources = assistantSession
-        ? [
-          ...CLAUDE_SETTING_SOURCE_MAP[
-            managed.session.settingSources ?? (resolvePersonalHostCwd(managed.session) ? "all" : "user")
-          ],
-        ] as ClaudeSDKOptions["settingSources"]
-        : ["user", "project", "local"];
+      opts.settingSources = claudeSettingSourcesFor(managed.session);
       opts.canUseTool = buildClaudeCanUseTool(runtime, managed) as any;
       if (claudePluginDelivery && !sessionTurnCollectors.get(managed.session.id)?.unattended) {
         opts.askWhenAutoModeCannotCheck = true;
@@ -85052,6 +85072,7 @@ export function createAgentChatService(args: {
           ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, {
               planMode: mode === "plan",
               chatFolder: target.laneWorktreePath,
+              refuseOwnStatus: Boolean(target.session.sideChatParentSessionId),
               resolvePath: (root, candidate) => {
                 // Relative targets run from Copilot's lane worktree cwd, never from
                 // an arbitrary subfolder sandboxRoot.
@@ -85112,7 +85133,7 @@ export function createAgentChatService(args: {
         if (
           !managedApprovalRequired
           && !policyRequiresAsk
-          && copilotShellRequestReadsOnly(request, mode === "plan", target.laneWorktreePath)
+          && copilotShellRequestReadsOnly(request, mode === "plan", target.laneWorktreePath, Boolean(target.session.sideChatParentSessionId))
         ) {
           return { kind: "approve-once", approvedInteractively: false };
         }

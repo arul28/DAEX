@@ -230,8 +230,9 @@ async function displayCopy(bytes: Buffer, isPng: boolean, maxEdgePx: number, qua
 /**
  * A PNG as a JPEG at exactly its own pixel size, for a reader that points at
  * places in the picture. Null when the PNG should go as it is: not a PNG, too
- * many pixels to decode, interlaced, damaged, or a copy that saves less than
- * a fifth of the bytes. Never throws, and never touches a file.
+ * many pixels to decode, interlaced, animated (a JPEG holds one frame),
+ * damaged, or a copy that saves less than a fifth of the bytes. Never throws,
+ * and never touches a file.
  */
 export async function jpegCopyOfPng(
   bytes: Buffer,
@@ -240,7 +241,7 @@ export async function jpegCopyOfPng(
   if (sniffImageMimeType(bytes) !== "image/png") return null;
   const dims = imageDimensions(bytes);
   if (!dims || dims.width * dims.height > MAX_DECODE_PIXELS || Math.max(dims.width, dims.height) > MAX_JPEG_EDGE_PX) return null;
-  if (bytes[28] === 1) return null;
+  if (bytes[28] === 1 || isAnimatedPng(bytes)) return null;
   try {
     const offThread = await encodeFullSizeJpegOffThread(bytes, quality);
     if (offThread && !offThread.ok) throw offThread.error;
@@ -251,6 +252,17 @@ export async function jpegCopyOfPng(
     captureError(error, { fingerprint: ["png-jpeg-copy", "encode"] });
     return null;
   }
+}
+
+/** An animated PNG states it in an `acTL` chunk, always ahead of the first `IDAT`. */
+function isAnimatedPng(bytes: Buffer): boolean {
+  // The signature, then chunks: length, type, data, checksum.
+  for (let at = 8; at + 8 <= bytes.length; at += 12 + bytes.readUInt32BE(at)) {
+    const type = bytes.toString("latin1", at + 4, at + 8);
+    if (type === "acTL") return true;
+    if (type === "IDAT") return false;
+  }
+  return false;
 }
 
 function yieldToEventLoop(): Promise<void> {

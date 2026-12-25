@@ -353,7 +353,7 @@ copied into DAEX's own private config (`userGrokMcpServersToml`,
 A registry server that is off for a project, computer or account can also sit in
 `~/.claude.json` or Codex's `config.toml`, and the CLI would start that copy. So
 Claude and Codex chats keep it out (`resolveNativeMcpBlock`,
-`mcpRegistryLaunch.ts`), matched by name or by the same URL or command:
+`mcpRegistryLaunch.ts`):
 
 - **Claude** gets its name in the query's `settings.deniedMcpServers`
   (`applyClaude`), and the process never starts. That list also covers servers
@@ -364,10 +364,26 @@ Claude and Codex chats keep it out (`resolveNativeMcpBlock`,
 - The machine login's copy is not handed to a DAEX account, nor to a tracked CLI.
   A terminal still reads its own config as the person left it.
 
+The same name is always the same server. A copy under another name counts only
+when it has the same URL or command, that config has no server of the switched-off
+one's own name, and the copy has no `env`, header or token setting of its own: with
+`github-work` off, a `github-personal` with its own token is another account and
+stays.
+
 Never kept out: a name or target that is also on here or that the caller passed
 (with `sentry-work` off and `sentry-personal` on at one URL, only a copy named
-`sentry-work` goes), a server that an approved project file redefines, and, when
-no project is known, a server that is off only because of its project scope.
+`sentry-work` goes), a server that an approved project file redefines (for
+Claude, only when the chat loads the `project` settings), and, when the project is
+not known, a server that is off only because of its project scope. A personal chat
+or a scout with no project is not unknown: a server whose scope leaves out
+personal chats is kept out there too.
+
+Only the person's own config is covered: `~/.claude.json` (user and local scope)
+and `~/.codex/config.toml`, or a DAEX account's own copies of them. A server that
+the repository itself sets up, in `.mcp.json` or `.codex/config.toml`, is left
+untouched by design: that file belongs to the project and its team, and the CLI
+asks before it trusts it. The scan for servers to import leaves those files out too.
+
 `McpLaunchRecord.blocked` keeps what a launch left out, so switching such a
 server on or off refreshes the chat on its next turn.
 

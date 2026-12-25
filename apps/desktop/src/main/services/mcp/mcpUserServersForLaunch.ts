@@ -120,11 +120,13 @@ export function codexNativeServers(args: CodexUserServersArgs): NativeMcpServer[
   const servers = [...own].map((name): NativeMcpServer => ({
     name,
     own: true,
-    blocked: args.blocked?.(name, parsed[name]) === true && !projectRedefines(name, parsed[name], project[name]),
+    blocked: args.blocked?.(name, parsed[name], own) === true && !projectRedefines(name, parsed[name], project[name]),
   }));
   if (pathsEqual(accountHome, baseHome)) return servers;
-  const inherited = Object.entries(codexServers(baseHome)).filter(([name]) => !own.has(name));
-  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry) === true }))];
+  const login = codexServers(baseHome);
+  const both = new Set([...own, ...Object.keys(login)]);
+  const inherited = Object.entries(login).filter(([name]) => !own.has(name));
+  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry, both) === true }))];
 }
 
 function codexPlan(args: CodexUserServersArgs): CodexPlan {
@@ -143,8 +145,10 @@ function codexPlan(args: CodexUserServersArgs): CodexPlan {
     if (stdio) plan.own.push({ name, stdio, env: stringRecord(entry.env) });
   }
   if (!pathsEqual(accountHome, codexHomeDir(args.baseEnv ?? process.env))) {
-    for (const [name, entry] of Object.entries(codexServers(codexHomeDir(args.baseEnv ?? process.env)))) {
-      if (skip.has(name) || name in own || entry.enabled === false || args.blocked?.(name, entry)) continue;
+    const login = codexServers(codexHomeDir(args.baseEnv ?? process.env));
+    const both = new Set([...Object.keys(own), ...Object.keys(login)]);
+    for (const [name, entry] of Object.entries(login)) {
+      if (skip.has(name) || name in own || entry.enabled === false || args.blocked?.(name, entry, both)) continue;
       plan.inherited.push({ name, entry });
     }
   }
@@ -352,18 +356,22 @@ export function claudeNativeServers(args: ClaudeUserServersArgs): NativeMcpServe
   const accountPath = claudeGlobalConfigPath(args.env);
   const basePath = claudeGlobalConfigPath(args.baseEnv ?? process.env);
   const own = claudeEffectiveServers(readJson(accountPath), args);
-  const project = args.blocked
+  // Without the project source Claude does not load `.mcp.json`, so nothing in it outranks a server here.
+  const project = args.blocked && args.settingSources.includes("project")
     ? claudeProjectServers({ cwd: args.cwd, env: args.env, ...(args.baseEnv ? { baseEnv: args.baseEnv } : {}), projectRoots: args.projectRoots ?? [] })
     : {};
+  const ownNames = new Set(own.servers.keys());
   const servers = [...own.servers].map(([name, entry]): NativeMcpServer => ({
     name,
     own: true,
     // An approved `.mcp.json` server outranks the user scope, not the local one.
-    blocked: args.blocked?.(name, entry) === true && (own.local.has(name) || !projectRedefines(name, entry, project[name])),
+    blocked: args.blocked?.(name, entry, ownNames) === true && (own.local.has(name) || !projectRedefines(name, entry, project[name])),
   }));
   if (pathsEqual(accountPath, basePath)) return servers;
-  const inherited = [...claudeEffectiveServers(readJson(basePath), args).servers].filter(([name]) => !own.servers.has(name));
-  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry) === true }))];
+  const login = claudeEffectiveServers(readJson(basePath), args).servers;
+  const both = new Set([...ownNames, ...login.keys()]);
+  const inherited = [...login].filter(([name]) => !ownNames.has(name));
+  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry, both) === true }))];
 }
 
 type ClaudePlan = {
@@ -410,8 +418,9 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   if (!pathsEqual(accountPath, basePath)) {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
+    const both = new Set([...own.servers.keys(), ...base.servers.keys()]);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name) || args.blocked?.(name, raw) || launchCoversUserCopy(args, name, raw)) continue;
+      if (skip.has(name) || own.servers.has(name) || args.blocked?.(name, raw, both) || launchCoversUserCopy(args, name, raw)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }

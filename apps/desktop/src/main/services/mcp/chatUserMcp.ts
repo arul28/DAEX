@@ -37,6 +37,8 @@ export type ChatMcpLaunchTarget = {
   env: NodeJS.ProcessEnv;
   /** Claude and Codex: their own servers this chat keeps from starting, because the registry has them off here. */
   blocked?: NativeMcpBlock | null;
+  /** Claude: the config layers this chat's query loads. */
+  settingSources?: readonly string[];
 };
 
 /** What the registry step reads of a launch. */
@@ -76,7 +78,9 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     let projectServerUrls: string[] | null = null;
     const projectUrls = () => (projectServerUrls ??= claudeProjectServerUrls(where));
     // A copy this launch keeps from starting is no twin.
-    const loaded = providerLoadedMcpServers(target.provider, where).filter((own) => !target.blocked?.(own.name, own));
+    const starts = providerLoadedMcpServers(target.provider, where);
+    const loadedNames = new Set(starts.map((own) => own.name));
+    const loaded = starts.filter((own) => !target.blocked?.(own.name, own, loadedNames));
     for (const [name, server] of Object.entries(registry)) {
       // Claude's launch replaces the user's copy (same name, or same URL under
       // another name) with a signed-in registry server, so that one is not
@@ -107,7 +111,7 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
   return {
     /** The servers in Claude's or Codex's own config for this chat, and which of them it keeps from starting. */
     nativeServers(target: ChatMcpLaunchTarget): NativeMcpServer[] {
-      if (target.provider === "claude") return claudeNativeServers(claudeArgs(target));
+      if (target.provider === "claude") return claudeNativeServers(claudeArgs(target, target.settingSources));
       if (target.provider === "codex") return codexNativeServers({ env: target.env, cwd: target.cwd, blocked: target.blocked ?? null });
       return [];
     },

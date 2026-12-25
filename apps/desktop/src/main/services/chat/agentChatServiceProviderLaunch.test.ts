@@ -589,7 +589,10 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     return pooled;
   };
 
-  const createPiSession = async (service: ReturnType<typeof createService>["service"], reasoningEffort?: string) => {
+  const createPiSession = async (
+    service: ReturnType<typeof createService>["service"],
+    more: { reasoningEffort?: string; permissionMode?: string } = {},
+  ) => {
     const descriptor = createDynamicPiModelDescriptor("anthropic", "claude-sonnet-5");
     replaceDynamicPiModelDescriptors([descriptor]);
     return service.createSession({
@@ -597,9 +600,31 @@ describe("Pi follows the chat's effort and names another provider's route", () =
       provider: "pi",
       model: descriptor.id,
       modelId: descriptor.id as never,
-      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...more,
     } as any);
   };
+
+  // Plan mode grants Pi its shells, and only a read-only worker checks what they run.
+  it.each([
+    ["plan", true],
+    ["default", undefined],
+  ] as const)("starts a %s chat's Pi worker with readOnly %s", async (permissionMode, readOnly) => {
+    installFakePiWorker();
+    const acquire = mockState.piAcquire!;
+    const starts: Array<Record<string, unknown>> = [];
+    mockState.piAcquire = (args) => {
+      starts.push(args);
+      return acquire(args);
+    };
+    const { service } = createService();
+    const session = await createPiSession(service, { permissionMode });
+
+    await service.sendMessage({ sessionId: session.id, text: "Go." }, { awaitDispatch: true });
+
+    expect(starts[0]?.tools).toContain("bash");
+    expect(starts[0]?.readOnly).toBe(readOnly);
+    service.forceDisposeAll();
+  });
 
   // A message sent while the first message's Pi worker starts: that turn
   // shows as working but holds no runtime yet. The message once ran its own
@@ -840,7 +865,7 @@ describe("Pi follows the chat's effort and names another provider's route", () =
   it("clears a live Pi session's thinking level when the chat clears its effort", async () => {
     const pooled = installFakePiWorker();
     const { service } = createService();
-    const session = await createPiSession(service, "high");
+    const session = await createPiSession(service, { reasoningEffort: "high" });
     await service.resumeSession({ sessionId: session.id });
     expect(mockState.piAcquire).not.toBeNull();
 

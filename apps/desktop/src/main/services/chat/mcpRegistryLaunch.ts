@@ -23,7 +23,8 @@ import {
   sameMcpServerTarget,
   type McpServerTarget,
 } from "../../../shared/mcpRegistry";
-import { mcpServerDefinitionFromConfig } from "../../../shared/mcpServerImport";
+import { isRecord } from "../../../shared/guards";
+import { mcpServerDefinitionFromConfig, type McpServerDefinition } from "../../../shared/mcpServerImport";
 import type { BotId } from "../../../shared/types/bots";
 import type { AgentChatProvider } from "../../../shared/types/chat";
 import { readCachedMcpRegistry, readScoutProjectScope } from "../mcp/mcpRegistryCache";
@@ -453,15 +454,30 @@ export function resolveMcpRegistryForLaunch(args: {
 
 /**
  * Whether the provider's own copy of a server (its name and entry in the
- * CLI's config) must stay out of a launch.
+ * CLI's config) must stay out of a launch. `configNames` are all the server
+ * names of the config that copy is in.
  */
-export type NativeMcpBlock = (name: string, entry: unknown) => boolean;
+export type NativeMcpBlock = (name: string, entry: unknown, configNames: ReadonlySet<string>) => boolean;
+
+/** Does this entry of a CLI's config bring values of its own (a key, a token, an account)? */
+function bringsOwnValues(entry: unknown, own: McpServerDefinition): boolean {
+  if ([...Object.values(own.env), ...Object.values(own.headers)].some((value) => value.trim())) return true;
+  if (!isRecord(entry)) return false;
+  // Codex names the env variables that hold them, and Claude a command that prints the headers.
+  return [entry.bearer_token_env_var, entry.env_http_headers, entry.env_vars, entry.headersHelper]
+    .some((value) => (typeof value === "string" ? value.trim() !== "" : isRecord(value) || Array.isArray(value) ? Object.keys(value).length > 0 : false));
+}
 
 /**
  * The registry's "off here" for the copies the provider CLIs keep themselves.
  * A server the person switched off for this project, this computer or their
  * account is left out of the launch, and the same server in `~/.claude.json`
- * or `config.toml` (by name, or by what it runs or dials) would bring it back.
+ * or `config.toml` would bring it back.
+ *
+ * The same name is the same server. A copy under another name, matched by what
+ * it runs or dials, counts only while that config has no server of the
+ * switched-off one's own name and the copy brings no values of its own: with
+ * `github-work` off, a `github-personal` with its own token is another account.
  *
  * A server that is on here, or that the caller passed, keeps its name and its
  * target: with `sentry-work` off and `sentry-personal` on at one URL, only a
@@ -485,19 +501,22 @@ export function resolveNativeMcpBlock(args: {
     const state = mcpRegistryState(server, off, launchScope);
     // With no project known, "only these projects" reads as off for all of
     // them. That is right for handing a server over, and no reason to take
-    // away the copy the person set up.
-    const projectUnknown = state === "off-project" && !launchScope.projectKeys?.length && !off.project.includes(server.name);
+    // away the copy the person set up. A personal chat is not unknown: it has
+    // no project, and `personalChats` says whether the server is on in it.
+    const projectUnknown = state === "off-project" && !launchScope.isPersonalChat
+      && !launchScope.projectKeys?.length && !off.project.includes(server.name);
     (state === "on" || projectUnknown ? kept : blocked).push(server);
   }
   if (!blocked.length) return null;
   const keptNames = new Set([...Object.keys(args.callerServers ?? {}), ...kept.map((server) => server.name)]);
   const blockedNames = new Set(blocked.map((server) => server.name));
-  return (name, entry) => {
+  return (name, entry, configNames) => {
     if (keptNames.has(name)) return false;
     if (blockedNames.has(name)) return true;
     const own = mcpServerDefinitionFromConfig(name, entry);
-    const runs = (server: McpServerTarget) => own !== null && sameMcpServerTarget(own, server);
-    return blocked.some(runs) && !kept.some(runs);
+    if (!own || bringsOwnValues(entry, own)) return false;
+    return blocked.some((server) => !configNames.has(server.name) && sameMcpServerTarget(own, server))
+      && !kept.some((server) => sameMcpServerTarget(own, server));
   };
 }
 

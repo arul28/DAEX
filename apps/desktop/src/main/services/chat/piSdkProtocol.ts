@@ -111,6 +111,8 @@ export type PiSdkWorkerInit = PiSdkPackageLocation & {
    * that once declared `bash` cannot call it.
    */
   readOnly?: boolean;
+  /** With `readOnly`, a side chat: its shells refuse the chat's own status commands (`daex chat note`) too. */
+  refuseOwnStatus?: boolean;
   /**
    * Load the user's Pi extensions and bind them to ADE's UI bridge. Off by
    * default: extensions run arbitrary code, so ADE chat opts in explicitly and
@@ -704,6 +706,9 @@ export function validatePiSdkWorkerRequest(raw: unknown): string | null {
     }
     if (payload.readOnly != null && typeof payload.readOnly !== "boolean") {
       return "Pi SDK readOnly must be a boolean.";
+    }
+    if (payload.refuseOwnStatus != null && typeof payload.refuseOwnStatus !== "boolean") {
+      return "Pi SDK refuseOwnStatus must be a boolean.";
     }
     if (payload.approvalTools != null && (!Array.isArray(payload.approvalTools)
       || payload.approvalTools.some((tool) => !nonEmptyString(tool)))) {

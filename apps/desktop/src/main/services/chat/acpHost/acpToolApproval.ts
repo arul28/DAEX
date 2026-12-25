@@ -126,9 +126,10 @@ function startsInSessionFolder(provider: string, call: ShellCall): boolean {
 
 /**
  * Whether an `execute` call is one command that only reads, in a folder that is
- * known and outside DAEX's own data, with no field that DAEX does not know.
+ * known and outside DAEX's own data, with no field that DAEX does not know. A
+ * side chat's own status (`daex chat note`) is no read (`refuseOwnStatus`).
  */
-export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessionCwd: string): boolean {
+export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessionCwd: string, refuseOwnStatus = false): boolean {
   const call = shellCallOf(toolCall, sessionCwd);
   if (!call || !(call.namesFolder || startsInSessionFolder(provider, call))) return false;
   const known = call.otherInput.every(([key, value]) => {
@@ -136,7 +137,7 @@ export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessi
     // Grok names its shell tool in the input.
     return DISPLAY_KEYS.has(folded) || RUN_ON_KEYS.has(folded) || (folded === "variant" && value === "Bash");
   });
-  return known && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd, root: sessionCwd });
+  return known && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd, root: sessionCwd, refuseOwnStatus });
 }
 
 /** What the agent calls a tool that only reads: a file, a search, a web page. */

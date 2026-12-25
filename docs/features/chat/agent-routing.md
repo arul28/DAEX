@@ -443,7 +443,7 @@ Built-ins: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls` (and
 
 | Mode | `tools` | Behind an approval card | MCP | `readOnly` |
 |---|---|---|---|:-:|
-| `plan` | `read`, `grep`, `find`, `ls` | — | off | yes |
+| `plan`, side chats | `read`, `grep`, `find`, `ls`, `bash` for commands that only read | — | off | yes |
 | `edit` | + `edit`, `write` | MCP tools | ask | no |
 | `full-auto` | + `bash`, `edit`, `write` | — | allow | no |
 | `default` (also `auto`, `config-toml`) | + `bash`, `edit`, `write` | `bash`, `edit`, `write`, MCP | ask | no |

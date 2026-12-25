@@ -106,7 +106,7 @@ export async function encodeFullSizeJpeg(bytes: Buffer, quality: number, pause: 
   const decoded = decodePng(bytes);
   await pause();
   const data = encodeJpegRgba(decoded, quality);
-  if (data.byteLength >= bytes.byteLength * 0.8) return null;
+  if (data.byteLength > bytes.byteLength * 0.8) return null;
   return { data, width: decoded.width, height: decoded.height };
 }
 

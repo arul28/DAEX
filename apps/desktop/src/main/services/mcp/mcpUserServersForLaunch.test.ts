@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { trackedCliUserMcpFlags } from "../../../shared/cliLaunch";
 import { createChatUserMcp, type ClaudeMcpOptions } from "./chatUserMcp";
-import { claudeUserServersForLaunch, codexNativeServers, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
+import { claudeNativeServers, claudeUserServersForLaunch, codexNativeServers, mergeClaudeLaunchServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { createNpxDirectLauncher, npxCacheInstallDir } from "./npxDirectLaunch";
 import { resolveTrackedCliUserMcp } from "./trackedCliUserMcp";
 import { scanProviderMcpConfigs } from "./mcpProviderConfigScan";
@@ -222,6 +222,7 @@ describe("the user's MCP servers at launch", () => {
     const http = (name: string) => ({ type: "http" as const, url: `https://${name}.example/mcp` });
     const saved = (name: string, more: Record<string, unknown> = {}) => ({ name, transport: "http", url: http(name).url, enabled: true, ...more });
     const elsewhere = { projects: { mode: "only", projects: ["repo:github.com/acme/other"], personalChats: false } };
+    const github = { command: "npx", args: ["-y", "@modelcontextprotocol/server-github"] };
     let adeHome: string;
     let project: string;
 
@@ -232,10 +233,16 @@ describe("the user's MCP servers at launch", () => {
       write(path.join(adeHome, "account-settings.json"), JSON.stringify({ settings: { "all\u0000mcp.servers": { value: [
         saved("elsewhere", elsewhere),
         saved("disabled", { enabled: false }),
+        // No config below has this name, so a copy of it is known by its URL.
+        saved("unnamed", { enabled: false }),
         // Two accounts of one server, one of them on.
         saved("sentry-work", { url: http("sentry").url, enabled: false }),
         saved("sentry-personal", { url: http("sentry").url }),
         saved("caller", { enabled: false }),
+        // The work account of two servers, only for another project.
+        { name: "github-work", transport: "stdio", ...github, enabled: true, ...elsewhere },
+        saved("linear-work", { url: http("linear").url, ...elsewhere }),
+        saved("not-personal", { projects: { mode: "all", projects: [], personalChats: false } }),
       ] } } }));
     });
 
@@ -245,21 +252,21 @@ describe("the user's MCP servers at launch", () => {
       write(path.join(accountHome, ".claude.json"), JSON.stringify({
         mcpServers: {
           elsewhere: http("elsewhere"),
-          "my-copy": http("disabled"),
+          "my-copy": http("unnamed"),
           "sentry-work": http("sentry"),
           // On here by its name, wherever this copy points.
-          "sentry-personal": http("disabled"),
+          "sentry-personal": http("unnamed"),
           "sentry-mine": http("sentry"),
           caller: http("caller"),
           own: http("own"),
-          repo: http("disabled"),
+          repo: http("unnamed"),
         },
         projects: { [project]: { mcpServers: { disabled: http("moved") }, enabledMcpjsonServers: ["repo"] } },
       }));
       // An approved project server outranks the user's of that name, so it is the one a denial would stop.
       write(path.join(project, ".mcp.json"), JSON.stringify({ mcpServers: { repo: http("repo") } }));
       write(path.join(loginHome, ".claude.json"), JSON.stringify({
-        mcpServers: { "login-copy": http("disabled"), "login-own": http("login-own") },
+        mcpServers: { "login-copy": http("unnamed"), "login-own": http("login-own") },
       }));
       vi.stubEnv("CLAUDE_CONFIG_DIR", loginHome);
       const caller = { caller: http("caller") };
@@ -319,10 +326,65 @@ describe("the user's MCP servers at launch", () => {
       }
     });
 
+    it("leaves another account's copy alone, and turns off a copy with no key of its own", () => {
+      const claudeHome = path.join(root, "claude-account");
+      const codexHome = path.join(root, "codex-account");
+      const blocked = resolveNativeMcpBlock({ adeHome, projectRoot: project });
+      const off = (mcpServers: Record<string, unknown>) => {
+        write(path.join(claudeHome, ".claude.json"), JSON.stringify({ mcpServers }));
+        const env = { CLAUDE_CONFIG_DIR: claudeHome };
+        return claudeNativeServers({ env, baseEnv: env, cwd: project, settingSources: ["user", "project", "local"], blocked })
+          .filter((server) => server.blocked).map((server) => server.name);
+      };
+      const personal = {
+        "github-personal": { ...github, env: { GITHUB_PERSONAL_ACCESS_TOKEN: "personal" } },
+        "linear-personal": { ...http("linear"), headers: { Authorization: "Bearer personal" } },
+      };
+
+      expect(off({ ...personal, "github-copy": github, "linear-copy": http("linear") })).toEqual(["github-copy", "linear-copy"]);
+      // With the switched-off servers there by name, the other copies are servers of their own.
+      expect(off({ ...personal, "github-work": github, "github-copy": github, "linear-work": http("linear"), "linear-copy": http("linear") }))
+        .toEqual(["github-work", "linear-work"]);
+
+      write(path.join(codexHome, "config.toml"), [
+        `[mcp_servers.github-personal]\ncommand = "npx"\nargs = ["-y", "${github.args[1]}"]\n[mcp_servers.github-personal.env]\nGITHUB_PERSONAL_ACCESS_TOKEN = "personal"\n`,
+        `[mcp_servers.linear-personal]\nurl = "${http("linear").url}"\nbearer_token_env_var = "LINEAR_PERSONAL"\n`,
+        `[mcp_servers.linear-copy]\nurl = "${http("linear").url}"\n`,
+      ].join("\n"));
+      const env = { CODEX_HOME: codexHome };
+      expect(codexNativeServers({ env, baseEnv: env, cwd: project, blocked }).filter((server) => server.blocked).map((server) => server.name))
+        .toEqual(["linear-copy"]);
+    });
+
+    it.each([
+      [["user", "project", "local"], false],
+      [["user", "local"], true],
+    ])("lets the project's copy stand for the user's only when Claude loads it: %j", (settingSources, denied) => {
+      const home = path.join(root, "claude-account");
+      write(path.join(home, ".claude.json"), JSON.stringify({
+        mcpServers: { elsewhere: http("elsewhere") },
+        projects: { [project]: { enabledMcpjsonServers: ["elsewhere"] } },
+      }));
+      write(path.join(project, ".mcp.json"), JSON.stringify({ mcpServers: { elsewhere: http("repo") } }));
+      vi.stubEnv("CLAUDE_CONFIG_DIR", home);
+      const options: ClaudeMcpOptions = { settingSources, cwd: project, env: { CLAUDE_CONFIG_DIR: home } };
+
+      createChatUserMcp({ projectRoot: project }).applyClaude(options, new Set(), resolveNativeMcpBlock({ adeHome, projectRoot: project }));
+
+      expect(options.settings).toEqual(denied ? { deniedMcpServers: [{ serverName: "elsewhere" }] } : undefined);
+    });
+
     it("takes no copy away for its project scope when the project is not known", () => {
       const blocked = resolveNativeMcpBlock({ adeHome, projectRoot: null });
-      expect(blocked?.("elsewhere", http("elsewhere"))).toBe(false);
-      expect(blocked?.("disabled", http("disabled"))).toBe(true);
+      expect(blocked?.("elsewhere", http("elsewhere"), new Set())).toBe(false);
+      expect(blocked?.("disabled", http("disabled"), new Set())).toBe(true);
+    });
+
+    // A personal chat has no project, which is known: `personalChats` decides.
+    it.each(["elsewhere", "not-personal"])("keeps %s out of a personal chat its scope leaves out", (name) => {
+      const personal = resolveNativeMcpBlock({ adeHome, projectRoot: null, isPersonalChat: true });
+      expect(personal?.(name, http(name), new Set([name]))).toBe(true);
+      expect(personal?.("sentry-personal", http("sentry"), new Set(["sentry-personal"]))).toBe(false);
     });
   });
 

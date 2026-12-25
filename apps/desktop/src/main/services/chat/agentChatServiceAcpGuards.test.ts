@@ -136,6 +136,13 @@ describe("acpToolCallOnlyReads", () => {
     expect(acpToolCallOnlyReads(provider, execute(rawInput), LANE)).toBe(reads);
   });
 
+  it("counts a chat's own status as a read in plan mode, never in a side chat", () => {
+    const reads = (command: string, sideChat: boolean) => acpToolCallOnlyReads("kimi", execute({ command }), LANE, sideChat);
+    expect(reads("daex chat note planning", false)).toBe(true);
+    expect(reads("daex chat note planning", true)).toBe(false);
+    expect(reads("git status", true)).toBe(true);
+  });
+
   it("lets a personal chat read in the folder DAEX made for it, and nowhere else in DAEX's data", () => {
     const folder = "/home/a/.daex/personal-chats/workspaces/chat-1";
     const reads = (rawInput: unknown) => acpToolCallOnlyReads("antigravity", execute(rawInput), folder);
@@ -796,6 +803,11 @@ describe("Claude chats in plan mode", () => {
       await call("skill", "PreSkillShellCommand", "plan", "Bash", { command: "touch x" });
       await call("cron", "PreToolUse", "plan", "CronCreate", {});
       await call("edit", "PreToolUse", "plan", "Write", { file_path: path.join(cwd, "a.ts"), content: "" });
+      if ("permissionPolicy" in settings) {
+        // A plan-mode call with no id must not put later calls with none in plan mode.
+        await call("", "PreToolUse", "plan", "Bash", { command: "cat notes.md" });
+        await call("", "PreToolUse", "default", "Write", { file_path: path.join(cwd, "a.ts"), content: "" });
+      }
       yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
     };
     vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
@@ -807,6 +819,10 @@ describe("Claude chats in plan mode", () => {
     // A hook that crashes must refuse the call too.
     expect(failures).toEqual(["block", "block"]);
     // An edit goes on to `canUseTool`, which refuses it; with none, the CLI in plan mode takes only its plan file.
-    expect(answers).toEqual({ touch: "hook", skill: "hook", cron: "hook", edit: "permissionPolicy" in settings || !("surface" in settings) ? "deny" : "cli" });
+    expect(answers).toEqual({
+      touch: "hook", skill: "hook", cron: "hook",
+      edit: "permissionPolicy" in settings || !("surface" in settings) ? "deny" : "cli",
+      ...("permissionPolicy" in settings ? { "": "allow" } : {}),
+    });
   });
 });

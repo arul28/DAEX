@@ -107,6 +107,14 @@ export function ProjectScopePicker({
       commit("all", [], draftPersonal);
       return;
     }
+    if (nextMode === "only" && value === null) {
+      // The choice is still to make, so nothing is ticked for the person and
+      // nothing is saved until they tick something.
+      setDraftMode("only");
+      setDraftProjects([]);
+      setDraftPersonal(false);
+      return;
+    }
     if (nextMode === "only") {
       const ticked = projects.filter((p) => isTicked(p)).map((p) => p.key.toLowerCase());
       const seed = ticked.length > 0

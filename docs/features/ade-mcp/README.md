@@ -319,8 +319,8 @@ All of it lives in `remoteMcpImages.ts`.
   image worker). The copy keeps the exact pixel size, so a place an agent points
   at in it is the same place on the screen. A text line after the image block
   gives the type and bytes sent, the original's bytes and the pixel size. The
-  file on disk is never changed. An interlaced, damaged or over-25-megapixel PNG,
-  and any other type, goes as it is, within 2.5 MB. `files_read` still stops at
+  file on disk is never changed. An animated (APNG), interlaced, damaged or
+  over-25-megapixel PNG, and any other type, goes as it is, within 2.5 MB. `files_read` still stops at
   2.5 MB, the file service's own limit.
 - **Send.** The protocol checks every picture before it saves one, then saves
   each with `stageAttachmentBytes` in the project's `.ade/attachments` (where
