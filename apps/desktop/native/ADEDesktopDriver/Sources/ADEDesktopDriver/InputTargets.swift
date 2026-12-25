@@ -31,11 +31,16 @@ extension DriverRuntime {
     /// must keep the keyboard.
     func makeKeyWindow(of record: ObservedElement, laneId: String) {
         // One read: the window that loses the keyboard is the one that was asked about.
-        let key = accessibility.keyWindowIds(pid: record.pid)
+        let key = keyWindowIds(of: record.pid)
         guard let windowId = record.windowId, canMoveKeyboard(of: record.pid, from: key, laneId: laneId) else { return }
         backgroundInput.makeKeyWindow(
             BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame), replacing: key.first
         )
+    }
+
+    /// The key window of an app, then the windows that it belongs to.
+    func keyWindowIds(of pid: pid_t) -> [CGWindowID] {
+        accessibility.keyWindowIds(pid: pid) { windows.ownership.owner(ofWindow: Int($0)) != nil }
     }
 
     /// Whether a lane can move the keyboard of an app from its key window, the first of
@@ -76,11 +81,11 @@ extension DriverRuntime {
     ) throws -> Bool {
         if windows.isHeldByAnotherLane([window.windowId], than: laneId) { return true }
         guard windows.sharesApp(window.pid, onDisplayOf: laneId) else { return false }
-        // This read notes an app that hangs, and does not ask it again for a while.
-        if windows.axWindowElements(pid: window.pid) != nil {
+        if !windows.stalls.isStalled(pid: window.pid) {
             let ids = accessibility.windowIds(around: window, at: point, rows: rows)
-            if windows.isHeldByAnotherLane(ids, than: laneId) { return true }
-            if !listed.isDisjoint(with: ids) { return false }
+            if ids == nil { windows.noteStall(pid: window.pid, during: "telling whose popover is at a point") }
+            if windows.isHeldByAnotherLane(ids ?? [], than: laneId) { return true }
+            if !listed.isDisjoint(with: ids ?? []) { return false }
         }
         let appName = NSRunningApplication(processIdentifier: window.pid)?.localizedName ?? "The app"
         throw DriverError(

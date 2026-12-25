@@ -168,7 +168,6 @@ final class LaneKeyboardTests: XCTestCase {
         assertHangs(sheet, from: ofA)
         // A key that names no target stays in the window of the lane: the sheet of the
         // user is no dialog of it.
-        entries.insert(entries.removeLast(), at: 0)
         XCTAssertEqual(DriverRuntime.keyTarget(in: runtime.windows.listWindows(laneId: laneB))?.id, id(ofB))
         XCTAssertEqual(DriverRuntime.keyTarget(in: runtime.windows.listWindows(laneId: laneA))?.id, id(sheet))
         // No lane needs to hold a window of the app.
@@ -273,15 +272,27 @@ final class LaneKeyboardTests: XCTestCase {
         entries.removeAll { $0[kCGWindowNumber as String] as? CGWindowID == id(popover) }
         XCTAssertEqual(hit(laneB), id(ownPopover))
         XCTAssertNil(hit(laneA))
+        // The menu bar is of the key window, where its commands go.
+        let bar = NSAccessibilityElement(), entryOfBar = NSAccessibilityElement()
+        bar.setAccessibilityRole(.menuBar)
+        bar.setAccessibilityParent(NSApplication.shared)
+        entryOfBar.setAccessibilityRole(.menuItem)
+        entryOfBar.setAccessibilityParent(bar)
+        found = [(display.bounds, try axElement(of: entryOfBar))]
+        for (key, expected) in [(ofB, ownPopover), (ofA, ofB)] {
+            NSApplication.shared.setAccessibilityFocusedWindow(key)
+            XCTAssertEqual(hit(laneB), id(expected))
+        }
+        found = [(display.bounds, try axElement(of: ofB))]
         // What is at a corner is no answer for the point, and one that names no window
-        // of a lane is none at all. A drag could end in the popover of another lane.
+        // of a lane is none at all. The drop of a drag that ends there could get lost.
         for frame in [CGRect(x: 455, y: 130, width: 10, height: 200), .zero] {
             found[0].frame = frame
             assertRefusesEveryCommand(of: laneB)
             assertRefuses("drag", of: laneB, ["from": point(410), "to": point(450)])
         }
 
-        // An app that hangs is not asked again, and the click goes to no window.
+        // An app that hangs is not asked again.
         asked = 0
         runtime.windows.stalls.noteStall(pid: getpid())
         assertRefusesEveryCommand(of: laneB)
@@ -318,15 +329,15 @@ final class LaneKeyboardTests: XCTestCase {
 
     private func point(_ x: Double) -> JSONValue { .object(["x": .double(x), "y": .double(150)]) }
 
-    private func axElement(of window: NSWindow) throws -> AXUIElement {
-        NSApplication.shared.setAccessibilityFocusedWindow(window)
+    private func axElement(of element: Any) throws -> AXUIElement {
+        NSApplication.shared.setAccessibilityFocusedWindow(element)
         return try XCTUnwrap(AccessibilityDriver(handles: HandleRegistry(), log: { _ in }).focusedWindow(pid: getpid()))
     }
 
     private var accessibilityKeyWindow: CGWindowID? { runtime.accessibility.keyWindowId(pid: getpid()) }
 
     private func canMoveKeyboard(_ lane: String) -> Bool {
-        runtime.canMoveKeyboard(of: getpid(), from: runtime.accessibility.keyWindowIds(pid: getpid()), laneId: lane)
+        runtime.canMoveKeyboard(of: getpid(), from: runtime.keyWindowIds(of: getpid()), laneId: lane)
     }
 
     private func place(_ lane: String, isPrimary: Bool = false, on displayId: CGDirectDisplayID = 1) {

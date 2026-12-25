@@ -147,7 +147,7 @@ extension DriverRuntime {
             do {
                 try accessibility.click(
                     element, record: record,
-                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: accessibility.keyWindowIds(pid: record.pid), laneId: laneId)
+                    makeKeyWindow: canMoveKeyboard(of: record.pid, from: keyWindowIds(of: record.pid), laneId: laneId)
                         ? { [self] in makeKeyWindow(of: record, laneId: laneId) } : nil,
                     pointerHit: { [self] in pointerHit(laneId: laneId, at: $0) }
                 )
@@ -828,9 +828,9 @@ extension DriverRuntime {
     }
 
     /// The frontmost lane window under `point` (see
-    /// `WindowHitTest.backgroundCandidates`), with no policy applied. A panel, a sheet
-    /// or a popover of another lane that shares the display is no window of this one,
-    /// also when both have a window of its app.
+    /// `WindowHitTest.backgroundCandidates`). A panel, a sheet or a popover of another
+    /// lane that shares the display is no window of this one, also when both have a
+    /// window of its app. Throws when the app does not tell; see `isOfAnotherLane`.
     private func backgroundHit(
         laneId: String,
         at point: CGPoint,
@@ -892,7 +892,7 @@ extension DriverRuntime {
                 message: "No window of this lane is under (\(Int(point.x)), \(Int(point.y))). Observe first and aim inside a window."
             )
         }
-        guard canMoveKeyboard(of: hit.pid, from: accessibility.keyWindowIds(pid: hit.pid), laneId: laneId) else {
+        guard canMoveKeyboard(of: hit.pid, from: keyWindowIds(of: hit.pid), laneId: laneId) else {
             throw Self.keyboardRefusal(pid: hit.pid)
         }
         return BackgroundInput.Target(
