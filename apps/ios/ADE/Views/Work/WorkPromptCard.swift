@@ -286,7 +286,11 @@ struct WorkCloudSpecsLine: View {
     ViewThatFits(in: .horizontal) {
       Text(words).lineLimit(1).fixedSize()
       VStack(alignment: .leading, spacing: 2) {
-        ForEach(Self.parts(words), id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
+        ForEach(Array(Self.parts(words).enumerated()), id: \.offset) { _, part in
+          Text(part)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
     }
     .font(.subheadline)

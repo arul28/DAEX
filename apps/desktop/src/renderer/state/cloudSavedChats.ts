@@ -235,6 +235,16 @@ function noteSavedCopyAnswered(location: SavedChatLocation): void {
   }
 }
 
+/** All saved cloud chat ids currently known for any lane in `laneIds` (in-memory index only, never blocks). */
+export function savedChatIdsForLanes(laneIds: ReadonlySet<string>): string[] {
+  if (laneIds.size === 0 || locations.size === 0) return [];
+  const out: string[] = [];
+  for (const location of locations.values()) {
+    if (location.row.laneId && laneIds.has(location.row.laneId)) out.push(location.chatId);
+  }
+  return out;
+}
+
 /**
  * The saved copy of a chat by its id alone, whatever pin asked. For a read
  * whose pin names a connection this window no longer has ("Remote target was

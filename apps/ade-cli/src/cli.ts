@@ -6120,6 +6120,7 @@ ${ASC_HELP}`,
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
     $ daex cloud jobs [cancel <id>]               Launches, moves and copies ${BRAND.NAME}'s server runs now
     $ daex cloud runner [status|stop|delete]      Inspect, sleep, or delete this chat's borrowed ${BRAND.CLOUD_NAME} runner
+                                                    (a cloud chat may borrow the other OS only; runs at full price)
     $ daex cloud project [--origin <origin>]      One project's whole ${BRAND.CLOUD_NAME} view
 
   Computers
@@ -38212,6 +38213,10 @@ async function runServe(
   let releaseRemoteWorkDevices: ((event: RemoteWorkTurnRelease) => void) | null = null;
   /** Bound with the bridge (below): removes what an archived or deleted chat added on other machines. */
   let releaseRemoteWorkOfEndedChat: ((event: RemoteWorkChatEnded) => void) | null = null;
+  /** Bound below (non-embedded brains): sleeps or deletes borrowed DAEX Cloud computers when a chat or lane ends. */
+  let cloudRunnerRelease: import("../../desktop/src/main/services/adeCloud/cloudRunnerRelease").CloudRunnerReleaser | null = null;
+  let clearCloudRunnerReleaser: (() => void) | null = null;
+  let stopCloudRunnerAccessWatch: (() => void) | null = null;
   // DAEX Scouts (`services/bots/`): the account's registry (machine settings
   // rows, read from the cache), the bots scope for the scouts this machine
   // hosts outside a project, and the router every chat service sends scout
@@ -39079,6 +39084,55 @@ async function runServe(
         logAnswered: { keepUnsynced },
       });
     };
+    const [{ createCloudRunnerReleaser, setCloudRunnerReleaser }, { onCloudAccessAnswerChanged, readCloudAccessState }] = await Promise.all([
+      import("../../desktop/src/main/services/adeCloud/cloudRunnerRelease"),
+      import("../../desktop/src/main/services/adeCloud/cloudAccess"),
+    ]);
+    let runnerReleaseMachines: Promise<import("../../desktop/src/main/services/adeCloud/cloudRunnerRelease").CloudRunnerReleaseMachines> | null = null;
+    const getRunnerReleaseMachines = () => {
+      runnerReleaseMachines ??= Promise.all([
+        import("../../desktop/src/main/services/adeCloud/cloudMachines"),
+        import("../../desktop/src/main/services/adeCloud/cloudAccess"),
+        import("./services/account/accountMachineDirectoryService"),
+        getCloudBrainAccess(),
+      ]).then(([{ createCloudMachines }, { cloudNoProviderSentence }, { AccountMachineDirectoryService }, access]) => createCloudMachines({
+        client: () => access.client(),
+        whyNoClient: () => cloudNoProviderSentence(access.credentials),
+        accountId: () => brainAccountAuthService.getStatus().userId ?? null,
+        removeAccountMachine: async (machineKey) => await new AccountMachineDirectoryService(brainAccountAuthService, {
+          appVersion: VERSION,
+          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+        }).deleteMachine(machineKey),
+        logger: headlessProjectLogger,
+      })).catch((error) => {
+        runnerReleaseMachines = null;
+        throw error;
+      });
+      return runnerReleaseMachines;
+    };
+    const runnerReleaseAccountScope = (): string | null => {
+      const status = brainAccountAuthService.getStatus();
+      const userId = status.signedIn === true ? status.userId?.trim() || null : null;
+      if (!userId) return null;
+      let dir: string | null = null;
+      try {
+        dir = getSharedAccountDirectoryBaseUrl() || null;
+      } catch {
+        dir = null;
+      }
+      return cloudAccessKey(dir, userId);
+    };
+    cloudRunnerRelease = createCloudRunnerReleaser({
+      filePath: path.join(layout.adeDir, "cloud", "runner-releases.json"),
+      accountId: runnerReleaseAccountScope,
+      accessState: async () => await readCloudAccessState((await getCloudBrainAccess()).credentials),
+      machines: getRunnerReleaseMachines,
+      logger: headlessProjectLogger,
+    });
+    setCloudRunnerReleaser(cloudRunnerRelease);
+    clearCloudRunnerReleaser = () => setCloudRunnerReleaser(null);
+    stopCloudRunnerAccessWatch = onCloudAccessAnswerChanged(() => cloudRunnerRelease?.kick());
+    cloudRunnerRelease.start();
   }
 
   if (!embedded) {
@@ -40739,6 +40793,12 @@ async function runServe(
     for (const cleanup of cloudBusyWatchCleanups) cleanup();
     cloudBusyWatchCleanups.clear();
     cloudKeepAwake?.dispose();
+    stopCloudRunnerAccessWatch?.();
+    stopCloudRunnerAccessWatch = null;
+    cloudRunnerRelease?.dispose();
+    cloudRunnerRelease = null;
+    clearCloudRunnerReleaser?.();
+    clearCloudRunnerReleaser = null;
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();
     const { cloudExternalApprovalBroker } = await import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker");

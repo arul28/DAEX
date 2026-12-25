@@ -149,6 +149,8 @@ export function dashLanes(input: {
   account: CloudAccountState | null;
   without: readonly CloudLaneWithoutComputer[];
   now: number;
+  /** Runner instance ids whose owning chat runs on another DAEX Cloud computer. */
+  cloudChatRunnerIds?: ReadonlySet<string> | null;
 }): DashLane[] {
   const tiers = cloudTiers(cloudCatalogOf(input.account));
   const words = cloudUnitWords(input.account);
@@ -161,11 +163,12 @@ export function dashLanes(input: {
   const priceOf = (machine: CloudLaneMachine, tier: CloudTier | null, mac: boolean): DashLane["price"] => {
     if (!priced) return null;
     const listed = cloudComputerPriceOf(input.account, machine.instanceId);
+    const reasonOpts = input.cloudChatRunnerIds?.has(machine.instanceId) ? { cloudChatRunner: true } : undefined;
     if (listed && mac) {
       const now = cloudMacPricePerMinute(listed);
-      return { text: cloudPriceNowText(now, view, words, "minute"), reason: cloudFullPriceReasonLine(now, view), full: now.now === "full" };
+      return { text: cloudPriceNowText(now, view, words, "minute"), reason: cloudFullPriceReasonLine(now, view, reasonOpts), full: now.now === "full" };
     }
-    if (listed) return { text: cloudPriceNowText(listed, view, words), reason: cloudFullPriceReasonLine(listed, view), full: listed.now === "full" };
+    if (listed) return { text: cloudPriceNowText(listed, view, words), reason: cloudFullPriceReasonLine(listed, view, reasonOpts), full: listed.now === "full" };
     if (mac) return macOffer ? { text: cloudMacRateText(macOffer, words, view), reason: null, full: false } : null;
     return tier ? { text: cloudRateText(cloudTierRatePair(tier), view, words), reason: null, full: false } : null;
   };

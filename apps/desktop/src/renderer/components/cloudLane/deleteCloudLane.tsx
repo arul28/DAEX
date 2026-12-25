@@ -12,6 +12,7 @@ import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
+import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -144,12 +145,13 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     // rarely waits on it. On a resting computer it runs after the yes and reads
     // saved backups without waking unless the person clicks "Wake & check".
     const laneComputer = adeCloudLaneComputersNow().find((computer) => computer.instanceId === instanceId) ?? null;
+    const runnerWarning = borrowedRunnersWarningForCloudInstances([instanceId], "lane");
     const awake = laneComputer?.state === "running";
     let checking: Promise<CloudLaneWorkState> | null = awake || !input.askFirst ? readWork() : null;
     if (input.askFirst) {
       const confirmed = await confirmDialog({
         title: `Delete ${laneName}?`,
-        message: `${BRAND.NAME} deletes the lane, its computer and its chats. If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
+        message: `${runnerWarning && !keepChats ? `${runnerWarning} ` : ""}${BRAND.NAME} deletes the lane, its computer and its chats. If any of its work isn't on GitHub, ${BRAND.NAME} asks again first.`,
         icon: <CloudMark size={16} brand />,
         confirmLabel: "Delete lane",
         destructive: true,
@@ -167,11 +169,12 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       dismissToast(toastId);
       let pushFirst = false;
       let wakeToCheck = false;
+      const runnerLead = runnerWarning && !keepChats ? `${runnerWarning} ` : "";
       const confirmed = await confirmDialog({
         title: work.unpushed ? `${laneName} has work that isn't on GitHub` : `${BRAND.NAME} couldn't check ${laneName} for unpushed work`,
         message: work.unpushed
-          ? `Deleting the lane deletes its computer, and this work goes with it.${work.macAtRest ? "" : " Push it first, or delete anyway."}`
-          : `${work.message ? `${work.message} ` : ""}Deleting the lane deletes its computer. Work that isn't pushed goes with it.`,
+          ? `${runnerLead}Deleting the lane deletes its computer, and this work goes with it.${work.macAtRest ? "" : " Push it first, or delete anyway."}`
+          : `${runnerLead}${work.message ? `${work.message} ` : ""}Deleting the lane deletes its computer. Work that isn't pushed goes with it.`,
         icon: <CloudMark size={16} brand />,
         tone: "warning",
         size: "md",

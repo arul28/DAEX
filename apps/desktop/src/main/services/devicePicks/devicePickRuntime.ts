@@ -8,7 +8,9 @@ import type { AdeCardPayload } from "../../../shared/adeCard";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { devicePickSettingKey, type DevicePickKind } from "../../../shared/devicePicks";
+import type { CloudComputerOs } from "../../../shared/cloudMac";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import { captureFeatureUsedAnalytics } from "../analytics/featureProductAnalytics";
 import { createApplePlanPrefsStore, type ApplePlanPrefsDb } from "../apple/applePlanPrefs";
 import { saveSimulatorModelPick } from "../apple/applePlanSimulatorLine";
@@ -33,8 +35,10 @@ type DevicePickRuntimeHost = {
   /** This computer's account key. */
   selfKey: () => string | null;
   computers: () => Promise<AccountComputer[]>;
-  /** Null on a cloud computer's own chat: it has nothing to borrow. */
+  /** Null with no cloud account: nothing to borrow. */
   cloudStatus: () => Promise<CloudAccountStatus | null>;
+  /** Which DAEX Cloud OS this computer runs, or null on the person's own machine. */
+  hostCloudOs?: () => CloudComputerOs | null;
   /** This chat's own borrowed cloud computers. */
   ownCloud: (chatSessionId: string) => Promise<{ linux: "running" | "asleep" | null; mac: "running" | "asleep" | null }>;
   /** This computer has what an Android emulator needs. Null: it can't run one at all. */
@@ -136,6 +140,7 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
         computers,
         cloud,
         ownCloud,
+        hostCloudOs: (host.hostCloudOs ?? adeCloudComputerOs)(),
       });
     })();
     recent.delete(key);

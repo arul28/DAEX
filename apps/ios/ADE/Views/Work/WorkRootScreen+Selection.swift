@@ -191,6 +191,7 @@ extension WorkRootListScreen {
       isChatSession(session)
     }
     guard !targets.isEmpty else { return }
+    let hadBorrowed = !syncService.cloudBorrowedInstances(forChatIds: Set(targets.map(\.id))).isEmpty
     bulkBusy = true
     defer { bulkBusy = false }
     var failed = 0
@@ -217,6 +218,7 @@ extension WorkRootListScreen {
     }
     if !succeededIds.isEmpty {
       applyArchivedSessionOverride(sessionIds: succeededIds, archived: false)
+      if hadBorrowed { syncService.refreshCloudServerIfStale(force: true) }
     }
     await reload(refreshRemote: true)
     if failed > 0 {

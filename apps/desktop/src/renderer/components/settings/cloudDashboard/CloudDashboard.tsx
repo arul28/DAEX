@@ -82,6 +82,7 @@ import {
 } from "./cloudDashboardModel";
 import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffered, cloudLaneLifeAvailable } from "../../cloudLane/cloudLaneActions";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm, useCloudLaneDeletes, type CloudLaneDeletePhase } from "../../cloudLane/deleteCloudLane";
+import { isKnownCloudChatId } from "../../cloudLane/cloudRunnerDeleteNotice";
 import { cloudLaneJobFor, cloudLaneJobVisible, refreshCloudLanesWithoutComputer, useCloudLaneJobs, useCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { CloudLaneJobCard } from "../../cloudLane/CloudLaneJobCard";
 import { cloudLaneJobPresentation } from "../../cloudLane/cloudLaneJobPresentation";
@@ -189,10 +190,15 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   const deletes = useCloudLaneDeletes();
 
   // A lane whose delete went through leaves at once, before the next read of the list.
-  const lanes = useMemo(
-    () => dashLanes({ machines: list, account, without, now }).filter((lane) => !lane.instanceId || deletes.get(lane.instanceId) !== "deleted"),
-    [list, account, without, now, deletes],
-  );
+  const lanes = useMemo(() => {
+    const cloudChatRunnerIds = new Set<string>();
+    for (const machine of list) {
+      if (machine.runnerChatId && isKnownCloudChatId(machine.runnerChatId)) {
+        cloudChatRunnerIds.add(machine.instanceId);
+      }
+    }
+    return dashLanes({ machines: list, account, without, now, cloudChatRunnerIds }).filter((lane) => !lane.instanceId || deletes.get(lane.instanceId) !== "deleted");
+  }, [list, account, without, now, deletes]);
   // A Stop now or Start asked for here or in a lane's header reads from the click.
   const pendingVersion = useCloudLanePendingVersion();
   /** A lane's row says where its size change, its delete, or a stop or start just asked for is, in place. */

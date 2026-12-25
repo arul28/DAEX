@@ -11,6 +11,7 @@ import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { isAdeCloudTargetId } from "../../shared/adeCloud/binding";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import { chatLaunchStore } from "./chatLaunchStore";
+import { BRAND } from "../../shared/brand";
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
 import { cloudConnectionMachineKey, isCloudConnectionTarget, subscribeCloudConnectionTargets } from "./cloudSavedChats";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
@@ -62,7 +63,7 @@ export type AdeCloudComputerFacts = {
  */
 export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true; signedOut?: true; facts?: AdeCloudComputerFacts };
 
-/** A borrowed DAEX Cloud runner computer owned by a local chat (`runnerChatId`). */
+/** A borrowed DAEX Cloud runner computer owned by a chat (`runnerChatId`). */
 export type AdeCloudRunnerComputer = AdeCloudComputerFacts & {
   instanceId: string;
   chatId: string;
@@ -456,16 +457,43 @@ export function useAdeCloudLaneForBinding(binding: OpenProjectBinding | null | u
 
 /**
  * The DAEX Cloud `instanceId` for any binding — lane cloud computers AND bare
- * cloud computers (CTO, Scouts, personal cloud boxes) — or null. Follows the
- * index as reads arrive.
+ * cloud computers (CTO, Scouts, personal cloud boxes) — or null.
  */
-export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | null | undefined): string | null {
-  const index = useAdeCloudLaneComputers();
+export function adeCloudInstanceIdForBinding(
+  binding: OpenProjectBinding | null | undefined,
+  index: Pick<IndexState, "computers" | "cloudComputers"> = state,
+): string | null {
   if (!binding) return null;
   const laneInstanceId = adeCloudLaneForBinding(binding, index.computers)?.instanceId ?? null;
   if (laneInstanceId) return laneInstanceId;
   if (binding.kind !== "remote") return null;
   return adeCloudInstanceIdForMachine({ hostname: binding.hostname, targetId: binding.targetId, machineKey: binding.targetId }, index);
+}
+
+/**
+ * The DAEX Cloud `instanceId` for any binding — lane cloud computers AND bare
+ * cloud computers (CTO, Scouts, personal cloud boxes) — or null. Follows the
+ * index as reads arrive.
+ */
+export function useAdeCloudInstanceIdForBinding(binding: OpenProjectBinding | null | undefined): string | null {
+  const index = useAdeCloudLaneComputers();
+  return adeCloudInstanceIdForBinding(binding, index);
+}
+
+/** The OS of a known DAEX Cloud computer (`"mac"` or `"linux"`). */
+export function adeCloudOsForInstanceId(
+  instanceId: string | null | undefined,
+  index: Pick<IndexState, "computers" | "cloudComputers" | "runners"> = state,
+): "linux" | "mac" {
+  const id = instanceId?.trim();
+  if (!id) return "linux";
+  const lane = index.computers.find((entry) => entry.instanceId === id);
+  if (lane) return lane.os === "mac" ? "mac" : "linux";
+  const box = index.cloudComputers.find((entry) => entry.instanceId === id);
+  if (box?.facts?.os === "mac") return "mac";
+  const runner = index.runners.find((entry) => entry.instanceId === id);
+  if (runner?.os === "mac") return "mac";
+  return "linux";
 }
 
 /** What the account's list last read of a computer with no lane (a scout's, `ChatPaneScope.cloudMachine`), or null. */
@@ -489,6 +517,27 @@ function runnerPriority(runner: AdeCloudRunnerComputer): number {
   return 2;
 }
 
+/** All live (non-deleting) borrowed DAEX Cloud runners owned by any chat in `chatIds`, running first. */
+export function cloudRunnersForChats(
+  chatIds: Iterable<string | null | undefined>,
+  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+): readonly AdeCloudRunnerComputer[] {
+  if (!runners.length) return EMPTY_RUNNERS;
+  const ids = new Set<string>();
+  for (const raw of chatIds) {
+    const id = raw?.trim();
+    if (id) ids.add(id);
+  }
+  if (ids.size === 0) return EMPTY_RUNNERS;
+  const matching = runners.filter((runner) => ids.has(runner.chatId) && runner.state !== "deleting");
+  if (!matching.length) return EMPTY_RUNNERS;
+  return matching.sort(
+    (a, b) => runnerPriority(a) - runnerPriority(b)
+      || ((a.os === "mac" ? 1 : 0) - (b.os === "mac" ? 1 : 0))
+      || a.instanceId.localeCompare(b.instanceId),
+  );
+}
+
 /** All live (non-deleting) borrowed DAEX Cloud runners owned by `chatId`, running first. */
 export function cloudRunnersForChat(
   chatId: string | null | undefined,
@@ -496,13 +545,42 @@ export function cloudRunnersForChat(
 ): readonly AdeCloudRunnerComputer[] {
   const id = chatId?.trim();
   if (!id) return EMPTY_RUNNERS;
-  const matching = runners.filter((runner) => runner.chatId === id && runner.state !== "deleting");
-  if (!matching.length) return EMPTY_RUNNERS;
-  return matching.sort(
-    (a, b) => runnerPriority(a) - runnerPriority(b)
-      || ((a.os === "mac" ? 1 : 0) - (b.os === "mac" ? 1 : 0))
-      || a.instanceId.localeCompare(b.instanceId),
-  );
+  return cloudRunnersForChats([id], runners);
+}
+
+export type CloudRunnerDeleteSubject = "chat" | "chats" | "lane" | "lanes" | "scout" | "items";
+
+const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
+  chat: "this chat borrowed",
+  chats: "these chats borrowed",
+  lane: "this lane's chats borrowed",
+  lanes: "these lanes' chats borrowed",
+  scout: "this scout borrowed",
+  items: "they borrowed",
+};
+
+/**
+ * First-line warning for a delete confirm when deleting chats or lanes also
+ * deletes borrowed DAEX Cloud computers. Null when none were borrowed.
+ */
+export function cloudRunnerDeleteSentence(
+  runners: readonly Pick<AdeCloudRunnerComputer, "os">[],
+  subject: CloudRunnerDeleteSubject,
+): string | null {
+  if (!runners.length) return null;
+  const by = BORROWED_BY_PHRASE[subject];
+  if (runners.length === 1) {
+    const what = runners[0]!.os === "mac" ? `the ${CLOUD_MAC_NAME}` : `the ${BRAND.CLOUD_NAME} computer`;
+    return `This also deletes ${what} ${by}. Anything saved only on it is gone.`;
+  }
+  const macCount = runners.filter((runner) => runner.os === "mac").length;
+  const linuxCount = runners.length - macCount;
+  const what = macCount === 1 && linuxCount === 1
+    ? `the ${BRAND.CLOUD_NAME} computer and ${CLOUD_MAC_NAME}`
+    : linuxCount === 0
+      ? `the ${macCount} ${BRAND.CLOUD_NAME} Macs`
+      : `the ${runners.length} ${BRAND.CLOUD_NAME} computers`;
+  return `This also deletes ${what} ${by}. Anything saved only on them is gone.`;
 }
 
 /**

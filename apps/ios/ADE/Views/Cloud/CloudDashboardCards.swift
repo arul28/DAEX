@@ -778,7 +778,8 @@ struct CloudLanesCard: View {
       words: CloudBalanceWords(store.account),
       idle: store.account?.dueForDeletion.first { $0.instanceId == machine.instanceId },
       now: store.now,
-      busy: store.busy.contains(machine.instanceId)
+      busy: store.busy.contains(machine.instanceId),
+      title: store.displayName(for: machine)
     )
     if let onOpenComputer {
       Button {
@@ -803,6 +804,8 @@ struct CloudMachineRow: View {
   var idle: CloudPhoneAccount.IdleCleanup? = nil
   let now: Date
   var busy = false
+  /// Optional resolved display title (e.g. borrowing chat's title for a borrowed computer).
+  var title: String? = nil
   /// The phone's own read carries what each computer costs now (Pricing v3).
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
@@ -833,16 +836,20 @@ struct CloudMachineRow: View {
         .frame(width: 28, height: 28)
         .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
       VStack(alignment: .leading, spacing: 3) {
+        let mark = cloudMachineMark(machine, idle: idle, now: now)
+        let shownLine = (machine.isBorrowed && mark?.text != "Borrowed")
+          ? (line.isEmpty ? "Borrowed" : "Borrowed · \(line)")
+          : line
         HStack(spacing: 6) {
-          Text(machine.displayName)
+          Text(title ?? machine.displayName)
             .font(.system(size: 15, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
-          if let mark = cloudMachineMark(machine, idle: idle, now: now) {
+          if let mark {
             ADEKitTag(text: mark.text, tone: mark.tone)
           }
         }
-        Text(line)
+        Text(shownLine)
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)

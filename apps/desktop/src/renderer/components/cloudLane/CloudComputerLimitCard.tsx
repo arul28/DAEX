@@ -23,6 +23,7 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { KeepChatsCheckbox, deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
+import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
@@ -178,6 +179,9 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
       confirm = { label: `Free up ${freeLane.laneName}`, variant: "solid", disabled: !canChange, onClick: () => run(() => freeCloudLaneWithConfirm({ instanceId: freeLane.instanceId, laneName: freeLane.laneName, confirmed: true })) };
     }
   } else if (way === "delete") {
+    const deleteRunnerWarning = deleteLane && deleteLane.hasLane !== false && !keepChats
+      ? borrowedRunnersWarningForCloudInstances([deleteLane.instanceId], "lane")
+      : null;
     step = (
       <>
         <p className="adecl-limit-step-q">Which lane?</p>
@@ -185,6 +189,7 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
         {deleteLane ? (
           <>
             <p className="adecl-limit-what">
+              {deleteRunnerWarning ? `${deleteRunnerWarning} ` : ""}
               {deleteLane.hasLane === false
                 ? "This computer has no lane, so only the computer goes."
                 : keepChats

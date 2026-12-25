@@ -1718,6 +1718,14 @@ export type LaneDeleteTeardownDeps = {
     releaseDeletingChats?: (laneId: string) => number;
     /** The lane's chats' work on other machines is removed there (not awaited). */
     releaseRemoteWorkForLane?: (laneId: string, ended: "archived" | "deleted") => void;
+    /** Non-moved-away chat and tracked CLI ids of a lane, read before delete commits. */
+    collectLaneCloudRunnerSessionIds?: (laneId: string) => string[];
+    /** Sleeps or deletes borrowed DAEX Cloud computers for sessions collected before delete/archive. */
+    releaseCloudRunnersForEndedSessions?: (sessionIds: readonly string[], ended: "archived" | "deleted") => void;
+    /** Sleeps or deletes borrowed DAEX Cloud computers for every chat/CLI in a lane. */
+    releaseCloudRunnersForLane?: (laneId: string, ended: "archived" | "deleted") => void;
+    /** Cancels pending borrowed-computer deletes when a lane's chats are unarchived. */
+    cancelCloudRunnerReleaseForSessions?: (sessionIds: readonly string[]) => void;
   };
   ptyService?: {
     countActiveForLane: (laneId: string) => number;
@@ -3604,6 +3612,12 @@ export function createLaneService({
         // Without this the reap orphans every proof artifact the lane wrote.
         const laneArtifactFiles = collectLaneArtifactFilePaths(row.id);
         const laneSessionFiles = collectLaneSessionFiles(row.id);
+        let laneCloudRunnerSessionIds: string[] = [];
+        try {
+          laneCloudRunnerSessionIds = teardownDeps?.agentChatService?.collectLaneCloudRunnerSessionIds?.(row.id) ?? [];
+        } catch (error) {
+          logger.warn("lane.reap.cloud_runner_collect_failed", { laneId: row.id, error: error instanceof Error ? error.message : String(error) });
+        }
         db.run("begin immediate");
         try {
           cleanupLaneDatabaseRows(row.id);
@@ -3615,6 +3629,13 @@ export function createLaneService({
             // surface the original error below
           }
           throw error;
+        }
+        try {
+          if (laneCloudRunnerSessionIds.length > 0) {
+            teardownDeps?.agentChatService?.releaseCloudRunnersForEndedSessions?.(laneCloudRunnerSessionIds, "deleted");
+          }
+        } catch (error) {
+          logger.warn("lane.reap.cloud_runner_release_failed", { laneId: row.id, error: error instanceof Error ? error.message : String(error) });
         }
         removed.push({ id: row.id, name: row.name, color: row.color });
         removeLaneArtifactFiles(row.id, laneArtifactFiles);
@@ -5641,7 +5662,10 @@ export function createLaneService({
   const restoreLaneSessions = (laneId: string, laneArchivedAt: string | null): void => {
     if (!laneArchivedAt) return;
     try {
-      teardownDeps?.sessionService?.unarchiveSessionsForLane(laneId, laneArchivedAt);
+      const restored = teardownDeps?.sessionService?.unarchiveSessionsForLane(laneId, laneArchivedAt) ?? [];
+      if (restored.length > 0) {
+        teardownDeps?.agentChatService?.cancelCloudRunnerReleaseForSessions?.(restored);
+      }
     } catch (error) {
       logger.warn("lane.unarchive.sessions_restore_failed", {
         laneId,
@@ -6040,6 +6064,11 @@ export function createLaneService({
       teardownDeps?.agentChatService?.releaseRemoteWorkForLane?.(laneId, "archived");
     } catch (error) {
       logger.warn("lane.archive.remote_work_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+    }
+    try {
+      teardownDeps?.agentChatService?.releaseCloudRunnersForLane?.(laneId, "archived");
+    } catch (error) {
+      logger.warn("lane.archive.cloud_runner_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     }
     // The lane's chats go with it: a chat with no lane to work in has nothing
     // to do in the Work list. Archived, not deleted — restore brings them back.
@@ -7140,6 +7169,12 @@ export function createLaneService({
         // deleted out from under rows that survived.
         const laneArtifactFiles = collectLaneArtifactFilePaths(laneId);
         const laneSessionFiles = collectLaneSessionFiles(laneId);
+        let laneCloudRunnerSessionIds: string[] = [];
+        try {
+          laneCloudRunnerSessionIds = teardownDeps?.agentChatService?.collectLaneCloudRunnerSessionIds?.(laneId) ?? [];
+        } catch (error) {
+          logger.warn("lane.delete.cloud_runner_collect_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+        }
         db.run("begin immediate");
         try {
           cleanupLaneDatabaseRows(laneId, { chatRecordsBeforeStop });
@@ -7151,6 +7186,13 @@ export function createLaneService({
             // ignore rollback failures and surface the original cleanup error
           }
           throw error;
+        }
+        try {
+          if (laneCloudRunnerSessionIds.length > 0) {
+            teardownDeps?.agentChatService?.releaseCloudRunnersForEndedSessions?.(laneCloudRunnerSessionIds, "deleted");
+          }
+        } catch (error) {
+          logger.warn("lane.delete.cloud_runner_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
         }
         const removedProofFiles = removeLaneArtifactFiles(laneId, laneArtifactFiles);
         // The chats are in Recently deleted by now: their DAEX history is kept

@@ -240,6 +240,7 @@ struct PersonalChatsList: View, Equatable {
   @State private var dismiss = SteadyDismiss()
   @FocusState private var scoutSearchFocused: Bool
   @State private var actionError: String?
+  @State private var deleteBorrowedConfirmRow: PersonalChatsModel.Row?
 
   static func == (lhs: PersonalChatsList, rhs: PersonalChatsList) -> Bool {
     lhs.inputs == rhs.inputs && lhs.sync === rhs.sync && lhs.fleet === rhs.fleet
@@ -337,6 +338,23 @@ struct PersonalChatsList: View, Equatable {
           .padding(16)
           .transition(.move(edge: .bottom).combined(with: .opacity))
       }
+    }
+    .alert(
+      "Delete this chat?",
+      isPresented: Binding(
+        get: { deleteBorrowedConfirmRow != nil },
+        set: { if !$0 { deleteBorrowedConfirmRow = nil } }
+      ),
+      presenting: deleteBorrowedConfirmRow
+    ) { row in
+      Button("Cancel", role: .cancel) { deleteBorrowedConfirmRow = nil }
+      Button("Delete", role: .destructive) {
+        deleteBorrowedConfirmRow = nil
+        Task { await perform(.delete, on: row) }
+      }
+    } message: { row in
+      let borrowed = sync.cloudBorrowedInstances(forChatId: row.entry.summary.sessionId)
+      Text(cloudBorrowedDeleteSentence(borrowed, subject: .chat) ?? "")
     }
   }
 
@@ -559,7 +577,11 @@ struct PersonalChatsList: View, Equatable {
         .disabled(!actions.contains(.unarchive))
       }
       Button(role: .destructive) {
-        Task { await perform(.delete, on: row) }
+        if !sync.cloudBorrowedInstances(forChatId: entry.summary.sessionId).isEmpty {
+          deleteBorrowedConfirmRow = row
+        } else {
+          Task { await perform(.delete, on: row) }
+        }
       } label: {
         Label("Delete", systemImage: "trash")
       }
@@ -615,12 +637,16 @@ struct PersonalChatsList: View, Equatable {
       actionError = "This chat action requires a live connection to a compatible \(Brand.name) machine."
       return
     }
+    let hadBorrowed = action == .delete && !sync.cloudBorrowedInstances(forChatId: entry.summary.sessionId).isEmpty
     do {
       try await sync.performPersonalChatAction(
         action,
         sessionId: entry.summary.sessionId,
         machineKey: entry.machineKey
       )
+      if hadBorrowed {
+        sync.refreshCloudServerIfStale(force: true)
+      }
       PersonalChatsModel.shared.noteWrite(action, on: entry)
       // Beside the list, a deleted chat must not stay open.
       if action == .delete, place.selection == .chat(entry) { place.selection = nil }

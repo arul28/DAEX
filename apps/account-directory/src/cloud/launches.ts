@@ -128,7 +128,7 @@ import type { ServerGitCheck } from "./accountVault";
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
-import { liveRunnerComputerForChat, runnerHolds, runnerSizeName } from "./runnerComputers";
+import { chatHasOwnCloudComputer, liveRunnerComputerForChat, runnerHolds, runnerSizeName } from "./runnerComputers";
 import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
@@ -2252,7 +2252,10 @@ async function handleRunnerStart(
   const rawAdProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const proofChatId = typeof rawAdProof?.chatId === "string" && ROW_ID.test(rawAdProof.chatId.trim()) ? rawAdProof.chatId.trim() : null;
   const proofMessageId = typeof rawAdProof?.messageId === "string" && ROW_ID.test(rawAdProof.messageId.trim()) ? rawAdProof.messageId.trim() : null;
-  const adProof = proofChatId && proofMessageId ? { request, chatId: proofChatId, messageId: proofMessageId } : undefined;
+  // One message lowers one computer's price: a chat on a cloud computer borrows at full price.
+  const adProof = proofChatId && proofMessageId && !(await chatHasOwnCloudComputer(env, userId, chatSessionId))
+    ? { request, chatId: proofChatId, messageId: proofMessageId }
+    : undefined;
 
   const serverEnv: Record<string, string> = {
     [CLOUD_LAUNCH_ENV.launchId]: launchId,
@@ -2748,7 +2751,7 @@ const DELETE_OWED_FREE_MS = 365 * 86_400_000;
 const DELETE_OWED_REPORT_AFTER = 10;
 const DELETE_OWED_REPORT_EVERY = 60;
 
-type DeleteOwed = { who: string; reason: string; owed: true; launchId: string; tries: number; code: string; triedAt: number };
+type DeleteOwed = { who: string; reason: string; owed: true; launchId: string | null; runnerChatId?: string; tries: number; code: string; triedAt: number };
 
 const providerCodeOf = (error: unknown): string => error instanceof CloudProviderError ? error.code : error instanceof Error ? error.name : "unknown";
 
@@ -2797,16 +2800,26 @@ async function stopOwedComputer(env: CloudEnv, provider: CloudProvider, computer
 }
 
 /**
- * Whether an owed delete still may go: its launch is still cancelled and was
- * never a keep, and the computer is still that launch's (a cancel's or a
- * Retry's keep clears `request_id`).
+ * Whether an owed delete still may go: for a cancelled launch, its launch is
+ * still cancelled and was never a keep and the computer is still that launch's
+ * (`request_id` cleared on keep); for a borrowed runner whose owner went, the
+ * computer is still that chat's runner in `cloud_chat_runners`.
  */
 async function deleteStillOwed(env: CloudEnv, computer: ComputerRow, owed: DeleteOwed): Promise<boolean> {
-  if (!launchOwnsComputer(computer, owed.launchId)) return false;
-  const launch = await env.DB.prepare(`
-    select 1 as owed from cloud_launches where launch_id = ? and user_id = ? and state = 'cancelled' and coalesce(error, '') <> ?
-  `).bind(owed.launchId, computer.user_id, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT).first<{ owed: number }>();
-  return launch != null;
+  if (owed.launchId != null) {
+    if (!launchOwnsComputer(computer, owed.launchId)) return false;
+    const launch = await env.DB.prepare(`
+      select 1 as owed from cloud_launches where launch_id = ? and user_id = ? and state = 'cancelled' and coalesce(error, '') <> ?
+    `).bind(owed.launchId, computer.user_id, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT).first<{ owed: number }>();
+    return launch != null;
+  }
+  if (owed.runnerChatId) {
+    const runner = await env.DB.prepare(`
+      select 1 as owed from cloud_chat_runners where instance_id = ? and user_id = ? and chat_id = ?
+    `).bind(computer.instance_id, computer.user_id, owed.runnerChatId).first<{ owed: number }>();
+    return runner != null;
+  }
+  return false;
 }
 
 /** An owed delete that may not go any more: the computer is the person's again, and its meter runs from now. */
@@ -2842,7 +2855,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
   const owedSql = "case when json_valid(mac_delete_after_save_json) then json_extract(mac_delete_after_save_json, '$.owed') end";
   const markSql = (path: string) => `case when json_valid(mac_delete_after_save_json) then json_extract(mac_delete_after_save_json, '${path}') end`;
   // A Mac NoMac refused outright waits `MAC_DELETE_REFUSED_RETRY_MS` between tries; deleted Macs whose after-steps failed are retried.
-  await finishAfterSteps(env, now, markSql);
+  await finishAfterSteps(env, provider, now, markSql);
   const [macs, owedRows] = await Promise.all([
     env.DB.prepare(`
       select * from cloud_computers where mac_delete_after_save_at is not null and deleted_at is null and coalesce(${owedSql}, 0) <> 1
@@ -2855,15 +2868,24 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
     `).bind(UNJOINED_PER_TICK).all<ComputerRow>(),
   ]);
   for (const computer of [...(macs.results ?? []), ...(owedRows.results ?? [])]) {
-    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; launchId?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
+    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; launchId?: unknown; runnerChatId?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
     // A person's (or an agent's) own delete of a Mac (`handleDelete`): what it runs after the delete runs here, once.
     const after = why?.after && typeof why.after === "object" ? why.after as AfterSteps : null;
     const args = {
       who: typeof why?.who === "string" ? why.who : after || why?.who === null ? null : "launch_cancel",
       reason: typeof why?.reason === "string" ? why.reason : "launch_cancelled",
     };
-    const owed: DeleteOwed | null = why?.owed === true && typeof why.launchId === "string"
-      ? { ...args, who: args.who ?? "launch_cancel", owed: true, launchId: why.launchId, tries: typeof why.tries === "number" ? why.tries : 1, code: "", triedAt: now }
+    const owed: DeleteOwed | null = why?.owed === true && (typeof why.launchId === "string" || typeof why.runnerChatId === "string")
+      ? {
+          ...args,
+          who: args.who ?? "launch_cancel",
+          owed: true,
+          launchId: typeof why.launchId === "string" ? why.launchId : null,
+          ...(typeof why.runnerChatId === "string" ? { runnerChatId: why.runnerChatId } : {}),
+          tries: typeof why.tries === "number" ? why.tries : 1,
+          code: "",
+          triedAt: now,
+        }
       : null;
     if (owed && !await deleteStillOwed(env, computer, owed)) {
       await dropDeleteOwed(env, computer, now).catch((error: unknown) => {
@@ -2873,17 +2895,23 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
     }
     try {
       await deleteComputer(env, provider, computer, args, now);
-      if (owed) logCloud("cloud.delete_owed_done", { launchId: owed.launchId, instanceId: computer.instance_id, tries: owed.tries + 1 });
-      if (after) await runAfterSteps(env, computer, after, now, why?.reason);
+      if (owed) logCloud("cloud.delete_owed_done", { launchId: owed.launchId, runnerChatId: owed.runnerChatId ?? null, instanceId: computer.instance_id, tries: owed.tries + 1 });
+      if (after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
     } catch (error) {
       if (owed) {
+        if (isMacRow(computer) && error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE && await macStoppedForDelete(env, computer.instance_id)) {
+          await env.DB.prepare("update cloud_computers set mac_delete_after_save_json = ? where instance_id = ? and deleted_at is null and mac_delete_after_save_at = ?")
+            .bind(JSON.stringify(args), computer.instance_id, computer.mac_delete_after_save_at).run();
+          logCloud("cloud.mac_delete_after_save", { userId: computer.user_id, instanceId: computer.instance_id, reason: args.reason });
+          continue;
+        }
         const tries = owed.tries + 1;
         const code = providerCodeOf(error);
         await env.DB.prepare("update cloud_computers set mac_delete_after_save_json = ? where instance_id = ? and deleted_at is null and mac_delete_after_save_at = ?")
           .bind(JSON.stringify({ ...owed, tries, code, triedAt: now }), computer.instance_id, computer.mac_delete_after_save_at).run();
-        logCloud("cloud.delete_owed_try_failed", { launchId: owed.launchId, instanceId: computer.instance_id, tries, code });
+        logCloud("cloud.delete_owed_try_failed", { launchId: owed.launchId, runnerChatId: owed.runnerChatId ?? null, instanceId: computer.instance_id, tries, code });
         if (tries === DELETE_OWED_REPORT_AFTER || (tries > DELETE_OWED_REPORT_AFTER && (tries - DELETE_OWED_REPORT_AFTER) % DELETE_OWED_REPORT_EVERY === 0)) {
-          reportCloudFailure("cloud.delete_owed_stuck", { launchId: owed.launchId, instanceId: computer.instance_id, tries, code });
+          reportCloudFailure("cloud.delete_owed_stuck", { launchId: owed.launchId, runnerChatId: owed.runnerChatId ?? null, instanceId: computer.instance_id, tries, code });
         }
         await stopOwedComputer(env, provider, computer, now);
         continue;
@@ -2952,7 +2980,7 @@ async function setMarkFacts(env: CloudEnv, computer: Pick<ComputerRow, "instance
  * ran: `afterDone` then. A failure stays for the next tick (`finishAfterSteps`), reported on the first and every
  * `AFTER_STEPS_REPORT_EVERY` more. Never throws.
  */
-async function runAfterSteps(env: CloudEnv, computer: ComputerRow, after: AfterSteps, now: number, reason?: unknown): Promise<void> {
+async function runAfterSteps(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, after: AfterSteps, now: number, reason?: unknown): Promise<void> {
   try {
     // The lane and key as at the delete: the close clears the row's lane.
     const text = (value: unknown, fallback: string | null | undefined) => (typeof value === "string" ? value : fallback ?? null);
@@ -2970,6 +2998,7 @@ async function runAfterSteps(env: CloudEnv, computer: ComputerRow, after: AfterS
       { ...computer, lane_id: text(after.laneId, computer.lane_id), machine_key: text(after.machineKey, computer.machine_key) },
       after.personDeletedLane === true,
       afterDeleteOptionsFor(effectiveReason, after),
+      { provider, now },
     );
     // Done only when every step went: a step that failed is tried again at the next tick.
     if (!finished) throw new Error("A step after the delete didn't finish.");
@@ -2988,7 +3017,7 @@ async function runAfterSteps(env: CloudEnv, computer: ComputerRow, after: AfterS
  * Deleted Macs whose after-steps (`runAfterSteps`) haven't run to the end: tried again, a share of the tick, the
  * longest waiting first (by the last try, else the mark), so rows that keep failing never hold the rest back.
  */
-async function finishAfterSteps(env: CloudEnv, now: number, markSql: (path: string) => string): Promise<void> {
+async function finishAfterSteps(env: CloudEnv, provider: CloudProvider, now: number, markSql: (path: string) => string): Promise<void> {
   const rows = (await env.DB.prepare(`
     select * from cloud_computers where deleted_at is not null and mac_delete_after_save_at is not null
       and ${markSql("$.after")} is not null and ${markSql("$.afterDone")} is null
@@ -2996,7 +3025,7 @@ async function finishAfterSteps(env: CloudEnv, now: number, markSql: (path: stri
   `).bind(UNJOINED_PER_TICK).all<ComputerRow>()).results ?? [];
   for (const computer of rows) {
     const why = parseJsonColumn<{ after?: AfterSteps; reason?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.instance_id, column: "mac_delete_after_save_json" });
-    await runAfterSteps(env, computer, why?.after ?? {}, now, why?.reason);
+    await runAfterSteps(env, provider, computer, why?.after ?? {}, now, why?.reason);
   }
 }
 

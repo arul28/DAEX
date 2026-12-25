@@ -2060,7 +2060,8 @@ struct WorkSessionDestinationContent: View {
       CloudLaneHeaderStateButton(
         fleetKey: sessionCloudMachineKey,
         turnRunning: chatTurnRuns,
-        connectionState: sessionHeaderConnectionState
+        connectionState: sessionHeaderConnectionState,
+        chatId: sessionId
       )
       // The chat's machine is short of memory; hidden while it is healthy.
       MachineMemoryStressHeaderButton(fleetKey: sessionCloudMachineKey, machineName: syncService.chatMachineName(sessionId: sessionId))
@@ -2089,7 +2090,8 @@ struct WorkSessionDestinationContent: View {
       fleetKey: sessionCloudMachineKey,
       inToolbar: true,
       turnRunning: chatTurnRuns,
-      connectionState: sessionHeaderConnectionState
+      connectionState: sessionHeaderConnectionState,
+      chatId: sessionId
     )
     MachineMemoryStressHeaderButton(fleetKey: sessionCloudMachineKey, machineName: syncService.chatMachineName(sessionId: sessionId), inToolbar: true)
     if let shareState = chatLaneShareState {
@@ -3547,13 +3549,20 @@ struct WorkSessionDestinationContent: View {
       } message: {
         Text("The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.")
       }
-      .alert("Delete this session?", isPresented: $savedCopyDeleteConfirmPresented) {
+      .alert(
+        session.map { isChatSession($0) ? "Delete this chat?" : "Delete this session?" } ?? "Delete this chat?",
+        isPresented: $savedCopyDeleteConfirmPresented
+      ) {
         Button("Cancel", role: .cancel) {}
         Button("Delete", role: .destructive) {
           Task { await deleteCurrentChatSession(confirmed: true) }
         }
       } message: {
-        Text("Its computer was deleted, so this can't be undone.")
+        let borrowed = syncService.cloudBorrowedInstances(forChatId: sessionId)
+        let base = syncService.cloudSessionRest(sessionId) == .deleted
+          ? "Its computer was deleted, so this can't be undone."
+          : ""
+        Text(cloudPrependingBorrowedDelete(borrowed, subject: .chat, to: base))
       }
       .alert("Rename session", isPresented: $sessionActionRenamePresented) {
         TextField("Title", text: $sessionActionRenameText)

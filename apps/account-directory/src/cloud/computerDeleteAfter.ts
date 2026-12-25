@@ -1,6 +1,9 @@
+import type { CloudWaitUntil } from "./analytics";
 import { deleteSavedChatsForLaneEverywhere, deleteSavedDataForMachine } from "./chats";
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { deleteMentionSnapshotsForMachineStatement } from "./mentionSnapshots";
+import type { CloudProvider } from "./provider";
+import { releaseBorrowedComputersForDeletedComputer } from "./runnerComputers";
 import { reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /** Another live, unmarked computer of the same account holding this `machine_key` or `lane_id`. */
@@ -52,13 +55,18 @@ export async function afterComputerDeleted(
   computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
   personDeletedLane: boolean,
   options: AfterDeleteOptions = {},
+  runtime?: { provider?: CloudProvider | null; now?: number; waitUntil?: CloudWaitUntil },
 ): Promise<boolean> {
   // Only the person's delete takes the lane's backups. A failed create, a cancelled
   // launch, a move or a cleanup also keeps no lane, but the backup may be the lane's only copy.
   const backupsOk = options.keepBackups || await deleteBackupsOrReport(env, computer, personDeletedLane);
-  const dataOk = options.keepChats
-    ? true
-    : await deleteSavedDataWithComputer(env, computer, personDeletedLane);
+  let dataOk = true;
+  if (!options.keepChats) {
+    // Release borrowed computers of chats that lived here BEFORE deleting saved copies;
+    // if finding/marking fails, keep the saved copies so `finishAfterSteps` retries cleanly.
+    const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, personDeletedLane, runtime);
+    dataOk = runnersOk && await deleteSavedDataWithComputer(env, computer, personDeletedLane);
+  }
   // The @ menu it saved lists its lane's files: it goes with a delete that keeps no lane.
   const menusOk = computer.machine_key ? await deleteMenusWithComputer(env, computer) : true;
   // When a launched scout is deleted, also purge saved chats and backups kept from earlier

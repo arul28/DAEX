@@ -661,9 +661,13 @@ private struct PrDetailPage: View, Equatable {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(cleanupChoice == .archive
-        ? "The lane leaves the Lanes list. Its chats stay in history."
-        : "Deletes the lane's worktree, its local branch and \(currentPr.headBranch.isEmpty ? "the remote branch" : currentPr.headBranch) on GitHub.")
+      if cleanupChoice == .archive {
+        Text("The lane leaves the Lanes list. Its chats stay in history.")
+      } else {
+        let borrowed = syncService.cloudBorrowedInstances(forLaneId: currentPr.laneId)
+        let base = "Deletes the lane's worktree, its local branch and \(currentPr.headBranch.isEmpty ? "the remote branch" : currentPr.headBranch) on GitHub."
+        Text(cloudPrependingBorrowedDelete(borrowed, subject: .lane, to: base))
+      }
     }
     .alert(
       stackMergeCount > 1 ? "Merge \(stackMergeCount) stacked PRs?" : "Merge this stacked PR?",

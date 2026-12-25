@@ -23,6 +23,7 @@ import {
 } from "./services/projects/projectRootAccessMonitor";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
 import type { RemoteWorkChatEnded, RemoteWorkTurnRelease } from "../../desktop/src/shared/chatRemoteWork";
+import { cloudRunnerReleaser } from "../../desktop/src/main/services/adeCloud/cloudRunnerRelease";
 import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
@@ -4502,6 +4503,9 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.releaseRemoteWorkOfEndedChat
           ? { onRemoteWorkChatEnded: args.releaseRemoteWorkOfEndedChat }
           : {}),
+        // The brain registers one releaser (`cli.ts`), so project, personal and scout chats all reach it.
+        onCloudRunnerChatEnded: (event) => cloudRunnerReleaser()?.chatEnded(event),
+        onCloudRunnerChatReopened: (sessionId) => cloudRunnerReleaser()?.chatReopened(sessionId),
         onRemoteWorkStarted: (event) => captureRemoteWorkAnalytics({
           analytics: productAnalyticsService,
           projectId,
@@ -5103,6 +5107,10 @@ export async function createAdeRuntime(args: {
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
         releaseRemoteWorkForLane: (laneId, ended) => agentChatService.releaseRemoteWorkForLane(laneId, ended),
+        collectLaneCloudRunnerSessionIds: (laneId) => agentChatService.collectLaneCloudRunnerSessionIds(laneId),
+        releaseCloudRunnersForEndedSessions: (sessionIds, ended) => agentChatService.releaseCloudRunnersForEndedSessions(sessionIds, ended),
+        releaseCloudRunnersForLane: (laneId, ended) => agentChatService.releaseCloudRunnersForLane(laneId, ended),
+        cancelCloudRunnerReleaseForSessions: (sessionIds) => agentChatService.cancelCloudRunnerReleaseForSessions(sessionIds),
       };
       lateSettle.bind(createSettleWiring({
         agentChatService,

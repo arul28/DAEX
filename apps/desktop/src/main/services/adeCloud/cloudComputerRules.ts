@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
-import { CLOUD_MAC_SHAPE } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_MAC_SHAPE, type CloudComputerOs } from "../../../../../account-directory/src/cloud/contract";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { cloudMemoryKillResizeHint } from "./cloudMemoryKillNotice";
 
@@ -37,6 +37,56 @@ export function isAdeCloudComputer(env: NodeJS.ProcessEnv = process.env): boolea
 /** Whether this ADE runs on a DAEX Cloud Mac (its drive's `boot.sh` sets the id). */
 export function isAdeCloudMac(env: NodeJS.ProcessEnv = process.env): boolean {
   return isCloudMacInstanceId(env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "");
+}
+
+/** Which OS this DAEX Cloud computer runs, or null on the person's own machine. */
+export function adeCloudComputerOs(env: NodeJS.ProcessEnv = process.env): CloudComputerOs | null {
+  if (!isAdeCloudComputer(env)) return null;
+  return isAdeCloudMac(env) ? "mac" : "linux";
+}
+
+/**
+ * Whether a chat on this computer may borrow a DAEX Cloud runner of `targetOs`.
+ * On the person's own machine (`hostCloudOs === null`), both Linux and Mac are
+ * allowed. On a DAEX Cloud computer, only the other OS is allowed: borrowing
+ * the same OS as the computer the chat already runs on stays refused.
+ */
+export function canBorrowCloudRunnerOs(
+  targetOs: CloudComputerOs,
+  hostCloudOs: CloudComputerOs | null = adeCloudComputerOs(),
+): boolean {
+  return hostCloudOs === null || hostCloudOs !== targetOs;
+}
+
+/**
+ * Why this computer refuses borrowing a DAEX Cloud runner of `targetOs`, or
+ * null when borrowing is allowed. Single source of truth shared by `daex
+ * devices use`, `--machine cloud`, and `cloud.runner_ensure`.
+ */
+export function cloudRunnerSameOsRefusal(input: {
+  targetOs: CloudComputerOs;
+  hostCloudOs?: CloudComputerOs | null;
+  surface: "devices_use" | "machine_cloud" | "runner_ensure";
+  deviceKind?: "ios" | "android" | "screen" | "app" | null;
+  /** Whether passing `--os <other>` would work for this command/device. */
+  canUseOtherOs?: boolean;
+}): string | null {
+  const hostCloudOs = input.hostCloudOs !== undefined ? input.hostCloudOs : adeCloudComputerOs();
+  if (canBorrowCloudRunnerOs(input.targetOs, hostCloudOs) || hostCloudOs === null) return null;
+  const hostLabel = hostCloudOs === "mac" ? "Mac" : "Linux";
+  const otherOs: CloudComputerOs = hostCloudOs === "mac" ? "linux" : "mac";
+  const otherLabel = otherOs === "mac" ? `a ${BRAND.CLOUD_NAME} Mac` : `a ${BRAND.CLOUD_NAME} Linux computer`;
+  if (input.surface === "devices_use") {
+    const kind = input.deviceKind ?? "app";
+    const canOther = input.canUseOtherOs ?? (kind === "app" || kind === "screen");
+    return `This chat already runs on ${BRAND.CLOUD_NAME} (${hostLabel}). Use ${BRAND.CLI} devices use ${kind}@here for this computer${canOther ? `, or pass --os ${otherOs} to borrow ${otherLabel}` : ""}.`;
+  }
+  if (input.surface === "machine_cloud") {
+    const canOther = input.canUseOtherOs === true;
+    return `This chat already runs on ${BRAND.CLOUD_NAME} (${hostLabel}). Run the command directly here (leave out --machine cloud)${canOther ? `, or add --os ${otherOs} to borrow ${otherLabel}` : ""}.`;
+  }
+  const toolsLabel = hostCloudOs === "mac" ? "macOS" : "Linux";
+  return `This chat already runs on ${BRAND.CLOUD_NAME} (${hostLabel}). Run ${toolsLabel} tools directly here instead of starting a second ${hostLabel} runner (or pass --os ${otherOs} to borrow ${otherLabel}).`;
 }
 
 /**

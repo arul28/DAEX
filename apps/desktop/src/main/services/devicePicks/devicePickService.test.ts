@@ -25,7 +25,9 @@ import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { createApplePlanResolver } from "../apple/applePlanResolver";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
+import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { createDevicePicks } from "./devicePickRuntime";
+import { borrowedMacFact, listDevicePlaces } from "./devicePlaces";
 import { createDevicePickService, type DevicePickServiceDeps, type WherePlace } from "./devicePickService";
 import { createDevicePickStore } from "./devicePickStore";
 
@@ -462,5 +464,74 @@ describe("the person's device pick", () => {
     });
     expect(runtime.resolve({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "chat" });
     await expect(runtime.authorize({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1", target: "here" })).rejects.toThrow(new RegExp(`--machine ${STUDIO}`));
+  });
+
+  it("offers only the opposite OS at full price on cloud computers and keeps personal online Macs recommended first", () => {
+    const cloudStatus = {
+      hours: { left: 10, extraHours: { enabled: false } },
+      computers: { inUse: 1, awake: 1, limit: 3 },
+      mac: {
+        label: "Mac",
+        shape: "6 CPU · 8 GB · 20 GB drive",
+        ratePerMinute: 0.5,
+        creditsPerMinute: 4,
+        rate: "4 credits a minute with ads · 5 with no ads",
+        timeLeft: "2 h",
+        startsIn: "in a minute or two",
+        summary: "A macOS computer.",
+        keeps: "Only its drive is kept.",
+      },
+      sizes: [
+        { id: "large", label: "Large", kind: "full", cpu: 4, memoryGb: 16, hoursRate: 2.5, usesHours: true, isDefault: false },
+      ],
+      pricing: {
+        creditScale: 10,
+        ads: { available: true, on: true, discountPct: 20, sentence: "Ads are on", setting: "Settings" },
+        sizes: [{ id: "large", price: "20 credits an hour with ads · 25 with no ads" }],
+        computers: [],
+        iphone: null,
+      },
+    } as unknown as CloudAccountStatus;
+    const onlineMac = { machineKey: STUDIO, name: "Mac Studio", platform: "darwin", online: true, isSelf: false, isCloud: false };
+    const hereLinux = { able: false, setUp: false, name: "Cloud Linux", machineKey: SELF };
+
+    // Cloud Linux: Mac work offers DAEX Cloud Mac at full price (5 credits a minute), after personal online Mac; Android hides Cloud Linux.
+    const linuxMacPlaces = listDevicePlaces({
+      kind: "mac", here: hereLinux, computers: [onlineMac], cloud: cloudStatus,
+      ownCloud: { linux: null, mac: null }, hostCloudOs: "linux",
+    });
+    expect(linuxMacPlaces.map((p) => p.place)).toEqual([`machine:${STUDIO}`, "cloud-mac"]);
+    expect(linuxMacPlaces[0]!.option.recommended).toBe(true);
+    const cloudMacPlace = linuxMacPlaces[1]!;
+    expect(cloudMacPlace.option.recommended).toBe(false);
+    expect(cloudMacPlace.option.costBadge).toBe("5 credits a minute");
+    expect(cloudMacPlace.priceKey).toBe("credits|5|5 credits a minute");
+    expect(cloudMacPlace.option.needs?.some((line) => /second computer.*full price/i.test(line))).toBe(true);
+
+    const linuxAndroidPlaces = listDevicePlaces({
+      kind: "android", here: hereLinux, computers: [], cloud: cloudStatus,
+      ownCloud: { linux: null, mac: null }, hostCloudOs: "linux",
+    });
+    expect(linuxAndroidPlaces.some((p) => p.place === "cloud-linux")).toBe(false);
+
+    // Cloud Mac: Android offers Cloud Linux at full price (25 credits an hour); Mac work hides Cloud Mac.
+    const macAndroidPlaces = listDevicePlaces({
+      kind: "android", here: hereLinux, computers: [], cloud: cloudStatus,
+      ownCloud: { linux: null, mac: null }, hostCloudOs: "mac",
+    });
+    const cloudLinuxPlace = macAndroidPlaces.find((p) => p.place === "cloud-linux");
+    expect(cloudLinuxPlace?.option.costBadge).toBe("25 credits an hour");
+    expect(cloudLinuxPlace?.option.costBadge).not.toMatch(/with ads|20 credits/i);
+    expect(cloudLinuxPlace?.option.needs?.some((line) => /second computer.*full price/i.test(line))).toBe(true);
+
+    const macMacPlaces = listDevicePlaces({
+      kind: "mac", here: { able: true, setUp: true, name: "Cloud Mac", machineKey: SELF }, computers: [], cloud: cloudStatus,
+      ownCloud: { linux: null, mac: null }, hostCloudOs: "mac",
+    });
+    expect(macMacPlaces.some((p) => p.place === "cloud-mac")).toBe(false);
+    expect(borrowedMacFact(cloudStatus, null, "mac")).toBeNull();
+
+    // Person's own machine: keeps ad-inclusive label unchanged.
+    expect(borrowedMacFact(cloudStatus, null, null)?.rateLabel).toBe("4 credits a minute with ads · 5 with no ads");
   });
 });

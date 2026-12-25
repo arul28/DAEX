@@ -351,40 +351,53 @@ export function CardFooter({ left, right }: { left: ReactNode; right?: ReactNode
   );
 }
 
-/** Below this width the pane's header shows the pill as its OS mark and dot. */
+/** Below this width the pane's header shows a single pill as its OS mark and dot. */
 const PILL_COMPACT_BELOW_PX = 560;
+/** Below this width a multi-pill cluster (lane + borrowed computer) collapses so it never pushes other header buttons out. */
+const PILL_MULTI_COMPACT_BELOW_PX = 760;
 
 /**
  * Compact while the pane around the pill is narrow (a chat pane in a split,
- * not only a narrow window): one resize observer on the nearest wide
- * ancestor. No timer, no read: it fires only when that pane resizes.
+ * not only a narrow window): one resize observer on the header that marks
+ * itself `data-pill-pane`, else on the nearest wide ancestor. Never on the
+ * header's own button cluster: that is as wide as the pills it would shrink.
+ * No timer, no read: it fires only when that pane resizes.
  */
-function useCompactPill() {
+function useCompactPill(multi: boolean) {
   const ref = useRef<HTMLButtonElement | null>(null);
   const [compact, setCompact] = useState(false);
+  const threshold = multi ? PILL_MULTI_COMPACT_BELOW_PX : PILL_COMPACT_BELOW_PX;
   useEffect(() => {
     const pill = ref.current;
     if (!pill || typeof ResizeObserver === "undefined") return undefined;
-    // The pane is the first ancestor much wider than the header's own button cluster.
-    let pane: HTMLElement | null = pill.parentElement;
-    for (let depth = 0; pane && depth < 8 && pane.offsetWidth < pill.offsetWidth * 4; depth += 1) pane = pane.parentElement;
+    let pane = pill.closest<HTMLElement>("[data-pill-pane]");
+    if (!pane) {
+      const minPaneWidth = (pill.closest<HTMLElement>(".adecm-pill-group") ?? pill).offsetWidth * 4;
+      pane = pill.parentElement;
+      for (let depth = 0; pane && pane !== document.body && depth < 8 && pane.offsetWidth < minPaneWidth; depth += 1) {
+        pane = pane.parentElement;
+      }
+    }
     if (!pane) return undefined;
-    const observer = new ResizeObserver(([entry]) => setCompact((entry?.contentRect.width ?? Infinity) < PILL_COMPACT_BELOW_PX));
+    const observer = new ResizeObserver(([entry]) => setCompact((entry?.contentRect.width ?? Infinity) < threshold));
     observer.observe(pane);
     return () => observer.disconnect();
-  }, []);
+  }, [threshold]);
   return { ref, compact };
 }
 
 /**
- * The Dusk status pill: "Linux · Awake", "Mac · On", "iPhone · On" with the
- * OS mark and a state dot (amber or red while something needs a look), only
- * the mark and the dot in a narrow pane. `buttonProps`: the trigger's own
- * (an anchored menu's or a sheet's).
+ * The Dusk status pill: "Linux · Awake", "Mac · On", "Mac · borrowed · On",
+ * "iPhone · On" with the OS mark and a state dot (amber or red while something
+ * needs a look), only the mark and the dot in a narrow pane. `buttonProps`:
+ * the trigger's own (an anchored menu's or a sheet's).
  */
 export function DuskPill({
   glyph,
   os,
+  tag,
+  borrowed = false,
+  multi = false,
   stateWord,
   power,
   alert,
@@ -395,6 +408,12 @@ export function DuskPill({
 }: {
   glyph: ReactNode;
   os: string;
+  /** Optional middle word when multiple pills show side by side (e.g. "borrowed"). */
+  tag?: string;
+  /** Subtle visual distinction for a borrowed computer pill when shown beside another pill. */
+  borrowed?: boolean;
+  /** True when two or more cloud pills sit side by side in the header. */
+  multi?: boolean;
   stateWord: string;
   power: CloudLanePower | "warn";
   alert?: "warn" | "crit";
@@ -403,7 +422,7 @@ export function DuskPill({
   label: string;
   title: string;
 }) {
-  const { ref: compactRef, compact } = useCompactPill();
+  const { ref: compactRef, compact } = useCompactPill(multi);
   const { ref: triggerRef, ...rest } = buttonProps;
   return (
     <button
@@ -418,6 +437,7 @@ export function DuskPill({
       data-power={power}
       data-alert={alert}
       data-size={size}
+      data-borrowed={borrowed || undefined}
       data-compact={compact || undefined}
       aria-label={label}
       title={title}
@@ -425,6 +445,12 @@ export function DuskPill({
       <span className="adecm-pill-os" aria-hidden="true">{glyph}</span>
       <span className="adecm-pill-label">
         {os}
+        {tag ? (
+          <>
+            <span aria-hidden="true">·</span>
+            <em className="adecm-pill-tag">{tag}</em>
+          </>
+        ) : null}
         <span aria-hidden="true">·</span>
         {stateWord}
       </span>

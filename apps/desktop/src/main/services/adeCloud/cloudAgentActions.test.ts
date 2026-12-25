@@ -750,9 +750,19 @@ describe("ADE Cloud agent actions: approvals", () => {
         runnerChatId: string;
       }>;
       savedDefaultTier?: "small" | "medium" | "large" | "xlarge";
+      macAdCreditMilliPerMinute?: number;
+      pricing?: Record<string, unknown>;
+      chatEnded?: (chatSessionId: string) => boolean;
+      devicePicks?: CloudAgentActionDeps["devicePicks"];
+      apiOverrides?: {
+        startLaunch?: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        launchStatus?: (launchId: string) => Promise<Record<string, unknown>>;
+        cancelLaunch?: (launchId: string) => Promise<{ keptComputerId?: string | null }>;
+      };
     } = {}) {
       const env = setup(options);
       const launchPayloads: Array<Record<string, unknown>> = [];
+      const cancelledLaunches: string[] = [];
       const machinesList: Array<Record<string, unknown>> = (options.runners ?? []).map((runner) => ({
         instanceId: runner.instanceId,
         name: runner.os === "mac" ? CLOUD_MAC_NAME : "DAEX Cloud",
@@ -767,18 +777,35 @@ describe("ADE Cloud agent actions: approvals", () => {
         status: runner.state,
         runnerChatId: runner.runnerChatId,
       }));
-      const accountState = options.macOffered
-        ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
-        : { hours: { state: "none" }, catalog: cloudCatalog({ pro: false, max: false }) };
+      const macOffer = options.macAdCreditMilliPerMinute != null
+        ? { ...MAC_OFFER, adCreditMilliPerMinute: options.macAdCreditMilliPerMinute }
+        : MAC_OFFER;
+      const accountState = {
+        hours: { state: "none" },
+        catalog: options.macOffered
+          ? { ...cloudCatalog({ pro: false, max: false }), mac: macOffer }
+          : cloudCatalog({ pro: false, max: false }),
+        ...(options.pricing ? { pricing: options.pricing } : {}),
+      };
       const runnerDeps: CloudAgentActionDeps = {
         ...env.deps,
         ...(options.savedDefaultTier ? { savedDefaultTier: () => options.savedDefaultTier } : {}),
+        ...(options.chatEnded ? { chatEnded: options.chatEnded } : {}),
+        ...(options.devicePicks ? { devicePicks: options.devicePicks } : {}),
         machines: {
           ...env.deps.machines,
           list: async () => ({ state: "ok", runningCount: machinesList.filter((m) => m.state === "running").length, machines: machinesList, account: accountState }) as never,
           account: async () => accountState as unknown as CloudAccountState,
           run: async (action: { action: string; instanceId?: string; machineKey?: string | null }) => {
             env.ran.push(`${action.action}:${action.instanceId ?? ""}:${action.machineKey ?? ""}`);
+            if (action.action === "wake") {
+              const target = machinesList.find((m) => m.instanceId === action.instanceId);
+              if (target) {
+                target.state = "running";
+                target.status = "running";
+                target.machineKey = target.machineKey ?? "mk_woken";
+              }
+            }
             return { ok: true, message: "ok" } as never;
           },
         },
@@ -787,6 +814,7 @@ describe("ADE Cloud agent actions: approvals", () => {
           api: () => ({
             startLaunch: async (payload: Record<string, unknown>) => {
               launchPayloads.push(payload);
+              if (options.apiOverrides?.startLaunch) return await options.apiOverrides.startLaunch(payload);
               machinesList.push({
                 instanceId: "inst_runner_new",
                 name: String(payload.name ?? "DAEX Cloud"),
@@ -803,12 +831,20 @@ describe("ADE Cloud agent actions: approvals", () => {
               });
               return { launchId: payload.launchId, state: "done", instanceId: "inst_runner_new" };
             },
-            launchStatus: async (launchId: string) => ({ launchId, state: "done", instanceId: "inst_runner_new" }),
+            launchStatus: async (launchId: string) => (
+              options.apiOverrides?.launchStatus
+                ? await options.apiOverrides.launchStatus(launchId)
+                : { launchId, state: "done", instanceId: "inst_runner_new" }
+            ),
+            cancelLaunch: async (launchId: string) => {
+              cancelledLaunches.push(launchId);
+              return options.apiOverrides?.cancelLaunch ? await options.apiOverrides.cancelLaunch(launchId) : {};
+            },
           }) as never,
         },
       };
       const bundle = buildCloudAgentActionsBundle(runnerDeps);
-      return { ...env, actions: bundle.actions, launchPayloads };
+      return { ...env, actions: bundle.actions, launchPayloads, cancelledLaunches };
     }
 
     it("requires approval to start a new paid runner and blocks start when declined", async () => {
@@ -858,17 +894,147 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(delApproved.ran).toEqual(["delete:r_1:mk_r1"]);
     });
 
-    it("refuses starting a runner when this brain is itself running on DAEX Cloud", async () => {
+    it("refuses same-OS runner on DAEX Cloud, allows the other OS with an honest full-price card", async () => {
+      const CLOUD_LINUX_ID = "abcde12345";
+      const CLOUD_MAC_ID = `mac${"0123456789abcdef".repeat(2)}`;
+      const pricingWithAds = {
+        creditScale: 10,
+        ads: { available: true, on: true, startsOn: true, noticeSeen: true, discountPct: 20, windowMinutes: 30 },
+        computers: [],
+        phone: null,
+      };
       const prev = process.env.ADE_CLOUD_INSTANCE_ID;
-      process.env.ADE_CLOUD_INSTANCE_ID = "inst_cloud_self";
       try {
-        const env = setupRunner({ level: "ask", answer: "yes" });
-        await expect(env.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud/i);
-        expect(env.launchPayloads).toEqual([]);
+        // 1. Linux cloud chat: Linux refused, Mac allowed with full price only (no ad discount).
+        process.env.ADE_CLOUD_INSTANCE_ID = CLOUD_LINUX_ID;
+        const linuxEnv = setupRunner({
+          level: "ask",
+          answer: "yes",
+          macOffered: true,
+          macAdCreditMilliPerMinute: 400,
+          pricing: pricingWithAds,
+        });
+        await expect(linuxEnv.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud \(Linux\)/i);
+        expect(linuxEnv.launchPayloads).toEqual([]);
+
+        const macRes = await linuxEnv.actions.runner_ensure({ os: "mac", approval: agent }) as { instanceId: string; os: string; created: boolean };
+        expect(macRes).toEqual(expect.objectContaining({ instanceId: "inst_runner_new", os: "mac", created: true }));
+        const startCard = linuxEnv.cardRequests[0]?.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
+        expect(startCard.specsLine).toContain("5 credits a minute");
+        expect(startCard.specsLine).not.toMatch(/4 credits|with ads/i);
+        expect(startCard.detailLine).toMatch(/second computer/i);
+        expect(startCard.detailLine).toMatch(/plan's computers/i);
+        expect(startCard.detailLine).toMatch(/ads cover its own computer/i);
+        expect(linuxEnv.cardBodies[0]).not.toMatch(/stays local/i);
+
+        // Wake of an asleep borrowed Mac on cloud Linux: full price only, no "plan's computers" claim.
+        const wakeEnv = setupRunner({
+          level: "ask",
+          answer: "yes",
+          macOffered: true,
+          macAdCreditMilliPerMinute: 400,
+          pricing: pricingWithAds,
+          runners: [{ instanceId: "mac_asleep", machineKey: "mk_mac_1", os: "mac", state: "stopped", runnerChatId: "chat_1" }],
+        });
+        await wakeEnv.actions.runner_ensure({ os: "mac", approval: agent });
+        const wakeCard = wakeEnv.cardRequests[0]?.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
+        expect(wakeCard.specsLine).toContain("5 credits a minute");
+        expect(wakeCard.specsLine).not.toMatch(/4 credits|with ads/i);
+        expect(wakeCard.detailLine).toMatch(/second computer/i);
+        expect(wakeCard.detailLine).toMatch(/ads cover its own computer/i);
+        expect(wakeCard.detailLine).not.toMatch(/plan's computers/i);
+
+        // Delete card on a cloud computer does not say "your local chat and code on this machine".
+        await wakeEnv.actions.runner_stop({ delete: true, approval: agent });
+        expect(wakeEnv.cardBodies[1]).not.toMatch(/your local chat and code on this machine/i);
+
+        // When a device pick already approved cloud-mac at the full price, starting via deviceKind asks no second card.
+        const authorized = vi.fn(async () => ({ picked: true }));
+        const pickedEnv = setupRunner({
+          level: "ask",
+          answer: "no",
+          macOffered: true,
+          macAdCreditMilliPerMinute: 400,
+          pricing: pricingWithAds,
+          devicePicks: async () => ({ authorize: authorized, resolve: () => null }) as never,
+        });
+        const pickedRes = await pickedEnv.actions.runner_ensure({ os: "mac", deviceKind: "ios", approval: agent }) as { instanceId: string };
+        expect(pickedRes.instanceId).toBe("inst_runner_new");
+        expect(authorized).toHaveBeenCalledTimes(1);
+        expect(pickedEnv.cards).toEqual([]);
+
+        // 2. Mac cloud chat: Mac refused, Linux allowed with full price only.
+        process.env.ADE_CLOUD_INSTANCE_ID = CLOUD_MAC_ID;
+        const macHostEnv = setupRunner({
+          level: "ask",
+          answer: "yes",
+          macOffered: true,
+          macAdCreditMilliPerMinute: 400,
+          pricing: pricingWithAds,
+        });
+        await expect(macHostEnv.actions.runner_ensure({ os: "mac", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud \(Mac\)/i);
+        expect(macHostEnv.launchPayloads).toEqual([]);
+        const linuxRes = await macHostEnv.actions.runner_ensure({ os: "linux", size: "medium", approval: agent }) as { instanceId: string; os: string };
+        expect(linuxRes).toEqual(expect.objectContaining({ instanceId: "inst_runner_new", os: "linux" }));
+        const linuxStartCard = macHostEnv.cardRequests[0]?.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
+        expect(linuxStartCard.specsLine).toContain("10 credits an hour");
+        expect(linuxStartCard.specsLine).not.toMatch(/with ads/i);
+        expect(linuxStartCard.detailLine).toMatch(/second computer/i);
+        expect(linuxStartCard.detailLine).toMatch(/plan's computers/i);
+        expect(linuxStartCard.detailLine).toMatch(/ads cover its own computer/i);
+
+        // 3. Local chat keeps ad-discounted Mac price and local wording unchanged.
+        delete process.env.ADE_CLOUD_INSTANCE_ID;
+        const localEnv = setupRunner({
+          level: "ask",
+          answer: "yes",
+          macOffered: true,
+          macAdCreditMilliPerMinute: 400,
+          pricing: pricingWithAds,
+        });
+        await localEnv.actions.runner_ensure({ os: "mac", approval: agent });
+        const localCard = localEnv.cardRequests[0]?.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata;
+        expect(localCard.specsLine).toContain("4 credits a minute with ads");
+        expect(localEnv.cardBodies[0]).toMatch(/stays local/i);
       } finally {
         if (prev === undefined) delete process.env.ADE_CLOUD_INSTANCE_ID;
         else process.env.ADE_CLOUD_INSTANCE_ID = prev;
       }
+    });
+
+    it("cancels an in-flight launch or deletes a just-finished runner when the chat ends", async () => {
+      // Case A: chat deleted while launch is polling (`state: "making"`).
+      let ended = false;
+      const pollEnv = setupRunner({
+        level: "ask",
+        answer: "yes",
+        chatEnded: () => ended,
+        apiOverrides: {
+          startLaunch: async (payload) => {
+            ended = true;
+            return { launchId: payload.launchId, state: "making", instanceId: null };
+          },
+        },
+      });
+      await expect(pollEnv.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/chat ended/i);
+      expect(pollEnv.cancelledLaunches).toHaveLength(1);
+      expect(pollEnv.ran).toEqual([]);
+
+      // Case B: chat deleted right as launch finishes (`state: "done"` with instanceId).
+      let endedAfterDone = false;
+      const doneEnv = setupRunner({
+        level: "ask",
+        answer: "yes",
+        chatEnded: () => endedAfterDone,
+        apiOverrides: {
+          startLaunch: async (payload) => {
+            endedAfterDone = true;
+            return { launchId: payload.launchId, state: "done", instanceId: "inst_finished_late" };
+          },
+        },
+      });
+      await expect(doneEnv.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/chat ended/i);
+      expect(doneEnv.ran).toEqual(["delete:inst_finished_late:"]);
     });
   });
 

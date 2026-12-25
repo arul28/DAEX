@@ -52,7 +52,9 @@ import {
   buildCloudMentionDetail,
   CLOUD_MENTION_MAX_PER_MESSAGE,
   parseCloudMentions,
+  type CloudMentionOs,
 } from "../../../shared/cloudMentions";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import type {
   ChatMentionDetail,
   ChatMentionKind,
@@ -159,6 +161,8 @@ export type ChatMentionServiceDeps = {
   listCloudMachineKeys?: (() => Promise<ReadonlySet<string>>) | null;
   /** Optional: this machine's directory key, so its row reads "this machine". */
   getLocalMachineKey?: (() => string | null) | null;
+  /** Optional: this computer's DAEX Cloud OS (`"linux" | "mac"`), or null on the person's own machine. */
+  getCloudComputerOs?: (() => CloudMentionOs | null) | null;
   logger?: { warn?: (message: string, meta?: Record<string, unknown>) => void } | null;
   /**
    * Optional: coarse product-analytics hook, invoked once per send whose text
@@ -1423,10 +1427,11 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
   const renderCloudMentionBlocks = (text: string): string[] => {
     const seen = new Set<string>();
     const out: string[] = [];
+    const hostCloudOs = (deps.getCloudComputerOs ?? adeCloudComputerOs)();
     for (const mention of parseCloudMentions(text)) {
       if (seen.has(mention.token)) continue;
       seen.add(mention.token);
-      out.push(renderChatMentionBlock(buildCloudMentionDetail(mention)));
+      out.push(renderChatMentionBlock(buildCloudMentionDetail(mention, { hostCloudOs })));
       if (out.length >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
     }
     return out;

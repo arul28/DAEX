@@ -94,11 +94,18 @@ struct CloudMachineFacts: View {
 
   private func hero(tier: CloudPhoneTier?, now: Double, note: String?) -> CloudMachineHero {
     let run = machine.isAwake ? cloudRunLine(live, now: now) : (text: nil, lit: false)
+    let subtitle: String?
+    if machine.isBorrowed {
+      let chatTitle = machine.runnerChatId.flatMap { store.syncService.cloudChatTitle(chatId: $0) }
+      subtitle = chatTitle.map { "Borrowed by \($0)" } ?? "Borrowed by a chat"
+    } else {
+      subtitle = machine.lane?.laneName
+    }
     return CloudMachineHero(
       kind: machine.isMac ? .mac : .linux,
       tierId: tier?.id,
       title: cloudMachineIdentity(isMac: machine.isMac, sizeLabel: tier?.label, cpu: machine.resources?.cpu, memoryGb: machine.resources?.memoryGb),
-      subtitle: machine.lane?.laneName,
+      subtitle: subtitle,
       stateText: machine.stateLabel,
       stateTone: cloudStateTone(machine),
       run: run.text,
@@ -111,7 +118,7 @@ struct CloudMachineFacts: View {
   /// drive, the last run), then the inspector facts every surface shows.
   private func facts(tier: CloudPhoneTier?, instance: CloudServerInstance?) -> [CloudInspectorFact] {
     var facts: [CloudInspectorFact] = []
-    if let origin = machine.lane?.projectOrigin { facts.append(.init(key: "repo", label: "Repository", value: origin)) }
+    if let origin = machine.lane?.projectOrigin ?? machine.runnerProjectOrigin { facts.append(.init(key: "repo", label: "Repository", value: origin)) }
     if machine.isMac {
       // Time left on it, as a Linux size says it; the rate's home is the Sizes card.
       if let offer = store.account?.macOffer, let left = store.hoursLeftMilli {
@@ -156,7 +163,9 @@ struct CloudMachineFacts: View {
     if let live, machine.isAwake, let memory = cloudLiveMemoryWarning(live) {
       ADESettingsNotice(message: memory, tone: .warn)
     }
-    if machine.noLane {
+    if machine.isBorrowed {
+      note("A chat borrowed this \(machine.isMac ? "Mac" : "computer") for its tools. It counts toward your plan's cloud computers.")
+    } else if machine.noLane {
       note("Made before each lane had its own computer. It still counts toward your cloud computers.")
     }
     if let full = cloudPhoneWords(machine.diskFull) {

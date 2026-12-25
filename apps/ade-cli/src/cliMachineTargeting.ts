@@ -9,7 +9,7 @@ import { SHARE_SUBCOMMANDS } from "./cliAppleShare";
 import { CLOUD_LANE_MACHINE, followCloudLaneLaunch } from "../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTiers";
 import { cloudRunnerSpecFor, type DeviceKind } from "../../desktop/src/shared/types/deviceSources";
-import { isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudRunnerSameOsRefusal } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { CLOUD_RUNNER_ENSURE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
@@ -2492,11 +2492,6 @@ export async function ensureCloudRunnerTarget(
   parsed: ParsedCli,
   opts: { mayStart?: boolean } = {},
 ): Promise<ParsedCli> {
-  if (isAdeCloudComputer()) {
-    throw new CliUsageError(
-      `This chat already runs on ${BRAND.CLOUD_NAME}. Run the command directly here (leave out --machine cloud).`,
-    );
-  }
   const mayStart = opts.mayStart !== false;
   const primary = CLI_COMMAND_ALIASES[(parsed.command[0] ?? "").toLowerCase()] ?? (parsed.command[0] ?? "").toLowerCase();
   const extracted = extractCloudRunnerFlags(parsed.command);
@@ -2522,6 +2517,15 @@ export async function ensureCloudRunnerTarget(
       throw new CliUsageError(`A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size.`);
     }
     size = os === "mac" || rawSize === "auto" ? null : rawSize;
+  }
+
+  const sameOsRefusal = cloudRunnerSameOsRefusal({
+    targetOs: os,
+    surface: "machine_cloud",
+    canUseOtherOs: deviceKind !== "android" && deviceKind !== "ios",
+  });
+  if (sameOsRefusal) {
+    throw new CliUsageError(sameOsRefusal);
   }
 
   let projectOrigin: string | null = null;

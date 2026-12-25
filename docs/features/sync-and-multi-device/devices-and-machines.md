@@ -140,7 +140,9 @@ daex chat move --to "Mac Studio" <session>
 `--machine cloud` on `chat create`/`lanes create` starts a new cloud lane, while
 `--machine cloud [--os linux|mac] [--size ...]` on `app-control`, `screen`,
 `android`, `shell`, and `apple --os mac` runs that tool on a private per-chat
-DAEX Cloud runner owned by the local chat (`daex cloud runner status|stop|delete`).
+DAEX Cloud runner owned by the chat (`daex cloud runner status|stop|delete`). A
+chat on a DAEX Cloud computer borrows only the other system (Linux borrows a
+Mac, a Mac borrows Linux).
 
 ## Over MCP
 

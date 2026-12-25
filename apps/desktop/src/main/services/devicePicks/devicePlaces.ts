@@ -6,7 +6,9 @@
  */
 import { applePlanPriceKey, type ApplePlanCardOption, type MobilePlanFacts } from "../../../shared/applePlan";
 import { BRAND } from "../../../shared/brand";
-import { cloudCreditScaleOf } from "../../../shared/cloudUnitWords";
+import { cloudRateText } from "../../../shared/cloudAdPriceWords";
+import type { CloudComputerOs } from "../../../shared/cloudMac";
+import { cloudCreditScaleOf, cloudUnitWords } from "../../../shared/cloudUnitWords";
 import {
   CLOUD_PLACE_LABEL,
   DEVICE_PLACE_CLOUD_LINUX,
@@ -17,6 +19,7 @@ import {
   type DevicePlaceId,
 } from "../../../shared/devicePicks";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { canBorrowCloudRunnerOs } from "../adeCloud/cloudComputerRules";
 import type { WherePlace } from "./devicePickService";
 
 /** One of the account's computers, as the account directory lists it. */
@@ -35,15 +38,39 @@ const noRoom = (status: CloudAccountStatus): boolean => status.computers != null
 const shown = (status: CloudAccountStatus, units: number | null | undefined): number | null =>
   units != null && Number.isFinite(units) ? Math.round(units * cloudCreditScaleOf(status) * 1000) / 1000 : null;
 
+function fullRateLabel(status: CloudAccountStatus, rateInUnits: number | null | undefined, unit: "hour" | "minute"): string | null {
+  if (rateInUnits == null || !Number.isFinite(rateInUnits)) return null;
+  const words = cloudUnitWords({ credits: undefined, pricing: status.pricing ?? null });
+  return cloudRateText({ fullMilli: Math.round(rateInUnits * 1000), adMilli: null }, null, words, unit);
+}
+
+/** What picking a borrowed cloud computer means. A chat on a cloud computer gets a second one, at full price. */
+export function borrowedCloudNeeds(onCloud: boolean): string[] {
+  return [
+    `${BRAND.NAME} starts one just for this chat.`,
+    onCloud ? "It’s a second computer, at full price: this chat’s ads cover its own." : "It uses credits while it runs.",
+    "It stops by itself when it’s idle.",
+  ];
+}
+
 /**
  * The cloud Mac a chat can borrow. Its rate is the full one, so a price the
- * person agreed to holds whether or not an ad makes a minute cheaper.
+ * person agreed to holds whether or not an ad makes a minute cheaper. On a
+ * cloud computer the label is also the full price only (the chat's ads cover
+ * the computer it runs on), and a cloud Mac never borrows a second Mac.
  */
-export function borrowedMacFact(status: CloudAccountStatus | null, ownState: "running" | "asleep" | null): MobilePlanFacts["cloudMac"] {
-  if (!status?.mac) return null;
+export function borrowedMacFact(
+  status: CloudAccountStatus | null,
+  ownState: "running" | "asleep" | null,
+  hostCloudOs: CloudComputerOs | null = null,
+): MobilePlanFacts["cloudMac"] {
+  if (!status?.mac || !canBorrowCloudRunnerOs("mac", hostCloudOs)) return null;
+  const rateLabel = hostCloudOs !== null
+    ? (fullRateLabel(status, status.mac.ratePerMinute, "minute") ?? status.mac.rate)
+    : status.mac.rate;
   return {
     ratePerMin: shown(status, status.mac.ratePerMinute),
-    rateLabel: status.mac.rate,
+    rateLabel,
     outOfCredits: outOfCredits(status),
     noRoom: !ownState && noRoom(status),
     ownRunning: ownState === "running",
@@ -96,11 +123,15 @@ export function listDevicePlaces(input: {
   /** This computer can do the work itself, once it is set up for it. */
   here: { able: boolean; setUp: boolean; name: string; machineKey: string | null };
   computers: readonly AccountComputer[];
-  /** Null on a cloud computer's own chat, or with no cloud account: nothing to borrow. */
+  /** Null with no cloud account: nothing to borrow. */
   cloud: CloudAccountStatus | null;
   ownCloud: { linux: "running" | "asleep" | null; mac: "running" | "asleep" | null };
+  /** Which DAEX Cloud OS this computer runs, or null on the person's own machine. */
+  hostCloudOs?: CloudComputerOs | null;
 }): WherePlace[] {
   const { kind, cloud } = input;
+  const hostCloudOs = input.hostCloudOs ?? null;
+  const onCloud = hostCloudOs !== null;
   const android = kind === "android";
   const does = android ? "Runs an Android emulator." : "Runs the app, live here.";
   const rows: WherePlace[] = [];
@@ -128,9 +159,11 @@ export function listDevicePlaces(input: {
       off: computer.online ? null : { unavailable: "Offline", setup: [`Turn on your ${computer.name}.`, `Open ${BRAND.NAME} on it.`, "Then ask me again."] },
     }));
   }
-  if (cloud && android) {
+  if (cloud && android && canBorrowCloudRunnerOs("linux", hostCloudOs)) {
     const size = cloud.sizes.find((entry) => entry.id === ANDROID_CLOUD_SIZE);
-    const price = cloud.pricing?.sizes.find((entry) => entry.id === ANDROID_CLOUD_SIZE)?.price;
+    const price = onCloud
+      ? fullRateLabel(cloud, size?.hoursRate, "hour")
+      : cloud.pricing?.sizes.find((entry) => entry.id === ANDROID_CLOUD_SIZE)?.price;
     const hourly = shown(cloud, size?.hoursRate);
     if (size) {
       rows.push(placeRow({
@@ -138,20 +171,20 @@ export function listDevicePlaces(input: {
         label: CLOUD_PLACE_LABEL[DEVICE_PLACE_CLOUD_LINUX]!,
         subtitle: "Android emulator in the cloud.",
         eta: input.ownCloud.linux === "running" ? "About 1 min" : "2–4 min",
-        needs: [`${BRAND.NAME} starts one just for this chat.`, "It uses credits while it runs.", "It stops by itself when it’s idle."],
+        needs: borrowedCloudNeeds(onCloud),
         price: { ratePerMin: hourly === null ? null : hourly / 60, label: price ?? (hourly === null ? "Uses credits" : `${hourly} credits an hour`) },
         off: borrowedCloudOff({ outOfCredits: outOfCredits(cloud), noRoom: !input.ownCloud.linux && noRoom(cloud) }),
       }));
     }
   }
-  const mac = cloud && !android ? borrowedMacFact(cloud, input.ownCloud.mac) : null;
+  const mac = cloud && !android ? borrowedMacFact(cloud, input.ownCloud.mac, hostCloudOs) : null;
   if (mac) {
     rows.push(placeRow({
       id: DEVICE_PLACE_CLOUD_MAC,
       label: CLOUD_PLACE_LABEL[DEVICE_PLACE_CLOUD_MAC]!,
       subtitle: "A Mac in the cloud.",
       eta: mac.ownRunning ? "About 1 min" : "5–10 min",
-      needs: [`${BRAND.NAME} starts one just for this chat.`, "It uses credits while it runs.", "It stops by itself when it’s idle."],
+      needs: borrowedCloudNeeds(onCloud),
       price: { ratePerMin: mac.ratePerMin, label: mac.rateLabel ?? "Uses credits" },
       off: borrowedCloudOff(mac),
     }));

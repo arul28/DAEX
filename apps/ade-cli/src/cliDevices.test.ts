@@ -42,7 +42,7 @@ afterEach(async () => {
 });
 
 /** A brain on a cloud computer; returns the choices it kept. */
-async function startBrain() {
+async function startBrain(opts: { macOffered?: boolean } = {}) {
   const kept: unknown[] = [];
   const builds: Array<Record<string, unknown>> = [];
   const deviceCalls: Array<{ action: string; args: unknown }> = [];
@@ -50,11 +50,28 @@ async function startBrain() {
   const answer = (method: string, params: Record<string, any>): unknown => {
     if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
     if (method === "machines.list") return { state: "ok", machines: ROSTER };
-    if (method === "cloud.call") return { result: { machines: [{ machineKey: "k-here" }, { machineKey: "k-other-cloud" }] } };
+    if (method === "cloud.call") {
+      return {
+        result: {
+          machines: [{ machineKey: "k-here" }, { machineKey: "k-other-cloud" }],
+          account: {
+            catalog: {
+              sizes: [{ id: "small", tier: "small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0 }],
+              ...(opts.macOffered
+                ? { mac: { label: "Mac", cpu: 6, memoryGb: 8, driveGb: 20, creditMilliPerMinute: 500, stopAfterIdleMinutes: 5 } }
+                : {}),
+            },
+          },
+        },
+      };
+    }
     if (method === "projects.add") return {};
     const call = method === "ade/actions/call" ? params.arguments ?? {} : {};
     if (call.domain === "cloud_phone" && call.action === "getStatus") {
       return { domain: "cloud_phone", action: "getStatus", result: { access: "on", reason: null } };
+    }
+    if (call.action === "status" && ["ios_simulator", "android_emulator", "mac_desktop", "app_control"].includes(String(call.domain ?? ""))) {
+      return { domain: call.domain, action: "status", result: { supported: false } };
     }
     // A cloud release first reads which App Store Connect team the project is bound to.
     if (call.domain === "app_store_connect" && call.action === "getStatus") {
@@ -100,21 +117,26 @@ async function startBrain() {
 }
 
 describe("daex devices use on a DAEX Cloud computer", () => {
-  it.each([
-    ["a cloud Mac refuses the cloud iPhone", CLOUD_MAC_ID, "ios@cloud", CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR],
-    ["a cloud Linux computer keeps the cloud iPhone", CLOUD_LINUX_ID, "ios@cloud", { kind: "cloud" }],
-    ["a cloud Mac refuses another cloud computer", CLOUD_MAC_ID, "ios@Other lane", /another DAEX Cloud computer/],
-    ["a cloud Linux computer refuses another cloud computer", CLOUD_LINUX_ID, "ios@Other lane", /another DAEX Cloud computer/],
-    ["a cloud Mac keeps the person's own Mac", CLOUD_MAC_ID, "ios@Studio", { kind: "machine", machineKey: "k-studio" }],
-    ["a local computer refuses targeting a cloud lane's computer", null, "ios@Other lane", /DAEX Cloud lane's own computer/],
-    ["a local computer keeps the person's own Mac", null, "ios@Studio", { kind: "machine", machineKey: "k-studio" }],
-    ["a local computer keeps app@cloud for borrowed DAEX Cloud compute", null, "app@cloud", { kind: "cloud" }],
-    ["a cloud Linux computer refuses borrowing another cloud runner via app@cloud", CLOUD_LINUX_ID, "app@cloud", /already runs on DAEX Cloud/],
-  ])("%s", async (_name, instanceId, id, expected) => {
+  it.each<[string, string | null, string[], string | RegExp | Record<string, unknown>]>([
+    ["a cloud Mac refuses the cloud iPhone", CLOUD_MAC_ID, ["ios@cloud"], CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR],
+    ["a cloud Linux computer keeps the cloud iPhone", CLOUD_LINUX_ID, ["ios@cloud"], { kind: "cloud" }],
+    ["a cloud Mac refuses another cloud computer", CLOUD_MAC_ID, ["ios@Other lane"], /another DAEX Cloud computer/],
+    ["a cloud Linux computer refuses another cloud computer", CLOUD_LINUX_ID, ["ios@Other lane"], /another DAEX Cloud computer/],
+    ["a cloud Mac keeps the person's own Mac", CLOUD_MAC_ID, ["ios@Studio"], { kind: "machine", machineKey: "k-studio" }],
+    ["a local computer refuses targeting a cloud lane's computer", null, ["ios@Other lane"], /DAEX Cloud lane's own computer/],
+    ["a local computer keeps the person's own Mac", null, ["ios@Studio"], { kind: "machine", machineKey: "k-studio" }],
+    ["a local computer keeps app@cloud for borrowed DAEX Cloud compute", null, ["app@cloud"], { kind: "cloud" }],
+    ["a cloud Linux computer refuses borrowing Linux via app@cloud", CLOUD_LINUX_ID, ["app@cloud"], /already runs on DAEX Cloud \(Linux\).*--os mac/],
+    ["a cloud Linux computer allows borrowing a Mac via app@cloud --os mac", CLOUD_LINUX_ID, ["app@cloud", "--os", "mac"], { kind: "cloud", os: "mac" }],
+    ["a cloud Linux computer allows borrowing a Mac via ios@cloud --os mac", CLOUD_LINUX_ID, ["ios@cloud", "--os", "mac"], { kind: "cloud", os: "mac" }],
+    ["a cloud Mac allows borrowing Linux via app@cloud", CLOUD_MAC_ID, ["app@cloud"], { kind: "cloud", os: "linux" }],
+    ["a cloud Mac refuses borrowing a Mac via app@cloud --os mac", CLOUD_MAC_ID, ["app@cloud", "--os", "mac"], /already runs on DAEX Cloud \(Mac\).*--os linux/],
+    ["a cloud Mac refuses borrowing a Mac via ios@cloud --os mac", CLOUD_MAC_ID, ["ios@cloud", "--os", "mac"], /already runs on DAEX Cloud \(Mac\)/],
+  ])("%s", async (_name, instanceId, useArgs, expected) => {
     if (instanceId) process.env.ADE_CLOUD_INSTANCE_ID = instanceId;
     else delete process.env.ADE_CLOUD_INSTANCE_ID;
     const brain = await startBrain();
-    const run = runDevicesCommand(parseCliArgs(["--socket", brain.socketPath, "--project-root", dir, "devices", "use", id]));
+    const run = runDevicesCommand(parseCliArgs(["--socket", brain.socketPath, "--project-root", dir, "devices", "use", ...useArgs]));
     if (typeof expected === "string" || expected instanceof RegExp) {
       await expect(run).rejects.toThrow(expected);
       expect(brain.kept).toEqual([]);
@@ -122,6 +144,20 @@ describe("daex devices use on a DAEX Cloud computer", () => {
       await expect(run).resolves.toMatchObject({ exitCode: 0 });
       expect(brain.kept).toEqual([expect.objectContaining(expected)]);
     }
+  });
+
+  it.each<[string, string, boolean, string[]]>([
+    ["cloud Linux with Mac offered lists only Mac runner rows (plus cloud iPhone)", CLOUD_LINUX_ID, true, ["ios@cloud", "app@cloud --os mac", "screen@cloud --os mac", "ios@cloud --os mac"]],
+    ["cloud Linux without Mac offered lists no runner rows (only cloud iPhone)", CLOUD_LINUX_ID, false, ["ios@cloud"]],
+    ["cloud Mac lists only Linux runner rows (no Mac runner or cloud iPhone)", CLOUD_MAC_ID, true, ["app@cloud", "screen@cloud", "android@cloud"]],
+  ])("daex devices on %s", async (_name, instanceId, macOffered, expectedCloudIds) => {
+    process.env.ADE_CLOUD_INSTANCE_ID = instanceId;
+    const brain = await startBrain({ macOffered });
+    const out = await runDevicesCommand(parseCliArgs(["--socket", brain.socketPath, "--project-root", dir, "devices", "--json"]));
+    const cloudIds = (JSON.parse(out.output).devices as Array<{ id: string; source: string }>)
+      .filter((row) => row.source === "cloud")
+      .map((row) => row.id);
+    expect(cloudIds).toEqual(expectedCloudIds);
   });
 });
 

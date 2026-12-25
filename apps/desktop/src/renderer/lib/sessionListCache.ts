@@ -184,6 +184,11 @@ export async function listSessionsCached(
   return request.then((rows) => sliceRows(rows, limit));
 }
 
+/** Every session this window has listed and still holds, on any machine. Reads nothing; a row can be there twice. */
+export function cachedSessionsNow(): TerminalSessionSummary[] {
+  return [...cache.values()].flatMap((entry) => entry.value ?? []);
+}
+
 export function invalidateSessionListCache(scope?: SessionListCacheScope): void {
   const projectRootFilter = scope
     ? scope.projectRoot === undefined ? undefined : scope.projectRoot?.trim() || null

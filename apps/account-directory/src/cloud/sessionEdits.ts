@@ -13,6 +13,8 @@ import type { CloudWaitUntil } from "./analytics";
 import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./chats";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
+import type { CloudProvider } from "./provider";
+import { releaseBorrowedComputersForChats } from "./runnerComputers";
 import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
@@ -132,10 +134,12 @@ async function maybeInOtherProjects(env: CloudEnv, userId: string, chatId: strin
   return new Set(rows.map((row) => row.id));
 }
 
-/** Marks each session, and its subagents with it, as deleted for the computer to do. */
-async function markDeleted(env: CloudEnv, userId: string, machineKey: string, sessionIds: string[], now: number): Promise<void> {
+/** Marks each session, and its subagents with it, as deleted for the computer to do. Returns all marked session ids. */
+async function markDeleted(env: CloudEnv, userId: string, machineKey: string, sessionIds: string[], now: number): Promise<string[]> {
+  const allIds: string[] = [];
   for (const root of sessionIds) {
     const ids = await withSubagents(env, userId, root, now);
+    allIds.push(...ids);
     // Read now: at its next wake the computer can remove the copies before it answers for the delete.
     const elsewhere = ids.length > 1 ? await maybeInOtherProjects(env, userId, root, ids) : new Set<string>();
     await env.DB.batch(ids.flatMap((id) => [
@@ -153,6 +157,29 @@ async function markDeleted(env: CloudEnv, userId: string, machineKey: string, se
     ]));
     for (const id of ids) await dropChatFromMentionSnapshots(env, userId, machineKey, id, now);
   }
+  return [...new Set(allIds)];
+}
+
+/**
+ * Subset of `chatIds` that are known cloud chats (saved in `cloud_chat_copies`
+ * or started by a non-runner launch on `instanceId`). Keeps a malformed edit
+ * request naming a purely local chat id from touching that local chat's runner.
+ */
+async function knownCloudChatIds(env: CloudEnv, userId: string, chatIds: readonly string[], instanceId: string | null): Promise<string[]> {
+  if (chatIds.length === 0) return [];
+  const idsJson = JSON.stringify(chatIds);
+  const rows = (await env.DB.prepare(`
+    select chat_id from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+    union
+    select session_id as chat_id from cloud_launches
+    where user_id = ?1 and ?3 is not null and instance_id = ?3 and coalesce(kind, '') <> 'runner'
+      and session_id in (select value from json_each(?2))
+    union
+    select continue_chat_id as chat_id from cloud_launches
+    where user_id = ?1 and ?3 is not null and instance_id = ?3 and coalesce(kind, '') <> 'runner'
+      and continue_chat_id in (select value from json_each(?2))
+  `).bind(userId, idsJson, instanceId).all<{ chat_id: string }>()).results ?? [];
+  return rows.map((row) => row.chat_id).filter(Boolean);
 }
 
 /** The saved rows of these sessions, chats and CLI or shell copies. No `machineKey`: wherever they are saved. */
@@ -180,7 +207,15 @@ async function movedTo(env: CloudEnv, userId: string, sessionIds: string[]): Pro
 }
 
 /** `POST /cloud/chats/:machine/edits`. */
-async function handleEdit(request: Request, env: CloudEnv, userId: string, machineKey: string, now: number, nudge: (computer: ComputerRow) => void): Promise<Response> {
+async function handleEdit(
+  request: Request,
+  env: CloudEnv,
+  userId: string,
+  machineKey: string,
+  now: number,
+  nudge: (computer: ComputerRow) => void,
+  runnerDeps: { provider?: CloudProvider | null; waitUntil?: CloudWaitUntil },
+): Promise<Response> {
   const body = await readJson(request);
   const edit = readEdit(body?.edit);
   const named: unknown[] = Array.isArray(body?.sessionIds) ? body.sessionIds : [];
@@ -204,7 +239,7 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
   const changed: string[] = [];
   for (const { computer, key, ids } of targets) {
     if (!ids.length) continue;
-    if (edit.deleted !== undefined) changed.push(...await editDelete(env, userId, computer, key, ids, edit.deleted, now));
+    if (edit.deleted !== undefined) changed.push(...await editDelete(env, userId, computer, key, ids, edit.deleted, now, runnerDeps));
     else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now));
     if (computer && edit.deleted !== false) nudge(computer);
   }
@@ -213,9 +248,31 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
 }
 
 /** Deletes, or takes back the delete of, sessions of one computer; null when it is gone and only their copies are left. */
-async function editDelete(env: CloudEnv, userId: string, computer: ComputerRow | null, machineKey: string, sessionIds: string[], deleted: boolean, now: number): Promise<string[]> {
+async function editDelete(
+  env: CloudEnv,
+  userId: string,
+  computer: ComputerRow | null,
+  machineKey: string,
+  sessionIds: string[],
+  deleted: boolean,
+  now: number,
+  runnerDeps: { provider?: CloudProvider | null; waitUntil?: CloudWaitUntil },
+): Promise<string[]> {
   if (deleted && computer) {
-    await markDeleted(env, userId, machineKey, sessionIds, now);
+    const deletedIds = await markDeleted(env, userId, machineKey, sessionIds, now);
+    // The computer may sleep until its next wake: delete borrowed computers right now on the server.
+    const cloudIds = await knownCloudChatIds(env, userId, deletedIds, computer.instance_id).catch((error: unknown) => {
+      reportCloudFailure("cloud.runner_release_failed", { userId, instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
+      return [] as string[];
+    });
+    if (cloudIds.length > 0) {
+      await releaseBorrowedComputersForChats(env, userId, cloudIds, {
+        exclude: { instanceId: computer.instance_id, machineKey },
+        provider: runnerDeps.provider,
+        now,
+        waitUntil: runnerDeps.waitUntil,
+      });
+    }
     return sessionIds;
   }
   const changed: string[] = [];
@@ -226,7 +283,20 @@ async function editDelete(env: CloudEnv, userId: string, computer: ComputerRow |
     }
     // The chat last: one that fails part way is still listed, and can be deleted again.
     let gone = false;
-    for (const member of (await withSubagents(env, userId, id, now)).reverse()) {
+    const members = await withSubagents(env, userId, id, now);
+    const cloudIds = await knownCloudChatIds(env, userId, members, null).catch((error: unknown) => {
+      reportCloudFailure("cloud.runner_release_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+      return [] as string[];
+    });
+    if (cloudIds.length > 0) {
+      await releaseBorrowedComputersForChats(env, userId, cloudIds, {
+        exclude: { machineKey },
+        provider: runnerDeps.provider,
+        now,
+        waitUntil: runnerDeps.waitUntil,
+      });
+    }
+    for (const member of [...members].reverse()) {
       for (const key of await copyKeys(env, userId, member)) {
         if (await deleteCopies(env, userId, key, member) && member === id) gone = true;
       }
@@ -430,6 +500,7 @@ export async function routeSessionEdits(
   now: number,
   waitUntil: CloudWaitUntil,
   nudge: (computer: ComputerRow) => Promise<void>,
+  provider?: CloudProvider | null,
 ): Promise<Response | null> {
   const [machineKey, name, step, ...rest] = segmentsAfter(path, CLOUD_PATHS.chats);
   if (name !== "edits" || rest.length || !machineKey || !ROW_ID.test(machineKey)) return null;
@@ -441,7 +512,7 @@ export async function routeSessionEdits(
         logCloud("cloud.session_edit_nudge_failed", { userId, instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
       });
       waitUntil?.(told);
-    });
+    }, { provider, waitUntil });
   }
   if (request.method !== (step ? "POST" : "GET")) return null;
   // Reading its edits and answering for them is the computer's alone.

@@ -746,7 +746,8 @@ import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { useRestingChatModels } from "./useRestingChatModels";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
 import { CloudQueueSendCard, type CloudQueueSend } from "./CloudQueueSendCard";
-import { isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { adeCloudOsForInstanceId, isAdeCloudComputer, useActiveCloudRunnerForChat, useAdeCloudFactsForMachine, useAdeCloudInstanceIdForBinding, useAdeCloudInstanceIdForMachine, useAdeCloudLaneComputers, useAdeCloudLaneForBinding, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { borrowedRunnersWarningForChats } from "../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import {
   LAUNCH_PROFILE_TITLE,
@@ -7517,7 +7518,8 @@ function AgentChatPaneContent({
   // transcript ended on. The pane shows the saved state, as the row does: no
   // "Thinking", no Stop, no steer.
   const chatMachineEntry = useMachineEntryForBinding(chatRuntimePin);
-  const { computers: chatCloudLaneComputers } = useAdeCloudLaneComputers();
+  const cloudLaneIndex = useAdeCloudLaneComputers();
+  const chatCloudLaneComputers = cloudLaneIndex.computers;
   // A scout's resting DAEX Cloud home says so through its scope (it has no pin).
   const scopeComputerResting = chatScope?.resting === true;
   const scopeComputerRestingRef = useRef(scopeComputerResting);
@@ -9223,8 +9225,8 @@ function AgentChatPaneContent({
     .map((use) => use.machineKey)
     .join(",") ?? "";
   useEffect(() => {
-    if (!ownCloudInstanceId && cloudRemoteWorkKeys) refreshCloudMachines();
-  }, [ownCloudInstanceId, cloudRemoteWorkKeys]);
+    if (cloudRemoteWorkKeys) refreshCloudMachines();
+  }, [cloudRemoteWorkKeys]);
   // Pricing v3: the account's cloud iPhone when this chat holds it (the brain
   // that drives it names the chat that started it or made its latest call).
   // `heldPhoneId` is live-only (for `/sent`); `adPhoneId` also remembers a
@@ -20509,11 +20511,20 @@ function AgentChatPaneContent({
   const handleDeleteSelectedChat = useCallback(async () => {
     if (!selectedSessionId || !selectedSession) return;
     const label = chatSessionTitle(selectedSession).trim() || "this chat";
+    const runnerWarning = borrowedRunnersWarningForChats(
+      [
+        selectedSessionId,
+        selectedSession.sideChatSessionId ?? null,
+        ...selectedSubagentSnapshots.map((snapshot) => snapshot.childSessionId ?? null),
+      ],
+      "chat",
+    );
     const confirmed = await confirmDialog({
       title: "Delete chat?",
       // The chat's own title on one truncated line; the hint stays one line too.
       message: (
         <>
+          {runnerWarning ? <span className="block font-medium text-fg">{runnerWarning}</span> : null}
           <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
           <span className="block whitespace-nowrap">Its saved history is removed for good.</span>
           <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
@@ -20552,7 +20563,7 @@ function AgentChatPaneContent({
       .finally(() => {
         setDeletingChatSessionId((current) => (current === selectedSessionId ? null : current));
       });
-  }, [invalidateCurrentChatSessionList, refreshSessions, selectedSession, selectedSessionId]);
+  }, [invalidateCurrentChatSessionList, refreshSessions, selectedSession, selectedSessionId, selectedSubagentSnapshots]);
 
   const handleArchiveChat = useCallback((sessionId: string) => {
     setError(null);
@@ -28825,8 +28836,15 @@ function AgentChatPaneContent({
       : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
   );
 
+  const composerHostCloudOs: "linux" | "mac" | null = chatCloudComputer
+    ? (chatCloudComputer.os === "mac" ? "mac" : "linux")
+    : ownCloudInstanceId
+      ? adeCloudOsForInstanceId(ownCloudInstanceId, cloudLaneIndex)
+      : (!chatScope && chatCloudLane ? (chatCloudLane.os === "mac" ? "mac" : "linux") : null);
+
   const composerElement = (
       <LiveDraftComposer
+            hostCloudOs={composerHostCloudOs}
             dictationDraftKey={composerDraftStorageKeyValue}
             saveDictationDraft={saveDictationDraft}
             draftStore={draftStore}

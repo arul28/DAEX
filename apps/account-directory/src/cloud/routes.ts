@@ -41,7 +41,15 @@ import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
-import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
+import {
+  LIVE_RUNNER_COMPUTER_SQL,
+  RUNNER_HAS_COMPUTER_MESSAGE,
+  liveRunnerComputerBinds,
+  releaseBorrowedComputersForDeletedComputer,
+  releaseBorrowedComputersForLane,
+  runnerMetadataOf,
+  type CloudRunnerFacts,
+} from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
 import { claimEventWakeSlot, handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, settleWake, webhookListenerWantsHook, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
@@ -2698,12 +2706,13 @@ export async function deleteComputerAsAsked(
           },
         }),
       }, now);
-      // The Mac is confirmed stopped and hidden from the person immediately: drop its saved chats,
-      // CLI/shell copies, capsules and Git summaries now so no ghost "Computer deleted" lane lingers
-      // while NoMac finishes saving its drive. Backups and @ menus wait for the sweep's
-      // `afterComputerDeleted` once NoMac lets go.
+      // The Mac is confirmed stopped and hidden from the person immediately: release borrowed
+      // computers of its chats first, then drop its saved chats, CLI/shell copies, capsules and
+      // Git summaries so no ghost "Computer deleted" lane lingers while NoMac finishes saving its
+      // drive. Backups and @ menus wait for the sweep's `afterComputerDeleted` once NoMac lets go.
       if (!keepLane && !afterOptions.keepChats) {
-        await deleteSavedDataWithComputer(env, computer, reason === "user");
+        const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
+        if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
       }
       providerDeleted = true;
       waitsForMac = true;
@@ -2723,7 +2732,7 @@ export async function deleteComputerAsAsked(
     }
   }
   if (!keepLane && !waitsForMac) {
-    const afterOk = await afterComputerDeleted(env, computer, reason === "user", afterOptions);
+    const afterOk = await afterComputerDeleted(env, computer, reason === "user", afterOptions, { provider, now, waitUntil });
     if (!afterOk) {
       await scheduleAfterDeleteRetry(env, computer, {
         personDeletedLane: reason === "user",
@@ -3975,7 +3984,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       // The provider's word: a command wakes a computer that fell asleep since the row was written.
       if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
       await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
-    });
+    }, provider);
     if (edited) return edited;
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil);
   }
@@ -3984,6 +3993,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // A forgotten lane's saved work and its chats under every computer go with it.
     // A lane moved to the person's own machine keeps what moved there (and its backups when that lane has other work).
     return routeLanesWithoutComputer(request, path, env, caller.userId, async (laneId, keep) => {
+      if (!keep) await releaseBorrowedComputersForLane(env, caller.userId, laneId, { provider, now, waitUntil });
       // After a move, a staged copy that is still here is one the person's machine couldn't take: it stays.
       if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId, !keep);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);

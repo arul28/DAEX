@@ -51,6 +51,8 @@ import { sentenceCase } from "../../lib/format";
 import { formatBytes } from "../../../shared/formatting";
 import { CloudLaneComputerPanel } from "../cloudLane/CloudLaneComputerPanel";
 import { KeepChatsCheckbox } from "../cloudLane/deleteCloudLane";
+import { borrowedRunnersWarningForLanes } from "../cloudLane/cloudRunnerDeleteNotice";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import type { CloudLaneDeleteOptions } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
 
@@ -512,6 +514,7 @@ export function ManageLaneDialog({
   const deleteCount = localDeleteCount + cloudLanes.length;
   const singleLane = !isBatch ? lanes[0] ?? null : null;
   const singleCloud = singleLane != null && cloudLanes.length === 1;
+  const { runners: cloudRunners } = useAdeCloudLaneComputers();
 
   const singleLaneId = singleLane?.id ?? null;
   const singleLaneType = singleLane?.laneType ?? null;
@@ -959,8 +962,31 @@ export function ManageLaneDialog({
             </ManageLaneTabPanel>
           ) : null}
 
-          {activeTab === "delete" ? (
+          {activeTab === "delete" ? (() => {
+            const deletingLaneIds = [
+              ...localLanes.filter((lane) => lane.laneType !== "primary").map((lane) => lane.id),
+              ...(!keepCloudChats ? cloudLanes.map((lane) => lane.id) : []),
+            ];
+            const borrowedRunnerWarning = borrowedRunnersWarningForLanes(
+              deletingLaneIds,
+              deletingLaneIds.length === 1 ? "lane" : "lanes",
+              null,
+              cloudRunners,
+            );
+            return (
             <ManageLaneTabPanel tone="delete">
+              {borrowedRunnerWarning ? (
+                <Banner
+                  model={{
+                    id: "lane-delete-borrowed-runners",
+                    tone: "warning",
+                    title: borrowedRunnerWarning,
+                    report: false,
+                  }}
+                  layout="inline"
+                  style={{ marginBottom: 10 }}
+                />
+              ) : null}
               {onlyCloud ? (
                 <>
                   <CloudLaneDeleteNote count={cloudLanes.length} />
@@ -1067,7 +1093,8 @@ export function ManageLaneDialog({
                 ) : null}
               </div>
             </ManageLaneTabPanel>
-          ) : null}
+            );
+          })() : null}
         </div>
       )}
     </LaneDialogShell>

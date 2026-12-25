@@ -165,7 +165,7 @@ struct CloudPaneSheet: View {
           .padding(16)
         }
         .adeAtmosphericBackground(.sheet, accent: CloudBrandColor.mark)
-        .navigationTitle(store.selected?.displayName ?? "\(Brand.cloudName)")
+        .navigationTitle(store.selected.map { store.displayName(for: $0) } ?? "\(Brand.cloudName)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .topBarTrailing) {
@@ -358,6 +358,13 @@ final class CloudPaneStore: ObservableObject {
 
   func machine(_ id: String) -> CloudPhoneMachine? { machines.first { $0.instanceId == id } }
 
+  /// Display name for a computer on the Cloud page: for a borrowed computer,
+  /// uses its borrowing chat's title when this phone knows it.
+  func displayName(for machine: CloudPhoneMachine) -> String {
+    let chatTitle = machine.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+    return machine.displayName(chatTitle: chatTitle)
+  }
+
   var tiers: [CloudPhoneTier] { cloudPhoneTiers(account?.catalog) }
   /// The account's unit (`CloudBalanceWords`).
   var words: CloudBalanceWords { CloudBalanceWords(account) }
@@ -512,10 +519,16 @@ final class CloudPaneStore: ObservableObject {
     }
   }
 
-  /// Lanes first (awake, then the most recent), then computers with no lane.
+  /// Lanes first, then borrowed computers, then computers with no lane (awake and most recent first in each group).
   static func ordered(_ machines: [CloudPhoneMachine], now: Date) -> [CloudPhoneMachine] {
-    machines.sorted { lhs, rhs in
-      if lhs.noLane != rhs.noLane { return !lhs.noLane }
+    func group(_ machine: CloudPhoneMachine) -> Int {
+      if machine.lane != nil { return 0 }
+      if machine.isBorrowed { return 1 }
+      return machine.noLane ? 2 : 0
+    }
+    return machines.sorted { lhs, rhs in
+      let lg = group(lhs), rg = group(rhs)
+      if lg != rg { return lg < rg }
       if lhs.isAwake != rhs.isAwake { return lhs.isAwake }
       let left = lhs.lastActiveAtMs ?? 0
       let right = rhs.lastActiveAtMs ?? 0
@@ -639,7 +652,7 @@ final class CloudPaneStore: ObservableObject {
       if actionError == nil { CloudLaneActions.shared.deleted(instanceId: machine.instanceId) }
       return
     }
-    await act(on: machine, title: "Deleted \(machine.displayName)", gone: true) { client in
+    await act(on: machine, title: "Deleted \(displayName(for: machine))", gone: true) { client in
       guard try await client.deleteInstanceConfirmed(machine.instanceId) else {
         return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if the computer is still there, delete it again.")
       }
@@ -648,7 +661,12 @@ final class CloudPaneStore: ObservableObject {
       if let key = machine.machineKey {
         AccountService.shared.dropMachineLocally(machineKey: key)
       }
-      return CloudComputerOutcome(ok: true, message: "Deleted on \(Brand.cloudName) and removed from \(Brand.name).")
+      return CloudComputerOutcome(
+        ok: true,
+        message: machine.isBorrowed
+          ? "Your chat and code stay untouched."
+          : "Deleted on \(Brand.cloudName) and removed from \(Brand.name)."
+      )
     }
   }
 
@@ -1100,6 +1118,8 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   // What it used this period: the computer page's own line.
   if let usedMilli = instance.usedMilli { object["usedMilli"] = usedMilli }
   if instance.isUpdating { object["updating"] = true }
+  if let runnerChatId = instance.runnerChatId { object["runnerChatId"] = runnerChatId }
+  if let runnerProjectOrigin = instance.runnerProjectOrigin { object["runnerProjectOrigin"] = runnerProjectOrigin }
   guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
   return try? JSONDecoder().decode(CloudPhoneMachine.self, from: data)
 }

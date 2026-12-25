@@ -61,7 +61,7 @@ type ScoutCloudComputer = AdeCloudComputerFacts & { instanceId: string; machineK
 type CloudPillSubject =
   | { kind: "lane"; computer: AdeCloudLaneComputer; displayName: string }
   | { kind: "scout"; computer: ScoutCloudComputer; displayName: string; live: boolean }
-  | { kind: "runner"; runner: AdeCloudRunnerComputer };
+  | { kind: "runner"; runner: AdeCloudRunnerComputer; hostCloudOs: "linux" | "mac" | null };
 
 function subjectComputer(subject: CloudPillSubject): Pick<
   AdeCloudLaneComputer,
@@ -71,10 +71,10 @@ function subjectComputer(subject: CloudPillSubject): Pick<
 }
 
 /**
- * A cloud lane's (or local chat's borrowed runner's, or scout's) chat header: one Dusk
- * status pill per live cloud computer ("Linux · Awake", "Mac · Stopped"), with
- * an amber or red dot while idle cleanup plans to delete it. Opens the Dusk
- * Cloud Machine card (`CloudMachineCard`).
+ * A cloud lane's (or borrowed runner's, or scout's) chat header: one Dusk
+ * status pill per live cloud computer ("Linux · Awake", "Mac · borrowed · On"),
+ * with an amber or red dot while idle cleanup plans to delete it. Opens the
+ * Dusk Cloud Machine card (`CloudMachineCard`).
  */
 export function CloudLaneHeaderButton({
   laneId,
@@ -83,73 +83,111 @@ export function CloudLaneHeaderButton({
   runningKind = "chats",
 }: {
   laneId: string | null;
-  /** Optional local chat session id: when `laneId` isn't a cloud lane, renders one pill per live borrowed DAEX Cloud runner. */
+  /** Optional chat session id: renders one pill per live borrowed DAEX Cloud runner alongside any cloud lane computer. */
   runnerChatId?: string | null;
   turnRunning: boolean;
   runningKind?: CloudSleepRunning;
 }) {
   const laneComputer = useCloudLaneComputer(laneId);
-  const runners = useCloudRunnersForChat(laneComputer ? null : runnerChatId);
-  if (laneComputer) {
-    const displayName = laneComputer.laneName ? laneDisplayName({ name: laneComputer.laneName }) : "this lane";
-    return (
-      <CloudComputerHeaderPill
-        subject={{ kind: "lane", computer: laneComputer, displayName }}
-        turnRunning={turnRunning}
-        runningKind={runningKind}
-      />
-    );
-  }
-  if (!runners.length) return null;
-  return (
+  const allRunners = useCloudRunnersForChat(runnerChatId);
+  const runners = laneComputer
+    ? allRunners.filter((runner) => runner.instanceId !== laneComputer.instanceId)
+    : allRunners;
+  if (!laneComputer && !runners.length) return null;
+  const hostCloudOs: "linux" | "mac" | null = laneComputer
+    ? (laneComputer.os === "mac" ? "mac" : "linux")
+    : null;
+  const totalPills = (laneComputer ? 1 : 0) + runners.length;
+  const multi = totalPills >= 2;
+  const displayName = laneComputer?.laneName ? laneDisplayName({ name: laneComputer.laneName }) : "this lane";
+  const pills = (
     <>
+      {laneComputer ? (
+        <CloudComputerHeaderPill
+          subject={{ kind: "lane", computer: laneComputer, displayName }}
+          turnRunning={turnRunning}
+          runningKind={runningKind}
+          multi={multi}
+        />
+      ) : null}
       {runners.map((runner) => (
         <CloudComputerHeaderPill
           key={runner.instanceId}
-          subject={{ kind: "runner", runner }}
+          subject={{ kind: "runner", runner, hostCloudOs }}
           turnRunning={turnRunning}
           runningKind={runningKind}
+          markBorrowed={multi}
+          multi={multi}
         />
       ))}
     </>
   );
+  return multi ? <span className="adecm-pill-group">{pills}</span> : pills;
 }
 
 /**
  * The same pill and card for a scout that lives on its own DAEX Cloud
- * computer. Nothing until that computer exists, as in a new cloud chat.
+ * computer, plus any borrowed DAEX Cloud computer its chat started.
  */
-export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, turnRunning }: {
+export function ScoutCloudHeaderButton({ name, instanceId, machineKey, live, turnRunning, runnerChatId = null }: {
   name: string;
   instanceId: string | null;
   machineKey: string | null;
   /** This window is connected to the computer. */
   live: boolean;
   turnRunning: boolean;
+  /** Optional scout chat session id so any borrowed computer shows beside the scout's own. */
+  runnerChatId?: string | null;
 }) {
   const { cloudComputers } = useAdeCloudLaneComputers();
+  const allRunners = useCloudRunnersForChat(runnerChatId);
   const listed = cloudComputers.find((entry) => (
     entry.instanceId === instanceId || sameMachineKey(entry.machineKey, machineKey)
   )) ?? null;
   const id = listed?.instanceId ?? instanceId;
   // Not read in this window yet: one read, as an offline cloud chat reads its own.
   const watch = !listed?.facts && (instanceId || machineKey) ? <CloudLaneSettleWatch /> : null;
-  // A fresh list without it: the computer is gone (or not listed yet).
-  if (!id || (!listed && !live && cloudLaneIndexFresh())) return watch;
+  const hasOwn = Boolean(id && (listed || live || !cloudLaneIndexFresh()));
+  const runners = hasOwn && id
+    ? allRunners.filter((runner) => runner.instanceId !== id)
+    : allRunners;
+  // A fresh list without it and no borrowed runners: nothing to show.
+  if (!hasOwn && !runners.length) return watch;
   const facts: AdeCloudComputerFacts = listed?.facts
     ?? { state: live ? "running" : "asleep", ...(listed?.signedOut ? { signedOut: true as const } : {}) };
+  const hostCloudOs: "linux" | "mac" | null = hasOwn ? (facts.os === "mac" ? "mac" : "linux") : null;
+  const totalPills = (hasOwn ? 1 : 0) + runners.length;
+  const multi = totalPills >= 2;
+  const pills = (
+    <>
+      {hasOwn && id ? (
+        <CloudComputerHeaderPill
+          subject={{
+            kind: "scout",
+            computer: { ...facts, instanceId: id, machineKey: listed?.machineKey ?? machineKey },
+            displayName: name,
+            live,
+          }}
+          turnRunning={turnRunning}
+          runningKind="chats"
+          multi={multi}
+        />
+      ) : null}
+      {runners.map((runner) => (
+        <CloudComputerHeaderPill
+          key={runner.instanceId}
+          subject={{ kind: "runner", runner, hostCloudOs }}
+          turnRunning={turnRunning}
+          runningKind="chats"
+          markBorrowed={multi}
+          multi={multi}
+        />
+      ))}
+    </>
+  );
   return (
     <>
-      <CloudComputerHeaderPill
-        subject={{
-          kind: "scout",
-          computer: { ...facts, instanceId: id, machineKey: listed?.machineKey ?? machineKey },
-          displayName: name,
-          live,
-        }}
-        turnRunning={turnRunning}
-        runningKind="chats"
-      />
+      {multi ? <span className="adecm-pill-group">{pills}</span> : pills}
       {watch}
     </>
   );
@@ -159,10 +197,16 @@ function CloudComputerHeaderPill({
   subject,
   turnRunning,
   runningKind,
+  markBorrowed = false,
+  multi = false,
 }: {
   subject: CloudPillSubject;
   turnRunning: boolean;
   runningKind: CloudSleepRunning;
+  /** True when two or more pills show side by side so borrowed ones carry the word "borrowed". */
+  markBorrowed?: boolean;
+  /** True when two or more cloud pills sit side by side in the header. */
+  multi?: boolean;
 }) {
   const computer = subjectComputer(subject);
   const isRunner = subject.kind === "runner";
@@ -186,7 +230,7 @@ function CloudComputerHeaderPill({
     && (cloudLaneJobIsLive(activeJob) || (activeJob.phase === "online" && activeJob.requestResumePending === true));
   const jobToLabel = activeJob ? cloudSizeLabel(account, activeJob.toSizeId) : null;
   const os = computer.os === "mac" ? "mac" : "linux";
-  const cardHeading = isRunner ? "Borrowed runner" : subject.displayName;
+  const cardHeading = isRunner ? "Borrowed" : subject.displayName;
   const targetPhrase = isRunner
     ? (os === "mac" ? `this chat's ${CLOUD_MAC_NAME} runner` : "this chat's runner")
     : `${subject.displayName}'s ${os === "mac" ? "Mac" : "computer"}`;
@@ -225,8 +269,9 @@ function CloudComputerHeaderPill({
       : baseStateWord;
   const noun = os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`;
   const alert = idle ? (held ? "crit" : "warn") : signedOut ? "warn" : undefined;
+  const titleHead = isRunner ? `Borrowed ${noun} · ${stateWord}` : `${noun} · ${stateWord}`;
   const title = [
-    `${noun} · ${stateWord}`,
+    titleHead,
     signedOut ? CLOUD_COMPUTER_SIGNED_OUT_SENTENCE.replace(/\.$/, "") : null,
     idle ? (held ? heldIdleSentences(held, Date.now()) : `It will be ${idleCleanupWhen(idle.deletesAt, Date.now())} because it isn't used`) : null,
   ].filter(Boolean).join(". ");
@@ -270,12 +315,15 @@ function CloudComputerHeaderPill({
         buttonProps={menu.triggerProps}
         glyph={<CloudOsGlyph os={os} size={13} />}
         os={os === "mac" ? "Mac" : "Linux"}
+        tag={isRunner && markBorrowed ? "borrowed" : undefined}
+        borrowed={isRunner && markBorrowed}
+        multi={multi}
         stateWord={stateWord}
         power={power}
         alert={alert}
         label={isRunner
-          ? `${BRAND.CLOUD_NAME} ${os === "mac" ? "Mac " : ""}runner: ${stateWord}${alert ? ". Needs a look" : ""}`
-          : `${noun} of ${subject.displayName}: ${stateWord}${alert ? ". Needs a look" : ""}`}
+          ? `Borrowed ${noun} for this chat: ${stateWord}${alert ? ". Needs a look" : ""}`
+          : `${noun} of ${subject.displayName}${multi ? " (this chat's computer)" : ""}: ${stateWord}${alert ? ". Needs a look" : ""}`}
         title={title}
       />
       {menu.open ? (
@@ -296,7 +344,7 @@ function CloudComputerHeaderPill({
           onGrowDisk={() => setSizing("disk")}
         />
       ) : null}
-      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={cardHeading} initialMode={sizing} sameKindOnly={scout != null} onClose={() => setSizing(null)} /> : null}
+      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={isRunner ? targetPhrase : cardHeading} initialMode={sizing} sameKindOnly={scout != null} onClose={() => setSizing(null)} /> : null}
       {settling ? <CloudLaneSettleWatch /> : null}
       <CloudLaneAwakeWatch awake={power === "awake"} online={online} />
     </>
@@ -376,6 +424,7 @@ function CloudLaneStatusMenu({
 }) {
   const computer = subjectComputer(subject);
   const isRunner = subject.kind === "runner";
+  const hostCloudOs = subject.kind === "runner" ? subject.hostCloudOs : null;
   const laneId = subject.kind === "lane" ? subject.computer.laneId : null;
   const account = useCloudAccount();
   const scope = useChatRuntimeScope();
@@ -392,7 +441,26 @@ function CloudLaneStatusMenu({
   const setup = useLaneSetupStatusLine(laneId);
   const mac = computer.os === "mac" || box?.os === "mac";
   const macPhase = box?.os === "mac" ? cloudMacPhaseOf(box.mac, box.status) : computer.macPhase ?? null;
-  const model = cloudLaneStatusModel({ power, os: mac ? "mac" : "linux", box, status: read.status, account, now, signedOut, job, setup, timeText: priceTimeText, inChat: runningKind === "chats" });
+  const cloudChatRunner = isRunner && hostCloudOs != null;
+  const model = cloudLaneStatusModel({
+    power,
+    os: mac ? "mac" : "linux",
+    box,
+    status: read.status,
+    account,
+    now,
+    signedOut,
+    job,
+    setup,
+    timeText: priceTimeText,
+    inChat: runningKind === "chats",
+    cloudChatRunner,
+  });
+  const runnerWhyLine = isRunner
+    ? hostCloudOs != null
+      ? `This chat runs on its ${hostCloudOs === "mac" ? "Mac" : "Linux computer"} and borrowed this one for ${mac ? "Mac" : "Linux"} work. Each has its own price.`
+      : "The agent stays on this machine and uses this computer for its tools."
+    : null;
   const life = cloudLaneChangesAvailable();
   const held = heldIdleEntry(idle);
   const allows = (action: CloudComputerAction) => cloudMachineAllows(box ?? computer, action);
@@ -416,9 +484,12 @@ function CloudLaneStatusMenu({
 
   const deleteRunnerNow = async () => {
     if (deletingRunner) return;
+    const staysUntouched = hostCloudOs != null
+      ? `This chat and its ${hostCloudOs === "mac" ? "Mac" : "Linux computer"} stay untouched.`
+      : "Your local chat and code on this machine stay untouched.";
     const ok = await confirmDialog({
       title: `Delete ${targetPhrase}?`,
-      message: `Stops and deletes ${targetPhrase} on ${BRAND.CLOUD_NAME} so it stops using credits. Your local chat and code on this machine stay untouched.`,
+      message: `Stops and deletes ${targetPhrase} on ${BRAND.CLOUD_NAME} so it stops using credits. ${staysUntouched}`,
       confirmLabel: "Delete runner",
       destructive: true,
       size: "sm",
@@ -552,11 +623,14 @@ function CloudLaneStatusMenu({
               signedOut,
             }}
             model={model}
+            whyLine={runnerWhyLine}
             idle={idle}
             idleDetail={subject.kind === "scout"
               ? `Its memory, skills and routines stay in your ${BRAND.NAME} account. Keep it to reset its unused days.`
               : isRunner
-                ? "Your local chat and code stay untouched. Keep it to reset its unused days."
+                ? (hostCloudOs != null
+                  ? `This chat and its ${hostCloudOs === "mac" ? "Mac" : "Linux computer"} stay untouched. Keep it to reset its unused days.`
+                  : "Your local chat and code stay untouched. Keep it to reset its unused days.")
                 : undefined}
             now={now}
             statusFailed={read.failed}

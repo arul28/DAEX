@@ -28,6 +28,7 @@ import { resolveProjectKeysForRoot } from "./appleLocalRelease";
 import { discoverPhysicalDevices } from "./applePhysicalDevice";
 import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import { borrowedMacFact } from "../devicePicks/devicePlaces";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
 import { APPLE_LAST_DEVICE_TYPE_KEY } from "../ios/laneDeviceRegistry";
 import { captureProblem } from "../../../shared/sentry/capture";
@@ -429,7 +430,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
       readAccount(),
       input.chatSessionId ? host.ownCloudMacState?.(input.chatSessionId).catch(() => null) ?? null : null,
     ]);
-    return borrowedMacFact(status, own) ?? null;
+    return borrowedMacFact(status, own, adeCloudComputerOs()) ?? null;
   };
 
   const resolver: ApplePlanResolver = createApplePlanResolver({

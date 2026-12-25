@@ -630,8 +630,30 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
       const helpResult = await runCli(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--help"]);
       expect(helpResult.exitCode).toBe(0);
       expect(cloudActions.filter((action) => action.startsWith("runner_"))).toEqual(["runner_ensure", "runner_status"]);
+
+      // On a cloud Linux computer: default/Linux is refused (naming --os mac where Mac works), Mac is allowed (including reads).
+      process.env.ADE_CLOUD_INSTANCE_ID = "abcde12345";
+      const linuxDefault = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--command", "npm run dev"]));
+      await expect(ensureCloudRunnerTarget(linuxDefault, { mayStart: true })).rejects.toThrow(/already runs on DAEX Cloud \(Linux\).*--os mac/i);
+      const linuxAndroid = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "android", "start", "--machine", "cloud"]));
+      await expect(ensureCloudRunnerTarget(linuxAndroid, { mayStart: true })).rejects.toThrow(/already runs on DAEX Cloud \(Linux\)/i);
+      await expect(ensureCloudRunnerTarget(linuxAndroid, { mayStart: true })).rejects.not.toThrow(/--os mac/i);
+      const linuxBorrowsMac = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--os", "mac", "--command", "npm run dev"]));
+      const linuxMacRouted = await ensureCloudRunnerTarget(linuxBorrowsMac, { mayStart: true });
+      expect(linuxMacRouted.options.machine).toBe("mk-runner-1");
+      const linuxMacRead = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "status", "--machine", "cloud", "--os", "mac"]));
+      await expect(ensureCloudRunnerTarget(linuxMacRead, { mayStart: false })).rejects.toThrow(/never start a new runner/i);
+
+      // On a cloud Mac: Mac is refused, Linux is allowed.
+      process.env.ADE_CLOUD_INSTANCE_ID = `mac${"0123456789abcdef".repeat(2)}`;
+      const macRefusesMac = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--os", "mac", "--command", "npm run dev"]));
+      await expect(ensureCloudRunnerTarget(macRefusesMac, { mayStart: true })).rejects.toThrow(/already runs on DAEX Cloud \(Mac\).*--os linux/i);
+      const macBorrowsLinux = extractMachineTargeting(parseCliArgs(["--socket", socketPath, "app-control", "launch", "--machine", "cloud", "--size", "medium", "--command", "npm run dev"]));
+      const macLinuxRouted = await ensureCloudRunnerTarget(macBorrowsLinux, { mayStart: true });
+      expect(macLinuxRouted.options.machine).toBe("mk-runner-1");
     } finally {
       if (prevCloud !== undefined) process.env.ADE_CLOUD_INSTANCE_ID = prevCloud;
+      else delete process.env.ADE_CLOUD_INSTANCE_ID;
     }
   });
 

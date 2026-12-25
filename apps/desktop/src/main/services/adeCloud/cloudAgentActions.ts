@@ -101,7 +101,7 @@ import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost
 import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudTierId } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
-import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine, type CloudComputerOs } from "../../../shared/cloudMac";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE } from "../../../../../account-directory/src/cloud/contract";
@@ -258,6 +258,10 @@ export type CloudAgentActionDeps = {
     client: () => Promise<CloudProvider>;
     api: () => CloudApiClient | null;
   } | null;
+  /** Which DAEX Cloud OS this brain runs on, or null on the person's own machine. */
+  cloudComputerOs?: () => CloudComputerOs | null;
+  /** True when a chat has been deleted while its borrowed runner is still starting (`cloudRunnerActions.ts`). */
+  chatEnded?: ((chatSessionId: string) => boolean) | null;
   logger?: CloudLogger;
 };
 
@@ -927,7 +931,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     logger,
   });
 
-  // Borrowed DAEX Cloud runners scoped to the calling local chat (`cloudRunnerActions.ts`).
+  // Borrowed DAEX Cloud runners scoped to the calling chat (`cloudRunnerActions.ts`).
   const runnerActions = buildCloudRunnerActions({
     accountScope: deps.accountScope,
     machines: deps.machines,
@@ -941,6 +945,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     notice: (chatId, message) => deps.approvals?.notice(chatId, message),
     declineError: (message) => new CloudDeclined(message),
     projectOriginUrl: deps.projectOriginUrl,
+    cloudComputerOs: deps.cloudComputerOs,
+    chatEnded: deps.chatEnded,
     logger,
   });
 
