@@ -63,6 +63,25 @@ extension DriverRuntime {
         }
     }
 
+    /// Whether a window that a lane does not list, such as a popover or a menu, is of
+    /// another lane, which holds the window that it belongs to. Nil when the app does not
+    /// tell. Only an app with a window of another lane is asked.
+    func isOfAnotherLane(
+        _ window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow], laneId: String
+    ) -> Bool? {
+        guard windows.windowHolds(ofApp: window.pid).contains(where: { $0.laneId != laneId }) else { return false }
+        if windows.isHeldByAnotherLane([window.windowId], than: laneId) { return true }
+        guard !windows.stalls.isStalled(pid: window.pid) else { return nil }
+        guard let ids = accessibility.windowIds(around: window, at: point) else {
+            windows.noteStall(pid: window.pid, during: "telling whose popover is at a point")
+            return nil
+        }
+        // What a window in front of this one belongs to says nothing about this one.
+        guard ids.contains(window.windowId)
+                || WindowHitTest.passed(by: window, at: point, in: rows).isDisjoint(with: ids) else { return nil }
+        return windows.isHeldByAnotherLane(ids, than: laneId)
+    }
+
     func isAppActive(_ pid: pid_t) -> Bool {
         if let front = frontmostPid() {
             return front == pid

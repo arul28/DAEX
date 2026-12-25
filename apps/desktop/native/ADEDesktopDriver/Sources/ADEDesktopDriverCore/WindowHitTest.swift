@@ -67,6 +67,15 @@ public enum WindowHitTest {
         }
     }
 
+    /// The windows of the same app in front of a window at a point. A background event
+    /// for that window goes past them, because they are not of its lane.
+    public static func passed(
+        by window: WindowHitCandidate, at point: CGPoint, in rows: [WindowServerRow]
+    ) -> Set<UInt32> {
+        Set(rows.prefix { $0.windowId != window.windowId }
+            .filter { $0.pid == window.pid && $0.frame.contains(point) }.map(\.windowId))
+    }
+
     /// Where keys go: the frontmost window of the lane, or nil for none.
     public static func frontmostPid(in candidates: [WindowHitCandidate]) -> pid_t? {
         candidates.first(where: { !$0.minimized })?.pid

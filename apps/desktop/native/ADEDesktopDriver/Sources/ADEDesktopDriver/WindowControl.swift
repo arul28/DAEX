@@ -281,13 +281,13 @@ final class WindowControl {
 
     func clearPlacement(laneId: String) {
         lock.lock()
-        defer { lock.unlock() }
         placements.removeValue(forKey: laneId)
         displayIds.removeValue(forKey: laneId)
         primaryDisplayLanes.remove(laneId)
         placementGenerations.removeValue(forKey: laneId)
+        lock.unlock()
         for (pid, lane) in newWindows.watchedPids where lane == laneId {
-            stopWatching(pid: pid)
+            stopWatching(pid: pid, forLane: laneId)
         }
     }
 
@@ -345,8 +345,9 @@ final class WindowControl {
         let origins = windowOrigins
         lock.unlock()
         // The apps a lane launched or holds a window of: only theirs are
-        // listed at a panel layer. See `WindowLayerPolicy`.
-        let lanePids = Set(newWindows.watchedPids.keys)
+        // listed at a panel layer. See `WindowLayerPolicy`. The watch alone does not
+        // tell: it can end while a lane still holds a window of the app.
+        let lanePids = Set(newWindows.watchedPids.keys).union(windowHolds(in: raw).map(\.pid))
         var windows: [DesktopWindow] = []
         // One AX read per app, at most, and only for apps that have an entry the
         // window server says is not on screen. See `axWindowMinimizedState`.
@@ -470,8 +471,10 @@ final class WindowControl {
                 case .sheet(let parent): sheetOf = parent
                 case .none: continue
                 }
-            } else if onScreen, ownedBy == nil, !scope.isUnscoped, lanePids.contains(ownerPid) {
-                // A sheet has the layer of its window: 0 on an ordinary one.
+            } else if onScreen, ownedBy == nil, !scope.isUnscoped {
+                // A sheet has the layer of its window: 0 on an ordinary one. No lane
+                // needs to hold that window: the user can drag it onto a lane's display.
+                // The scope keeps the other apps of the Mac out of this.
                 sheetOf = sheetParent(of: windowId, frame: frame, pid: ownerPid)
             }
             // Lanes on a DAEX Cloud Mac share the primary display, and no lane
@@ -802,6 +805,23 @@ final class WindowControl {
               let bounds = entry[kCGWindowBounds as String] as? [String: Any],
               let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
         return WindowHitCandidate(pid: owner, frame: frame, minimized: false, windowId: id)
+    }
+
+    /// The windows of an app that lanes hold.
+    func windowHolds(ofApp pid: pid_t) -> [WindowOwnership] {
+        windowHolds(in: windowInfo([.optionAll, .excludeDesktopElements])).filter { $0.pid == pid }.map(\.hold)
+    }
+
+    /// The windows that lanes hold, each with its app. A hold does not know its app,
+    /// but the window server's entry does.
+    private func windowHolds(in entries: [[String: Any]]) -> [(pid: pid_t, hold: WindowOwnership)] {
+        let holds = Dictionary(uniqueKeysWithValues: ownership.all.map { (UInt32($0.windowId), $0) })
+        guard !holds.isEmpty else { return [] }
+        return entries.compactMap { entry in
+            guard let hold = (entry[kCGWindowNumber as String] as? UInt32).flatMap({ holds[$0] }),
+                  let pid = entry[kCGWindowOwnerPID as String] as? pid_t else { return nil }
+            return (pid, hold)
+        }
     }
 
     /// Whether another lane holds one of these windows, or the window that one of
@@ -1212,9 +1232,7 @@ final class WindowControl {
                 _ = Self.setFrame(element, target)
                 returned.frame = Self.frame(of: element) ?? target
             }
-            if stopWatchingApp, newWindows.laneId(forPid: pid) == laneId {
-                stopWatching(pid: pid)
-            }
+            if stopWatchingApp { stopWatching(pid: pid, forLane: laneId) }
             returned.laneId = nil
             returned.minimized = false
             returned.onDisplayId = displayId(containing: returned.frame)

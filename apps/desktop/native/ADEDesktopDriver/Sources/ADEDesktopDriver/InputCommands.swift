@@ -836,14 +836,18 @@ extension DriverRuntime {
         rows: [WindowHitTest.WindowServerRow]
     ) -> WindowHitCandidate? {
         let lane = windows.listWindows(laneId: laneId), listed = Set(lane.map(\.id))
-        // A panel or a sheet of another lane that shares the display is no
-        // window of this one, also when both have a window of its app.
-        return WindowHitTest.backgroundCandidates(
+        let candidates = WindowHitTest.backgroundCandidates(
             rows, laneWindowIds: listed, lanePids: Set(lane.map(\.pid)), display: placement.frame
-        ).first {
-            $0.frame.contains(point)
-                && (listed.contains($0.windowId) || !windows.isHeldByAnotherLane([$0.windowId], than: laneId))
+        )
+        for candidate in candidates where candidate.frame.contains(point) {
+            if listed.contains(candidate.windowId) { return candidate }
+            // A panel, a sheet or a popover of another lane that shares the display is
+            // no window of this one, also when both have a window of its app. When the
+            // app does not tell, the click could go to the wrong lane or window.
+            guard let isOthers = isOfAnotherLane(candidate, at: point, rows: rows, laneId: laneId) else { return nil }
+            if !isOthers { return candidate }
         }
+        return nil
     }
 
     /// The hidden window that draws an Open or Save panel at a point; nil for any
@@ -852,8 +856,7 @@ extension DriverRuntime {
         of hit: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
     ) -> WindowHitCandidate? {
         guard let service = windows.panelService(behind: hit) else { return nil }
-        let named = accessibility.hiddenWindowId(pid: hit.pid, at: point, onScreen: Set(rows.map(\.windowId)))
-            .flatMap(windows.hiddenWindow)
+        let named = accessibility.hiddenWindowId(in: hit, at: point, rows: rows).flatMap(windows.hiddenWindow)
         return named.flatMap { $0.pid == hit.pid && $0.frame.contains(point) ? $0 : nil } ?? service
     }
 
@@ -862,13 +865,14 @@ extension DriverRuntime {
     /// ask this, and never build its own list of windows: such a list let a
     /// click through to the panel of another app, and saw a cover in the window
     /// of another lane that shares the display.
-    private func pointerHit(laneId: String, at point: CGPoint) -> PointerHit? {
+    func pointerHit(laneId: String, at point: CGPoint) -> PointerHit? {
         guard let placement = windows.placement(forLane: laneId), placement.frame.contains(point) else { return nil }
         let rows = onScreenRows()
         return backgroundHit(laneId: laneId, at: point, placement: placement, rows: rows).map {
             PointerHit(
                 windowId: $0.windowId, onScreen: Set(rows.map(\.windowId)),
-                drawnBy: panelPart(of: $0, at: point, rows: rows)?.pid ?? $0.pid
+                drawnBy: panelPart(of: $0, at: point, rows: rows)?.pid ?? $0.pid,
+                passed: WindowHitTest.passed(by: $0, at: point, in: rows)
             )
         }
     }

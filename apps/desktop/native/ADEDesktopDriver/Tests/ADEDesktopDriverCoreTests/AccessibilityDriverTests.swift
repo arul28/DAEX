@@ -372,10 +372,34 @@ final class AccessibilityDriverTests: XCTestCase {
         native.drawnBy = 7
         assertLeftToThePointer(native)
         // Its events go to that window, and never to one behind an ordinary window.
-        let service = CGWindowID(popover.windowNumber)
+        let service = CGWindowID(popover.windowNumber), front = CGWindowID(below.windowNumber), behind = CGWindowID(9)
         native.drawnBy = getpid()
-        XCTAssertEqual(native.driver.hiddenWindowId(pid: getpid(), at: .zero, onScreen: native.onScreen), service)
-        XCTAssertNil(native.driver.hiddenWindowId(pid: getpid(), at: .zero, onScreen: [service]))
+        func hidden(in panel: CGWindowID, onScreen: [CGWindowID]) -> CGWindowID? {
+            let frame = CGRect(x: 0, y: 0, width: 9, height: 9)
+            return native.driver.hiddenWindowId(
+                in: WindowHitCandidate(pid: getpid(), frame: frame, minimized: false, windowId: panel), at: .zero,
+                rows: onScreen.map { WindowHitTest.WindowServerRow(pid: getpid(), windowId: $0, layer: 0, frame: frame) }
+            )
+        }
+        XCTAssertEqual(hidden(in: front, onScreen: [front]), service)
+        XCTAssertNil(hidden(in: front, onScreen: [service, front]))
+        // Two panels of an app at one place: the app finds what is in the front one, and
+        // a click on the panel behind went to the accessory view of the other lane.
+        XCTAssertEqual(hidden(in: front, onScreen: [front, behind]), service)
+        XCTAssertNil(hidden(in: behind, onScreen: [front, behind]))
+        // A window that lets clicks through can be in front of the panel itself.
+        XCTAssertEqual(hidden(in: front, onScreen: [behind, front]), service)
+        // The app finds the popover of another lane in front of the field. The click
+        // goes past that, to the window of the field.
+        native.record.windowId = front
+        native.onScreen = [service, front]
+        native.front = native.windowElement
+        native.window.setAccessibilityParent(popover.contentView)
+        assertKeyboardRefused { try native.click {} }
+        native.passed = [service]
+        assertLeftToThePointer(native)
+        native.pointerWindow = behind
+        assertKeyboardRefused { try native.click {} }
         XCTAssertEqual(native.field.presses, 0)
 
         // The window server looks through a window with no opacity.
@@ -613,6 +637,8 @@ private final class WebKitWindow {
     /// The window that the caller's pointer click goes to.
     var pointerWindow: CGWindowID? = 1
     var onScreen: Set<CGWindowID> = []
+    /// The windows of the app that the pointer click goes past.
+    var passed: Set<CGWindowID> = []
     /// False while something else in the window keeps the keyboard.
     var pageTakesFocus = true
     let windowElement: AXUIElement, element: AXUIElement
@@ -654,7 +680,7 @@ private final class WebKitWindow {
 
     func click(_ makeKeyWindow: (() -> Void)?) throws {
         try driver.click(element, record: record, makeKeyWindow: makeKeyWindow) { [unowned self] _ in
-            pointerWindow.map { PointerHit(windowId: $0, onScreen: onScreen, drawnBy: drawnBy) }
+            pointerWindow.map { PointerHit(windowId: $0, onScreen: onScreen, drawnBy: drawnBy, passed: passed) }
         }
     }
 
