@@ -1765,7 +1765,7 @@ extension CloudServerInstance {
 /// A resize the server took, followed until the computer has the new CPU and memory (and runs again,
 /// when it was awake): then it is online. The system can suspend the app for longer than the whole
 /// wait, so it failed only by a read made after the time was up, and one that answered: the first
-/// ones after an unlock often can't connect.
+/// ones after an unlock often can't connect. By then a restarted computer may have gone to sleep again.
 @MainActor
 func cloudWaitForSize(
   _ tier: CloudPhoneTier,
@@ -1780,7 +1780,10 @@ func cloudWaitForSize(
   while true {
     let late = now().timeIntervalSince(since) >= maxSeconds
     let box = await read()
-    if let box, box.hasSize(tier), !wasAwake || box.status == "running" { return CloudTierRequestEnd(outcome: "online") }
+    if let box, box.hasSize(tier),
+       !wasAwake || box.status == "running" || (late && (box.status == "sleeping" || box.status == "stopped")) {
+      return CloudTierRequestEnd(outcome: "online")
+    }
     if late {
       if box == nil { lateUnanswered += 1 }
       if box != nil || lateUnanswered > 5 {

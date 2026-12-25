@@ -246,6 +246,8 @@ final class CloudSizesTests: XCTestCase {
     let before = try box("restarting", memory: 16), after = try box("running", memory: 8)
     let slept = await outcome([before, after])
     XCTAssertEqual(slept, "online")
+    let restedAgain = await outcome([before, try box("sleeping", memory: 8)])
+    XCTAssertEqual(restedAgain, "online", "an unused computer sleeps after a few minutes")
     let unlocked = await outcome([before, nil, nil, after])
     XCTAssertEqual(unlocked, "online", "a read that couldn't connect says nothing about the computer")
     let stuck = await outcome([before, before])

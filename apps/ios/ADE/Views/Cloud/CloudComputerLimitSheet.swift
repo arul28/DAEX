@@ -32,6 +32,8 @@ struct CloudComputerLimit: Equatable, Identifiable {
     var borrowedBy: String?
     /// A scout lives on it: it goes with the scout, never from here.
     var isScouts = false
+    /// It holds no lane, and the phone can't tell yet that no scout lives on it: not offered until it can.
+    var isUnchecked = false
     var id: String { instanceId }
   }
 
@@ -272,6 +274,8 @@ struct CloudComputerLimitSheet: View {
     var named = lane
     guard let instance, instance.isBorrowed else {
       named.isScouts = instance?.botId != nil || botsStore.cloudScout(instanceId: lane.instanceId, machineKey: instance?.machineKey) != nil
+      // Without its row the phone knows neither its scout nor its machine key.
+      named.isUnchecked = instance == nil || !botsStore.surelyNoScout(instanceId: lane.instanceId, machineKey: instance?.machineKey, botId: instance?.botId)
       return named
     }
     named.laneName = CloudBorrowedDeleteWords.name(mac: instance.isMac)
@@ -492,8 +496,8 @@ struct CloudComputerLimitSheet: View {
     lanes.first { $0.instanceId == (freeId ?? withLane.first?.instanceId) && $0.hasLane }
   }
   private var deleteLane: CloudComputerLimit.Lane? {
-    let own = lanes.filter { !$0.isScouts }
-    return own.first { $0.instanceId == deleteId } ?? own.first
+    // None rather than another one: a pick never jumps to a computer the person didn't choose.
+    lanes.first { $0.instanceId == (deleteId ?? lanes.first?.instanceId) && !$0.isScouts && !$0.isUnchecked }
   }
 
   @ViewBuilder
@@ -601,7 +605,7 @@ struct CloudComputerLimitSheet: View {
     VStack(spacing: 0) {
       ForEach(Array(lanes.enumerated()), id: \.element.id) { index, lane in
         if index > 0 { ADESettingsHairline() }
-        let disabled = lane.isScouts || (freeOnly && !lane.hasLane)
+        let disabled = lane.isScouts || lane.isUnchecked || (freeOnly && !lane.hasLane)
         let selected = chosen == lane.instanceId && !disabled
         Button { onChoose(lane.instanceId) } label: {
           HStack(spacing: 10) {
@@ -614,7 +618,7 @@ struct CloudComputerLimitSheet: View {
                 .foregroundStyle(ADEColor.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-              Text(actions.freeing.contains(lane.instanceId) ? "Working on it…" : lane.isScouts ? "A \(Brand.botNoun)'s · move or delete the \(Brand.botNoun) instead" : disabled ? "\(lane.borrowed ? "Borrowed" : "No lane") · delete only" : stateLine(lane))
+              Text(actions.freeing.contains(lane.instanceId) ? "Working on it…" : lane.isScouts ? "A \(Brand.botNoun)'s · move or delete the \(Brand.botNoun) instead" : lane.isUnchecked ? "Not checked yet · may be a \(Brand.botNoun)'s" : disabled ? "\(lane.borrowed ? "Borrowed" : "No lane") · delete only" : stateLine(lane))
                 .font(.system(size: 12))
                 .foregroundStyle(ADEColor.textSecondary)
                 .lineLimit(1)
