@@ -256,9 +256,11 @@ describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
     // As another computer's brain answers over the wire.
     let refusal = "Remote DAEX service method bots.call failed (code -32000): computer_moving: This DAEX Cloud computer is moving.";
     const queue = vi.fn(async (sent: { messageId: string }): Promise<BotQueueAnswer> => ({ state: "sent", messageId: sent.messageId, wake: { state: "moving" as never } }));
+    let savedTarget: string | null = "t-1";
+    const onThisComputer = vi.fn(async (_params: Record<string, unknown>) => ({}));
     const router = createBotCallRouter({
-      localMachineKey: () => null, callLocal: null, savedTargetId: () => "t-1", targetName: () => "Ops box", isConnected: () => true, connect: async () => {},
-      callRemote: async () => { throw new Error(refusal); }, machineKeyOf: () => "mk-old", queueCloudSend: () => queue, newMessageId: () => "new-id",
+      localMachineKey: () => null, callLocal: onThisComputer, savedTargetId: () => savedTarget, targetName: () => "Ops box", isConnected: () => true, connect: async () => {},
+      callRemote: async () => { throw new Error(refusal); }, machineKeyOf: () => "mk-old", queueCloudSend: () => queue, newMessageId: () => "new-id", pairMachineKey: () => async () => "t-1",
     });
     const messageId = "5f0e1d2c-3b4a-4c5d-8e7f-9a0b1c2d3e4f";
     // As the message box sends it (`AgentChatPane`).
@@ -273,6 +275,11 @@ describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
 
     await expect(send("chat.send")).resolves.toMatchObject({ queued: true, messageId });
     expect(queue.mock.calls).toEqual([[{ machineKey: "mk-old", chatId: "chat-1", messageId, text: "go on" }]]);
+    // The first message this desktop ever sends there, too.
+    savedTarget = null;
+    await expect(send("chat.send")).resolves.toMatchObject({ queued: true, messageId });
+    expect(queue.mock.calls[1]).toEqual(queue.mock.calls[0]);
+    savedTarget = "t-1";
 
     // The chat shows it as waiting in the queue, not as a turn that started: also one meant for a turn the page still thinks runs.
     queue.mockClear();
@@ -282,9 +289,16 @@ describe("a message to a Scout whose DAEX Cloud computer is moving", () => {
     const chat = createBotAgentChatApi(botId, { target, resting: false, machineKey: "mk-old", sessionId: "chat-1" });
     const ownId = "send_1";
     await chat.send({ ...composer, clientSendId: ownId } as never);
-    const steered = await chat.steer({ sessionId: "chat-1", text: "and this" }, undefined as never);
+    // Under the id the page knows it by, so a Cancel there takes it back.
+    const steered = await chat.steer({ sessionId: "chat-1", text: "and this", clientSendId: "send_2" }, undefined as never);
+    expect(steered).toEqual({ steerId: "send_2", queued: true });
     for (const id of [ownId, steered.steerId]) expect([adeCloudQueueHoldsMessage(id), chat.consumeQueuedByAccount?.("chat-1")]).toEqual([true, true]);
     expect(queue.mock.calls.map(([sent]) => sent.messageId)).toEqual([ownId, steered.steerId]);
+
+    // Its old computer is gone by then: this computer keeps the words and starts a new one for them.
+    queue.mockResolvedValueOnce({ state: "refused", code: "bot_computer_gone", message: "This Scout's computer was deleted." });
+    await chat.send({ ...composer, clientSendId: "send_3" } as never);
+    expect(onThisComputer.mock.calls.map(([call]) => call)).toEqual([expect.objectContaining({ method: "chat.startScout", args: expect.objectContaining({ text: "go on", clientSendId: "send_3" }) })]);
     queue.mockClear();
 
     // The queue takes text only: a file stays with the person until the new computer is up.

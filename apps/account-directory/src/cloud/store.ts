@@ -954,7 +954,7 @@ export async function withBotLinks<
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
   const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
