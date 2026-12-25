@@ -264,6 +264,7 @@ struct WorkModelPickerSheet: View {
   @State private var rawCatalogGroups: [WorkModelCatalogGroup]?
   @State private var scoped = PickerCatalog(groups: [], freeGroups: [])
   @State private var isLoadingCatalog = false
+  @State private var catalogRetryNonce = 0
   /// Why ADE Cloud's model list didn't load (the account server failed).
   @State private var cloudCatalogError: String?
   /// When a resting chat's picker stops waiting for the models its computer saved (`loadCloudCatalog`).
@@ -688,7 +689,7 @@ struct WorkModelPickerSheet: View {
         picker.load(syncService: syncService)
       }
     }
-    .task(id: "\(currentModelId)\u{0}\(currentProvider)\u{0}\(cloudCatalog.map { "\($0.version ?? "")/\($0.providers.count)" } ?? "")\u{0}\(catalogMachineKey)") {
+    .task(id: "\(currentModelId)\u{0}\(currentProvider)\u{0}\(cloudCatalog.map { "\($0.version ?? "")/\($0.providers.count)" } ?? "")\u{0}\(catalogMachineKey)\u{0}\(catalogRetryNonce)") {
       // Another machine now (the CTO's home moved): its list replaces the old one's, never joins it.
       if loadedCatalogMachineKey != catalogMachineKey {
         if loadedCatalogMachineKey != nil { resetHostGroupsForNewMachine() }
@@ -702,7 +703,7 @@ struct WorkModelPickerSheet: View {
     // The computer is back: read its models without a tap on Retry.
     .onChange(of: catalogHostConnected) { _, connected in
       guard connected, machineCatalogError != nil, catalog.isEmpty else { return }
-      Task { await retryCatalog() }
+      retryCatalog()
     }
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
@@ -1030,7 +1031,7 @@ struct WorkModelPickerSheet: View {
     ScrollView {
       ADEEmptyStateView(symbol: "exclamationmark.icloud", title: title, message: message, tint: ADEColor.warning) {
         Button("Retry") {
-          Task { await retryCatalog() }
+          retryCatalog()
         }
         .buttonStyle(ADEKitButtonStyle())
       }
@@ -1144,9 +1145,9 @@ struct WorkModelPickerSheet: View {
   // MARK: Behavior
 
   @MainActor
-  private func retryCatalog() async {
+  private func retryCatalog() {
     guard !isLoadingCatalog else { return }
-    await loadAndRefreshCatalog()
+    catalogRetryNonce &+= 1
   }
 
   /// Loads the base catalog and, once it succeeds, refreshes the selected

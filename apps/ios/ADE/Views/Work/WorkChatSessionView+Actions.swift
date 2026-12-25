@@ -148,7 +148,13 @@ extension WorkChatSessionView {
         // reader still at the top can keep scrolling back.
         olderHistoryTriggerArmed = true
         if result.requestDeferred {
-          olderHistoryAwaitingHostSnapshot = true
+          olderHistoryTriggerArmed = false
+          if frame?.cacheOrigin == .host || frame?.cacheOrigin == .mixed {
+            olderHistoryEmptyPageChain = 0
+            olderHistoryEmptyPageChainLimitReached = true
+          } else {
+            olderHistoryAwaitingHostSnapshot = true
+          }
           return
         }
         // A page that added no rows (its events all joined the oldest turn's
@@ -164,6 +170,7 @@ extension WorkChatSessionView {
             requestEarlierTimelineEntries(automatically: true)
             return
           }
+          olderHistoryTriggerArmed = false
           olderHistoryEmptyPageChain = 0
           olderHistoryEmptyPageChainLimitReached = true
           return

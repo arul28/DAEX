@@ -413,8 +413,8 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
   func testModelPickerCatalogProjectResolvesFocusedForeignAndAccountScopeProjects() {
     let context = WorkChatCrossProjectContext(
       projectId: "proj-a",
-      projectName: "Repo A",
       projectRootPath: "/work/a",
+      displayName: "Repo A",
       machineKey: "mac-1"
     )
     // Active open project on focused machine uses nil (open-project cache).

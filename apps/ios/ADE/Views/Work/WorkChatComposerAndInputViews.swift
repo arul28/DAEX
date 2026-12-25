@@ -2243,6 +2243,8 @@ struct WorkModelSelectionPendingCard: View {
   let busy: Bool
   let catalogMachine: WorkFreeModelsMachine
   let catalogProject: SyncCatalogProject?
+  let cloudCatalog: CloudModelCatalog?
+  let restingCloudChatId: String?
   let onConfirm: @MainActor (String) async -> Void
   let onCancel: @MainActor () async -> Void
 
@@ -2258,6 +2260,8 @@ struct WorkModelSelectionPendingCard: View {
     busy: Bool,
     catalogMachine: WorkFreeModelsMachine = .automatic,
     catalogProject: SyncCatalogProject? = nil,
+    cloudCatalog: CloudModelCatalog? = nil,
+    restingCloudChatId: String? = nil,
     onConfirm: @escaping @MainActor (String) async -> Void,
     onCancel: @escaping @MainActor () async -> Void
   ) {
@@ -2265,6 +2269,8 @@ struct WorkModelSelectionPendingCard: View {
     self.busy = busy
     self.catalogMachine = catalogMachine
     self.catalogProject = catalogProject
+    self.cloudCatalog = cloudCatalog
+    self.restingCloudChatId = restingCloudChatId
     self.onConfirm = onConfirm
     self.onCancel = onCancel
     _selectedModelId = State(initialValue: "")
@@ -2312,6 +2318,8 @@ struct WorkModelSelectionPendingCard: View {
           availableModelIds: request.availableModelIds,
           catalogProject: catalogProject,
           isBusy: busy,
+          cloudCatalog: cloudCatalog,
+          restingCloudChatId: restingCloudChatId,
           freeModelsMachine: catalogMachine,
           catalogMachine: catalogMachine,
           onSelect: { option, pickedReasoning, provider, pickedFastMode in
