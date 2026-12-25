@@ -547,9 +547,11 @@ describe("lifecycle email guards", () => {
     // A Worker that dies in the send three times over may have sent it each time.
     resendCalls = [];
     data.exec("update lifecycle_email_log set outcome = 'sending', attempts = 3 where user_id = 'user_lost'");
+    // Another campaign's email holds the next try back, which says nothing about the lost one.
+    data.exec("insert into lifecycle_email_log (user_id, campaign_id, occurrence, outcome, claimed_at, sent_at) values ('user_lostAgain', 'weekly_digest', '2026-W52', 'sent', ?, ?)", Date.now(), Date.now());
     vi.setSystemTime(Date.now() + 11 * 60_000);
-    expect((await run({ confirm: true })).outcomes.user_lost).toBe("skipped:already_gave_up");
-    expect(resendCalls.map((call) => call.to)).toEqual(["user_lostAgain"]);
+    expect((await run({ confirm: true })).outcomes).toMatchObject({ user_lost: "skipped:already_gave_up", user_lostAgain: "skipped:frequency_cap" });
+    expect(resendCalls).toEqual([]);
     // Days later Resend no longer drops a repeat, and the lost answer may have been an email that went.
     resendCalls = [];
     answerLost.clear();

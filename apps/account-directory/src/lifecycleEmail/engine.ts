@@ -150,7 +150,12 @@ async function claim(db: D1Database, campaign: LifecycleCampaign, candidate: Lif
   return (result.meta?.changes ?? 0) === 1;
 }
 
-/** A skip that settles the occurrence (or, for `skipped_cap`, holds it for the campaign's retry wait). Never overwrites a settled row. */
+/**
+ * A skip that settles the occurrence (or, for `skipped_cap`, holds it for the
+ * campaign's retry wait). Never overwrites a settled row, and with a
+ * `retryForMs` (?10) a cap never overwrites a try: its time says until when
+ * the next may start.
+ */
 async function recordSkip(db: D1Database, campaign: LifecycleCampaign, candidate: LifecycleCandidate, reason: string, now: number): Promise<void> {
   await db.prepare(`
     insert into lifecycle_email_log (user_id, campaign_id, occurrence, outcome, claimed_at, attempts)
@@ -159,6 +164,7 @@ async function recordSkip(db: D1Database, campaign: LifecycleCampaign, candidate
       outcome = excluded.outcome, claimed_at = excluded.claimed_at,
       attempts = lifecycle_email_log.attempts + case when excluded.outcome = 'skipped_cap' then 0 else 1 end
     where ${OPEN_ROW_UPDATE}
+      and not (excluded.outcome = 'skipped_cap' and lifecycle_email_log.attempts > 0 and ?10 > 0)
   `).bind(...binds(campaign, candidate, `skipped_${reason}`, now)).run();
 }
 
