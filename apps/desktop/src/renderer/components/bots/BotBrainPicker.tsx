@@ -16,10 +16,14 @@ export function botRunsOnModel(descriptor: ModelDescriptor): boolean {
 }
 
 /** The families with a model in the list: the home's sign-ins, as the picker reads them. */
-function authStatusOf(ids: readonly string[], catalogScopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE): Partial<Record<ProviderFamily, "ok">> {
+function authStatusOf(
+  ids: readonly string[],
+  catalogScopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
+  preferAccount = false,
+): Partial<Record<ProviderFamily, "ok">> {
   const status: Partial<Record<ProviderFamily, "ok">> = {};
   for (const id of ids) {
-    const descriptor = resolveScopedModelDescriptor(id, catalogScopeKey);
+    const descriptor = resolveScopedModelDescriptor(id, catalogScopeKey, preferAccount);
     if (descriptor) status[isPiRoutedModel(descriptor) ? "pi" : descriptor.family] = "ok";
   }
   return status;
@@ -46,7 +50,7 @@ export function useBotHomeModelOptions(where: { kind: "cloud" } | { kind: "machi
   const cloudIds = useMemo(() => {
     const ids = resolveAdeCloudDraftModelIds(cloudCatalog.catalog);
     return ids.filter((id) => {
-      const descriptor = resolveScopedModelDescriptor(id, DEFAULT_RUNTIME_CATALOG_SCOPE);
+      const descriptor = resolveScopedModelDescriptor(id, DEFAULT_RUNTIME_CATALOG_SCOPE, true);
       return descriptor ? botRunsOnModel(descriptor) : false;
     });
   }, [cloudCatalog.catalog]);
@@ -83,7 +87,10 @@ export function BotBrainPicker({
   emptyLabel?: string;
   onChange: (modelId: string, reasoningEffort: string | null) => void;
 }) {
-  const providerAuthStatus = useMemo(() => authStatusOf(availableModelIds, catalogScopeKey), [availableModelIds, catalogScopeKey]);
+  const providerAuthStatus = useMemo(
+    () => authStatusOf(availableModelIds, catalogScopeKey, modelsFromAccount),
+    [availableModelIds, catalogScopeKey, modelsFromAccount],
+  );
   return (
     <span className="flex items-center gap-2">
       <ModelPicker
@@ -108,6 +115,7 @@ export function BotBrainPicker({
           modelId={modelId}
           reasoningEffort={reasoningEffort}
           {...(catalogScopeKey ? { catalogScopeKey } : {})}
+          preferAccount={modelsFromAccount}
           disabled={disabled}
           onChange={(effort) => onChange(modelId, effort)}
         />

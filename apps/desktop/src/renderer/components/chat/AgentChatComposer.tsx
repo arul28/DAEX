@@ -3797,8 +3797,10 @@ function AgentChatComposerImpl({
     // Warm the scope's runtime descriptors first: without this the chip fell
     // back to the static descriptor and lost an OpenCode model's reasoning tiers.
     ensureRuntimeCatalogDescriptors(modelCatalogScopeKey);
-    return composerModelInfo(resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId));
-  }, [modelCatalogScopeKey]);
+    return composerModelInfo(
+      resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(modelId),
+    );
+  }, [modelCatalogScopeKey, modelsFromAccount]);
   // The runtime catalog (OpenCode/DeepSeek reasoning tiers, aliases) is loaded by
   // the model picker on open. The `@model` menu and chip read it without the
   // picker ever opening, so fetch it here once per scope. The tick is the
@@ -3824,11 +3826,11 @@ function AgentChatComposerImpl({
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents();
   const modelMentionOptions = useMemo(() => {
     ensureRuntimeCatalogDescriptors(modelCatalogScopeKey, true);
-    return composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey);
+    return composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey, modelsFromAccount);
     // runtimeCatalogTick is not read here: it changes when the runtime catalog
     // loads, which the descriptor lookups above read from module state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, runtimeCatalogTick]);
+  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, runtimeCatalogTick]);
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a
@@ -4168,8 +4170,8 @@ function AgentChatComposerImpl({
     return list;
   }, [appControlOpen, iosSimulatorOpen, workSidebarAndroidOpen]);
   const voiceChatProvider = useMemo(
-    () => (resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId))?.family,
-    [modelCatalogScopeKey, modelId],
+    () => (resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(modelId))?.family,
+    [modelCatalogScopeKey, modelId, modelsFromAccount],
   );
   const voiceHost = Boolean(
     sessionId
@@ -4433,10 +4435,10 @@ function AgentChatComposerImpl({
     if (sessionId || !onLaunchAccountChange || activeHarnessPreset) return null;
     // The descriptor's `family` is the model vendor (anthropic, openai); the
     // provider group is what a launch runs (claude, codex, opencode...).
-    const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey);
+    const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount);
     const provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
     return provider && isProviderInstanceProvider(provider) ? provider : null;
-  }, [activeHarnessPreset, modelCatalogScopeKey, modelId, onLaunchAccountChange, sessionId]);
+  }, [activeHarnessPreset, modelCatalogScopeKey, modelId, modelsFromAccount, onLaunchAccountChange, sessionId]);
   const [launchAccountRows, setLaunchAccountRows] = useState<readonly ProviderInstance[]>(EMPTY_PROVIDER_INSTANCES);
   const [launchAccountsLoadedFor, setLaunchAccountsLoadedFor] = useState<ProviderInstanceProvider | null>(null);
   const [launchAccountsError, setLaunchAccountsError] = useState(false);
@@ -4547,10 +4549,10 @@ function AgentChatComposerImpl({
     : modelId;
   const reasoningTiers = activeHarnessTarget?.reasoningTiers;
   const reasoningDescriptor = useMemo(
-    () => resolveModelDescriptorWithRuntimeCatalog(reasoningModelId, modelCatalogScopeKey)
+    () => resolveModelDescriptorWithRuntimeCatalog(reasoningModelId, modelCatalogScopeKey, modelsFromAccount)
       ?? getModelById(reasoningModelId),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the revision is the catalog's arrival
-    [modelCatalogScopeKey, reasoningModelId, runtimeCatalogTick],
+    [modelCatalogScopeKey, modelsFromAccount, reasoningModelId, runtimeCatalogTick],
   );
   // Ultrathink belongs to a Claude MODEL, not to the Claude Code harness: a
   // DeepSeek model in Claude Code must not keep a switch it has no way to use.
@@ -7613,7 +7615,7 @@ function AgentChatComposerImpl({
       ? (parallelModelSlots[parallelConfiguringIndex]?.modelId ?? "")
       : (modelId ?? "");
   const fastModeDescriptor =
-    resolveModelDescriptorWithRuntimeCatalog(fastModeModelId, modelCatalogScopeKey) ?? getModelById(fastModeModelId);
+    resolveModelDescriptorWithRuntimeCatalog(fastModeModelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(fastModeModelId);
   const fastModeSupported = modelSupportsFastMode(fastModeDescriptor);
   const fastModeActive =
     parallelChatMode && parallelConfiguringIndex != null
@@ -9328,7 +9330,7 @@ function AgentChatComposerImpl({
   // tiers gets it.
   const hintContextChoice = useMemo<ContextWindowChoice | null>(() => {
     if (!modelId) return null;
-    const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId);
+    const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(modelId);
     if (!descriptor?.supportedContextTiers?.includes("long_context")) return null;
     return {
       displayName: descriptor.displayName,
@@ -9337,7 +9339,7 @@ function AgentChatComposerImpl({
     };
     // The tick: the runtime catalog for this machine loaded or changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the revision is the catalog's arrival
-  }, [modelCatalogScopeKey, modelId, runtimeCatalogTick]);
+  }, [modelCatalogScopeKey, modelId, modelsFromAccount, runtimeCatalogTick]);
   // While a turn runs the model picker (which holds the context chip) is
   // locked, but Copilot's window is not: it shows beside the picker then.
   const liveContextTier = useMemo(() => (
@@ -10128,6 +10130,7 @@ function AgentChatComposerImpl({
             compact
             triggerClassName={COMPOSER_TOOLBAR_PICKER_TRIGGER}
             catalogScopeKey={modelCatalogScopeKey}
+            preferAccount={modelsFromAccount}
             catalogRevision={runtimeCatalogTick}
           />
         </>
@@ -10233,6 +10236,7 @@ function AgentChatComposerImpl({
             compact
             triggerClassName={COMPOSER_TOOLBAR_PICKER_TRIGGER}
             catalogScopeKey={modelCatalogScopeKey}
+            preferAccount={modelsFromAccount}
             catalogRevision={runtimeCatalogTick}
             messageActions={messageActionsControl}
             daybreak={daybreakControl}
@@ -10272,7 +10276,7 @@ function AgentChatComposerImpl({
         usage={usageViewModel}
         active={turnActive}
         compactionPulse={compactionPulse}
-        modelLabel={resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey)?.displayName ?? undefined}
+        modelLabel={resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount)?.displayName ?? undefined}
         compactControl={compactControl}
         onCompact={onCompactContext}
       />
@@ -10280,7 +10284,7 @@ function AgentChatComposerImpl({
   // runtimeCatalogTick: the label reads the runtime catalog (module state),
   // which loads after mount and bumps the tick.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  ) : null), [compactControl, compactionPulse, modelCatalogScopeKey, modelId, onCompactContext, parallelChatMode, runtimeCatalogTick, turnActive, usageViewModel]);
+  ) : null), [compactControl, compactionPulse, modelCatalogScopeKey, modelId, modelsFromAccount, onCompactContext, parallelChatMode, runtimeCatalogTick, turnActive, usageViewModel]);
   const hasPromptHistory = promptHistory.length > 0;
   const attachmentAndToolControls = useMemo(() => (
     <>
