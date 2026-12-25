@@ -599,4 +599,46 @@ describe("a push on a Mac it just started", () => {
       vi.stubGlobal("fetch", originalFetch);
     }
   });
+
+  it("sends one fresh request for every waiting check when the list read hangs, and stops the hung one", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const lists: AbortSignal[] = [];
+    vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      if (!String(input).endsWith("/cloud/instances")) return json({ enabled: true, readOnly: false });
+      const signal = init!.signal!;
+      lists.push(signal);
+      if (lists.length > 1) return json({ data: [] });
+      return await new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-hung", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-hung",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      // Answers the account check first, so every check below reads through one client.
+      expect(await access.client()).not.toBeNull();
+      const check = () => access.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1");
+      const checks = [check(), check()];
+      while (lists.length === 0) await new Promise(setImmediate);
+      await vi.advanceTimersByTimeAsync(2_000);
+      checks.push(check());
+      const settled = Promise.allSettled(checks);
+      // The first two give up at 5 s; the third still waits on the hung read.
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(lists.map((signal) => signal.aborted)).toEqual([false]);
+      // Past every retry's own limit.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false } })));
+      expect(lists.map((signal) => signal.aborted)).toEqual([true, false]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

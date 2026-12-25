@@ -513,6 +513,53 @@ describe("built-in browser — agents beside the person", () => {
     }
   });
 
+  it.each([
+    ["an outside app", { agentCaller: true }],
+    ["another lane's chat", { laneId: "lane-1", chatSessionId: "chat-1" }],
+  ])("keeps the person's page in front of what %s opens while the pane is closed", async (_who, caller) => {
+    const { service } = attachedService();
+    try {
+      const user = await service.createTab({ url: "https://draft.test" });
+      // `browser open --no-panel`, which says nothing about the front tab.
+      const opened = await service.navigate({ ...caller, url: "https://agent.test/1", newTab: true, openPanel: false });
+      await service.createTab({ ...caller, url: "https://agent.test/2", openPanel: false });
+      await service.navigate({ ...caller, tabId: opened.targetTabId, url: "https://agent.test/3", openPanel: false });
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each<[string, (service: ReturnType<typeof attachedService>["service"], tabId: string) => void]>([
+    ["attached it to a draft with no chat yet", (service, tabId) => service.handTabToChat({ tabId, chatSessionId: null })],
+    ["kept it", (service, tabId) => service.keepTab({ tabId })],
+    ["gave it to a chat whose lane is gone since", (service, tabId) => {
+      service.handTabToChat({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.releaseLaneTabs({ laneId: "lane-9" });
+    }],
+    ["gave it to a chat that asked them to sign in there", (service, tabId) => {
+      service.handTabToChat({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.startHandoff({ tabId, laneId: "lane-9", chatSessionId: "chat-9", reason: "sign in" });
+    }],
+    ["signs in there for a chat that claimed it", (service, tabId) => {
+      service.claim({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.startHandoff({ tabId, laneId: "lane-9", chatSessionId: "chat-9", reason: "sign in" });
+    }],
+  ])("stops an outside app's commands on its tab once the person %s", async (_how, take) => {
+    const { service } = attachedService();
+    const app = { agentCaller: true };
+    try {
+      const { targetTabId } = await service.navigate({ ...app, url: "https://app.test/1" });
+      take(service, targetTabId!);
+      await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
+      const next = await service.navigate({ ...app, url: "https://app.test/2" });
+      expect(next.targetTabId).not.toBe(targetTabId);
+      expect(service.getStatus().tabs.find((tab) => tab.id === targetTabId)?.url).toBe("https://app.test/1");
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("sends an agent's commands to the tab it moved on to behind the page in front", async () => {
     const { service } = attachedService();
     try {
@@ -595,6 +642,36 @@ describe("built-in browser — agents beside the person", () => {
       win.setFocused(true);
       win.emit("focus");
       expect(win.webContents.focusCalls).toBeGreaterThan(before);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("leaves the keyboard with the app after the pane went to another project and back", async () => {
+    const { service, win } = attachedService();
+    const host = win as unknown as Parameters<typeof service.attachToWindow>[0];
+    const show = (projectRoot: string) =>
+      service.setBounds({ projectRoot, x: 0, y: 0, width: 640, height: 480, visible: true }, host);
+    const projectRoot = "/work/one";
+    try {
+      await service.createTab({ projectRoot, url: "https://user.test" }, host);
+      const page = fakes.webContentsInstances.at(-1)!;
+      await service.createTab({ projectRoot, url: "https://hidden.test", activate: false }, host);
+      const hiddenPage = fakes.webContentsInstances.at(-1)!;
+      await show(projectRoot);
+      // A page the person just opened takes the keyboard a turn later.
+      await new Promise(setImmediate);
+      page.emit("focus");
+      await show("/work/two");
+      await show(projectRoot);
+      // The person is in the chat's text box when a page nobody sees takes the keyboard.
+      const focusPage = vi.fn();
+      Object.assign(page, { focus: focusPage });
+      const before = win.webContents.focusCalls;
+      Object.assign(hiddenPage, { isFocused: () => true });
+      hiddenPage.emit("focus");
+      await vi.waitFor(() => expect(win.webContents.focusCalls).toBeGreaterThan(before));
+      expect(focusPage).not.toHaveBeenCalled();
     } finally {
       service.dispose();
     }
