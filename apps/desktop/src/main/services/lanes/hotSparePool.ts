@@ -46,6 +46,7 @@ import {
   lockfilesDifferOnlyInLineEndings,
   NODE_MODULES_CACHE_NAMES,
   npmInstallTime,
+  npmSettingsChangeInstall,
   quarantineAndRemoveDir,
   readJsonFileSafe,
   readSpareSlotMeta,
@@ -499,8 +500,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       }
 
       const npmInstall = typeof root === "string" ? null : root.npmInstall;
-      // The lane would run its install all the same.
-      if (npmInstall && !npmInstall.ignoreScripts && hasInstallLifecycleScripts(path.dirname(dstPath))) continue;
+      if (npmInstall) {
+        // The lane would run its install all the same.
+        const installDir = path.dirname(dstPath);
+        if (!npmInstall.ignoreScripts && hasInstallLifecycleScripts(installDir)) continue;
+        if (npmSettingsChangeInstall(installDir, slotDir, process.env)) continue;
+      }
 
       // Only clone dependencies when the source checkout's lockfiles match the
       // spare slot's checked-out commit, so mismatched packages are never
@@ -1295,6 +1300,21 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     logger.info("lane.hot_spare.dep_copy_declined", { laneId, depRoot: norm });
   };
 
+  /**
+   * At the start of a new lane's setup: take away the copies for installs that
+   * this setup doesn't have. A spare is made for the default template, and
+   * another one may install in its setup script, on top of what is there.
+   */
+  const keepOnlyAskedInstallCopies = async (laneId: string, worktreePath: string, asked: readonly SpareDepRoot[]): Promise<void> => {
+    const handoff = freshClaimDepHandoffs.get(laneId);
+    // Later than that, someone may already work with the packages.
+    if (!handoff || Date.now() - handoff.claimedAtMs > FRESH_CLAIM_HANDOFF_TTL_MS) return;
+    const keep = new Set(asked.map((root) => (typeof root === "string" ? root : root.path)));
+    for (const entry of getLaneProvenance(laneId)?.verifiedInstalls ?? []) {
+      if (!keep.has(entry.path)) await dropUnusedInstallCopy(laneId, worktreePath, entry.path);
+    }
+  };
+
   const recordLaneDepManifest = async (
     laneId: string,
     worktreePath: string,
@@ -1725,6 +1745,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     getLaneProvenance,
     canReuseClaimedDepRoot,
     dropUnusedInstallCopy,
+    keepOnlyAskedInstallCopies,
     recordLaneDepManifest,
     captureIndexForRecycle,
     recycleOrRemoveTrash,
@@ -1760,7 +1781,7 @@ export function hotSpareConfigFromProjectConfig(
  * the lane whatever is there, so a copy for it would only be deleted again.
  */
 export function configuredDepRootsFromProjectConfig(
-  effective: EffectiveProjectConfig | undefined,
+  effective: Partial<Pick<EffectiveProjectConfig, "laneEnvInit" | "laneTemplates" | "defaultLaneTemplate">> | undefined,
 ): SpareDepRoot[] {
   if (!effective) return [];
   const template = effective.defaultLaneTemplate
@@ -1783,6 +1804,7 @@ export function configuredDepRootsFromProjectConfig(
   }
   for (const config of [effective.laneEnvInit, template]) {
     for (const entry of config?.copyPaths ?? []) {
+      if (typeof entry?.source !== "string" || (entry.dest != null && typeof entry.dest !== "string")) continue;
       const target = normalizeDepRootRelPath(entry.dest ?? entry.source);
       if (!target || path.posix.basename(target) !== "node_modules" || roots.has(target)) continue;
       // The pool copies a folder to the same place. One that goes elsewhere, the lane copies itself.

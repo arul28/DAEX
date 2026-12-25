@@ -1123,9 +1123,11 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     };
     // `npm run test` sets some of these, and with them the install always runs.
     for (const key of Object.keys(process.env)) if (/^npm_config_/i.test(key)) vi.stubEnv(key, "");
-    const setUp = async (lane: never, installCommand = command) => {
+    vi.stubEnv("npm_config_userconfig", path.join(repoRoot, "no-npmrc"));
+    const installWith = (installCommand: string[]) => ({ dependencies: [{ command: installCommand, cwd: "./apps/web/" }] });
+    const setUp = async (lane: never, config: Parameters<typeof envService.initLaneEnvironment>[1] = installWith(command)) => {
       logger.events.length = 0;
-      const progress = await envService.initLaneEnvironment(lane, { dependencies: [{ command: installCommand, cwd: "./apps/web/" }] }, {});
+      const progress = await envService.initLaneEnvironment(lane, config, {});
       return { status: progress.overallStatus, reused: logger.events.some((e: { event: string }) => e.event === "lane_env_init.dependency_reused_from_spare") };
     };
 
@@ -1146,12 +1148,26 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     const again = await claim(4);
     expect(await setUp(again.lane)).toEqual({ status: "completed", reused: true });
     expect(await recycle(again.lane)).toMatchObject({ recycled: true });
-    const other = await claim(5);
-    expect(await setUp(other.lane, ["pnpm", "install", "--frozen-lockfile", "--offline"])).toMatchObject({ reused: false });
-    expect(fs.existsSync(path.join(other.web, "node_modules", "a", "index.js"))).toBe(false);
+    // Another setup than the one the copy was made for starts without it, as in a lane without a spare.
+    const installsOnTop = (web: string) => ({ setupScript: { commands: [`node -e "process.exit(require('fs').existsSync('${path.join(web, "node_modules", "a").replace(/\\/g, "/")}') ? 1 : 0)"`] } });
+    for (const [n, config] of [
+      [5, () => installWith(["pnpm", "install", "--frozen-lockfile", "--offline"])],
+      // Also when an install the copy is for comes after one it isn't for.
+      [6, () => ({ dependencies: [...installWith(["npm", "install", "--foreground-scripts", "--offline"]).dependencies, ...installWith(command).dependencies] })],
+      [7, installsOnTop],
+      [8, (web: string) => {
+        fs.writeFileSync(path.join(web, ".npmrc"), "omit=dev\n");
+        return installWith(command);
+      }],
+    ] as const) {
+      const other = await claim(n);
+      const { status, reused } = await setUp(other.lane, config(other.web));
+      expect({ n, status, reused }).toEqual({ n, status: n === 7 ? "completed" : "failed", reused: false });
+      expect(fs.existsSync(path.join(other.web, "node_modules", "a", "index.js"))).toBe(false);
+      expect(await pool.warmSpare()).toMatchObject({ warmed: true, depRoots: ["apps/web/node_modules"] });
+    }
 
     // package.json asks for a package the lockfile lacks: the install runs, and here fails as npm would.
-    expect(await pool.warmSpare()).toMatchObject({ depRoots: ["apps/web/node_modules"] });
     const second = await claim(2);
     fs.writeFileSync(path.join(second.web, "package.json"), JSON.stringify({ name: "web", dependencies: { a: "*", b: "1" } }));
     expect(await setUp(second.lane)).toEqual({ status: "failed", reused: false });

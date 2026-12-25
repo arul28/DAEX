@@ -11,8 +11,10 @@ import {
   hasInstallLifecycleScripts,
   holdLockFile,
   lockfilesDifferOnlyInLineEndings,
+  mayInstallNodePackages,
   npmInstallMatchesLockfile,
   npmInstallTime,
+  npmSettingsChangeInstall,
   readSpareSlotMeta,
   STALE_CLAIM_LOCK_MS,
 } from "./hotSpareFs";
@@ -70,6 +72,13 @@ describe("classifyPureLockfileNodeInstallCommand", () => {
     "bun install", "pnpm install --frozen-lockfile --no-audit", "pnpm install --frozen-lockfile --filter web", "constructor ci",
   ])("'%s' is not a lockfile install", (command) => {
     expect(classifyPureLockfileNodeInstallCommand(command ? command.split(" ") : []).isPure).toBe(false);
+  });
+
+  it.each<[string, boolean]>([
+    ["npm install --foreground-scripts", true], ["npm ci --prefix apps/web", true], ["C:\\tools\\npm.cmd i", true], ["corepack pnpm install", true],
+    ["sh -c 'npm install'", true], ["bun install", true], ["uv sync", false], ["make npm-packages", false], ["", false],
+  ])("'%s' may install Node packages: %s", (command, expected) => {
+    expect(mayInstallNodePackages(command.split(" "))).toBe(expected);
   });
 });
 
@@ -382,6 +391,21 @@ describe("an npm install a copy may stand in for", () => {
   ])("the install always runs with %s=%s set", (key, value) => {
     expect(envChangesNpmInstall({ NODE_ENV: "test", npm_config_cache: "/x", npm_config_loglevel: "error", [key]: "" })).toBe(false);
     expect(envChangesNpmInstall({ [key]: value })).toBe(true);
+  });
+
+  it.each<[string, string, boolean]>([
+    ["web/.npmrc", "omit=dev", true], ["web/.npmrc", "# a comment\r\n  include[] = optional", true], ["web/.npmrc", "ignore-scripts", true],
+    ["web/.npmrc", "\"legacy-peer-deps\"=true", true], ["web/.npmrc", "${NAME}=x", true], [".npmrc", "install-strategy=nested", true], ["home/.npmrc", "production = true", true],
+    ["web/.npmrc", "; omit=dev\nregistry=https://r.test/\n//r.test/:_authToken=${TOKEN}\nsave-exact=true\n", false],
+    ["home/.npmrc", "prefix=/x/npm-global", false], ["web/.npmrc/a-folder", "", true],
+  ])("the install always runs, or not, with %s saying '%s': %s", (rel, content, expected) => {
+    const lane = tempDir();
+    write(lane, "web/package.json", {});
+    const env = { HOME: path.join(lane, "home") };
+    const changes = () => npmSettingsChangeInstall(path.join(lane, "web"), lane, env);
+    expect(changes()).toBe(false);
+    write(lane, rel, content);
+    expect(changes()).toBe(expected);
   });
 });
 

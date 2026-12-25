@@ -111,12 +111,13 @@ import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
 import { normalizeDepRootRelPath } from "./depTreeManifest";
 import {
   classifyPureLockfileNodeInstallCommand,
-  envChangesNpmInstall,
   hasInstallLifecycleScripts,
   installedDepRoot,
+  mayInstallNodePackages,
   npmInstallMatchesLockfile,
+  npmSettingsChangeInstall,
 } from "./hotSpareFs";
-import type { LaneHotSparePool } from "./hotSparePool";
+import { configuredDepRootsFromProjectConfig, type LaneHotSparePool } from "./hotSparePool";
 import {
   resolveSetupScriptConfig,
   unsupportedWindowsScriptPathError,
@@ -832,14 +833,15 @@ export function createLaneEnvironmentService({
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
       const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
-      const nodeModulesRel = hotSparePool && installClass.isPure ? installedDepRoot(dep.cwd) : null;
+      const nodeModulesRel = hotSparePool && mayInstallNodePackages(dep.command) ? installedDepRoot(dep.cwd) : null;
       if (hotSparePool && nodeModulesRel) {
         const npmInstall = { ignoreScripts: installClass.ignoreScripts };
         if (
+          installClass.isPure &&
           // Only npm leaves a record that shows what it installed.
           installClass.manager === "npm" &&
           (npmInstall.ignoreScripts || !hasInstallLifecycleScripts(cwd)) &&
-          !envChangesNpmInstall(await laneSetupProcessEnv()) &&
+          !npmSettingsChangeInstall(cwd, worktreePath, await laneSetupProcessEnv()) &&
           npmInstallMatchesLockfile(cwd, npmInstall) &&
           (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, { npmInstall }))
         ) {
@@ -850,6 +852,7 @@ export function createLaneEnvironmentService({
           });
           continue;
         }
+        // Whatever its flags: an install never starts on a copy it can't be skipped for.
         await hotSparePool.dropUnusedInstallCopy(laneId, worktreePath, nodeModulesRel);
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
@@ -1239,6 +1242,7 @@ export function createLaneEnvironmentService({
       const laneVars = buildLaneVars(lane, overrides);
       // On a snapshot-born cloud computer, move harvested primary node_modules into the lane worktree before any setup step runs.
       seedSnapshotWorktree(lane.worktreePath);
+      await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
 
       /**
        * The steps to announce and the work each one does, planned together so

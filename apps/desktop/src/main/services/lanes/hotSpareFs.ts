@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import type { Logger } from "../logging/logger";
@@ -643,6 +644,16 @@ export function classifyPureLockfileNodeInstallCommand(
   return isPure ? { isPure, ignoreScripts, manager } : impure;
 }
 
+/**
+ * Whether a command is, or may be, an install by a Node package manager, with
+ * any flags and also through a shell or corepack. It says nothing about whether
+ * a copy may stand in for it: `classifyPureLockfileNodeInstallCommand` does.
+ */
+export function mayInstallNodePackages(command: readonly string[]): boolean {
+  return /(?:^|[\s"'\\/;&|(])(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|bun|bunx|corepack)(?:\.(?:cmd|exe|bat))?(?=$|[\s"';&|)])/i
+    .test(command.join(" "));
+}
+
 /** The `node_modules` an install in `cwd` fills, as a dependency root; null outside the worktree. */
 export function installedDepRoot(cwd: string | undefined): string | null {
   const dir = (cwd ?? "").trim().replace(/\\/g, "/");
@@ -745,9 +756,9 @@ export function hasInstallLifecycleScripts(pkgDir: string): boolean {
 
 /** Settings that change which packages npm installs, or how it lays them out. */
 const NPM_TREE_SETTINGS: ReadonlySet<string> = new Set([
-  "omit", "include", "only", "also", "production", "dev", "optional", "os", "cpu", "libc",
+  "omit", "include", "only", "also", "production", "dev", "optional", "peer", "os", "cpu", "libc",
   "prefix", "global", "global-style", "legacy-bundling", "install-strategy", "install-links", "bin-links", "ignore-scripts",
-  "legacy-peer-deps", "strict-peer-deps", "force", "dry-run", "package-lock", "package-lock-only",
+  "legacy-peer-deps", "strict-peer-deps", "force", "dry-run", "package-lock", "package-lock-only", "shrinkwrap", "node-linker",
   "workspace", "workspaces", "include-workspace-root",
 ]);
 
@@ -760,6 +771,42 @@ export function envChangesNpmInstall(env: NodeJS.ProcessEnv): boolean {
     if (name === "node_env") return value === "production";
     return name.startsWith("npm_config_") && NPM_TREE_SETTINGS.has(name.slice("npm_config_".length).replace(/_/g, "-"));
   });
+}
+
+/** Whether an `.npmrc` has a setting that changes what npm installs, whatever its value. One that can't be read may. */
+function npmrcChangesNpmInstall(file: string): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+  return text.split(/[\r\n]+/).some((line) => {
+    if (/^\s*(?:[;#]|$)/.test(line)) return false;
+    const name = line.split("=")[0]!.replace(/["'\s]|\[\]/g, "").toLowerCase().replace(/_/g, "-");
+    // In a file, `prefix` only moves the global packages. Many people set it.
+    return name.includes("${") || (name !== "prefix" && NPM_TREE_SETTINGS.has(name));
+  });
+}
+
+/**
+ * Whether npm's settings make an install in `dir` give something else than the
+ * lockfile alone says: `env`, the person's own `.npmrc`, or one in `dir` or in
+ * a folder above it, up to `worktreePath`.
+ */
+export function npmSettingsChangeInstall(dir: string, worktreePath: string, env: NodeJS.ProcessEnv): boolean {
+  if (envChangesNpmInstall(env)) return true;
+  const fromEnv = (name: string): string | undefined =>
+    Object.entries(env).find(([key, value]) => value && key.toLowerCase() === name)?.[1];
+  const files = [fromEnv("npm_config_userconfig") ?? path.join(env.HOME || os.homedir(), ".npmrc")];
+  const globalConfig = fromEnv("npm_config_globalconfig");
+  if (globalConfig) files.push(globalConfig);
+  for (let folder = path.resolve(dir); ; folder = path.dirname(folder)) {
+    files.push(path.join(folder, ".npmrc"));
+    if (pathsEqual(folder, worktreePath) || path.dirname(folder) === folder) break;
+  }
+  return files.some(npmrcChangesNpmInstall);
 }
 
 type NpmLockPackage = {
