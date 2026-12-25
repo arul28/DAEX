@@ -1312,6 +1312,33 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let cycB = makeSession(id: "cyc-b", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-a")
     let cycIndex = workIndexNestedSubagents(sessions: [cycA, cycB], chatSummaries: [:], now: now, visibleParentIds: ["cyc-a", "cyc-b"])
     XCTAssertTrue(cycIndex.nestedChildIds.isEmpty)
+
+    // 4. A pinned+settled unsnoozed Lead stays active on the top Leads shelf and
+    //    keeps owning its running subagent instead of ejecting it into the host lane.
+    let pinnedSettledOwner = makeSession(
+      id: "lead-pinned-settled-owner",
+      laneId: "lane-1",
+      pinned: true,
+      status: "ended",
+      runtimeState: "ended",
+      settledAt: "2026-12-24T09:10:00Z",
+      lead: leadConfig
+    )
+    let runningChildOfPinnedLead = makeSession(
+      id: "sub-running-under-pinned-lead",
+      laneId: "lane-1",
+      status: "running",
+      runtimeState: "running",
+      spawnKind: .subagent,
+      parentId: "lead-pinned-settled-owner"
+    )
+    let pinnedLeadIndex = workIndexNestedSubagents(
+      sessions: [pinnedSettledOwner, runningChildOfPinnedLead],
+      chatSummaries: [:],
+      now: now,
+      visibleParentIds: ["lead-pinned-settled-owner", "sub-running-under-pinned-lead"]
+    )
+    XCTAssertEqual(pinnedLeadIndex.nestedChildToRootParentId["sub-running-under-pinned-lead"], "lead-pinned-settled-owner")
   }
 
   // MARK: - Helper

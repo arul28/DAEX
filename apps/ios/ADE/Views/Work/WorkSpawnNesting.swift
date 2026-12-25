@@ -460,6 +460,10 @@ private func workIsQuietParent(
   now: Date
 ) -> Bool {
   if session.isFiledAsSnoozed(summary: summary, now: now) { return true }
+  // A pinned, unsnoozed Lead stays active on the top Leads shelf instead of
+  // filing into Settled (`workIsActiveEffectiveLead`), so it keeps owning its
+  // active subagents instead of ejecting them back into its host lane.
+  if session.isLead, session.pinned { return false }
   return workCanonicalSessionState(session: session, summary: summary, now: now).phase == .settled
 }
 

@@ -95,7 +95,7 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
     return .signedOut(signingIn: CloudComputerActions.shared.isSigningIn(box.id))
   }
   if let failure = sync.cloudWakeFailure(fleetKey: fleetKey) { return .wakeFailed(failure) }
-  if sync.wakingCloudMachineKeys.contains(fleetKey) || sync.scoutTextWake?.fleetKey == fleetKey { return .waking }
+  if sync.wakingCloudMachineKeys.contains(fleetKey) || sync.scoutTextWakeMatches(fleetKey: fleetKey) { return .waking }
   if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
     // A message already made the lane's new computer: it is coming up (it
     // joins the account, then the chat moves to it), not deleted.

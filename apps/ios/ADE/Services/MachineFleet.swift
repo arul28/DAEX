@@ -812,9 +812,11 @@ final class MachineFleet: ObservableObject {
     guard choiceBeforeWake == keepLiveChoices else { return false }
     // A text to its scout wakes it: the chat tries this again until its DAEX
     // answers (`CloudLaneAutoConnect`), so a failed try is no failed wake.
-    var textWakes: Bool { !wake && syncService?.scoutTextWake?.fleetKey == machineKey }
+    // Decide once before awaiting pairing so the 90 s timer expiring mid-await
+    // cannot flip this attempt into recording a false wake failure.
+    let isTextWakeAttempt = !wake && (syncService?.scoutTextWakeMatches(fleetKey: machineKey) == true)
     // The wake was refused (the screen says why): nothing comes up to wait for.
-    if !waking, !textWakes, syncService?.cloudWakeFailure(fleetKey: machineKey) != nil { return false }
+    if !waking, !isTextWakeAttempt, syncService?.cloudWakeFailure(fleetKey: machineKey) != nil { return false }
     let name = machine(for: machineKey)?.name ?? "The cloud computer"
     // A computer this phone never paired: pair it through the account once
     // it is up. The pairing can wait for minutes, so a Connect or Disconnect
@@ -825,7 +827,7 @@ final class MachineFleet: ObservableObject {
       switch paired {
       case .started: break
       case .failed(let message), .unreachable(let message):
-        if !textWakes { syncService?.recordCloudWakeFailure(fleetKey: machineKey, message: message) }
+        if !isTextWakeAttempt { syncService?.recordCloudWakeFailure(fleetKey: machineKey, message: message) }
         return false
       case .skipped: return false
       }

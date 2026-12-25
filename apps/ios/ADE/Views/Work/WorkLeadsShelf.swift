@@ -790,6 +790,11 @@ struct WorkLeadCustomizeSheet: View {
   /// Last authoritative config observed from the host (save/generate reply or
   /// live roster/DB change) so rapid follow-up picks never overlay stale state.
   @State private var lastSyncedLead: SessionLeadConfig?
+  /// Last fleet roster lead snapshot observed from `machineFleet.$machines`.
+  /// Stored as `@State` so `.unlisted <-> .listed(...)` transitions with unchanged
+  /// config invalidate `body` deterministically even when `SyncService.objectWillChange`
+  /// does not fire on roster-only updates.
+  @State private var observedFleetSnapshot: WorkRemoteRosterLeadSnapshot?
   @State private var saving = false
   @State private var demoting = false
   @State private var requesting = false
@@ -817,7 +822,11 @@ struct WorkLeadCustomizeSheet: View {
   /// The Lead as it is now in SyncService's local DB or live fleet/hub roster,
   /// distinguishing confirmed demotion (`.listed(nil)`) from `.unlisted`.
   private var liveLeadSnapshot: WorkRemoteRosterLeadSnapshot {
-    syncService.currentLeadSnapshot(sessionId: session.id)
+    // Read `observedFleetSnapshot` so SwiftUI invalidates `body` on every
+    // `.unlisted <-> .listed(...)` fleet transition even when `SyncService.objectWillChange`
+    // does not fire on roster-only updates.
+    _ = observedFleetSnapshot
+    return syncService.currentLeadSnapshot(sessionId: session.id)
   }
 
   private var liveLead: SessionLeadConfig? {
@@ -1043,13 +1052,15 @@ struct WorkLeadCustomizeSheet: View {
       // tear down and rebuild subscriptions or reset deduplication. Include
       // fleet attachment so watching starts if `machineFleet` attaches after open.
       .task(id: "\(session.id)|\(syncService.machineFleet == nil)") {
-        guard let fleet = syncService.machineFleet else { return }
+        guard let fleet = syncService.machineFleet else {
+          observedFleetSnapshot = nil
+          return
+        }
         let sessionId = session.id
-        var lastObserved: WorkRemoteRosterLeadSnapshot?
         for await machines in fleet.$machines.values {
           let observed = syncService.fleetLeadSnapshot(sessionId: sessionId, machines: machines)
-          if observed == lastObserved { continue }
-          lastObserved = observed
+          if observed == observedFleetSnapshot { continue }
+          observedFleetSnapshot = observed
           if case .listed(let lead) = observed {
             guard let lead else {
               if !demoting { dismiss() }

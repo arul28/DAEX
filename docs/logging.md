@@ -914,10 +914,10 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
   its recorder: 10% may record with PostHog (`postHogReplayFraction`; the flags
   above still decide who), 5% keep Sentry's on-error replay
   (`sentryOnErrorFraction`), and the rest run neither. No launch runs both. In a
-  launch PostHog was not picked for, its SDK is never set up: no layout hook, no
-  `/flags` request, and snapshots an earlier launch left unsent wait for the next
-  picked one. Do not add a third recorder or raise a fraction without measuring
-  scroll hitches on a phone.
+  launch PostHog was not picked for, its SDK is never set up: no run-loop
+  observer, no `/flags` request, and snapshots an earlier launch left unsent
+  wait for the next picked one. Do not add a third recorder or raise a fraction
+  without measuring scroll hitches on a phone.
 - To stop replay on iOS only, create the flag `session-replay-ios-disabled` as
   true. An iPhone reads it at its next activation once its last answer is
   30 minutes old, or at the next launch. An absent or false flag changes nothing.

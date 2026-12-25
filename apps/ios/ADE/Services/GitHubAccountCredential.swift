@@ -515,7 +515,9 @@ final class GitHubAccountConnection: ObservableObject {
       let newLogin = status.githubLogin ?? record?.githubLogin ?? "GitHub"
       if let previousLogin = state.login ?? record?.githubLogin,
          previousLogin.caseInsensitiveCompare(newLogin) != .orderedSame {
-        GitHubDirectClient.clearIfInitialized()
+        // Drop the cached/Keychain bearer token (and clear GitHubDirectClient) so
+        // the previous GitHub account's unexpired token is never reused under the new login.
+        dropToken()
       }
       negative = nil
       offersSignInInstead = false

@@ -5857,7 +5857,8 @@ struct WorkAdeCardView: View, Equatable {
     onAction: ((WorkAdeCardAction) -> Void)? = nil,
     isAtRest: Bool = false
   ) {
-    self.card = isAtRest ? workRestingCiCard(card) : card
+    let phoneSafeCard = workSanitizeCloudDiskCardForPhone(card)
+    self.card = isAtRest ? workRestingCiCard(phoneSafeCard) : phoneSafeCard
     self.isExpanded = isExpanded
     self.onToggle = onToggle
     self.onAction = onAction
@@ -6465,6 +6466,70 @@ func workRestingCiUpdateText(_ card: WorkAdeCardModel, now: Date = Date()) -> St
       : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
     return "last update \(time)"
   }
+}
+
+/// App Store Guideline 3.1.1: cloud disk refusal/grow cards can carry desktop
+/// copy such as "Paid plans have no such limit." Strip paid-plan and billing
+/// sentences from subtitle, rows, degraded reason, and fallback text on iPhone.
+func workSanitizeCloudDiskCardForPhone(_ card: WorkAdeCardModel) -> WorkAdeCardModel {
+  let normalizedVariant = card.variant.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard normalizedVariant == "cloud_disk_limit" || normalizedVariant == "cloud_disk_grow" else {
+    return card
+  }
+  let sanitizedSubtitle: String? = card.subtitle.flatMap { raw in
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    // Keep a non-nil neutral subtitle when an incoming refusal was entirely
+    // stripped so `WorkAdeCardModel.merging` never revives an earlier "growing" subtitle.
+    return cloudPhoneWords(trimmed) ?? "\(Brand.cloudName) couldn't do that right now."
+  }
+  let sanitizedDegraded = card.degradedReason.flatMap { cloudPhoneWords($0) }
+  let sanitizedRows: [WorkAdeCardRow] = card.rows.compactMap { row in
+    guard let text = cloudPhoneWords(row.text) else { return nil }
+    // The `ask` row's `detail` carries the agent's own reason (e.g. "Xcode upgrade"),
+    // not billing refusal text; keep it untouched so harmless words aren't dropped.
+    let detail = row.key == "ask" ? row.detail : row.detail.flatMap { cloudPhoneWords($0) }
+    return WorkAdeCardRow(
+      icon: row.icon,
+      text: text,
+      detail: detail,
+      tone: row.tone,
+      key: row.key
+    )
+  }
+  let sanitizedFallback = workAdeCardFallbackText(
+    provided: cloudPhoneWords(card.fallbackText),
+    variant: card.variant,
+    title: card.title,
+    subtitle: sanitizedSubtitle,
+    metrics: card.metrics,
+    rowCount: sanitizedRows.count,
+    isTerminal: card.isTerminal
+  )
+  return WorkAdeCardModel(
+    id: card.id,
+    variant: card.variant,
+    isTerminal: card.isTerminal,
+    title: card.title,
+    subtitle: sanitizedSubtitle,
+    metrics: card.metrics,
+    rows: sanitizedRows,
+    progress: card.progress,
+    navTarget: card.navTarget,
+    actions: card.actions,
+    durationMs: card.durationMs,
+    degradedReason: sanitizedDegraded,
+    isStale: card.isStale,
+    rowsTruncated: card.rowsTruncated,
+    fallbackText: sanitizedFallback,
+    turnId: card.turnId,
+    timestamp: card.timestamp,
+    lastUpdateAt: card.lastUpdateAt,
+    wakeText: card.wakeText,
+    toolHold: card.toolHold,
+    phoneLink: card.phoneLink,
+    devicePick: card.devicePick
+  )
 }
 
 /// What a live CI card says at rest: "CI was running · PR #490 · last update

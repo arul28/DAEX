@@ -326,7 +326,7 @@ func workAdeCardModel(
      let data = try? JSONSerialization.data(withJSONObject: raw) {
     model.devicePick = WorkDevicePickFacts(try? JSONDecoder().decode(AgentChatAdeCardDevicePick.self, from: data))
   }
-  return model
+  return workSanitizeCloudDiskCardForPhone(model)
 }
 
 private func workTranscriptToolName(from eventDict: [String: Any]) -> String {

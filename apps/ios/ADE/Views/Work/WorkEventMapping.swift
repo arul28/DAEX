@@ -856,7 +856,7 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
       version: link.version
     )
   }
-  return model
+  return workSanitizeCloudDiskCardForPhone(model)
 }
 
 private func makeWorkAdeCardNavTarget(from target: AgentChatAdeCardNavTarget?) -> WorkAdeCardNavTarget? {
@@ -1036,24 +1036,35 @@ func workPresentedChatFailure(
 ) -> WorkPresentedChatFailure {
   let category = workStructuredErrorCategory(from: errorInfo)
     ?? workErrorCategory(message: message, detail: detail)
+  let isDiskFull: Bool = {
+    guard case .object(let fields)? = errorInfo,
+          case .string(let code)? = fields["code"] else { return false }
+    return code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "disk_full"
+  }()
+  let diskFullFallbackBody = "This computer is almost out of storage, so \(Brand.name) didn't start this turn."
   if case .object(let fields)? = errorInfo,
      case .object(let presentation)? = fields["presentation"],
      case .string(let title)? = presentation["title"],
      case .string(let body)? = presentation["body"] {
     let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedBody = isDiskFull
+      ? (cloudPhoneWords(rawBody) ?? diskFullFallbackBody)
+      : rawBody
     if !trimmedTitle.isEmpty, !trimmedBody.isEmpty {
       var next: String?
       if case .string(let action)? = presentation["nextAction"] {
         let trimmedAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
-        next = trimmedAction.isEmpty ? nil : trimmedAction
+        let phoneAction = isDiskFull ? cloudPhoneWords(trimmedAction) : trimmedAction
+        next = phoneAction?.isEmpty == false ? phoneAction : nil
       }
-      let technical: String?
+      let rawTechnical: String?
       if case .string(let detailText)? = presentation["technicalDetail"] {
-        technical = detailText
+        rawTechnical = detailText
       } else {
-        technical = detail
+        rawTechnical = detail
       }
+      let technical = isDiskFull ? rawTechnical.flatMap { cloudPhoneWords($0) } : rawTechnical
       return WorkPresentedChatFailure(
         title: trimmedTitle,
         body: trimmedBody,
@@ -1064,17 +1075,19 @@ func workPresentedChatFailure(
     }
   }
   let style = errorPresentation(for: category)
-  let body = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  let rawBody = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     ? workUnfinishedTurnBody(provider: workErrorInfoProvider(errorInfo))
     : message
+  let body = isDiskFull ? (cloudPhoneWords(rawBody) ?? diskFullFallbackBody) : rawBody
   // An older host sends `errorInfo` with no presentation and no `detail`. Its
   // provider codes stay recoverable in the technical fold — never in the body.
-  let legacyDetail: String?
+  let rawLegacyDetail: String?
   if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-    legacyDetail = detail
+    rawLegacyDetail = detail
   } else {
-    legacyDetail = prettyPrintedRemoteJSONValue(errorInfo)
+    rawLegacyDetail = prettyPrintedRemoteJSONValue(errorInfo)
   }
+  let legacyDetail = isDiskFull ? rawLegacyDetail.flatMap { cloudPhoneWords($0) } : rawLegacyDetail
   return WorkPresentedChatFailure(
     title: style.title,
     body: body,

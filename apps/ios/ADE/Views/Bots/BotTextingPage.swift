@@ -143,19 +143,46 @@ extension SyncService {
   /// From its open chat to the scout's turn, which says the rest itself.
   static let textWakeOpenGrace: Duration = .seconds(5)
 
+  /// Whether `fleetKey` names the same cloud computer as the active text wake,
+  /// matching across `"cloud-saved:<accountKey>"` and `"device:<id>"` transitions
+  /// while the scout's computer wakes and joins the account.
+  func scoutTextWakeMatches(fleetKey: String?) -> Bool {
+    guard let fleetKey, let wake = scoutTextWake else { return false }
+    if wake.fleetKey == fleetKey { return true }
+    guard let wakeAccountKey = cloudAccountMachineKey(fleetKey: wake.fleetKey)?.lowercased(),
+          let targetAccountKey = cloudAccountMachineKey(fleetKey: fleetKey)?.lowercased()
+    else { return false }
+    return wakeAccountKey == targetAccountKey
+  }
+
   /// The account server wakes a DAEX Cloud scout for a text, and no app is
   /// told: the open page of a resting scout reads when it was last texted,
   /// says it wakes, and follows its computer until it is up. Reading wakes nothing.
   /// Desktop twin: `useScoutTextWake`.
   func watchScoutTextWake(botId: String, fleetKey: String) async {
+    // If the scout's key transitioned mid-wake (e.g. "cloud-saved:<key>" -> "device:<id>"),
+    // re-key the active wake while preserving its original `textedAt` and `since`.
+    if let wake = scoutTextWake, wake.botId == botId, wake.fleetKey != fleetKey {
+      scoutTextWake = ScoutTextWake(botId: wake.botId, fleetKey: fleetKey, textedAt: wake.textedAt, since: wake.since)
+    }
     var before: ScoutTexts?
+    var beforeAccount: UInt64?
     while !Task.isCancelled {
       // A computer that lost its sign-in doesn't answer a text; its own banner says so.
       var signedOut: Bool { cloudServerInstance(fleetKey: fleetKey)?.signedOut == true }
       let account = cloudWakeAccountEpoch
+      if beforeAccount != account {
+        before = nil
+        beforeAccount = account
+      }
       if let client = await cloudServerClient(), let texts = try? await client.scoutTexts() {
         guard !Task.isCancelled else { return }
-        if account == cloudWakeAccountEpoch, !signedOut, let textedAt = newText(before: before, now: texts, botId: botId) {
+        guard account == cloudWakeAccountEpoch else {
+          before = nil
+          beforeAccount = nil
+          continue
+        }
+        if !signedOut, let textedAt = newText(before: before, now: texts, botId: botId) {
           // This phone's clock can be off from the server's.
           let since = min(.now, max(textedAt, .now - Self.freshText))
           clearCloudWakeFailure(fleetKey: fleetKey)

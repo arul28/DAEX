@@ -505,7 +505,10 @@ private struct CloudLaneAutoConnect: View {
 
   /// A text to its scout wakes the computer: up by the server's word, its
   /// DAEX can still be starting, so the connect is tried until it answers.
-  private var textWakes: Bool { fleetKey != nil && syncPublishes.service.scoutTextWake?.fleetKey == fleetKey }
+  private var textWakes: Bool { syncPublishes.service.scoutTextWakeMatches(fleetKey: fleetKey) }
+  /// Incremented ONLY when `textWakes` transitions `false -> true` so ending
+  /// the 90 s waking line never restarts the `.task` into a non-text-wake connect.
+  @State private var textWakeStartCount = 0
 
   var body: some View {
     Color.clear
@@ -515,7 +518,12 @@ private struct CloudLaneAutoConnect: View {
         // (never wakes) so a computer that finished waking connects right away.
         sync.refreshCloudServerIfStale(force: false)
       }
-      .task(id: "\(fleetKey ?? "")#\(serverStatus)#\(scenePhase == .active)#\(textWakes)") {
+      .onChange(of: textWakes) { wasWaking, nowWaking in
+        if !wasWaking, nowWaking {
+          textWakeStartCount &+= 1
+        }
+      }
+      .task(id: "\(fleetKey ?? "")#\(serverStatus)#\(scenePhase == .active)#\(textWakeStartCount)") {
         guard scenePhase == .active,
               let fleetKey,
               let sync = SyncService.shared,
@@ -543,7 +551,7 @@ private struct CloudLaneAutoConnect: View {
             await onAwake?()
             return
           }
-          guard sync.scoutTextWake?.fleetKey == fleetKey else { return }
+          guard sync.scoutTextWakeMatches(fleetKey: fleetKey) else { return }
           // It can be back at a new address.
           await AccountService.shared.loadMachines()
           try? await Task.sleep(for: .seconds(2))
@@ -1631,6 +1639,10 @@ struct WorkChatSessionView: View, Equatable {
   /// True when older transcript history can be paged from the account server
   /// while the chat's computer is asleep (`chatSendsThroughCloudAccount`).
   var canPageOlderHistoryWhileOffline: Bool = false
+  /// True for a focused-machine bot/scout chat while an account project tab is
+  /// active: its model picker queries `personalChats.modelCatalog` instead of
+  /// hitting the account-project refusal on `chat.modelCatalog`.
+  var modelPickerUsesPersonalScope: Bool = false
   /// The person's reactions shown before their machine's event arrives, by
   /// reaction key. Pruned once the transcript shows the same state.
   @State var assistantReactionOverrides: [String: WorkAssistantReactionOverride] = [:]
@@ -2118,6 +2130,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.leadStatusNote == rhs.leadStatusNote,
           lhs.leadPromotion == rhs.leadPromotion,
           lhs.canPageOlderHistoryWhileOffline == rhs.canPageOlderHistoryWhileOffline,
+          lhs.modelPickerUsesPersonalScope == rhs.modelPickerUsesPersonalScope,
           lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
           lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
           lhs.sponsoredHoldsPhone == rhs.sponsoredHoldsPhone,
@@ -3455,6 +3468,7 @@ struct WorkChatSessionView: View, Equatable {
     var hasher = Hasher()
     hasher.combine(chatSummaryContext.fastModeAllowed)
     hasher.combine(isPersonalChat)
+    hasher.combine(modelPickerUsesPersonalScope)
     hasher.combine(personalMachineKey)
     hasher.combine(modelPickerCatalogProject?.id)
     hasher.combine(modelPickerCatalogProject?.rootPath)
@@ -5304,9 +5318,9 @@ struct WorkChatSessionView: View, Equatable {
             currentCodexFastMode: chatSummaryContext.effectiveFastMode,
             fastModeAllowed: chatSummaryContext.fastModeAllowed,
             lanes: lanes,
-            commandScope: isPersonalChat ? .personal : .project,
+            commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,
             personalMachineKey: personalMachineKey,
-            catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
+            catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
             isBusy: modelUpdateInFlight,
             // A side chat stays on its main chat's provider (the brain refuses
             // any other): offer only that provider's models.

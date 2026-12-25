@@ -2060,17 +2060,19 @@ extension SyncService {
           ? "\(name) is no longer on this account's \(Brand.cloudName)."
           : "This account has no \(Brand.cloudName) access, so \(name) can't wake.")
       case .unauthorized: return .failed("\(Brand.cloudName) did not accept this sign-in. Sign in again to wake \(name).")
-      // The server said no and why (blocked, out of hours, too many awake): its sentence.
-      case .refused(_, let message, _): return .failed(message)
+      // The server said no and why (blocked, out of hours, too many awake): its sentence, sanitized for iPhone.
+      case .refused(let code, let message, _):
+        return .failed(cloudFreeGithubHoldRefusal(code: code) ?? cloudPhoneWords(message) ?? "\(Brand.cloudName) could not wake \(name).")
       case .computerLimit(let limit): return .failed(limit.headline)
-      case .inviteRefused(_, let message): return .failed(message)
+      case .inviteRefused(_, let message):
+        return .failed(cloudPhoneWords(message) ?? "\(Brand.cloudName) could not wake \(name).")
       case .transport:
         // After a good list the start was asked for: another way would ask twice.
         let message = "\(Brand.cloudName) did not answer. Check the connection and try again."
         return listed ? .failed(message) : .unreachable(message)
       case .unreadable: return .failed("\(Brand.cloudName) sent an answer this app can't read.")
       case .server(let status, let message):
-        return .failed(message ?? "\(Brand.cloudName) could not wake \(name) (error \(status)).")
+        return .failed(cloudPhoneWords(message) ?? "\(Brand.cloudName) could not wake \(name) (error \(status)).")
       }
     } catch {
       return .failed("\(Brand.cloudName) did not answer. Check the connection and try again.")
