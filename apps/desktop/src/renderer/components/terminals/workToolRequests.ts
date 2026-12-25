@@ -13,6 +13,20 @@ function activeRootProjectScopeKey(): string | null {
   }
 }
 
+/**
+ * "Open this tool in the Work tools pane" — a one-shot request channel.
+ *
+ * The active tool is stored per LANE, and only the Work page knows which lane
+ * the pane is currently following (it blends the focused session's lane, the
+ * draft lane, and the selection). Surfaces outside that page — the app shell's
+ * `builtInBrowser` open-request handler, the command palette — therefore cannot
+ * write the state themselves without guessing the scope.
+ *
+ * They ask instead. A live Work page answers immediately; a Work page that has
+ * not mounted yet (the request arrived while another tab was open, and the
+ * handler navigated to /work) drains the held request on mount. The mechanics
+ * are `createPendingRequestChannel`; only the payload is this module's.
+ */
 const channel = createPendingRequestChannel<{ tool: WorkSidebarTab | null; projectScopeKey?: string | null }>("work-tool");
 
 export function requestWorkTool(tool: WorkSidebarTab | null, projectScopeKey?: string | null): void {

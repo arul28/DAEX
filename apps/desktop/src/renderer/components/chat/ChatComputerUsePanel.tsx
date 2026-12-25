@@ -181,7 +181,7 @@ export function ArtifactLightbox({
 
 /**
  * A drawer tile. The rail is ~322px wide, so this is a two-up thumbnail with
- * the label underneath rather than the full timeline card at reduced height —
+ * the label underneath rather than one full-width card at reduced height —
  * that layout truncated every title to "ADE Activity…" and collapsed the
  * metadata line to "screens… · 7h ago".
  */

@@ -9,9 +9,8 @@
  * fixed height, a small muted glyph, a truncating name, a right column that
  * does not move, and an action that reads as a word.
  *
- * The geometry is stated here once, on the app's own menu tokens
- * (`ui/paneMenuTokens`), so the two lists cannot drift again and a third one
- * has nothing to reinvent.
+ * The shared pieces are here once, so the two lists cannot drift again and a
+ * third one has nothing to reinvent.
  */
 import type { ReactNode } from "react";
 import { AppWindow } from "@phosphor-icons/react";
