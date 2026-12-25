@@ -75,6 +75,26 @@ function parseCliArgs(argv) {
   return out;
 }
 
+const VARIANT_NAME_RE = /^[A-Za-z0-9][\w.-]*$/;
+
+function validateVariantName(variant) {
+  if (!VARIANT_NAME_RE.test(variant) || variant === "." || variant === "..") {
+    throw new Error(
+      `Invalid --variant name ${JSON.stringify(variant)}: must be a single safe directory name matching /^[A-Za-z0-9][\\w.-]*$/.`,
+    );
+  }
+}
+
+function assertContainedPath(rootDir, targetPath, label) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Refusing ${label} outside ${resolvedRoot}: ${resolvedTarget}`);
+  }
+  return resolvedTarget;
+}
+
 function parsePositiveInt(raw, flagName, fallback) {
   if (raw === undefined) return fallback;
   if (!/^\d+$/.test(String(raw))) {
@@ -555,6 +575,12 @@ async function main() {
     (args.model ?? "").split(",").filter(Boolean).map((p) => p.split("=")),
   );
   const variants = (args.variants ?? args.variant ?? "baseline").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!variants.length) {
+    throw new Error("At least one --variant name is required.");
+  }
+  for (const variant of variants) {
+    validateVariantName(variant);
+  }
   const caseFilter = args.cases && args.cases !== "all" ? new Set(args.cases.split(",").map((s) => s.trim()).filter(Boolean)) : null;
   const allPlatforms = Boolean(args["all-platforms"]);
   const overwrite = Boolean(args.overwrite);
@@ -652,14 +678,17 @@ async function main() {
   fs.mkdirSync(outDir, { recursive: true });
 
   // Render live system prompts per (variant, shell)
+  const variantsRoot = path.join(here, "variants");
   const promptCache = new Map();
   for (const variant of variants) {
-    const variantDir = variant === "baseline" ? "" : path.join(here, "variants", variant);
+    const variantDir = variant === "baseline"
+      ? ""
+      : assertContainedPath(variantsRoot, path.join(variantsRoot, variant), "variant directory");
     if (variant !== "baseline" && !fs.existsSync(variantDir)) {
       throw new Error(`Variant directory not found: ${variantDir}`);
     }
     for (const shell of ["posix", "powershell"]) {
-      const renderOut = path.join(outDir, "_prompts", variant);
+      const renderOut = assertContainedPath(outDir, path.join(outDir, "_prompts", variant), "prompt output directory");
       const res = spawnSync(process.execPath, [tsxCli, path.join(here, "render-context.ts"), renderOut, repoRoot, shell, variantDir], {
         cwd: path.join(repoRoot, "apps/desktop"),
         encoding: "utf8",
@@ -703,9 +732,15 @@ async function main() {
       const shell = testCase.shell === "powershell" || testCase.shell === "posix"
         ? testCase.shell
         : (providerId === "codex" && isWin ? "powershell" : "posix");
-      const caseDir = path.join(outDir, variant, providerId, testCase.id, `run-${run}`);
+      const caseDir = assertContainedPath(
+        outDir,
+        path.join(outDir, variant, providerId, testCase.id, `run-${run}`),
+        "case output directory",
+      );
       const relCaseDir = path.relative(outDir, caseDir);
-      const variantDir = variant === "baseline" ? null : path.join(here, "variants", variant);
+      const variantDir = variant === "baseline"
+        ? null
+        : assertContainedPath(variantsRoot, path.join(variantsRoot, variant), "variant directory");
 
       let built = null;
       const runOneJob = async () => {

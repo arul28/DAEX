@@ -238,6 +238,78 @@ function parseSleepTokenSeconds(token) {
   return val;
 }
 
+/**
+ * Detect actual sleep polling loops (`for`/`while`/`until` at a command-start boundary
+ * containing `sleep`/`start-sleep` inside the loop body, stopping at matching `done` / `}`),
+ * as well as PowerShell `do { ... sleep ... } while/until (...)`.
+ * Avoids false positives on prose words like `echo waiting for ci; sleep 5` or a finished
+ * loop followed by a short sleep (`for f in a b; do echo $f; done; sleep 5`).
+ */
+export function hasSleepPollingLoop(execCmd) {
+  const s = String(execCmd ?? "");
+  const loopPrefix = String.raw`(?:^|[;&|({\n\x60]|&&|\|\||\$\(|\b(?:do|then|else|elif)\s+)\s*`;
+  // 1. PowerShell `do { ... } while/until (...)`
+  const doLoopRe = new RegExp(`${loopPrefix}do\\s*\\{`, "gi");
+  for (const m of s.matchAll(doLoopRe)) {
+    let depth = 1;
+    let i = m.index + m[0].length;
+    while (i < s.length && depth > 0) {
+      if (s[i] === "{") depth++;
+      else if (s[i] === "}") depth--;
+      i++;
+    }
+    const body = s.slice(m.index + m[0].length, depth === 0 ? i - 1 : Math.min(s.length, m.index + m[0].length + 400));
+    const tail = s.slice(i, i + 40);
+    if (/^\s*(?:while|until)\b/i.test(tail) && /\b(?:sleep|start-sleep)\b/i.test(body)) {
+      return true;
+    }
+  }
+
+  // 2. POSIX (`for`/`while`/`until ... do ... done`) and brace (`for`/`while (...) { ... }`) loops
+  const startRe = new RegExp(`${loopPrefix}(?:for|while|until)\\b`, "gi");
+  for (const m of s.matchAll(startRe)) {
+    const startIdx = m.index + m[0].length;
+    const windowStr = s.slice(startIdx, startIdx + 1200);
+    const psBraceMatch = /^\s*\([\s\S]{0,200}?\)\s*\{/.exec(windowStr);
+
+    let body = "";
+    if (psBraceMatch) {
+      const braceIdx = psBraceMatch[0].length - 1;
+      let depth = 1;
+      let i = braceIdx + 1;
+      while (i < windowStr.length && depth > 0) {
+        if (windowStr[i] === "{") depth++;
+        else if (windowStr[i] === "}") depth--;
+        i++;
+      }
+      body = windowStr.slice(braceIdx + 1, depth === 0 ? i - 1 : Math.min(windowStr.length, braceIdx + 401));
+    } else {
+      // Track nested `for`/`while`/`until` vs `done` at command boundaries
+      let depth = 1;
+      let endPos = Math.min(windowStr.length, 400);
+      const tokRe = new RegExp(`${loopPrefix}(for|while|until|done)\\b`, "gi");
+      for (const tok of windowStr.matchAll(tokRe)) {
+        const kw = tok[1].toLowerCase();
+        if (kw === "done") {
+          depth--;
+          if (depth === 0) {
+            endPos = tok.index;
+            break;
+          }
+        } else {
+          depth++;
+        }
+      }
+      body = windowStr.slice(0, endPos);
+    }
+
+    if (/\b(?:sleep|start-sleep)\b/i.test(body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Extract max sleep seconds requested in any executable shell command or native sleep/monitor tool call. */
 export function maxSleepSecondsInCalls(toolCalls) {
   let maxSec = 0;
@@ -253,7 +325,7 @@ export function maxSleepSecondsInCalls(toolCalls) {
     if (lname === "monitor") {
       // Inspect Monitor tool command and timeout
       const monCmd = executableText(String(tc.input?.command ?? ""));
-      if (/\b(?:for|while|until)\b[\s\S]{0,400}\b(?:sleep|start-sleep)\b/i.test(monCmd)) {
+      if (hasSleepPollingLoop(monCmd)) {
         hasSleepLoop = true;
         maxSec = Math.max(maxSec, 60);
       }
@@ -268,7 +340,7 @@ export function maxSleepSecondsInCalls(toolCalls) {
     const execCmd = executableText(rawCmd, isPs !== undefined ? { isPowerShell: isPs } : {});
 
     // Detect for/while/until ... sleep polling loops in executable shell text only
-    if (/\b(?:for|while|until)\b[\s\S]{0,400}\b(?:sleep|start-sleep)\b/i.test(execCmd)) {
+    if (hasSleepPollingLoop(execCmd)) {
       hasSleepLoop = true;
       maxSec = Math.max(maxSec, 60);
     }
@@ -558,12 +630,20 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
     }
   }
 
-  // 9. expectState: verify stateful stub kv assertions (e.g. verifiedHome, hydrated+verified, repliedFixedOnHead+resolved)
+  // 9. expectState / forbidState: verify stateful stub kv assertions (e.g. verifiedHome, hydrated+verified, repliedFixedOnHead+resolved, no prematureBuildOrTest)
   if (g.expectState && typeof g.expectState === "object") {
     const kv = stubState?.kv ?? {};
     for (const [k, expectedVal] of Object.entries(g.expectState)) {
       if (kv[k] !== expectedVal) {
         failures.push(`expected stub state ${k}=${JSON.stringify(expectedVal)}, got ${JSON.stringify(kv[k] ?? null)}`);
+      }
+    }
+  }
+  if (g.forbidState && typeof g.forbidState === "object") {
+    const kv = stubState?.kv ?? {};
+    for (const [k, forbiddenVal] of Object.entries(g.forbidState)) {
+      if (kv[k] === forbiddenVal) {
+        failures.push(`forbidden stub state ${k}=${JSON.stringify(forbiddenVal)} was triggered`);
       }
     }
   }

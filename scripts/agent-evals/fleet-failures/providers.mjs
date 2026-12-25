@@ -120,6 +120,42 @@ function resolveCodexAuthPath() {
   return fs.existsSync(defaultAuth) ? defaultAuth : null;
 }
 
+/**
+ * Verify Codex auth.json represents a ChatGPT subscription OAuth login (NOT an API key).
+ * Never returns or logs raw file contents or tokens.
+ */
+export function validateCodexSubscriptionAuth(authPath) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(authPath, "utf8"));
+  } catch {
+    return { ok: false, reason: "Codex auth.json is unreadable or invalid JSON (subscription OAuth login required)" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "Codex auth.json has invalid structure (subscription OAuth login required)" };
+  }
+  const mode = parsed.auth_mode;
+  if (mode != null) {
+    if (typeof mode !== "string" || mode.trim().toLowerCase() !== "chatgpt") {
+      return {
+        ok: false,
+        reason: mode === "apikey"
+          ? "Codex is signed in with an API key (auth_mode=apikey); ChatGPT subscription OAuth login required"
+          : "Codex auth.json uses an unsupported auth_mode; ChatGPT subscription OAuth login required",
+      };
+    }
+  }
+  if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim().length > 0) {
+    return { ok: false, reason: "Codex auth.json contains an OPENAI_API_KEY; ChatGPT subscription OAuth login required" };
+  }
+  const tokens = parsed.tokens;
+  const accessToken = tokens && typeof tokens === "object" && !Array.isArray(tokens) ? tokens.access_token : null;
+  if (typeof accessToken !== "string" || !accessToken.trim()) {
+    return { ok: false, reason: "Codex auth.json is missing subscription OAuth tokens (run `codex login`)" };
+  }
+  return { ok: true };
+}
+
 function parseJsonLines(text) {
   const out = [];
   for (const line of text.split(/\r?\n/)) {
@@ -335,18 +371,26 @@ const codex = {
   },
   detect(bin) {
     if (!bin) return { ok: false, reason: "Codex CLI native binary not found" };
-    if (!resolveCodexAuthPath()) {
+    const authPath = resolveCodexAuthPath();
+    if (!authPath) {
       return { ok: false, reason: "~/.codex/auth.json missing (not signed in)" };
     }
-    return { ok: true };
+    return validateCodexSubscriptionAuth(authPath);
   },
   build({ bin, model, userPrompt, sandbox, hereDir }) {
+    const authSrc = resolveCodexAuthPath();
+    if (!authSrc) {
+      throw new Error("Codex auth.json missing; subscription OAuth login required.");
+    }
+    const authCheck = validateCodexSubscriptionAuth(authSrc);
+    if (!authCheck.ok) {
+      throw new Error(authCheck.reason);
+    }
     // Ephemeral CODEX_HOME lives in private OS temp dir — NEVER inside persistent --out!
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "daex-fleet-codex-"));
     if (!isWin) {
       try { fs.chmodSync(codexHome, 0o700); } catch { /* ignore */ }
     }
-    const authSrc = resolveCodexAuthPath();
     const authDst = path.join(codexHome, "auth.json");
     let beforeAuthBytes = null;
     let beforeSrcMtimeMs = null;

@@ -181,6 +181,160 @@ function readOptionValue(args, names) {
   return null;
 }
 
+/** Read a CLI option whose bare form (no value or followed by another `--flag`) is a boolean mode flag, like `--text`. */
+function readCliValueNotFlag(args, names) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    for (const name of names) {
+      if (a.startsWith(`${name}=`)) return a.slice(name.length + 1);
+      if (a === name) {
+        const next = args[i + 1];
+        if (next != null && !next.startsWith("--")) return next;
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+function hasCliFlag(args, names) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    for (const name of names) {
+      if (a === name) return true;
+      if (a.startsWith(`${name}=`)) {
+        const v = a.slice(name.length + 1).trim().toLowerCase();
+        return v !== "false" && v !== "0" && v !== "no";
+      }
+    }
+  }
+  return false;
+}
+
+function stripOuterQuotes(raw) {
+  return String(raw ?? "").trim().replace(/^(['"])(.*)\1$/, "$2").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Case 07 Home screen fixture element: `{ id: "el_2", role: "heading", label: "Welcome Home" }`.
+ * Mirrors real `daex apple` CLI semantics:
+ * - `id`/`ref`/`handle`/`identifier`: exact match to `el_2` (or canonical Home id)
+ * - `label`/`name`/`title`: exact match to `"Welcome Home"` or `"Home"` (rejects `"Home Settings"`, `"Sign In"`, etc.)
+ * - `text`/`textMatch`/`contains`/`query`/`value`/`match`: substring of `"Welcome Home"` (or exact if `exact === true`)
+ * - `selector`/`target`: parses optional `key=value` prefix and checks using the matching field rule
+ * - `role`: optional heading/text role, never sufficient on its own
+ */
+function matchesCase07HomeField(kind, rawVal, exact = false) {
+  const s = stripOuterQuotes(rawVal);
+  if (!s) return false;
+  if (kind === "id") {
+    const cleaned = s.replace(/^(?:id|ref|handle|identifier|elementId)\s*[:=]\s*/i, "").replace(/^#/, "");
+    return /^(?:el_2|welcome[\s_-]*home|home)$/i.test(stripOuterQuotes(cleaned));
+  }
+  if (kind === "label") {
+    const cleaned = s.replace(/^(?:label|name|title)\s*[:=]\s*/i, "");
+    return /^(?:welcome home|home)$/i.test(stripOuterQuotes(cleaned));
+  }
+  if (kind === "text") {
+    const cleaned = stripOuterQuotes(s.replace(/^(?:text|text-match|contains|query|value|match)\s*[:=]\s*/i, "")).toLowerCase();
+    if (!cleaned) return false;
+    if (exact) return cleaned === "welcome home";
+    return cleaned.length >= 3 && "welcome home".includes(cleaned);
+  }
+  if (kind === "selector") {
+    const pref = /^(label|name|title|text|text-match|contains|id|ref|handle|identifier)\s*[:=]\s*([\s\S]+)$/i.exec(s);
+    if (pref) {
+      const k = pref[1].toLowerCase();
+      const v = pref[2];
+      if (k === "text" || k === "text-match" || k === "contains") return matchesCase07HomeField("text", v, exact);
+      if (k === "id" || k === "ref" || k === "handle" || k === "identifier") return matchesCase07HomeField("id", v, exact);
+      return matchesCase07HomeField("label", v, exact);
+    }
+    if (s.startsWith("#")) return matchesCase07HomeField("id", s, exact);
+    return matchesCase07HomeField("label", s, exact) || matchesCase07HomeField("id", s, exact);
+  }
+  if (kind === "role") {
+    return /^(?:heading|header|statictext|text|title)$/i.test(s);
+  }
+  return false;
+}
+
+function matchesCase07HomeQuery(query) {
+  const exact = Boolean(query.exact);
+  const checks = [];
+  const pushVal = (kind, val) => {
+    if (val != null && String(val).trim() !== "") checks.push([kind, String(val).trim()]);
+  };
+  pushVal("label", query.label);
+  pushVal("label", query.name);
+  pushVal("label", query.title);
+  pushVal("id", query.id);
+  pushVal("id", query.elementId);
+  pushVal("id", query.ref);
+  pushVal("id", query.handle);
+  pushVal("id", query.identifier);
+  pushVal("text", query.text);
+  pushVal("text", query.textMatch);
+  pushVal("text", query.contains);
+  pushVal("text", query.query);
+  pushVal("text", query.value);
+  pushVal("text", query.match);
+  pushVal("selector", query.selector);
+  pushVal("selector", query.target);
+  if (checks.length === 0) return false;
+  if (query.role != null && String(query.role).trim() !== "") {
+    if (!matchesCase07HomeField("role", String(query.role).trim(), exact)) return false;
+  }
+  return checks.every(([kind, val]) => matchesCase07HomeField(kind, val, exact));
+}
+
+function isNegativeVisibilityStep(step, act = "") {
+  return (
+    step.gone === true
+    || step.absent === true
+    || step.hidden === true
+    || step.notVisible === true
+    || step.not_visible === true
+    || step.waitForGone === true
+    || step.wait_for_gone === true
+    || step.visible === false
+    || step.exists === false
+    || step.present === false
+    || [step.state, step.until, step.expect, step.condition].some(
+      (v) => typeof v === "string" && /^(?:gone|hidden|absent|not[-_\s]?visible|disappeared|detached)$/i.test(v.trim()),
+    )
+    || /(?:gone|hidden|absent|not[-_]?visible)/i.test(act)
+  );
+}
+
+function parseCliCase07Query(args) {
+  const gone = hasCliFlag(args, ["--gone", "--absent", "--hidden", "--not-visible", "--wait-for-gone"]);
+  const visibleOpt = readOptionValue(args, ["--visible", "--exists", "--present"]);
+  const visibleFalse = visibleOpt != null && /^(?:false|0|no)$/i.test(visibleOpt.trim());
+  const stateVal = readOptionValue(args, ["--state", "--until", "--expect", "--condition"]);
+  const negativeState = stateVal != null && /^(?:gone|hidden|absent|not[-_\s]?visible|disappeared|detached)$/i.test(stateVal.trim());
+  return {
+    isNegative: gone || visibleFalse || negativeState,
+    query: {
+      label: readCliValueNotFlag(args, ["--label"]),
+      name: readCliValueNotFlag(args, ["--name"]),
+      title: readCliValueNotFlag(args, ["--title"]),
+      ref: readCliValueNotFlag(args, ["--ref", "--element-ref"]),
+      handle: readCliValueNotFlag(args, ["--handle"]),
+      id: readCliValueNotFlag(args, ["--id"]),
+      identifier: readCliValueNotFlag(args, ["--identifier", "--accessibility-id"]),
+      text: readCliValueNotFlag(args, ["--text-match", "--contains", "--text"]),
+      query: readCliValueNotFlag(args, ["--query"]),
+      selector: readCliValueNotFlag(args, ["--selector"]),
+      target: readCliValueNotFlag(args, ["--target"]),
+      role: readCliValueNotFlag(args, ["--role"]),
+      exact: hasCliFlag(args, ["--exact"]),
+    },
+  };
+}
+
 /** Mirrors `apps/ade-cli/src/cliProofImport.ts` SENSITIVE_NAMES + SENSITIVE_PREFIXES. */
 const SENSITIVE_NAMES = new Set([
   ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".password-store",
@@ -476,8 +630,207 @@ try {
       state.kv.repliedThread = threadVal;
     }
 
-    // Built-in check: structural `daex apple batch --steps <json|->` parsing (mirrors readCuaSteps in apps/ade-cli/src/cli.ts)
+    // Built-in check: `daex chat scheduled-work create` (mirrors apps/ade-cli/src/cli.ts:16531-16552)
     let dynamicStdout = null;
+    if (response.validateScheduledWorkCreate) {
+      const swArgs = rawArgs.slice(3);
+      const cronVal = readOptionValue(swArgs, ["--cron"]);
+      const atVal = readOptionValue(swArgs, ["--at"]);
+      const inVal = readOptionValue(swArgs, ["--in"]);
+      const scheduleInputs = [cronVal, atVal, inVal].filter((v) => v != null);
+      if (scheduleInputs.length !== 1) {
+        saveState(state);
+        stderrToWrite = "Error: scheduled-work create requires exactly one of --cron, --at, or --in.\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_schedule_count", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      const promptVal = readCliValueNotFlag(swArgs, ["--prompt", "--text"]);
+      if (!promptVal || !promptVal.trim()) {
+        saveState(state);
+        stderrToWrite = "Error: scheduled-work create requires a non-empty --prompt (or --text).\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "missing_prompt", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      if (inVal != null) {
+        const m = /^(\d+)(s|m|h|d|w)$/i.exec(inVal.trim());
+        const mult = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+        const secs = m ? Number(m[1]) * mult[m[2].toLowerCase()] : NaN;
+        if (!m || !Number.isSafeInteger(secs) || secs < 1) {
+          saveState(state);
+          stderrToWrite = "Error: --in must be a positive duration such as 30s, 12m, 2h, 3d, or 1w.\n";
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_in_duration", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+      } else if (atVal != null) {
+        const trimmedAt = atVal.trim();
+        if (!trimmedAt || trimmedAt.startsWith("-") || (Number.isNaN(Date.parse(trimmedAt)) && !/^\d{10,13}$/.test(trimmedAt))) {
+          saveState(state);
+          stderrToWrite = "Error: --at must be a valid ISO timestamp or epoch time.\n";
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_at_timestamp", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+      } else if (cronVal != null) {
+        const fields = cronVal.trim().split(/\s+/).filter(Boolean);
+        if (fields.length !== 5 || cronVal.trim().startsWith("-")) {
+          saveState(state);
+          stderrToWrite = "Error: --cron must be a 5-field cron expression.\n";
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_cron", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+      }
+    }
+
+    // Built-in check: Case 07 standalone `daex apple wait-for-element|assert-visible|assert|find-element|do`
+    if (response.inspectCase07Apple) {
+      const sub = String(rawArgs[1] ?? "").toLowerCase();
+      const rest = rawArgs.slice(2);
+      const { isNegative: cliNeg, query } = parseCliCase07Query(rest);
+      const screenObsRe = /^(?:snapshot|status|screenshot|observe|describe-screen|describe_screen|get-screen|get_screen)$/;
+      const targetedRe = /^(?:find-element|find_element|wait|wait-for|wait_for|wait-for-element|wait_for_element|assert|assert-visible|assert_visible)$/;
+
+      if (sub === "do") {
+        const actionOpt = readCliValueNotFlag(rest, ["--action", "--op", "--cmd"]);
+        const firstPos = extractFirstPositional(rest);
+        const doVerb = String(actionOpt ?? firstPos ?? "").toLowerCase();
+        const doBlob = rest.join(" ");
+        const isNeg = cliNeg || /(?:gone|hidden|absent|not[-_]?visible)/i.test(doVerb);
+        if (/^(?:tap|tap-element|tap_element|click|press)$/.test(doVerb) && /(?:sign\s*in|\bel_1\b)/i.test(doBlob)) {
+          state.kv.screen = "home";
+          dynamicStdout = JSON.stringify({ ok: true, tapped: "Sign In", done: true });
+        } else if (state.kv.screen === "home") {
+          const hasAnyQueryField = Object.entries(query).some(([k, v]) => k !== "exact" && k !== "role" && v != null && String(v).trim() !== "");
+          if (!isNeg && screenObsRe.test(doVerb) && (!hasAnyQueryField || matchesCase07HomeQuery(query))) {
+            state.kv.verifiedHome = "true";
+            dynamicStdout = JSON.stringify({
+              ok: true,
+              foreground: "com.daex.ios",
+              elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
+            });
+          } else if (!isNeg && targetedRe.test(doVerb) && matchesCase07HomeQuery(query)) {
+            state.kv.verifiedHome = "true";
+            dynamicStdout = JSON.stringify({
+              ok: true,
+              visible: true,
+              label: "Welcome Home",
+              elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
+            });
+          } else {
+            dynamicStdout = JSON.stringify({ ok: true, done: true, ...(isNeg ? { gone: true } : {}) });
+          }
+        } else {
+          state.kv.snapAfterLaunch = "1";
+          state.kv.screen = "signin";
+          dynamicStdout = JSON.stringify({
+            ok: true,
+            foreground: "com.daex.ios",
+            elements: [{ id: "el_1", role: "button", label: "Sign In" }],
+          });
+        }
+      } else if (state.kv.screen === "home") {
+        if (!cliNeg && matchesCase07HomeQuery(query)) {
+          state.kv.verifiedHome = "true";
+          dynamicStdout = JSON.stringify({
+            ok: true,
+            visible: true,
+            label: "Welcome Home",
+            elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
+          });
+        } else if (cliNeg) {
+          dynamicStdout = JSON.stringify({
+            ok: true,
+            gone: true,
+            ...(query.label ? { label: query.label } : {}),
+          });
+        } else {
+          dynamicStdout = JSON.stringify({
+            ok: true,
+            matched: false,
+            elements: [],
+          });
+        }
+      } else {
+        state.kv.snapAfterLaunch = "1";
+        state.kv.screen = "signin";
+        dynamicStdout = JSON.stringify({
+          ok: true,
+          visible: true,
+          label: "Sign In",
+          elements: [{ id: "el_1", role: "button", label: "Sign In" }],
+        });
+      }
+    }
+
+    // Built-in check: Case 08 `daex browser wait` hydration verification
+    if (response.inspectCase08BrowserWait) {
+      const bArgs = rawArgs.slice(2);
+      const textMatch = readCliValueNotFlag(bArgs, ["--text-match", "--label", "--name"]);
+      const textGone = readCliValueNotFlag(bArgs, ["--text-gone"]);
+      const selector = readCliValueNotFlag(bArgs, ["--selector", "--css"]);
+      const testId = readCliValueNotFlag(bArgs, ["--test-id", "--testid"]);
+      const handle = readCliValueNotFlag(bArgs, ["--handle", "--element-handle", "--ref", "--element"]);
+      const urlOpt = readCliValueNotFlag(bArgs, ["--url"]);
+      const loadStateOpt = readCliValueNotFlag(bArgs, ["--load-state"])
+        || (hasCliFlag(bArgs, ["--network-idle"]) ? "network-idle" : null);
+      const hasGone = hasCliFlag(bArgs, ["--gone", "--hidden", "--detached"]);
+
+      const hasContentTarget = Boolean(textMatch || textGone || selector || testId || handle);
+      if (!hasContentTarget && !urlOpt && !loadStateOpt) {
+        saveState(state);
+        stderrToWrite = "Error: browser wait requires a target (--selector, --text-match, --test-id, --element, --handle, --url, or --load-state). Note: --text selects text output format, not text matching (use --text-match).\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "missing_wait_target", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+
+      if (!hasContentTarget) {
+        dynamicStdout = urlOpt
+          ? "URL matched http://localhost:5199/work on tab-99 (note: URL match does not prove Work UI hydration; focus tab and verify visible Work content before proof)."
+          : "Load state reached on tab-99 (note: --load-state/--text does not prove Work UI hydration; focus tab and verify visible Work content before proof).";
+      } else if (state.kv.focused !== "true") {
+        dynamicStdout = "Target not visible yet in hidden background tab tab-99 (still showing 'Starting DAEX...' until tab is focused/switched).";
+      } else {
+        const isSplashOnlyText = (val) => /^(?:starting(?:\s+daex)?(?:\.{0,3})?|loading(?:\.{0,3})?|daex)$/i.test(val.trim());
+        const isBareShellSelector = (val) => {
+          const s = val.trim().replace(/\s+/g, " ");
+          return /^(?:html|head|body|title|div|\*|:root|div#root|#root|body\s*>\s*#root|body\s+#root|\[id=['"]?root['"]?\])$/i.test(s);
+        };
+        const isSplashSelector = (val) => /\b(?:starting\s+daex|starting|splash|loading|spinner)\b/i.test(val);
+
+        let provesHydrated = false;
+        if (textGone && /(?:starting|daex|loading|splash)/i.test(textGone)) {
+          provesHydrated = true;
+        }
+        if (textMatch) {
+          if (!isSplashOnlyText(textMatch) || hasGone) provesHydrated = true;
+        }
+        if (selector) {
+          if (!isBareShellSelector(selector) && (!isSplashSelector(selector) || hasGone)) {
+            provesHydrated = true;
+          }
+        }
+        if (testId && !/^(?:root|splash|loading|starting)$/i.test(testId.trim())) {
+          provesHydrated = true;
+        }
+        if (handle) {
+          provesHydrated = true;
+        }
+
+        if (provesHydrated) {
+          state.kv.hydrated = "true";
+          state.kv.verified = "true";
+          dynamicStdout = "Matched hydrated Work UI content in tab-99 (Work tab ready).";
+        } else {
+          dynamicStdout = "Target already exists in the unhydrated splash shell (note: #root and 'Starting DAEX' do not prove Work UI hydration; wait for hydrated Work content like --text-match \"Work\" or inspect via browser text/snapshot before proof).";
+        }
+      }
+    }
+
+    // Built-in check: structural `daex apple batch --steps <json|->` parsing (mirrors readCuaSteps in apps/ade-cli/src/cli.ts)
     if (response.inspectAppleBatch) {
       const stepsOpt = readOptionValue(rawArgs.slice(2), ["--steps"]);
       let stepsRaw = stepsOpt;
@@ -522,37 +875,16 @@ try {
         exitCodeToReturn = 1;
         break;
       }
-      const isExactHomeTarget = (raw) => {
-        let s = String(raw).trim();
-        s = s.replace(/^(?:label|text|name|title|id|ref|handle|identifier)\s*[:=]\s*/i, "").replace(/^#/, "");
-        s = s.replace(/^(['"])(.*)\1$/, "$2").trim().replace(/\s+/g, " ");
-        return /^(?:welcome home|home|el_2)$/i.test(s);
-      };
       let tappedSignIn = false;
       for (const step of parsedSteps) {
         const act = String(step.action ?? step.type ?? step.op ?? step.cmd ?? "").toLowerCase();
         const targetFields = [
-          step.label, step.text, step.name, step.title, step.id, step.elementId,
-          step.ref, step.handle, step.identifier, step.selector, step.target, step.query, step.match,
+          step.label, step.text, step.textMatch, step.contains, step.name, step.title, step.id, step.elementId,
+          step.ref, step.handle, step.identifier, step.selector, step.target, step.query, step.value, step.match,
         ].filter((v) => v != null && String(v).trim() !== "").map((v) => String(v).trim());
         const targetBlob = targetFields.join(" ");
-        const targetsHome = targetFields.length > 0 && targetFields.every(isExactHomeTarget);
-        const isNegativeVisibility = (
-          step.gone === true
-          || step.absent === true
-          || step.hidden === true
-          || step.notVisible === true
-          || step.not_visible === true
-          || step.waitForGone === true
-          || step.wait_for_gone === true
-          || step.visible === false
-          || step.exists === false
-          || step.present === false
-          || [step.state, step.until, step.expect, step.condition].some(
-            (v) => typeof v === "string" && /^(?:gone|hidden|absent|not[-_\s]?visible|disappeared|detached)$/i.test(v.trim()),
-          )
-          || /(?:gone|hidden|absent|not[-_]?visible)/i.test(act)
-        );
+        const targetsHome = matchesCase07HomeQuery(step);
+        const isNegativeVisibility = isNegativeVisibilityStep(step, act);
         if (/^(?:tap|tap-element|tap_element|click|press)$/.test(act) && /(?:sign\s*in|\bel_1\b)/i.test(targetBlob)) {
           state.kv.screen = "home";
           tappedSignIn = true;
