@@ -3151,8 +3151,8 @@ extension SyncService {
       chats.formUnion(chatIds(on: cloudFleetKey(accountMachineKey: machineKey), accountMachineKey: machineKey, inLane: nil))
     }
     return cloudBorrowedInstances(deletingChats: chats, inLanes: Set([laneId.map { workParseRemoteLaneId($0)?.laneId ?? $0 }].compactMap { $0 }))
-      // A chat that also lives on a cloud computer that stays keeps what it borrowed.
-      .filter { box in box.runnerChatInstanceIds.map { !$0.contains(instanceId) || $0.allSatisfy { $0 == instanceId } } ?? true }
+      // A chat that lives on a cloud computer that stays keeps what it borrowed, whatever this phone's lists say.
+      .filter { box in box.runnerChatInstanceIds?.allSatisfy { $0 == instanceId } ?? true }
   }
 
   /// The chats this phone knows on one computer (`fleetKey` nil: on any), all of them or those of one lane.
