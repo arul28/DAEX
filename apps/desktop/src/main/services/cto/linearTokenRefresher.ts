@@ -66,6 +66,8 @@ export function createLinearTokenRefresher(args: {
       return;
     }
     if (isReplaced()) return;
+    // The account can't be read now, so nobody can say that this turn of its grant is not spent.
+    if (options.shared && accountSync.accountTarget()?.userId !== options.shared.userId) return;
     const result = await refreshLinearOAuthAccessToken({
       refreshToken,
       clientId: client.clientId,
@@ -148,8 +150,6 @@ export function createLinearTokenRefresher(args: {
         if (!isRenewable(latest)) return;
         if (!force && !linearTokenNeedsRefresh(latest.expiresAt, Date.now())) return;
         if (await accountSync.adoptNewerTurn(latest)) return;
-        // The account can't be read now, so nobody can say that this turn of its grant is not spent.
-        if (options.shared && !accountSync.accountTarget()) return;
         await exchange(latest.refreshToken, client, options);
       });
     } catch (error: unknown) {
