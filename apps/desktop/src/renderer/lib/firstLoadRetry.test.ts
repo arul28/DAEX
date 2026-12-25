@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { captureProblem } from "../../shared/sentry/capture";
+import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
 import {
   classifyFirstLoadError,
   runFirstLoadWithRetry,
@@ -85,6 +86,51 @@ describe("firstLoadRetry", () => {
           }),
         }),
       );
+    } finally {
+      stop();
+    }
+  });
+
+  it.each([
+    // ADE-DESKTOP-KQ, as the message crossed Electron IPC.
+    ["error", "Error invoking remote method 'ade.localRuntime.callAction': Error: Remote DAEX service method ade/actions/call failed (code -32603): storage_read_failed: DAEX can't read /Volumes/Dev/app on this Mac (it did not answer within 15 seconds). Details: {\"code\":\"storage_read_failed\"}"],
+    ["error", "disk I/O error [sql=select id from sessions where timeout_ms > ?]"],
+    ["error", "SQLITE_CANTOPEN: unable to open database file"],
+    ["waiting", "db_busy: Another DAEX process is still using this project's data."],
+    ["waiting", "database table is locked [sql=select id from sessions]"],
+  ] as const)("never files an issue for a drive or lock this computer is waiting on (%s: %s)", async (kind, message) => {
+    const statuses: Array<FirstLoadFailureStatus | null> = [];
+    const stop = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => { throw new Error(message); },
+      onStatusChange: (status) => statuses.push(status),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(statuses.map((status) => status?.kind)).toEqual([kind]);
+      expect(captureProblem).not.toHaveBeenCalled();
+      expect(forwardSignalToSentry).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each([
+    ["damaged data", "SQLITE_IOERR_SHORT_READ: disk I/O error", 1_000],
+    // The other KQ event: a window whose project was still opening.
+    ["a project that never opens", "Local runtime project is not available for this window.", 60_000],
+  ])("still files an issue for %s", async (_name, message, reportedWithinMs) => {
+    const stop = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => { throw new Error(message); },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(reportedWithinMs / 10);
+      expect(captureProblem).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(reportedWithinMs);
+      expect(captureProblem).toHaveBeenCalledTimes(1);
     } finally {
       stop();
     }

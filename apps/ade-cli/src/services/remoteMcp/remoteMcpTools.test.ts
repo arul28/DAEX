@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PNG } from "pngjs";
+import { decode as decodeJpeg } from "jpeg-js";
 import { describe, expect, it, vi } from "vitest";
 import * as runner from "./remoteMcpRunner";
 import { buildCliPlan } from "../../cli";
@@ -289,6 +291,51 @@ describe("ADE MCP pictures", () => {
         expect(content.some((block) => block.type === "image"), refused).toBe(false);
         expect(content.at(-1)?.text, refused).toMatch(/^No picture attached: /);
       }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  // An agent on another computer points at places in the picture it was sent.
+  it("sends a large PNG as a JPEG of the same pixel size, and leaves the file as it is", async () => {
+    const { outside, root, cache, attach } = mcpPictureFixture();
+    const picture = (width: number, height: number, paint: (x: number, y: number) => readonly [number, number, number, number], deflateLevel = 6) => {
+      const png = new PNG({ width, height });
+      for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) png.data.set(paint(x, y), (y * width + x) * 4);
+      return PNG.sync.write(png, { deflateLevel });
+    };
+    // A soft gradient with a little grain: large as PNG, small as JPEG. Its left edge is see-through.
+    const photo = (x: number, y: number) => {
+      const grain = (x * 7919 + y * 104729) % 5;
+      return [(x >> 3) + grain, (y >> 3) + grain, 90 + grain, x < 64 ? 0 : 255] as const;
+    };
+    const files: Record<string, Buffer> = {
+      photo: picture(1501, 1003, photo, 0),
+      // Black or white at random: larger as JPEG.
+      noise: picture(1200, 1200, (x, y) => {
+        const mixed = Math.imul((x * 1200 + y) ^ 0x5bd1e995, 0x9e3779b1);
+        const shade = (Math.imul(mixed ^ (mixed >>> 15), 0x85ebca6b) >>> 13) & 1 ? 255 : 0;
+        return [shade, shade, shade, 255];
+      }),
+      damaged: picture(1501, 1003, photo, 0).subarray(0, 300_000),
+    };
+    try {
+      for (const [name, bytes] of Object.entries(files)) fs.writeFileSync(path.join(cache, `${name}.png`), bytes);
+      expect(files.photo!.byteLength).toBeGreaterThan(2_500_000);
+      expect(files.noise!.byteLength).toBeGreaterThan(200_000);
+      const sent = (await attach(path.join(cache, "photo.png")))[1] as unknown as { mimeType: string; data: string };
+      expect(sent.mimeType).toBe("image/jpeg");
+      const jpeg = Buffer.from(sent.data, "base64");
+      expect(jpeg.byteLength).toBeLessThan(files.photo!.byteLength * 0.8);
+      const shown = decodeJpeg(jpeg, { useTArray: true });
+      expect([shown.width, shown.height]).toEqual([1501, 1003]);
+      // See-through turns white, not black.
+      expect(Math.min(...shown.data.subarray(0, 3))).toBeGreaterThan(240);
+      for (const name of ["noise", "damaged"]) {
+        expect((await attach(path.join(cache, `${name}.png`)))[1], name).toMatchObject({ mimeType: "image/png", data: files[name]!.toString("base64") });
+      }
+      for (const [name, bytes] of Object.entries(files)) expect(fs.readFileSync(path.join(cache, `${name}.png`)).equals(bytes), name).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
       fs.rmSync(outside, { recursive: true, force: true });

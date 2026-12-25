@@ -503,6 +503,10 @@ async function handleBlockedGithub(
 const verifiedByClaimOnly = (account: AccountRow): boolean =>
   accountRules(account) === "free" && !cardOnFile(account) && account.free_github_exempt === 0;
 
+/**
+ * Also true for a deleted account whose GitHub claim is under its hash by then. Every caller refuses or limits by it, so
+ * its sign-in token gets no more than an unverified account does while it still works.
+ */
 export async function isUnverifiedFreeAccount(env: CloudEnv, account: AccountRow): Promise<boolean> {
   return verifiedByClaimOnly(account) && !await hasClaim(env, account.user_id);
 }

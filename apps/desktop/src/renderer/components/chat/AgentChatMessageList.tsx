@@ -11696,7 +11696,8 @@ function AgentChatMessageListMain({
   const wakingIndicator = !liveTurnIndicator && !sessionEnded && wakingSinceMs != null;
   // A scout's first computer: its start waits on this line like a wake, and a
   // start that failed reads like a failed turn. The chat's own wake line wins.
-  const scoutStart = ctoSurface && !sessionEnded && !wakingIndicator ? scoutStartOfPage?.waiting ?? null : null;
+  const scoutWaits = scoutStartOfPage?.waiting ?? null;
+  const scoutStart = ctoSurface && !sessionEnded && !wakingIndicator && !(liveTurnIndicator && scoutWaits?.yieldsToTurn) ? scoutWaits : null;
   const scoutStartFailure = ctoSurface && !sessionEnded && !liveTurnIndicator && !wakingIndicator ? scoutStartOfPage?.failure ?? null : null;
   // Each line says what the send waits for now: the computer to wake, then
   // the agent to start (or to download), then what the turn does.

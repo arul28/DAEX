@@ -118,6 +118,10 @@ struct CloudServerInstance: Decodable, Equatable {
   let runnerChatId: String?
   /// The project origin the runner was started for (`runnerProjectOrigin`); nil otherwise.
   let runnerProjectOrigin: String?
+  /// The cloud computers the borrowing chat itself lives on (`runnerChatInstanceIds`): empty on a person's own machine, nil when the server didn't say.
+  let runnerChatInstanceIds: [String]?
+  /// The chat that borrowed it runs on a cloud computer itself, so no ad pays for this one.
+  var borrowedByCloudChat: Bool { runnerChatInstanceIds?.isEmpty == false }
 
   struct StatusReason: Decodable, Equatable {
     let code: String?
@@ -153,7 +157,7 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerProjectOrigin
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId, runnerChatId, runnerProjectOrigin, runnerChatInstanceIds
   }
 
   init(
@@ -194,6 +198,7 @@ struct CloudServerInstance: Decodable, Equatable {
     botId = nil
     self.runnerChatId = runnerChatId
     self.runnerProjectOrigin = runnerProjectOrigin
+    runnerChatInstanceIds = nil
   }
 
   init(from decoder: Decoder) throws {
@@ -224,6 +229,7 @@ struct CloudServerInstance: Decodable, Equatable {
     botId = c.lenient(String.self, forKey: .botId)
     runnerChatId = c.lenient(String.self, forKey: .runnerChatId).flatMap { nonEmptyTrimmed($0) }
     runnerProjectOrigin = c.lenient(String.self, forKey: .runnerProjectOrigin).flatMap { nonEmptyTrimmed($0)?.lowercased() }
+    runnerChatInstanceIds = c.lenient([String].self, forKey: .runnerChatInstanceIds)
   }
 
   var isMac: Bool { os == "mac" }
@@ -1150,8 +1156,9 @@ struct CloudServerClient {
   }
 
   /// Deletes the saved chats of one lane of a computer (`DELETE /cloud/chats/:m/lanes/:lane`).
-  func deleteSavedChats(machineKey: String, laneId: String) async throws {
-    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/lanes/\(segment(laneId))", timeout: 30)
+  /// `ended`: the chats themselves are over, not only this copy, so the server deletes the computers they borrowed too.
+  func deleteSavedChats(machineKey: String, laneId: String, ended: Bool) async throws {
+    _ = try await send("DELETE", "cloud/chats/\(segment(machineKey))/lanes/\(segment(laneId))", query: ended ? [URLQueryItem(name: "ended", value: "1")] : [], timeout: 30)
   }
 
   /// Deletes one saved chat of a computer (`DELETE /cloud/chats/:m/:chat`).

@@ -813,6 +813,28 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     return at >= since;
   };
+  /** Parents whose mirrored cards were pruned on delete; stops stale heartbeats/re-opens from reviving `activeMirroredCards`. */
+  const MAX_DELETED_PARENTS = 1024;
+  const deletedParents = new Map<string, number>();
+  let nextDeletedParentGen = 0;
+  const pendingTombstonedOpens = new Map<string, symbol>();
+  const recordDeletedParents = (parents: Iterable<string>): void => {
+    for (const id of parents) {
+      const trimmed = id.trim();
+      if (!trimmed) continue;
+      deletedParents.delete(trimmed);
+      deletedParents.set(trimmed, ++nextDeletedParentGen);
+    }
+    while (deletedParents.size > MAX_DELETED_PARENTS) {
+      const oldest = deletedParents.keys().next().value;
+      if (oldest === undefined) break;
+      deletedParents.delete(oldest);
+    }
+  };
+  const isTombstoneSuperseded = (trimmedParentId: string, tombGen: number): boolean => {
+    const currentGen = deletedParents.get(trimmedParentId);
+    return currentGen !== undefined && currentGen !== tombGen;
+  };
   const cardSender = deps.deliverRemoteCard
     ? createRemoteCardSender({
         send: deps.deliverRemoteCard,
@@ -950,6 +972,27 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return null;
   };
 
+  /** Non-blocked scopes that have a readable transcript file for `sessionId` on disk. Never boots. */
+  const findChatsOnDisk = (sessionId: string): ExternalChatScope[] => {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return [];
+    const matches: ExternalChatScope[] = [];
+    if (deps.botsScope) {
+      const layout = resolveAdeLayout(deps.botsScope.stateRoot);
+      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
+        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
+      if (onDisk) matches.push({ kind: "bots" });
+    }
+    for (const record of deps.projectRegistry.list()) {
+      // A refused project's transcripts are not stat'd here, on the brain's thread.
+      if (deps.scopeRegistry.isOpenBlocked(record.projectId)) continue;
+      const layout = resolveAdeLayout(record.rootPath);
+      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
+        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
+      if (onDisk) matches.push({ kind: "project", projectId: record.projectId });
+    }
+    return matches;
+  };
+
   /**
    * Where a chat id lives on this machine, for another machine (or this CLI)
    * asking "do you have it?". Booted scopes first, then each project's
@@ -963,36 +1006,22 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       const located = await locateChat(sessionId, { boot: false });
       if (located) return located.scope;
     }
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return null;
-    if (deps.botsScope) {
-      const layout = resolveAdeLayout(deps.botsScope.stateRoot);
-      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
-        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
-      if (onDisk) return { kind: "bots" };
-    }
-    for (const record of deps.projectRegistry.list()) {
-      // A refused project's transcripts are not stat'd here, on the brain's thread.
-      if (deps.scopeRegistry.isOpenBlocked(record.projectId)) continue;
-      const layout = resolveAdeLayout(record.rootPath);
-      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
-        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
-      if (onDisk) return { kind: "project", projectId: record.projectId };
-    }
-    return null;
+    return findChatsOnDisk(sessionId)[0] ?? null;
   };
 
   /**
    * Finds `sessionId` in booted scopes first; when missed (e.g. after a
-   * machine restart/sleep or unloaded project scope), looks it up on disk via
-   * `findChat` (falling back to `hint`) and boots only that non-blocked scope.
+   * machine restart/sleep or unloaded project scope), boots each matching
+   * non-blocked on-disk scope first and then falls back to `hint`.
    *
-   * Returns `null` only when absence is confirmed (no scope on disk without
-   * open-blocked projects, or the discovered scope booted cleanly without the
-   * row). Returns `undefined` when reachability is indeterminate (open-blocked
-   * project or transient boot error) so callers (`resolveParentAfterCall` failing
-   * open, `acceptRemoteCardAnswer` returning `"failed"`, and
-   * `respondToExternalChildPendingInput` throwing a retryable error) never
-   * mistake an unbootable scope for a deleted chat.
+   * Returns `null` only when absence is confirmed (no matching scope had the
+   * row and no unchecked scope is open-blocked). Returns `undefined` when
+   * reachability is indeterminate (open-blocked project or transient boot
+   * error) so callers (`resolveParentAfterCall` failing open, `deliverLocally`
+   * and `acceptRemoteCardAnswer` returning `"failed"`, `cloudLaunchParents`
+   * rejecting without marking orphaned, and `respondToExternalChildPendingInput`
+   * throwing a retryable error) never mistake an unbootable scope for a deleted
+   * chat.
    */
   const locateChatBootingIfFound = async (
     sessionId: string,
@@ -1000,55 +1029,72 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   ): Promise<{ scope: ExternalChatScope; runtime: AdeRuntime } | null | undefined> => {
     const booted = await locateChat(sessionId, { boot: false, hint });
     if (booted) return booted;
-    const discovered = (await findChat(sessionId, { skipBootedLookup: true })) ?? hint ?? null;
-    if (!discovered) {
-      return deps.projectRegistry.list().some((record) => deps.scopeRegistry.isOpenBlocked(record.projectId))
-        ? undefined
-        : null;
-    }
-    if (discovered.kind === "project") {
-      if (deps.scopeRegistry.isOpenBlocked(discovered.projectId)) return undefined;
+    const bootScope = async (
+      scope: ExternalChatScope,
+    ): Promise<{ scope: ExternalChatScope; runtime: AdeRuntime } | null | undefined> => {
+      if (scope.kind === "project") {
+        if (deps.scopeRegistry.isOpenBlocked(scope.projectId)) return undefined;
+        try {
+          const opened = await deps.scopeRegistry.get(scope.projectId);
+          return hasChat(opened.runtime, sessionId) ? { scope, runtime: opened.runtime } : null;
+        } catch (error: unknown) {
+          logger?.warn("cross_scope_chats.locate_boot_failed", {
+            sessionId,
+            projectId: scope.projectId,
+            error: errorMessage(error),
+          });
+          return undefined;
+        }
+      }
+      if (scope.kind === "bots") {
+        if (!deps.botsScope) return null;
+        try {
+          const runtime = await deps.botsScope.runtimeForDelivery();
+          return hasChat(runtime, sessionId) ? { scope, runtime } : null;
+        } catch (error: unknown) {
+          logger?.warn("cross_scope_chats.locate_boot_failed", {
+            sessionId,
+            scope: "bots",
+            error: errorMessage(error),
+          });
+          return undefined;
+        }
+      }
+      if (!deps.personalChatScope) return null;
       try {
-        const scope = await deps.scopeRegistry.get(discovered.projectId);
-        if (hasChat(scope.runtime, sessionId)) return { scope: discovered, runtime: scope.runtime };
+        const runtime = await deps.personalChatScope.runtimeForDelivery();
+        return hasChat(runtime, sessionId) ? { scope, runtime } : null;
       } catch (error: unknown) {
         logger?.warn("cross_scope_chats.locate_boot_failed", {
           sessionId,
-          projectId: discovered.projectId,
+          scope: "personal",
           error: errorMessage(error),
         });
         return undefined;
       }
-      return (await locateChat(sessionId, { boot: false })) ?? null;
+    };
+    const candidates = findChatsOnDisk(sessionId);
+    if (hint && !candidates.some((candidate) => sameExternalChatScope(candidate, hint))) {
+      candidates.push(hint);
     }
-    if (discovered.kind === "bots") {
-      if (!deps.botsScope) return undefined;
-      try {
-        const runtime = await deps.botsScope.runtimeForDelivery();
-        if (hasChat(runtime, sessionId)) return { scope: discovered, runtime };
-      } catch (error: unknown) {
-        logger?.warn("cross_scope_chats.locate_boot_failed", {
-          sessionId,
-          scope: "bots",
-          error: errorMessage(error),
-        });
+    let indeterminate = false;
+    for (const candidate of candidates) {
+      const result = await bootScope(candidate);
+      if (result) return result;
+      if (result === undefined) indeterminate = true;
+    }
+    if (indeterminate) return undefined;
+    const rechecked = await locateChat(sessionId, { boot: false });
+    if (rechecked) return rechecked;
+    const hintUnconfigured = !hint
+      || (hint.kind === "bots" && !deps.botsScope)
+      || (hint.kind === "personal" && !deps.personalChatScope);
+    if (hintUnconfigured) {
+      if (deps.projectRegistry.list().some((record) => deps.scopeRegistry.isOpenBlocked(record.projectId))) {
         return undefined;
       }
-      return (await locateChat(sessionId, { boot: false })) ?? null;
     }
-    if (!deps.personalChatScope) return undefined;
-    try {
-      const runtime = await deps.personalChatScope.runtimeForDelivery();
-      if (hasChat(runtime, sessionId)) return { scope: discovered, runtime };
-    } catch (error: unknown) {
-      logger?.warn("cross_scope_chats.locate_boot_failed", {
-        sessionId,
-        scope: "personal",
-        error: errorMessage(error),
-      });
-      return undefined;
-    }
-    return (await locateChat(sessionId, { boot: false })) ?? null;
+    return null;
   };
 
   /** The registered bots or project scope matching `rootPath`, or null when unregistered. */
@@ -1203,6 +1249,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       void pump();
     }
     let movedCards = 0;
+    deletedParents.delete(to);
     const oldParentScope = externalChatContext(from)?.scope ?? null;
     for (const [key, card] of [...activeMirroredCards]) {
       if (card.parentSessionId !== from) continue;
@@ -1329,10 +1376,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     hint: ExternalChatScope | null,
     childProjectRoot?: string,
   ): Promise<ExternalWakeDeliveryResult> => {
-    const located = await locateChat(parentSessionId, { boot: true, hint });
+    const located = await locateChatBootingIfFound(parentSessionId, hint);
     if (!located?.runtime.agentChatService) {
-      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot) ?? "parent_gone";
+      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot)
+        ?? (located === undefined ? "failed" : "parent_gone");
     }
+    deletedParents.delete(parentSessionId.trim());
     return await located.runtime.agentChatService.deliverExternalChildCompletion({ ...wake, parentSessionId });
   };
 
@@ -1554,9 +1603,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return "refused";
     }
     const parentSessionId = child.parentChatSessionId;
-    bindFromReport(child, record.fromMachineKey);
+    const trimmedParentId = parentSessionId.trim();
     const key = mirroredCardKey(parentSessionId, card.childSessionId, card.childItemId);
     if (card.kind === "resolved") {
+      pendingTombstonedOpens.delete(key);
+      bindFromReport(child, record.fromMachineKey);
       const existing = activeMirroredCards.get(key);
       if (deleteMirroredCard(key)) {
         const sanitizedAnswers = card.resolution === "accepted" && existing
@@ -1573,6 +1624,25 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       }
       return "delivered";
     }
+    const tombGen = deletedParents.get(trimmedParentId);
+    if (tombGen !== undefined) {
+      const token = Symbol();
+      pendingTombstonedOpens.set(key, token);
+      let liveParent: Awaited<ReturnType<typeof locateChat>>;
+      let stillCurrent = false;
+      try {
+        liveParent = await locateChat(trimmedParentId, { boot: false, hint: child.parentScope });
+        stillCurrent = pendingTombstonedOpens.get(key) === token;
+      } finally {
+        if (pendingTombstonedOpens.get(key) === token) pendingTombstonedOpens.delete(key);
+      }
+      if (!stillCurrent) return "delivered";
+      if (!liveParent?.runtime.agentChatService || isTombstoneSuperseded(trimmedParentId, tombGen)) return "parent_gone";
+      deletedParents.delete(trimmedParentId);
+    } else {
+      pendingTombstonedOpens.delete(key);
+    }
+    bindFromReport(child, record.fromMachineKey);
     if (!child.machineKey) return "pending";
     // Said again every few minutes while open, so a child waiting on the person stays counted.
     noteRemoteChildWorking(child.childSessionId, true);
@@ -2348,6 +2418,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
 
   const prunePartsForParents = (parents: ReadonlySet<string>): void => {
     deps.onDeleteParents?.([...parents]);
+    recordDeletedParents(parents);
     pruneActiveMirroredCards(parents);
     // Another brain on this home may have recorded a child since this one read the file.
     mergeChildrenFromDisk();
@@ -2393,6 +2464,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     pruneMirroredCardsForDeletedParents(parentSessionIds) {
       const parents = parentSetOf(parentSessionIds);
       if (!parents.size) return;
+      recordDeletedParents(parents);
       pruneActiveMirroredCards(parents);
     },
     async localLineageOfRemoteChild(foreignSessionId) {
@@ -2463,7 +2535,44 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         if (machineKey && foreign.chatSessionId) cardSender?.push(event, { machineKey, parentChatSessionId: foreign.chatSessionId });
         return;
       }
+      const trimmedParentId = event.parentSessionId.trim();
       const cardKey = mirroredCardKey(event.parentSessionId, event.childSessionId, event.childItemId);
+      const tombGen = event.kind === "open" ? deletedParents.get(trimmedParentId) : undefined;
+      if (event.kind === "open" && tombGen !== undefined) {
+        const token = Symbol();
+        pendingTombstonedOpens.set(cardKey, token);
+        void locateChat(trimmedParentId, { boot: false, hint: externalChatContext(event.parentSessionId)?.scope ?? null })
+          .then((liveParent) => {
+            if (pendingTombstonedOpens.get(cardKey) !== token || isTombstoneSuperseded(trimmedParentId, tombGen)) return;
+            if (!liveParent?.runtime.agentChatService) return;
+            deletedParents.delete(trimmedParentId);
+            const at = now();
+            const existing = activeMirroredCards.get(cardKey);
+            activeMirroredCards.set(cardKey, {
+              ...event,
+              openedAt: existing?.openedAt ?? at,
+              lastSeenAt: at,
+              ...(existing?.shownRuntime ? { shownRuntime: existing.shownRuntime } : {}),
+            });
+            const accepted: boolean | void = liveParent.runtime.agentChatService.receiveExternalChildPendingInput?.(event);
+            const active = activeMirroredCards.get(cardKey);
+            if (accepted !== false && active) active.shownRuntime = new WeakRef(liveParent.runtime);
+            else if (active) delete active.shownRuntime;
+          })
+          .catch((error: unknown) => {
+            deps.logger?.warn("cross_scope_chats.mirror_child_card_failed", {
+              parentSessionId: event.parentSessionId,
+              childSessionId: event.childSessionId,
+              kind: event.kind,
+              error: errorMessage(error),
+            });
+          })
+          .finally(() => {
+            if (pendingTombstonedOpens.get(cardKey) === token) pendingTombstonedOpens.delete(cardKey);
+          });
+        return;
+      }
+      pendingTombstonedOpens.delete(cardKey);
       if (event.kind === "open") {
         const at = now();
         const existing = activeMirroredCards.get(cardKey);
@@ -2837,6 +2946,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       pendingAnsweredMirroredCards.clear();
       reboundParents.clear();
       cascadeDeletedParents.clear();
+      deletedParents.clear();
+      pendingTombstonedOpens.clear();
       cardSender?.clear();
     },
   };

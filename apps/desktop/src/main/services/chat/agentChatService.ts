@@ -49,6 +49,8 @@ import { waitForClaudeAccountSkillSync } from "../ai/claudeAccountSkillSync";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { restsOnRecoveredHistory, withImportedTurnBoundaries, withRecoveredHistoryEnd } from "../../../shared/importedTurnBoundaries";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
+import { normalizeGithubUrl, normalizeWorkflowRunId, normalizeWorkflowSha } from "../../../shared/routineEventFilter";
+import type { WorkflowRunQuery, WorkflowRunReadResult, WorkflowRunSnapshot } from "./chatEventWaitRegistry";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { offThreadSpawnEnabled, spawnOffThread } from "../shared/offThreadSpawn";
 import { compareTextInsensitive } from "../../../shared/formatting";
@@ -122,6 +124,8 @@ import type {
   SDKSessionInfo,
   SessionMessage as ClaudeSdkSessionMessage,
   HookInput,
+  HookJSONOutput,
+  PreSkillShellCommandHookInput,
   PreToolUseHookInput,
   Options as ClaudeSDKOptions,
   PermissionResult as ClaudePermissionResult,
@@ -792,6 +796,8 @@ import {
   mcpRegistryLaunchNotices,
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
+  resolveNativeMcpBlock,
+  type NativeMcpBlock,
 } from "./mcpRegistryLaunch";
 import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
 import { mcpShimLaunch } from "./mcpStdioShim";
@@ -2089,6 +2095,7 @@ import {
   acpInlineMedia,
   acpModelRefusal,
   acpSessionGrantFor,
+  acpCallNamesMcpTool,
   acpOwnToolReads,
   acpToolCallOnlyReads,
   buildAcpPromptBlocks,
@@ -2570,7 +2577,10 @@ import {
 } from "../../../shared/permissionPolicy";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, shellInvocationIsReadOnly, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import {
+  CLAUDE_PINNED_PLAN_MODE_REFUSAL,
+  CLAUDE_PLAN_MODE_REFUSAL,
   claudeBuiltInIsReadOnly,
+  claudePlanModeFence,
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
   claudeToolInputPaths,
@@ -2700,6 +2710,22 @@ const _claudeSettingSourceMapIsAssignable: Record<
   readonly NonNullable<ClaudeSDKOptions["settingSources"]>[number][]
 > = CLAUDE_SETTING_SOURCE_MAP;
 void _claudeSettingSourceMapIsAssignable;
+
+/** The config layers a chat's Claude loads. Its query options and DAEX's own reads of those files must agree. */
+function claudeSettingSourcesFor(session: AgentChatSession): NonNullable<ClaudeSDKOptions["settingSources"]> {
+  // Set for all four values, including "none" → []. An omitted
+  // `settingSources` and an empty array are not documented to be the same
+  // thing in the Agent SDK, and which on-disk config an embedder's chat
+  // loads must be a property of ADE rather than of a dependency default.
+  if (isEmbeddedPersonalSession(session)) return [..._claudeSettingSourceMapIsAssignable[session.settingSources ?? "none"]];
+  // An assistant chat loads the user's own layer (their CLAUDE.md, MCP
+  // servers and skills) and, when it runs in a folder the user named, that
+  // folder's project layer too. Its scratch folder has no project layer.
+  if (isAssistantPersonalSession(session)) {
+    return [..._claudeSettingSourceMapIsAssignable[session.settingSources ?? (resolvePersonalHostCwd(session) ? "all" : "user")]];
+  }
+  return ["user", "project", "local"];
+}
 
 /**
  * The surfaces host session configuration applies on.
@@ -4594,6 +4620,8 @@ type ClaudeRuntime = {
   compactionSummary?: string;
   /** Where Claude's shell was at each shell call, by tool use id. Its `PreToolUse` hook says so; `canUseTool` does not. */
   shellFolders?: Map<string, string>;
+  /** Calls the plan-mode hook saw in plan mode, by tool use id. The CLI can enter plan mode before the session says so. */
+  planModeToolUses?: Set<string>;
   sdkSessionId: string | null;
   /**
    * `system/init.apiKeySource` from the current query: which credential the CLI
@@ -8351,6 +8379,7 @@ const CODEX_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
 const CODEX_SHELL_TURN_START_TIMEOUT_MS = CODEX_REQUEST_TIMEOUT_MS;
 /** What a Cursor start throws when a Stop came during it. */
 const CURSOR_START_STOPPED = "Cursor session interrupted.";
+const CURSOR_CLOSED_IN_START = "Cursor session closed during setup.";
 /** How long a message waits for a Stop that still runs in its chat. */
 const STOP_WAIT_LIMIT_MS = 10_000;
 const CODEX_SUBAGENT_INTERRUPT_FALLBACK_MS = 1_000;
@@ -9272,16 +9301,17 @@ type CodexThreadConfigOptions = {
   computerUse?: CodexComputerUseMcpConfig | null;
   /**
    * Servers an external embedder injected for this chat, plus the names of the
-   * user's configured servers when the caller asked for strict mode. Codex
-   * merges this overlay into config.toml rather than replacing it, so strict
-   * mode is expressed as an explicit `enabled = false` per enumerated server.
+   * servers in the user's config.toml to turn off: all of them when the caller
+   * asked for strict mode, else the ones the registry has off here. Codex
+   * merges this overlay into config.toml rather than replacing it, so that is
+   * expressed as an explicit `enabled = false` per server.
    * A server contributed by a Codex
    * *plugin* is not in config.toml's mcp_servers table, cannot be enumerated,
    * and therefore survives — reported as the `residual` in
    * CALLER_MCP_SUPPORT.codex rather than papered over.
    */
   callerServers?: CallerMcpServers | null;
-  callerStrictAgainstConfiguredServerNames?: readonly string[] | null;
+  disabledConfiguredServerNames?: readonly string[] | null;
   /**
    * The user's own config.toml servers as this thread should start them
    * (`mcpUserServersForLaunch.ts`): the machine login's servers an ADE
@@ -9305,13 +9335,13 @@ function codexThreadConfigArgs(
     reasoningEffort,
     computerUse = null,
     callerServers = null,
-    callerStrictAgainstConfiguredServerNames = null,
+    disabledConfiguredServerNames = null,
     userServers = null,
   } = options;
   const effort = typeof reasoningEffort === "string" ? reasoningEffort.trim() : "";
   const baseMcpServers = computerUse ? { computer_use: computerUse } : null;
-  const callerStrictOverrides = callerStrictAgainstConfiguredServerNames?.length
-    ? codexDisabledMcpServerOverrides(callerStrictAgainstConfiguredServerNames)
+  const disabledOverrides = disabledConfiguredServerNames?.length
+    ? codexDisabledMcpServerOverrides(disabledConfiguredServerNames)
     : null;
   const callerCodexServers = callerServers ? callerMcpServersToCodexConfig(callerServers) : null;
   // Order is load-bearing, and it was wrong: with ADE's servers first, a caller
@@ -9322,9 +9352,9 @@ function codexThreadConfigArgs(
   // but ADE-managed servers now win over both. That matches every other
   // adapter, where the ADE lease is spread last.
   const userOverlay = userServers && Object.keys(userServers).length ? userServers : null;
-  const mcpServers = baseMcpServers || callerStrictOverrides || callerCodexServers || userOverlay
+  const mcpServers = baseMcpServers || disabledOverrides || callerCodexServers || userOverlay
     ? {
-      ...(callerStrictOverrides ?? {}),
+      ...(disabledOverrides ?? {}),
       ...(userOverlay ?? {}),
       ...(callerCodexServers ?? {}),
       ...(baseMcpServers ?? {}),
@@ -15646,11 +15676,33 @@ export function createAgentChatService(args: {
   const laneAppProjectLookup = createLaneAppProjectLookup();
   /** How a launch starts the user's MCP servers (accounts, `npx` without npm, no double copies). */
   const chatUserMcp = createChatUserMcp({ projectRoot: args.projectRoot, logger });
+  /**
+   * The servers in Claude's or Codex's own config that this chat must not
+   * start, because the registry has them off here. Null for a chat the
+   * registry does not reach (`registryMcpServersForChat`), and for the other
+   * providers, whose own servers DAEX cannot turn off for one chat.
+   */
+  const nativeMcpBlockFor = (managed: ManagedChatSession): NativeMcpBlock | null => {
+    const { session } = managed;
+    const adeHome = args.machineAdeHome?.trim();
+    if (!adeHome || (session.provider !== "claude" && session.provider !== "codex")) return null;
+    if (session.strictMcpConfig === true || session.sessionProfile === "light") return null;
+    const isPersonalChat = isPersonalSession(session);
+    return resolveNativeMcpBlock({
+      adeHome,
+      projectRoot: isPersonalChat ? null : args.projectRoot,
+      isPersonalChat,
+      scoutBotId: isPersonalChat || projectCtoBotSet() ? null : scoutIdOfSession(session),
+      callerServers: session.mcpServers ?? null,
+    });
+  };
   const chatMcpTarget = (managed: ManagedChatSession) => ({
     provider: managed.session.provider,
     ignoresUserMcp: managed.session.strictMcpConfig === true || managed.session.sessionProfile === "light",
     cwd: managed.laneWorktreePath,
     env: buildAgentRuntimeEnv(managed),
+    blocked: nativeMcpBlockFor(managed),
+    settingSources: claudeSettingSourcesFor(managed.session),
   });
   const resolveCodexComputerUseMcp = resolveCodexComputerUseMcpOverride
     ?? resolveCodexComputerUseMcpConfig;
@@ -15716,11 +15768,12 @@ export function createAgentChatService(args: {
 
   /**
    * Adds the user's Claude servers to a query's MCP config
-   * (`chatUserMcp.applyClaude`; the chat's own servers keep their names) and
+   * (`chatUserMcp.applyClaude`; the chat's own servers keep their names),
+   * denies the ones switched off here, and
    * records the user's names Claude now runs registry servers under.
    */
   const applyClaudeMcp = (managed: ManagedChatSession, options: ClaudeMcpOptions): void => {
-    const standIns = chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {})));
+    const standIns = chatUserMcp.applyClaude(options, new Set(Object.keys(managed.session.mcpServers ?? {})), nativeMcpBlockFor(managed));
     const launched = mcpRegistryLaunchedBySession.get(managed);
     if (launched) mcpRegistryLaunchedBySession.set(managed, withStandIns(launched, standIns));
   };
@@ -15788,12 +15841,14 @@ export function createAgentChatService(args: {
   const registryMcpServersForLaunch = (managed: ManagedChatSession): CallerMcpServers | null => {
     const registry = registryMcpServersForChat(managed);
     if (!registry) return null;
-    const passed = withScoutAppsSubject(managed, chatUserMcp.registryServers(chatMcpTarget(managed), registry.servers));
+    const target = chatMcpTarget(managed);
+    const passed = withScoutAppsSubject(managed, chatUserMcp.registryServers(target, registry.servers));
     // The first read in a runtime's life is its launch; later reads in the
     // same epoch (redaction, status lookups) see what it already runs.
     const epoch = runtimeTeardownEpoch(managed);
     if (mcpRegistryLaunchedBySession.get(managed)?.epoch !== epoch) {
-      mcpRegistryLaunchedBySession.set(managed, mcpLaunchRecord(epoch, registry.servers, Object.keys(passed ?? {})));
+      const blocked = target.blocked ? chatUserMcp.nativeServers(target).filter((server) => server.blocked).map((server) => server.name) : [];
+      mcpRegistryLaunchedBySession.set(managed, mcpLaunchRecord(epoch, registry.servers, Object.keys(passed ?? {}), blocked));
     }
     const { gaps } = registry;
     const key = gaps.join("\n");
@@ -15813,7 +15868,9 @@ export function createAgentChatService(args: {
    * start with (new, or edited to reach another URL or command), minus the
    * ones the provider's own config already runs (`missing`; `changed` names
    * the edited ones among them); and the ones ADE started it with that are no
-   * longer on for it, removed or turned off (`removed`). A server the caller
+   * longer on for it, removed or turned off (`removed`). A server in the
+   * provider's own config counts the same way when the registry switches it
+   * off or back on. A server the caller
    * names itself is the caller's, whatever the registry says, so it is never
    * reported. Empty when the chat has no live agent (its next launch gets the
    * list as it is) or is a chat the registry does not reach. Reads files only;
@@ -15840,14 +15897,20 @@ export function createAgentChatService(args: {
         return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server).key === refusedUnder;
       }).map(([name]) => name),
     ])].filter((name) => !callerOwns(name)).sort();
-    const removed = [...launched.passed].filter((name) => !Object.hasOwn(current, name) && !callerOwns(name)).sort();
+    const target = chatMcpTarget(managed);
+    // Nothing off now or at launch: no config file to read.
+    const native = target.blocked || launched.blocked.size ? chatUserMcp.nativeServers(target) : [];
+    const switchedOff = native.filter((server) => server.blocked && !launched.blocked.has(server.name)).map((server) => server.name);
+    const switchedOn = native.filter((server) => !server.blocked && launched.blocked.has(server.name)).map((server) => server.name);
+    const removed = [...new Set([...[...launched.passed].filter((name) => !Object.hasOwn(current, name)), ...switchedOff])]
+      .filter((name) => !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
       if (launched.targets.get(name)?.key !== mcpLaunchTarget(server).key && !callerOwns(name)) added[name] = server;
     }
-    if (!Object.keys(added).length) return { missing: [], changed: [], removed, needsSignIn };
-    const leftOut = chatUserMcp.registryServersLeftToProvider(chatMcpTarget(managed), added);
-    const missing = Object.keys(added).filter((name) => !leftOut.has(name)).sort();
+    const leftOut = chatUserMcp.registryServersLeftToProvider(target, added);
+    const missing = [...new Set([...Object.keys(added).filter((name) => !leftOut.has(name)), ...switchedOn])]
+      .filter((name) => !callerOwns(name)).sort();
     return { missing, changed: missing.filter((name) => launched.targets.has(name)), removed, needsSignIn };
   };
 
@@ -16149,22 +16212,24 @@ export function createAgentChatService(args: {
     // The two lookups are independent (an npm registry check for the user's
     // `npx` servers, a code-signature check of the Computer Use client), and
     // the thread start waits for both, so they run at the same time.
+    const userTarget = { ...chatMcpTarget(managed), ignoresUserMcp: false };
+    const daexNames = new Set(["computer_use", ...Object.keys(callerServers ?? {})]);
+    // Codex refuses an override that is only `enabled = false` for a server
+    // its config does not have, so only the names it does have are turned off.
+    const switchedOff = callerStrict || !userTarget.blocked
+      ? []
+      : chatUserMcp.nativeServers(userTarget).filter((server) => server.own && server.blocked && !daexNames.has(server.name)).map((server) => server.name);
     const [userServers, computerUse] = await Promise.all([
-      callerStrict
-        ? null
-        : chatUserMcp.codexThreadServers(
-          { ...chatMcpTarget(managed), ignoresUserMcp: false },
-          new Set(["computer_use", ...Object.keys(callerServers ?? {})]),
-        ),
+      callerStrict ? null : chatUserMcp.codexThreadServers(userTarget, new Set([...daexNames, ...switchedOff])),
       policyRefusesComputerUse ? null : resolveCodexComputerUseMcp(),
     ]);
     const threadConfigArgs = codexThreadConfigArgs({
       reasoningEffort,
       computerUse,
       callerServers,
-      callerStrictAgainstConfiguredServerNames: callerStrict
+      disabledConfiguredServerNames: callerStrict
         ? await resolveCodexConfiguredMcpServerNames()
-        : null,
+        : switchedOff,
       userServers,
     });
     return {
@@ -19718,7 +19783,11 @@ export function createAgentChatService(args: {
     // recognize. Anything not on the plan allowlist is refused; read-only
     // built-ins, subagent exploration, the plan-flow tools, and shell commands
     // that only read (`git log`, `ade linear issue ADE-296`) stay usable.
-    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input, shellFolder)) {
+    //
+    // `claudePlanModeFence` holds the same line in the hooks, for the calls the
+    // CLI never brings here. A file edit is the one call it leaves to this.
+    const inPlanMode = isSessionInPlanMode(managed.session) || runtime.planModeToolUses?.has(sdkOptions?.toolUseID ?? "") === true;
+    if (inPlanMode && !claudeToolCallAllowedInPlanMode(toolName, input, shellFolder)) {
       logger.warn("agent_chat.plan_mode_tool_denied", {
         sessionId: managed.session.id,
         turnId: runtime.activeTurnId ?? undefined,
@@ -19726,7 +19795,7 @@ export function createAgentChatService(args: {
       });
       return {
         behavior: "deny",
-        message: "Plan mode is inspect-only. Present the plan and exit plan mode before making changes.",
+        message: CLAUDE_PLAN_MODE_REFUSAL,
       };
     }
 
@@ -19762,7 +19831,7 @@ export function createAgentChatService(args: {
       if (isPrimaryPinnedIdentity(managed.session.identityKey)) {
         return {
           behavior: "deny",
-          message: "This session is pinned to full access and cannot enter plan mode. Continue directly using your operator tools.",
+          message: CLAUDE_PINNED_PLAN_MODE_REFUSAL,
         };
       }
       runtime.appliedPermissionMode = null;
@@ -26301,7 +26370,7 @@ export function createAgentChatService(args: {
     // Pi's tool allowlist and extension binding are fixed when the worker is
     // created, so a session switched from default to plan would keep its write
     // tools until something else restarted it. Restart on any policy change.
-    // A side chat gets Pi's read-only allowlist (`readOnly`), whatever its mode.
+    // A side chat gets plan mode's read-only worker (`readOnly`), whatever its mode.
     const piSideChat = Boolean(managed.session.sideChatParentSessionId);
     // `process.platform` is the chat's machine: this runs in the brain that
     // owns the chat. On Windows it adds `powershell`, gated like `bash`.
@@ -26460,7 +26529,9 @@ export function createAgentChatService(args: {
         // express. Personal chats get it too — it is how the model checks in.
         askUserTool: true,
         ...(piExtensionsEnabled ? { extensions: true } : {}),
-        ...(piSideChat ? { readOnly: true } : {}),
+        // Plan mode grants the shells, and only a read-only worker checks what they run.
+        ...(piToolPolicy.readOnly ? { readOnly: true } : {}),
+        ...(piSideChat ? { refuseOwnStatus: true } : {}),
         ...(piMcp ? { mcp: piMcp } : {}),
         ...(piProviderId && piModelId ? { modelRef: { provider: piProviderId, id: piModelId } } : {}),
         // Pi accepts only its own levels; an effort carried over from another
@@ -41006,7 +41077,8 @@ export function createAgentChatService(args: {
       stderrTail?: string | null;
     },
   ): void => {
-    if (managed.closed) return;
+    // A released warm-up has no row to reopen, and after a stop the database is closed.
+    if (managed.closed || managed.deleted || serviceDisposed) return;
 
     const resolvedTurnId = typeof args.turnId === "string" && args.turnId.trim().length
       ? args.turnId.trim()
@@ -48550,6 +48622,12 @@ export function createAgentChatService(args: {
     const readOnlyPosture = runtime.permissionMode === "plan"
       || resolveAcpPermissionMode(managed.session) === "plan"
       || Boolean(managed.session.sideChatParentSessionId);
+    const shellCallOnlyReads = (): boolean => acpToolCallOnlyReads(
+      runtime.provider,
+      pending.toolCall,
+      runtime.sessionCwd,
+      Boolean(managed.session.sideChatParentSessionId),
+    );
     const refuse = (): void => {
       const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
       if (reject) pending.select(reject.id);
@@ -48588,7 +48666,8 @@ export function createAgentChatService(args: {
         || (typeof metaRecord?.toolName === "string" ? metaRecord.toolName.trim() : "")
         || (typeof xaiMeta?.name === "string" ? xaiMeta.name.trim() : "")
         || String(pending.toolCall.title ?? "").trim();
-      const paths = (pending.toolCall.locations ?? [])
+      // The files that an MCP server names do not put its tool in the host's folder.
+      const paths = acpCallNamesMcpTool(runtime.provider, pending.toolCall) ? [] : (pending.toolCall.locations ?? [])
         .map((loc) => loc?.path?.trim() ?? "")
         .filter(Boolean);
       const policyVerdict: PermissionPolicyDecision = !policyToolName
@@ -48610,7 +48689,7 @@ export function createAgentChatService(args: {
         });
       const verdict = policyVerdictInPosture(managed, hostPolicy, policyVerdict, {
         planMode: readOnlyPosture,
-        reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd),
+        reads: () => acpOwnToolReads(runtime.provider, pending.toolCall) || shellCallOnlyReads(),
       });
       if (answeredByPolicy(hostPolicy, verdict)) return;
       hostPolicyRequiresAsk = true;
@@ -48625,7 +48704,7 @@ export function createAgentChatService(args: {
       !hostPolicyRequiresAsk
       && readOnlyPosture
       && !permissionPolicyDeniesByFallback(managed.session)
-      && acpToolCallOnlyReads(runtime.provider, pending.toolCall, runtime.sessionCwd)
+      && shellCallOnlyReads()
     ) {
       const allowOnce = acpProviderOptions(pending).find((option) => option.kind === "allow_once");
       if (allowOnce) {
@@ -52671,7 +52750,10 @@ export function createAgentChatService(args: {
       return input && typeof workdir === "string" ? { command: input.command, folder: folderOfCall(managed.laneWorktreePath, workdir) } : null;
     };
     const shellCall = planShellCall();
-    if (shellCall?.folder && shellCommandIsReadOnlyOnPlatform(shellCall.command, process.platform, shellCall.folder)) {
+    if (shellCall?.folder && shellCommandIsReadOnlyOnPlatform(shellCall.command, process.platform, {
+      ...shellCall.folder,
+      refuseOwnStatus: Boolean(managed.session.sideChatParentSessionId),
+    })) {
       void replyToOpenCodePendingApproval(
         runtime.handle,
         { category, requestId: ask.id, sessionId: ask.sessionID, request },
@@ -54198,7 +54280,13 @@ export function createAgentChatService(args: {
           ? params.cwd
           : managed.laneWorktreePath;
         const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
-        const planMayRun = shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS, cwd: planReadCwd, root: managed.laneWorktreePath, joinedArguments: true })
+        const planMayRun = shellInvocationIsReadOnly(params.command, process.platform, {
+          programs: CODEX_PLAN_ESCALATION_PROGRAMS,
+          cwd: planReadCwd,
+          root: managed.laneWorktreePath,
+          joinedArguments: true,
+          refuseOwnStatus: Boolean(managed.session.sideChatParentSessionId),
+        })
           && !permissionPolicyDeniesByFallback(managed.session)
           && codexCommandApprovalStaysWithinRoot(
             codexContainmentRoot(managed),
@@ -61988,17 +62076,66 @@ export function createAgentChatService(args: {
     if (folders.size > 64) folders.delete(folders.keys().next().value!);
   };
 
-  const buildAdeClaudeHooks = (
+  /** The plan-mode fence on one hooked call: whether it is made in plan mode, and the answer that refuses it. */
+  const fenceClaudePlanMode = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
-    claudeSettingsLocation: () => { configDir?: string | null; cwd: string; settingSources: readonly string[] },
-  ): NonNullable<ClaudeSDKOptions["hooks"]> => ({
+    input: PreToolUseHookInput | PreSkillShellCommandHookInput,
+  ) => {
+    // Read on every call: a turn enters and leaves plan mode while it runs.
+    let verdict: ReturnType<typeof claudePlanModeFence>;
+    try {
+      verdict = claudePlanModeFence({
+        hook: input.hook_event_name,
+        toolName: input.tool_name,
+        input: input.tool_input as Record<string, unknown> | undefined,
+        cliMode: input.permission_mode,
+        fromSubagent: Boolean(input.agent_id),
+        sessionInPlanMode: isSessionInPlanMode(managed.session),
+        pinnedIdentity: isPrimaryPinnedIdentity(managed.session.identityKey),
+        folder: { cwd: input.cwd, root: managed.laneWorktreePath },
+      });
+    } catch (error) {
+      logger.warn("agent_chat.plan_mode_fence_failed", { sessionId: managed.session.id, tool: input.tool_name, error: getErrorMessage(error) });
+      verdict = { inPlanMode: true, refusal: `${BRAND.NAME} could not check this call against plan mode, so it did not run.` };
+    }
+    if (verdict.refusal === null) return { inPlanMode: verdict.inPlanMode, refused: null };
+    logger.warn("agent_chat.plan_mode_tool_denied", {
+      sessionId: managed.session.id,
+      turnId: runtime.activeTurnId ?? undefined,
+      tool: input.tool_name,
+      hook: input.hook_event_name,
+      cliMode: input.permission_mode,
+    });
+    return {
+      inPlanMode: verdict.inPlanMode,
+      refused: {
+        hookSpecificOutput: {
+          hookEventName: input.hook_event_name,
+          permissionDecision: "deny" as const,
+          permissionDecisionReason: verdict.refusal,
+        },
+      },
+    };
+  };
+
+  /**
+   * The hooks that refuse a call no matter which permission rule would run it.
+   * Every Claude query gets them, whichever branch of its options it takes.
+   * `thenAsk` answers a tool call that passed outside plan mode.
+   */
+  const buildClaudeFenceHooks = (
+    managed: ManagedChatSession,
+    runtime: ClaudeRuntime,
+    thenAsk?: (input: PreToolUseHookInput) => Promise<HookJSONOutput>,
+  ): Pick<NonNullable<ClaudeSDKOptions["hooks"]>, "PreToolUse" | "PreSkillShellCommand"> => (
     // A side chat refuses edits, subagents and MCP tools even when the user's
     // allow rules would run them without asking (`canUseTool` never sees
     // those). A shell command runs only when it plainly just reads
     // (`claudeToolCallAllowedInSideChat`); any other is refused, including one
-    // the user's own allow rules would run without asking.
-    ...(managed.session.sideChatParentSessionId
+    // the user's own allow rules would run without asking. It comes before plan
+    // mode, which lets more through.
+    managed.session.sideChatParentSessionId
       ? {
           // `block`: a guard that crashes must refuse the call, not wave it through.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
@@ -62035,37 +62172,58 @@ export function createAgentChatService(args: {
           }] }],
         }
       : {
-          // Manual and Accept edits ask before any tool off the allowlist, but
-          // the CLI runs most built-ins without consulting `canUseTool`. An
-          // "ask" here routes them there, where the card is shown. The user's
-          // own allow rules are checked first, because a hook's "ask" outranks
-          // them in the CLI (`claudeToolNeedsHostAsk`). It fails closed: an
-          // error inside asks, and `block` refuses the call if the hook itself
-          // fails, so a crash never runs a tool without a card.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             if (input.hook_event_name !== "PreToolUse") return { continue: true };
+            const fence = fenceClaudePlanMode(managed, runtime, input);
+            if (fence.refused) return fence.refused;
             noteClaudeShellFolder(runtime, input);
-            const ask = {
-              hookSpecificOutput: {
-                hookEventName: "PreToolUse" as const,
-                permissionDecision: "ask" as const,
-                permissionDecisionReason: `${String(input.tool_name)} is not on the list of tools that run without asking.`,
-              },
-            };
-            try {
-              const mode = typeof input.permission_mode === "string" && input.permission_mode
-                ? input.permission_mode
-                : managed.session.claudePermissionMode ?? "default";
-              if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
-              if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
-                return { continue: true };
-              }
-              return ask;
-            } catch {
-              return ask;
-            }
+            if (!fence.inPlanMode) return thenAsk ? thenAsk(input) : { continue: true };
+            const seen = (runtime.planModeToolUses ??= new Set());
+            // `canUseTool` reads a call with no id as "", so "" in here would put every such call in plan mode.
+            if (input.tool_use_id) seen.add(input.tool_use_id);
+            if (seen.size > 64) seen.delete(seen.values().next().value!);
+            return { continue: true };
           }] }],
-        }),
+          PreSkillShellCommand: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
+            if (input.hook_event_name !== "PreSkillShellCommand") return { continue: true };
+            return fenceClaudePlanMode(managed, runtime, input).refused ?? { continue: true };
+          }] }],
+        }
+  );
+
+  const buildAdeClaudeHooks = (
+    managed: ManagedChatSession,
+    runtime: ClaudeRuntime,
+    claudeSettingsLocation: () => { configDir?: string | null; cwd: string; settingSources: readonly string[] },
+  ): NonNullable<ClaudeSDKOptions["hooks"]> => ({
+    // Manual and Accept edits ask before any tool off the allowlist, but the
+    // CLI runs most built-ins without consulting `canUseTool`. An "ask" here
+    // routes them there, where the card is shown. The user's own allow rules
+    // are checked first, because a hook's "ask" outranks them in the CLI
+    // (`claudeToolNeedsHostAsk`). It fails closed: an error inside asks, and
+    // `block` refuses the call if the hook itself fails, so a crash never runs
+    // a tool without a card.
+    ...buildClaudeFenceHooks(managed, runtime, async (input) => {
+      const ask = {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse" as const,
+          permissionDecision: "ask" as const,
+          permissionDecisionReason: `${String(input.tool_name)} is not on the list of tools that run without asking.`,
+        },
+      };
+      try {
+        const mode = typeof input.permission_mode === "string" && input.permission_mode
+          ? input.permission_mode
+          : managed.session.claudePermissionMode ?? "default";
+        if (!claudeToolNeedsHostAsk(input.tool_name, mode)) return { continue: true };
+        if (claudeAllowRulesCoverTool(await readClaudeAllowRules(claudeSettingsLocation()), input.tool_name)) {
+          return { continue: true };
+        }
+        return ask;
+      } catch {
+        return ask;
+      }
+    }),
     PostCompact: [{ hooks: [async (input: HookInput) => {
       if (input.hook_event_name === "PostCompact") runtime.compactionSummary = input.compact_summary;
       return { continue: true };
@@ -63028,13 +63186,7 @@ export function createAgentChatService(args: {
     runtime.systemPromptDirectives = null;
     if (embeddedPersonal) {
       opts.systemPrompt = resolvePersonalSystemPrompt(managed.session);
-      // Set for all four values, including "none" → []. An omitted
-      // `settingSources` and an empty array are not documented to be the same
-      // thing in the Agent SDK, and which on-disk config an embedder's chat
-      // loads must be a property of ADE rather than of a dependency default.
-      opts.settingSources = [
-        ...CLAUDE_SETTING_SOURCE_MAP[managed.session.settingSources ?? "none"],
-      ] as ClaudeSDKOptions["settingSources"];
+      opts.settingSources = claudeSettingSourcesFor(managed.session);
       // The tool gate, and ONLY when the caller supplied a policy. A personal
       // chat without one keeps the behavior it has always had — no
       // `canUseTool`, no tool lists, no `approval_request` — because installing
@@ -63090,11 +63242,6 @@ export function createAgentChatService(args: {
         // lists do not name — an MCP tool of an admitted server, or a mutating
         // command under `fallback: "ask"` — so it is load-bearing, not a spare.
         opts.canUseTool = buildClaudeCanUseTool(runtime, managed) as ClaudeSDKOptions["canUseTool"];
-        // It judges a shell command in the folder where the shell is; only the hook is told that.
-        opts.hooks = { PreToolUse: [{ hooks: [async (input: HookInput) => {
-          if (input.hook_event_name === "PreToolUse") noteClaudeShellFolder(runtime, input);
-          return { continue: true };
-        }] }] };
       }
     } else if (!lightweight) {
       opts.toolConfig = {
@@ -63200,16 +63347,7 @@ export function createAgentChatService(args: {
           }) ?? "",
         ].join("\n"),
       };
-      // An assistant chat loads the user's own layer (their CLAUDE.md, MCP
-      // servers and skills) and, when it runs in a folder the user named, that
-      // folder's project layer too. Its scratch folder has no project layer.
-      opts.settingSources = assistantSession
-        ? [
-          ...CLAUDE_SETTING_SOURCE_MAP[
-            managed.session.settingSources ?? (resolvePersonalHostCwd(managed.session) ? "all" : "user")
-          ],
-        ] as ClaudeSDKOptions["settingSources"]
-        : ["user", "project", "local"];
+      opts.settingSources = claudeSettingSourcesFor(managed.session);
       opts.canUseTool = buildClaudeCanUseTool(runtime, managed) as any;
       if (claudePluginDelivery && !sessionTurnCollectors.get(managed.session.id)?.unattended) {
         opts.askWhenAutoModeCannotCheck = true;
@@ -63270,6 +63408,11 @@ export function createAgentChatService(args: {
         } as any;
       }
     }
+    // An embedder's personal chat and a lightweight one have no hooks yet. Plan
+    // mode binds them too, and a policy's `canUseTool` judges a shell command
+    // in the folder where the shell is, which only the hook is told. Before the
+    // machine's choices, which add hooks of their own.
+    opts.hooks ??= buildClaudeFenceHooks(managed, runtime);
     // This machine's Claude choices (Settings › Providers › Claude): keep
     // Claude's own history, and keep Claude's worktrees out of the lane.
     applyClaudeMachineSettingsToSdkOptions(opts, readProviderMachineSettings());
@@ -63278,7 +63421,7 @@ export function createAgentChatService(args: {
     // after its first stop check, so a goal set directly (`askUser: false`)
     // is recorded from the tool's own answer; a proposal waits for approval.
     opts.hooks = {
-      ...(opts.hooks ?? {}),
+      ...opts.hooks,
       PostToolUse: [
         ...(opts.hooks?.PostToolUse ?? []),
         {
@@ -80636,23 +80779,48 @@ export function createAgentChatService(args: {
   };
 
   const ensureCursorSdkRuntime = async (managed: ManagedChatSession): Promise<CursorRuntime> => {
-    const policy = resolveCursorSdkPolicy(managed.session);
-    const displayModeId = resolveCursorDisplayModeId(managed.session, policy);
     const launchModelSdkId = resolveCursorRuntimeModelSdkId(managed.session);
+    /** For after each wait of this start: a chat that ended or left Cursor in that time opens nothing. */
+    const assertStillCursorChat = (): void => {
+      if (managed.closed || managed.deleted) {
+        closeHttpMcpServers(managed);
+        cursorRuntimeSetupInterruptRequested.delete(managed);
+        throw new Error(CURSOR_CLOSED_IN_START);
+      }
+      if (managed.session.provider !== "cursor") {
+        // A Stop in that time was for this start, not for the next one.
+        cursorRuntimeSetupInterruptRequested.delete(managed);
+        throw new Error(CURSOR_START_STOPPED);
+      }
+    };
     await assertCursorChatModelCanUseSdk({
       modelRef: launchModelSdkId,
       descriptor: resolveSessionModelDescriptor(managed.session),
     });
     const launchModelParams = await resolveCursorSdkLocalModelParams(managed, launchModelSdkId);
     // Both wait for Cursor's list. A switch that came in that time stays: open on its model, or not at all.
-    if (managed.session.provider !== "cursor") throw new Error(CURSOR_START_STOPPED);
+    assertStillCursorChat();
     if (resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) return ensureCursorSdkRuntime(managed);
+    // Read after those waits: the person can take the chat out of Full access while they last.
+    const policy = resolveCursorSdkPolicy(managed.session);
     const poolKey = cursorSdkPoolKeyFor(managed, policy, launchModelSdkId, launchModelParams);
     const shouldSyncSessionModel = managed.session.model !== launchModelSdkId || !managed.session.modelId;
     if (shouldSyncSessionModel) {
       syncCursorSessionDescriptor(managed, launchModelSdkId);
       persistChatState(managed);
     }
+    const startModelSdkId = resolveCursorRuntimeModelSdkId(managed.session);
+    /**
+     * Whether the chat's model or access changed in a wait of this start. A worker answers calls by the access it
+     * starts with, and an update reaches only a runtime that is open, so such a start begins again.
+     */
+    const startIsOutdated = (): boolean => {
+      assertStillCursorChat();
+      const changed = resolveCursorRuntimeModelSdkId(managed.session) !== startModelSdkId
+        || cursorSdkPoolKeyFor(managed, resolveCursorSdkPolicy(managed.session), launchModelSdkId, launchModelParams) !== poolKey;
+      if (changed) logger.info("agent_chat.cursor_sdk_start_outdated", { sessionId: managed.session.id });
+      return changed;
+    };
 
     if (managed.runtime?.kind === "cursor") {
       const existing = managed.runtime;
@@ -80668,7 +80836,7 @@ export function createAgentChatService(args: {
           teardownRuntime(managed, "pool_compaction");
         } else {
           existing.sdkPolicy = policy;
-          existing.currentModeId = displayModeId;
+          existing.currentModeId = resolveCursorDisplayModeId(managed.session, policy);
           existing.currentModelId = launchModelSdkId;
           existing.configOptions = cursorSdkConfigOptions(launchModelSdkId, managed.session.cursorConfigValues);
           wireCursorSdkBridgeHandlers(managed, existing);
@@ -80700,7 +80868,9 @@ export function createAgentChatService(args: {
       ensureHttpMcpLeases(managed),
       chatUserMcp.prepareProviderServers(chatMcpTarget(managed)),
     ]);
+    if (startIsOutdated()) return ensureCursorSdkRuntime(managed);
     const cursorCallerMcpServers = await providerMcpServers(managed);
+    if (startIsOutdated()) return ensureCursorSdkRuntime(managed);
     const cursorMcpServerConfig = cursorMcpLeases.length || cursorCallerMcpServers
       ? {
         ...(cursorCallerMcpServers ? callerMcpServersToInlineRecord(cursorCallerMcpServers) : {}),
@@ -80738,7 +80908,7 @@ export function createAgentChatService(args: {
     const resumeCursorSdkAgentId = forcedAgentRotation ? null : persistedCursorSdkAgentId;
     throwIfCursorSetupInterrupted();
     let acquired: Awaited<ReturnType<typeof acquireCursorSdkConnection>> | null = null;
-    let released = false;
+    let outdated = false;
     let recoveredMissingCursorSdkAgentId: string | null = null;
     const cursorRuntimeEnv = buildAgentRuntimeEnv(managed);
     const cursorActivityRuntime = resolveSessionActivityRuntime(
@@ -80759,6 +80929,7 @@ export function createAgentChatService(args: {
       shimRoot: cursorAgentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath }),
     });
     throwIfCursorSetupInterrupted();
+    if (startIsOutdated()) return ensureCursorSdkRuntime(managed);
     logSkillDelivery(managed, {
       mechanism: "cursor-workspace-dirs",
       rootCount: cursorAgentSkills.rootCount,
@@ -80798,28 +80969,26 @@ export function createAgentChatService(args: {
           previousAgentId: persistedCursorSdkAgentId,
           error: readErrorMessage(error),
         });
-        acquired = await acquireCursorSdkConnection({
-          ...acquireArgs,
-          agentId: null,
-        });
+        outdated = startIsOutdated();
+        if (!outdated) {
+          acquired = await acquireCursorSdkConnection({
+            ...acquireArgs,
+            agentId: null,
+          });
+        }
       }
-      reportProviderRuntimeReady("cursor");
+      if (acquired) reportProviderRuntimeReady("cursor");
       throwIfCursorSetupInterrupted();
-      if (managed.closed) {
-        releaseCursorSdkConnection(poolKey, acquired.generation);
-        released = true;
-        cursorRuntimeSetupInterruptRequested.delete(managed);
-        throw new Error("Cursor session closed during setup.");
-      }
+      outdated = startIsOutdated();
     } catch (error) {
-      if (!released && acquired && managed.runtime?.kind !== "cursor") {
+      if (acquired && managed.runtime?.kind !== "cursor") {
         releaseCursorSdkConnection(poolKey, acquired.generation);
       }
       cursorRuntimeSetupInterruptRequested.delete(managed);
       const errorMessage = readErrorMessage(error);
       if (
         errorMessage !== CURSOR_START_STOPPED
-        && errorMessage !== "Cursor session closed during setup."
+        && errorMessage !== CURSOR_CLOSED_IN_START
       ) {
         if (isCursorRuntimeAuthError(error)) {
           reportProviderRuntimeAuthFailure("cursor", CURSOR_RUNTIME_AUTH_ERROR);
@@ -80827,8 +80996,13 @@ export function createAgentChatService(args: {
           reportChatProviderFailure(managed, "cursor", errorMessage);
         }
       }
-      closeHttpMcpServers(managed);
+      // A chat that left Cursor can already use these leases for its new provider.
+      if (managed.session.provider === "cursor") closeHttpMcpServers(managed);
       throw error;
+    }
+    if (outdated || !acquired) {
+      if (acquired) releaseCursorSdkConnection(poolKey, acquired.generation);
+      return ensureCursorSdkRuntime(managed);
     }
     // The rotation took effect — only now is the intent spent.
     if (forcedAgentRotation) {
@@ -80895,7 +81069,7 @@ export function createAgentChatService(args: {
       pendingSteers: [],
       permissionWaiters: new Map(),
       modeConfigId: null,
-      currentModeId: displayModeId,
+      currentModeId: resolveCursorDisplayModeId(managed.session, policy),
       availableModeIds: [...CURSOR_AVAILABLE_MODE_IDS],
       defaultModeId: "agent",
       configOptions: cursorSdkConfigOptions(launchModelSdkId, managed.session.cursorConfigValues),
@@ -84935,6 +85109,7 @@ export function createAgentChatService(args: {
           ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, {
               planMode: mode === "plan",
               chatFolder: target.laneWorktreePath,
+              refuseOwnStatus: Boolean(target.session.sideChatParentSessionId),
               resolvePath: (root, candidate) => {
                 // Relative targets run from Copilot's lane worktree cwd, never from
                 // an arbitrary subfolder sandboxRoot.
@@ -84995,7 +85170,7 @@ export function createAgentChatService(args: {
         if (
           !managedApprovalRequired
           && !policyRequiresAsk
-          && copilotShellRequestReadsOnly(request, mode === "plan", target.laneWorktreePath)
+          && copilotShellRequestReadsOnly(request, mode === "plan", target.laneWorktreePath, Boolean(target.session.sideChatParentSessionId))
         ) {
           return { kind: "approve-once", approvedInteractively: false };
         }
@@ -96313,6 +96488,201 @@ export function createAgentChatService(args: {
     return { merged: data.merged, closed: data.state === "closed", targetBranch: data.base.ref };
   };
 
+  type RestWorkflowRunPayload = {
+    id?: unknown;
+    run_attempt?: unknown;
+    status?: unknown;
+    conclusion?: unknown;
+    name?: unknown;
+    path?: unknown;
+    head_branch?: unknown;
+    head_sha?: unknown;
+    html_url?: unknown;
+    created_at?: unknown;
+    updated_at?: unknown;
+    repository?: { full_name?: unknown } | null;
+    head_repository?: { full_name?: unknown } | null;
+  };
+  const mapRestWorkflowRun = (run: RestWorkflowRunPayload, fallbackRepo: string): WorkflowRunSnapshot | null => {
+    const runId = normalizeWorkflowRunId(run.id);
+    if (!runId) return null;
+    const attemptRaw = run.run_attempt;
+    const runAttempt = typeof attemptRaw === "number" && Number.isSafeInteger(attemptRaw) && attemptRaw > 0 ? attemptRaw : 1;
+    return {
+      runId,
+      runAttempt,
+      status: typeof run.status === "string" ? run.status : "",
+      conclusion: typeof run.conclusion === "string" ? run.conclusion.toLowerCase() : null,
+      workflowName: typeof run.name === "string" && run.name.trim() ? run.name.trim() : null,
+      workflowPath: typeof run.path === "string" && run.path.trim() ? run.path.trim() : null,
+      branch: typeof run.head_branch === "string" && run.head_branch.trim() ? run.head_branch.trim() : null,
+      sha: normalizeWorkflowSha(run.head_sha),
+      repo: typeof run.repository?.full_name === "string" && run.repository.full_name.trim() ? run.repository.full_name.trim() : fallbackRepo,
+      headRepo: typeof run.head_repository?.full_name === "string" && run.head_repository.full_name.trim() ? run.head_repository.full_name.trim() : null,
+      htmlUrl: normalizeGithubUrl(run.html_url),
+      createdAt: typeof run.created_at === "string" ? run.created_at : null,
+      updatedAt: typeof run.updated_at === "string" ? run.updated_at : null,
+    };
+  };
+
+  const extractWorkflowFilename = (selector?: string): string | null => {
+    if (!selector) return null;
+    // Preserve original filename case: GitHub's `/actions/workflows/{file}/runs` is case-sensitive.
+    const cleaned = selector.trim().replaceAll("\\", "/").replace(/^\.\//, "").replace(/@.+$/, "").trim();
+    if (!cleaned || /\s/.test(cleaned)) return null;
+    const segments = cleaned.split("/").filter(Boolean);
+    const file = segments[segments.length - 1];
+    return file && /\.(?:ya?ml)$/i.test(file) ? file : null;
+  };
+
+  const readEventWaitWorkflowRuns = async (fullName: string, query: WorkflowRunQuery): Promise<WorkflowRunReadResult> => {
+    const repo = await githubService?.detectRepo?.();
+    const apiRequest = githubService?.apiRequest;
+    if (!repo || !apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
+      throw new Error("Connect this chat's GitHub repository.");
+    }
+    const repoFull = `${repo.owner}/${repo.name}`;
+    const repoBase = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/actions`;
+    if (query.runId) {
+      const { data } = await apiRequest<RestWorkflowRunPayload>({
+        method: "GET",
+        path: `${repoBase}/runs/${encodeURIComponent(query.runId)}`,
+        repo,
+      });
+      const mapped = mapRestWorkflowRun(data, repoFull);
+      return { runs: mapped ? [mapped] : [], truncated: false };
+    }
+    const fetchPages = async (runsPath: string): Promise<{ runs: WorkflowRunSnapshot[]; truncated: boolean; oldestCreatedAt: string | null }> => {
+      const collected: WorkflowRunSnapshot[] = [];
+      const maxPages = 10; // GitHub Actions REST caps filtered listings at 1,000 items (10 x 100).
+      let truncated = false;
+      let oldestCreatedMs = Infinity;
+      for (let page = 1; page <= maxPages; page += 1) {
+        const { data } = await apiRequest<{ total_count?: number; workflow_runs?: RestWorkflowRunPayload[] }>({
+          method: "GET",
+          path: runsPath,
+          query: {
+            status: "completed",
+            per_page: 100,
+            page,
+            ...(query.sha ? { head_sha: query.sha } : {}),
+            ...(query.branch ? { branch: query.branch } : {}),
+          },
+          repo,
+        });
+        const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+        for (const run of runs) {
+          if (typeof run.created_at === "string") {
+            const parsed = Date.parse(run.created_at);
+            if (Number.isFinite(parsed) && parsed < oldestCreatedMs) oldestCreatedMs = parsed;
+          }
+          const mapped = mapRestWorkflowRun(run, repoFull);
+          if (mapped) collected.push(mapped);
+        }
+        const totalCount = typeof data?.total_count === "number" ? data.total_count : null;
+        if (runs.length < 100 || (totalCount !== null && page * 100 >= totalCount)) {
+          truncated = false;
+          break;
+        }
+        if (page === maxPages) {
+          truncated = totalCount === null || totalCount > maxPages * 100;
+        }
+      }
+      return {
+        runs: collected,
+        truncated,
+        oldestCreatedAt: Number.isFinite(oldestCreatedMs) ? new Date(oldestCreatedMs).toISOString() : null,
+      };
+    };
+    const workflowFile = !query.skipWorkflowFileQuery ? extractWorkflowFilename(query.workflow) : null;
+    if (workflowFile) {
+      try {
+        const narrowed = await fetchPages(`${repoBase}/workflows/${encodeURIComponent(workflowFile)}/runs`);
+        return { ...narrowed, narrowedByWorkflowFile: true };
+      } catch (error) {
+        const status = typeof error === "object" && error !== null && "status" in error
+          ? (error as { status?: unknown }).status
+          : undefined;
+        if (status !== 404) throw error;
+      }
+    }
+    const wide = await fetchPages(`${repoBase}/runs`);
+    return { ...wide, narrowedByWorkflowFile: false };
+  };
+
+  const resolveLocalCommitSha = (
+    cwd: string,
+    shortSha: string,
+  ): Promise<{ sha: string | null; ambiguous: boolean }> => new Promise((resolve) => {
+    const child = spawn("git", ["rev-parse", "--verify", "--end-of-options", `${shortSha}^{commit}`], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve({ sha: null, ambiguous: false });
+    }, 3_000);
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (stdout.length < 128) stdout += chunk.toString();
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderr.length < 512) stderr += chunk.toString();
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve({ sha: null, ambiguous: false });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        resolve({ sha: null, ambiguous: /ambiguous/i.test(stderr) });
+        return;
+      }
+      const resolved = normalizeWorkflowSha(stdout.trim());
+      const matchesPrefix = Boolean(resolved && resolved.startsWith(shortSha.trim().toLowerCase()));
+      resolve({ sha: matchesPrefix ? resolved : null, ambiguous: false });
+    });
+  });
+
+  const resolveEventWaitCommitSha = async (fullName: string, sha: string, resolveLaneCwd?: () => string | undefined): Promise<string> => {
+    const direct = normalizeWorkflowSha(sha);
+    if (direct) return direct;
+    const prefix = sha.trim().toLowerCase();
+    const laneCwd = resolveLaneCwd?.();
+    if (laneCwd) {
+      const localLane = await resolveLocalCommitSha(laneCwd, prefix);
+      if (localLane.ambiguous) throw new Error(`Commit SHA '${sha}' is ambiguous; pass a longer prefix.`);
+      if (localLane.sha) return localLane.sha;
+    }
+    if (laneCwd !== projectRoot) {
+      const localRoot = await resolveLocalCommitSha(projectRoot, prefix);
+      if (localRoot.ambiguous) throw new Error(`Commit SHA '${sha}' is ambiguous; pass a longer prefix.`);
+      if (localRoot.sha) return localRoot.sha;
+    }
+    const repo = await githubService?.detectRepo?.();
+    if (!repo || !githubService?.apiRequest || fullName.toLowerCase() !== `${repo.owner}/${repo.name}`.toLowerCase()) {
+      throw new Error(`Could not resolve commit SHA '${sha}' to a full 40-character SHA.`);
+    }
+    try {
+      const { data } = await githubService.apiRequest<{ sha?: unknown }>({
+        method: "GET",
+        path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/commits/${encodeURIComponent(prefix)}`,
+        repo,
+      });
+      const resolved = normalizeWorkflowSha(data?.sha);
+      if (resolved && resolved.startsWith(prefix)) return resolved;
+    } catch {
+      // Throw a crisp user-facing message below.
+    }
+    throw new Error(`Could not resolve commit SHA '${sha}' to an unambiguous 40-character commit in ${fullName}.`);
+  };
+
+  const formatWakeField = (value: string, maxChars = 120): string =>
+    JSON.stringify(value.replace(/[\r\n\t]+/g, " ").trim().slice(0, maxChars));
+
   const eventWaitApi: EventWaitApi = {
     async createEventWait(input) {
       const assertActive = () => {
@@ -96330,11 +96700,22 @@ export function createAgentChatService(args: {
       const github = input.event.startsWith("github.");
       if (github && delivery?.github.via !== "github-relay") throw new Error("Connect the GitHub relay for this project before waiting.");
       const repo = github ? await githubService?.detectRepo?.() : null;
+      const repoFull = repo ? `${repo.owner}/${repo.name}` : undefined;
+      const resolveLaneWorktree = (): string | undefined => {
+        if (!row.laneId) return undefined;
+        try {
+          return laneService.getLaneWorktreePath?.(row.laneId)?.trim() || undefined;
+        } catch {
+          return undefined;
+        }
+      };
       return automation.eventWaits.arm(input, {
         assertActive,
         title: row.title ?? undefined,
-        repo: repo ? `${repo.owner}/${repo.name}` : undefined,
-        readPr: repo ? number => readEventWaitPr(`${repo.owner}/${repo.name}`, number) : undefined,
+        repo: repoFull,
+        readPr: repoFull ? number => readEventWaitPr(repoFull, number) : undefined,
+        resolveCommitSha: repoFull ? sha => resolveEventWaitCommitSha(repoFull, sha, resolveLaneWorktree) : undefined,
+        readWorkflowRuns: repoFull ? query => readEventWaitWorkflowRuns(repoFull, query) : undefined,
       });
     },
     listEventWaits: (input) => getAutomationService?.()?.eventWaits?.list(input) ?? [],
@@ -96414,7 +96795,19 @@ export function createAgentChatService(args: {
       if (!current || current.archivedAt) return "cancelled";
       if (deferEventWait(sessionId)) return "deferred";
     }
-    const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
+    const safeWorkflowUrl = wait.matchedRun ? normalizeGithubUrl(wait.matchedRun.htmlUrl) : undefined;
+    const workflowFacts = wait.matchedRun
+      ? [
+          `run #${wait.matchedRun.runId}`,
+          `attempt ${wait.matchedRun.runAttempt}`,
+          wait.matchedRun.workflowName ? `workflow=${formatWakeField(wait.matchedRun.workflowName)}` : null,
+          wait.matchedRun.conclusion ? `conclusion=${formatWakeField(wait.matchedRun.conclusion, 40)}` : null,
+          wait.matchedRun.branch ? `branch=${formatWakeField(wait.matchedRun.branch)}` : null,
+          wait.matchedRun.sha ? `sha=${wait.matchedRun.sha.slice(0, 12)}` : null,
+          safeWorkflowUrl ?? null,
+        ]
+      : [];
+    const facts = [wait.event, wait.repo, ...wait.matched.map(n => "#" + n), ...workflowFacts, wait.targetBranch, wait.issue, wait.state].filter(Boolean).join(" ");
     const text = `Event wait satisfied: ${facts}. ${wait.prompt ?? wait.title}`;
     try {
       const result = await deliverWakeToSession({
@@ -102016,7 +102409,8 @@ export function createAgentChatService(args: {
           // An approval Codex raised on this method answers with the (empty) form's content, as before.
           mode: pending.elicitationMode ?? "form",
           schema: pending.elicitationSchema ?? null,
-          persistScope: pending.elicitationPersistScope ?? null,
+          // A lasting allow would outlive the plan: Codex keeps it for the session, or in its own config.
+          persistScope: isPlanningApprovalGuarded(managed, runtime, pending.request?.turnId) ? null : pending.elicitationPersistScope ?? null,
         }, { decision: resolvedDecision, answers, responseText });
         ensureWritable();
         runtime.sendResponse(pending.requestId, {
@@ -104836,6 +105230,7 @@ export function createAgentChatService(args: {
         await cliCardInputs.respond({ sessionId: trimmedSessionId, itemId: card.itemId ?? card.requestId, decision: "cancel" }).catch(() => false);
       }
       cliLifecycle.archiveCli(existing);
+      getAutomationService?.()?.eventWaits?.cancelSession(trimmedSessionId);
       releaseRemoteWorkOfEndedChat(trimmedSessionId, "archived");
       if (!movedAway) releaseCloudRunnersOfEndedChat(trimmedSessionId, "archived");
       return;
@@ -106088,9 +106483,9 @@ export function createAgentChatService(args: {
     applyCodexCloudFullAccess(after);
     const clamp = ceiling ? permissionCeilingClamp(after, ceiling) : null;
     if (clamp) {
-      throw new Error(
+      throw markExpected(new Error(
         `An agent can't give a chat more access than "${permissionLevelLabel(clamp.level)}" (its own level or the chat's parent).`,
-      );
+      ), "user");
     }
   };
 
@@ -106221,12 +106616,26 @@ export function createAgentChatService(args: {
   /** The access that an update sets, as text to compare. */
   const accessSetBy = (update: AgentChatUpdateSessionArgs): string => JSON.stringify(SESSION_PERMISSION_FIELDS.map((field) => [field, update[field]]));
   const NOT_PLAIN_FIELDS: ReadonlySet<UpdateField> = new Set<UpdateField>(["sessionId", "runtimeActor", "modelId", "presetId", ...SESSION_PERMISSION_FIELDS]);
-  /** The other fields that an update sets. A title also says who named the chat, and Fast has an old name. */
+  /** The other fields that an update sets. A title also says who named the chat, and Fast has an old name and an old place. */
   const plainFieldsSetBy = (update: AgentChatUpdateSessionArgs): UpdateField[] => [
     ...(Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && !NOT_PLAIN_FIELDS.has(field)),
     ...(update.title !== undefined ? ["manuallyNamed" as const] : []),
-    ...((update.fastMode ?? update.codexFastMode) !== undefined ? ["fastMode" as const, "codexFastMode" as const] : []),
+    ...((update.fastMode ?? update.codexFastMode) !== undefined || foldLegacyCursorFastConfigValue(undefined, update.cursorConfigValues).folded
+      ? ["fastMode" as const, "codexFastMode" as const] : []),
   ];
+  /** An update without the fields that newer updates set while it waited. The same object when there is none. */
+  const withoutNewerFields = (update: AgentChatUpdateSessionArgs, updateNumber: number, fields: ReadonlyMap<UpdateField, number>): AgentChatUpdateSessionArgs => {
+    const isNewer = (field: UpdateField): boolean => (fields.get(field) ?? 0) > updateNumber;
+    const replaced = (Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && isNewer(field));
+    const cursor = foldLegacyCursorFastConfigValue(undefined, update.cursorConfigValues);
+    const dropsCursorFast = cursor.folded && isNewer("fastMode");
+    if (!replaced.length && !dropsCursorFast) return update;
+    return {
+      ...update,
+      ...(dropsCursorFast ? { cursorConfigValues: cursor.configValues ?? null } : {}),
+      ...Object.fromEntries(replaced.map((field) => [field, undefined])),
+    };
+  };
 
   /**
    * The one session update. `policy` says how it treats the fallback chain:
@@ -106236,8 +106645,11 @@ export function createAgentChatService(args: {
    */
   const applySessionUpdate = async (
     update: AgentChatUpdateSessionArgs,
-    /** `updateNumber`: the number that this update already has, when it runs again. */
-    policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number },
+    /**
+     * `updateNumber`: the number that this update already has, when it runs again.
+     * `copilotSwitched`: Copilot already took this update's model, so only the chat still has to.
+     */
+    policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number; copilotSwitched?: boolean },
   ): Promise<AgentChatUpdateSessionResult> => {
     const {
       sessionId,
@@ -106414,6 +106826,12 @@ export function createAgentChatService(args: {
     if (requestedPreset || modelId !== undefined) {
       const turnBefore = lastTurnStartedAtBySession.get(sessionId);
       const busyBefore = runtimeMidTurn(managed);
+      const compactionNow = (): string | null => (managed.runtime?.kind === "pi" ? managed.runtime.activeCompactionId : null);
+      const compactionBefore = compactionNow();
+      const presetNow = (): string => managed.session.presetId?.trim() ?? "";
+      const presetBefore = presetNow();
+      const credentialNow = (): string => managed.session.credentialId?.trim() ?? "";
+      const credentialBefore = credentialNow();
       const refuseIfChatEnded = chatEndCheck(managed, "The chat was closed before its model changed.");
       if (requestedPreset) {
         const { harness: nextProvider, model: nextModel } = requestedPreset;
@@ -106438,8 +106856,15 @@ export function createAgentChatService(args: {
       assertExpectedFallbackChain();
       assertPermissionCeiling();
       assertNoCompetingChange();
-      const samePreset = requestedPresetIdArg === undefined || (managed.session.presetId ?? "") === requestedPresetId;
-      const sameModelNow = samePreset && (requestedPreset !== null || managed.session.modelId === requestedModel.descriptor?.id);
+      // The same model on another preset or saved key is another route, and it can have another effort.
+      // A preset or a key that a newer switch only dropped is not one that this switch can undo.
+      const samePreset = requestedPresetIdArg === undefined ? ["", presetBefore].includes(presetNow()) : presetNow() === requestedPresetId;
+      const keyOfUpdate = policy.clearCredential === true ? "" : policy.credentialId?.trim() || null;
+      // A preset brings its own account, so a move onto it drops the chat's key.
+      const sameCredential = keyOfUpdate !== null ? credentialNow() === keyOfUpdate
+        : requestedPreset !== null || ["", credentialBefore].includes(credentialNow());
+      const sameModelNow = samePreset && sameCredential
+        && (requestedPreset !== null || managed.session.modelId === requestedModel.descriptor?.id);
       const accessMovedOn = touchesPermissions && newest.access.update > updateNumber && newest.access.to !== accessSetBy(update);
       if ((newest.model > updateNumber && !sameModelNow) || accessMovedOn) {
         if (policy.expectedChain !== undefined) throw new FallbackChainMoveSupersededError();
@@ -106451,16 +106876,15 @@ export function createAgentChatService(args: {
         ? managed.session.provider !== "cursor"
         : requestedPreset !== null || isAcpChatProvider(requestedModel.nextProvider);
       const turnStarted = (managed.session.status === "active" && lastTurnStartedAtBySession.get(sessionId) !== turnBefore)
-        || (!busyBefore && runtimeMidTurn(managed));
+        || (!busyBefore && runtimeMidTurn(managed))
+        // Pi's `/compact` starts no turn, and the turn before it can end in the same wait.
+        || (compactionNow() !== null && compactionNow() !== compactionBefore);
       if (turnStarted && stopsWork && policy.expectedChain === undefined) {
         throw turnInFlightError(`This chat started to work while ${BRAND.NAME} checked the model. Change the model when it is done.`);
       }
       // A title, an effort or another field that a newer update set stays: only the rest of this update still counts.
-      const replaced = (Object.keys(update) as UpdateField[])
-        .filter((field) => update[field] !== undefined && (newest.fields.get(field) ?? 0) > updateNumber);
-      if (replaced.length) {
-        return applySessionUpdate({ ...update, ...Object.fromEntries(replaced.map((field) => [field, undefined])) }, { ...policy, updateNumber });
-      }
+      const current = withoutNewerFields(update, updateNumber, newest.fields);
+      if (current !== update) return applySessionUpdate(current, { ...policy, updateNumber });
     }
     // Read after that wait: another update can have changed these.
     const chatConfig = resolveChatConfig();
@@ -106573,14 +106997,14 @@ export function createAgentChatService(args: {
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
       && (requestedModel || copilotContextTier !== undefined || copilotAutoTier !== undefined || reasoningEffort !== undefined);
-    if (editsCopilot && copilotSwitches.has(managed)) {
+    if (editsCopilot && !policy.copilotSwitched && copilotSwitches.has(managed)) {
       throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
     }
     const liveCopilotSettings = editsCopilot && !providerChanged && !route.joinsPreset && !route.leavesPreset
       && !clearingCredential
       && (!restoredCredentialId || restoredCredentialId === managed.session.credentialId)
       && Boolean(managed.runtime?.kind === "copilot" || savedProviderThread(managed));
-    if (liveCopilotSettings) {
+    if (liveCopilotSettings && !policy.copilotSwitched) {
       const descriptor = requestedModel?.descriptor ?? resolveSessionModelDescriptor(managed.session);
       const model = descriptor?.providerModelId ?? requestedModel?.nextModel
         ?? (managed.runtime?.kind === "copilot" ? managed.runtime.modelId : "auto");
@@ -106599,12 +107023,33 @@ export function createAgentChatService(args: {
         : managed.session.reasoningEffort;
       if (changed || (effort ?? null) !== (managed.session.reasoningEffort ?? null)
         || contextTier !== (managed.session.copilotContextTier ?? "default")) {
+        // Held until the chat has the model too: a second switch in between would lose Copilot's session to a refusal of
+        // the first one.
         copilotSwitches.add(managed);
         try {
           await switchCopilotModel(managed, model, effort, contextTier,
             copilotAutoTier !== undefined ? copilotAutoTier : (returnsToMain ? main?.copilotAutoTier : managed.session.copilotAutoTier),
             policy.expectedChain !== undefined);
-          assertExpectedFallbackChain();
+          // A person can take two minutes to answer Copilot's card, and everything above can change in that time. So the
+          // update runs again: every check, and only the fields and the access that no newer update set. Copilot has the
+          // model already, so newer access never refuses it.
+          const accessIsNewer = touchesPermissions && newest.access.update > updateNumber;
+          const current: AgentChatUpdateSessionArgs = {
+            ...withoutNewerFields(update, updateNumber, newest.fields),
+            ...(accessIsNewer ? Object.fromEntries(SESSION_PERMISSION_FIELDS.map((field) => [field, undefined])) : {}),
+          };
+          const switched = managed.runtime;
+          const modelBefore = managed.session.modelId;
+          try {
+            return await applySessionUpdate(current, { ...policy, updateNumber, copilotSwitched: true });
+          } catch (error) {
+            // Refused: Copilot must not go on with settings that the chat did not take. It opens again on the saved ones.
+            if (switched?.kind === "copilot" && managed.runtime === switched && managed.session.modelId === modelBefore) {
+              if (switched.busy) switched.reopenAfterTurn = true;
+              else teardownRuntime(managed, "restart");
+            }
+            throw error;
+          }
         } finally {
           copilotSwitches.delete(managed);
         }
@@ -106935,6 +107380,8 @@ export function createAgentChatService(args: {
         ? reasoningEffort
         : !joinsTargetPreset ? undefined
           : (newest.fields.get("reasoningEffort") ?? 0) > updateNumber ? managed.session.reasoningEffort ?? null : nextPreset.effort;
+      // The preset's own level is a choice of this update too: an older update that still waits must not replace it.
+      if (joinsTargetPreset) newest.fields.set("reasoningEffort", Math.max(newest.fields.get("reasoningEffort") ?? 0, updateNumber));
       // Joining a preset adopts its saved level (or clears to the runtime
       // default when it has none); an explicit update still wins over it.
       if (switchEffort !== undefined || joinsTargetPreset) {
@@ -107602,7 +108049,9 @@ export function createAgentChatService(args: {
       const normalizedTitle = String(title ?? "").trim();
       const hasExplicitTitle = normalizedTitle.length > 0;
       const effectiveTitle = hasExplicitTitle ? normalizedTitle : defaultChatSessionTitle(managed.session.provider);
-      const userNamed = manuallyNamed !== undefined ? manuallyNamed && hasExplicitTitle : hasExplicitTitle;
+      // A newer update can have said who named the chat, with no title of its own.
+      const namedBy = (newest.fields.get("manuallyNamed") ?? 0) > updateNumber ? sessionIsManuallyNamed(managed) : manuallyNamed;
+      const userNamed = namedBy !== undefined ? namedBy && hasExplicitTitle : hasExplicitTitle;
       // Preserve updateSession's existing provider-sync behavior; explicit
       // generated titles opt into the shared provider-sync path separately.
       persistSessionTitleMetadata(managed, effectiveTitle, userNamed);
@@ -114639,6 +115088,7 @@ ${schedule.prompt}`
     ...eventWaitApi,
     notifyEventWaitChange: (sessionId: string) => emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", eventWaitsChanged: true }),
     readEventWaitPr,
+    readEventWaitWorkflowRuns,
     deliverEventWait,
     eventWaitFilters: () => getAutomationService?.()?.eventWaits?.filters() ?? [],
     armWait: chatWaitRegistry.arm,

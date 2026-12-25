@@ -48,6 +48,11 @@ export type McpLaunchRecord = {
   /** The ones ADE handed to the provider (not left to its own config): what a removal takes away on refresh. */
   passed: ReadonlySet<string>;
   /**
+   * The provider's own servers it was kept from starting, because the registry
+   * had them off here: switching one back on is a change too.
+   */
+  blocked: ReadonlySet<string>;
+  /**
    * The names the provider runs registry servers under: each registry name,
    * and the user's own name where Claude runs a registry server in place of
    * the user's copy (`producthunt` for the registry's `ProductHunt`).
@@ -55,11 +60,12 @@ export type McpLaunchRecord = {
   knownAs: ReadonlyMap<string, string>;
 };
 
-export function mcpLaunchRecord(epoch: number, servers: CallerMcpServers, passed: Iterable<string>): McpLaunchRecord {
+export function mcpLaunchRecord(epoch: number, servers: CallerMcpServers, passed: Iterable<string>, blocked: Iterable<string> = []): McpLaunchRecord {
   return {
     epoch,
     targets: new Map(Object.entries(servers).map(([name, server]) => [name, mcpLaunchTarget(server)])),
     passed: new Set(passed),
+    blocked: new Set(blocked),
     knownAs: new Map(Object.keys(servers).map((name) => [name, name])),
   };
 }

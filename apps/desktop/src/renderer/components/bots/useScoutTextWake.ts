@@ -19,15 +19,19 @@ const WAKE_MAX_MS = 90_000;
 /** From its open chat to the scout's turn, which says the rest itself. */
 const OPEN_GRACE_MS = 5_000;
 
-type TextWake = { botId: BotId; sinceMs: number };
+/** `textedAt` by the server's clock, `sinceMs` by this computer's. */
+type TextWake = { textedAt: number; sinceMs: number };
+
+/** The last text each scout's line is done with: no news when its page comes back. */
+const doneTexts = new Map<BotId, number>();
 
 /** When the text that is new in `next` came, or null. */
 function newTextAt(before: CloudScoutTexts | null, next: CloudScoutTexts, botId: BotId, now: number): number | null {
-  if (next.state !== "on" || next.botId !== botId || !next.lastTextAt) return null;
-  if (!before) return now - next.lastTextAt < FRESH_TEXT_MS ? next.lastTextAt : null;
-  // Texting that was just turned on, or moved here, brought no text to this scout.
-  if (before.state !== "on" || before.botId !== botId) return null;
-  return next.lastTextAt > (before.lastTextAt ?? 0) ? next.lastTextAt : null;
+  if (next.state !== "on" || next.botId !== botId || !next.lastTextAt || next.lastTextAt <= (doneTexts.get(botId) ?? 0)) return null;
+  const isNew = before?.state === "on" && before.botId === botId
+    ? next.lastTextAt > (before.lastTextAt ?? 0)
+    : now - next.lastTextAt < FRESH_TEXT_MS;
+  return isNew ? next.lastTextAt : null;
 }
 
 /**
@@ -66,7 +70,7 @@ export function useScoutTextWake({ botId, home, chatShown, chat, chatFailed, sig
         const now = Date.now();
         const textedAt = newTextAt(before, texts, botId, now);
         // This computer's clock can be off from the server's.
-        if (textedAt !== null) setWake({ botId, sinceMs: Math.min(now, Math.max(textedAt, now - FRESH_TEXT_MS)) });
+        if (textedAt !== null) setWake({ textedAt, sinceMs: Math.min(now, Math.max(textedAt, now - FRESH_TEXT_MS)) });
         before = texts;
       }
       const mine = before !== null && "botId" in before && before.botId === botId;
@@ -85,13 +89,17 @@ export function useScoutTextWake({ botId, home, chatShown, chat, chatFailed, sig
   const opened = chat !== null || chatFailed;
   useEffect(() => {
     if (!wake) return undefined;
-    const timer = window.setTimeout(() => setWake(null), over ? 0 : opened ? OPEN_GRACE_MS : WAKE_MAX_MS);
+    const endsIn = over ? 0 : opened ? OPEN_GRACE_MS : wake.sinceMs + WAKE_MAX_MS - Date.now();
+    const timer = window.setTimeout(() => {
+      doneTexts.set(botId, wake.textedAt);
+      setWake(null);
+    }, endsIn);
     return () => window.clearTimeout(timer);
-  }, [opened, over, wake]);
+  }, [botId, opened, over, wake]);
 
-  const sinceMs = wake?.botId === botId && !over ? wake.sinceMs : null;
+  const sinceMs = wake && !over ? wake.sinceMs : null;
   return useMemo(() => (sinceMs === null ? null : {
-    waiting: { label: home.live ? "Reading your text…" : "Got your text, waking up…", sinceMs },
+    waiting: { label: home.live ? "Reading your text…" : "Got your text, waking up…", sinceMs, yieldsToTurn: true },
     failure: null,
   }), [home.live, sinceMs]);
 }

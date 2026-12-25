@@ -797,7 +797,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
         headerNames: Object.keys(found.headers),
         enabled: true,
         ...(where && where.mode !== "everywhere" ? { where } : {}),
-        ...(projects && projects.mode !== "all" ? { projects } : {}),
+        ...(projects && (projects.mode !== "all" || projects.personalChats === false) ? { projects } : {}),
       }) : null;
       if (!found || !server) {
         return { ok: false, rejected: true, message: "That server is no longer in a provider's settings on this computer." };

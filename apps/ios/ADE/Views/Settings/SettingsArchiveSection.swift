@@ -350,19 +350,21 @@ struct ArchiveEverywhereSections: View {
   /// borrowed, its archived chats' too (the phone's own lists may not have those).
   private func borrowedComputers(_ entry: ArchiveEntry) -> [CloudServerInstance] {
     let isLane = entry.item.kind == "lane"
+    // Another computer can hold a lane with the same id.
+    let laneId = entry.machine.machineKey.map { workRemoteLaneId(machineKey: $0, laneId: entry.item.id) } ?? entry.item.id
     let archived = store.entries.filter { $0.machine.id == entry.machine.id && $0.item.kind != "lane" }.map(\.item)
     var chats = isLane ? Set(archived.filter { $0.laneId == entry.item.id }.map(\.id)) : [entry.item.id]
     // Subagents of subagents go too; a lane's delete leaves those in another lane.
     var grew = true
     while grew {
-      let below = archived.filter { $0.parentChatId.map(chats.contains) == true && !chats.contains($0.id)
+      let below = archived.filter { workParentChatRowId($0.parentChatId).map(chats.contains) == true && !chats.contains($0.id)
         && (!isLane || $0.laneId == nil || $0.laneId == entry.item.id) }.map(\.id)
       chats.formUnion(below)
       grew = !below.isEmpty
     }
-    let live = isLane ? syncService.cloudBorrowedInstances(forLaneId: entry.item.id) : []
+    let live = isLane ? syncService.cloudBorrowedInstances(forLaneId: laneId) : []
     let seen = Set(live.map(\.id))
-    return live + syncService.cloudBorrowedInstances(deletingChats: chats, inLanes: isLane ? [entry.item.id] : nil)
+    return live + syncService.cloudBorrowedInstances(deletingChats: chats, inLanes: isLane ? [entry.item.id] : nil, on: entry.machine.machineKey ?? syncService.focusedMachineKey)
       .filter { !seen.contains($0.id) }
   }
 

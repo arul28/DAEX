@@ -2,7 +2,8 @@ import { createHmac } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { replaceMachineCopies } from "../src/accountProjects/store";
 import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from "../src/cloud/contract";
-import { deleteCloudAccount, deletedAccountKey } from "../src/cloud/accountDeletion";
+import { deleteCloudAccount } from "../src/cloud/accountDeletion";
+import { deletedAccountKey } from "../src/cloud/deletedAccount";
 import { blockAccount, unblockAccount } from "../src/cloud/safety";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
@@ -464,15 +465,15 @@ it("deleting a blocked account lifts neither its email ban nor its network's, wh
   exec("update cloud_blocks set created_at = ?", Date.now() - 7 * 86_400_000);
   expect(await identityBlocked(env, other, request)).toBe(false);
   // The owner's unblock and block still take the account's own ID, and a block finds the network of an account that was
-  // deleted before it. The ID itself is kept only while the deletion still repeats.
+  // deleted before it. It is listed under the hash, while the deletion still repeats too.
   exec("insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at, deleted_at) values (?, 'free', 0, 0, 0, 1, 1, 1)", owner);
   exec("insert into cloud_free_ip_accounts (ip_prefix_hash, user_id, seen_at, counts) values (?, ?, ?, 1)", network, await deletedAccountKey(owner), Date.now());
   exec("insert into account_erasures (user_id, deleted_at, runs, next_run_at) values (?, 1, 0, 1)", owner);
-  for (const listed of [owner, await deletedAccountKey(owner)]) {
+  for (let run = 0; run < 2; run += 1) {
     await unblockAccount(env, null, owner, Date.now());
     expect(rows("select * from cloud_blocks")).toEqual([]);
     await blockAccount(env, null, owner, "test", Date.now(), undefined, { blockIp: true });
-    expect(rows("select user_id, ip_prefix_hash from cloud_blocks")).toEqual([{ user_id: listed, ip_prefix_hash: network }]);
+    expect(rows("select user_id, ip_prefix_hash from cloud_blocks")).toEqual([{ user_id: await deletedAccountKey(owner), ip_prefix_hash: network }]);
     exec("delete from account_erasures");
   }
 });

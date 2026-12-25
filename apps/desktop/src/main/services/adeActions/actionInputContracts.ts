@@ -930,8 +930,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex chat ask --clear",
     },
     createEventWait: {
-      description: "Wake this chat once on a connected GitHub, Linear or private webhook event. Returns immediately. Use for merge-only waits without cron or saved rules.",
-      input: "object { sessionId?: string, event: string, numbers?: number[], match?: all | any, targetBranch?: string, issue?: string, state?: string, prompt?: string, timeoutSeconds?: number }",
+      description: "Wake this chat once on a connected GitHub, Linear or private webhook event. Returns immediately. Use for PR merge or GitHub Actions workflow-run waits without cron or saved rules.",
+      input: "object { sessionId?: string, event: string, numbers?: number[], match?: all | any, targetBranch?: string, runId?: string, workflow?: string, branch?: string, sha?: string, issue?: string, state?: string, prompt?: string, timeoutSeconds?: number }",
       example: "daex prs watch 12,13 --on merge --base main",
     },
     listEventWaits: {

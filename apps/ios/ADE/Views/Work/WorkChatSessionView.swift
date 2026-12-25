@@ -486,22 +486,30 @@ private struct CloudLaneAutoConnect: View {
               // Awake by the server's word: connect, never wake.
               sync.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true
         else { return }
-        if fleetKey == sync.focusedMachineKey {
-          guard sync.connectionState != .connected, !sync.autoReconnectPausedByUser else { return }
-          await sync.reconnectIfPossible(userInitiated: false)
-          if sync.connectionState == .connected, !Task.isCancelled {
+        guard fleetKey == sync.focusedMachineKey
+          ? sync.connectionState != .connected
+          : sync.machineFleet?.hasLink(fleetKey) == false
+        else { return }
+        while !Task.isCancelled {
+          let connected: Bool
+          if fleetKey == sync.focusedMachineKey {
+            if sync.connectionState != .connected {
+              guard !sync.autoReconnectPausedByUser else { return }
+              await sync.reconnectIfPossible(userInitiated: false)
+            }
+            connected = sync.connectionState == .connected
+          } else {
+            connected = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false) ?? false
+          }
+          guard !Task.isCancelled else { return }
+          if connected {
             await onAwake?()
+            return
           }
-        } else if let fleet = sync.machineFleet, !fleet.hasLink(fleetKey) {
-          var connected = await fleet.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false)
-          while !connected, !Task.isCancelled, sync.scoutTextWake?.fleetKey == fleetKey {
-            // It can be back at a new address.
-            await AccountService.shared.loadMachines()
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            connected = await fleet.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false)
-          }
-          if connected, !Task.isCancelled { await onAwake?() }
+          guard sync.scoutTextWake?.fleetKey == fleetKey else { return }
+          // It can be back at a new address.
+          await AccountService.shared.loadMachines()
+          try? await Task.sleep(for: .seconds(2))
         }
       }
   }

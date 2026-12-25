@@ -680,9 +680,11 @@ once those are taken.
   A new text joins the computer at once and draws the chat's own working line: "Got
   your text, waking up…", then "Reading your text…", until the turn starts
   (`useScoutTextWake`; `watchScoutTextWake` on the iPhone). A wake that never comes
-  ends the line after 90 seconds, without a word. `lastTextAt` is null until they
-  text this scout: the text that turned texting on, and one to the scout before a
-  switch, wake nothing.
+  ends the line after 90 seconds, without a word. One text draws the line once, also
+  when its page closes and opens again, and a turn that runs keeps its own line. The
+  iPhone tries the computer again until it answers, or until the line ends.
+  `lastTextAt` is null until they text this scout: the text that turned texting on,
+  and one to the scout before a switch, wake nothing.
 - **When a text can't be handed on.** Photon delivers in order and turns a
   destination off after 20 failures, so a 503 (send it again) is only for a
   failure that passes, for 5 minutes at most. Otherwise the text is dropped and

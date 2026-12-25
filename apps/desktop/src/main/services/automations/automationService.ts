@@ -2538,6 +2538,10 @@ export function createAutomationService({
       if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
       return agentChatServiceRef.readEventWaitPr(repo, number);
     },
+    recoverWorkflowRuns: (repo, query) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.readEventWaitWorkflowRuns(repo, query);
+    },
     deliver: (wait, recovering) => {
       if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
       return agentChatServiceRef.deliverEventWait(wait, recovering);

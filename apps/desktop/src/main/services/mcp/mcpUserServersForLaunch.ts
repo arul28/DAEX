@@ -25,9 +25,12 @@
 import os from "node:os";
 import path from "node:path";
 
-import { carriesMcpSignIn, sameMcpServerUrl } from "../../../shared/mcpRegistry";
+import { codexConfiguredMcpServerNames } from "../../../shared/callerMcpServers";
+import { carriesMcpSignIn, sameMcpServerTarget, sameMcpServerUrl } from "../../../shared/mcpRegistry";
+import { mcpServerDefinitionFromConfig } from "../../../shared/mcpServerImport";
+import type { NativeMcpBlock } from "../chat/mcpRegistryLaunch";
 import { pathsEqual } from "../shared/pathCompare";
-import { isRecord, parseCodexMcpServers, readJson, readText } from "./mcpProviderConfigScan";
+import { claudeProjectServers, isRecord, parseCodexMcpServers, readJson, readText } from "./mcpProviderConfigScan";
 import { serverLaunchEnv, withDirectLaunchEnv, type NpxDirectCommand, type NpxDirectLauncher } from "./npxDirectLaunch";
 
 type StdioCandidate = { command: string; args: string[] };
@@ -39,6 +42,22 @@ function stringArray(value: unknown): string[] | null {
 
 function stringRecord(value: unknown): Record<string, string> {
   return isRecord(value) ? Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string")) : {};
+}
+
+/** One server the CLI's own config gives a launch. */
+export type NativeMcpServer = {
+  name: string;
+  /** In the config home the CLI itself reads. False: only in the machine login's, so it runs only when DAEX hands it over. */
+  own: boolean;
+  /** Switched off here in the registry (`NativeMcpBlock`). */
+  blocked: boolean;
+};
+
+/** Does the project's file make `name` another server than the user's entry? Then the user's is not the one that runs. */
+function projectRedefines(name: string, userEntry: unknown, projectEntry: unknown): boolean {
+  const theirs = mcpServerDefinitionFromConfig(name, projectEntry);
+  const own = mcpServerDefinitionFromConfig(name, userEntry);
+  return theirs !== null && (own === null || !sameMcpServerTarget(own, theirs));
 }
 
 function direct(
@@ -77,6 +96,8 @@ export type CodexUserServersArgs = {
   cwd: string;
   /** Names ADE or a caller sets for this thread; theirs win. */
   skipNames?: ReadonlySet<string>;
+  /** The machine login's servers that are switched off here: never handed over. */
+  blocked?: NativeMcpBlock | null;
 };
 
 type CodexPlan = {
@@ -85,6 +106,28 @@ type CodexPlan = {
   /** The machine login's servers the account does not have: whole entries. */
   inherited: Array<{ name: string; entry: Record<string, unknown> }>;
 };
+
+/** The servers of the Codex config this thread reads, and the machine login's it lacks. */
+export function codexNativeServers(args: CodexUserServersArgs): NativeMcpServer[] {
+  const accountHome = codexHomeDir(args.env);
+  const baseHome = codexHomeDir(args.baseEnv ?? process.env);
+  const projectText = readText(path.join(args.cwd, ".codex", "config.toml"));
+  const project = projectText ? parseCodexMcpServers(projectText) : {};
+  const text = readText(path.join(accountHome, "config.toml")) ?? "";
+  const parsed = parseCodexMcpServers(text);
+  // `codexConfiguredMcpServerNames` also reads an inline `mcp_servers = {…}`, which has names and no entries here.
+  const own = new Set([...Object.keys(parsed), ...codexConfiguredMcpServerNames(text)]);
+  const servers = [...own].map((name): NativeMcpServer => ({
+    name,
+    own: true,
+    blocked: args.blocked?.(name, parsed[name], own) === true && !projectRedefines(name, parsed[name], project[name]),
+  }));
+  if (pathsEqual(accountHome, baseHome)) return servers;
+  const login = codexServers(baseHome);
+  const both = new Set([...own, ...Object.keys(login)]);
+  const inherited = Object.entries(login).filter(([name]) => !own.has(name));
+  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry, both) === true }))];
+}
 
 function codexPlan(args: CodexUserServersArgs): CodexPlan {
   const skip = new Set(args.skipNames ?? []);
@@ -102,8 +145,10 @@ function codexPlan(args: CodexUserServersArgs): CodexPlan {
     if (stdio) plan.own.push({ name, stdio, env: stringRecord(entry.env) });
   }
   if (!pathsEqual(accountHome, codexHomeDir(args.baseEnv ?? process.env))) {
-    for (const [name, entry] of Object.entries(codexServers(codexHomeDir(args.baseEnv ?? process.env)))) {
-      if (skip.has(name) || name in own || entry.enabled === false) continue;
+    const login = codexServers(codexHomeDir(args.baseEnv ?? process.env));
+    const both = new Set([...Object.keys(own), ...Object.keys(login)]);
+    for (const [name, entry] of Object.entries(login)) {
+      if (skip.has(name) || name in own || entry.enabled === false || args.blocked?.(name, entry, both)) continue;
       plan.inherited.push({ name, entry });
     }
   }
@@ -212,6 +257,8 @@ export type ClaudeUserServersArgs = {
   launchServers?: Readonly<Record<string, unknown>>;
   /** Launch servers that keep their own name (a caller's servers): never stood in for. */
   keepNames?: ReadonlySet<string>;
+  /** The machine login's servers that are switched off here: never handed over. */
+  blocked?: NativeMcpBlock | null;
 };
 
 type LaunchMatch = { name: string; server: Extract<ClaudeLaunchServer, { url: string }> };
@@ -265,11 +312,12 @@ function launchCoversUserCopy(args: ClaudeUserServersArgs, userName: string, raw
 function claudeEffectiveServers(
   config: Record<string, unknown> | null,
   args: ClaudeUserServersArgs,
-): { servers: Map<string, unknown>; off: Set<string>; ambiguous: Set<string> } {
+): { servers: Map<string, unknown>; off: Set<string>; ambiguous: Set<string>; local: Set<string> } {
   const servers = new Map<string, unknown>();
   const off = new Set<string>();
   const ambiguous = new Set<string>();
-  if (!config) return { servers, off, ambiguous };
+  const localNames = new Set<string>();
+  if (!config) return { servers, off, ambiguous, local: localNames };
   const roots = [args.cwd, ...(args.projectRoots ?? [])];
   // Claude keys a project by its folder as it saw it; casing can differ from
   // ADE's spelling on case-insensitive volumes.
@@ -295,9 +343,35 @@ function claudeEffectiveServers(
         local.set(name, server);
       }
     }
-    for (const [name, server] of local) servers.set(name, server);
+    for (const [name, server] of local) {
+      servers.set(name, server);
+      localNames.add(name);
+    }
   }
-  return { servers, off, ambiguous };
+  return { servers, off, ambiguous, local: localNames };
+}
+
+/** The servers of the `.claude.json` this launch reads, and the machine login's it lacks. */
+export function claudeNativeServers(args: ClaudeUserServersArgs): NativeMcpServer[] {
+  const accountPath = claudeGlobalConfigPath(args.env);
+  const basePath = claudeGlobalConfigPath(args.baseEnv ?? process.env);
+  const own = claudeEffectiveServers(readJson(accountPath), args);
+  // Without the project source Claude does not load `.mcp.json`, so nothing in it outranks a server here.
+  const project = args.blocked && args.settingSources.includes("project")
+    ? claudeProjectServers({ cwd: args.cwd, env: args.env, ...(args.baseEnv ? { baseEnv: args.baseEnv } : {}), projectRoots: args.projectRoots ?? [] })
+    : {};
+  const ownNames = new Set(own.servers.keys());
+  const servers = [...own.servers].map(([name, entry]): NativeMcpServer => ({
+    name,
+    own: true,
+    // An approved `.mcp.json` server outranks the user scope, not the local one.
+    blocked: args.blocked?.(name, entry, ownNames) === true && (own.local.has(name) || !projectRedefines(name, entry, project[name])),
+  }));
+  if (pathsEqual(accountPath, basePath)) return servers;
+  const login = claudeEffectiveServers(readJson(basePath), args).servers;
+  const both = new Set([...ownNames, ...login.keys()]);
+  const inherited = [...login].filter(([name]) => !ownNames.has(name));
+  return [...servers, ...inherited.map(([name, entry]): NativeMcpServer => ({ name, own: false, blocked: args.blocked?.(name, entry, both) === true }))];
 }
 
 type ClaudePlan = {
@@ -344,8 +418,9 @@ function claudePlan(args: ClaudeUserServersArgs): ClaudePlan {
   if (!pathsEqual(accountPath, basePath)) {
     const base = claudeEffectiveServers(readJson(basePath), args);
     for (const name of [...base.off, ...base.ambiguous]) skip.add(name);
+    const both = new Set([...own.servers.keys(), ...base.servers.keys()]);
     for (const [name, raw] of base.servers) {
-      if (skip.has(name) || own.servers.has(name) || launchCoversUserCopy(args, name, raw)) continue;
+      if (skip.has(name) || own.servers.has(name) || args.blocked?.(name, raw, both) || launchCoversUserCopy(args, name, raw)) continue;
       const server = claudeLaunchServer(raw);
       if (server) plan.inherited.push({ name, server });
     }

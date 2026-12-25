@@ -356,7 +356,7 @@ struct TerminalSessionScreen: View {
 
       // The session's DAEX Cloud computer: asleep, waking or awake, as a chat's
       // header shows it. Nothing on the person's own machines.
-      CloudLaneHeaderStateButton(fleetKey: sessionMachineKey, inTerminal: true)
+      CloudLaneHeaderStateButton(fleetKey: sessionMachineKey, inTerminal: true, chatId: session.id)
 
       if isAgentCli && !controller.hasExited {
         Button {

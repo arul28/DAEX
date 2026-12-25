@@ -797,9 +797,10 @@ ignored and logged once.
 - **Plan mode and side chats:** an "allow" of the policy opens only a call that
   reads. On an ACP agent the answer is `allow_once`, never "always", and a read is a
   command that DAEX knows as one, or the agent's own tool for a file, a search or a web
-  page (`acpOwnToolReads`). Any other call
-  gets the `fallback` (`policyVerdictInPosture`). A Codex command that a person allowed
-  for the session is also accepted only once there.
+  page. `acpOwnToolReads` knows those tools by name, for each agent; a call that names an
+  MCP tool, or a tool that is not on the list, is not one of them. Any other call
+  gets the `fallback` (`policyVerdictInPosture`). A Codex command or MCP call that a person
+  allowed for the session is also accepted only once there.
 - `PERMISSION_POLICY_SUPPORT` in `shared/hostSessionConfig.ts` is the source of
   truth. See [DAEX SDK](../sdk/README.md#permission-policy-and-approvals).
 
@@ -2608,8 +2609,11 @@ written after, since the notice is the dedupe anchor.
   left behind. Subagents in another project go when it is open, and those on
   another machine when it is awake. Non-cascade deletes with `keepSubagents: true`
   (excluding moved-away copies) still prune the deleted parent's host-level mirrored
-  cards (`pruneMirroredCardsForDeletedParents`) without touching its subagents or
-  Cloud provisioning. Undo and Recently
+  cards (`pruneMirroredCardsForDeletedParents`) and tombstone the deleted parent
+  in `deletedParents` against stale remote heartbeats or local card re-opens
+  (clearing automatically when the parent is live in a booted scope or receives a
+  completion delivery), without touching its
+  subagents or Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
   its machine was asleep) reports to the nearest live ancestor, up to the

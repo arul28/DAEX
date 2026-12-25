@@ -689,6 +689,7 @@ extension View {
                 value: ["v": 1, "deletedAt": BotRegistry.nowISO()]
               ))
               ADEHaptics.success()
+              SyncMenuSafePublisher.shared.service.refreshBorrowedAfterDelete()
               onDeleted?()
             } catch let failure {
               ADEHaptics.error()

@@ -6516,9 +6516,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   var borrowedDeleteRefreshTask: Task<Void, Never>?
   /// Chats that own a borrowed computer and are in no list here, such as a finished subagent, with their parents
   /// (`readUnlistedBorrowers`).
-  var unlistedBorrowers: [String: AgentChatSessionSummary] = [:]
-  /// `computer|project|chat` answered or out now: each is read once.
-  var unlistedBorrowersAsked: Set<String> = []
+  var unlistedBorrowers: [String: UnlistedBorrower] = [:]
+  /// Answered or out now: each is read once.
+  var unlistedBorrowersAsked: Set<UnlistedBorrowerAsk> = []
   /// Fresh instances seeded by `GET /cloud/bootstrap` so `readCloudServer()`
   /// in the same cold-launch/foreground burst skips a duplicate `/cloud/instances`.
   var bootstrappedCloudInstances: [CloudServerInstance]?
@@ -6548,8 +6548,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   @Published var scoutTextWake: ScoutTextWake?
   /// Ends that mark when the wake never comes up.
   var scoutTextWakeEnd: Task<Void, Never>?
+  /// The last text each scout's mark is done with: no news when its page comes back.
+  var scoutTextsDone: [String: Date] = [:]
   /// Moves on each account change, so a wake answer that arrives after it is dropped.
-  private var cloudWakeAccountEpoch: UInt64 = 0
+  private(set) var cloudWakeAccountEpoch: UInt64 = 0
   #if DEBUG
   private var capturesOutboundEnvelopesForTesting = false
   private var capturedOutboundEnvelopesForTesting: [(type: String, requestId: String?, projectId: String?)] = []
@@ -39982,6 +39984,7 @@ extension SyncService {
       as: AgentChatEndSideChatResult.self
     )
     noteSideChatPointer(mainSessionId: mainId, sideSessionId: nil)
+    refreshBorrowedAfterDelete()
     return result.endedSessionId
   }
 
@@ -40476,6 +40479,7 @@ extension SyncService {
     wakingCloudMachineKeys = []
     cloudWakeWaiters = [:]
     endScoutTextWake()
+    scoutTextsDone = [:]
   }
 
   /// One open that waited on a waking ADE Cloud computer is done.

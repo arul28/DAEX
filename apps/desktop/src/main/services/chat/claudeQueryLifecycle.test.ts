@@ -147,6 +147,7 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
   parseAgentChatTranscript: vi.fn(() => []),
 }));
 
+import * as claudeAgentSdk from "@anthropic-ai/claude-agent-sdk";
 import { registerComposioAppsWarm } from "../composio/composioAppsCache";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
@@ -325,6 +326,7 @@ beforeEach(() => {
 afterEach(async () => {
   await Promise.all(activeServices.splice(0).map((service) => service.disposeAll()));
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
@@ -604,6 +606,46 @@ describe("Claude query lifecycle", () => {
     expect(received.map((message) => message.includes("Read this first."))).toEqual([true, ...then.map(() => false)]);
     expect(events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []))).toEqual(["interrupted", "completed", ...then.map(() => "completed")]);
     expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
+  });
+
+  it("starts Claude again when a server in its own config is switched off or on in Settings, and denies it only while it is off", async () => {
+    const machineAdeHome = path.join(tempRoot, "machine");
+    const http = (name: string) => ({ type: "http", url: `https://${name}.example/mcp` });
+    fs.mkdirSync(machineAdeHome, { recursive: true });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(tempRoot, "login"));
+    fs.mkdirSync(path.join(tempRoot, "login"));
+    fs.writeFileSync(path.join(tempRoot, "login", ".claude.json"), JSON.stringify({ mcpServers: { scoped: http("scoped"), own: http("own") } }));
+    const save = (projects: string[]) => fs.writeFileSync(path.join(machineAdeHome, "account-settings.json"), JSON.stringify({
+      settings: { "all\u0000mcp.servers": { value: [{ name: "scoped", transport: "http", url: http("scoped").url, enabled: true, projects: { mode: projects.length ? "only" : "all", projects } }] } },
+    }));
+    // A process starts ahead of its first message (`startup`) or with it (`query`).
+    const started = () => [vi.mocked(claudeAgentSdk.query).mock, vi.mocked(claudeAgentSdk.startup).mock]
+      .flatMap((mock) => mock.calls.map(([call], index) => ({ order: mock.invocationCallOrder[index]!, settings: call?.options?.settings })))
+      .sort((a, b) => a.order - b.order);
+    const denied: unknown[] = [];
+    let seen = 0;
+    const turn = async (service: ReturnType<typeof createAgentChatService>, sessionId: string, text: string) => {
+      await service.runSessionTurn({ sessionId, text });
+      const starts = started();
+      const settings = starts.at(-1)?.settings as { deniedMcpServers?: unknown } | undefined;
+      denied.push(starts.length > seen ? settings?.deniedMcpServers ?? "none" : "same process");
+      seen = starts.length;
+    };
+    // The process stays open between turns, as a live one does.
+    claudeSdk.holdOpen = true;
+    claudeSdk.received = [];
+    const { service } = createHarness([], machineAdeHome);
+    save(["repo:github.com/acme/other"]);
+    const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    await turn(service, id, "One.");
+    await turn(service, id, "Two.");
+    save([]);
+    await turn(service, id, "Three.");
+    save(["repo:github.com/acme/other"]);
+    await turn(service, id, "Four.");
+
+    const off = [{ serverName: "scoped" }];
+    expect(denied).toEqual([off, "same process", "none", off]);
   });
 
   it("does not emit an orphan notice when reset has no open background task", async () => {

@@ -339,11 +339,15 @@ struct WorkCloudTierRequestCard: View {
     guard let to = tiers.first(where: { $0.id == facts.toSizeId }) else { return facts.rateText }
     let from = facts.fromSizeId.flatMap { id in tiers.first { $0.id == id } }
     // Pricing v3: the computer's own price now, and both prices of the new size.
+    // One borrowed by a chat that runs on a cloud computer itself has the full price: no ad pays for it.
     let pricing = cloudPricing()
+    let fullPrice = SyncService.shared?.cloudServerInstances.first { $0.id == facts.instanceId }?.borrowedByCloudChat == true
+    func atPriceNow(_ tier: CloudPhoneTier) -> CloudPhoneTier { fullPrice ? tier : tier.atPriceNow(pricing) }
     let line = CloudAdPriceWords(accountCloud.account)?
+      .forComputer(borrowedByCloudChat: fullPrice)
       .changeRates(nowMilli: pricing?.computer(facts.instanceId)?.rateMilli, to: to, words: words)
-      ?? words.changeRates(from: from?.atPriceNow(pricing), to: to.atPriceNow(pricing))
-    let hours = accountCloud.account?.displayHoursLeftMilli.flatMap { words.hoursOn(to.atPriceNow(pricing), leftMilli: $0) }
+      ?? words.changeRates(from: from.map(atPriceNow), to: atPriceNow(to))
+    let hours = accountCloud.account?.displayHoursLeftMilli.flatMap { words.hoursOn(atPriceNow(to), leftMilli: $0) }
     return hours.map { "\(line). \($0)" } ?? line
   }
 

@@ -7,8 +7,8 @@ import { deleteAccountAutomations } from "./automations";
 import { createComputerProvider } from "./computerProvider";
 import { forgetAccountMacs } from "./macProvider";
 import { deleteAccountRepoSnapshots } from "./repoSnapshots";
-import { CLOUD_DELETED_ACCOUNT_PREFIX, CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
-import { sha256Hex } from "../../../worker-common/src/crypto";
+import { CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
+import { deletedAccountKey } from "./deletedAccount";
 import { deleteScoutTexts } from "./scoutTexts";
 import {
   deleteComputer,
@@ -228,11 +228,6 @@ export async function deleteCloudAccount(
   if (snapshotFailure) throw snapshotFailure;
   if (phoneFailure) throw phoneFailure;
   if (textsFailure) throw textsFailure;
-}
-
-/** The one-way key that a deleted account's kept rows carry in place of its ID. */
-export async function deletedAccountKey(userId: string): Promise<string> {
-  return `${CLOUD_DELETED_ACCOUNT_PREFIX}${await sha256Hex(userId)}`;
 }
 
 /**

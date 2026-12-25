@@ -19,11 +19,11 @@ import {
   attachedSummary,
   fileReadNext,
   fileReadPicture,
-  imageBlockFromBase64,
   lanePaths,
   readToolImage,
   shapeFileRead,
   stagedPicturesOf,
+  toolImageFromBytes,
 } from "./remoteMcpImages";
 
 /**
@@ -1693,11 +1693,12 @@ export async function withToolImage(
   const inline = tool.inlineImage?.(raw) ?? null;
   const imagePath = inline ? null : tool.image?.(raw) ?? null;
   if (!inline && !imagePath) return answer;
-  const image = inline
-    ? imageBlockFromBase64(inline)
+  const picture = inline
+    ? await toolImageFromBytes(Buffer.from(inline, "base64"))
     : projectRoot ? await readToolImage(imagePath!, projectRoot) : { error: "No project is open here to read it from." };
-  if ("error" in image) {
-    return { ...answer, content: [...answer.content, { type: "text", text: `No picture attached: ${image.error}` }] };
+  if ("error" in picture) {
+    return { ...answer, content: [...answer.content, { type: "text", text: `No picture attached: ${picture.error}` }] };
   }
-  return { ...answer, content: [...answer.content, image] };
+  const note = picture.note ? [{ type: "text" as const, text: picture.note }] : [];
+  return { ...answer, content: [...answer.content, picture.image, ...note] };
 }
