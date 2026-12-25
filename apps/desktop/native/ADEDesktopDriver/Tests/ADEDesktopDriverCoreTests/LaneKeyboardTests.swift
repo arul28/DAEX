@@ -634,16 +634,41 @@ final class LaneKeyboardTests: XCTestCase {
             entries[0] = entry(palette, at: .zero, isOnScreen: isListed)
             NSApplication.shared.setAccessibilityWindows([ofA, next] + (isListed ? [palette] : []))
         }
+        func hideAWindowOfLaneB() throws {
+            show(true)
+            windows.ownership.unpark(windowId: palette.windowNumber)
+            _ = try windows.park(laneId: laneB, windowId: id(palette))
+            show(false)
+            windows.sweep()
+            XCTAssertNil(windows.ownership.owner(ofWindow: palette.windowNumber))
+        }
+        let ofNext = entries.removeLast()
+        for isEnded in [false, true] {
+            entries.append(ofNext)
+            try hideAWindowOfLaneB()
+            windows.ownership.unpark(windowId: next.windowNumber)
+            _ = try windows.park(laneId: laneB, windowId: id(next))
+            if isEnded { entries.removeLast() }
+            windows.release(windowId: id(next))
+            show(true)
+            windows.sweep()
+            XCTAssertNotEqual(windows.ownership.owner(ofWindow: palette.windowNumber), laneB, "ended: \(isEnded)")
+            if !isEnded { entries.removeLast() }
+        }
+        entries.append(ofNext)
+        // So does one that another lane took and gave back.
+        try hideAWindowOfLaneB()
         show(true)
-        _ = try windows.park(laneId: laneB, windowId: id(palette))
-        show(false)
-        windows.sweep()
-        windows.ownership.unpark(windowId: next.windowNumber)
-        _ = try windows.park(laneId: laneB, windowId: id(next))
-        windows.release(windowId: id(next))
-        show(true)
+        _ = try windows.park(laneId: laneA, windowId: id(palette))
+        windows.release(windowId: id(palette))
         windows.sweep()
         XCTAssertNotEqual(windows.ownership.owner(ofWindow: palette.windowNumber), laneB)
+        // An app can show it again as a sheet of a window of the user.
+        try hideAWindowOfLaneB()
+        entries[0] = entry(palette, at: CGPoint(x: -2000, y: 130))
+        next.setAccessibilityChildren([Self.sheetElement(of: palette)])
+        windows.sweep()
+        XCTAssertNotEqual(windows.ownership.owner(ofWindow: next.windowNumber), laneB)
     }
 
     /// A new window has no element for a moment. A park of it then moved the window of the

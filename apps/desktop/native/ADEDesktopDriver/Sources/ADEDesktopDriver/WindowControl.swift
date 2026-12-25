@@ -1200,6 +1200,7 @@ final class WindowControl {
         windowOrigins[windowId] = origin
         windowPids[windowId] = window.pid
         reparkAttempts[windowId] = 0
+        hiddenWindows.removeValue(forKey: windowId)
         parking.insert(windowId)
         lock.unlock()
 
@@ -1307,17 +1308,20 @@ final class WindowControl {
     func release(windowId: CGWindowID) -> ReleaseResult? {
         guard let record = ownership.ownership(ofWindow: Int(windowId)) else { return nil }
         let laneId = record.laneId
-        guard let window = window(withId: windowId) else {
+        let current = window(withId: windowId)
+        lock.lock()
+        // The hidden windows of the app stay with the user too.
+        if let pid = current?.pid ?? windowPids[windowId] {
+            hiddenWindows = hiddenWindows.filter { $0.value.laneId != laneId || $0.value.pid != pid }
+        }
+        lock.unlock()
+        guard let window = current else {
             // The window ended; only the hold on it is left to drop.
             forgetEnded(windowId: windowId, laneId: laneId)
             emitWindowsChanged(laneId: laneId)
             return ReleaseResult(window: nil, releasedWindowIds: [windowId], handedOverPid: nil)
         }
         let pid = window.pid
-        // The hidden windows of the app stay with the user too.
-        lock.lock()
-        hiddenWindows = hiddenWindows.filter { $0.value.laneId != laneId || $0.value.pid != pid }
-        lock.unlock()
         let otherWindowsHeld = listWindows(pid: pid)
             .filter { $0.id != windowId && $0.laneId == laneId }
             .count

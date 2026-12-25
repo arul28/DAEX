@@ -303,18 +303,21 @@ extension WindowControl {
         let hidden = hiddenWindows
         lock.unlock()
         guard !hidden.isEmpty else { return }
-        let existing = Set(windowInfo([.optionAll, .excludeDesktopElements]).compactMap {
-            $0[kCGWindowNumber as String] as? UInt32
-        })
-        let shown = listWindows(windowIds: Set(hidden.keys)).filter { !$0.minimized }
-        for (windowId, hold) in hidden {
-            let window = shown.first { $0.id == windowId }
-            if window == nil, existing.contains(windowId) { continue }
+        var isOnScreen: [CGWindowID: Bool] = [:]
+        for entry in windowInfo([.optionAll, .excludeDesktopElements]) {
+            guard let windowId = entry[kCGWindowNumber as String] as? UInt32, hidden[windowId] != nil else { continue }
+            isOnScreen[windowId] = entry[kCGWindowIsOnscreen as String] as? Bool == true
+        }
+        // The app is not asked about a window that is still hidden.
+        for (windowId, hold) in hidden where isOnScreen[windowId] != false {
+            let window = window(withId: windowId)
+            if window == nil, isOnScreen[windowId] == true { continue }
             lock.lock()
             // A release or a stop inside the wait of the previous park gives it to the user.
             let isExpected = hiddenWindows.removeValue(forKey: windowId) != nil
             lock.unlock()
-            guard isExpected, let window, window.laneId == nil else { continue }
+            // A park of a sheet takes the window that it hangs from, which can be the user's.
+            guard isExpected, let window, window.laneId == nil, window.sheetOf == nil else { continue }
             do {
                 _ = try park(laneId: hold.laneId, windowId: windowId, origin: newWindows.originForNewWindow(pid: hold.pid))
             } catch {
