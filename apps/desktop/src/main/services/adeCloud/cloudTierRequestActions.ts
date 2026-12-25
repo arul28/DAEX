@@ -67,6 +67,13 @@ function oneAtATime<T>(key: string, run: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/**
+ * The "keep the size" answers that are on their way to the agent, by chat and
+ * request. `heard`: the agent asked again meanwhile and got the no as its
+ * answer, so it knows it, also when the send then fails.
+ */
+const dismissalsOnTheWay = new Map<string, { heard: boolean }>();
+
 type AskedTierRequest = AdeCardRead & { request: CloudTierRequest };
 
 /** The chat's requests for one computer, oldest first, without the ones another request or answer closed. */
@@ -151,6 +158,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         const same = waiting.filter(({ card, request }) => request.toSizeId === to.id && isCloudTierRequestCurrent(card.createdAt)).at(-1) ?? null;
         const standing = same ? null : standingAnswer(asked, to.id);
         if (standing) {
+          const onTheWay = dismissalsOnTheWay.get(`${chatSessionId}\0${standing.request.requestId}`);
+          if (onTheWay) onTheWay.heard = true;
           await closeRequests(chatSessionId, open.filter((entry) => !waiting.includes(entry)));
           logger.info?.("cloud.tier_request_already_answered", { instanceId: box.instanceId, toSizeId: to.id, answer: standing.answer });
           return {
@@ -204,7 +213,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
       const postCard = deps.approvals?.postCard;
       const readCards = deps.approvals?.readCards;
       if (!postCard || !readCards) throw new Error(`${BRAND.NAME} can't update cards in this chat here.`);
-      return await oneAtATime(`${chatSessionId}\0${requestId}`, async () => {
+      const requestKey = `${chatSessionId}\0${requestId}`;
+      return await oneAtATime(requestKey, async () => {
         // The card is read and marked under the chat's own turn; the agent is told after it. Null: nothing to tell.
         const telling = await oneAtATime(chatSessionId, async () => {
           const cards = await readCards(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT);
@@ -235,6 +245,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
               await mark(told);
               await closeOthers();
               deps.approvals?.notice?.(chatSessionId, `${request.computerName} now runs at ${request.toLabel}.`);
+              // The notice is for the person alone: the agent reads it with its next message.
+              deps.approvals?.noteForNextTurn?.(chatSessionId, message.text);
               logger.info?.("cloud.tier_request_answered", { answer, outcome, via: "already_resumed" });
               return null;
             }
@@ -244,7 +256,15 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
           await mark(deliver ? told : toldBefore);
           await closeOthers();
           // Not told: a first "keep the size" asks again, so the person can retry it; a yes stays, untold.
-          const unmark = () => oneAtATime(chatSessionId, () => (answer === "dismiss" && !answeredBefore ? postCard(chatSessionId, card) : mark(toldBefore)));
+          const firstNo = answer === "dismiss" && !answeredBefore;
+          const unmark = () => oneAtATime(chatSessionId, async () => {
+            if (!firstNo) return await mark(toldBefore);
+            // The agent can have asked for another size while this was on its way: that request took this one's place.
+            const now = requestsForComputer(await readCards(chatSessionId, CLOUD_TIER_REQUEST_CARD_VARIANT), chatSessionId, request.instanceId);
+            const replaced = now.slice(now.findIndex((entry) => entry.request.requestId === requestId) + 1).length > 0;
+            await postCard(chatSessionId, replaced ? buildCloudTierRequestClosedCard(card, request) : card);
+          });
+          if (deliver && firstNo) dismissalsOnTheWay.set(requestKey, { heard: false });
           return deliver ? { deliver, message, unmark } : null;
         });
         if (!telling) return { answered: true, toldAgent: false };
@@ -252,12 +272,18 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
         try {
           await deliver(chatSessionId, message.text);
         } catch (tellError) {
+          if (dismissalsOnTheWay.get(requestKey)?.heard) {
+            logger.info?.("cloud.tier_request_answered", { answer, outcome, via: "asked_again" });
+            return { answered: true, toldAgent: true };
+          }
           // Not told: the mark goes, so the next report (or the person's try again) tells it.
           await unmark().catch((postError: unknown) => {
             logger.warn?.("cloud.tier_request_unmark_failed", { error: getErrorMessage(postError) });
           });
           logger.warn?.("cloud.tier_request_tell_failed", { answer, outcome, via: message.via, error: getErrorMessage(tellError) });
           throw tellError;
+        } finally {
+          dismissalsOnTheWay.delete(requestKey);
         }
         logger.info?.("cloud.tier_request_answered", { answer, outcome, via: message.via });
         return { answered: true, toldAgent: true };

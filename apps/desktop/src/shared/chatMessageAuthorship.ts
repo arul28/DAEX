@@ -63,6 +63,35 @@ export function isPersonAuthoredUserMessage(metadata: AgentChatEventMetadata | n
   return messageClearsAttentionMarkers(metadata);
 }
 
+/**
+ * Whether the person typed this message in this chat. `isPersonAuthoredUserMessage`
+ * already refuses every host-written or agent-sent marker (a routine or
+ * webhook's `automationRun`, a wake's `scheduledWake`, a child's
+ * `spawnCompletion`, `agentRelay`, `hostContinuation`, a PR or terminal watch,
+ * a usage-limit resume, `orchestrationOrigin`, `spawnDispatch`, and any
+ * `sentBy`: the CTO's, another scout's or a chat's ask). On top of that: not
+ * a lane-share guest's, not an outside app's through DAEX MCP (`remoteMcp`),
+ * not a recovery prompt, and not a card's answer sent as a message
+ * (`pendingInputAnswer`): the turn it starts goes on with the card's work.
+ */
+export function isPersonTypedMessage(metadata: AgentChatEventMetadata | null | undefined): boolean {
+  return isPersonAuthoredUserMessage(metadata)
+    && !metadata?.pendingInputAnswer
+    && !metadata?.laneShareGuestSend
+    && metadata?.author?.kind !== "guest"
+    && !metadata?.remoteMcp
+    && metadata?.kind !== "continuity_recovery";
+}
+
+/**
+ * Whether the person wrote something new here: typed, and neither a card they
+ * moved on the board nor an earlier message that DAEX sent again to a fresh
+ * thread (`ctoResend`).
+ */
+export function isNewWritingOfPerson(metadata: AgentChatEventMetadata | null | undefined): boolean {
+  return isPersonTypedMessage(metadata) && !metadata?.boardMove && !metadata?.ctoResend;
+}
+
 /** Whether a user_message moves the chat past the questions still open: the person's own, not one a wake brought. */
 export function messageMovesPastOpenQuestions(metadata: AgentChatEventMetadata | null | undefined): boolean {
   return metadata?.leavesQuestionsOpen !== true && isPersonAuthoredUserMessage(metadata);

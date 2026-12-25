@@ -176,7 +176,7 @@ import type {
 import type { AutomationRule } from "../../../shared/types/config";
 import { collectAcpProviderDiagnostics, requireAcpProvider } from "../ai/acpProviderDiagnostics";
 import { stripHostOnlyChatMetadata } from "../../../shared/chatAutoResume";
-import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
+import { isNewWritingOfPerson } from "../../../shared/chatMessageAuthorship";
 import { isDroppedSteerDeliveryState } from "../../../shared/chatTranscript";
 import { areAutomationsEnabledForPackagedState } from "../../../shared/automationAvailability";
 import type { LinearIngressStatus } from "../automations/linearIngressService";
@@ -6381,13 +6381,15 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
           break;
         }
       }
-      const anchorMs = Math.max(cardTs, hostBootMs);
+      // This computer runs since before the person's yes, so the change was one of another computer: a message they
+      // wrote here meanwhile tells the agent nothing about its end.
+      if (cardTs >= hostBootMs) return false;
       const tail = cardIndex >= 0 ? events.slice(cardIndex + 1) : events;
       return tail.some((entry) => {
         const ts = Date.parse(entry.timestamp);
-        if (!Number.isFinite(ts) || ts < anchorMs) return false;
+        if (!Number.isFinite(ts) || ts < hostBootMs) return false;
         if (entry.event.type === "user_message") {
-          return isPersonAuthoredUserMessage(entry.event.metadata) && !isDroppedSteerDeliveryState(entry.event.deliveryState);
+          return isNewWritingOfPerson(entry.event.metadata) && !isDroppedSteerDeliveryState(entry.event.deliveryState);
         }
         // If even after bounded paging the card scrolled off and a turn completed
         // after this container booted without a hostContinuation marker, treat as resumed.

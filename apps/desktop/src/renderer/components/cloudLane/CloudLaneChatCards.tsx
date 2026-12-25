@@ -367,8 +367,10 @@ export function CloudTierRequestsAboveComposer({ cards, sessionId }: { cards: re
   const open = useMemo(() => {
     if (cards.length === 0) return null;
     const asked = new Set<string>();
-    for (let index = cards.length - 1; index >= 0; index -= 1) {
-      const card = cards[index]!;
+    // By the time each was posted: a long chat loads its end only, where a late answer to an older card can come last.
+    const postedAt = (card: AdeCardPayload) => Date.parse(card.createdAt ?? "") || 0;
+    const newestFirst = [...cards].reverse().sort((left, right) => postedAt(right) - postedAt(left));
+    for (const card of newestFirst) {
       const request = isCloudTierRequestClosed(card) ? null : cloudTierRequestOfCard(card, sessionId);
       if (!request || asked.has(request.instanceId)) continue;
       asked.add(request.instanceId);
@@ -398,6 +400,7 @@ function PinnedTierRequest({
   binding: OpenProjectBinding | null;
 }) {
   const [folded, setFolded] = useState(false);
+  const [starting, setStarting] = useState(false);
   const bodyId = `adecl-tier-pinned-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const { account, computer } = useRequestFacts(request, !folded);
   // Closed by the dismissed store: the box above reads it again and lets this go.
@@ -427,7 +430,7 @@ function PinnedTierRequest({
           className="adecl-job-dismiss"
           aria-label={`Keep ${request.computerName} at its size`}
           title={`Keep the size (${BRAND.NAME} tells the agent)`}
-          disabled={answer.busy}
+          disabled={answer.busy || starting}
           onClick={() => void answer.dismiss()}
         >
           <X size={10} weight="bold" aria-hidden />
@@ -449,6 +452,7 @@ function PinnedTierRequest({
             headless
             request={answer.changeRequest}
             onStarted={(job) => answer.started(job)}
+            onStartingChange={setStarting}
             notNowLabel="Keep the size"
             notNowBusy={answer.busy}
             onNotNow={() => void answer.dismiss()}
