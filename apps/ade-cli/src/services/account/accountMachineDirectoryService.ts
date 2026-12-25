@@ -60,7 +60,31 @@ type AccountMachinePairer = {
   get?(hostDeviceIdOrMachineKey: string): DesktopPairedMachineCredentials | null;
   save?(credentials: DesktopPairedMachineCredentials): DesktopPairedMachineCredentials;
   remove?(hostDeviceIdOrMachineKey: string): boolean;
+  removeMany?(hostDeviceIdsOrMachineKeys: Iterable<string>): boolean;
 };
+
+type PairedMachineRemover =
+  & Pick<DesktopPairedMachineStore, "remove">
+  & Partial<Pick<DesktopPairedMachineStore, "removeMany">>;
+
+function removePairedMachineIds(
+  pairedStore: PairedMachineRemover,
+  ids: Iterable<string>,
+): void {
+  const uniqueIds = new Set<string>();
+  for (const raw of ids) {
+    const id = raw.trim();
+    if (id) uniqueIds.add(id);
+  }
+  if (uniqueIds.size === 0) return;
+  if (typeof pairedStore.removeMany === "function") {
+    pairedStore.removeMany(uniqueIds);
+    return;
+  }
+  for (const id of uniqueIds) {
+    pairedStore.remove(id);
+  }
+}
 
 type AccountMachineCredentialPruner = Pick<
   DesktopPairedMachineStore,
@@ -140,7 +164,7 @@ export function reconcileAccountOwnedMachineTrust(
 export function pruneLocalTargetsForDroppedMachines(
   dropped: ReadonlyArray<{ machineKey?: string | null; deviceId?: string | null }>,
   options: {
-    pairedStore?: Pick<DesktopPairedMachineStore, "remove">;
+    pairedStore?: PairedMachineRemover;
     targetRegistry?: Pick<RemoteTargetRegistry, "list" | "remove">;
   } = {},
 ): string[] {
@@ -161,6 +185,7 @@ export function pruneLocalTargetsForDroppedMachines(
   const pairedStore = options.pairedStore ?? new DesktopPairedMachineStore();
   const targetRegistry = options.targetRegistry ?? new RemoteTargetRegistry();
   const removedTargetIds: string[] = [];
+  const pairedIdsToRemove = new Set<string>();
   for (const target of targetRegistry.list()) {
     const paired = target.pairedMachine;
     if (!paired) continue;
@@ -168,11 +193,12 @@ export function pruneLocalTargetsForDroppedMachines(
     const deviceMatch = Boolean(paired.hostIdentity && deviceIds.has(paired.hostIdentity.trim()));
     if (!keyMatch && !deviceMatch) continue;
     if (targetRegistry.remove(target.id)) removedTargetIds.push(target.id);
-    if (paired.hostIdentity) pairedStore.remove(paired.hostIdentity);
-    if (paired.machineKey) pairedStore.remove(paired.machineKey);
+    if (paired.hostIdentity) pairedIdsToRemove.add(paired.hostIdentity);
+    if (paired.machineKey) pairedIdsToRemove.add(paired.machineKey);
   }
-  for (const key of rawKeys) pairedStore.remove(key);
-  for (const deviceId of deviceIds) pairedStore.remove(deviceId);
+  for (const key of rawKeys) pairedIdsToRemove.add(key);
+  for (const deviceId of deviceIds) pairedIdsToRemove.add(deviceId);
+  removePairedMachineIds(pairedStore, pairedIdsToRemove);
   return removedTargetIds;
 }
 
@@ -205,7 +231,7 @@ export function findHandAddedLocalTargets(
 export function removeHandAddedLocalTarget(
   selectorValue: string,
   options: {
-    pairedStore?: Pick<DesktopPairedMachineStore, "remove">;
+    pairedStore?: PairedMachineRemover;
     targetRegistry?: Pick<RemoteTargetRegistry, "list" | "remove">;
   } = {},
 ): RemoteRuntimeTarget | null {
@@ -215,8 +241,10 @@ export function removeHandAddedLocalTarget(
   if (matches.length !== 1) return null;
   const target = matches[0]!;
   targetRegistry.remove(target.id);
-  if (target.pairedMachine?.hostIdentity) pairedStore.remove(target.pairedMachine.hostIdentity);
-  if (target.pairedMachine?.machineKey) pairedStore.remove(target.pairedMachine.machineKey);
+  const ids: string[] = [];
+  if (target.pairedMachine?.hostIdentity) ids.push(target.pairedMachine.hostIdentity);
+  if (target.pairedMachine?.machineKey) ids.push(target.pairedMachine.machineKey);
+  removePairedMachineIds(pairedStore, ids);
   return target;
 }
 
@@ -474,8 +502,13 @@ export class AccountMachineDirectoryService {
       });
       if (!this.options.skipLocalTargetPrune && dropped.length > 0) {
         try {
-          const pairedRemove = this.options.pairedStore?.remove
-            ? { remove: this.options.pairedStore.remove.bind(this.options.pairedStore) }
+          const pairedRemove: PairedMachineRemover | undefined = this.options.pairedStore?.remove
+            ? {
+              remove: this.options.pairedStore.remove.bind(this.options.pairedStore),
+              ...(typeof this.options.pairedStore.removeMany === "function"
+                ? { removeMany: this.options.pairedStore.removeMany.bind(this.options.pairedStore) }
+                : {}),
+            }
             : undefined;
           const registry = this.options.targetRegistry as Partial<Pick<RemoteTargetRegistry, "list" | "remove">> | undefined;
           const hasFullRegistry = Boolean(
@@ -491,13 +524,16 @@ export class AccountMachineDirectoryService {
             });
           } else if (pairedRemove) {
             // Bridge directory instances (agent / CTO pools) supply a pairing
-            // store without a saved-target registry; prune their pairings directly.
+            // store without a saved-target registry; prune their pairings directly
+            // in one batched store pass.
+            const ids: string[] = [];
             for (const entry of dropped) {
               const key = entry.machineKey.trim();
-              if (key) pairedRemove.remove(key);
+              if (key) ids.push(key);
               const deviceId = entry.deviceId?.trim();
-              if (deviceId) pairedRemove.remove(deviceId);
+              if (deviceId) ids.push(deviceId);
             }
+            removePairedMachineIds(pairedRemove, ids);
           }
         } catch {
           // Best-effort local cache cleanup; never fail a directory list.

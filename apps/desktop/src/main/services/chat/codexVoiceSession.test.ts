@@ -18,6 +18,7 @@ import {
   type CodexVoiceChat,
   type CodexVoiceRuntime,
 } from "./codexVoiceSession";
+import { expectedErrorKind } from "../../../shared/expectedError";
 
 const { voiceHostSpawn } = vi.hoisted(() => ({ voiceHostSpawn: vi.fn() }));
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -187,6 +188,7 @@ function nativeVoiceHarness(options: {
     sendRemoteAnswer,
     emitChatEvent,
     analytics,
+    logger,
     interrupt,
     ensureCodexThread,
     sessions,
@@ -1173,5 +1175,53 @@ describe("Codex voice ending on request", () => {
     } finally {
       await stopHostedVoiceHarness(harness, token);
     }
+  });
+
+  it("classifies post-ack SDP answer timeout as expected network error while preserving PostHog failure tracking and phase logging", async () => {
+    vi.useFakeTimers();
+    const harness = nativeVoiceHarness({ answerOnStart: false });
+    const startPromise = harness.sessions.start({ sessionId: "chat-1", sdp: "offer\r\n" });
+    const caught = startPromise.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await harness.startRequestSeen;
+    // Allow thread/realtime/start to resolve (startAcked = true), then expire ANSWER_TIMEOUT_MS (30s).
+    await vi.advanceTimersByTimeAsync(31_000);
+    const error = await caught;
+    expect(error).toBeInstanceOf(Error);
+    expect(expectedErrorKind(error)).toBe("network");
+    expect(harness.logger.warn).toHaveBeenCalledWith(
+      "agent_chat.codex_realtime_start_failed",
+      expect.objectContaining({
+        phase: "awaiting_sdp_answer",
+        startAcked: true,
+        answerTimedOut: true,
+      }),
+    );
+    expect(harness.analytics.captureInternal).toHaveBeenCalledWith(expect.objectContaining({
+      event: "ade_feature_used",
+      properties: expect.objectContaining({
+        action: "voice_conversation_started",
+        outcome: "failed",
+      }),
+    }));
+
+    // Pre-ack thread/realtime/start failure stays unexpected (not marked expected network error).
+    const preAckHarness = nativeVoiceHarness({ failRealtimeStart: true });
+    const preAckError = await preAckHarness.sessions.start({ sessionId: "chat-1", sdp: "offer\r\n" }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(preAckError).toBeInstanceOf(Error);
+    expect(expectedErrorKind(preAckError)).toBeNull();
+    expect(preAckHarness.logger.warn).toHaveBeenCalledWith(
+      "agent_chat.codex_realtime_start_failed",
+      expect.objectContaining({
+        phase: "start_request",
+        startAcked: false,
+        answerTimedOut: false,
+      }),
+    );
   });
 });

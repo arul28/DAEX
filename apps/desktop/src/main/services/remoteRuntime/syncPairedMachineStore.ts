@@ -716,13 +716,28 @@ export class DesktopPairedMachineStore {
   }
 
   remove(hostDeviceIdOrMachineKey: string): boolean {
-    const id = hostDeviceIdOrMachineKey.trim();
-    if (!id) return false;
-    const lowerId = id.toLowerCase();
+    return this.removeMany([hostDeviceIdOrMachineKey]);
+  }
+
+  /**
+   * Drops all pairings matching any of `hostDeviceIdsOrMachineKeys` in one
+   * read (and zero writes when nothing matched), avoiding 2N sync read/parse
+   * loops when pruning historical dropped machines.
+   */
+  removeMany(hostDeviceIdsOrMachineKeys: Iterable<string>): boolean {
+    const exactIds = new Set<string>();
+    const lowerIds = new Set<string>();
+    for (const raw of hostDeviceIdsOrMachineKeys) {
+      const id = raw.trim();
+      if (!id) continue;
+      exactIds.add(id);
+      lowerIds.add(id.toLowerCase());
+    }
+    if (exactIds.size === 0) return false;
     const file = this.read();
     const machines = file.machines.filter((machine) =>
-      machine.hostIdentity.deviceId !== id
-      && machine.machineKey?.trim().toLowerCase() !== lowerId
+      !exactIds.has(machine.hostIdentity.deviceId)
+      && !(machine.machineKey && lowerIds.has(machine.machineKey.trim().toLowerCase()))
     );
     if (machines.length === file.machines.length) return false;
     this.write({ version: 1, machines });

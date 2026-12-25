@@ -154,15 +154,27 @@ export function secretsExecExitCode(value: unknown): number {
 /**
  * `ade secrets exec --raw`: the command's stdout and stderr byte for byte as
  * the brain sent them back, already masked there. No status line, no JSON;
- * secrets too short to mask are still named, on stderr.
+ * warnings (secrets too short to mask, 1 MB output truncation, or timeout)
+ * are still written to stderr so callers never silently trust cut output.
  */
 export function secretsExecRawOutput(value: unknown): { stdout: string; stderr: string } {
   const result = unwrapActionEnvelope(value);
   if (!isRecord(result)) return { stdout: "", stderr: "" };
   const text = (field: unknown) => (typeof field === "string" ? field : "");
   const unmasked = Array.isArray(result.unmasked) ? result.unmasked.filter((name): name is string => typeof name === "string") : [];
-  const warning = unmasked.length ? `[daex secrets exec: too short to mask in output: ${unmasked.join(", ")}]\n` : "";
-  return { stdout: text(result.stdout), stderr: `${text(result.stderr)}${warning}` };
+  const warnings: string[] = [];
+  if (unmasked.length) {
+    warnings.push(`[daex secrets exec: too short to mask in output: ${unmasked.join(", ")}]\n`);
+  }
+  if (result.truncated === true) {
+    warnings.push("[daex secrets exec: output cut at 1 MB]\n");
+  }
+  if (result.timedOut === true) {
+    warnings.push("[daex secrets exec: timed out]\n");
+  }
+  const rawStderr = text(result.stderr);
+  const separator = rawStderr.length > 0 && warnings.length > 0 && !rawStderr.endsWith("\n") ? "\n" : "";
+  return { stdout: text(result.stdout), stderr: `${rawStderr}${separator}${warnings.join("")}` };
 }
 
 /** `ade secrets exec` in text: the command's own output (already masked), then one status line. */

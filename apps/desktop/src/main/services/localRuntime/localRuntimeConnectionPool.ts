@@ -646,6 +646,8 @@ export function parseRuntimeServiceStatusJson(stdout: string): ServiceManagerSta
     ...(typeof record.backgroundItem === "string"
       ? { backgroundItem: record.backgroundItem as ServiceManagerStatusResult["backgroundItem"] }
       : {}),
+    ...(record.timedOut === true ? { timedOut: true } : {}),
+    ...(record.unsupported === true ? { unsupported: true } : {}),
   } as ServiceManagerStatusResult;
 }
 
@@ -665,6 +667,7 @@ export function parseRuntimeServiceStatusJson(stdout: string): ServiceManagerSta
 export async function defaultQueryServiceStatusAsync(): Promise<ServiceManagerStatusResult> {
   if (process.platform !== "win32") return await getRuntimeServiceStatusAsync();
   const cliPath = resolveCliScriptPath();
+  let timedOut = false;
   const stdout = await new Promise<string | null>((resolve) => {
     let child: ChildProcess;
     try {
@@ -687,7 +690,10 @@ export async function defaultQueryServiceStatusAsync(): Promise<ServiceManagerSt
       resolve(value);
     };
     const timer = setTimeout(() => {
-      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      timedOut = true;
+      void terminateProcessTreeAsync(child, "SIGKILL").catch(() => {
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      });
       finish(null);
     }, LOCAL_RUNTIME_SERVICE_STATUS_TIMEOUT_MS);
     timer.unref?.();
@@ -717,7 +723,10 @@ export async function defaultQueryServiceStatusAsync(): Promise<ServiceManagerSt
     installed: null,
     running: null,
     path: null,
-    message: `${BRAND.NAME} background service status could not be read in this session.`,
+    timedOut,
+    message: timedOut
+      ? `${BRAND.NAME} background service status timed out in this session.`
+      : `${BRAND.NAME} background service status could not be read in this session.`,
   } as ServiceManagerStatusResult;
 }
 
@@ -1383,7 +1392,11 @@ export function parseRuntimeServiceManagerOutput(output: string): RuntimeService
 function serviceHealthState(
   status: ServiceManagerStatusResult,
 ): LocalRuntimeStatus["serviceHealth"]["state"] {
-  if (!status.ok) return status.installed == null ? "unsupported" : "error";
+  if (!status.ok) {
+    if (status.unsupported === true || /\bnot supported\b/i.test(status.message)) return "unsupported";
+    if (status.timedOut || status.installed == null) return "unknown";
+    return "error";
+  }
   if (status.installed === false) return "not_installed";
   if (status.running === true) return "running";
   if (status.installed === true) return "installed";
@@ -1438,6 +1451,8 @@ export class LocalRuntimeConnectionPool {
   // the backoff: see `serviceRepairBackoffMs`.
   private serviceRepairAttempts = 0;
   private lastServiceRepairAtMs = 0;
+  /** Active bounded repair window, cleared on exit from repair or once its deadline elapses. */
+  private activeRepair: LocalRuntimeStatus["repairing"] = null;
   // The last runtime that answered the machine endpoint with the wrong
   // identity. The update transaction reads it to tell "a new brain answered"
   // apart from "a new brain answered AND the old one is still running".
@@ -1628,6 +1643,21 @@ export class LocalRuntimeConnectionPool {
     return this.isolatedModeActive ? "isolated" : this.appFallback ? "app_fallback" : "primary";
   }
 
+  private currentActiveRepair(): LocalRuntimeStatus["repairing"] {
+    const repair = this.activeRepair;
+    if (!repair) return null;
+    if (Date.now() >= Date.parse(repair.deadlineAt)) {
+      this.activeRepair = null;
+      return null;
+    }
+    return { ...repair };
+  }
+
+  private setActiveRepair(next: LocalRuntimeStatus["repairing"]): void {
+    this.activeRepair = next;
+    this.emitRuntimeStatusChange({ onlyIfChanged: true });
+  }
+
   private statusSnapshot(): LocalRuntimeStatus {
     return {
       connectionState: this.activeClient
@@ -1650,6 +1680,7 @@ export class LocalRuntimeConnectionPool {
       versionSkew: { ...this.versionSkewStatus },
       serviceInstall: { ...this.serviceInstallStatus },
       serviceHealth: { ...this.serviceHealthStatus },
+      repairing: this.currentActiveRepair(),
     };
   }
 
@@ -2378,6 +2409,10 @@ export class LocalRuntimeConnectionPool {
         attemptStartedAt,
       };
       this.logger.warn("local_runtime.service_install_failed", { error: message });
+      this.noteBrainHistory("install_failed", {
+        reason: "error",
+        message: message.slice(0, 300),
+      });
       return;
     }
     if (result.timedOut) {
@@ -2392,6 +2427,10 @@ export class LocalRuntimeConnectionPool {
         attemptStartedAt,
       };
       this.logger.warn("local_runtime.service_install_failed", { cliPath, reason: "timeout", message });
+      this.noteBrainHistory("install_failed", {
+        reason: "timeout",
+        message: message.slice(0, 300),
+      });
       return;
     }
     const { code, stdout: output, stderr: errorOutput, parsed } = result;
@@ -3424,6 +3463,7 @@ export class LocalRuntimeConnectionPool {
     if (this.disposed) return;
     this.disposed = true;
     this.clearIsolatedRecoveryTimer();
+    this.activeRepair = null;
     this.markIsolatedMode(false, { notify: false });
     this.clearAppFallback("stopped");
     const ownedChild = this.ownedRuntimeChild;
@@ -4241,82 +4281,93 @@ export class LocalRuntimeConnectionPool {
     // Searchable across machines in Sentry Logs, never an issue: a repair is
     // how ADE recovers, and one alone is not a failure.
     forwardSignalToSentry("local_runtime.service_repair_attempt", { reason, attempt: this.serviceRepairAttempts }, reason);
-    // A compatibility failure means the service is RUNNING with the wrong
-    // identity — an older Alpha/Beta build, or one left behind by an update.
-    // The installer is idempotent: when the launchd plist/systemd unit is
-    // unchanged and the service answers, it returns "already installed and
-    // running" without restarting anything. A plain install here would
-    // therefore early-return and leave the wrong brain in place, and the
-    // connect loop below would time out into isolated no-sync mode. Only a
-    // forcing install (`ADE_FORCE_RUNTIME_SERVICE_RESTART=1`) replaces a live,
-    // responsive brain. A genuinely missing endpoint has nothing to replace, so
-    // it stays a plain install.
-    await this.installServiceBestEffort({ forceRestart: reason === "incompatible" });
-    const installStatus = this.serviceInstallStatus;
-    if (installStatus.state !== "installed") {
-      this.logger.warn("local_runtime.service_repair_skipped", {
-        socketPath,
-        reason,
-        serviceState: installStatus.state,
-        message: installStatus.message,
-      });
-      return null;
-    }
-    // The service was just (re)installed: the stale brain may still be dying
-    // and the replacement child still binding the socket. A single connect
-    // attempt lands in that churn window and strands this desktop on an
-    // isolated no-sync runtime, so keep retrying — through connect failures
-    // AND through compatibility errors from the not-yet-replaced old brain —
-    // until the repaired service is actually reachable. The budget covers a
-    // brain the installer reported as `starting`: launchd/the supervisor owns
-    // it and it will answer, so waiting is right and restarting it is not.
-    const deadline = Date.now() + LOCAL_RUNTIME_SERVICE_REPAIR_CONNECT_TIMEOUT_MS;
-    let lastError: unknown = null;
-    let repairConnectRetries = 0;
-    for (;;) {
-      // Outside the `try` on purpose: the catch below exists to absorb connect
-      // failures and keep retrying, so a disposed pool would be retried until
-      // the deadline instead of stopping here.
-      this.assertNotDisposed();
-      try {
-        await waitForSocket(socketPath, 2_000);
-        const client = await this.connectClient(socketPath, { isMachineService: true });
-        const child = this.activeRuntimePid === this.ownedRuntimeChild?.pid ? this.ownedRuntimeChild : null;
-        if (!child) this.noteServiceHandover();
-        if (!child) {
-          this.ownedRuntimeChild = null;
-          this.ownedRuntimeSocketPath = null;
-        }
-        return { client, child, socketPath };
-      } catch (error) {
-        lastError = error;
-        if (Date.now() >= deadline) break;
-        // Short and bounded (100, 200, then 300 ms): the brain this install
-        // just started answers moments after its socket binds, and a relaunch
-        // that lands on a brain's clean idle exit must reconnect within a beat
-        // of the replacement coming up, not 750 ms later.
-        repairConnectRetries += 1;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(300, 100 * repairConnectRetries)));
+    const repairBudgetMs = (this.options.serviceInstallTimeoutMs ?? LOCAL_RUNTIME_SERVICE_INSTALL_TIMEOUT_MS)
+      + LOCAL_RUNTIME_SERVICE_REPAIR_CONNECT_TIMEOUT_MS;
+    this.setActiveRepair({
+      startedAt: new Date(now).toISOString(),
+      deadlineAt: new Date(now + repairBudgetMs).toISOString(),
+      reason,
+    });
+    try {
+      // A compatibility failure means the service is RUNNING with the wrong
+      // identity — an older Alpha/Beta build, or one left behind by an update.
+      // The installer is idempotent: when the launchd plist/systemd unit is
+      // unchanged and the service answers, it returns "already installed and
+      // running" without restarting anything. A plain install here would
+      // therefore early-return and leave the wrong brain in place, and the
+      // connect loop below would time out into isolated no-sync mode. Only a
+      // forcing install (`ADE_FORCE_RUNTIME_SERVICE_RESTART=1`) replaces a live,
+      // responsive brain. A genuinely missing endpoint has nothing to replace, so
+      // it stays a plain install.
+      await this.installServiceBestEffort({ forceRestart: reason === "incompatible" });
+      const installStatus = this.serviceInstallStatus;
+      if (installStatus.state !== "installed") {
+        this.logger.warn("local_runtime.service_repair_skipped", {
+          socketPath,
+          reason,
+          serviceState: installStatus.state,
+          message: installStatus.message,
+        });
+        return null;
       }
-    }
-    if (lastError instanceof LocalRuntimeCompatibilityError) {
+      // The service was just (re)installed: the stale brain may still be dying
+      // and the replacement child still binding the socket. A single connect
+      // attempt lands in that churn window and strands this desktop on an
+      // isolated no-sync runtime, so keep retrying — through connect failures
+      // AND through compatibility errors from the not-yet-replaced old brain —
+      // until the repaired service is actually reachable. The budget covers a
+      // brain the installer reported as `starting`: launchd/the supervisor owns
+      // it and it will answer, so waiting is right and restarting it is not.
+      const deadline = Date.now() + LOCAL_RUNTIME_SERVICE_REPAIR_CONNECT_TIMEOUT_MS;
+      let lastError: unknown = null;
+      let repairConnectRetries = 0;
+      for (;;) {
+        // Outside the `try` on purpose: the catch below exists to absorb connect
+        // failures and keep retrying, so a disposed pool would be retried until
+        // the deadline instead of stopping here.
+        this.assertNotDisposed();
+        try {
+          await waitForSocket(socketPath, 2_000);
+          const client = await this.connectClient(socketPath, { isMachineService: true });
+          const child = this.activeRuntimePid === this.ownedRuntimeChild?.pid ? this.ownedRuntimeChild : null;
+          if (!child) this.noteServiceHandover();
+          if (!child) {
+            this.ownedRuntimeChild = null;
+            this.ownedRuntimeSocketPath = null;
+          }
+          return { client, child, socketPath };
+        } catch (error) {
+          lastError = error;
+          if (Date.now() >= deadline) break;
+          // Short and bounded (100, 200, then 300 ms): the brain this install
+          // just started answers moments after its socket binds, and a relaunch
+          // that lands on a brain's clean idle exit must reconnect within a beat
+          // of the replacement coming up, not 750 ms later.
+          repairConnectRetries += 1;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(300, 100 * repairConnectRetries)));
+        }
+      }
+      if (lastError instanceof LocalRuntimeCompatibilityError) {
+        this.logger.warn("local_runtime.service_repair_connect_failed", {
+          socketPath,
+          reason,
+          error: lastError.message,
+          runtimePid: lastError.pid,
+          runtimeVersion: lastError.runtimeVersion,
+          runtimeBuildHash: lastError.runtimeBuildHash,
+          runtimeDefaultRole: lastError.runtimeDefaultRole,
+        });
+        return null;
+      }
       this.logger.warn("local_runtime.service_repair_connect_failed", {
         socketPath,
         reason,
-        error: lastError.message,
-        runtimePid: lastError.pid,
-        runtimeVersion: lastError.runtimeVersion,
-        runtimeBuildHash: lastError.runtimeBuildHash,
-        runtimeDefaultRole: lastError.runtimeDefaultRole,
+        error: lastError instanceof Error ? lastError.message : String(lastError),
       });
       return null;
+    } finally {
+      this.setActiveRepair(null);
     }
-    this.logger.warn("local_runtime.service_repair_connect_failed", {
-      socketPath,
-      reason,
-      error: lastError instanceof Error ? lastError.message : String(lastError),
-    });
-    return null;
   }
 
   private isolatedRuntimeSocketPath(primarySocketPath: string): string {
@@ -4589,7 +4640,17 @@ export class LocalRuntimeConnectionPool {
     // install can early-return "already running" on the responsive-but-wrong
     // case and leave the desktop isolated forever, so this recovery always
     // asks the installer to restart.
-    await this.installServiceBestEffort({ forceRestart: true });
+    const repairBudgetMs = this.options.serviceInstallTimeoutMs ?? LOCAL_RUNTIME_SERVICE_INSTALL_TIMEOUT_MS;
+    this.setActiveRepair({
+      startedAt: new Date(now).toISOString(),
+      deadlineAt: new Date(now + repairBudgetMs).toISOString(),
+      reason: "isolated_recovery",
+    });
+    try {
+      await this.installServiceBestEffort({ forceRestart: true });
+    } finally {
+      this.setActiveRepair(null);
+    }
   }
 
   // Compatibility check with no side effects on pool state, safe to run while

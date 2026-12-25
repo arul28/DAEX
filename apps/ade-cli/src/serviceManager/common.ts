@@ -200,6 +200,10 @@ export type ServiceManagerStatusResult = {
    * anything). Absent on other platforms and when it was not read.
    */
   backgroundItem?: BackgroundItemStatus;
+  /** True when the status probe timed out before answering (unknown, not unsupported). */
+  timedOut?: boolean;
+  /** True only when this operating system has no runtime service manager at all. */
+  unsupported?: boolean;
 };
 
 /**

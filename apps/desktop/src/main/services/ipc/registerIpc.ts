@@ -11038,7 +11038,15 @@ export function registerIpc({
 
   handle(IPC.agentChatGetEventHistory, async (
     _event,
-    arg: { sessionId?: string; maxEvents?: number; maxBytes?: number; includeLeadingMessage?: boolean; afterOffset?: number; historyGeneration?: number },
+    arg: {
+      sessionId?: string;
+      maxEvents?: number;
+      maxBytes?: number;
+      includeLeadingMessage?: boolean;
+      afterOffset?: number;
+      historyGeneration?: number;
+      supersessionScope?: string;
+    },
   ): Promise<AgentChatEventHistorySnapshot> => {
     const ctx = getCtx();
     const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
@@ -11065,14 +11073,16 @@ export function registerIpc({
         : undefined;
     const afterOffset = Number.isSafeInteger(arg?.afterOffset) && (arg.afterOffset as number) > 0 ? arg.afterOffset : undefined;
     const historyGeneration = Number.isSafeInteger(arg?.historyGeneration) ? arg.historyGeneration : undefined;
-    const options = maxEvents != null || maxBytes != null || afterOffset != null
-      ? {
-          ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
-          ...(maxEvents != null ? { maxEvents } : {}),
-          ...(maxBytes != null ? { maxBytes } : {}),
-          ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
-        }
+    const supersessionScope = typeof arg?.supersessionScope === "string" && arg.supersessionScope.trim().length > 0
+      ? arg.supersessionScope.trim().slice(0, 128)
       : undefined;
+    const options = {
+      ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
+      ...(maxEvents != null ? { maxEvents } : {}),
+      ...(maxBytes != null ? { maxBytes } : {}),
+      ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
+      ...(supersessionScope != null ? { supersessionScope } : {}),
+    };
     return await service.getChatEventHistory(sessionId, options);
   });
 
@@ -11101,11 +11111,15 @@ export function registerIpc({
       typeof value === "number" && Number.isFinite(value) ? value : undefined;
     const aroundSequence = finite(arg?.aroundSequence);
     const afterOffset = finite(arg?.afterOffset);
+    const supersessionScope = typeof arg?.supersessionScope === "string" && arg.supersessionScope.trim().length > 0
+      ? arg.supersessionScope.trim().slice(0, 128)
+      : undefined;
     return await service.getChatEventHistoryPage(sessionId, {
       beforeOffset,
       ...(maxBytes != null ? { maxBytes } : {}),
       ...(aroundSequence != null ? { aroundSequence } : {}),
       ...(afterOffset != null ? { afterOffset } : {}),
+      ...(supersessionScope != null ? { supersessionScope } : {}),
     });
   });
 
