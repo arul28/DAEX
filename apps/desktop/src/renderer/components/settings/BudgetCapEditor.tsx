@@ -564,7 +564,8 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "failed" | "unavailable">("loading");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [pendingAliasCleanup, setPendingAliasCleanup] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const savingRef = useRef(false);
@@ -574,7 +575,7 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
     const store = window.ade?.accountSettings;
     if (!store) {
       setStatus("failed");
-      setError(`${BRAND.NAME} can't reach your account settings here.`);
+      setLoadError(`${BRAND.NAME} can't reach your account settings here.`);
       return;
     }
     let cancelled = false;
@@ -607,10 +608,11 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
           projectZone: project?.timeZone ?? null,
           allZone: everywhere?.timeZone ?? null,
         });
+        setLoadError(null);
         setStatus("ready");
       } catch (caught) {
-        if (cancelled) return;
-        setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not load the spend cap.`);
+        if (cancelled || savingRef.current) return;
+        setLoadError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not load the spend cap.`);
         // Once the editor has loaded, keep status "ready" across transient refresh
         // failures (for example after a partial save) so Save retries still work.
         setStatus((current) => (current === "ready" ? "ready" : "failed"));
@@ -641,7 +643,8 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
     savingRef.current = true;
     deferredReloadRef.current = false;
     setSaving(true);
-    setError(null);
+    setSaveError(null);
+    setLoadError(null);
     let wroteAny = false;
     let inAliasCleanup = false;
     let triggeredReload = false;
@@ -691,7 +694,7 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       setReloadNonce((value) => value + 1);
     } catch (caught) {
       if (inAliasCleanup) setPendingAliasCleanup(true);
-      setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not save the spend cap.`);
+      setSaveError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not save the spend cap.`);
       // If an earlier scope write succeeded before a later one failed, reload
       // the true server state so Reset and dirty checks stay accurate.
       if (wroteAny) {
@@ -708,6 +711,8 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
     }
   }, [keysId, loaded, pendingAliasCleanup, status, writeKey]);
 
+  const error = saveError ?? loadError;
+
   if (status === "unavailable") return <ComputerSpendCap reason="account_unavailable" />;
   if (status === "loading" && !loaded) return <BudgetLoading />;
   if (status === "failed" && !loaded) {
@@ -715,7 +720,7 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       <BudgetLoadFailed
         message={error}
         onRetry={() => {
-          setError(null);
+          setLoadError(null);
           setReloadNonce((value) => value + 1);
         }}
       />
@@ -731,7 +736,10 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       spendHint={spendHint}
       saving={saving}
       saveError={error}
-      onResetError={!pendingAliasCleanup ? () => setError(null) : null}
+      onResetError={!pendingAliasCleanup ? () => {
+        setSaveError(null);
+        setLoadError(null);
+      } : null}
       onSave={onSave}
     />
   );
