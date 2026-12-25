@@ -1589,7 +1589,7 @@ struct CloudServerFree: Decodable, Equatable {
 
 /// The agent's size request a move answers, as the move's record keeps it:
 /// the card's id, the asking chat, and that chat's pin
-/// (`SyncService.cloudTierRequestChatPin`).
+/// (`SyncService.cloudTierRequestChat`).
 struct CloudMoveChatRequest {
   let requestId: String
   let chatSessionId: String
@@ -1687,24 +1687,40 @@ func cloudMove(of instanceId: String, in moves: some Sequence<CloudServerMove>) 
   return mine.first { !$0.isSettled } ?? mine.first
 }
 
+/// Where the asking chat is before its computer changes (`SyncService.cloudTierRequestChat`).
+struct CloudTierRequestChat: Equatable {
+  /// Its DAEX Cloud computer's account machine key.
+  let machineKey: String
+  /// Empty for a personal chat: its machine finds it by its id alone.
+  let projectId: String
+  let rootPath: String
+  /// The chat as a move's record keeps it; nil where it can't be named so, like a personal chat.
+  let pin: [String: String]?
+}
+
 /// The asking chat once its own computer moved: it went along, so from the move's end on it is
 /// reached on the new computer, never the deleted one (desktop's `cloudTierRequestChatMachineKey`).
 struct CloudTierRequestMovedChat: Equatable {
-  /// The new computer's account machine key.
-  let machineKey: String
+  private let targetMachineKey: String?
+  private let targetInstanceId: String?
   let projectId: String
   let rootPath: String
 
-  /// `pin` is the chat's, read before the move (`SyncService.cloudTierRequestChatPin`). Nil while the
+  /// `sourceKey` is the old computer's own machine key, for a move's record without one. Nil while the
   /// move runs or settles, when the old computer stays, and for a chat on another computer.
-  init?(_ move: CloudServerMove, pin: [String: String]?) {
-    guard move.landed, let target = move.targetMachineKey,
-          let pin, let pinned = pin["targetId"], pinned.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) else { return nil }
-    let chatKey = pinned.dropFirst(ADECloudMachine.savedFleetKeyPrefix.count).lowercased()
-    guard chatKey == move.sourceMachineKey?.lowercased() || chatKey == target.lowercased() else { return nil }
-    machineKey = target
-    projectId = pin["projectId"] ?? ""
-    rootPath = pin["rootPath"] ?? ""
+  init?(_ move: CloudServerMove, sourceKey: String?, chat: CloudTierRequestChat?) {
+    guard move.landed, let chat else { return nil }
+    let chatKey = chat.machineKey.lowercased()
+    guard chatKey == (move.sourceMachineKey ?? sourceKey)?.lowercased() || chatKey == move.targetMachineKey?.lowercased() else { return nil }
+    targetMachineKey = move.targetMachineKey
+    targetInstanceId = move.targetInstanceId
+    projectId = chat.projectId
+    rootPath = chat.rootPath
+  }
+
+  /// The new computer's account machine key: the move's, else its row's in the account's computers.
+  func machineKey(in computers: [CloudServerInstance]) -> String? {
+    targetMachineKey ?? computers.first { $0.id == targetInstanceId }?.machineKey
   }
 }
 
@@ -2064,8 +2080,9 @@ extension CloudServerClient {
   /// the computer restarts at the new CPU and memory. A computer that was
   /// awake and comes back asleep is woken, as the desktop's wait does. A
   /// change to the other kind (standard ↔ full) is a move to a new computer
-  /// (`startMove`), never this.
-  func changeSize(instanceId: String, to tier: CloudPhoneTier) async -> CloudComputerOutcome {
+  /// (`startMove`), never this. `fromKey` is the size a request says it has,
+  /// for a computer whose row names no kind (`cloudSizeKindNow`).
+  func changeSize(instanceId: String, to tier: CloudPhoneTier, fromKey: String? = nil) async -> CloudComputerOutcome {
     func fail(_ message: String) -> CloudComputerOutcome { CloudComputerOutcome(ok: false, message: message) }
     let box: CloudServerInstance
     do {
@@ -2075,7 +2092,7 @@ extension CloudServerClient {
     } catch {
       return fail(cloudServerFailureMessage(error))
     }
-    guard !box.isMac, let kind = cloudSizeKind(computerType: box.type) else {
+    guard !box.isMac, let kind = cloudSizeKindNow(computerType: box.type, fromKey: fromKey) else {
       return fail(box.isMac ? CloudMacWords.unsupportedSentence("resize") : cloudUnknownKindSentence)
     }
     guard kind == tier.kind else { return fail(cloudPhoneKindChangeReason(to: tier)) }

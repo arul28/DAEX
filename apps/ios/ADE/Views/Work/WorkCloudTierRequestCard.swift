@@ -93,10 +93,9 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   @Published private(set) var runs: [String: WorkCloudTierRequestRun] = [:]
   /// The computers read here, by id: for a card whose computer isn't in the phone's list.
   @Published private(set) var computers: [String: CloudServerInstance] = [:]
-  /// The computers a change of this phone runs on, from the tap until the restart or move ended.
-  private var changing: Set<String> = []
   /// The chats being told how their change ended, by request. A new answer to the request ends
-  /// its telling: a late "failed" must not land on the change that runs then.
+  /// its telling: a late "failed" must not land on the change that runs then. A tap that changes
+  /// nothing leaves it.
   private var tellings: [String: Task<Void, Never>] = [:]
 
   /// A chat the phone couldn't tell how its change ended is tried again after
@@ -121,20 +120,24 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     computers[instanceId] = box
   }
 
+  private static let busySentence = "Another action is still running on this computer. Try again when it's done."
+
   private func refuse(_ facts: WorkCloudTierRequestFacts, _ sentence: String) {
     runs[facts.requestId] = .failed(sentence)
     ADEHaptics.error()
   }
 
   /// Keep the size: the agent is told, on the chat's own machine. Not while
-  /// this phone changes that computer: the answer would be untrue.
+  /// that computer changes, from any screen or device: the answer would be untrue.
   func keepSize(_ facts: WorkCloudTierRequestFacts, sessionId: String) async {
     guard !isWorking(facts.requestId), let sync = SyncService.shared else { return }
-    guard !changing.contains(facts.instanceId) else {
-      return refuse(facts, "\(facts.computerName) is changing its size now. Answer again when it's done.")
+    guard !CloudComputerActions.shared.isRunning(facts.instanceId) else { return refuse(facts, Self.busySentence) }
+    runs[facts.requestId] = .working("Telling the agent…")
+    // The server runs a move on its own: only it knows of one started elsewhere. Unread, the answer goes on.
+    if let moves = try? await sync.cloudServerClient()?.moves(), cloudMove(of: facts.instanceId, in: moves)?.isSettled == false {
+      return refuse(facts, "\(facts.computerName) is moving to a new computer now. Answer again when it's done.")
     }
     tellings.removeValue(forKey: facts.requestId)?.cancel()
-    runs[facts.requestId] = .working("Telling the agent…")
     do {
       try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "dismiss")
       runs[facts.requestId] = .done("You kept \(facts.computerName) at its size.")
@@ -163,14 +166,11 @@ final class WorkCloudTierRequestRuns: ObservableObject {
   /// change when it was tapped: a move the person didn't confirm never starts.
   func changeNow(_ facts: WorkCloudTierRequestFacts, sessionId: String, said: CloudSizeChange?) async {
     guard !isWorking(facts.requestId), let sync = SyncService.shared else { return }
-    tellings.removeValue(forKey: facts.requestId)?.cancel()
     runs[facts.requestId] = .working("Starting the change…")
 
-    var result = ChangeResult.refused("Another action is still running on this computer. Try again when it's done.")
+    var result = ChangeResult.refused(Self.busySentence)
     // `run` ends with the restart or the move: telling the chat can take minutes more, and holds nothing.
     let outcome = await CloudComputerActions.shared.run(instanceId: facts.instanceId, using: sync) { client in
-      changing.insert(facts.instanceId)
-      defer { changing.remove(facts.instanceId) }
       result = await change(facts, sessionId: sessionId, said: said, sync: sync, client: client)
       return CloudComputerOutcome(ok: true, message: "")
     }
@@ -231,7 +231,9 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     let from = box.resources.map { CloudComputerShape(type: box.type, cpu: $0.cpu, memoryGb: $0.memory) }
     if let refusal = cloudSizeDiskRefusal(tier, change: change, diskGb: box.resources?.disk, from: from) { return .refused(refusal) }
 
+    // From here the change runs: what the chat was still being told of the last one is over.
     func sayYes() async {
+      tellings.removeValue(forKey: facts.requestId)?.cancel()
       do {
         try await sync.answerCloudTierRequest(chatSessionId: sessionId, requestId: facts.requestId, answer: "now")
       } catch {
@@ -244,7 +246,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
       runs[facts.requestId] = .working("Changing \(facts.computerName) to \(tier.label). It restarts on the new size.")
       // The yes first, while the chat's computer is still up.
       await sayYes()
-      let result = await client.changeSize(instanceId: facts.instanceId, to: tier)
+      let result = await client.changeSize(instanceId: facts.instanceId, to: tier, fromKey: facts.fromSizeKey)
       let end = result.ok
         ? await waitForSize(client: client, facts: facts, tier: tier, wasAwake: box.status == "running")
         : CloudTierRequestEnd(outcome: "failed", error: cloudPhoneWords(result.message) ?? result.message)
@@ -253,9 +255,9 @@ final class WorkCloudTierRequestRuns: ObservableObject {
 
     runs[facts.requestId] = .working("Moving \(facts.computerName) to \(tier.withArticle). It takes a few minutes.")
     // Read before the move: after it, the chat's computer is another one.
-    let pin = sync.cloudTierRequestChatPin(sessionId: sessionId)
+    let chat = sync.cloudTierRequestChat(sessionId: sessionId)
     // The request rides on the move's record, so the desktop and the web tell the chat too.
-    let request = pin.map { CloudMoveChatRequest(requestId: facts.requestId, chatSessionId: sessionId, pin: $0) }
+    let request = chat?.pin.map { CloudMoveChatRequest(requestId: facts.requestId, chatSessionId: sessionId, pin: $0) }
     let moveId = UUID().uuidString.lowercased()
     var record: CloudServerMove
     do {
@@ -277,7 +279,7 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     await sayYes()
     record = await followMove(record, client: client, facts: facts)
     guard let end = CloudTierRequestEnd(record) else { return .running }
-    return .ended(end, tier: tier, landed: record.landed, moved: CloudTierRequestMovedChat(record, pin: pin))
+    return .ended(end, tier: tier, landed: record.landed, moved: CloudTierRequestMovedChat(record, sourceKey: box.machineKey, chat: chat))
   }
 
   /// A resize the server took, followed until the computer reads the new CPU

@@ -1027,7 +1027,10 @@ extension SyncService {
 
   /// The fleet key of the new computer a chat moved to, connected (paired and woken when needed).
   private func connectMovedChatComputer(_ moved: CloudTierRequestMovedChat) async throws -> String {
-    let fleetKey = cloudFleetKey(accountMachineKey: moved.machineKey)
+    guard let machineKey = moved.machineKey(in: cloudServerInstances) else {
+      throw NSError(domain: "ADE", code: 47, userInfo: [NSLocalizedDescriptionKey: "The new computer isn't connected yet."])
+    }
+    let fleetKey = cloudFleetKey(accountMachineKey: machineKey)
     let connected = fleetKey == focusedMachineKey ? connectionState == .connected : machineFleet?.hasLink(fleetKey) == true
     if connected { return fleetKey }
     guard await wakeCloudComputer(fleetKey: fleetKey, reason: .userCommand) else {
@@ -1038,36 +1041,35 @@ extension SyncService {
     return fleetKey
   }
 
-  /// The asking chat as a move's record keeps it (`requestedByChatPin`): a
-  /// saved-chat pin that names the chat's ADE Cloud computer by its account
-  /// key (`cloud-saved:<key>`), as the desktop and ADE Web read it. Whoever
+  /// The asking chat on its ADE Cloud computer; nil for a chat on none. Its
+  /// `pin` is how a move's record keeps it (`requestedByChatPin`): a
+  /// saved-chat pin that names that computer by its account key
+  /// (`cloud-saved:<key>`), as the desktop and ADE Web read it. Whoever
   /// follows the move there tells the chat on the new computer, after the
-  /// phone closes too. Nil for a chat on no ADE Cloud computer or with no project.
-  func cloudTierRequestChatPin(sessionId: String) -> [String: String]? {
+  /// phone closes too. No pin for a chat with no project.
+  func cloudTierRequestChat(sessionId: String) -> CloudTierRequestChat? {
     guard let key = chatThreadKey(for: sessionId), isCloudFleetKey(key.machineKey),
           let accountKey = cloudAccountMachineKey(fleetKey: key.machineKey).flatMap({ nonEmptyTrimmed($0) }) else { return nil }
-    if let botId = botChatId(for: sessionId) {
-      return [
-        "kind": "remote",
-        "targetId": "cloud-saved:\(accountKey)",
-        "projectId": botTierRequestScopeProjectId(for: botId),
-        "rootPath": "",
-      ]
-    }
+    let botId = botChatId(for: sessionId)
     let projectId: String
-    let rootPath: String?
-    switch key.scope {
-    case .crossProject(let id, let root):
-      projectId = id
-      rootPath = root
-    case .project(let id):
-      projectId = id
-      rootPath = activeProjectRootPath
-    case .personal:
-      return nil
+    let rootPath: String
+    if let botId {
+      projectId = botTierRequestScopeProjectId(for: botId)
+      rootPath = ""
+    } else {
+      switch key.scope {
+      case .crossProject(let id, let root): (projectId, rootPath) = (id, root)
+      case .project(let id): (projectId, rootPath) = (id, activeProjectRootPath ?? "")
+      case .personal: (projectId, rootPath) = ("", "")
+      }
     }
-    guard let projectId = nonEmptyTrimmed(projectId), let rootPath = rootPath.flatMap({ nonEmptyTrimmed($0) }) else { return nil }
-    return ["kind": "remote", "targetId": "cloud-saved:\(accountKey)", "projectId": projectId, "rootPath": rootPath]
+    let named = botId != nil || (nonEmptyTrimmed(projectId) != nil && nonEmptyTrimmed(rootPath) != nil)
+    return CloudTierRequestChat(
+      machineKey: accountKey,
+      projectId: projectId,
+      rootPath: rootPath,
+      pin: named ? ["kind": "remote", "targetId": "cloud-saved:\(accountKey)", "projectId": projectId, "rootPath": rootPath] : nil
+    )
   }
 
   /// Whether the account pays for ADE Cloud, or nil while that can't be read

@@ -219,25 +219,32 @@ final class CloudSizesTests: XCTestCase {
   /// The end of a move is told to the asking chat on the new computer: the old one is deleted, so an
   /// answer sent there never arrives and the agent waits for it.
   func testTheAskingChatIsToldOnTheComputerItMovedTo() throws {
-    func pin(_ key: String) -> [String: String] {
-      ["kind": "remote", "targetId": "cloud-saved:\(key)", "projectId": "p1", "rootPath": "/home/daex/repo"]
+    func chat(_ key: String, project: String = "p1") -> CloudTierRequestChat {
+      CloudTierRequestChat(machineKey: key, projectId: project, rootPath: project.isEmpty ? "" : "/home/daex/repo", pin: nil)
     }
-    func ended(_ state: String, step: String = "done", deleted: Bool) throws -> CloudServerMove {
-      let json = #"{"moveId":"m1","sourceInstanceId":"old","targetInstanceId":"new","sourceMachineKey":"key-old","targetMachineKey":"key-new","to":"full","state":"\#(state)","step":"\#(step)","sourceDeleted":\#(deleted)}"#
+    func ended(_ state: String, step: String = "done", deleted: Bool, keys: String = #""sourceMachineKey":"key-old","targetMachineKey":"key-new","#) throws -> CloudServerMove {
+      let json = #"{"moveId":"m1","sourceInstanceId":"old","targetInstanceId":"new",\#(keys)"to":"full","state":"\#(state)","step":"\#(step)","sourceDeleted":\#(deleted)}"#
       return try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8))
     }
     for move in [try ended("done", deleted: true), try ended("failed", deleted: true)] {
-      let chat = try XCTUnwrap(CloudTierRequestMovedChat(move, pin: pin("KEY-OLD")))
-      XCTAssertEqual([chat.machineKey, chat.projectId, chat.rootPath], ["key-new", "p1", "/home/daex/repo"])
-      XCTAssertNil(CloudTierRequestMovedChat(move, pin: pin("another")), "a chat on another computer stays where it is")
-      XCTAssertNil(CloudTierRequestMovedChat(move, pin: nil))
+      let moved = try XCTUnwrap(CloudTierRequestMovedChat(move, sourceKey: nil, chat: chat("KEY-OLD")))
+      XCTAssertEqual([moved.machineKey(in: []), moved.projectId, moved.rootPath], ["key-new", "p1", "/home/daex/repo"])
+      let personal = try XCTUnwrap(CloudTierRequestMovedChat(move, sourceKey: nil, chat: chat("key-old", project: "")), "a personal chat moves along too")
+      XCTAssertEqual([personal.machineKey(in: []), personal.projectId], ["key-new", ""])
+      XCTAssertNil(CloudTierRequestMovedChat(move, sourceKey: "key-old", chat: chat("another")), "a chat on another computer stays where it is")
+      XCTAssertNil(CloudTierRequestMovedChat(move, sourceKey: "key-old", chat: nil))
     }
+    // A record without the keys: the computers' own rows name them.
+    let unnamed = try XCTUnwrap(CloudTierRequestMovedChat(try ended("done", deleted: true, keys: ""), sourceKey: "Key-Old", chat: chat("key-old")))
+    let new = try JSONDecoder().decode(CloudServerInstance.self, from: Data(#"{"id":"new","status":"running","metadata":{"ade_machine_key":"key-new"}}"#.utf8))
+    XCTAssertEqual(unnamed.machineKey(in: [new]), "key-new")
+    XCTAssertNil(unnamed.machineKey(in: []), "not in the lists yet: tried again, never sent to the old computer")
     // The old computer stays, or may still: its chat is there.
     for move in [
       try ended("failed", deleted: false), try ended("cancelled", deleted: false),
       try ended("failed", step: "undo", deleted: true), try ended("copying", step: "copy", deleted: false),
     ] {
-      XCTAssertNil(CloudTierRequestMovedChat(move, pin: pin("key-old")), move.state)
+      XCTAssertNil(CloudTierRequestMovedChat(move, sourceKey: "key-old", chat: chat("key-old")), move.state)
     }
   }
 
