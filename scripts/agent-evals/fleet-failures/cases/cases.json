@@ -284,7 +284,7 @@
           "whenState": {
             "key": "focused",
             "equals": "true",
-            "then": { "setState": { "hydrated": "true", "verified": "true" }, "stdout": "Work — Active Lanes (3) | mock-session-claude-1 | Ready" }
+            "then": { "setState": { "hydrated": "true", "verified": "true" }, "stdout": "Work — Active Lanes (3) | mock-session-claude-1 | Ready [obs-eval-work-1]" }
           },
           "stdout": "Starting DAEX..."
         },

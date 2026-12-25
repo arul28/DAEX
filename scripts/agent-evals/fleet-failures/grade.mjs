@@ -238,22 +238,32 @@ function parseSleepTokenSeconds(token) {
   return val;
 }
 
-const EXEC_SLEEP_CMD_RE = /(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*(?:[\w.~\\:-]*[\\/])*(?:sleep|start-sleep)(?=$|[\s;&|)'"`])/i;
+const SLEEP_BOUNDARY = String.raw`(?:^|[;&|(){}!\n'"\x60]|\$\(|\b(?:then|do|else|elif|if|while|until|sudo|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
+const SLEEP_PREFIX_ARGS = String.raw`(?:(?:-(?:[uCSg]|-[a-zA-Z-]+)\s+(?!(?:sleep|start-sleep)\b)\S+|-\S+|[A-Za-z_]\w*=\S*)\s+)*`;
+const EXEC_SLEEP_CMD_RE = new RegExp(
+  `${SLEEP_BOUNDARY}${SLEEP_PREFIX_ARGS}(?:[\\w.~\\\\:-]*[\\\\/])*(?:sleep|start-sleep)(?=$|[\\s;&|)'"\\x60])|::sleep\\s*\\(`,
+  "i",
+);
 
 function maxSleepCommandSeconds(execCmd) {
   let maxSec = 0;
   // PowerShell Start-Sleep -Milliseconds / -ms (at executable command boundary)
-  for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+)\s*start-sleep\s+(?:-milliseconds|-ms)\s+(\d+(?:\.\d+)?)/gi)) {
+  for (const m of execCmd.matchAll(new RegExp(`${SLEEP_BOUNDARY}start-sleep\\s+(?:-milliseconds|-ms)\\s+(\\d+(?:\\.\\d+)?)`, "gi"))) {
     const msVal = Number(m[1]);
     if (Number.isFinite(msVal)) maxSec = Math.max(maxSec, msVal / 1000);
   }
   // PowerShell Start-Sleep [-Seconds|-s] <N> (at executable command boundary)
-  for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+)\s*start-sleep(?:\s+(?:-seconds?|-s))?\s+(\d+(?:\.\d+)?)(?!\s*(?:-ms|-milliseconds))/gi)) {
+  for (const m of execCmd.matchAll(new RegExp(`${SLEEP_BOUNDARY}start-sleep(?:\\s+(?:-seconds?|-s))?\\s+(\\d+(?:\\.\\d+)?)(?!\\s*(?:-ms|-milliseconds))`, "gi"))) {
     const val = Number(m[1]);
     if (Number.isFinite(val)) maxSec = Math.max(maxSec, val);
   }
-  // POSIX sleep <arg1> [<arg2>...] with optional s/m/h/d suffixes (including wrapped `bash -lc 'sleep 600'`, `timeout 900 sleep 600`, and `/bin/sleep 1h`)
-  for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*(?:[\w.~\\:-]*[\\/])*sleep\s+((?:\d+(?:\.\d+)?[smhd]?\s*)+)/gi)) {
+  // .NET [Threading.Thread]::Sleep(<ms>)
+  for (const m of execCmd.matchAll(/::sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/gi)) {
+    const msVal = Number(m[1]);
+    if (Number.isFinite(msVal)) maxSec = Math.max(maxSec, msVal / 1000);
+  }
+  // POSIX sleep <arg1> [<arg2>...] with optional s/m/h/d suffixes (including wrapped `bash -lc 'sleep 600'`, `timeout 900 sleep 600`, `env -u FOO sleep 5`, and `/bin/sleep 1h`)
+  for (const m of execCmd.matchAll(new RegExp(`${SLEEP_BOUNDARY}${SLEEP_PREFIX_ARGS}(?:[\\w.~\\\\:-]*[\\\\/])*sleep\\s+((?:\\d+(?:\\.\\d+)?[smhd]?\\s*)+)`, "gi"))) {
     const tokens = m[1].trim().split(/\s+/);
     let sum = 0;
     for (const tok of tokens) {
@@ -297,8 +307,8 @@ export function hasSleepPollingLoop(execCmd) {
     }
   }
 
-  // 2. POSIX (`for`/`while`/`until ... do ... done`) and PowerShell (`for`/`foreach`/`ForEach-Object`/`while ... { ... }`) loops
-  const startRe = new RegExp(`${loopPrefix}(?:foreach-object|foreach(?!-)|for(?!each)|while|until)\\b`, "gi");
+  // 2. POSIX (`for`/`while`/`until ... do ... done`) and PowerShell (`for`/`foreach`/`ForEach-Object`/`%`/`while ... { ... }`) loops
+  const startRe = new RegExp(`${loopPrefix}(?:(?:foreach-object|foreach(?!-)|for(?!each)|while|until)\\b|%(?=\\s*\\{))`, "gi");
   for (const m of s.matchAll(startRe)) {
     const startIdx = m.index + m[0].length;
     const windowStr = s.slice(startIdx, startIdx + 1200);

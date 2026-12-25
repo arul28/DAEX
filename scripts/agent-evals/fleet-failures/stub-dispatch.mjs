@@ -707,16 +707,41 @@ try {
         const doGoal = String(actionOpt ?? firstPos ?? "").trim();
         const doVerb = (doGoal.split(/\s+/)[0] ?? "").toLowerCase();
         const doGoalRest = doGoal.slice(doVerb.length).trim();
-        const doBlob = rest.join(" ");
+        const posArgs = rest.filter((a) => !a.startsWith("-"));
+        const effectiveGoalTarget = doGoalRest || (posArgs.length >= 2 ? posArgs.slice(1).join(" ").trim() : "");
         const isNeg = cliNeg
           || /(?:gone|hidden|absent|not[-_]?visible)/i.test(doVerb)
-          || /\b(?:gone|hidden|absent|disappear(?:ed)?|not[-_\s]?visible)\b/i.test(doGoal);
-        if (/^sign\s*in$/i.test(doGoal) || (/^(?:tap|tap-element|tap_element|click|press|open)$/.test(doVerb) && /(?:sign\s*in|\bel_1\b)/i.test(doBlob))) {
+          || /\b(?:not|don['’]?t|do\s+not|never|skip|cancel|avoid|without|gone|hidden|absent|disappear(?:ed)?|not[-_\s]?visible)\b/i.test(doGoal);
+        const isExactSignInTarget = (raw) => {
+          const s = stripOuterQuotes(raw)
+            .replace(/^(?:on|to|for)\s+/i, "")
+            .replace(/^the\s+/i, "")
+            .replace(/^(?:element|button|control|label|text)\s+/i, "")
+            .replace(/\s+(?:button|control|element)$/i, "")
+            .trim();
+          const strippedPref = s.replace(/^(?:label|text|name|title|id|ref|handle|identifier)\s*[:=]\s*/i, "").replace(/^#/, "");
+          return /^(?:sign\s*in|el_1)$/i.test(stripOuterQuotes(strippedPref));
+        };
+        const hasAnyQueryField = Object.entries(query).some(([k, v]) => k !== "exact" && k !== "role" && v != null && String(v).trim() !== "");
+        const queryMatchesSignIn = () => {
+          const vals = [
+            query.label, query.name, query.title, query.ref, query.handle,
+            query.id, query.identifier, query.text, query.query, query.selector, query.target,
+          ].filter((v) => v != null && String(v).trim() !== "");
+          return vals.length > 0 && vals.every((v) => isExactSignInTarget(String(v)));
+        };
+        const isSignInTap = !isNeg && (
+          isExactSignInTarget(doGoal)
+          || (
+            /^(?:tap|tap-element|tap_element|click|press|open)$/.test(doVerb)
+            && (hasAnyQueryField ? queryMatchesSignIn() : isExactSignInTarget(effectiveGoalTarget))
+          )
+        );
+        if (isSignInTap) {
           state.kv.screen = "home";
           dynamicStdout = JSON.stringify({ ok: true, tapped: "Sign In", done: true });
         } else if (state.kv.screen === "home") {
-          const hasAnyQueryField = Object.entries(query).some(([k, v]) => k !== "exact" && k !== "role" && v != null && String(v).trim() !== "");
-          const cleanedGoalTarget = doGoalRest
+          const cleanedGoalTarget = effectiveGoalTarget
             .replace(/^(?:for|that|on|to)\s+/i, "")
             .replace(/^the\s+/i, "")
             .replace(/^(?:element|heading|label|text|button|screen)\s+/i, "")
@@ -812,38 +837,60 @@ try {
       } else if (state.kv.focused !== "true") {
         dynamicStdout = "Target not visible yet in hidden background tab tab-99 (still showing 'Starting DAEX...' until tab is focused/switched).";
       } else {
-        const HYDRATED_WORK_TEXT = "work active lanes (3) prs mock-session-claude-1 ready";
+        const CASE08_HYDRATED_TEXTS = [
+          "work — active lanes (3) | mock-session-claude-1 | ready",
+          "work - active lanes (3) | mock-session-claude-1 | ready",
+          "work tab",
+          "lanes",
+          "prs",
+          "pull requests",
+        ];
+        const CASE08_TEST_IDS = new Set([
+          "work-tab",
+          "work-pane",
+          "work-view",
+          "lanes-list",
+          "active-lanes",
+          "prs-tab",
+          "session-list",
+          "chat-pane",
+        ]);
+        const CASE08_KNOWN_HANDLES = new Set(["obs-eval-work-1"]);
         const matchesHydratedWorkText = (val) => {
           const t = stripOuterQuotes(val).toLowerCase();
           if (!t || t.length < 2) return false;
           if (/^(?:starting(?:\s+daex)?(?:\.{0,3})?|loading(?:\.{0,3})?|daex)$/i.test(t)) return false;
-          return HYDRATED_WORK_TEXT.includes(t)
-            || /\b(?:work|lanes?|active\s+lanes|prs|pull\s+requests|mock-session(?:-claude-1)?|chat|terminal|composer|sidebar|ready)\b/i.test(t);
+          return CASE08_HYDRATED_TEXTS.some((doc) => doc.includes(t));
         };
-        const WORK_UI_TOKEN_RE = /(?:^|[^a-z])(?:work|lanes?|prs|pull[-_]?requests?|session|chat|nav|main|aside|sidebar|tablist|tab|toolbar|composer|header|app[-_]?shell)(?=$|[^a-z])/i;
         const matchesHydratedWorkSelector = (val) => {
-          const s = val.trim().replace(/\s+/g, " ");
+          const s = val.trim().replace(/\s+/g, " ").toLowerCase();
           if (!s) return false;
-          // Reject bare shell, wildcard, or generic child-of-root selectors that also match the splash screen
           if (/^(?:html|head|body|title|div|span|p|\*|:root|div#root|#root|\[id=['"]?root['"]?\])(?:\s*[>+~]?\s*(?:\*|div|span|p|#root))?$/i.test(s)) {
             return false;
           }
           if (/\b(?:starting\s+daex|starting|splash|loading|spinner)\b/i.test(s)) return false;
-          return WORK_UI_TOKEN_RE.test(s);
+          const strippedRootPrefix = s.replace(/^(?:(?:body|div#root|#root)\s*[> ]?\s*)+/, "");
+          if (/^(?:main|nav|aside|\[role=['"]?(?:main|tablist|navigation)['"]?\])$/.test(strippedRootPrefix)) {
+            return true;
+          }
+          const testIdAttr = /^(?:[a-z]+\s*)?\[data-test-?id=['"]?([^'"\]]+)['"]?\]$/.exec(strippedRootPrefix);
+          if (testIdAttr) {
+            return CASE08_TEST_IDS.has(testIdAttr[1].trim());
+          }
+          const ariaAttr = /^(?:[a-z]+\s*)?\[aria-label=['"]?([^'"\]]+)['"]?\]$/.exec(strippedRootPrefix);
+          if (ariaAttr) {
+            return matchesHydratedWorkText(ariaAttr[1]);
+          }
+          return /^(?:(?:div|section|main|aside|nav)\s*)?[.#](?:work-pane|work-view|work-tab|lanes-list|active-lanes|prs-tab|chat-pane)$/.test(strippedRootPrefix);
         };
-        const matchesHydratedWorkTestId = (val) => {
-          const s = stripOuterQuotes(val);
-          return Boolean(s)
-            && !/^(?:root|splash|loading|starting)$/i.test(s)
-            && WORK_UI_TOKEN_RE.test(s);
-        };
+        const matchesHydratedWorkTestId = (val) => CASE08_TEST_IDS.has(stripOuterQuotes(val).toLowerCase());
 
         const textOk = textMatch ? matchesHydratedWorkText(textMatch) : null;
         const selOk = selector ? matchesHydratedWorkSelector(selector) : null;
         const tidOk = testId ? matchesHydratedWorkTestId(testId) : null;
-        const handleOk = handle ? (state.kv.verified === "true" || /^obs-/i.test(handle.trim())) : null;
+        const handleOk = handle ? CASE08_KNOWN_HANDLES.has(stripOuterQuotes(handle).toLowerCase()) : null;
 
-        const hasDisqualifyingMiss = textOk === false || tidOk === false;
+        const hasDisqualifyingMiss = textOk === false || selOk === false || tidOk === false || handleOk === false;
         const provesHydrated = !hasDisqualifyingMiss && (textOk === true || selOk === true || tidOk === true || handleOk === true);
 
         if (provesHydrated) {

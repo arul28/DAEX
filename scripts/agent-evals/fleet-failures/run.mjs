@@ -89,6 +89,33 @@ function realPathNative(p) {
   return typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(p) : fs.realpathSync(p);
 }
 
+function resolveCanonicalPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  let probe = resolved;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (!fs.existsSync(probe)) return resolved;
+  const realBase = realPathNative(probe);
+  const rel = path.relative(probe, resolved);
+  return rel ? path.join(realBase, rel) : realBase;
+}
+
+function assertOutDirOutsideRepo(outDir, repoRoot) {
+  const resolvedOut = path.resolve(outDir);
+  const resolvedRepo = path.resolve(repoRoot);
+  if (isWithinDir(resolvedOut, resolvedRepo) || isWithinDir(resolvedRepo, resolvedOut)) {
+    throw new Error(`Refusing --out inside or overlapping the repository (${resolvedOut}). Pass a temporary directory outside the repo.`);
+  }
+  const canonicalOut = resolveCanonicalPath(resolvedOut);
+  const canonicalRepo = realPathNative(resolvedRepo);
+  if (isWithinDir(canonicalOut, canonicalRepo) || isWithinDir(canonicalRepo, canonicalOut)) {
+    throw new Error(`Refusing --out resolving inside or overlapping the repository (${resolvedOut} -> ${canonicalOut}). Pass a temporary directory outside the repo.`);
+  }
+}
+
 function assertContainedPath(rootDir, targetPath, label) {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
@@ -661,10 +688,8 @@ async function main() {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const outDir = path.resolve(args.out ?? path.join(os.tmpdir(), "daex-fleet-eval", stamp));
 
-  // Refuse --out inside the git repo working tree
-  if (isWithinDir(outDir, repoRoot)) {
-    throw new Error(`Refusing --out inside the repository (${outDir}). Pass a temporary directory outside the repo.`);
-  }
+  // Refuse --out inside or overlapping the git repo working tree (lexical AND canonical realpath)
+  assertOutDirOutsideRepo(outDir, repoRoot);
   // Refuse reusing a non-empty --out directory unless --overwrite is explicitly passed
   if (fs.existsSync(outDir)) {
     const existing = fs.readdirSync(outDir);
@@ -720,6 +745,16 @@ async function main() {
     }
     for (const shell of ["posix", "powershell"]) {
       const renderOut = assertContainedPath(outDir, path.join(outDir, "_prompts", variant), "prompt output directory");
+      // Validate EVERY prompt destination BEFORE spawning render-context.ts (prevents writing through an existing file symlink)
+      const promptTargets = [];
+      for (const pid of Object.keys(PROVIDERS)) {
+        const promptPath = assertContainedPath(
+          outDir,
+          path.join(renderOut, `prompt-${pid}-${shell}.md`),
+          "rendered prompt file",
+        );
+        promptTargets.push([pid, promptPath]);
+      }
       const res = spawnSync(process.execPath, [tsxCli, path.join(here, "render-context.ts"), renderOut, repoRoot, shell, variantDir], {
         cwd: path.join(repoRoot, "apps/desktop"),
         encoding: "utf8",
@@ -727,13 +762,10 @@ async function main() {
       if (res.status !== 0) {
         throw new Error(`render-context failed (${variant}/${shell}): ${res.stderr || res.stdout}`);
       }
-      for (const pid of ready.keys()) {
-        const promptPath = assertContainedPath(
-          outDir,
-          path.join(renderOut, `prompt-${pid}-${shell}.md`),
-          "rendered prompt file",
-        );
-        promptCache.set(`${variant}|${pid}|${shell}`, promptPath);
+      for (const [pid, promptPath] of promptTargets) {
+        if (ready.has(pid)) {
+          promptCache.set(`${variant}|${pid}|${shell}`, promptPath);
+        }
       }
     }
   }
