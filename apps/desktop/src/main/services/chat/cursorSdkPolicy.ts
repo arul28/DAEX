@@ -9,7 +9,7 @@ import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
 import { evaluateMcpToolApprovalPolicy, parseMcpToolName } from "../../../shared/permissionPolicy";
 import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
-import { shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
+import { folderOfCall, shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import type {
   CursorSdkAgentMode,
@@ -1130,7 +1130,10 @@ function cursorReadOnlyRequestAllowed(request: CursorSdkHookRequest): boolean {
   if (request.risk !== "shell") return false;
   const input = asRecord(request.toolInput);
   const command = readString(input?.command) ?? readString(input?.cmd);
-  return shellCommandIsReadOnlyOnPlatform(command, process.platform, { startsIn: request.cwd });
+  // A call that names no folder runs where Cursor's shell is now, which no hook says.
+  const named = input?.cwd;
+  const folder = named ? typeof named === "string" && folderOfCall(request.cwd, named) : { startsIn: request.cwd };
+  return Boolean(folder) && shellCommandIsReadOnlyOnPlatform(command, process.platform, folder || {});
 }
 
 export function denyCursorHook(reason: string): CursorSdkHookDecision {

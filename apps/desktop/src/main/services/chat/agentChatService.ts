@@ -2535,7 +2535,7 @@ import {
   policyRefusesMcpServer,
   policyToClaudeToolLists,
 } from "../../../shared/permissionPolicy";
-import { shellCommandIsReadOnlyOnPlatform, shellInvocationIsReadOnly } from "./readOnlyShellCommand";
+import { folderOfCall, shellCommandIsReadOnlyOnPlatform, shellInvocationIsReadOnly, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import {
   claudeBuiltInIsReadOnly,
   claudeToolCallAllowedInPlanMode,
@@ -19581,7 +19581,7 @@ export function createAgentChatService(args: {
     // A side chat is read-only. A call reaches this callback only when Claude
     // would ask, which a read-only command never does, so anything here that
     // is not on the side-chat list would change something.
-    if (managed.session.sideChatParentSessionId && !claudeToolCallAllowedInSideChat(toolName, input, managed.laneWorktreePath)) {
+    if (managed.session.sideChatParentSessionId && !claudeToolCallAllowedInSideChat(toolName, input, { startsIn: managed.laneWorktreePath })) {
       return { behavior: "deny", message: SIDE_CHAT_READ_ONLY_MESSAGE };
     }
 
@@ -19599,7 +19599,7 @@ export function createAgentChatService(args: {
     // recognize. Anything not on the plan allowlist is refused; read-only
     // built-ins, subagent exploration, the plan-flow tools, and shell commands
     // that only read (`git log`, `ade linear issue ADE-296`) stay usable.
-    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input, managed.laneWorktreePath)) {
+    if (isSessionInPlanMode(managed.session) && !claudeToolCallAllowedInPlanMode(toolName, input, { startsIn: managed.laneWorktreePath })) {
       logger.warn("agent_chat.plan_mode_tool_denied", {
         sessionId: managed.session.id,
         turnId: runtime.activeTurnId ?? undefined,
@@ -52370,18 +52370,21 @@ export function createAgentChatService(args: {
         return;
       }
     }
-    // Plan mode asks before every shell command. One that only reads (each of
-    // OpenCode's parsed commands passes `shellCommandIsReadOnlyOnPlatform`:
-    // `git log`, `ade linear issue ADE-296`) is answered once without a card;
-    // anything else still asks. A host policy that denies by fallback is never
-    // answered for it.
-    if (
-      category === "bash"
-      && adeOpenCodeMode(runtime.permissionMode) === "plan"
-      && resources.length > 0
-      && resources.every((resource) => shellCommandIsReadOnlyOnPlatform(resource, process.platform, { startsIn: managed.laneWorktreePath }))
-      && !permissionPolicyDeniesByFallback(managed.session)
-    ) {
+    // Plan mode asks before every shell command. One that only reads
+    // (`shellCommandIsReadOnlyOnPlatform`: `git log`, `ade linear issue
+    // ADE-296`) is answered once without a card; anything else still asks. The
+    // ask leaves out every `cd` and the call's `workdir`, so the tool call's
+    // own input is judged, and one DAEX did not see gets a card. So does every
+    // command of a host with a policy, which OpenCode cannot follow.
+    const planShellCall = (): { command: unknown; folder: ReadOnlyShellOptions | null } | null => {
+      if (category !== "bash" || adeOpenCodeMode(runtime.permissionMode) !== "plan" || managed.session.permissionPolicy) return null;
+      const callId = ask.source?.id ?? "";
+      const input = asRecord(child ? child.toolInputs.get(callId) : runtime.activeTurn?.mapper.toolInput(callId));
+      const workdir = input?.workdir ?? "";
+      return input && typeof workdir === "string" ? { command: input.command, folder: folderOfCall(managed.laneWorktreePath, workdir) } : null;
+    };
+    const shellCall = planShellCall();
+    if (shellCall?.folder && shellCommandIsReadOnlyOnPlatform(shellCall.command, process.platform, shellCall.folder)) {
       void replyToOpenCodePendingApproval(
         runtime.handle,
         { category, requestId: ask.id, sessionId: ask.sessionID, request },
@@ -53908,7 +53911,7 @@ export function createAgentChatService(args: {
           : managed.laneWorktreePath;
         const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
         if (
-          shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS })
+          shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS, cwd: planReadCwd, root: managed.laneWorktreePath })
           && !permissionPolicyDeniesByFallback(managed.session)
           && codexCommandApprovalStaysWithinRoot(
             codexContainmentRoot(managed),
@@ -61701,7 +61704,7 @@ export function createAgentChatService(args: {
           // `block`: a guard that crashes must refuse the call, not wave it through.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             const refused = input.hook_event_name === "PreToolUse"
-              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, input.cwd);
+              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, { cwd: input.cwd, root: managed.laneWorktreePath });
             if (refused) {
               return {
                 hookSpecificOutput: {
@@ -61718,7 +61721,7 @@ export function createAgentChatService(args: {
           // hook (2.1.332+) holds it to the same read-only rule.
           PreSkillShellCommand: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             const refused = input.hook_event_name === "PreSkillShellCommand"
-              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, input.cwd);
+              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, { cwd: input.cwd, root: managed.laneWorktreePath });
             if (refused) {
               return {
                 hookSpecificOutput: {
@@ -68944,10 +68947,11 @@ export function createAgentChatService(args: {
     if (!trimmedPresetId && requestedName.toLowerCase() !== "default") {
       const keyBringsModel = Boolean(requestedCredentialId?.trim()) && isHarnessPresetBody(launchingProvider);
       const listed = isAcpChatProvider(launchingProvider) ? listedAcpModel(launchingProvider, requestedName) : null;
-      // Other providers register some of the same names. Only a full id
-      // (`openai/gpt-5.5`) moves the chat to the provider that owns it.
+      // Other providers register some of the same names. For an ACP provider
+      // only a full id (`openai/gpt-5.5`) moves the chat to the provider that
+      // owns it. Any other provider also moves for a bare one (`grok-4.6`).
       const found = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
-      const moves = !listed && !keyBringsModel && found && (requestedName.includes("/") || !launchingProvider);
+      const moves = !listed && !keyBringsModel && found && (requestedName.includes("/") || !isAcpChatProvider(launchingProvider));
       const owner = moves ? resolveProviderGroupForModel(found) : launchingProvider;
       if (isAcpChatProvider(owner)) {
         const row = listed ?? (keyBringsModel ? null : await resolveAcpModelByName(owner, requestedName));
@@ -83813,9 +83817,8 @@ export function createAgentChatService(args: {
           return { kind: "approve-once", approvedInteractively: false };
         }
         // When a host permissionPolicy returned "ask" (unlisted tool or downgraded
-        // plan/sandbox-bypass request), never let implicit DAEX exemptions or
-        // coarse mode presets silently auto-approve it; only read-only shell
-        // exemptions below still apply.
+        // plan/sandbox-bypass request), never let implicit DAEX exemptions,
+        // coarse mode presets or the read-only shell rules silently auto-approve it.
         const policyRequiresAsk = policyDecision === "ask";
         // DAEX's own `daex-cto` operator tools and `daex-apps` bridge never
         // stall behind a Copilot permission card (unless denied or held for ask
@@ -83849,6 +83852,7 @@ export function createAgentChatService(args: {
         // `ade linear issue ADE-296`) runs without a card; any other still asks.
         if (
           !managedApprovalRequired
+          && !policyRequiresAsk
           && mode === "plan"
           && kind === "shell"
           && request.hasWriteFileRedirection !== true
@@ -83860,6 +83864,7 @@ export function createAgentChatService(args: {
         // A shell request that only reads runs without a card (`copilotShellRequestReadsOnly`).
         if (
           !managedApprovalRequired
+          && !policyRequiresAsk
           && copilotShellRequestReadsOnly(request, mode === "plan", target.laneWorktreePath)
           && !permissionPolicyDeniesByFallback(target.session)
         ) {

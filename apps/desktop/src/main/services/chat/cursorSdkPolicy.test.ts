@@ -138,6 +138,10 @@ describe("Cursor SDK policy", () => {
     // A plan still reads: a command that only reads runs, any other is refused.
     ["plan", "shell", { command: "ade linear issue ADE-296 --text" }, "allow", null],
     ["ask", "shell", { command: "git log --oneline -5" }, "allow", null],
+    // The folder that the call names is part of what it reads.
+    ["plan", "shell", { command: "cat local.secret.yaml", cwd: ".ade" }, "deny", null],
+    ["plan", "shell", { command: "git log -3", cwd: "src" }, "allow", null],
+    ["plan", "shell", { command: "git log -3", cwd: "~/other" }, "deny", null],
     ["plan", "shell", { command: "ade linear comment ADE-296 done" }, "deny", "read-only"],
     ["plan", "shell", { command: "git log && rm -rf src" }, "deny", "read-only"],
     ["plan", "webFetch", { url: "https://example.com" }, "allow", null],

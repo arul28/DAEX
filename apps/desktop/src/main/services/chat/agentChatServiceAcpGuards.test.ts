@@ -5,6 +5,7 @@ import {
   createMockAcpAgent,
   createService,
   loadExternalSessionEvents,
+  mockState,
   readPersistedChatState,
   tmpRoot,
 } from "./agentChatService.testHarness";
@@ -14,7 +15,8 @@ import { acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolAppro
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import { ANTIGRAVITY_PROMPT_MAX_BYTES } from "./crossProviderReplayFork";
 
-// What DAEX answers, sends or refuses for the person on an ACP chat.
+// What DAEX answers, sends or refuses for the person on an ACP chat, and on an
+// OpenCode chat in plan mode.
 // Antigravity is the provider under test: it names a shell command
 // `CommandLine`, offers only a one-time allow, drops the end of a long prompt,
 // and runs an unknown model on its own default.
@@ -61,6 +63,7 @@ describe("acpToolCallOnlyReads", () => {
     ["a Linux process's files by folder", { CommandLine: "cat fd/17", Cwd: "/proc/1234" }],
     ["a Linux process's files from a link to them", { CommandLine: "cat ../../1234/cwd/k", Cwd: "/dev/fd" }],
     ["a folder behind a link", { CommandLine: "cat notes.md", Cwd: `${LANE}/link/../src` }],
+    ["a folder that can be the person's home", { CommandLine: "cat notes.md", Cwd: "~" }],
     ["two folders compared outside the lane", { CommandLine: "git diff empty repo", Cwd: "/" }],
     ["two folders compared after a cd", { CommandLine: "cd / && git diff empty repo" }],
     ["DAEX's own data from the main checkout", { CommandLine: `cd ${LANE} && cat ../../local.secret.yaml`, Cwd: "/repo" }],
@@ -326,6 +329,8 @@ describe("Antigravity chats", () => {
       await expect(create(id, id)).rejects.toThrow(id);
     }
     await expect(service.createSession({ laneId: "lane-1", provider: "grok", model: offline.providerModelId })).rejects.toThrow("has no model");
+    // A bare name also moves a chat to its provider when the caller asked for one that is not ACP.
+    await expect(service.createSession({ laneId: "lane-1", provider: "claude", model: "", modelId: offline.providerModelId })).rejects.toThrow("has no model");
     // A session from such a model goes on with the account's default, and the chat says so.
     vi.mocked(loadExternalSessionEvents).mockResolvedValueOnce({
       events: [{ sessionId: "import-preview", timestamp: "2026-09-23T10:00:00.000Z", event: { type: "user_message", text: "Map the flow." } }],
@@ -352,5 +357,38 @@ describe("Antigravity chats", () => {
 
     const onDefault = await create("default");
     expect((await turn(onDefault.id, "hi")).status).toBe("completed");
+  });
+});
+
+describe("OpenCode chats in plan mode", () => {
+  // OpenCode's ask leaves out every `cd` and the folder of the call.
+  it("runs a read without a card only when the whole tool call reads", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({
+      laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4", opencodePermissionMode: "plan",
+    });
+    await service.sendMessage({ sessionId, text: "hello" }, { awaitDispatch: true });
+    await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done")).toBe(true));
+    const { client, publish } = mockState.openCodeServer!;
+    const sessionID = (await client.session.create.mock.results[0]!.value).id as string;
+    publish({ type: "session.execution.started", data: { sessionID } });
+    const calls: Array<[string, string, Record<string, unknown> | null]> = [
+      ["read", "git log", { command: "git log", workdir: "src" }],
+      ["left-out-cd", "cat local.secret.yaml", { command: "cd .ade && cat local.secret.yaml" }],
+      ["workdir", "cat local.secret.yaml", { command: "cat local.secret.yaml", workdir: ".ade" }],
+      ["unseen", "git log", null],
+    ];
+    for (const [id, resource, input] of calls) {
+      if (input) {
+        publish({ type: "session.tool.input.started", data: { sessionID, assistantMessageID: "m", id, name: "shell" } });
+        publish({ type: "session.tool.called", data: { sessionID, assistantMessageID: "m", id, input, executed: false } });
+      }
+      publish({ type: "permission.asked", data: { id: `ask-${id}`, sessionID, action: "shell", resources: [resource], source: { type: "tool", messageID: "m", id } } });
+    }
+    await vi.waitFor(() => {
+      expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual(["left-out-cd", "workdir", "unseen"]);
+    });
+    expect(client.permission.reply.mock.calls).toEqual([[expect.objectContaining({ requestID: "ask-read", decision: "once" })]]);
   });
 });

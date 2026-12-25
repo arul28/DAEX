@@ -370,6 +370,15 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["gh api --input payload.json repos/owner/repo", false],
     ["gh api -i repos/owner/repo", true],
     ["gh api --include repos/owner/repo", true],
+    // The browser starts, but `-w` of `run list` names a workflow.
+    ["gh pr view 12 --web", false],
+    ["gh pr view 12 -cw", false],
+    ["gh run list -w ci.yml", true],
+    ["jq --run-tests cases.txt", false],
+    ["daex mcp servers --text", true],
+    ["daex mcp servers add db --reason \"to read\"", false],
+    ["daex mcp servers --text remove db", false],
+    [`echo ${"a".repeat(30_000)}`, false],
     ["echo \"unterminated", false],
     ["", false],
   ])("%j is read-only: %s", (command, readOnly) => {
@@ -377,7 +386,13 @@ describe("shellCommandIsReadOnly (bash)", () => {
   });
 });
 
-describe("a git diff of two folders from a known folder", () => {
+it("judges a sed pattern in the time its length needs", () => {
+  const start = Date.now();
+  expect(shellCommandIsReadOnly(`sed -n 's/${"[^a]".repeat(30)}[[:x]/y/p' a.ts`, "bash")).toBe(false);
+  expect(Date.now() - start).toBeLessThan(5_000);
+});
+
+describe("folders on disk", () => {
   // Git compares two folders only when both exist, and a folder can have the name of a revision.
   const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-git-diff-")));
   for (const folder of ["HEAD", "main..dev", "repo/sub"]) fs.mkdirSync(path.join(cwd, folder), { recursive: true });
@@ -403,6 +418,73 @@ describe("a git diff of two folders from a known folder", () => {
     expect(shellCommandIsReadOnly(command, "bash", { cwd, root: cwd })).toBe(inFolder);
     expect(shellCommandIsReadOnly(command, "bash", { startsIn: cwd })).toBe(startedThere);
   });
+
+  // A project can hold a folder that git takes for a repository, with a `config` that names a program to run.
+  const project = path.join(cwd, "project");
+  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
+  for (const file of [".git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
+  fs.symlinkSync(path.join(project, "bare", "src"), path.join(project, "link"), "junction");
+  // A link of the project can also lead into DAEX's data.
+  for (const folder of [".ade/secrets", ".ade/worktrees/other"]) {
+    fs.mkdirSync(path.join(cwd, folder), { recursive: true });
+    fs.writeFileSync(path.join(cwd, folder, "key"), "x");
+    fs.symlinkSync(path.join(cwd, folder), path.join(project, path.basename(folder)), "junction");
+  }
+
+  it.each([
+    ["git status", true],
+    ["cd src && git status", true],
+    ["git -C src log -3", true],
+    ["git -C bare status", false],
+    ["git -C src -C ../bare status", false],
+    ["git -C bare/src status", false],
+    ["git -C link status", false],
+    ["git -C link/.. status", false],
+    ["git -C worktree status", false],
+    ["cd bare && git status", false],
+    ["cd nowhere; cd bare; git status", false],
+    // The agent's shell can stay there for its next command.
+    ["cd bare", false],
+    ["git -C ~+/bare status", false],
+    ["cat bare/HEAD", true],
+    ["cat other/key", true],
+    ["cd other", false],
+    ["cat secrets/key", false],
+    ["cat link/../../secrets/key", false],
+    ["cd src && jq --slurpfile a ../secrets/key .", false],
+    ["rg --file=secrets/key src", false],
+  ])("in a project with an embedded repository and links, %j is read-only: %s", (command, readOnly) => {
+    expect(shellCommandIsReadOnly(command, "bash", { cwd: project })).toBe(readOnly);
+    expect(shellCommandIsReadOnly(command, "bash", { startsIn: project })).toBe(readOnly);
+  });
+
+  it("follows the paths that PowerShell reads after a colon or in a list, and judges the folder a call starts in", () => {
+    for (const word of ["secrets/key", "-Path:secrets/key", "src/a.md,secrets/key"]) {
+      expect(shellCommandIsReadOnly(`Get-Content ${word}`, "powershell", { cwd: project }), word).toBe(false);
+    }
+    expect(shellCommandIsReadOnly("Get-Content -Path:other/key", "powershell", { cwd: project })).toBe(true);
+    // `gh` runs git too.
+    expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "bare"), root: project })).toBe(false);
+    expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "src"), root: project })).toBe(true);
+  });
+});
+
+describe("a folder inside DAEX's data", () => {
+  const lane = "/repo/.ade/worktrees/lane-1";
+  it.each([
+    [lane, "cat src/a.ts", true],
+    [lane, "cat ../../secrets/key", false],
+    [lane, "cd ../../secrets && cat key", false],
+    [lane, "rg token ../..", false],
+    ["/repo", "cat ../notes.md", true],
+    ["/repo", `git -C ${lane} log`, true],
+    // The next command could start there and go up with `..`.
+    ["/repo", `cd ${lane} && git log`, false],
+    ["/repo/.ade", "cat local.secret.yaml", false],
+  ])("from %s, %j is read-only: %s", (folder, command, readOnly) => {
+    expect(shellCommandIsReadOnly(command, "bash", { startsIn: folder, root: lane })).toBe(readOnly);
+    expect(shellCommandIsReadOnly(command, "bash", { cwd: folder, root: lane })).toBe(readOnly);
+  });
 });
 
 describe("shellCommandIsReadOnly (powershell)", () => {
@@ -417,6 +499,11 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["Write-Output @(rm x)", false],
     ["Set-Content x y", false],
     ["git log -3 > NUL", true],
+    // A look at another computer's folder sends the person's sign-in there.
+    ["Get-Content //host/share/a.md", false],
+    ["Get-ChildItem -Path:\\\\host\\share", false],
+    ["Get-Content a.md,//host/share/a.md", false],
+    ["rg '// TODO' src", true],
     ["Get-Content $path", false],
     ["git log -3 > /dev/null", false],
     ["Get-Content '.ade/*/*'", false],
@@ -473,7 +560,26 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     // The CLI is a batch file there, and `cmd.exe` reads its arguments again.
     ["daex search 'x&calc'", false],
     ["daex search 'plan mode'", true],
+    ["daex search 'x)' else '(calc'", false],
     ["cd ..\\..; git diff main..dev repo", false],
+    // PowerShell assigns to a variable without a `&`, and runs what the line can put in one of its own.
+    ["$env:DAEX_CLI_PATH = node x.js --help", false],
+    ["$env:DAEX_CLI_PATH += node x.js --help", false],
+    ["\"$DAEX_CLI_PATH\" linear issue ADE-296", true],
+    ["& $DAEX_CLI_PATH help x", false],
+    ["echo powershell -OutVariable DAEX_CLI_PATH", false],
+    ["Get-Content a.md -ov x", false],
+    ["ls -PipelineVariable:x", false],
+    // A Cygwin program (Git for Windows' `sed`) reads its arguments again.
+    ["sed \"s'!^!calc;!e'';s'b'c'\" a.md", false],
+    ["sed 's/A{B,/}/;s/e;p;/x/p' a.md", false],
+    ["sed 's/x(y\\\\/1/;s/e;p;/x/p' a.md", false],
+    ["sort '@args.txt'", false],
+    ["grep 'call(' a.ts", true],
+    ["rg 'call\\(' src", true],
+    ["git log --grep 'it''s'", true],
+    ["sort in.txt /R/O out.txt", false],
+    ["git diff a\u180e--output=x", false],
   ])("%j is read-only: %s", (command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "powershell")).toBe(readOnly);
   });
@@ -508,10 +614,22 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
 });
 
 describe("shellInvocationIsReadOnly", () => {
+  // `c:/windows/bash` is a path in the working folder where drives have no letters.
   it.each([
-    ["/bin/zsh -lc 'ade linear issue ADE-296 --text'", true],
+    ["linux", "/bin/zsh -lc 'ade linear issue ADE-296 --text'", true],
+    ["linux", "c:/windows/system32/bash -c \"git log\"", false],
+    ["linux", "/bin/tools/bash -c \"git log\"", false],
+    ["win32", "\"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -Command \"ade linear issue ADE-296\"", true],
+    ["win32", "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"git log -3\"", true],
+    ["win32", "C:/Windows/Temp/bash.exe -c \"git log\"", false],
+    ["win32", "C:/Windows/System32/spool/drivers/color/bash.exe -c \"git log\"", false],
+    ["win32", "/bin/bash -c \"git log\"", false],
+  ] as const)("on %s %j is read-only: %s", (platform, command, readOnly) => {
+    expect(shellInvocationIsReadOnly(command, platform)).toBe(readOnly);
+  });
+
+  it.each([
     ["bash -c \"git log -3\"", true],
-    ["\"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -Command \"ade linear issue ADE-296\"", true],
     ["pwsh -NoProfile -ExecutionPolicy Bypass -Command \"Get-Content a.txt\"", true],
     ["ade linear issue ADE-296", true],
     ["/bin/zsh -lc 'ade lanes create x'", false],
@@ -520,6 +638,7 @@ describe("shellInvocationIsReadOnly", () => {
     ["powershell -File run.ps1", false],
     ["powershell -Command \"Remove-Item x\"", false],
     ["pwsh -NoProfile -Command \"sed 's''!a''b''g;w pwned.txt!x!p' file.txt\"", false],
+    ["pwsh -Command '$env:DAEX_CLI_PATH = node x.js --help'", false],
     ["/usr/bin/../../tmp/bash -c \"git log\"", false],
   ])("%j is read-only: %s", (command, readOnly) => {
     expect(shellInvocationIsReadOnly(command, "linux")).toBe(readOnly);

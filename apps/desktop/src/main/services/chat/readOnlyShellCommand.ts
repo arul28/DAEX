@@ -18,6 +18,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ADE_CLI_COMMAND_NAMES, ADE_CLI_NAME_SOURCE } from "../../../shared/cliCommandNames";
 import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
@@ -42,11 +43,22 @@ export type ReadOnlyShellDialect = "bash" | "powershell";
  * `cwd` is the folder the command runs in, when the caller knows it. A lane's
  * checkout is inside DAEX's data folder, so `cat ../../secrets/x` reads that
  * data and names no part of it. `root` is the chat's own folder (`cwd` when it
- * is left out): a `git diff` of two folders stays below it. `startsIn` is the
- * chat's folder for a caller that cannot say where its shell is now. Only
- * `git diff` uses it, to look for its operands.
+ * is left out): a `git diff` of two folders stays below it. A caller that
+ * cannot say where its shell is now gives the chat's folder as `startsIn`: the
+ * same checks use it, but a `git diff` of two operands must also name a
+ * revision, because a folder it cannot see may hold both.
  */
 export type ReadOnlyShellOptions = { programs?: ReadonlySet<string>; cwd?: string; root?: string; startsIn?: string };
+
+/**
+ * The folder of a call that names its own, for a tool that starts a new shell
+ * each time. Null when its text does not say which folder that is: `~/x`, or a
+ * `..`, which after a link goes somewhere else.
+ */
+export function folderOfCall(root: string, named: string): ReadOnlyShellOptions | null {
+  if (/^~|(^|[\\/])\.\.([\\/]|$)/.test(named)) return null;
+  return { cwd: path.resolve(root, named), root };
+}
 
 /** Programs that only read (their writing options are refused separately). */
 const READ_ONLY_PROGRAMS: ReadonlySet<string> = new Set([
@@ -95,6 +107,8 @@ const READ_ONLY_GH: ReadonlySet<string> = new Set([
   "repo view", "run view", "run list", "auth status", "release list", "release view", "search issues",
   "search prs", "search repos", "search code",
 ]);
+/** `gh pr view --web` starts the browser. `gh run list -w` names a workflow. */
+const GH_BROWSER_OPTIONS = /^(-[^-]*w|--web(=|$))/;
 const GH_API_WRITING_OPTIONS = /^(-[^-]*[XfF]|--method|--field|--raw-field|--input)/;
 
 /**
@@ -159,6 +173,14 @@ const ADE_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set(["--project-root",
  */
 const WRITING_OPTIONS = /^(--ou|-o)/;
 /**
+ * Every PowerShell cmdlet can put its output in a variable (`-OutVariable x`,
+ * `-ov`, `-PipelineVariable`, and any prefix PowerShell completes), and a
+ * later part of the line can run what the variable holds.
+ */
+const POWERSHELL_VARIABLE_OPTIONS = /^-(o|ev|errorv|wv|warningv|iv|informationv|pv|pi|p(:|$))/i;
+/** PowerShell's aliases for its readers that share a name with a POSIX program. */
+const POWERSHELL_READER_ALIASES: ReadonlySet<string> = new Set(["ls", "cat", "pwd", "echo", "where"]);
+/**
  * The options that only change what a program reads or prints, for the programs
  * that also have options to write a file, start a program, set the clock or
  * search hidden folders. Any other option is refused, a prefix of a long one
@@ -205,8 +227,8 @@ const GH_TOKEN_OPTIONS = /^(-[^-]*t|--show-token)/;
  * the filter (`import ".ade/secrets/x" as $x`). The field `.env` is not one.
  */
 const JQ_READING_WORDS = /(?<!(?:^|[^.])\.)\b(env|ENV|import|include)\b/;
-/** jq options that take the filter from a file this check cannot see. */
-const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*f|--from-file)/;
+/** jq options that take the filter, or tests that hold filters, from a file this check cannot see. */
+const JQ_FILTER_FILE_OPTIONS = /^(-[^-]*f|--from-file|--run-tests)/;
 /** `gh`'s own jq filter (`--jq env`, `-q env`). */
 const GH_JQ_OPTIONS = /^(--jq|-[^-]*q)/;
 /** Programs that move the folder the next command runs in. */
@@ -363,7 +385,7 @@ const ADE_LANE_WORKTREE = new RegExp(String.raw`(^|[\\/=])${ADE_DIR_NAME_PATTERN
  * database). A path inside a lane's checkout (`/repo/.ade/worktrees/x/src`)
  * does not; one that climbs back out of it with `..` is refused.
  */
-export function namesAdeData(word: string): boolean {
+function namesAdeData(word: string): boolean {
   // A path can follow a short option with no space (`-f.ade/x`), and some file systems skip invisible characters.
   const name = word.replace(/\p{Cf}/gu, "").replace(/^-[A-Za-z0-9]+(?=\.)/, "");
   if (ADE_DIR_OTHER_NAME.test(name)) return true;
@@ -376,11 +398,19 @@ export function namesAdeData(word: string): boolean {
  * folder inside DAEX's data. A `cd` can move the start of any path, so where
  * the `..` ends is not judged.
  */
-function climbsInsideAdeData(cwd: string, segments: Segment[]): boolean {
+function climbsInsideAdeData(folder: string, segments: Segment[]): boolean {
   const args = segments.flatMap((words) => words.slice(1).map((word) => word.text));
   // zsh setups alias `...` to `../..`; PowerShell takes `-Path:..`.
   return args.some((word) => /\.\.[\\/,]|(^|[\\/=:,])\.{2,}$/.test(word))
-    && [cwd, ...args].some((word) => ADE_DIR_ARGUMENT.test(word));
+    && [folder, ...args].some((word) => ADE_DIR_ARGUMENT.test(word));
+}
+/**
+ * Whether the command starts inside DAEX's data. A personal chat works in a
+ * folder that DAEX made for it below `~/.daex`, so a folder in the chat's own
+ * is judged by its path from there.
+ */
+function startsInsideAdeData(folder: string, root: string): boolean {
+  return namesAdeData(isPathInside(folder, root) ? path.relative(root, folder) : folder);
 }
 /**
  * Whether a PowerShell cmdlet argument may name a provider path (`env:`,
@@ -406,8 +436,19 @@ const POWERSHELL_PIPE_TARGETS: ReadonlySet<string> = new Set([
 ]);
 /** Programs with their own argument check, which PowerShell runs as native programs. */
 const POWERSHELL_NATIVE_PROGRAMS: ReadonlySet<string> = new Set(["ade", "git", "gh"]);
-/** Trusted directories a shell wrapper's absolute path may name (`/bin/zsh -lc ...`), with no `..` back out of them. */
-const TRUSTED_SHELL_DIRS = /^(?!.*[\\/]\.\.[\\/])(\/(usr\/)?(local\/)?bin\/|\/opt\/homebrew\/bin\/|[a-z]:[\\/](windows|program files[\\/]powershell)[\\/])/i;
+/**
+ * An argument that a Cygwin program (Git for Windows' `sed`, `grep`, `cat`)
+ * reads again when a Windows shell starts it: `'` quotes, `{a,b}` is two
+ * arguments, `@file` is that file's arguments, and a `\` can go away. The
+ * program then gets another text than the one this check judged.
+ */
+const CYGWIN_REREADS = /^@|['{}]|\\\\|[()].*\\|\\.*[()]/s;
+/** Programs that are never Cygwin's: their own Windows build, or a command of the shell. */
+const NOT_CYGWIN_PROGRAMS: ReadonlySet<string> = new Set([...POWERSHELL_NATIVE_PROGRAMS, "rg", "jq", "echo", "cd"]);
+/** Where a shell wrapper's absolute path may be (`/bin/zsh -lc ...`): exactly these folders, whose files the system or its administrator installs. */
+const TRUSTED_SHELL = /^\/(bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[^\\/]+$/;
+/** The same on Windows. Elsewhere `c:/windows/bash` is a path in the working folder. */
+const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/](windowspowershell[\\/]v1\.0[\\/])?|program files[\\/]powershell[\\/]\d+(-preview)?[\\/])[^\\/]+$/i;
 
 /**
  * One word of a command. `unsafe` marks a word the shell would rewrite before
@@ -420,8 +461,10 @@ const TRUSTED_SHELL_DIRS = /^(?!.*[\\/]\.\.[\\/])(\/(usr\/)?(local\/)?bin\/|\/op
  * matters there, and `HEAD^` and `a#b` stay plain words.
  */
 type Word = { text: string; unsafe: boolean };
-/** One command; `piped` when a `|` feeds it. */
-type Segment = Word[] & { piped?: boolean };
+/** One command; `piped` when a `|` feeds it, `called` when PowerShell's `&` runs it. */
+type Segment = Word[] & { piped?: boolean; called?: boolean };
+/** Longer than any read a person or an agent writes, and short enough for every pattern in this file. */
+const MAX_COMMAND_LENGTH = 20_000;
 
 /**
  * A word that PowerShell does not hand to a program as it reads: Windows
@@ -436,6 +479,7 @@ const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|(^|[,:])-[^-.:][^.:]*\.|,-[^:]*:|^
  * for any construct this check refuses outright.
  */
 function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[] | null {
+  if (command.length > MAX_COMMAND_LENGTH) return null;
   // Substitution and backticks are refused anywhere, quoted or not: the
   // check never tries to judge what a nested command would do.
   if (/`|\$\(|\$\{[^}]*[=:]/.test(command)) return null;
@@ -446,7 +490,7 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
   // PowerShell also reads curly quotes as quotes, long dashes as dashes and more
   // characters as spaces, starts a here-string with `@'`, puts a variable's items
   // in place of `@name`, and ends quoting after `--%`.
-  if (dialect === "powershell" && /@[({'"]|(^|[\s,;|&])@|--%|[\u2013-\u201e\u0085]|[^\S \t\r\n]/.test(command)) return null;
+  if (dialect === "powershell" && /@[({'"]|(^|[\s,;|&])@|--%|[\u2013-\u201e\u0085\u180e]|[^\S \t\r\n]/.test(command)) return null;
 
   const segments: Segment[] = [];
   let words: Segment = [];
@@ -570,7 +614,10 @@ function splitCommand(command: string, dialect: ReadOnlyShellDialect): Segment[]
         continue;
       }
       // PowerShell's call operator, `& "$env:DAEX_CLI_PATH" linear issue`.
-      if (dialect === "powershell" && words.length === 0 && !wordStarted) continue;
+      if (dialect === "powershell" && words.length === 0 && !wordStarted) {
+        words.called = true;
+        continue;
+      }
       return null; // a background job
     }
     if (char === ">") {
@@ -634,29 +681,43 @@ function splitForCmd(command: string): Segment[] | null {
   });
 }
 
-/**
- * The program a command's first word names, or null when this check cannot
- * trust it. A bare name (`ls`, `ade.cmd`) and ADE's own CLI variables
- * (`$DAEX_CLI_PATH`, `$ADE_CLI_PATH`) are trusted; any other path is not, since `./scripts/ls`
- * can do anything. `trustedDirs` admits absolute paths under those
- * directories (a provider's `/bin/zsh -lc` wrapper).
- */
 /** The CLI path variable in a shell's spelling: `$DAEX_CLI_PATH`, `${env:DAEX_CLI_PATH}` (and the `ADE_` names). */
 const CLI_PATH_VARIABLE = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_PATH(\})?$`, "i");
 /** The CLI under its bin-dir variable: `$DAEX_CLI_BIN_DIR/daex.cmd` (either variable name, either command name). */
 const CLI_BIN_DIR_COMMAND = new RegExp(String.raw`^\$(\{)?(env:)?${ENV_NAME_PREFIX_SOURCE}_CLI_BIN_DIR(\})?[\\/]${ADE_CLI_NAME_SOURCE}(\.cmd|\.exe|\.ps1)?$`, "i");
 
-function programName(word: Word | undefined, trustedDirs?: RegExp): string | null {
+/**
+ * The program a command's first word names, or null when this check cannot
+ * trust it. A bare name (`ls`, `ade.cmd`) and ADE's own CLI variables
+ * (`$DAEX_CLI_PATH`, `$ADE_CLI_PATH`) are trusted; any other path is not, since `./scripts/ls`
+ * can do anything. `trustedPath` admits the absolute paths it matches (a
+ * provider's `/bin/zsh -lc` wrapper).
+ */
+function programName(word: Word | undefined, trustedPath?: RegExp): string | null {
   if (!word) return null;
   const raw = word.text;
   if (CLI_PATH_VARIABLE.test(raw)) return "ade";
   if (CLI_BIN_DIR_COMMAND.test(raw)) return "ade";
   if (word.unsafe) return null;
-  if (/[\\/]/.test(raw) && !(trustedDirs && trustedDirs.test(raw))) return null;
+  if (/[\\/]/.test(raw) && !trustedPath?.test(raw)) return null;
   const base = raw.split(/[\\/]/).pop() ?? raw;
   const name = base.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
   // `daex` and its alias `ade` are one CLI: both are judged, and matched in `programs`, as `ade`.
   return (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(name) ? "ade" : name;
+}
+
+/**
+ * Whether PowerShell may run something else for a line that starts with a
+ * variable. `& $env:DAEX_CLI_PATH issue view` runs the CLI, but `$DAEX_CLI_PATH`
+ * is a variable of the script, which a cmdlet before it can set. Without the
+ * `&` the line is an expression: `$env:DAEX_CLI_PATH = node x.js` runs `node`.
+ * Only a plain word after the variable is safe there, as a syntax error (the
+ * line is for bash, `"$DAEX_CLI_PATH" linear issue`).
+ */
+function powerShellMayRunOther(words: Segment): boolean {
+  const first = words[0]?.text ?? "";
+  if (!first.startsWith("$")) return false;
+  return words.called ? !/^\$\{?env:/i.test(first) : !/^[a-z]/i.test(words[1]?.text ?? "");
 }
 
 function adeCommandIsReadOnly(args: string[]): boolean {
@@ -693,6 +754,8 @@ function adeCommandIsReadOnly(args: string[]): boolean {
   if (!group) return false;
   if (ADE_READ_ANY_ARGS.has(group)) return true;
   if (ADE_READ_BARE.has(group)) return !second;
+  // `mcp servers add` and `mcp servers remove` ask the person for a change.
+  if (group === "mcp" && third && third !== "list") return false;
   if (ADE_NESTED_GROUPS.has(group)) return Boolean(second && third && READ_ONLY_ADE.has(`${group} ${second} ${third}`));
   return Boolean(second && READ_ONLY_ADE.has(`${group} ${second}`));
 }
@@ -713,9 +776,10 @@ const SED_ADDRESS_RANGE = new RegExp(String.raw`^${SED_ADDRESS}(?:\s*,\s*(?:${SE
 /**
  * A sed pattern whose brackets all close inside it. In BSD sed a delimiter in
  * brackets does not end the pattern (`s/[/]/;/w out/p` writes `out/p`), so
- * where any other pattern ends is not certain.
+ * where any other pattern ends is not certain. Each part has one way to match,
+ * so a long pattern takes no more than its length.
  */
-const SED_PATTERN = /^(?:[^[\\]|\\.|\[\^?\]?(?:\[:[a-z]+:\]|[^[\]\\]|\\[^\]])*\])*$/s;
+const SED_PATTERN = /^(?:[^[\\]|\\.|\[(?:\^?\]|(?!\^?\]))(?:\[:[a-z]+:\]|[^[\]\\]|\\[^\]])*\])*$/s;
 
 /**
  * Whether a sed script only reads: every command prints (`p`, `=`, `l`),
@@ -881,6 +945,108 @@ function leavesFolder(place: string, options: ReadOnlyShellOptions): boolean {
   return name.replace(ADE_LANE_WORKTREE, "") === name;
 }
 
+/** Where a place is on disk, links and `..` followed as the system does, or null when nothing is there. */
+function realPlace(folder: string, place: string): string | null {
+  try {
+    return fs.realpathSync.native(path.isAbsolute(place) ? place : `${folder}${path.sep}${place}`);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The folders a place can be, seen from each of `folders`: as its text says,
+ * where a link before a `..` leads, and below the home folder for a `~`, which
+ * may be quoted. Null when a shell gives the place another meaning (`~+`,
+ * `~name`, `C:name`, a mount of Git Bash) or there are too many to follow.
+ */
+function foldersFrom(folders: string[], place: string): string[] | null {
+  if (/^(~|[A-Za-z]:)[^\\/]/.test(place) || folders.length > 16) return null;
+  let name = place;
+  if (path.sep === "\\" && place.startsWith("/")) {
+    const drive = /^\/([a-z])(\/.*)?$/i.exec(place);
+    if (!drive) return null;
+    name = `${drive[1]}:${drive[2] ?? "/"}`;
+  }
+  const named = folders.map((folder) => path.resolve(folder, name));
+  if (name.includes("..")) named.push(...folders.map((folder) => realPlace(folder, name)).filter((real) => real !== null));
+  if (name.startsWith("~")) named.push(path.join(os.homedir(), name.slice(1)));
+  return [...new Set(named)];
+}
+
+/** Every folder the next command can be in: a `cd` that fails leaves it in the one before, and a bare one goes home. */
+function foldersAfterCd(folders: string[], place = "~"): string[] | null {
+  const next = foldersFrom(folders, place);
+  return next && [...folders, ...next];
+}
+
+/**
+ * Whether git, started in this folder, takes an ordinary folder of the project
+ * for its repository. A project can hold `HEAD`, `objects/` and `refs/` with a
+ * `config` that names a program, and even `git status` runs that program. Git
+ * looks in the folder and each one above it, for a `.git` first.
+ */
+function insideEmbeddedRepository(folder: string): boolean {
+  try {
+    let place = fs.realpathSync(folder);
+    for (;;) {
+      const has = (...names: string[]): fs.Stats | undefined => fs.lstatSync(path.join(place, ...names), { throwIfNoEntry: false });
+      if (has(".git")?.isFile() || has(".git", "HEAD")) return false;
+      const head = has("HEAD");
+      if (head && !head.isDirectory() && (has("objects") || has("commondir"))) return true;
+      const above = path.dirname(place);
+      if (above === place) return false;
+      place = above;
+    }
+  } catch (error) {
+    // Nothing runs in a folder that is not there.
+    return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+  }
+}
+
+/**
+ * A folder of another computer, on Windows. Even a look at one sends the
+ * person's sign-in to that computer, so it is refused before any look.
+ */
+const WINDOWS_SHARE = /(^(-[^=:]*[=:]|-[A-Za-z])?|,)[\\/]{2}[^\\/\s]/;
+
+/**
+ * Whether the disk makes a command do more than its text says. It can run in a
+ * folder that git takes for a repository, or go from outside DAEX's data to a
+ * lane's checkout: an agent's shell can stay there, and nothing in the next
+ * command shows that `cat ../../secrets/x` is a path into that data. Or a link
+ * of the project leads to that data (`docs -> ../../secrets`) or a process's.
+ */
+function reachesPastItsText(start: string, root: string, segments: Segment[]): boolean {
+  const realRoot = realPlace(root, "") ?? root;
+  const leadsIntoData = (folder: string, place: string): boolean => {
+    const real = realPlace(folder, place);
+    return real !== null && (startsInsideAdeData(real, realRoot) || namesProcessData("", real));
+  };
+  const namesData = (folder: string): boolean => ADE_DIR_ARGUMENT.test(folder) || ADE_DIR_ARGUMENT.test(realPlace(folder, "") ?? "");
+  const outsideData = !namesData(start);
+  if (insideEmbeddedRepository(start)) return true;
+  let folders = [start];
+  for (const words of segments) {
+    const program = programName(words[0]) ?? "";
+    const args = words.slice(1).map((word) => word.text);
+    if (args.length * folders.length > 2_000) return true;
+    // PowerShell takes a path after a colon, and a list of them.
+    const places = args.map((word) => word.replace(/^-[^=:]*[=:]/, "")).flatMap((word) => [word, ...word.split(",")]);
+    if (folders.some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    let entered: string[] | null = [];
+    if (FOLDER_PROGRAMS.has(program)) {
+      entered = foldersAfterCd(folders, args[0]);
+      if (outsideData && entered?.some(namesData)) return true;
+      folders = entered ?? folders;
+    } else if (program === "git") {
+      entered = gitSubcommand(args).folders.reduce<string[] | null>((from, place) => from && foldersFrom(from, place), folders);
+    }
+    if (!entered || entered.some(insideEmbeddedRepository)) return true;
+  }
+  return false;
+}
+
 /** Revisions that no folder in a workspace is named like: `HEAD~2`, `HEAD:src`, `@{u}`, `main...HEAD`. */
 const GIT_REVISION = /^(HEAD|@)([~^]\d*)*(:|$)|@\{[^}]+\}|[^\\/.]\.{2,3}([^\\/.]|$)/;
 /** `git diff` options that never take the next word as their value (`-S main..x a b` compares `a` with `b`). */
@@ -897,14 +1063,14 @@ const GIT_DIFF_FLAG = /^(--(stat|shortstat|numstat|summary|name-only|name-status
  */
 function gitDiffWalksFolders(segments: Segment[], options: ReadOnlyShellOptions): boolean {
   let moved = options.cwd !== undefined && !isPathInside(options.cwd, options.root ?? options.cwd);
-  // Every folder the command can be in: a `cd` that fails leaves it in the one before.
   let folders = [options.cwd ?? options.startsIn].filter((folder) => folder !== undefined);
   for (const words of segments) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
     if (FOLDER_PROGRAMS.has(program)) {
-      if (args[0] === undefined || folders.length > 16 || leavesFolder(args[0], options)) moved = true;
-      else folders = [...folders, ...folders.map((folder) => path.resolve(folder, args[0]!))];
+      const next = args[0] === undefined || leavesFolder(args[0], options) ? null : foldersAfterCd(folders, args[0]);
+      moved ||= next === null;
+      folders = next ?? folders;
     }
     if (program !== "git") continue;
     const { rest, folders: gitFolders } = gitSubcommand(args);
@@ -947,6 +1113,7 @@ function ghCommandIsReadOnly(args: string[]): boolean {
   if (args.some((word) => GH_JQ_OPTIONS.test(word)) && args.some((word) => JQ_READING_WORDS.test(word.replace(/^-[^-]*?q/, " ")))) return false;
   const [group, verb] = args;
   if (group === "auth" && args.some((word) => GH_TOKEN_OPTIONS.test(word))) return false;
+  if (`${group} ${verb}` !== "run list" && args.some((word) => GH_BROWSER_OPTIONS.test(word))) return false;
   if (group === "api") {
     return !args.slice(1).some((word) => GH_API_WRITING_OPTIONS.test(word));
   }
@@ -960,6 +1127,12 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   // An argument the shell would rewrite cannot be judged from its text.
   if (words.slice(1).some((word) => word.unsafe)) return false;
   const args = words.slice(1).map((word) => word.text);
+  if (dialect === "powershell") {
+    if (powerShellMayRunOther(words)) return false;
+    const isCmdlet = POWERSHELL_READ_ONLY_PROGRAMS.has(program);
+    if ((isCmdlet || POWERSHELL_READER_ALIASES.has(program)) && args.some((word) => POWERSHELL_VARIABLE_OPTIONS.test(word))) return false;
+    if (!isCmdlet && !NOT_CYGWIN_PROGRAMS.has(program) && args.some((word) => CYGWIN_REREADS.test(word))) return false;
+  }
   if (args.some((word) => namesProcessData(program, word))) return false;
   // ADE's own folder holds the project's secrets; a read that names it, or a
   // path through it (`grep -r . ./.ade`), is refused rather than judged.
@@ -968,7 +1141,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (args.some((word) => !(GREP_PROGRAMS.has(program) && word.startsWith(GREP_EXCLUDE_DIR)) && namesAdeData(dialect === "powershell" ? word.replace(/^-[A-Za-z]+:/, "") : word))) return false;
   // On Windows the CLI is a batch file, and `cmd.exe` reads its arguments again: `daex search "x&calc"` starts `calc`.
   const mayBeBatchFile = (dialect === "powershell" || process.platform === "win32") && (program === "ade" || /\.(cmd|bat)$/i.test(words[0]!.text));
-  if (mayBeBatchFile && args.some((word) => /[&|<>^%"\r\n]/.test(word))) return false;
+  if (mayBeBatchFile && args.some((word) => /[&|<>^%"()\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
   if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args);
@@ -985,10 +1158,10 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (program === "uniq") return uniqCommandIsReadOnly(args);
   if (program === "rg") return rgCommandIsReadOnly(args);
   if (GREP_PROGRAMS.has(program)) return grepCommandIsReadOnly(args);
-  // Windows' own `sort.exe in /O out` writes `out`.
+  // Windows' own `sort.exe in /O out` writes `out`, and `/R/O` may be two options.
   if (program === "sort") {
     const mayBeWindowsSort = dialect === "powershell" || /\.exe$/i.test(words[0]!.text);
-    return operandsWithReadingOptions("sort", args)?.every((word) => !mayBeWindowsSort || !/^\/o/i.test(word)) ?? false;
+    return operandsWithReadingOptions("sort", args)?.every((word) => !mayBeWindowsSort || !/^\/(.*\/)?o/i.test(word)) ?? false;
   }
   if (program === "sed") return sedCommandIsReadOnly(args);
   if (program === "strings") return stringsCommandIsReadOnly(args);
@@ -1008,10 +1181,16 @@ export function shellCommandIsReadOnly(
 function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
   if (!segments || segments.length === 0) return false;
   if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
-  if (options.cwd !== undefined && climbsInsideAdeData(options.cwd, segments)) return false;
+  const start = options.cwd ?? options.startsIn ?? "";
+  const root = options.root ?? start;
+  if (dialect === "powershell" || process.platform === "win32") {
+    const places = [start, ...segments.flatMap((words) => words.slice(1).map((word) => word.text))];
+    if (places.some((place) => WINDOWS_SHARE.test(place) && !(root && isPathInside(place, root)))) return false;
+  }
+  if (startsInsideAdeData(start, root) || climbsInsideAdeData(start, segments)) return false;
   // The folder is judged like the start of a walk: `/`, `/proc` and a process's folder are refused.
-  if (namesProcessData("rg", options.cwd ?? "") || climbsInsideProcessData(options.cwd ?? "", segments)) return false;
-  if (gitDiffWalksFolders(segments, options)) return false;
+  if (namesProcessData("rg", start) || climbsInsideProcessData(start, segments)) return false;
+  if ((start && reachesPastItsText(start, root, segments)) || gitDiffWalksFolders(segments, options)) return false;
   return segments.every((words) => segmentIsReadOnly(words, dialect, options));
 }
 
@@ -1076,10 +1255,10 @@ function powerShellRunsScript(options: string[]): boolean {
 }
 
 /** The shell a command line runs and the words after it, or null when the line is not one shell invocation. */
-function shellInvocation(command: string, dialect: ReadOnlyShellDialect): { shell: string; words: Segment } | null {
+function shellInvocation(command: string, dialect: ReadOnlyShellDialect, platform: NodeJS.Platform): { shell: string; words: Segment } | null {
   const segments = splitCommand(command, dialect);
   const words = segments?.length === 1 ? segments[0]! : [];
-  const shell = programName(words[0], TRUSTED_SHELL_DIRS) ?? "";
+  const shell = programName(words[0], platform === "win32" ? TRUSTED_WINDOWS_SHELL : TRUSTED_SHELL) ?? "";
   return POSIX_SHELLS.has(shell) || POWERSHELLS.has(shell) ? { shell, words: words.slice(1) } : null;
 }
 
@@ -1099,10 +1278,10 @@ export function shellInvocationIsReadOnly(
   options: ReadOnlyShellOptions = {},
 ): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
-  const run = shellInvocation(command, "bash");
+  const run = shellInvocation(command, "bash", platform);
   if (!run) return shellCommandIsReadOnlyOnPlatform(command, platform, options);
   if (platform === "win32") {
-    const other = shellInvocation(command, "powershell");
+    const other = shellInvocation(command, "powershell", platform);
     if (other?.shell !== run.shell || other.words.length !== run.words.length) return false;
     if (other.words.some((word, index) => word.text !== run.words[index]!.text)) return false;
   }
