@@ -6,6 +6,7 @@ import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
 import { nonAsarFs } from "../shared/nonAsarFs";
+import { retryWindowsSyncLock } from "../shared/layers/layerFileIo";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { normalizeDepRootRelPath } from "./depTreeManifest";
 import type { SpareSlotMeta, SpareVerifiedInstall } from "./hotSparePool";
@@ -187,10 +188,22 @@ function readLockFile(lockPath: string): string | null {
   }
 }
 
-function deleteLockFile(file: string): void {
+const HELD_FILE_WAITS_MS = [20, 40, 60, 80, 100] as const;
+
+/**
+ * Remove a file, also one that a virus scanner or indexer has open for a moment. Throws when it stays held.
+ * Not with the `maxRetries` of `rmSync`: on Windows, Node 24 gives up at once on a file that is held.
+ * Before every try `stillGoes` is asked, and false leaves the file: it can become another's during a wait.
+ */
+export function removeFileWithRetry(file: string, stillGoes: () => boolean = () => true): void {
+  retryWindowsSyncLock(() => {
+    if (stillGoes()) fs.rmSync(file, { force: true });
+  }, { waitsMs: HELD_FILE_WAITS_MS });
+}
+
+function deleteLockFile(file: string, stillGoes?: () => boolean): void {
   try {
-    // Node only retries a removal that is `recursive`.
-    fs.rmSync(file, { force: true, recursive: true, maxRetries: 5, retryDelay: 20 });
+    removeFileWithRetry(file, stillGoes);
   } catch {
     // It gets old, and then the next worker removes it.
   }
@@ -245,7 +258,8 @@ function isMarkerAbandoned(marker: string, content: string): boolean {
     // Not one that a worker finished.
   }
   if (typeof owner?.pid !== "number") return true;
-  return owner.pid === process.pid ? !markersInUse.has(String(owner.token)) : !isPidAlive(owner.pid);
+  if (owner.pid !== process.pid) return !isPidAlive(owner.pid);
+  return typeof owner.token !== "string" || !markersInUse.has(owner.token);
 }
 
 /** Make the marker, or return false when there is one. Nobody sees it without its owner in it. */
@@ -290,8 +304,10 @@ function removeLockFile(lockPath: string, content: string, stillGoes: () => bool
       return false;
     }
     try {
-      if (readLockFile(lockPath) !== content || !stillGoes()) return false;
-      deleteLockFile(lockPath);
+      const goes = (): boolean => readLockFile(lockPath) === content && stillGoes();
+      if (!goes()) return false;
+      // Asked again before each try: its worker can renew the lock while a program holds the file.
+      deleteLockFile(lockPath, goes);
       return !fs.existsSync(lockPath);
     } finally {
       deleteLockFile(marker);
@@ -477,14 +493,33 @@ export function laneIdOfManifest(fileName: string): string | null {
 /** Added to a manifest's name for the marker that is there until the lane's record names the manifest. */
 export const MANIFEST_WRITING_SUFFIX = ".writing";
 
+/** The tokens of the manifest markers that this process has now. */
+export const manifestWritersInUse = new Set<string>();
+
 /**
  * Whether a process is about to put `manifestPath` in its lane's record: "none" without a marker.
- * Its age doesn't say so, as a process can be paused for hours. "alive" too when that can't be told.
+ * The age of a marker that names its writer doesn't say so, as a process can be paused for hours.
+ * "alive" too when that can't be told.
  */
 export function manifestWriter(manifestPath: string): "none" | "alive" | "gone" {
+  const marker = `${manifestPath}${MANIFEST_WRITING_SUFFIX}`;
   try {
-    const { pid } = JSON.parse(fs.readFileSync(`${manifestPath}${MANIFEST_WRITING_SUFFIX}`, "utf8")) as { pid?: unknown };
-    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && !isPidAlive(pid) ? "gone" : "alive";
+    const content = fs.readFileSync(marker, "utf8");
+    let writer: { pid?: unknown; token?: unknown } | null = null;
+    try {
+      writer = JSON.parse(content);
+    } catch {
+      // A crash or a power loss cut it off.
+    }
+    const pid = writer?.pid;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+      return Date.now() - fs.statSync(marker).mtimeMs > STALE_CLAIM_LOCK_MS ? "gone" : "alive";
+    }
+    // This process still runs when it could not remove its marker, and a new one can have a crashed one's pid.
+    if (pid === process.pid) {
+      return typeof writer?.token === "string" && manifestWritersInUse.has(writer.token) ? "alive" : "gone";
+    }
+    return isPidAlive(pid) ? "alive" : "gone";
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "none" : "alive";
   }

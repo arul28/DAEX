@@ -12,6 +12,8 @@ import {
   holdLockFile,
   installMayFillOtherFolders,
   lockfilesDifferOnlyInLineEndings,
+  manifestWriter,
+  manifestWritersInUse,
   mayInstallNodePackages,
   npmInstallMatchesLockfile,
   npmInstallTime,
@@ -495,6 +497,37 @@ it("a lock stays fresh while it is held, and one another worker took over is nei
   expect(fs.existsSync(lockPath)).toBe(false);
 });
 
+describe("the writer of a lane's manifest", () => {
+  // Both always run, and belong to the system.
+  const RUNNING = process.platform === "win32" ? 4 : 1;
+  it.each<[string, unknown, boolean, ReturnType<typeof manifestWriter>]>([
+    ["is this process, however long it is paused", { pid: process.pid, token: "used" }, true, "alive"],
+    ["was this process, which could not remove its marker", { pid: process.pid, token: "left" }, false, "gone"],
+    ["had this process's pid before a crash", { pid: process.pid }, false, "gone"],
+    ["left a token that is no text", { pid: process.pid, token: { toString: null } }, false, "gone"],
+    ["is another process, however long it is paused", { pid: RUNNING, token: "left" }, true, "alive"],
+    ["crashed", { pid: 99_999_999, token: "left" }, false, "gone"],
+    ["may still be writing its marker", "", false, "alive"],
+    ["left an empty marker", "", true, "gone"],
+    ["left a damaged marker", "{\"pid\":", true, "gone"],
+    ["left a marker without a pid", "null", true, "gone"],
+  ])("%s", (_what, content, isOld, expected) => {
+    const manifest = path.join(tempDir(), "lane.dep-manifest.json");
+    expect(manifestWriter(manifest)).toBe("none");
+    const marker = write(path.dirname(manifest), `${path.basename(manifest)}.writing`, content);
+    if (isOld) fs.utimesSync(marker, new Date(0), new Date(0));
+    manifestWritersInUse.add("used");
+    try {
+      expect(manifestWriter(manifest)).toBe(expected);
+      // It can't be told while a program holds the marker.
+      vi.spyOn(fs, "readFileSync").mockImplementationOnce(() => { throw Object.assign(new Error("busy"), { code: "EBUSY" }); });
+      expect(manifestWriter(manifest)).toBe("alive");
+    } finally {
+      manifestWritersInUse.delete("used");
+    }
+  });
+});
+
 describe("a lock that another worker takes over", () => {
   const OLD = new Date(Date.now() - STALE_CLAIM_LOCK_MS * 2);
   const heldBy = (lockPath: string) => (fs.existsSync(lockPath) ? JSON.parse(fs.readFileSync(lockPath, "utf8")).token : null);
@@ -545,6 +578,27 @@ describe("a lock that another worker takes over", () => {
       expect(fs.readdirSync(path.dirname(lockPath))).toEqual([]);
     }
     expect(met).toBeGreaterThan(2);
+  });
+
+  it.each<[string, (lockPath: string) => unknown]>([
+    ["its worker renews it", (lockPath) => fs.utimesSync(lockPath, new Date(), new Date())],
+    ["another worker has one there", (lockPath) => write(path.dirname(lockPath), "warm.lock", { pid: process.pid, token: "another" })],
+  ])("stays when a program held the old one, and %s before the next try to remove it", (_what, meanwhile) => {
+    const lockPath = path.join(tempDir(), "warm.lock");
+    fs.utimesSync(write(path.dirname(lockPath), "warm.lock", { pid: process.pid, token: "first" }), OLD, OLD);
+    const rmSync = fs.rmSync;
+    let refused = 0;
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (target === lockPath && refused++ === 0) {
+        meanwhile(lockPath);
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+      rmSync(target, options);
+    });
+    expect(removeStaleLockFile(lockPath)).toBe(false);
+    expect(refused).toBe(1);
+    // Only the lock is left, not the marker beside it.
+    expect(fs.readdirSync(path.dirname(lockPath))).toEqual(["warm.lock"]);
   });
 
   it("is not renewed by the first worker, which closes its own file", () => {
