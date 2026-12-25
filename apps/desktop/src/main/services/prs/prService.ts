@@ -3125,16 +3125,60 @@ export function createPrService({
             }
           }
           if (!submittedReview) {
-            const cleanedUp = await deletePendingReply();
-            const reason = lastSubmitError ? ` (${getErrorMessage(lastSubmitError)})` : "";
-            if (cleanedUp) {
+            // Confirm the review's current state before deleting: if the first
+            // submit succeeded on GitHub but its response was lost, the second
+            // attempt can fail because the review is already submitted.
+            let confirmedPending = false;
+            try {
+              const check = await graphqlRequest<{
+                node?: {
+                  id?: unknown;
+                  state?: unknown;
+                  submittedAt?: string | null;
+                  author?: { login?: string | null } | null;
+                } | null;
+              }>(
+                `
+                  query AdeCheckPendingReplyReview($reviewId: ID!) {
+                    node(id: $reviewId) {
+                      ... on PullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const current = check.node ?? null;
+              const currentState = asString(current?.state).toUpperCase();
+              if (current && currentState !== "PENDING" && current.submittedAt) {
+                submittedReview = current;
+              } else if (currentState === "PENDING") {
+                confirmedPending = true;
+              }
+            } catch (checkError) {
+              logger.warn("prs.reply_pending_state_check_failed", {
+                prNumber: target.prNumber,
+                reviewId,
+                error: getErrorMessage(checkError),
+              });
+            }
+            if (!submittedReview) {
+              const reason = lastSubmitError ? ` (${getErrorMessage(lastSubmitError)})` : "";
+              if (!confirmedPending) {
+                throw new Error(
+                  `GitHub left the reply in pending review (${reviewId}) on PR #${target.prNumber} and its final state could not be confirmed${reason}. Check PR #${target.prNumber} on GitHub before retrying.`,
+                );
+              }
+              const cleanedUp = await deletePendingReply();
+              if (cleanedUp) {
+                throw new Error(
+                  `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. The draft reply was removed; safe to retry.`,
+                );
+              }
               throw new Error(
-                `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. The draft reply was removed; safe to retry.`,
+                `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. Submitting that pending review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
               );
             }
-            throw new Error(
-              `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. Submitting that pending review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
-            );
           }
           review = submittedReview;
         } else {

@@ -111,12 +111,17 @@ async function copyKeys(env: CloudEnv, userId: string, sessionId: string): Promi
  */
 async function maybeInOtherProjects(env: CloudEnv, userId: string, chatId: string, ids: string[]): Promise<Set<string>> {
   const rows = (await env.DB.prepare(`
-    select c.chat_id as id from cloud_chat_copies c
-    where c.user_id = ?1 and c.chat_id <> ?2 and c.chat_id in (select value from json_each(?3)) and c.spawn_kind is not '${CLOUD_NATIVE_SUBAGENT_SPAWN_KIND}'
-      and not exists (select 1 from (
-        select project_key, lane_id from cloud_chat_copies where user_id = ?1 and chat_id = ?2
-        union select project_key, lane_id from cloud_session_copies where user_id = ?1 and session_id = ?2
-      ) own where own.project_key = c.project_key and own.lane_id = c.lane_id)
+    select item.id from (
+      select c.chat_id as id, c.project_key, c.lane_id from cloud_chat_copies c
+      where c.user_id = ?1 and c.chat_id <> ?2 and c.chat_id in (select value from json_each(?3)) and c.spawn_kind is not '${CLOUD_NATIVE_SUBAGENT_SPAWN_KIND}'
+      union
+      select s.session_id as id, s.project_key, s.lane_id from cloud_session_copies s
+      where s.user_id = ?1 and s.kind = 'cli' and s.session_id <> ?2 and s.session_id in (select value from json_each(?3))
+    ) item
+    where not exists (select 1 from (
+      select project_key, lane_id from cloud_chat_copies where user_id = ?1 and chat_id = ?2
+      union select project_key, lane_id from cloud_session_copies where user_id = ?1 and session_id = ?2
+    ) own where own.project_key = item.project_key and own.lane_id = item.lane_id)
   `).bind(userId, chatId, JSON.stringify(ids)).all<{ id: string }>()).results ?? [];
   return new Set(rows.map((row) => row.id));
 }
@@ -303,7 +308,10 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
   if (row.deleted_at != null) {
     // The copies go first: once the edit is gone, nothing hides them.
     const subagents = (await env.DB.prepare(`
-      select session_id, other_project = 1 and exists (select 1 from cloud_chat_copies c where c.user_id = e.user_id and c.chat_id = e.session_id) as keep
+      select session_id, other_project = 1 and (
+        exists (select 1 from cloud_chat_copies c where c.user_id = e.user_id and c.chat_id = e.session_id)
+        or exists (select 1 from cloud_session_copies s where s.user_id = e.user_id and s.session_id = e.session_id)
+      ) as keep
       from cloud_session_edits e where user_id = ? and machine_key = ? and deleted_with = ?
     `).bind(userId, machineKey, sessionId).all<{ session_id: string; keep: number | null }>()).results ?? [];
     // Saved before a copy goes: a second try, after a write that failed below, finds no copy to tell by.
