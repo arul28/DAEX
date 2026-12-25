@@ -640,6 +640,8 @@ extension WorkChatSessionView {
       WorkModelSelectionPendingCard(
         request: request,
         busy: actionInFlight || !pendingInputAnswerable,
+        catalogMachine: modelPickerMachine,
+        catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
         onConfirm: { selectionJSON in
           await runSessionAction {
             await onSubmitQuestionAnswers(
@@ -1452,6 +1454,8 @@ extension WorkChatSessionView {
       WorkModelSelectionPendingCard(
         request: model,
         busy: actionInFlight || !pendingInputAnswerable,
+        catalogMachine: modelPickerMachine,
+        catalogProject: isPersonalChat ? nil : modelPickerCatalogProject,
         onConfirm: { selectionJSON in
           await dispatchPendingInputAnswer(itemId: model.id) {
             await onSubmitQuestionAnswers(

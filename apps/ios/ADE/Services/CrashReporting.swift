@@ -341,22 +341,6 @@ enum CrashReporting {
     )
   }
 
-  /// One issue per kind of app hang, not per duration. The SDK titles a hang
-  /// with its length ("App hanging between 3.9 and 4.7 seconds") and the
-  /// phone's stacks differ in system frames, so Sentry made a new issue for
-  /// nearly every hang. The kind is the exception type (`App Hang Fully
-  /// Blocked`, `Fatal App Hang Fully Blocked` for a watchdog kill) plus where
-  /// the main thread was: the innermost ADE function when the phone named
-  /// one, else the ADE screen shown (`screen` tag), else `no_app_frame`.
-  /// Keying a stack with no ADE frame on its innermost system library split
-  /// one freeze into many issues (SwiftUI, CoreFoundation, QuartzCore, … by
-  /// where the sampler caught it); the screen is what tells which view hung.
-  ///
-  /// The OS's own hang reports (MetricKit's `MXHangDiagnostic`) get the same
-  /// treatment: their title carries the duration ("hangDuration:2.4 sec"), so
-  /// each one opened its own issue. They group as `mx_hang` plus the ADE
-  /// function, else `no_app_frame`: a MetricKit report arrives a day later,
-  /// so the screen shown then says nothing about it.
   /// Early cold-launch window in which an unattributed hang (no in-app frame
   /// and no shown ADE screen yet) gets its own `launch_no_app_frame`
   /// fingerprint so launch freezes do not merge into the post-launch
@@ -379,6 +363,23 @@ enum CrashReporting {
     return "no_app_frame"
   }
 
+  /// One issue per kind of app hang, not per duration. The SDK titles a hang
+  /// with its length ("App hanging between 3.9 and 4.7 seconds") and the
+  /// phone's stacks differ in system frames, so Sentry made a new issue for
+  /// nearly every hang. The kind is the exception type (`App Hang Fully
+  /// Blocked`, `Fatal App Hang Fully Blocked` for a watchdog kill) plus where
+  /// the main thread was: the innermost ADE function when the phone named
+  /// one, else the ADE screen shown (`screen` tag), else `launch_no_app_frame`
+  /// within the early cold-launch window, else `no_app_frame`.
+  /// Keying a stack with no ADE frame on its innermost system library split
+  /// one freeze into many issues (SwiftUI, CoreFoundation, QuartzCore, … by
+  /// where the sampler caught it); the screen is what tells which view hung.
+  ///
+  /// The OS's own hang reports (MetricKit's `MXHangDiagnostic`) get the same
+  /// treatment: their title carries the duration ("hangDuration:2.4 sec"), so
+  /// each one opened its own issue. They group as `mx_hang` plus the ADE
+  /// function, else `no_app_frame`: a MetricKit report arrives a day later,
+  /// so the screen shown then says nothing about it.
   private static func groupAppHang(_ event: Sentry.Event) {
     guard let exception = event.exceptions?.last, let type = exception.type else { return }
     let isMetricKitHang = type == "MXHangDiagnostic"

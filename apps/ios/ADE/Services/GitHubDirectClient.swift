@@ -440,11 +440,6 @@ func githubNextPageURL(_ link: String?, apiHost: String) -> URL? {
 final class GitHubDirectClient {
   private static var _shared: GitHubDirectClient?
 
-  /// Returns the shared client only if it has already been instantiated, so
-  /// sign-out/cold-launch teardown paths never synchronously construct a
-  /// `URLSession` on the main thread just to clear empty caches (`ADE-IOS-3D`).
-  static var existingShared: GitHubDirectClient? { _shared }
-
   static var shared: GitHubDirectClient {
     if let existing = _shared { return existing }
     let created = GitHubDirectClient()
@@ -465,6 +460,11 @@ final class GitHubDirectClient {
   }
 
   #if DEBUG
+  /// Returns the shared client only if it has already been instantiated, so
+  /// Debug preview checks and unit tests can observe it without constructing a
+  /// `URLSession` on the main thread (`ADE-IOS-3D`).
+  static var existingShared: GitHubDirectClient? { _shared }
+
   static func resetSharedForTesting() {
     if let existing = _shared {
       existing.clear()

@@ -863,7 +863,7 @@ struct SettingsIntegrationsPage: View {
     let repos = githubDiagnosticRepos
     guard !repos.isEmpty else {
       #if DEBUG
-      if GitHubDirectClient.shared.repoDiagnosticsPreview != nil {
+      if GitHubDirectClient.existingShared?.repoDiagnosticsPreview != nil {
         repoDiagnosticsLoading = true
         let result = await GitHubDirectClient.shared.diagnoseRepositories([], force: force)
         guard repoDiagnosticsRequestSeq == seq else { return }

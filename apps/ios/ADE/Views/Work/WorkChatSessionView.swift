@@ -96,18 +96,34 @@ struct WorkChatOlderHistoryLoadResult {
   let succeeded: Bool
   let hasMoreHistory: Bool
   let addedTimelineEntries: Bool
+  /// True when the engine still reports older history, but no host page could
+  /// be issued yet (for example, a disk-cached reopen waiting for the first
+  /// live host snapshot to establish the log cursor). Backfill pauses until
+  /// the host snapshot lands instead of consuming the empty-page retry cap.
+  let requestDeferred: Bool
 
   static let failed = WorkChatOlderHistoryLoadResult(
     succeeded: false,
     hasMoreHistory: false,
-    addedTimelineEntries: false
+    addedTimelineEntries: false,
+    requestDeferred: false
   )
 
   static func loaded(hasMoreHistory: Bool, addedTimelineEntries: Bool) -> Self {
     WorkChatOlderHistoryLoadResult(
       succeeded: true,
       hasMoreHistory: hasMoreHistory,
-      addedTimelineEntries: addedTimelineEntries
+      addedTimelineEntries: addedTimelineEntries,
+      requestDeferred: false
+    )
+  }
+
+  static func deferred(hasMoreHistory: Bool) -> Self {
+    WorkChatOlderHistoryLoadResult(
+      succeeded: true,
+      hasMoreHistory: hasMoreHistory,
+      addedTimelineEntries: false,
+      requestDeferred: true
     )
   }
 }
@@ -574,13 +590,15 @@ func workChatEmptyThreadBackfillKey(
   transcriptLoadState: WorkChatTranscriptLoadState,
   canRequestOlderHistory: Bool,
   hasOlderHistoryError: Bool,
-  emptyPageChainLimitReached: Bool = false
+  emptyPageChainLimitReached: Bool = false,
+  awaitingHostSnapshot: Bool = false
 ) -> String? {
   guard timelineCount == 0,
         transcriptLoadState == .idle,
         canRequestOlderHistory,
         !hasOlderHistoryError,
-        !emptyPageChainLimitReached
+        !emptyPageChainLimitReached,
+        !awaitingHostSnapshot
   else { return nil }
   return sessionId
 }
@@ -1395,6 +1413,10 @@ struct WorkChatSessionView: View, Equatable {
   /// without yielding a visible row, so the empty state stops chaining and
   /// offers an explicit Load earlier button instead of spinning.
   @State var olderHistoryEmptyPageChainLimitReached = false
+  /// Set when a disk-cached frame reported older history before the first live
+  /// host snapshot arrived to supply a cursor; clears as soon as a host frame
+  /// lands so automatic backfill resumes without burning the empty-page cap.
+  @State var olderHistoryAwaitingHostSnapshot = false
   /// The reveal of buffered history under way; cleared when a frame with at
   /// least that many entries lands.
   @State var olderRevealRequested: OlderRowsReveal?
@@ -2655,16 +2677,27 @@ struct WorkChatSessionView: View, Equatable {
       transcriptLoadState: transcriptLoadState,
       canRequestOlderHistory: canRequestOlderTranscriptHistory,
       hasOlderHistoryError: olderHistoryLoadError != nil,
-      emptyPageChainLimitReached: olderHistoryEmptyPageChainLimitReached
+      emptyPageChainLimitReached: olderHistoryEmptyPageChainLimitReached,
+      awaitingHostSnapshot: olderHistoryAwaitingHostSnapshot
     )
+  }
+
+  /// The chat's own machine for every model picker opened from this chat.
+  var modelPickerMachine: WorkFreeModelsMachine {
+    isPersonalChat
+      ? .automatic
+      : (providerSignInHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable)
   }
 
   private var showsEmptyThreadBackfillSkeleton: Bool {
     guard transcriptLoadState == .idle else { return false }
     if olderHistoryLoadInFlight { return true }
-    return canRequestOlderTranscriptHistory
-      && olderHistoryLoadError == nil
-      && !olderHistoryEmptyPageChainLimitReached
+    guard canRequestOlderTranscriptHistory,
+          olderHistoryLoadError == nil,
+          !olderHistoryEmptyPageChainLimitReached
+    else { return false }
+    if olderHistoryAwaitingHostSnapshot { return isLive }
+    return true
   }
 
   var canRequestOlderTranscriptHistory: Bool {
@@ -2982,6 +3015,7 @@ struct WorkChatSessionView: View, Equatable {
         .frame(maxWidth: .infinity, minHeight: 28)
       } else if let olderHistoryLoadError {
         Button {
+          olderHistoryEmptyPageChain = 0
           requestEarlierTimelineEntries(
             automatically: olderHistoryAutomaticContinuationPending
           )
@@ -2993,6 +3027,17 @@ struct WorkChatSessionView: View, Equatable {
         .buttonStyle(.plain)
         .foregroundStyle(ADEColor.accent)
         .accessibilityHint(olderHistoryLoadError)
+      } else if olderHistoryEmptyPageChainLimitReached, canRequestOlderTranscriptHistory {
+        Button {
+          olderHistoryEmptyPageChain = 0
+          requestEarlierTimelineEntries(automatically: true)
+        } label: {
+          Label("Load earlier messages", systemImage: "arrow.clockwise")
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(ADEColor.accent)
       } else {
         Color.clear
           .frame(height: 1)
@@ -3060,6 +3105,8 @@ struct WorkChatSessionView: View, Equatable {
       var hasher = Hasher()
       hasher.combine(olderHistoryLoadInFlight)
       hasher.combine(olderHistoryLoadError)
+      hasher.combine(olderHistoryEmptyPageChainLimitReached)
+      hasher.combine(canRequestOlderTranscriptHistory)
       rows.append(
         WorkChatTranscriptRow(id: "chat-older-history", kind: .olderHistory, revision: hasher.finalize())
       )
@@ -3087,6 +3134,7 @@ struct WorkChatSessionView: View, Equatable {
         hasher.combine(olderHistoryLoadInFlight)
         hasher.combine(olderHistoryLoadError)
         hasher.combine(olderHistoryEmptyPageChainLimitReached)
+        hasher.combine(olderHistoryAwaitingHostSnapshot)
         rows.append(
           WorkChatTranscriptRow(id: "chat-empty-state", kind: .emptyState, revision: hasher.finalize())
         )
@@ -3484,7 +3532,7 @@ struct WorkChatSessionView: View, Equatable {
       // turn tool rows moved onto the working indicator still has older
       // history on disk or on the machine (`ADE-IOS-42`). Show the loading
       // skeleton or explicit retry/load control instead of the empty greeting.
-      if olderHistoryLoadInFlight {
+      if showsEmptyThreadBackfillSkeleton {
         WorkChatTranscriptSkeleton()
           .frame(maxWidth: .infinity)
           .adeInspectable("Work.Chat.Transcript.Loading")
@@ -3498,7 +3546,6 @@ struct WorkChatSessionView: View, Equatable {
         ) {
           Button {
             olderHistoryEmptyPageChain = 0
-            olderHistoryEmptyPageChainLimitReached = false
             requestEarlierTimelineEntries(automatically: true)
           } label: {
             Label("Retry", systemImage: "arrow.clockwise")
@@ -3510,32 +3557,25 @@ struct WorkChatSessionView: View, Equatable {
         .frame(maxWidth: workChatBodyWidth)
         .frame(maxWidth: .infinity)
         .adeInspectable("Work.Chat.Transcript.OlderHistoryFailed")
-      } else if canRequestOlderTranscriptHistory {
-        if olderHistoryEmptyPageChainLimitReached {
-          ADEEmptyStateView(
-            symbol: "clock.arrow.circlepath",
-            title: "Earlier messages are on the machine",
-            message: "Load another page to see the start of this turn.",
-            centered: true
-          ) {
-            Button {
-              olderHistoryEmptyPageChain = 0
-              olderHistoryEmptyPageChainLimitReached = false
-              requestEarlierTimelineEntries(automatically: true)
-            } label: {
-              Label("Load earlier messages", systemImage: "arrow.clockwise")
-                .frame(minHeight: 44)
-            }
-            .buttonStyle(ADEKitButtonStyle(prominent: true))
+      } else if canRequestOlderTranscriptHistory, olderHistoryEmptyPageChainLimitReached {
+        ADEEmptyStateView(
+          symbol: "clock.arrow.circlepath",
+          title: "Earlier messages are on the machine",
+          message: "Load another page to see the start of this turn.",
+          centered: true
+        ) {
+          Button {
+            olderHistoryEmptyPageChain = 0
+            requestEarlierTimelineEntries(automatically: true)
+          } label: {
+            Label("Load earlier messages", systemImage: "arrow.clockwise")
+              .frame(minHeight: 44)
           }
-          .frame(maxWidth: workChatBodyWidth)
-          .frame(maxWidth: .infinity)
-          .adeInspectable("Work.Chat.Transcript.LoadEarlier")
-        } else {
-          WorkChatTranscriptSkeleton()
-            .frame(maxWidth: .infinity)
-            .adeInspectable("Work.Chat.Transcript.Loading")
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
         }
+        .frame(maxWidth: workChatBodyWidth)
+        .frame(maxWidth: .infinity)
+        .adeInspectable("Work.Chat.Transcript.LoadEarlier")
       } else if let ctoLive, isLive {
         // Offline, the empty thread means "not loaded", not "no history": the
         // reconnect copy below says so, not the greeting.
@@ -4752,10 +4792,17 @@ struct WorkChatSessionView: View, Equatable {
         .onChange(of: isLive) { wasLive, nowLive in
           guard !wasLive, nowLive,
                 timelinePresentation.timelineCount == 0,
-                canRequestOlderTranscriptHistory,
-                olderHistoryLoadError != nil
+                canRequestOlderTranscriptHistory
           else { return }
-          olderHistoryLoadError = nil
+          if olderHistoryLoadError != nil || olderHistoryEmptyPageChainLimitReached {
+            olderHistoryLoadError = nil
+            olderHistoryEmptyPageChain = 0
+            olderHistoryEmptyPageChainLimitReached = false
+          }
+          if olderHistoryAwaitingHostSnapshot,
+             frame?.cacheOrigin == .host || frame?.cacheOrigin == .mixed {
+            olderHistoryAwaitingHostSnapshot = false
+          }
         }
         .onChange(of: timelinePresentation.timelineCount) { oldCount, newCount in
           let previousTailId = lastTimelineTailId
@@ -4837,6 +4884,7 @@ struct WorkChatSessionView: View, Equatable {
           olderHistoryAutomaticContinuationPending = false
           olderHistoryEmptyPageChain = 0
           olderHistoryEmptyPageChainLimitReached = false
+          olderHistoryAwaitingHostSnapshot = false
           olderHistoryTriggerArmed = true
         }
         .onChange(of: frame?.revision) { _, _ in
@@ -4919,6 +4967,10 @@ struct WorkChatSessionView: View, Equatable {
   @MainActor
   private func handleFrameApplied() {
     guard let frame else { return }
+    if olderHistoryAwaitingHostSnapshot,
+       frame.cacheOrigin == .host || frame.cacheOrigin == .mixed {
+      olderHistoryAwaitingHostSnapshot = false
+    }
     // A reveal of buffered (already loaded) history is on screen: arm the
     // trigger again, the way a finished host page does. Without this a long
     // thread, whose older rows are mostly already in memory, stopped at the
@@ -5043,9 +5095,7 @@ struct WorkChatSessionView: View, Equatable {
         }
         .sheet(isPresented: $modelPickerPresented) {
           let currentModelId = chatSummaryContext.currentModelId
-          let pickerMachine: WorkFreeModelsMachine = isPersonalChat
-            ? .automatic
-            : (providerSignInHost.map { WorkFreeModelsMachine.host($0) } ?? .unreachable)
+          let pickerMachine = modelPickerMachine
           WorkModelPickerSheet(
             currentModelId: currentModelId,
             currentProvider: chatSummaryContext.provider,
