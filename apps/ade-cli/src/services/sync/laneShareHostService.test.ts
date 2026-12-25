@@ -301,6 +301,10 @@ describe("lane share host service, a share made by an agent", () => {
     }));
     await expect(service.updateRights({ grantId, rights: laneSharePresetRights("watch") }, "person")).rejects.toMatchObject({ code: "not_found" });
     expect(store.list()).toEqual([]);
+    // An older version stored rights here anyway.
+    const old = store.put({ grantId, laneId: "lane-other-clone", receiverEmail: "guest@example.com", rights: laneSharePresetRights("collaborate") });
+    await expect(service.updateRights({ grantId, rights: laneSharePresetRights("watch") }, "person")).rejects.toMatchObject({ code: "not_found" });
+    expect(store.get(grantId)?.rights).toEqual(old.rights);
     expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "PATCH")).toEqual([]);
   });
 

@@ -583,7 +583,13 @@ final class AccountProjectsJoinTests: XCTestCase {
         projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
         booted: true, runningCount: 0, attentionCount: 0,
         lanes: [RemoteRosterLane(id: "lane-\(id)", name: id, color: nil, icon: nil, laneType: "worktree", branchRef: id)],
-        chats: [], repoOriginUrl: "https://github.com/owner/repo.git"
+        chats: [
+          RemoteRosterChat(
+            id: "chat-\(id)", laneId: "lane-\(id)", chatSessionId: nil, title: "Chat", provider: "codex", model: nil,
+            toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil
+          ),
+        ],
+        repoOriginUrl: "https://github.com/owner/repo.git"
       )
     }))
     let machineKey = try XCTUnwrap(service.focusedMachineKey)
@@ -610,10 +616,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(lane.projectId, "clone")
     XCTAssertEqual(lane.args?["laneId"] as? String, "lane-clone")
 
-    // The Activity drawer's Approve names only the chat.
-    service.setWorkListRemoteChats([
-      "chat-clone": SyncRemoteMachineChat(machineKey: machineKey, projectId: "clone", rootPath: "/clone/Repo"),
-    ])
+    // A notification's Approve names only the chat, and the Work tab may never have listed it.
     let chat = try await sent("chat.approve") {
       _ = await service.sendRemoteCommand(.approveSession, payload: ["sessionId": "chat-clone", "itemId": "item"])
     }

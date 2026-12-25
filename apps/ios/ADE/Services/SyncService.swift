@@ -38482,11 +38482,19 @@ extension SyncService {
 
   /// The focused computer's other checkout a command's chat is in, for a
   /// command whose caller names no project: the open project does not have it.
+  /// The roster answers too: an approval from a notification can run before the
+  /// Work tab has listed any chat.
   private func focusedOtherCheckoutChat(_ args: [String: Any]) -> SyncRemoteMachineChat? {
-    guard !workListRemoteChats.isEmpty, let focusedMachineKey else { return nil }
-    for sessionId in namedSessionIds(args) {
-      if let chat = workListRemoteChats[sessionId.trimmingCharacters(in: .whitespacesAndNewlines)],
-         chat.machineKey == focusedMachineKey { return chat }
+    guard let focusedMachineKey else { return nil }
+    let sessionIds = namedSessionIds(args).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    guard !sessionIds.isEmpty else { return nil }
+    let checkouts = focusedMachineOtherCheckouts()
+    let open = checkouts.isEmpty ? nil : activeProject.flatMap { rosterProject(for: $0) }
+    for sessionId in sessionIds {
+      if let chat = workListRemoteChats[sessionId], chat.machineKey == focusedMachineKey { return chat }
+      guard open?.chats.contains(where: { $0.id == sessionId }) != true,
+            let checkout = checkouts.first(where: { $0.chats.contains { $0.id == sessionId } }) else { continue }
+      return SyncRemoteMachineChat(machineKey: focusedMachineKey, projectId: checkout.projectId, rootPath: checkout.rootPath ?? "")
     }
     return nil
   }
