@@ -498,6 +498,7 @@ const CHAT_BUSY_REASON = "The chat is busy. Try again when its turn finishes.";
 /** A delivery that has not returned by then no longer holds its chat's other wakes. */
 const DELIVERY_HUNG_MS = 60_000;
 const TERMINAL_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+/** Of each kind: finished and cancelled. */
 const MAX_TERMINAL_HISTORY_RECORDS = 200;
 const LEGACY_PROVISIONAL_CRON_PREFIX = "cron-tool:";
 
@@ -921,8 +922,12 @@ export function createChatScheduledWorkScheduler(
         (right.terminalAt ?? right.createdAt) - (left.terminalAt ?? left.createdAt)
         || right.id.localeCompare(left.id));
     let changed = false;
-    terminal.forEach((schedule, index) => {
-      if ((schedule.terminalAt ?? schedule.createdAt) >= cutoff && index < MAX_TERMINAL_HISTORY_RECORDS) return;
+    // Counted apart: another brain that still holds a cancelled row live learns of the cancel only from here
+    // (`cancelledElsewhere`), so a busy project's many finished wakes must not push it out.
+    const kept = { done: 0, cancelled: 0 };
+    terminal.forEach((schedule) => {
+      const recent = (schedule.terminalAt ?? schedule.createdAt) >= cutoff;
+      if (recent && (kept[schedule.status as keyof typeof kept] += 1) <= MAX_TERMINAL_HISTORY_RECORDS) return;
       clearTimer(schedule.id);
       schedules.delete(schedule.id);
       savedPauses.delete(schedule.id);
