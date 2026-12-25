@@ -492,8 +492,9 @@ type ShellLine = {
 };
 
 function shellWords(lines: string): ShellLine {
-  const command = withJoinedShellLines(lines);
-  const line: ShellLine = { command, words: [], begins: [], ends: [], marks: shellTextMarks(command), text: new Set(), inDoubleQuotes: new Set() };
+  // With a here-document, a line that ends with a backslash stays as it is, and counts as text.
+  const command = lines.includes("<<") ? lines : withJoinedShellLines(lines);
+  const line: ShellLine = { command, words: [], begins: [], ends: [], marks: shellTextMarks(command).text, text: new Set(), inDoubleQuotes: new Set() };
   const { words, marks } = line;
   const isWindows = process.platform === "win32";
   const pattern = /"((?:\\.|[^"\\])*)"|'([^']*)'|`([^`]*)`|&&|\|\||>>|<<|>&|&>|[;&|><]|\n+|([^\s;&|()<>]+)/g;
@@ -529,9 +530,9 @@ function isOneCommand({ command, begins, ends, marks }: ShellLine, start: number
     if (marks[begins[index] ?? 0] || marks[ends[index] ?? 0]) return false;
   }
   const operator = start > 0 ? begins[start - 1] ?? 0 : -1;
-  // `';'` and the `|` of `>|` start no command, and what comes after a `)` can go on with the command before it.
+  // `';'` and the `|` of `>|` and `>&|` start no command, and what comes after a `)` can go on with the command before it.
   return !marks[begins[last] ?? command.length] && (start === 0 || /[;&|\n]/u.test(command[operator] ?? ""))
-    && !/[<>]/u.test(command[operator - 1] ?? "") && !/[)`]/u.test(command.slice(operator + 1, begins[last]));
+    && !/[<>]&?$/u.test(command.slice(Math.max(0, operator - 2), Math.max(0, operator))) && !/[)`]/u.test(command.slice(operator + 1, begins[last]));
 }
 
 function trimShellToken(token: string): string {
@@ -733,15 +734,34 @@ type FolderMoves = { goesUp: boolean; namesLink: boolean; namesFolder: boolean; 
 
 /** In PowerShell, `$_` in `| % { $_.Name }` is the item of the pipeline. */
 const PIPELINE_ITEM_BLOCK = /\|\s*(?:%|\?|foreach(?:-object)?|where(?:-object)?)\s*\{[^{};&|\n]*\}/giu;
-const PRINTS_FOLDER_WORD = /(?<![\w./\\-])(?:pwd|dirs|gl|get-location)(?![\w./\\-])/iu;
+/** `$PWD`, `${PWD…}`, `~+`, `~2`, and `PWD` as a word (`printenv PWD`). */
+const FOLDER_VARIABLE = /(?<![A-Za-z0-9])(?:OLD)?PWD(?![A-Za-z0-9])|DIRSTACK|\$\{?(?:[Pp][Ww][Dd]|dirstack)\b|(?:^|[\s=:<>(])~[+\-\d]/u;
+/** `$PWD/src` is in the folder that a link leads to, and `$PWD:/app` is another word: neither names the link. */
+const FILE_IN_FOLDER_VARIABLE = /\$(?:(?:OLD)?PWD|\{(?:OLD)?PWD\})["']?(?=:\/|\/\.?[\w@*])/gu;
+const PRINTS_FOLDER = /(?<![\w./\\-])(?:(?:(?:\/usr)?\/bin\/)?pwd|dirs|gl|get-location)(?![\w./\\-])/giu;
+const MOVES_AND_PRINTS_FOLDER = /(?<![\w%./\\-])(?:pushd|popd|cd[ \t]+-(?![\w-]))/giu;
+/** The words of a text search are no commands: `grep -rn "pwd" src | head`. */
+const TEXT_SEARCH = /(?<![\w./\\-])(?:[ef]?grep|rg)[ \t][^;&|\n$`()]*/gu;
 
 /** Whether a command can use the name of the folder that it is in. `pwd` alone only prints it. */
-function namesItsFolder(text: string): boolean {
-  if (/(?<![A-Za-z0-9])(?:OLD)?PWD(?![A-Za-z0-9])|DIRSTACK|(?:^|[\s=:<>(])~[+\-\d]/u.test(text) || /\$\{?(?:pwd|dirstack)\b/iu.test(text)) return true;
-  if (process.platform === "win32" && /[%!](?:cd[%!:]|=[a-z]:)/iu.test(text)) return true;
-  const substitution = text.search(/[$<]\(|`|\(\s*(?:pwd|gl|get-location)\b/iu);
-  return (substitution >= 0 && PRINTS_FOLDER_WORD.test(text.slice(substitution)))
-    || text.split(/\|\||&&|[;\n]/u).some((part) => PRINTS_FOLDER_WORD.test(part.slice(0, Math.max(0, part.lastIndexOf("|")))));
+function namesItsFolder(command: string): boolean {
+  const withoutQuotes = command.replace(/["'`\\^]/gu, "");
+  if ([command, withoutQuotes].some((text) => FOLDER_VARIABLE.test(text.replace(FILE_IN_FOLDER_VARIABLE, " ")))) return true;
+  if (process.platform === "win32" && /[%!](?:cd[%!:]|=[a-z]:)/iu.test(command)) return true;
+  const withoutSearches = (text: string) => text.replace(TEXT_SEARCH, (found) => " ".repeat(found.length));
+  const text = withoutSearches(command);
+  const printed = [...text.matchAll(PRINTS_FOLDER)];
+  // `p""wd`.
+  if (printed.length !== [...withoutSearches(withoutQuotes).matchAll(PRINTS_FOLDER)].length) return true;
+  const moves = [...text.matchAll(MOVES_AND_PRINTS_FOLDER)];
+  if (printed.length + moves.length === 0) return false;
+  const { captured } = shellTextMarks(command);
+  if ([...printed, ...moves].some(({ index }) => captured[index]) || /\(\s*(?:pwd|gl|get-location)\b/iu.test(text)) return true;
+  if (printed.length > 0 && /(?:[})]|\b(?:done|fi|esac))["']?\s*\|(?!\|)/u.test(text)) return true;
+  return text.split(/\|\||&&|[;\n]/u).some((part) => {
+    const beforePipe = part.slice(0, Math.max(0, part.lastIndexOf("|")));
+    return beforePipe.search(PRINTS_FOLDER) >= 0 || beforePipe.search(MOVES_AND_PRINTS_FOLDER) >= 0;
+  });
 }
 
 function folderMovesOf(lines: string): FolderMoves {
@@ -752,7 +772,7 @@ function folderMovesOf(lines: string): FolderMoves {
     // `cd..` goes up in cmd and PowerShell. A range of git does not: `@{u}..`, `HEAD^..`.
     goesUp: texts.some((text) => /(?:^|[^\w.]|\b(?:cd|chdir|pushd))(?<!@\{[\w./-]+\}|\w[~^]+)\.\.(?!@\{)(?:$|[^\w.])/iu.test(text)),
     namesLink: texts.some((text) => /\$\{?_(?!\w)/u.test(text.replace(PIPELINE_ITEM_BLOCK, " "))),
-    namesFolder: texts.some(namesItsFolder),
+    namesFolder: namesItsFolder(command),
     changes: Math.max(...texts.map((text) =>
       text.match(/(?<![\w%-])(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)(?![\w-])/giu)?.length ?? 0)),
   };
@@ -790,7 +810,8 @@ function commandWordIndexes(words: string[], structure: ShellCommandStructure): 
           break;
         } else if (wrapper === "env" && (option === "-S" || option === "--split-string")) {
           if (index + 1 < words.length) structure.commandTexts.add(index + 1);
-          index += 2;
+          // The words after it go on with that command: `env -S "rm -f" cd <link>`.
+          index = words.length;
         } else {
           index += valueOptions.includes(option) ? 2 : 1;
         }
@@ -855,16 +876,16 @@ function shellCommandStructure(line: ShellLine, moves: FolderMoves): ShellComman
     }
     if (name === "pnpm" && /^(?:exec|dlx)$/u.test(words[cursor] ?? "")) return;
     if (name === "tar" && removesFiles) return;
-    for (const folder of folders) {
-      if (isOneCommand(line, start, folder)) structure.folders.set(folder, "any-link");
-    }
+    if (folders.length === 0 || !isOneCommand(line, start, folders[folders.length - 1]!)) return;
+    for (const folder of folders) structure.folders.set(folder, "any-link");
   };
   /** The command word at `index`. The command starts at `start`, before its assignments and wrappers. */
   const readCommand = (index: number, start: number): void => {
     const command = words[index] ?? "";
     const name = process.platform === "win32" ? command.toLowerCase().replace(/\.(?:exe|cmd|bat)$/u, "") : command;
     const valueOption = RUN_IN_FOLDER_COMMANDS.get(name);
-    const attached = process.platform === "win32" ? /^(?:cd|chdir|pushd)([.\\/].*)$/iu.exec(command)?.[1] : undefined;
+    // `cmd /c "cd/d C:\lane && dir"` is one word here, and each of its words is checked later.
+    const attached = process.platform === "win32" && !structure.commandTexts.has(index) ? /^(?:cd|chdir|pushd)([.\\/].*)$/iu.exec(command)?.[1] : undefined;
     // `cd/d C:\lane`: cmd's switch, not a folder.
     const hasDriveSwitch = /^\/d$/iu.test(attached ?? "");
     if (attached && !hasDriveSwitch) structure.attachedFolders.push(attached);

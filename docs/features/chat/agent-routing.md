@@ -493,8 +493,9 @@ With `mcp` on, the worker adds `createMcpExtension()`,
   `git -C`), only when the link leads into the lane, and only when the command
   has no `..` (a git range such as `@{u}..` is no `..`). With a second `cd` or a
   `popd`, the link must lead to the lane's own folder, or the `cd` must have
-  `-P`. A command after a quoted `;` gets no exception, and neither does one
-  that can name the link again (`$_`, or `$PWD` after a `cd` without `-P`).
+  `-P`. A command that a shell can read as text (`shellTextMarks.ts`: quotes,
+  `${…}`, comments, here-documents) gets no exception, and neither does one that
+  can name the link again (`$_`, or `$PWD` after a `cd` without `-P`).
 - A worker answers calls by the access it starts with. When the chat's access or
   model changes while a worker starts, `ensureCursorSdkRuntime` releases it and
   starts again; a chat that left Cursor opens none.

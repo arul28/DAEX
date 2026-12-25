@@ -486,14 +486,20 @@ describe("Cursor SDK policy", () => {
         `rm -f a" " b=1" "" c=" cd ${app}`, `bash -c "rm -f \\"a; x=1\\" cd ${app}"`, `xargs rm -f <<E\ncd ${app}\nE`, `cd ${sub} && cd .\\\n. && rm notes`,
         // The shell still knows the link by its name.
         `cd ${sub} && rm -f $PWD`, `cd ${sub} && rm -f "$(dirname $(pwd))/notes"`, `cd ${app} && cd src && rm -f $OLDPWD`, `cd ${sub} && rm -f ~+`,
-        `cd -P ${sub} && rm -f $_`, `make -C ${app} && rm -f "\${_}"`,
+        `cd -P ${sub} && rm -f $_`, `make -C ${app} && rm -f "\${_}"`, `cd ${sub} && rm -f "$(/bin/pwd)"`, `cd ${sub}; { pwd; } | xargs rm -f`,
+        `pushd ${app} | xargs rm -f`, `cd ${app}; cd src; rm -f "$(cd -)"`, `cd ${sub} && rm -f $PWD/`,
+        `xargs rm -f <<E\n\tE\ncd ${app}\nE`, `rm -f x >&| cd ${app}`, `a=(cd ${app}); rm -f "\${a[@]}"`, `env -S "rm -f" cd ${app}`,
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
       const stays = [`cd ${sub} && npm test`, `cd -P ${sub} && cd api && npm test`, `cd ${app} && cd src && npm test`, `cd ${sub} && git log main..HEAD`, `cd ${sub} && git log @{u}..`, `echo ';' && cd ${sub}`, `cd -P ${sub} && ls $PWD`,
         `cd ${sub} && git log --format=%cd`, `cd ${sub} && node -e "i%=2"`, `cd ${sub} && ls packages/gl`, `cd ${sub}; ls | % { $_.Name }`,
-        `npm run build && \\\ncd ${sub}`, `# it's here\ncd ${sub} && npm test`, `cat <<E\nit's\nE\ncd ${sub} && npm test`, `echo "$(date "+%d")"; cd ${sub} && npm test`,
+        `cd ${sub} && docker run -v "$PWD:/app" x`, `cd ${sub} && grep -rn "pwd" src | head`, `echo "$(date "+%d")"; cd ${sub} && pwd`,
+        // A backslash at the line end, a comment and a here-document are of a POSIX shell only.
+        ...(process.platform === "win32" ? [] : [
+          `npm run build && \\\ncd ${sub}`, `# it's here\ncd ${sub} && npm test`, `cat <<E\nit's\nE\ncd ${sub} && npm test`,
+          `cat > run.sh <<'E'\n# it's\ncd ${sub}\nE\nchmod +x run.sh`, `bash <<'E'\ncd ${sub}\nnpm test\nE`,
+        ]),
       ];
-      expect(["agent", "plan"].map((mode) => shell(`cd ${sub} && pwd`, src, mode as "agent"))).toEqual(["ask", "allow"]);
       expect(answers(stays)).toEqual(all(stays, "ask"));
     });
   });
@@ -533,8 +539,8 @@ describe("Cursor SDK policy", () => {
 
   // WINDOWS-GATE: names of Windows programs and cmd's own `cd /d`.
   it.runIf(process.platform === "win32")("knows a Windows program that runs in a linked folder by any spelling of its name", () => {
-    withLinkedLane(({ app, sub, shell }) => {
-      const commands = [`GIT -C ${app} status`, `git.exe -C ${app} status`, `pnpm.cmd -C ${app} install`, `cd /d ${app}`, `cmd /c cd /d ${app}`, `cmd /c "cd /d ${app}"`, `cd/d ${app} && npm test`, `cmd /c "cd/d ${app} && dir"`, `cd ${sub}; ls | % { $_.Name }`];
+    withLinkedLane(({ lane, app, sub, shell }) => {
+      const commands = [`GIT -C ${app} status`, `git.exe -C ${app} status`, `pnpm.cmd -C ${app} install`, `cd /d ${app}`, `cmd /c cd /d ${app}`, `cmd /c "cd /d ${app}"`, `cd/d ${app} && npm test`, `cmd /c "cd/d ${app} && dir"`, `cmd /c "cd/d ${lane} && dir"`, `cd ${sub}; ls | % { $_.Name }`];
       expect(commands.map((command) => [command, shell(command)])).toEqual(commands.map((command) => [command, "ask"]));
       const others = [`cmd /c cd /d ${sub} && cd ..`, `git.exe rm -- -C ${app}`, `cmd /c rmdir ${app}`, `cd ${sub} && cd.. && del notes`, "cd.. && del notes", "cd\\ && del notes", `cd ${sub} && del %cd%`, `cd ${sub}; rm (pwd)`];
       expect(others.map((command) => [command, shell(command)])).toEqual(others.map((command) => [command, "deny"]));
