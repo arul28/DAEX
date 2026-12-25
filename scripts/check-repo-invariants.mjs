@@ -47,6 +47,10 @@
  *  16. Nothing that the brain's GitHub and Linear services import, directly or
  *      through another file, imports `electron`. The CLI build replaces it with
  *      a stub that throws when it loads.
+ *  17. `dev:desktop --harness` stays out of every shipped build: the three
+ *      bundler configs define `__ADE_DEV_HARNESS__`, each use in the desktop
+ *      writes the guard out in a form the bundler can drop, and only an app
+ *      that is not packaged can turn it on.
  */
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -919,6 +923,53 @@ export function checkAccountAddressSource(root = DEFAULT_ROOT, { cache = null } 
   return errors;
 }
 
+/** Each bundler config's `__ADE_DEV_HARNESS__`: on for the dev launcher's build and the dev server, off everywhere else. */
+const DEV_HARNESS_DEFINES = [
+  ["apps/desktop/tsup.config.ts", "JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild)"],
+  ["apps/desktop/vite.config.ts", 'JSON.stringify(command === "serve" && mode !== "demo")'],
+  ["apps/desktop/vite.webclient.config.ts", '"false"'],
+];
+const DEV_HARNESS_GUARD = 'typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__';
+
+/**
+ * The harness skips the sign-in screen, so its code must not reach a person.
+ * A bundler drops a branch only when the guard is written in the condition
+ * itself: a const or function made from it keeps the code.
+ */
+export function checkDevHarnessGuards(root = DEFAULT_ROOT, { cache = null } = {}) {
+  const errors = [];
+  for (const [rel, value] of DEV_HARNESS_DEFINES) {
+    const file = path.join(root, rel);
+    if (!fileExistsCached(file, cache)) continue;
+    if (!withoutComments(readFileFromCacheOrDisk(file, cache)).includes(`__ADE_DEV_HARNESS__: ${value},`)) {
+      errors.push(`${rel}: must define \`__ADE_DEV_HARNESS__: ${value}\`, or a shipped build can hold the --harness mode.`);
+    }
+  }
+  for (const top of ["main", "preload", "renderer", "shared"]) {
+    const dir = path.join(root, "apps/desktop/src", top);
+    if (!fs.existsSync(dir)) continue;
+    for (const { file, text } of readSources(dir, cache)) {
+      if (!/ADE_DEV_HARNESS|devHarnessActive/.test(text)) continue;
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      const code = withoutComments(text).replace(/\s+/g, " ");
+      if (/(?:=|=>|\breturn) *\(?typeof __ADE_DEV_HARNESS__/.test(code)) {
+        errors.push(`${rel}: keeps the __ADE_DEV_HARNESS__ guard in a name. Write it out in each condition, or the bundler keeps the code.`);
+      }
+      const unguarded = code
+        .replaceAll("declare const __ADE_DEV_HARNESS__: boolean | undefined;", "")
+        .replaceAll(`${DEV_HARNESS_GUARD} && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1"`, "")
+        .replaceAll("delete process.env.ADE_DEV_HARNESS;", "")
+        .replaceAll(`${DEV_HARNESS_GUARD} && devHarnessActive`, "")
+        .replaceAll(DEV_HARNESS_GUARD, "")
+        .replace(/let devHarnessActive = false;|devHarnessActive = true;/g, "");
+      if (/ADE_DEV_HARNESS(?:__)?\b|devHarnessActive/.test(unguarded)) {
+        errors.push(`${rel}: uses the --harness mode without \`${DEV_HARNESS_GUARD}\` (and \`!app.isPackaged\` where it turns on).`);
+      }
+    }
+  }
+  return errors;
+}
+
 const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/headlessLinearServices.ts",
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
@@ -1781,6 +1832,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAppVersionReads(root, { cache }),
     ...checkAccountAddressSource(root, { cache }),
     ...checkBrainServicesWithoutElectron(root, { cache }),
+    ...checkDevHarnessGuards(root, { cache }),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root, { cache }),
     ...checkRendererWorkerErrorHandlers(root, { cache }),

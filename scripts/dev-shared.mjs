@@ -10,20 +10,25 @@ const sharedPath = fileURLToPath(import.meta.url);
 
 export const repoRoot = path.resolve(path.dirname(sharedPath), "..");
 
+function shortHash(value, length) {
+  return createHash("sha256").update(value).digest("hex").slice(0, length);
+}
+
+/** Keeps one Windows account's dev pipes apart from another's. */
+function windowsUserHash(env) {
+  const userIdentity = [
+    env.USERDOMAIN?.trim(),
+    env.USERNAME?.trim() || os.userInfo().username.trim(),
+  ].filter(Boolean).join("\\").toLowerCase();
+  return shortHash(userIdentity || "unknown-user", 12);
+}
+
 export function resolveDefaultDevSocketPath(
   platform = process.platform,
   env = process.env,
 ) {
   if (platform !== "win32") return "/tmp/ade-runtime-dev.sock";
-  const userIdentity = [
-    env.USERDOMAIN?.trim(),
-    env.USERNAME?.trim() || os.userInfo().username.trim(),
-  ].filter(Boolean).join("\\").toLowerCase();
-  const userHash = createHash("sha256")
-    .update(userIdentity || "unknown-user")
-    .digest("hex")
-    .slice(0, 12);
-  return `\\\\.\\pipe\\ade-runtime-dev-${userHash}`;
+  return `\\\\.\\pipe\\ade-runtime-dev-${windowsUserHash(env)}`;
 }
 
 export const defaultDevSocketPath = resolveDefaultDevSocketPath();
@@ -43,14 +48,53 @@ function normalizeDefaultRole(value, fallback = null) {
   return validDefaultRoles.has(candidate) ? candidate : fallback;
 }
 
-export function resolveDevSocketPath(rawSocketPath = null) {
+/**
+ * The install folder Git Bash puts in front of an argument that starts with
+ * one `/`: `/pipe/x` reaches Node as `C:/Program Files/Git/pipe/x`. Matched by
+ * name wherever Git, MSYS2 or Cygwin is installed (Scoop adds a version or
+ * `current` folder), and only in front of a folder of theirs, so a checkout
+ * kept under `C:/git` is not mistaken for one.
+ */
+const MSYS_ROOT = /^[a-z]:\/(?:.*\/)?(?:(?:portable|min)?git|msys(?:2|32|64)?|cygwin(?:64)?)(?:-[^/]+)?\/(?:current\/|v?\d[^/]*\/)?(?=(?:usr\/)?(?:[.?]\/)?(?:pipe|tmp|var|run|home|opt)\/)/i;
+/** What is left of `\\\\.\\pipe\\x` once a shell has eaten or swapped its slashes. */
+const MANGLED_PIPE = /^(?:[a-z]:\/(?:(?:.*\/)?usr\/)?|\/+(?:usr\/)?)(?:([.?])\/+)?pipe\/+(.+)$/i;
+
+/** `value` as the `/tmp/…` path it was typed as, when it is in a folder Git Bash or Node maps `/tmp` to. */
+function withUnixTempFolder(value, env) {
+  const temps = [env.TEMP, env.TMP].filter((dir) => dir?.trim())
+    .map((dir) => `${dir.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`);
+  const known = temps.find((dir) => value.startsWith(dir))
+    ?? /^[a-z]:\/(?:tmp|users\/[^/]+\/appdata\/local\/temp)\//.exec(value)?.[0];
+  return known ? `/tmp/${value.slice(known.length)}` : value;
+}
+
+/**
+ * The named pipe a Windows dev launch listens on. Windows cannot listen on a
+ * file path (`EACCES`), so a Unix-style one, like the documented
+ * `/tmp/ade-runtime-<lane>.sock`, becomes a pipe named after it: the same one
+ * for every dev command and every shell, whatever that shell did to the path.
+ */
+function resolveWindowsDevPipe(candidate, env) {
+  const typed = candidate.replace(/\\/g, "/").replace(MSYS_ROOT, "/");
+  const pipe = MANGLED_PIPE.exec(typed);
+  if (pipe) return `\\\\${pipe[1] ?? "."}\\pipe\\${pipe[2].replace(/\//g, "\\")}`;
+  const absolute = typed.startsWith("/") ? typed : path.win32.resolve(typed).replace(/\\/g, "/");
+  const socketFile = withUnixTempFolder(path.posix.normalize(absolute).toLowerCase(), env);
+  const slug = path.posix.basename(socketFile, ".sock")
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^ade-runtime-/, "")
+    .slice(0, 80) || "socket";
+  return `\\\\.\\pipe\\ade-runtime-${windowsUserHash(env)}-${slug}-${shortHash(socketFile, 8)}`;
+}
+
+/** `platform` and `env` are parameters so any host can test the Windows rules. */
+export function resolveDevSocketPath(rawSocketPath = null, platform = process.platform, env = process.env) {
   const candidate = rawSocketPath?.trim()
-    || process.env.ADE_DEV_RUNTIME_SOCKET_PATH?.trim()
-    || defaultDevSocketPath;
+    || env.ADE_DEV_RUNTIME_SOCKET_PATH?.trim()
+    || resolveDefaultDevSocketPath(platform, env);
   const isWindowsNamedPipe = /^\\\\[.?]\\pipe\\/i.test(candidate);
-  return candidate.startsWith("tcp://") || isWindowsNamedPipe
-    ? candidate
-    : path.resolve(candidate);
+  if (isTcpSocketPath(candidate) || isWindowsNamedPipe) return candidate;
+  return platform === "win32" ? resolveWindowsDevPipe(candidate, env) : path.posix.resolve(candidate);
 }
 
 export function resolvePrimaryProjectRoot(candidateRoot = repoRoot) {
@@ -608,9 +652,9 @@ export async function shutdownRuntime(socketPath) {
   await waitForSocketToClose(socketPath);
 }
 
-/** Where the detached dev daemon's stdout/stderr lands. Dev-only, append-only. */
+/** Where the detached dev daemon's stdout/stderr lands: in the home it runs on. Dev-only, append-only. */
 export function devRuntimeLogPath() {
-  return path.join(os.homedir(), ".ade", "runtime", "dev-runtime.out.log");
+  return path.join(resolveDevAdeHome().home, "runtime", "dev-runtime.out.log");
 }
 
 /** Appending forever is fine for a dev log; ~20 MB is where it stops being useful. */
@@ -887,9 +931,16 @@ async function terminateSpawnedRuntime(child) {
  * browser calls to whichever dev desktop started last. Keep every dev bridge
  * next to its own runtime socket instead; the brain reads the same variable
  * (`apps/ade-cli/src/bootstrap.ts`), so the two stay paired.
+ *
+ * The bridge listens on a local socket or pipe only, so a TCP runtime gets one
+ * named after its address.
  */
-export function devDesktopBridgeSocketPath(socketPath) {
-  if (socketPath.startsWith("\\\\")) return `${socketPath}-bridge`;
+export function devDesktopBridgeSocketPath(socketPath, platform = process.platform, env = process.env) {
+  if (isTcpSocketPath(socketPath)) {
+    const address = socketPath.slice("tcp://".length).replace(/[^A-Za-z0-9.]+/g, "-").replace(/^-+|-+$/g, "");
+    return resolveDevSocketPath(`/tmp/ade-runtime-tcp-${address}-bridge.sock`, platform, env);
+  }
+  if (/^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(socketPath)) return `${socketPath.replace(/\//g, "\\")}-bridge`;
   return `${socketPath.replace(/\.sock$/u, "")}-bridge.sock`;
 }
 

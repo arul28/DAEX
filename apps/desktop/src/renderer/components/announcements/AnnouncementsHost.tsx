@@ -88,6 +88,9 @@ import { WhatsNewSky } from "./WhatsNewSky";
  * seconds until it shows, then stops.
  */
 
+/** See `main.ts`: written out at each use, or the bundler keeps the code. */
+declare const __ADE_DEV_HARNESS__: boolean | undefined;
+
 /** The project settles before anything shows over it. */
 const SETTLE_MS = 4_000;
 const CHECK_INTERVAL_MS = 3_000;
@@ -174,6 +177,12 @@ export function AnnouncementsHost() {
           },
           onClose: detail.onClose,
         });
+        return;
+      }
+      if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness) {
+        // Nobody is there to close it, and it would cover the app under test.
+        console.info("__ADE_DEV_HARNESS_ACTIVE__: What's new after an update is not shown.");
+        detail.onClose();
         return;
       }
       // Enforce rollback guard, deduplication, and the Beta 24 h rate limit.
@@ -301,7 +310,8 @@ export function AnnouncementsHost() {
   }, []);
 
   // Wait for a quiet moment inside a project, once per launch and once a week.
-  const waiting = !showing && !shownThisLaunch && inProject && anyDue;
+  const waiting = !showing && !shownThisLaunch && inProject && anyDue
+    && !(typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness);
   useEffect(() => {
     if (!waiting) return undefined;
     const since = Date.now();

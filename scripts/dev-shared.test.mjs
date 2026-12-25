@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { assertHarnessIsolationPaths } from "../apps/desktop/src/main/harnessIsolation.ts";
+import { prepareHarness } from "./dev-harness.mjs";
 import {
+  electronAppDataPath,
   laneSlugForWorktree,
   laneUserDataPath,
   listDevUserDataFolders,
@@ -20,7 +24,9 @@ import {
   canAutoStartRuntime,
   computeRuntimeBuildHash,
   detachedDevRuntimeEnv,
+  devDesktopBridgeSocketPath,
   devRuntimeEnv,
+  devRuntimeLogPath,
   resolveDevAppVersion,
   runtimeMismatchReason,
   resolveDefaultDevSocketPath,
@@ -50,6 +56,68 @@ test("uses a per-user Windows named pipe for the default dev runtime", () => {
 
 test("keeps the Unix dev runtime socket unchanged", () => {
   assert.equal(resolveDefaultDevSocketPath("linux", {}), "/tmp/ade-runtime-dev.sock");
+});
+
+const WINDOWS_ENV = {
+  USERDOMAIN: "ACME",
+  USERNAME: "alice",
+  TEMP: "C:\\Users\\alice\\AppData\\Local\\Temp",
+  TMP: "C:\\Users\\alice\\AppData\\Local\\Temp",
+};
+const onWindows = (socket, env = WINDOWS_ENV) => resolveDevSocketPath(socket, "win32", env);
+
+test("repairs every way a Windows shell mangles a named pipe", () => {
+  for (const mangled of [
+    "\\\\.\\pipe\\foo",
+    "//./pipe/foo",
+    "/./pipe/foo",
+    "/pipe/foo",
+    "C:\\pipe\\foo",
+    "\\.\\pipe\\foo",
+    "C:/Program Files/Git/pipe/foo",
+    "C:\\Program Files\\Git\\.\\pipe\\foo",
+    "D:\\tools\\Git\\pipe\\foo",
+    "C:/Users/alice/scoop/apps/git/current/usr/pipe/foo",
+  ]) {
+    assert.equal(onWindows(mangled), "\\\\.\\pipe\\foo", mangled);
+  }
+  assert.equal(onWindows("//?/pipe/foo"), "\\\\?\\pipe\\foo");
+  assert.equal(onWindows("tcp://127.0.0.1:9999"), "tcp://127.0.0.1:9999");
+});
+
+test("a Unix socket path is one pipe on Windows, whichever shell passed it", () => {
+  const pipe = onWindows("/tmp/ade-runtime-lane.sock");
+  assert.match(pipe, /^\\\\\.\\pipe\\ade-runtime-[a-f0-9]{12}-[A-Za-z0-9._-]+$/);
+  // Git Bash rewrites /tmp to its real folder before Node sees it.
+  assert.equal(onWindows("C:/Users/alice/AppData/Local/Temp/ade-runtime-lane.sock"), pipe);
+  // The launcher hands the result to a child, which resolves it again.
+  assert.equal(onWindows(pipe), pipe);
+  assert.notEqual(onWindows("/tmp/ade-runtime-other.sock"), pipe);
+  assert.notEqual(onWindows("/tmp/ade-runtime-lane.sock", { ...WINDOWS_ENV, USERNAME: "bob" }), pipe);
+  const long = onWindows(`/tmp/${"x".repeat(400)}.sock`);
+  assert.ok(long.length < 256, long);
+  assert.notEqual(onWindows(`/tmp/${"x".repeat(401)}.sock`), long);
+
+  assert.equal(resolveDevSocketPath("/tmp/ade-runtime-lane.sock", "linux", {}), "/tmp/ade-runtime-lane.sock");
+});
+
+test("every runtime socket gets a bridge the desktop can listen on", () => {
+  const bridge = (socket, platform) => devDesktopBridgeSocketPath(socket, platform, WINDOWS_ENV);
+  assert.equal(bridge("//./pipe/foo", "win32"), "\\\\.\\pipe\\foo-bridge");
+  // A TCP runtime's bridge is a local socket of its own, never `tcp://…-bridge.sock`.
+  assert.match(bridge("tcp://127.0.0.1:9999", "linux"), /^\/tmp\/[^/]*127\.0\.0\.1[^/]*9999[^/]*\.sock$/);
+  assert.match(bridge("tcp://127.0.0.1:9999", "win32"), /^\\\\\.\\pipe\\ade-runtime-/);
+  assert.notEqual(bridge("tcp://127.0.0.1:9999", "win32"), bridge("tcp://127.0.0.1:9998", "win32"));
+});
+
+test("the dev brain's log stays in the home it runs on", (t) => {
+  const previous = process.env.ADE_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ADE_HOME;
+    else process.env.ADE_HOME = previous;
+  });
+  process.env.ADE_HOME = path.join(os.tmpdir(), "scratch-home");
+  assert.equal(devRuntimeLogPath(), path.join(os.tmpdir(), "scratch-home", "runtime", "dev-runtime.out.log"));
 });
 
 test("allows additional startup time for a freshly rebuilt Windows runtime", () => {
@@ -526,4 +594,118 @@ test("per-lane dev user data: an unmarked folder stamped before deletion is kept
   });
   assert.equal(removeUnmarkedIfIdle(stamped), false);
   assert.equal(fs.existsSync(stamped), true);
+});
+
+test("the harness runs only on scratch folders, never on a real DAEX home or app data", () => {
+  const tmp = tempDir("daex-harness-paths-");
+  const homeDir = path.join(tmp, "person");
+  fs.mkdirSync(path.join(homeDir, ".daex"), { recursive: true });
+  const scratch = path.join(tmp, "scratch");
+  const check = (adeHome, userData, options = {}) => assertHarnessIsolationPaths({
+    env: { ADE_HOME: adeHome, ADE_DESKTOP_USER_DATA_PATH: userData },
+    homeDirs: [homeDir],
+    ...options,
+  });
+
+  // Neither folder has to exist yet.
+  const good = { adeHome: path.join(scratch, "home"), userDataPath: path.join(scratch, "app") };
+  assert.deepEqual(check(good.adeHome, good.userDataPath), good);
+
+  assert.throws(() => check(undefined, good.userDataPath), /needs ADE_HOME/);
+  assert.throws(() => check(good.adeHome, " "), /needs ADE_DESKTOP_USER_DATA_PATH/);
+  assert.throws(() => check("scratch/home", good.userDataPath), /full path/);
+
+  const linked = path.join(tmp, "linked");
+  // A junction needs no rights on Windows; elsewhere this is a plain symlink.
+  fs.symlinkSync(path.join(homeDir, ".daex"), linked, "junction");
+  const appData = electronAppDataPath({ env: {}, homeDir });
+  const refused = [
+    ...[".ade", ".daex", ".ade-alpha", ".daex-alpha", ".daex-dev-first-run"].map((name) => path.join(homeDir, name)),
+    path.join(homeDir, ".daex", "nested", "home"),
+    linked,
+    path.join(linked, "home"),
+    homeDir,
+    appData,
+    path.join(appData, "ade-desktop-dev"),
+    path.join(appData, "ade-desktop-alpha"),
+    ...(process.platform === "linux" ? [] : [path.join(homeDir, ".DAEX", "home")]),
+  ];
+  for (const folder of refused) {
+    assert.throws(() => check(folder, good.userDataPath), /refuses ADE_HOME/, folder);
+    assert.throws(() => check(good.adeHome, folder), /refuses ADE_DESKTOP_USER_DATA_PATH/, folder);
+  }
+  // Electron's own answer counts too, wherever it is.
+  const moved = path.join(tmp, "moved-app-data");
+  assert.throws(() => check(good.adeHome, path.join(moved, "ade-desktop"), { appDataPath: moved }), /app data folder/);
+});
+
+test("a harness launch keeps nothing of the shell's DAEX, and opens no project DAEX already has", async () => {
+  const tmp = tempDir("daex-harness-launch-");
+  const harnessRoot = path.join(tmp, "root");
+  const env = {
+    PATH: "kept",
+    ADE_DEV_NO_WATCH: "1",
+    ADE_ACCOUNT_TOKEN: "secret",
+    DAEX_ACCOUNT_TOKEN: "secret",
+    DAEX_HOME: path.join(os.homedir(), ".daex"),
+    ADE_PROJECT_ROOT: tmp,
+    ADE_RPC_SOCKET_PATH: "/tmp/real.sock",
+    ADE_DEV_RUNTIME_SYNC: "1",
+    ADE_DEV_HARNESS: "1",
+  };
+  const harness = await prepareHarness({ harnessRoot, env });
+  assert.deepEqual(env, {
+    PATH: "kept",
+    ADE_DEV_NO_WATCH: "1",
+    ADE_DEV_ALLOW_ALT_HOME: "1",
+    ADE_TOOLS_ROOT: path.join(harnessRoot, "tools"),
+    ADE_HOME: path.join(harnessRoot, "home"),
+    ADE_DESKTOP_USER_DATA_PATH: path.join(harnessRoot, "desktop-app"),
+  });
+  assert.equal(harness.projectRoot, path.join(harnessRoot, "project"));
+  assert.equal(harness.home, true);
+
+  const used = path.join(tmp, "used");
+  fs.mkdirSync(path.join(used, ".ade"), { recursive: true });
+  fs.writeFileSync(path.join(used, ".ade", "ade.db"), "");
+  await assert.rejects(prepareHarness({ harnessRoot, projectRoot: used, env: {} }), /already keeps a database/);
+  await assert.rejects(prepareHarness({ harnessRoot, projectRoot: path.resolve("apps"), env: {} }), /DAEX checkout/);
+  // A folder with someone's files in it is not scratch.
+  await assert.rejects(prepareHarness({ harnessRoot: used, env: {} }), /already holds files/);
+});
+
+test("the TypeScript 7 wrapper finds a hoisted compiler and keeps one build info per tsconfig", () => {
+  const root = fs.realpathSync.native(tempDir("ade-ts7-sized-"));
+  const web = path.join(root, "apps", "web");
+  fs.mkdirSync(web, { recursive: true });
+  fs.mkdirSync(path.join(root, "scripts"));
+  for (const name of ["run-ts7-sized.mjs", "run-node-sized.mjs"]) {
+    fs.copyFileSync(new URL(name, import.meta.url), path.join(root, "scripts", name));
+  }
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ devDependencies: { "typescript-native": "7" } }));
+  const run = (...args) => spawnSync(process.execPath, [path.join(root, "scripts", "run-ts7-sized.mjs"), ...args], {
+    cwd: web,
+    encoding: "utf8",
+  });
+
+  const missing = run("-p", "tsconfig.json");
+  assert.equal(missing.status, 1);
+  assert.ok(missing.stderr.includes(`Run npm install in ${root}.`), missing.stderr);
+
+  // The Workers workspace's compiler is hoisted to the repo root.
+  const bin = path.join(root, "node_modules", "typescript-native", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "tsc"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
+  fs.writeFileSync(path.join(bin, "..", "package.json"), JSON.stringify({ type: "module" }));
+  const argsOf = (...args) => JSON.parse(run(...args).stdout);
+  const buildInfo = (...args) => {
+    const passed = argsOf(...args);
+    return path.basename(passed[passed.indexOf("--tsBuildInfoFile") + 1]);
+  };
+  assert.equal(buildInfo("-p", "tsconfig.json"), "apps-web__tsconfig.tsbuildinfo");
+  assert.equal(buildInfo("--project=./api/tsconfig.json"), "apps-web__api-tsconfig.tsbuildinfo");
+  assert.equal(buildInfo("-p", "api"), "apps-web__api-tsconfig.tsbuildinfo");
+  // tsc takes neither form with `=`, and an explicit choice is the only one passed.
+  assert.deepEqual(argsOf("--incremental=false"), ["--incremental", "false"]);
+  assert.deepEqual(argsOf("--incremental", "--tsBuildInfoFile=x.tsbuildinfo"), ["--incremental", "--tsBuildInfoFile", "x.tsbuildinfo"]);
 });

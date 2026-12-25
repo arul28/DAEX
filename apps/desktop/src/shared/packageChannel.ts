@@ -43,6 +43,13 @@ export const PACKAGE_CHANNEL_ARGV_PREFIX = "--ade-package-channel=";
  */
 export const LAUNCH_GATE_RESOLVED_ARGV = "--ade-launch-gate-resolved=1";
 
+/**
+ * Handed to the preload by a `dev:desktop --harness` launch, so nothing opens
+ * over the app unasked. The value is the marker `validate-packaged-tree.mjs`
+ * looks for: a packaged bundle that holds it kept harness code.
+ */
+export const DEV_HARNESS_ARGV = "--ade-dev-harness=__ADE_DEV_HARNESS_ACTIVE__";
+
 export function normalizeAppPackageChannel(value: unknown): AppPackageChannel {
   const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
   return normalized === "alpha" ? normalized : "stable";

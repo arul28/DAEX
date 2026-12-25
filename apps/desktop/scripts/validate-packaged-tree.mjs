@@ -17,9 +17,13 @@
 // Both validators prefix their failures differently ("[validate-win-artifacts]"
 // versus "[release:mac]"), so the caller injects its own `fail`; nothing here
 // throws directly.
+//
+// Run by itself after `npm run build`, it checks the built `dist` instead: that
+// the harness mode is gone from it (`node scripts/validate-packaged-tree.mjs`).
 
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import asar from "@electron/asar";
 
 import {
@@ -59,6 +63,15 @@ function collectAsarEmbeddedFiles(node, prefix, out) {
     }
   }
 }
+
+/**
+ * In every piece of `dev:desktop --harness` code. That mode skips the sign-in
+ * screen, so no shipped bundle may hold it. Twin: DEV_HARNESS_ARGV in
+ * src/shared/packageChannel.ts, which keeps the pieces and this in step.
+ */
+const DEV_HARNESS_MARKER = "__ADE_DEV_HARNESS_ACTIVE__";
+/** The app's own bundles, in `dist` and in app.asar. */
+const APP_BUNDLE_DIRS = ["main", "preload", "renderer"];
 
 /**
  * @param {{ fail: (message: string) => never | void }} options
@@ -194,6 +207,46 @@ export function createPackagedTreeAssertions({ fail }) {
     );
   }
 
+  /** `bundles` maps each of the app's own bundle files to a function that reads it. */
+  async function assertNoDevHarnessCode(bundles, description) {
+    const names = [...bundles.keys()];
+    for (const dir of APP_BUNDLE_DIRS) {
+      if (!names.some((name) => name.startsWith(`${dir}/`))) fail(`Missing dist/${dir} bundle to check for harness code in ${description}`);
+    }
+    const offenders = [];
+    for (const [name, read] of bundles) {
+      if ((await read()).includes(DEV_HARNESS_MARKER)) offenders.push(name);
+    }
+    if (offenders.length === 0) return;
+    fail(
+      `${description} holds dev harness code (${DEV_HARNESS_MARKER}) in ${offenders.slice(0, 5).join(", ")}. `
+      + "That mode skips the sign-in screen, so the bundler must drop it: see __ADE_DEV_HARNESS__ in src/main/main.ts.",
+    );
+  }
+
+  /** A universal macOS app has one archive per arch, so it passes several. */
+  async function assertAsarHasNoDevHarnessCode(asarPaths) {
+    const bundles = new Map();
+    for (const asarPath of asarPaths) {
+      for (const entry of asar.listPackage(asarPath)) {
+        const file = /^[\\/]dist[\\/](.+\.(?:[cm]?js|html))$/.exec(entry)?.[1];
+        if (file) bundles.set(file.replaceAll("\\", "/"), () => asar.extractFile(asarPath, path.join("dist", file)));
+      }
+    }
+    await assertNoDevHarnessCode(bundles, path.basename(path.dirname(asarPaths[0])));
+  }
+
+  async function assertDistHasNoDevHarnessCode(distPath) {
+    const bundles = new Map();
+    for (const entry of await fsp.readdir(distPath, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !/\.(?:[cm]?js|html)$/.test(entry.name)) continue;
+      const file = path.join(entry.parentPath, entry.name);
+      bundles.set(path.relative(distPath, file).replaceAll(path.sep, "/"), () => fsp.readFile(file));
+    }
+    await assertNoDevHarnessCode(bundles, distPath);
+    return bundles.size;
+  }
+
   /**
    * No native platform variant of Codex, Claude Code or OpenCode may ship - not
    * even the on-target arch, because every resolver consults the machine tools
@@ -249,7 +302,9 @@ export function createPackagedTreeAssertions({ fail }) {
 
   return {
     assertAsarEmbedsNoRuntimeFetchedToolPayload,
+    assertAsarHasNoDevHarnessCode,
     assertBundledAgentSkills,
+    assertDistHasNoDevHarnessCode,
     assertNoRuntimeFetchedToolPackages,
     assertPackagedTreeSizeBudget,
     assertPathExists,
@@ -321,4 +376,12 @@ export async function findNodePtyAddon(moduleRootPath, { prebuildDirNames = null
   }
 
   return null;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { assertDistHasNoDevHarnessCode } = createPackagedTreeAssertions({
+    fail: (message) => { throw new Error(`[validate-packaged-tree] ${message}`); },
+  });
+  const checked = await assertDistHasNoDevHarnessCode(fileURLToPath(new URL("../dist", import.meta.url)));
+  console.log(`[validate-packaged-tree] No dev harness code in ${checked} built files.`);
 }

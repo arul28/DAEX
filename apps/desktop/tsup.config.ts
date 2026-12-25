@@ -114,5 +114,7 @@ export default defineConfig({
     __ADE_POSTHOG_HOST__: JSON.stringify(process.env.ADE_POSTHOG_HOST?.trim() ?? ""),
     __ADE_RELEASE_BUILD__: JSON.stringify(releaseBuild),
     __ADE_IN_PROCESS_PROJECT_RUNTIME__: JSON.stringify(inProcessProjectRuntime),
+    // `dev:desktop --harness`: the dev launcher's build only, so every other bundle drops its code.
+    __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild),
   },
 });

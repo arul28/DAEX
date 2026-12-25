@@ -174,11 +174,11 @@ Rules (`AGENTS.md` and the context skill link here):
 - **Stop what you started, brain included.** Stop the dev app's process group
   (the pid `dev-detached.mjs` printed), then confirm its brain exited:
   `pgrep -fl "<your socket>"`.
-- **Run typechecks one at a time on memory-constrained machines.** Desktop
-  and CLI use native TypeScript 7. The runner sets Go's soft memory limit
-  from RAM and swap. Set `GOMEMLIMIT` to override it. The compiler can exceed
-  that target if the project needs more memory. Each app reuses its own
-  `.tsbuildinfo` file in `.ade/cache/`. For a full check, run
+- **Run typechecks one at a time on memory-constrained machines.** Every app,
+  Worker and package uses native TypeScript 7. The runner sets Go's soft memory
+  limit from RAM and swap. Set `GOMEMLIMIT` to override it. The compiler can
+  exceed that target if the project needs more memory. Each `tsconfig.json`
+  reuses its own `.tsbuildinfo` file in `.ade/cache/`. For a full check, run
   `npm run typecheck -- --incremental false` in the app directory.
 
 Run from a lane worktree under `.ade/worktrees/`, these commands run that
@@ -192,6 +192,7 @@ npm run dev:desktop          # refresh the shared dev runtime, then launch deskt
 npm run dev:desktop:attach   # desktop only; fails if the dev runtime is not running or its build differs
 npm run dev:desktop:clean    # like dev:desktop, after clearing the Vite cache
 npm run dev:desktop -- --first-run  # walk setup as a brand-new user (below)
+npm run dev:desktop -- --harness    # signed out on scratch folders, for a test (below)
 npm run dev:runtime          # runtime only, in the foreground
 npm run dev:all              # start the shared dev runtime, then dev:desktop:attach
 npm run dev:stop             # stop the dev runtime (same as npm stop)
@@ -259,6 +260,37 @@ Never copy `~/.ade/secrets` into it: a copied session shares a refresh token,
 and whichever rotates it first signs the other out. The launcher refuses to
 reset the home while a brain listens on its socket.
 
+### Drive the app from a test (`--harness`)
+
+```bash
+npm run dev:desktop -- --harness                          # Home, on fresh scratch folders
+npm run dev:desktop -- --harness --project-root /tmp/app  # a throwaway project
+npm run dev:desktop -- --harness --harness-root /tmp/h    # keep the folders for a later run
+```
+
+`--harness` opens the app past the sign-in screen for a test or an agent to
+drive. It does not sign in: the account reads signed out, so sync, Cloud and the
+Lead refuse as they do for anyone signed out. The computer's own agent and
+GitHub CLI sign-ins still work, as in `--first-run`.
+
+- Its DAEX home, app data, agent tools and empty project are in a new temp
+  folder, which goes when the app closes and stays, with its path printed, when
+  the launch fails.
+- It has its own brain and socket, with sync off, and refuses `--attach` and a
+  socket already in use. It drops the shell's `ADE_*` and `DAEX_*` variables.
+- It refuses any folder that is, holds or links into `~/.ade*`, `~/.daex*` or
+  Electron's app data folder, and any project DAEX already has a database for. A
+  project inside `--harness-root` can be opened again.
+- It takes the first free CDP port from 9222 and prints it.
+- No setup, tour or "What's new" opens by itself, and it closes without asking.
+  Unsaved edits or a lane being deleted keep it open instead; the log says so
+  (`desktop.dev_harness.*`).
+
+`apps/desktop/src/main/harnessIsolation.ts` owns the folder rule; the launcher
+(`scripts/dev-harness.mjs`) and `main.ts` both check it. No shipped build has the
+mode: `__ADE_DEV_HARNESS__` is false in every build but the dev launcher's, and
+`check-repo-invariants.mjs` and `validate-packaged-tree.mjs` check that.
+
 ### Browser preview of the renderer
 
 ```bash
@@ -285,7 +317,7 @@ The auto-started runtime is detached, so its output goes to an append-only log
 (`0600`, truncated past about 20 MB, best effort):
 
 ```text
-~/.ade/runtime/dev-runtime.out.log
+~/.ade/runtime/dev-runtime.out.log      # $ADE_HOME/runtime/ on a home of its own
 ```
 
 The launcher strips the detached runtime's environment: caller and run identity
@@ -324,7 +356,8 @@ shares `~/.ade`, so it would replace the installed app's sign-in.
 
 The launchers set the built-in browser's bridge endpoint
 (`ADE_DESKTOP_BRIDGE_SOCKET_PATH`) themselves, next to the runtime socket:
-`/tmp/my-ade-dev-bridge.sock`, or `<pipe>-bridge` on Windows
+`/tmp/my-ade-dev-bridge.sock`, or `<pipe>-bridge` on Windows, or a local
+socket named after the address of a `tcp://` runtime
 (`devDesktopBridgeSocketPath` in `scripts/dev-shared.mjs`). The dev brain and
 the dev desktop get the same one, and a value you set by hand is replaced.
 
@@ -389,7 +422,10 @@ official darwin-x64 Node (`node scripts/release-tools/officialNodeBinary.mjs
 Everything above applies, with these differences. See also
 [windows-support.md](./windows-support.md).
 
-**Endpoints are named pipes.** Pass a pipe name to `--socket`:
+**Endpoints are named pipes.** Pass a pipe name to `--socket`, or a Unix-style
+path: `/tmp/ade-runtime-<lane>.sock` becomes the same per-user pipe in every dev
+command and shell (`resolveDevSocketPath`), so the commands above work as
+written:
 
 ```powershell
 node scripts/dev-detached.mjs "$wt\perf\dev.log" npm run dev:desktop -- `
@@ -403,9 +439,9 @@ their command under `scripts/dev-console-host.mjs`, which gives it a hidden
 console (otherwise every `cmd.exe`, `git` and probe under it flashes a terminal
 window). Stop the whole tree with `taskkill /T /F /PID <pid>`.
 
-**Launch from PowerShell, not Git Bash.** MSYS rewrites POSIX-looking paths, so
-`\\.\pipe\ade-runtime-dev-x` reaches Node as `C:\pipe\ade-runtime-dev-x` and the
-runtime exits. `MSYS_NO_PATHCONV=1` also works.
+**Git Bash rewrites POSIX-looking paths.** The dev launchers repair the pipe names
+it mangles (`C:\pipe\x`, `C:/Program Files/Git/pipe/x`). Other commands, such as
+`daex --socket`, do not: run those from PowerShell, or set `MSYS_NO_PATHCONV=1`.
 
 **Do not set `ADE_HOME`.** Your account lives in `~/.ade`; a private home gives
 you a dev app on a sign-in page with no projects. The launcher refuses an
