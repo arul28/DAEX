@@ -130,9 +130,10 @@ later try names the revision that it saw, and gives up when an item is newer tha
 the disconnect. Nobody renews the connection meanwhile, because a new turn would
 look like a new sign-in. A sign-in to Linear made here before the account took the
 removal replaces the old connection. `linear-sign-in.<desktop|brain>.json`
-(account id, time, and a mark that this computer's own removal is done, because the
-relay gives that removal its own, later time) keeps it waiting over a restart until
-every address took it. `linear-disconnect.<desktop|brain>.json` (time only) records a disconnect that
+(account id and time) keeps it waiting over a restart until every address took it.
+`linear-done-removal.json` (account id only) says that the removal in the account is
+this computer's own, until the account has a connection again: the relay gives that
+removal its own time, which can be later than the sign-in after it. `linear-disconnect.<desktop|brain>.json` (time only) records a disconnect that
 the store itself did not take, so the connection ends when the drive is back,
 also when it was made on this computer. When another process completes that
 disconnect, the record is gone, and what the store has then stays. A renewed turn replaces only the turn
