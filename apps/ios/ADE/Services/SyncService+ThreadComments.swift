@@ -413,10 +413,15 @@ extension SyncService {
       guard threadCommentSession(sessionId).hasUnsyncedWork, deadline.timeIntervalSinceNow > 0 else { break }
     }
     // A delete that is still out needs no wait: the send names it as left out.
+    // An older host's comment has no client id to name, so its delete must land.
     let session = threadCommentSession(sessionId)
     let intendedIds = Set(intended.map(\.id))
     guard session.locals.contains(where: { intendedIds.contains($0.comment.id) })
-      || session.changes.values.contains(where: { !$0.deleted })
+      || session.changes.values.contains(where: { change in
+        !change.deleted || session.host.contains {
+          $0.id == change.commentId && $0.includeInNextSend && $0.clientId == nil
+        }
+      })
     else { return }
     throw threadCommentUserError(
       17,
@@ -836,8 +841,12 @@ extension SyncService {
     else { return }
     mutateThreadCommentSession(sessionId) { $0.sweeping = true }
     trackThreadCommentTask(sessionId: sessionId) { service in
-      let targets = service.threadCommentSession(sessionId).deletedClientIds
+      let session = service.threadCommentSession(sessionId)
+      let targets = session.deletedClientIds
+      // A create that is out while the list is read may land after it.
+      let creating = targets.filter { session.working.contains("local:\($0)") }
       var settled: Set<String> = []
+      var linkFailed = false
       do {
         let response = try await service.sendThreadCommentCommand("listThreadComments", sessionId: sessionId, args: [:])
         let copies = service.decodeThreadComments(response).filter { $0.clientId.map(targets.contains) ?? false }
@@ -850,9 +859,10 @@ extension SyncService {
           if let clientId = copy.clientId { settled.insert(clientId) }
           service.mutateHostThreadComments(sessionId) { $0.removeAll { $0.id == copy.id } }
         }
-        // Not listed: never landed, unless its create is still out.
-        settled.formUnion(targets.filter { !service.threadCommentSession(sessionId).working.contains("local:\($0)") })
+        // Not listed: never landed, unless its create was out.
+        settled.formUnion(targets.subtracting(creating))
       } catch where threadCommentIsTransientSyncError(error) {
+        linkFailed = true
         if !Task.isCancelled { service.scheduleThreadCommentRetry(sessionId: sessionId) }
       } catch {
         // Refused: give up, and the copy shows again if the host lists it.
@@ -865,6 +875,11 @@ extension SyncService {
         $0.sweeping = false
       }
       service.saveAndPublishThreadComments(sessionId: sessionId)
+      // Deleted, or created, while this one ran. A create still out starts it when it ends.
+      let left = service.threadCommentSession(sessionId)
+      if !linkFailed, left.deletedClientIds.contains(where: { !left.working.contains("local:\($0)") }) {
+        service.startDeletedThreadCommentSweep(sessionId: sessionId)
+      }
     }
   }
 

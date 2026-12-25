@@ -2240,6 +2240,17 @@ struct WorkPendingSteerModel: Identifiable, Equatable {
     guard typed.isEmpty, let review = workParseThreadReviewBlock(text) else { return typed.isEmpty ? text : typed }
     return workThreadCommentCountLabel(review.comments.count)
   }
+
+  /// All of it, for reading and copying: each comment's quote and note, then the typed words.
+  var fullText: String {
+    guard let review = workParseThreadReviewBlock(text) else { return text }
+    let comments = review.comments.map { comment in
+      [comment.quote.isEmpty ? "" : "“\(comment.quote)”", comment.note]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
+    }
+    return (comments + [review.rest]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+  }
 }
 
 func workJSONObject(from text: String?) -> [String: Any]? {
