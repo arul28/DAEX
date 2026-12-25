@@ -1578,6 +1578,11 @@ device until the host answers:
 - **A tick approves the text the owner saw.** Ticking a guest's comment sends
   `expectedRevision`; the host refuses it when the guest edited the text since.
   A send whose ticked guest comment changed stops, and the owner reviews it.
+- **A send with comments that wakes a DAEX Cloud computer reads the list again
+  first.** The list shown is from before the sleep, and the host skips a changed
+  comment without a word. Desktop and web read it for each such send to a cloud
+  computer, since one can fall asleep unnoticed. When the read fails nothing is sent, and the next send owes it
+  (`threadCommentsUnread` on desktop and web, `unreadSinceWake` on iPhone).
 - **Only a full host list settles pending work.** One write's answer changes that
   one comment, and never counts as having read the list.
 - **A refusal stays on the comment** (Retry and Discard for a new one). It never

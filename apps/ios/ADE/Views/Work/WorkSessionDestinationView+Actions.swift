@@ -321,10 +321,6 @@ extension WorkSessionDestinationContent {
             chatSessionId: sessionId
           )
           updateLocalEchoAttachments(echoId: echoId, attachments: liveRefs.isEmpty ? nil : liveRefs)
-          // The woken computer may have sent a newer list meanwhile.
-          if let sendingCommentsToken {
-            try syncService.confirmThreadCommentsForSend(sendingCommentsToken, hasOtherContent: true)
-          }
           do {
             delivery = try await syncService.sendChatMessage(
               sessionId: sessionId,
