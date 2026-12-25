@@ -15,6 +15,7 @@ import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { BindingKeyMap } from "../../lib/pathUtils";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
@@ -1048,7 +1049,7 @@ function refreshForeignWorkGroups(
   chats: ReadonlyArray<WorkGroupChat>,
   ownerBindings: ReadonlyArray<OpenProjectBinding | null> = [],
 ): void {
-  const machines = new Map<string, { machine: OpenProjectBinding; ids: string[] }>();
+  const machines = new BindingKeyMap<{ machine: OpenProjectBinding; ids: string[] }>();
   const idsOn = (binding: OpenProjectBinding | null): string[] | null => {
     const machine = machineOutsideTab(origin, binding);
     if (!machine) return null;
@@ -1059,6 +1060,21 @@ function refreshForeignWorkGroups(
   for (const { sessionId, binding } of chats) idsOn(binding)?.push(sessionId);
   for (const binding of ownerBindings) idsOn(binding);
   for (const { machine, ids } of machines.values()) refreshCrossMachineSessionsForBinding(machine, ids);
+}
+
+/**
+ * The sessions this tab's copy runs, as a set that changes only when an id
+ * does: the roster is replaced by every poll. A saved copy of another
+ * computer's chat is not one of them.
+ */
+function useOwnSessionIds(rows: readonly TerminalSessionSummary[]): ReadonlySet<string> {
+  const held = useRef<ReadonlySet<string>>(new Set());
+  return useMemo(() => {
+    const next = new Set(rows.filter((row) => row.cloudSavedCopy !== true).map((row) => row.id));
+    if (next.size === held.current.size && [...next].every((id) => held.current.has(id))) return held.current;
+    held.current = next;
+    return next;
+  }, [rows]);
 }
 
 export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSessionsOptions = {}) {
@@ -1110,15 +1126,16 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
     return pins.size > 0 ? pins : null;
   }, [activeBindingKey, chatLaunchRowSources]);
-  // The router reads bindings only, so it takes the raw slices and does not
-  // re-derive for a pending settle or snooze.
-  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins);
-
   // `hostSessions` is exactly what the active binding's runtime reported (plus
   // the usual optimistic PTY/chat rows); `sessions` below also lists chats whose
   // new-lane launch is still being set up, so they can be opened and grouped
   // before the host has created them.
   const [hostSessions, setHostSessions] = useState<TerminalSessionSummary[]>([]);
+  const ownSessionIds = useOwnSessionIds(hostSessions);
+  // The router reads bindings only, so it takes the raw slices and does not
+  // re-derive for a pending settle or snooze.
+  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins, ownSessionIds);
+
   const activeChatLaunchBindingKey = chatLaunchBindingKey(projectBinding);
   const activeChatLaunchBindingKeyRef = useRef(activeChatLaunchBindingKey);
   useEffect(() => {

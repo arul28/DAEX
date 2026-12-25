@@ -2929,7 +2929,8 @@ export const SessionListPane = React.memo(function SessionListPane({
       for (const session of quiet.active) {
         const built = buildItem(session, {
           binding: row.binding ?? null,
-          machineName: row.machineName,
+          // A row names its computer only when that is not this one (`rowMachineChip`).
+          machineName: row.isThisMachine ? null : row.machineName,
           machineId: row.machineId,
         });
         if (built) items.push(built);

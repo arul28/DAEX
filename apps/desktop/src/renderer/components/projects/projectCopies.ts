@@ -1,5 +1,6 @@
 import { CopyDestinationChangedError } from "./copyDestination";
 import { pickLiveCheckout } from "../../../shared/crossMachineHandoff";
+import { isLinkedWorktree } from "../../../shared/linkedWorktree";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
@@ -267,7 +268,7 @@ export function existingCopyInProjects(
   projects: readonly RemoteRuntimeProjectRecord[],
 ): ExistingCopy | null {
   const project = pickLiveCheckout(projects.filter(
-    (entry) => entry.exists !== false && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
+    (entry) => entry.exists !== false && !isLinkedWorktree(entry) && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
   ));
   if (!project) return null;
   return {

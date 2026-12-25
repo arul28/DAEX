@@ -297,9 +297,10 @@ export function linkedWorktreeParentRoot(worktreeRoot: string): string | null {
 /**
  * `linkedWorktreeParentRoot` without a synchronous read, for a caller on an
  * event loop that must not wait on a slow disk. Null when the folder is not a
- * linked worktree, its main checkout is gone, or the files can't be read.
+ * linked worktree or its main checkout is gone; undefined when the files can't
+ * be read, which says neither.
  */
-export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promise<string | null> {
+export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promise<string | null | undefined> {
   try {
     const gitPath = path.join(worktreeRoot, ".git");
     if (!(await fs.promises.stat(gitPath)).isFile()) return null;
@@ -318,8 +319,9 @@ export async function readLinkedWorktreeParentRoot(worktreeRoot: string): Promis
     if (!nameEquals(path.basename(commonGitDir), ".git")) return null;
     const parent = await fs.promises.realpath(path.dirname(commonGitDir));
     return (await fs.promises.stat(parent)).isDirectory() ? parent : null;
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
   }
 }
 

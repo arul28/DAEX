@@ -112,7 +112,8 @@ async function serveBrain(answer: (method: string, params: Record<string, any>) 
   return socketPath;
 }
 
-it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
+/** A repository with two clones and a worktree on this machine and on Box, a second one only on Box, and an unrelated one here. */
+async function serveClones() {
   const origin = "https://github.com/example/repo.git";
   const main = path.join(dir, "main");
   const second = path.join(dir, "second");
@@ -121,8 +122,10 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   execFileSync("git", ["-C", main, "remote", "add", "origin", origin]);
   const registered: string[] = [];
   const chatsByProject: Record<string, string[]> = {
+    "example/box-only": ["box-only"],
+    "p-other": ["here-other"],
     "p-main": ["here-main", "shared"],
-    "p-second": ["shared", "here-second"],
+    [secondId]: ["shared", "here-second"],
     "p-worktree": ["here-worktree"],
     "r-main": ["box-main"],
     "r-second": ["box-second"],
@@ -145,7 +148,9 @@ it("lists the chats of every clone of the repository on each machine, once, thro
     }
     if (method === "projects.list") {
       return [
-        project("p-second", second, { lastOpenedAt: 9 }),
+        project(secondId, second, { lastOpenedAt: 9 }),
+        // An older brain says nothing of a lane's worktree but its path.
+        project("p-lane", path.join(main, ".ade", "worktrees", "lane")),
         project("p-main", main, { isMain: true }),
         project("p-worktree", path.join(dir, "worktree"), { worktreeOf: { rootPath: main, displayName: "repo" } }),
         project("p-gone", path.join(dir, "gone"), { exists: false }),
@@ -159,7 +164,7 @@ it("lists the chats of every clone of the repository on each machine, once, thro
         state: "ok",
         machines: [
           { machineKey: "here", name: "Here", isThisMachine: true, online: true },
-          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-worktree", { isWorktree: true }), there("r-main", { isMain: true })] },
+          { machineKey: "box", name: "Box", isThisMachine: false, online: true, projects: [there("r-second", { lastOpenedAt: 9 }), there("r-worktree", { isWorktree: true, lastOpenedAt: 99 }), there("r-main", { isMain: true })] },
         ],
       };
     }
@@ -170,10 +175,19 @@ it("lists the chats of every clone of the repository on each machine, once, thro
     if (method === "ade/actions/call") return sessionsOf(params.projectId, params.arguments?.action);
     return {};
   });
+  const list = async (...project: string[]) => {
+    const answer = await runCli(["--socket", socketPath, ...project, "chat", "list", "--all-machines", "--json"]);
+    const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
+    return rows.map((row) => [row.machine, row.machineProject, row.sessionId]);
+  };
+  return { main, second, registered, list };
+}
 
-  const answer = await runCli(["--socket", socketPath, "--project-root", main, "chat", "list", "--all-machines", "--json"]);
-  const rows = JSON.parse(answer.output).sessions as Array<Record<string, unknown>>;
-  expect(rows.map((row) => [row.machine, row.machineProject, row.sessionId])).toEqual([
+const secondId = `project_${"2".repeat(24)}`;
+
+it("lists the chats of every clone of the repository on each machine, once, through the clone that holds them", async () => {
+  const { main, second, registered, list } = await serveClones();
+  expect(await list("--project-root", main)).toEqual([
     ["Here", "repo", "here-main"],
     ["Here", "repo", "shared"],
     ["Here", `repo (${second})`, "here-second"],
@@ -182,6 +196,34 @@ it("lists the chats of every clone of the repository on each machine, once, thro
   ]);
   // Reading the other clone must not mark it as just opened.
   expect(new Set(registered)).toEqual(new Set([main]));
+});
+
+// The shell stands in another repository (this one). A command that names a
+// project reads that project's folders here, never the shell's.
+it("reads the named project with --all-machines, not the current folder", async () => {
+  const { main, second, registered, list } = await serveClones();
+  const box = [["Box", "repo", "box-main"], ["Box", "repo (/box/r-second)", "box-second"]];
+  const mainFirst = [
+    ["Here", "repo", "here-main"],
+    ["Here", "repo", "shared"],
+    ["Here", `repo (${second})`, "here-second"],
+    ...box,
+  ];
+  expect(await list("--project-root", "example/repo")).toEqual(mainFirst);
+  expect(await list("--project-root", secondId)).toEqual([
+    ["Here", "repo", "shared"],
+    ["Here", "repo", "here-second"],
+    ["Here", `repo (${main})`, "here-main"],
+    ...box,
+  ]);
+  // No folder of it here: nothing here is read, and the other machine is asked by name.
+  expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
+  expect(registered).toEqual([]);
+
+  // The registry holds real paths; the shell can stand in a link to one.
+  const link = path.join(dir, "link");
+  fs.symlinkSync(main, link, "junction");
+  expect(await list("--project-root", link)).toEqual(mainFirst);
 });
 
 const createChat = (args: Record<string, unknown>) => ({

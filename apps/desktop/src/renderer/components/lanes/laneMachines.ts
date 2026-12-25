@@ -45,6 +45,8 @@ import {
   type AdeCloudMachineRef,
 } from "../../state/adeCloudLaneIndex";
 import { isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
+import { isLinkedWorktree } from "../../../shared/linkedWorktree";
+import { localPathKey } from "../../lib/pathUtils";
 export { THIS_MACHINE_ID, THIS_MACHINE_NAME };
 
 /**
@@ -213,7 +215,13 @@ export function resetGitRemoteIdentityCache(): void {
   identityCache.clear();
 }
 
+/** Local origins by `localPathKey`: two writers can spell one folder in two ways. */
 const originByLocalRoot = new Map<string, string>();
+/**
+ * Origins of the folders this computer's brain registers. Kept apart from the
+ * recents', which a recents read replaces whole and which never hold them all.
+ */
+const catalogOriginByLocalRoot = new Map<string, string>();
 const originByRemoteKey = new Map<string, string>();
 let originMemoryVersion = 0;
 const originMemoryListeners = new Set<() => void>();
@@ -258,6 +266,19 @@ export function rememberProjectOriginSummaries(
   }
 }
 
+/** The brain's folder catalog was read: its origins answer for folders the recents have none for. */
+export function rememberCatalogOrigins(folders: readonly Pick<RecentProjectSummary, "rootPath" | "gitOriginUrl">[]): void {
+  const before = originMemorySignature();
+  catalogOriginByLocalRoot.clear();
+  for (const folder of folders) {
+    const origin = folder.gitOriginUrl?.trim();
+    if (origin) catalogOriginByLocalRoot.set(localPathKey(folder.rootPath), origin);
+  }
+  if (originMemorySignature() === before) return;
+  originMemoryVersion += 1;
+  for (const listener of originMemoryListeners) listener();
+}
+
 /**
  * Publish to GitHub just gave the open checkout its origin. Remember it now so
  * every surface that said "Publish to GitHub first" lets DAEX Cloud through
@@ -268,7 +289,7 @@ export function rememberPublishedOrigin(binding: OpenProjectBinding, originUrl: 
   if (!origin) return;
   const before = originMemorySignature();
   if (binding.kind === "remote") originByRemoteKey.set(binding.key, origin);
-  else originByLocalRoot.set(binding.rootPath, origin);
+  else originByLocalRoot.set(localPathKey(binding.rootPath), origin);
   if (originMemorySignature() !== before) {
     originMemoryVersion += 1;
     for (const listener of originMemoryListeners) listener();
@@ -276,7 +297,7 @@ export function rememberPublishedOrigin(binding: OpenProjectBinding, originUrl: 
 }
 
 function originMemorySignature(): string {
-  return JSON.stringify([[...originByLocalRoot], [...originByRemoteKey]]);
+  return JSON.stringify([[...originByLocalRoot], [...catalogOriginByLocalRoot], [...originByRemoteKey]]);
 }
 
 function rememberOrigins(
@@ -292,14 +313,16 @@ function rememberOrigins(
       else if (options?.replace) originByRemoteKey.delete(key);
       continue;
     }
-    if (origin) originByLocalRoot.set(project.rootPath, origin);
-    else if (options?.replace) originByLocalRoot.delete(project.rootPath);
+    if (origin) originByLocalRoot.set(localPathKey(project.rootPath), origin);
+    else if (options?.replace) originByLocalRoot.delete(localPathKey(project.rootPath));
   }
 }
 
 /** The origin the memory holds for a folder on this computer, or null. */
 export function rememberedLocalOrigin(rootPath: string | null | undefined): string | null {
-  return rootPath ? originByLocalRoot.get(rootPath) ?? null : null;
+  if (!rootPath) return null;
+  const key = localPathKey(rootPath);
+  return originByLocalRoot.get(key) ?? catalogOriginByLocalRoot.get(key) ?? null;
 }
 
 /** Origin stamped on the binding, else the recents/snapshot identity for that checkout. */
@@ -308,7 +331,7 @@ export function originUrlForBinding(
 ): string | null {
   if (!binding) return null;
   const stamped = typeof binding.gitOriginUrl === "string" ? binding.gitOriginUrl.trim() : "";
-  const remembered = (binding.kind === "local" ? originByLocalRoot.get(binding.rootPath) : originByRemoteKey.get(binding.key)) ?? null;
+  const remembered = binding.kind === "local" ? rememberedLocalOrigin(binding.rootPath) : originByRemoteKey.get(binding.key) ?? null;
   // A binding made before Publish to GitHub still carries the DAEX address the project left.
   if (stamped && remembered && isDaexHostedRemote(stamped) && !isDaexHostedRemote(remembered)) return remembered;
   return stamped || remembered;
@@ -317,6 +340,7 @@ export function originUrlForBinding(
 /** Test seam — origin memory is module state. */
 export function resetProjectOriginMemory(): void {
   originByLocalRoot.clear();
+  catalogOriginByLocalRoot.clear();
   originByRemoteKey.clear();
 }
 
@@ -408,7 +432,8 @@ function resolveProjectMatch(
  * Every other checkout of the repository on one machine, beside `keepProjectId`
  * (the one already read for it). Only proven joins count (the account project
  * id or the git origin), and only folders that exist and that a person opened,
- * so a deleted temp copy or a folder something ran ADE in adds no rows.
+ * so a deleted temp copy or a folder something ran ADE in adds no rows. A Git
+ * worktree registered as a project is not a checkout of its own.
  */
 export function otherMatchedCheckouts(
   projects: ReadonlyArray<{
@@ -427,6 +452,7 @@ export function otherMatchedCheckouts(
     .filter((project) =>
       project.projectId !== keepProjectId
       && project.exists !== false
+      && !isLinkedWorktree(project)
       && project.catalogVisibility !== "system"
       && (
         (!!repoAccountProjectId && project.accountProjectId === repoAccountProjectId)

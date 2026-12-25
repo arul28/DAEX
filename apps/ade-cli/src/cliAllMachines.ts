@@ -6,9 +6,12 @@
 import path from "node:path";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { THIS_MACHINE_NAME } from "../../desktop/src/shared/machineIdentity";
-import { samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
+import { isLinkedWorktree, worktreeParentFromPath } from "../../desktop/src/shared/linkedWorktree";
+import { quoteShellArg } from "../../desktop/src/shared/shell";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
+import { pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { sameRepositoryHere } from "./services/projects/accountProjectAliases";
+import { realpathIfExists } from "./services/projects/projectRoots";
 import {
   CliUsageError,
   asString,
@@ -39,28 +42,35 @@ function rowsOfListValue(kind: MachineListKind, value: unknown): JsonObject[] {
 }
 
 /** One folder of the repository on a machine, as a list reads it. */
-type RepositoryCheckout = { projectId: string; rootPath: string; name: string | null; worktree: boolean };
+type RepositoryCheckout = { projectId: string; rootPath: string; name: string | null };
+
+/** A repository by its addresses (`gitRemoteIdentity`) and the account projects that hold it. */
+type ListedRepository = { identities: ReadonlySet<string>; accountProjectIds: ReadonlySet<string> };
 
 /**
  * The folders of this repository among one machine's registered projects, the
  * one a call there is routed to first (`pickLiveCheckout`). A machine can hold
  * two clones, and each has its own lanes and chats. The others are only clones
- * that exist and that a person opened, never a Git worktree of one. A clone made
+ * that exist and that a person opened. A Git worktree of a clone is never one:
+ * a machine with nothing else has none, and a call there says so. A clone made
  * before a rename on GitHub has the old address: the account project joins it.
  */
 function repositoryCheckouts(
   projects: JsonObject[],
-  repository: { identities: ReadonlySet<string>; accountProjectId: string | null },
+  repository: ListedRepository,
 ): RepositoryCheckout[] {
   const matches = projects.flatMap((project) => {
     const projectId = asString(project.projectId);
     const rootPath = asString(project.rootPath);
-    if (!projectId || !rootPath) return [];
+    if (!projectId || !PROJECT_ID.test(projectId) || !rootPath) return [];
+    // A registry row names the main checkout, a roster row only says so. An
+    // older brain says neither: then a lane folder's path does.
+    if (isRecord(project.worktreeOf) || isLinkedWorktree({ isWorktree: project.isWorktree === true }) || worktreeParentFromPath(rootPath)) return [];
     const origin = asString(project.gitOriginUrl);
     // A roster row carries the identity itself, a registry row the address.
     const identities = origin ? [gitRemoteIdentity(origin), peerGitRemoteIdentity(origin)] : [asString(project.origin)];
     const accountProjectId = asString(project.accountProjectId);
-    const same = (accountProjectId !== null && accountProjectId === repository.accountProjectId)
+    const same = (accountProjectId !== null && repository.accountProjectIds.has(accountProjectId))
       || identities.some((theirs) => [...repository.identities].some((ours) => sameRepositoryHere(theirs, ours)));
     if (!same) return [];
     return [{
@@ -70,16 +80,99 @@ function repositoryCheckouts(
       lastOpenedAt: typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0,
       catalogVisibility: project.catalogVisibility === "system" ? "system" as const : null,
       isMain: project.isMain === true,
-      // A registry row names the main checkout, a roster row only says so. An
-      // older brain says neither.
-      worktree: isRecord(project.worktreeOf) || project.isWorktree === true,
       ...(typeof project.exists === "boolean" ? { exists: project.exists } : {}),
     }];
   });
   const routed = pickLiveCheckout(matches);
   if (!routed) return [];
   return [routed, ...matches.filter((match) =>
-    match !== routed && !match.worktree && match.exists !== false && match.catalogVisibility !== "system")];
+    match !== routed && match.exists !== false && match.catalogVisibility !== "system")];
+}
+
+/** This machine's side of an `--all-machines` read: the folder read first, and the repository it is of. */
+type LocalSide = {
+  /** Null: this machine has no folder of the project the command names, so nothing here is read. */
+  folder: { rootPath: string; projectId: string | null } | null;
+  repository: ListedRepository;
+  /** The command named one folder of each machine (a name or a path), not a repository. */
+  oneFolder: boolean;
+};
+
+/**
+ * What `--all-machines` reads here. The current folder, unless the command
+ * names a project (`--project-root <id|owner/name>`, `--machine-project`): then
+ * the folder of that project, and never the current one, which can be another
+ * repository.
+ */
+function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalSide {
+  const ofFolder = (rootPath: string, projectId: string | null): LocalSide => {
+    const registered = registeredHere.find((project) => isSameFolder(project.rootPath, rootPath));
+    const origin = getGitRemote(rootPath) ?? asString(registered?.gitOriginUrl);
+    const accountProjectId = asString(registered?.accountProjectId);
+    return {
+      folder: { rootPath, projectId },
+      // A call there is routed by the origin as written (`peerGitRemoteIdentity`);
+      // this machine's canonical form (an ssh alias resolved) names it as well.
+      repository: {
+        identities: new Set([gitRemoteIdentity(origin), peerGitRemoteIdentity(origin)]
+          .filter((identity): identity is string => identity !== null)),
+        accountProjectIds: new Set(accountProjectId ? [accountProjectId] : []),
+      },
+      oneFolder: false,
+    };
+  };
+  const named = options.machineProject?.trim();
+  if (!named) return ofFolder(resolveRoots(options).projectRoot, null);
+  if (options.accountProject) {
+    const { ids, repoKeys } = options.accountProject;
+    const repository = { identities: new Set([...repoKeys].map((key) => key.replace(/^repo:/, ""))), accountProjectIds: ids };
+    const [routed] = repositoryCheckouts(registeredHere, repository);
+    if (!routed) return { folder: null, repository, oneFolder: false };
+    const side = ofFolder(routed.rootPath, routed.projectId);
+    return {
+      ...side,
+      repository: {
+        identities: new Set([...repository.identities, ...side.repository.identities]),
+        accountProjectIds: new Set([...ids, ...side.repository.accountProjectIds]),
+      },
+    };
+  }
+  const registered = registeredHere.filter((project) => project.exists !== false && asString(project.rootPath) && asString(project.projectId));
+  const byId = registered.find((project) => project.projectId === named);
+  if (byId) return ofFolder(byId.rootPath as string, byId.projectId as string);
+  const byPath = registered.find((project) => isSameFolder(project.rootPath, named));
+  const byName = registered.filter((project) => asString(project.displayName)?.toLowerCase() === named.toLowerCase());
+  if (!byPath && byName.length > 1) {
+    throw new CliUsageError(`"${named}" names ${byName.length} projects on this machine. Pass a project id: ${byName.map((project) => `${String(project.projectId)} (${String(project.rootPath)})`).join(", ")}.`);
+  }
+  const match = byPath ?? byName[0];
+  return {
+    folder: match ? { rootPath: match.rootPath as string, projectId: match.projectId as string } : null,
+    repository: { identities: new Set(), accountProjectIds: new Set() },
+    oneFolder: true,
+  };
+}
+
+/** One folder of this machine however it is spelled: the registry keeps the real path, a shell can stand in a symlink. */
+function isSameFolder(registered: unknown, folder: string): boolean {
+  return typeof registered === "string"
+    && (pathsEqual(registered, folder) || pathsEqual(realpathIfExists(registered), realpathIfExists(folder)));
+}
+
+/** The shape of a project id. Another machine sends its own, and it goes into a command run here. */
+const PROJECT_ID = /^[\w.-]{1,128}$/;
+
+/** Characters cmd.exe or PowerShell acts on, even inside quotes of the other one. */
+const WINDOWS_SHELL_SYNTAX = /[&|<>^%$`"'();!{}\r\n]/;
+
+/**
+ * `flag value` for a command a person or an agent runs here, or null when no
+ * quoting is safe: on Windows the shell is not known, and cmd.exe and
+ * PowerShell quote in different ways.
+ */
+function commandFlag(flag: string, value: string): string | null {
+  if (process.platform === "win32" && WINDOWS_SHELL_SYNTAX.test(value)) return null;
+  return `${flag} ${quoteShellArg(value, { platform: process.platform })}`;
 }
 
 /** The chat a row is about, so a chat two folders both list shows once. */
@@ -127,13 +220,14 @@ export async function executePlanOnAllMachines(
       "--all-machines works with `chat list`, `chat inbox`, `lanes list`, `projects list` and `usage limits`. Use --machine <name> for one machine.",
     );
   }
-  const single: GlobalOptions = { ...options, allMachines: false, machine: null };
   const perProject = kind === "chats" || kind === "inbox" || kind === "lanes";
+  let projectsUnread: string | null = null;
   const [roster, localProjects, cloudKeys] = await withMachineBrain(options, async (client) => await Promise.all([
     client.request("machines.list", { includeProjects: perProject }),
     perProject
       ? client.request("projects.list", {}).catch((error: unknown) => {
-        process.stderr.write(`daex: couldn't read this machine's projects (${failureCause(error)}). Another folder of this repository here is not listed.\n`);
+        projectsUnread = failureCause(error);
+        process.stderr.write(`daex: couldn't read this machine's projects (${projectsUnread}). Another folder of this repository here is not listed.\n`);
         return [];
       })
       : Promise.resolve([]),
@@ -143,22 +237,30 @@ export async function executePlanOnAllMachines(
   if (isRecord(roster) && roster.state !== "ok") {
     process.stderr.write(`daex: ${String(roster.message ?? "Other machines are unavailable.")} Showing this machine only.\n`);
   }
-  const roots = resolveRoots(options);
-  const localOrigin = getGitRemote(roots.projectRoot);
-  // A call there is routed by the origin as written (`peerGitRemoteIdentity`);
-  // this machine's canonical form (an ssh alias resolved) names it as well.
-  const localIdentities = new Set([gitRemoteIdentity(localOrigin), peerGitRemoteIdentity(localOrigin)]
-    .filter((identity): identity is string => identity !== null));
   const registeredHere = Array.isArray(localProjects) ? localProjects.filter(isRecord) : [];
-  const isThisFolder = (rootPath: unknown): boolean =>
-    typeof rootPath === "string" && samePathOnPlatform(rootPath, roots.projectRoot);
+  // Accounts and project lists belong to the machine, whichever project is named.
+  const here: LocalSide = perProject
+    ? localSide(options, registeredHere)
+    : { folder: { rootPath: resolveRoots(options).projectRoot, projectId: null }, repository: { identities: new Set(), accountProjectIds: new Set() }, oneFolder: true };
+  const named = perProject ? options.machineProject?.trim() || null : null;
+  const isThisFolder = (rootPath: unknown): boolean => here.folder !== null && isSameFolder(rootPath, here.folder.rootPath);
   const projectHere = registeredHere.find((project) => isThisFolder(project.rootPath));
-  const repository = { identities: localIdentities, accountProjectId: asString(projectHere?.accountProjectId) };
+  // A folder here stands for the project the command names, so another machine
+  // is asked for the same repository. With none here, it gets the name itself.
+  const single: GlobalOptions = {
+    ...options,
+    allMachines: false,
+    machine: null,
+    ...(named && here.folder && !here.oneFolder ? { machineProject: null } : {}),
+    ...(named && here.folder
+      ? { projectRoot: here.folder.rootPath, workspaceRoot: here.folder.rootPath, registeredProjectId: here.folder.projectId }
+      : {}),
+  };
   // The folders of this repository to read on a machine. A project the caller
-  // named (`--project`) is that one only.
+  // named by its folder name or path is that one only.
   const checkoutsOn = (projects: unknown): RepositoryCheckout[] =>
-    perProject && !options.machineProject && Array.isArray(projects)
-      ? repositoryCheckouts(projects.filter(isRecord), repository)
+    perProject && !here.oneFolder && Array.isArray(projects)
+      ? repositoryCheckouts(projects.filter(isRecord), here.repository)
       : [];
   // The project a row came from, as that machine names it. A projects list is
   // its own project column. Two folders usually share a name, so the second
@@ -167,13 +269,13 @@ export async function executePlanOnAllMachines(
     checkout.name && checkout.name !== first ? checkout.name : `${checkout.name ?? path.basename(checkout.rootPath)} (${checkout.rootPath})`;
   // `reach` makes an inbox row's answer command, run in this folder, get to
   // the folder and the machine the chat is in.
-  const tag = (rows: JsonObject[], machineName: string, project: string | null, reach: ((command: string) => string) | null = null): JsonObject[] =>
+  const tag = (rows: JsonObject[], machineName: string, project: string | null, reach: ((command: string) => string | null) | null = null): JsonObject[] =>
     rows.map((row) => ({
       [MACHINE_ROW_KEY]: machineName,
       [MACHINE_PROJECT_ROW_KEY]: project,
       ...row,
       ...(reach && kind === "inbox" && Array.isArray(row.respond)
-        ? { respond: row.respond.map((command) => reach(String(command))) }
+        ? { respond: row.respond.flatMap((command) => reach(String(command)) ?? []) }
         : {}),
     }));
   // A usage report's provider-wide notes and the asking chat's account ride
@@ -192,15 +294,25 @@ export async function executePlanOnAllMachines(
   const localName = machineListLabel(asString(localMachine?.name) ?? THIS_MACHINE_NAME, localKey != null && cloudKeys.has(localKey));
   // This machine's row names its project the way every other row does: by the
   // registry's display name.
-  const nameHere = !perProject ? null
-    : options.machineProject ?? asString(projectHere?.displayName) ?? path.basename(roots.projectRoot);
-  const clonesHere = checkoutsOn(registeredHere).filter((checkout) => !checkout.worktree && !isThisFolder(checkout.rootPath));
+  const nameHere = !perProject || !here.folder ? null
+    : asString(projectHere?.displayName) ?? path.basename(here.folder.rootPath);
+  const clonesHere = here.folder ? checkoutsOn(registeredHere).filter((checkout) => !isThisFolder(checkout.rootPath)) : [];
+  // The project's id, not its path: a Windows path needs quotes that differ by shell.
+  const throughProject = (projectId: string) => (command: string): string | null => {
+    const project = commandFlag("--project-root", projectId);
+    return project && command.replace(/^daex /, () => `daex ${project} `);
+  };
+  if (!here.folder && !projectsUnread) {
+    process.stderr.write(`daex: this machine has no folder of ${named}. Showing the other machines.\n`);
+  }
   const results = await Promise.all([
-    Promise.all([
+    !here.folder ? Promise.resolve<JsonObject[]>(projectsUnread
+      ? [{ [MACHINE_ROW_KEY]: localName, [MACHINE_PROJECT_ROW_KEY]: named, unavailable: projectsUnread }]
+      : []) : Promise.all([
       executePlan(plan, single).then(
         (value) => {
           keepReportExtras(value, localName, true);
-          return tag(rowsOfListValue(kind, value), localName, nameHere);
+          return tag(rowsOfListValue(kind, value), localName, nameHere, here.folder?.projectId ? throughProject(here.folder.projectId) : null);
         },
         (error): JsonObject[] => [{
           [MACHINE_ROW_KEY]: localName,
@@ -218,9 +330,7 @@ export async function executePlanOnAllMachines(
           workspaceRoot: checkout.rootPath,
           registeredProjectId: checkout.projectId,
         }).then(
-          // The project's id, not its path: a Windows path needs quotes that differ by shell.
-          (value) => tag(rowsOfListValue(kind, value), localName, label, (command) =>
-            command.replace(/^daex /, `daex --project-root ${checkout.projectId} `)),
+          (value) => tag(rowsOfListValue(kind, value), localName, label, throughProject(checkout.projectId)),
           (error): JsonObject[] => [{ [MACHINE_ROW_KEY]: localName, [MACHINE_PROJECT_ROW_KEY]: label, unavailable: failureCause(error) }],
         );
       }),
@@ -240,7 +350,7 @@ export async function executePlanOnAllMachines(
         const selector = key ?? name;
         const checkouts = checkoutsOn(machine.projects);
         const [routed, ...others] = checkouts;
-        const nameThere = !perProject ? null : options.machineProject ?? routed?.name ?? null;
+        const nameThere = !perProject ? null : routed?.name ?? named;
         // One folder there: the call is routed as any other. Several: each is
         // named by its id, so every one is read and none twice.
         const reads: Array<{ label: string | null; projectId: string | null }> = others.length === 0
@@ -254,8 +364,11 @@ export async function executePlanOnAllMachines(
             const value = await executePlan(plan, { ...single, machine: selector, ...(projectId ? { machineProject: projectId } : {}) });
             keepReportExtras(value, name, false);
             // `--machine` gets the key: two computers can share a display name.
+            // A named project stays named: the answer runs in this folder, which can be another repository's.
+            const projectThere = projectId ?? (named ? routed?.projectId ?? named : null);
+            const target = [commandFlag("--machine", selector), ...(projectThere ? [commandFlag("--machine-project", projectThere)] : [])];
             return tag(rowsOfListValue(kind, value), name, label, (command) =>
-              `${command} --machine ${JSON.stringify(selector)}${projectId ? ` --machine-project ${projectId}` : ""}`);
+              target.includes(null) ? null : [command, ...target].join(" "));
           } catch (error) {
             return [{
               [MACHINE_ROW_KEY]: name,

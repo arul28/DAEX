@@ -37,6 +37,15 @@ describe("pathUtils", () => {
     expect(isPathEqualOrDescendant("c:/users/me/repo/src/main.ts", "C:\\Users\\Me\\Repo")).toBe(true);
   });
 
+  it("compares one folder the same however Windows, macOS or Linux spells it", () => {
+    expect(normalizePathForComparison("\\\\?\\C:\\Repo")).toBe("c:/repo");
+    expect(normalizePathForComparison("\\\\?\\UNC\\Server\\Share\\Repo")).toBe("//server/share/repo");
+    expect(normalizePathForComparison("/Users/Me/Repo/", "darwin")).toBe("/users/me/repo");
+    expect(normalizePathForComparison("/home/Me/Repo", "linux")).toBe("/home/Me/Repo");
+    // A path of an unknown computer keeps its case: folding could join two folders.
+    expect(normalizePathForComparison("/Users/Me/Repo")).toBe("/Users/Me/Repo");
+  });
+
   it("compares relative paths case-insensitively inside Windows workspaces", () => {
     expect(normalizePathForWorkspaceComparison("src\\Main.ts", "C:\\Repo")).toBe("src/main.ts");
     expect(arePathsEqual("src/Main.ts", "SRC\\main.ts", "C:\\Repo")).toBe(true);

@@ -5,6 +5,7 @@ import { rootAppStoreApi } from "../../state/appStore";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import {
   buildLaneMachineFilterEntries,
+  checkoutGroupNames,
   createLaneMachineRouter,
   foreignLaneKey,
   laneFilterEntryId,
@@ -17,7 +18,7 @@ import {
 } from "../../state/laneMachineRouting";
 import { LANES_MACHINE_FILTER_ALL } from "../../state/laneMachineFilterIds";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../../shared/cloudSavedChats";
-import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { machineIdOfSlot, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { useMachineLabelForMachine } from "../cloudLane/useMachineLabelForMachine";
 import { machineIsCloudResting } from "../../state/cloudRestingRows";
@@ -365,8 +366,10 @@ export function useLanesPageMachines({
   // deleted, count once for the chips.
   const hasDeletedCloudLanes = deletedLaneByKey.size > 0;
   const machineCount = useMemo(() => {
-    const own = liveMachines.filter((machine) => !isCloudMachine(machine)).length;
-    return own + (own < liveMachines.length || hasDeletedCloudLanes ? 1 : 0);
+    // Two checkouts of one computer are that one computer.
+    const own = liveMachines.filter((machine) => !isCloudMachine(machine));
+    return new Set(own.map((machine) => machineIdOfSlot(machine.machineId))).size
+      + (own.length < liveMachines.length || hasDeletedCloudLanes ? 1 : 0);
   }, [hasDeletedCloudLanes, isCloudMachine, liveMachines]);
   const multiMachine = shouldShowMachineChips(machineCount);
   /** The tab's own computer while it is offline (its lanes are hidden), for the page's one line. */
@@ -433,12 +436,14 @@ export function useLanesPageMachines({
   /* ---- Machines ---- */
 
   // The machine of each row, for its hover card. Rows show no machine; the
-  // hover card names it while the project has lanes on more than one machine.
+  // hover card names it while the project has lanes on more than one machine,
+  // or in more than one checkout of a machine (then with the folder).
   // An ADE Cloud lane's computer reads "ADE Cloud".
   const cloudMachineLabel = useMachineLabelForMachine();
   const machineChipCacheRef = useRef(new Map<string, MachineChipModel>());
   const machineByLaneId = useMemo(() => {
-    if (!multiMachine) return undefined;
+    if (!multiMachine && liveMachines.length < 2) return undefined;
+    const groupNames = checkoutGroupNames(liveMachines);
     const prevChips = machineChipCacheRef.current;
     const byMachineId = new Map<string, MachineChipModel>();
     for (const machine of liveMachines) {
@@ -446,9 +451,10 @@ export function useLanesPageMachines({
       const hasStale = staleUpdatedAtByMachineId.has(chip.machineId);
       const staleUpdatedAtMs = hasStale ? (staleUpdatedAtByMachineId.get(chip.machineId) ?? null) : undefined;
       const online = chip.online || restingMachineIds.has(chip.machineId);
+      const groupName = groupNames.get(chip.machineId) ?? chip.machineName;
       const machineName = chip.isThisMachine
-        ? THIS_MACHINE_NAME
-        : cloudMachineLabel({ machineId: chip.machineId, name: chip.machineName });
+        ? groupName
+        : cloudMachineLabel({ machineId: chip.machineId, name: groupName });
       const prev = prevChips.get(machine.machineId);
       const nextChip: MachineChipModel = prev
         && prev.machineId === chip.machineId

@@ -76,6 +76,7 @@ import {
   withdrawOutgoingRequestWithToast,
 } from "./guest/laneShareGuestStore";
 import { openLaneShare } from "./guest/laneShareOpen";
+import { ownSharesAcrossCheckouts, siblingCheckoutPins, useLaneShareTopology, type OwnedShares } from "./laneShareRoutes";
 import { RequestsForYou, type RequestsSummary } from "./SharingRequestsSection";
 import "./sharingSettings.css";
 
@@ -244,6 +245,19 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
   const [menu, setMenu] = React.useState<{ point: ContextMenuState; entry: LaneShareGivenEntry } | null>(null);
   const [busyGroup, setBusyGroup] = React.useState<string | null>(null);
 
+  // Which checkout holds each share: this tab's, or another clone of it on the
+  // same computer. That one's runtime makes the change.
+  const [owners, setOwners] = React.useState<OwnedShares["owners"]>(() => new Map());
+  const topology = useLaneShareTopology(pin);
+  const topologyRef = React.useRef(topology);
+  topologyRef.current = topology;
+  const siblingsKey = React.useMemo(
+    () => (pinRef.current ? siblingCheckoutPins(pinRef.current, topology).map((sibling) => sibling.key).join("\n") : ""),
+    // `pinKey` carries the pin's identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pinKey, topology],
+  );
+
   // A local runtime shares this desktop's account, so its account-scoped list
   // avoids a duplicate `GET /lane-shares/given` call. A remote runtime may be
   // paired to another account, so keep the merged desktop-directory read there.
@@ -251,11 +265,21 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
   const load = React.useCallback(async () => {
     const seq = ++loadSeq.current;
     const listPin = active ? pinRef.current : null;
+    const show = async (shares: LaneShareGivenEntry[]) => {
+      // The first list shows at once; the other checkouts answer after it.
+      setState((current) => (current.data ? current : { status: "ready", data: shares, problem: null }));
+      const owned = listPin
+        ? await ownSharesAcrossCheckouts(listPin, shares, topologyRef.current)
+        : { shares, owners: new Map() };
+      if (seq !== loadSeq.current) return;
+      setOwners(owned.owners);
+      setState({ status: "ready", data: owned.shares, problem: null });
+    };
     if (listPin?.kind === "local") {
       try {
         const result = await window.ade.laneShare.list({ scope: "account" }, listPin);
         if (seq !== loadSeq.current) return;
-        setState({ status: "ready", data: result?.shares ?? [], problem: null });
+        await show(result?.shares ?? []);
         return;
       } catch (error) {
         if (seq !== loadSeq.current) return;
@@ -278,10 +302,10 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
     const byId = new Map<string, LaneShareGivenEntry>();
     for (const entry of account.status === "fulfilled" ? account.value : []) byId.set(entry.grantId, entry);
     for (const entry of enriched) if (entry.local || !byId.has(entry.grantId)) byId.set(entry.grantId, entry);
-    setState({ status: "ready", data: [...byId.values()], problem: null });
-    // `pinKey` carries the pin's identity.
+    await show([...byId.values()]);
+    // `pinKey` and `siblingsKey` carry what is read from the refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, pinKey]);
+  }, [active, pinKey, siblingsKey]);
 
   React.useEffect(() => {
     void load();
@@ -304,13 +328,35 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
     };
   }, [active, boundKey, load, reloadNonce]);
 
+  // The other checkouts' shares change there: a guest who joins one is this list's news too.
+  const siblingOwnersKey = [...new Set([...owners.values()].map((owner) => owner.key))].filter((key) => key !== pinKey).sort().join("\n");
+  React.useEffect(() => {
+    if (!active || !siblingOwnersKey) return undefined;
+    const pins = new Map([...owners.values()].filter((owner) => owner.key !== pinKey).map((owner) => [owner.key, owner] as const));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const stops = [...pins.values()].map((owner) => window.ade.laneShare.onEvent((event) => {
+      if (event.type === "lane_share_guest_turn_running" || timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void load();
+      }, 400);
+    }, owner));
+    return () => {
+      for (const stop of stops) stop();
+      if (timer) clearTimeout(timer);
+    };
+    // `siblingOwnersKey` carries the owners' identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, load, pinKey, siblingOwnersKey]);
+
+  const ownerOf = (entry: LaneShareGivenEntry): OpenProjectBinding | null => owners.get(entry.grantId) ?? null;
+
   const rows = (state.data ?? []).filter((entry) => isLiveLaneShare(entry) || entry.state === "expired");
   const liveRows = rows.filter((entry) => isLiveLaneShare(entry) && !laneShareInviteExpired(entry));
   const laneCount = new Set(liveRows.map((entry) => `${entry.machineKey ?? ""}\0${entry.repoKey ?? ""}\0${entry.laneId}`)).size;
   const sharedPeopleCount = peopleCount(liveRows);
   const expiredCount = rows.length - liveRows.length;
   const groups = groupBy(rows);
-  const listKey = laneShareListKey(pin, boundKey);
   const liveGuests = rows.filter((entry) => entry.state === "active" && entry.connectedDevices > 0).length;
   const signedOut = state.problem?.code === "signed_out";
 
@@ -326,20 +372,22 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
   }, [expiredCount, laneCount, liveGuests, onSummary, sharedPeopleCount, signedOut, state.status]);
 
   const edit = (entry: LaneShareGivenEntry) => {
+    const owner = ownerOf(entry) ?? pin;
     openLaneShareSheet({
-      listKey,
+      listKey: laneShareListKey(owner, boundKey),
       laneId: entry.laneId,
       laneName: entry.laneLabel ?? "Lane",
-      pin,
+      pin: owner,
       machineName: null,
       grantId: entry.grantId,
     });
   };
 
   const resend = async (entry: LaneShareGivenEntry) => {
-    if (!pin || !requireVisibleRecipient(laneSharePerson(entry).name)) return;
+    const owner = ownerOf(entry);
+    if (!owner || !requireVisibleRecipient(laneSharePerson(entry).name)) return;
     try {
-      await window.ade.laneShare.resendInvite({ grantId: entry.grantId }, pin);
+      await window.ade.laneShare.resendInvite({ grantId: entry.grantId }, owner);
       showToast({ tone: "success", title: "Invite sent again", message: "It works for 24 hours." });
       await load();
     } catch (error) {
@@ -362,11 +410,23 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
     if (!ok) return;
     setBusyGroup(groupKey);
     try {
-      // A share of the copy that answered stops on its computer, which drops
-      // the guest at once; any other stops at the account (`revokeGivenShares`).
-      const here = pin ? entries.filter((entry) => entry.local) : [];
-      const elsewhere = entries.filter((entry) => !here.includes(entry));
-      if (here.length > 0) await revokeLaneShares(here, pin, listKey);
+      // A share stops on the checkout that holds it, which drops the guest at
+      // once; one this window can't reach stops at the account (`revokeGivenShares`).
+      const byOwner = new Map<string, { owner: OpenProjectBinding; entries: LaneShareGivenEntry[] }>();
+      const elsewhere: LaneShareGivenEntry[] = [];
+      for (const entry of entries) {
+        const owner = ownerOf(entry);
+        if (!owner) {
+          elsewhere.push(entry);
+          continue;
+        }
+        const held = byOwner.get(owner.key) ?? { owner, entries: [] };
+        held.entries.push(entry);
+        byOwner.set(owner.key, held);
+      }
+      for (const { owner, entries: held } of byOwner.values()) {
+        await revokeLaneShares(held, owner, laneShareListKey(owner, boundKey));
+      }
       if (elsewhere.length > 0) await revokeGivenShares(elsewhere);
       await load();
     } finally {

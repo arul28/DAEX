@@ -1,4 +1,5 @@
 import type { OpenProjectBinding } from "../../shared/types/core";
+import { sameBindingKey } from "./pathUtils";
 
 /**
  * Per-chat runtime routing.
@@ -147,8 +148,8 @@ export function resolveChatRuntimePin(
 ): OpenProjectBinding | null {
   const bindingKey = resolveLaneBindingKey(state, laneId);
   if (!bindingKey) return null;
-  if (state.activeBinding && state.activeBinding.key === bindingKey) return state.activeBinding;
-  return state.openBindings.find((binding) => binding.key === bindingKey) ?? null;
+  if (state.activeBinding && sameBindingKey(state.activeBinding.key, bindingKey)) return state.activeBinding;
+  return state.openBindings.find((binding) => sameBindingKey(binding.key, bindingKey)) ?? null;
 }
 
 /** Whether `pin` names the copy the tab is bound to. Read this, not a null pin. */
@@ -156,7 +157,7 @@ export function isActiveBindingPin(
   pin: { key: string } | null | undefined,
   activeBinding: { key: string } | null | undefined,
 ): boolean {
-  return Boolean(pin && activeBinding && pin.key === activeBinding.key);
+  return sameBindingKey(pin?.key, activeBinding?.key);
 }
 
 /**
@@ -175,7 +176,7 @@ export function isLivePinnedBinding(
   if (!pin) return true;
   const key = normalizeId(pin.key);
   if (!key) return true;
-  return openBindings.some((binding) => binding.key === key);
+  return openBindings.some((binding) => sameBindingKey(binding.key, key));
 }
 
 /**

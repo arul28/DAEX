@@ -65,6 +65,7 @@ import { StatusBar } from "./StatusBar";
 import { WarmEmptyState } from "./WarmEmptyState";
 import { WorkspacePicker, type WorkspacePickerMachineGroup } from "./WorkspacePicker";
 import {
+  checkoutGroupNames,
   machineBlockedReason,
   machineChipFor,
   personMachineCount,
@@ -761,6 +762,7 @@ function FilesWorkbenchOnCopy({
     // computer (`targets`). An asleep lane opens from its chat, which wakes it.
     let cloudGroup: WorkspacePickerMachineGroup | null = null;
     const asleepCloudLanes: WorkspacePickerMachineGroup["lanes"] = [];
+    const groupNames = checkoutGroupNames(allMachineLanes.machines);
     for (const machine of allMachineLanes.machines) {
       if (machine.machineId === currentMachineId) continue;
       const lanes = allMachineLanes.lanes.filter(
@@ -785,7 +787,7 @@ function FilesWorkbenchOnCopy({
         continue;
       }
       groups.push({
-        machine: machineChipFor(machine),
+        machine: { ...machineChipFor(machine), machineName: groupNames.get(machine.machineId) ?? machine.machineName },
         disabledReason: machineBlockedReason(machine),
         lanes: options(),
       });

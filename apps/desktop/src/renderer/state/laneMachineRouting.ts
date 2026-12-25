@@ -212,6 +212,37 @@ export function personMachineCount(machines: readonly Pick<LaneMachine, "machine
 }
 
 /**
+ * What a list grouped by checkout calls each group, by `machineId`: the
+ * computer's name, and for a computer that lists more than one checkout also
+ * the folder (`This computer · sandbox/repo`), with as many path parts as it
+ * takes to tell the folders apart. ADE Cloud computers are one group already.
+ */
+export function checkoutGroupNames(
+  machines: readonly Pick<LaneMachine, "machineId" | "machineName" | "isAdeCloud" | "binding">[],
+): Map<string, string> {
+  const names = new Map(machines.map((machine) => [machine.machineId, machine.machineName]));
+  const byComputer = new Map<string, Array<{ machineId: string; machineName: string; parts: string[] }>>();
+  for (const { machineId, machineName, isAdeCloud, binding } of machines) {
+    if (isAdeCloud || !binding) continue;
+    const parts = binding.rootPath.split(/[\\/]+/).filter(Boolean);
+    const computer = machineIdOfSlot(machineId);
+    byComputer.set(computer, [...(byComputer.get(computer) ?? []), { machineId, machineName, parts }]);
+  }
+  for (const checkouts of byComputer.values()) {
+    if (checkouts.length < 2) continue;
+    const longest = Math.max(...checkouts.map(({ parts }) => parts.length));
+    const tails = (count: number) => checkouts.map(({ parts }) => parts.slice(-count).join("/"));
+    let count = 1;
+    while (count < longest && new Set(tails(count)).size < checkouts.length) count += 1;
+    tails(count).forEach((tail, index) => {
+      const { machineId, machineName } = checkouts[index]!;
+      if (tail) names.set(machineId, `${machineName} · ${tail}`);
+    });
+  }
+  return names;
+}
+
+/**
  * How many other computers are online, as a person counts them: every DAEX
  * Cloud computer is part of the one DAEX Cloud, so any number of awake cloud
  * lanes count once.
@@ -643,7 +674,8 @@ export function buildAllMachineLanes(input: {
 
   const machinesWithoutRepo: LaneMachine[] = [];
   if (input.connections || input.thisMachineDeviceId !== undefined) {
-    const listed = new Set(machines.map((machine) => machine.machineId));
+    // A computer whose only listed checkout is a second one still holds the repository.
+    const listed = new Set(machines.map((machine) => machineIdOfSlot(machine.machineId)));
     const noRepo = (overrides: Pick<LaneMachine, "machineId" | "machineName" | "online" | "isThisMachine" | "deviceId" | "hostname" | "version" | "brainVersion" | "machineScope" | "machineScopeDomains" | "isAdeCloud">): LaneMachine => ({
       ...overrides,
       isActiveBinding: false,

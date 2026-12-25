@@ -12,7 +12,7 @@ import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { projectRecordScope } from "../../../shared/projectRecord";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
 import { canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
-import { arePathsEqual, isSystemTempPath, normalizePathForComparison } from "../../lib/pathUtils";
+import { arePathsEqual, isSystemTempPath, localPathKey, normalizePathForComparison } from "../../lib/pathUtils";
 import type { RemovalCopy, RemoveProjectTarget } from "./RemoveProjectDialog";
 import { repoKeyForUrl } from "./projectCopies";
 import {
@@ -296,7 +296,7 @@ export function buildHomeProjectList(input: HomeProjectListInput): HomeProjectLi
   // another machine's copy at a path on this disk (F6).
   const usable = recents.filter((recent) => {
     if (recent.kind === "remote") return true;
-    if (input.foreignPaths.has(recent.rootPath)) return false;
+    if (input.foreignPaths.has(localPathKey(recent.rootPath))) return false;
     return recent.exists && !recent.rootPath.includes("ade-project");
   });
 

@@ -308,6 +308,32 @@ describe("lane share host service, a share made by an agent", () => {
     expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "PATCH")).toEqual([]);
   });
 
+  // `.ade` copied to a second clone gives both the same lane ids: the project
+  // the directory names on the grant then tells whose lane it is.
+  it.each<[string, { laneId: string; projectLabel?: string }]>([
+    ["another clone here holds the lane", { laneId: "lane-other-clone" }],
+    ["a clone made with a copied .ade holds the same lane id", { laneId, projectLabel: "widgets-copy" }],
+  ])("neither revokes nor claims a grant when %s", async (_label, held) => {
+    const { service, fetchImpl } = makeService(async () => json(200, {
+      grants: [{ id: grantId, state: "active", machineKey: "machine-1", repoKey: "repo:github.com/acme/widgets", ...held }],
+    }));
+    const posts = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST");
+    for (const caller of ["agent", "person"] as const) {
+      await expect(service.revoke({ grantId }, caller)).rejects.toMatchObject({ code: "not_found" });
+    }
+    expect((await service.list({ scope: "account" })).shares).toMatchObject([{ grantId, local: false, needsRights: false }]);
+    expect(posts()).toEqual([]);
+  });
+
+  it("does not revoke another clone's grant through rights an older version stored here", async () => {
+    const { service, store, fetchImpl } = makeService(async () => json(200, { grants: [] }));
+    store.put({ grantId, laneId: "lane-other-clone", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") });
+    for (const caller of ["agent", "person"] as const) {
+      await expect(service.revoke({ grantId }, caller)).rejects.toMatchObject({ code: "not_found" });
+    }
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
+  });
+
   it("lets a person raise an agent's share, which keeps its label", async () => {
     const { service, store } = makeAgentService();
     const created = await service.create({ laneId, receiverEmail: "guest@example.com" }, "agent");

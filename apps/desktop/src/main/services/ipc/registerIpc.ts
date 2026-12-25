@@ -270,8 +270,10 @@ import {
 } from "../ios/appleLocalViewers";
 import {
   readGitOriginUrl,
+  readGitOriginUrlFromConfigOrGit,
   toShallowRecentProjectSummary,
 } from "../projects/recentProjectSummary";
+import { worktreeParentFromPath } from "../../../shared/linkedWorktree";
 import { authorizeRecentProjectRuntimeRoot } from "../projects/recentProjectRuntimeAuthorization";
 import { parseAttentionItem } from "../attention/attentionItemRouting";
 import { computerGoneByOwnRead, readSavedChatAccount, type SavedChatAccountRead } from "../../../shared/savedChatRoute";
@@ -5024,18 +5026,22 @@ export function registerIpc({
     // would freeze the window. The brain says what each folder is.
     return records
       .filter((record) => record.catalogVisibility !== "system" && record.exists !== false)
-      .map((record): RecentProjectSummary => ({
-        rootPath: record.rootPath,
-        displayName: record.displayName,
-        lastOpenedAt: record.lastOpenedAt > 0 ? new Date(record.lastOpenedAt).toISOString() : "",
-        exists: true,
-        kind: "local",
-        gitOriginUrl: record.gitOriginUrl ?? null,
-        ...(record.isMain ? { isMain: true } : {}),
-        ...(record.holdsCto ? { holdsCto: true } : {}),
-        // A worktree registered as a project is not a checkout of its own, as in the recents.
-        ...(record.worktreeOf ? { worktreeOf: record.worktreeOf } : {}),
-      }));
+      .map((record): RecentProjectSummary => {
+        // A worktree registered as a project is not a checkout of its own, as in
+        // the recents. A brain older than this app does not say: a lane's path does.
+        const worktreeOf = record.worktreeOf ?? worktreeParentFromPath(record.rootPath);
+        return {
+          rootPath: record.rootPath,
+          displayName: record.displayName,
+          lastOpenedAt: record.lastOpenedAt > 0 ? new Date(record.lastOpenedAt).toISOString() : "",
+          exists: true,
+          kind: "local",
+          gitOriginUrl: record.gitOriginUrl ?? null,
+          ...(record.isMain ? { isMain: true } : {}),
+          ...(record.holdsCto ? { holdsCto: true } : {}),
+          ...(worktreeOf ? { worktreeOf } : {}),
+        };
+      });
   });
 
   // The account's project list as a machine last read it: this computer's
@@ -5261,9 +5267,9 @@ export function registerIpc({
         return typeof origin === "string" && origin.trim() ? origin.trim() : null;
       };
       const activeOrigin = binding?.gitOriginUrl
-        ?? (binding?.kind === "local" ? readGitOriginUrl(binding.rootPath) : peerOrigin())
+        ?? (binding?.kind === "local" ? readGitOriginUrlFromConfigOrGit(binding.rootPath) : peerOrigin())
         ?? (session?.project?.rootPath
-          ? readGitOriginUrl(session.project.rootPath)
+          ? readGitOriginUrlFromConfigOrGit(session.project.rootPath)
           : null);
       // A renamed repository's two origins join through the registry's links
       // (GitHub repository id, account project): this tab's folder's own, or

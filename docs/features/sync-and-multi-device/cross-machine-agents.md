@@ -59,6 +59,12 @@ daex usage limits --all-machines --text
   a session id once per machine. A second
   clone's rows name its folder; commands without `--machine-project` still go
   to the main copy.
+- `--all-machines` with `--project-root <project id|owner/name>` (or
+  `--machine-project`) reads that project's folders here too, never the current
+  folder's (`localSide`). With no folder of it here, only the other machines are
+  read, and stderr says so.
+- A Git worktree registered as a project is used only when named by its own id,
+  path or name. A machine that has nothing else is told apart in the refusal.
 - `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
   `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
   `screen`, `app-control`, `files push|pull`, `providers status` and `secrets

@@ -83,6 +83,12 @@ export function rendererPlatformAttribute(
   return "unknown";
 }
 
+/** The platform whose path rules this computer's folders follow; "posix" (no case fold) when unknown. */
+export function rendererHostPlatform(): "darwin" | "win32" | "linux" | "posix" {
+  const platform = rendererPlatformAttribute();
+  return platform === "unknown" ? "posix" : platform;
+}
+
 /** Whether the host desktop app runs on Windows. */
 export function isWindowsPlatform(platform = bridgedPlatform()): boolean {
   return /^win/i.test(platform);

@@ -15,7 +15,7 @@ import { formatBytes } from "../../../../shared/formatting";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../../shared/laneDisplayName";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import { plainErrorText } from "../../../lib/plainError";
-import { useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
+import { checkoutGroupNames, useAllMachineLanes, type LaneMachine } from "../../../state/laneMachineRouting";
 import { showToast } from "../../app/toast/toastStore";
 import { Dialog, type DialogAction } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
@@ -103,7 +103,9 @@ export function CopyToResourceDialog() {
 
   const groupedByMachine = useMemo<MachineDestinationGroup[]>(() => {
     const groups: MachineDestinationGroup[] = [];
+    const groupNames = checkoutGroupNames(allMachineLanes.machines);
     for (const machine of allMachineLanes.machines) {
+      const machineName = groupNames.get(machine.machineId) ?? machine.machineName;
       const binding = machine.binding ?? machine.pin ?? null;
       const disabledReason = disabledReasonForMachine(machine);
       const machineLanes = allMachineLanes.lanesByMachineId.get(machine.machineId) ?? [];
@@ -112,7 +114,7 @@ export function CopyToResourceDialog() {
         ? [{
             key: `${machine.machineId}::primary`,
             machineId: machine.machineId,
-            machineName: machine.machineName,
+            machineName,
             isThisMachine: machine.isThisMachine,
             isCloud: Boolean(machine.isAdeCloud),
             online: machine.online,
@@ -125,7 +127,7 @@ export function CopyToResourceDialog() {
         : machineLanes.map((lane) => ({
             key: `${machine.machineId}::${lane.id}`,
             machineId: machine.machineId,
-            machineName: machine.machineName,
+            machineName,
             isThisMachine: machine.isThisMachine,
             isCloud: Boolean(machine.isAdeCloud),
             online: machine.online,
@@ -138,7 +140,7 @@ export function CopyToResourceDialog() {
 
       groups.push({
         machineId: machine.machineId,
-        machineName: machine.machineName,
+        machineName,
         isThisMachine: machine.isThisMachine,
         isCloud: Boolean(machine.isAdeCloud),
         online: machine.online,

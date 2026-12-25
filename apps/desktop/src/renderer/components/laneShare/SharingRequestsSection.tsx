@@ -1,25 +1,28 @@
 import React from "react";
 import { GitBranch } from "@phosphor-icons/react";
 import type { LaneShareGiverRequestView } from "../../../shared/types/laneShare";
-import type { OpenProjectBinding, RemoteRuntimeConnectionStatus } from "../../../shared/types";
+import type { OpenProjectBinding } from "../../../shared/types";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { BRAND } from "../../../shared/brand";
-import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { sameRepository } from "../../../shared/repositoryAliases";
 import { sameMachineKey } from "../../../shared/machineAddress";
-import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
-import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
-import { localProjectBindingForRoot, rootAppStoreApi, useAppStore, useRootAppStore } from "../../state/appStore";
+import { rootAppStoreApi, useAppStore, useRootAppStore } from "../../state/appStore";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
-import { useAccountProjectList, useThisMachineKey } from "../../state/accountProjectListStore";
-import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
-import { originUrlForBinding } from "../lanes/laneMachines";
 import { ModernRows, ModernSection } from "../settings/primitives";
 import { Banner } from "../ui/notice";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { formatLaneShareAgo, laneShareProblem, type LaneShareProblem } from "./laneShareModel";
 import { forgetLaneShareRequest, laneShareListKey } from "./laneShareStore";
+import {
+  connectionForMachine,
+  connectionOf,
+  openTabPins,
+  pinsForRequest,
+  useLaneShareTopology,
+  type LaneShareTopology,
+  type ReachablePin,
+} from "./laneShareRoutes";
 import { RolePicker } from "./LaneSharePanel";
 import { LaneSharePrimaryWarning } from "./laneShareUi";
 import {
@@ -56,112 +59,8 @@ function RequestFacts({ parts }: { parts: Array<React.ReactNode | null | false |
   );
 }
 
-/** A project this window can reach now, and the computer and repository it is on. */
-type ReachablePin = {
-  pin: OpenProjectBinding;
-  /** The account machine key of its computer, when known. */
-  machineKey: string | null;
-  /** The repository it holds (`repo:<host>/<owner>/<name>`), when known. */
-  repoKey: string | null;
-};
-
-type RequestTopology = {
-  activePin: OpenProjectBinding | null;
-  thisMachineKey: string | null;
-  connections: readonly RemoteRuntimeConnectionStatus[];
-  projects: readonly AccountProjectView[] | null;
-  machineNames: Readonly<Record<string, string>>;
-};
-
-function connectionOf(connections: readonly RemoteRuntimeConnectionStatus[], targetId: string): RemoteRuntimeConnectionStatus | null {
-  return connections.find((entry) => entry.target.id === targetId) ?? null;
-}
-
-function connectionForMachine(connections: readonly RemoteRuntimeConnectionStatus[], machineKey: string): RemoteRuntimeConnectionStatus | null {
-  return connections.find((entry) => sameMachineKey(entry.target.pairedMachine?.machineKey, machineKey)) ?? null;
-}
-
-/** This window's open projects (every tab, local and remote) whose computer answers now. */
-function openTabPins(topology: RequestTopology): ReachablePin[] {
-  const root = rootAppStoreApi.getState();
-  const bindings: OpenProjectBinding[] = [];
-  if (topology.activePin) bindings.push(topology.activePin);
-  if (root.projectBinding) bindings.push(root.projectBinding);
-  bindings.push(...root.openRemoteProjectTabs);
-  for (const rootPath of root.openProjectTabRoots) {
-    const info = root.projectInfoByRoot[rootPath];
-    const binding = localProjectBindingForRoot(rootPath, info?.displayName ?? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath);
-    const origin = originUrlForBinding(binding);
-    bindings.push(origin ? { ...binding, gitOriginUrl: origin } : binding);
-  }
-  const pins: ReachablePin[] = [];
-  for (const binding of bindings) {
-    // DAEX Cloud's tab answers through the account, not a computer's lane store.
-    if (isAdeCloudBinding(binding)) continue;
-    if (pins.some((entry) => entry.pin.key === binding.key)) continue;
-    if (binding.kind === "local") {
-      pins.push({ pin: binding, machineKey: topology.thisMachineKey, repoKey: accountRepoScopeKey(originUrlForBinding(binding)) });
-      continue;
-    }
-    const connection = connectionOf(topology.connections, binding.targetId);
-    if (connection?.state !== "connected") continue;
-    const project = connection.projects.find((entry) => entry.projectId === binding.projectId);
-    pins.push({
-      pin: binding,
-      machineKey: connection.target.pairedMachine?.machineKey ?? null,
-      repoKey: accountRepoScopeKey(originUrlForBinding(binding) ?? project?.gitOriginUrl ?? null),
-    });
-  }
-  return pins;
-}
-
-/**
- * Every copy of `request`'s project on its computer (main copy first) when no
- * open tab holds it, or all matching copies on that machine when multiple
- * checkouts exist so approve can fall back past a checkout that lacks the lane.
- */
-function pinsForRequest(request: LaneShareGiverRequestView, topology: RequestTopology): ReachablePin[] {
-  const projects = topology.projects;
-  const project = projects?.find((entry) => sameRepository(entry.repoKey, request.repoKey, projects)) ?? null;
-  if (topology.thisMachineKey && sameMachineKey(request.machineKey, topology.thisMachineKey)) {
-    const copies = (project?.copies ?? [])
-      .filter((copy) => sameMachineKey(copy.machineKey, topology.thisMachineKey))
-      .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
-    return copies.map((copy) => ({
-      pin: localProjectBindingForRoot(copy.rootPath, project?.name ?? request.projectLabel ?? "Project"),
-      machineKey: topology.thisMachineKey,
-      repoKey: project?.repoKey ?? request.repoKey,
-    }));
-  }
-  const connection = connectionForMachine(topology.connections, request.machineKey);
-  if (connection?.state !== "connected") return [];
-  const candidates = connection.projects
-    .filter((entry) => entry.exists !== false && (
-      (project != null && entry.accountProjectId === project.id)
-      || sameRepository(accountRepoScopeKey(entry.gitOriginUrl), request.repoKey, projects)
-    ))
-    .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
-  const target = connection.target;
-  return candidates.map((found) => ({
-    pin: {
-      kind: "remote" as const,
-      key: remoteProjectBindingKey(target.id, found.projectId),
-      targetId: target.id,
-      runtimeName: target.name,
-      transport: target.transport ?? "paired",
-      ...(target.hostname ? { hostname: target.hostname } : {}),
-      projectId: found.projectId,
-      rootPath: found.rootPath,
-      displayName: found.displayName,
-      gitOriginUrl: found.gitOriginUrl,
-    },
-    machineKey: target.pairedMachine?.machineKey ?? request.machineKey,
-    repoKey: accountRepoScopeKey(found.gitOriginUrl) ?? request.repoKey,
-  }));
-}
-
 /** The name of a computer of the account, or null when unnamed. */
-function machineNameOf(machineKey: string, topology: RequestTopology): string | null {
+function machineNameOf(machineKey: string, topology: LaneShareTopology): string | null {
   if (topology.thisMachineKey && sameMachineKey(machineKey, topology.thisMachineKey)) return THIS_MACHINE_NAME;
   const connection = connectionForMachine(topology.connections, machineKey);
   if (connection?.target.name) return connection.target.name;
@@ -233,23 +132,15 @@ export function RequestsForYou({ onSummary, reloadNonce = 0 }: { onSummary?: (su
   const activePin = active ? pin : null;
   const activeLanes = useAppStore((s) => s.lanes);
   const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLanesByMachineId);
-  const thisMachineKey = useThisMachineKey(true);
-  const { snapshot } = useRemoteConnectionSnapshot(true);
-  const accountList = useAccountProjectList();
   const tabKeys = useRootAppStore((s) => [
     s.projectBinding?.key ?? "",
     ...s.openRemoteProjectTabs.map((tab) => tab.key),
     ...s.openProjectTabRoots,
   ].join("|"));
 
-  const connections = React.useMemo(() => snapshot?.connections ?? [], [snapshot]);
-  const topology = React.useMemo<RequestTopology>(() => ({
-    activePin,
-    thisMachineKey,
-    connections,
-    projects: accountList.state === "ready" ? accountList.projects : null,
-    machineNames: accountList.machineNames ?? {},
-  }), [accountList, activePin, connections, thisMachineKey]);
+  const topology = useLaneShareTopology(activePin);
+  const { connections, thisMachineKey } = topology;
+  const accountProjects = topology.projects;
   const topologyRef = React.useRef(topology);
   topologyRef.current = topology;
   // Read again only when a computer comes or goes, a tab opens or closes, or the account list changes.
@@ -258,8 +149,7 @@ export function RequestsForYou({ onSummary, reloadNonce = 0 }: { onSummary?: (su
     thisMachineKey ?? "",
     tabKeys,
     connections.filter((entry) => entry.state === "connected").map((entry) => `${entry.target.id}:${entry.projects.length}`).join(","),
-    accountList.state,
-    accountList.projects.length,
+    accountProjects?.length ?? "unread",
   ].join("\n");
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);

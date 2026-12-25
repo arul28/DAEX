@@ -56,6 +56,7 @@ import {
   getSharedAccountDirectoryBaseUrl,
 } from "./sharedAccountAuthService";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
 
 /** Opening a route, including one re-pair. */
 const CONNECT_BUDGET_MS = 25_000;
@@ -260,7 +261,8 @@ export function coerceProjects(value: unknown): RemoteProjectRecord[] {
         : {}),
       ...(entry.isMain === true ? { isMain: true } : {}),
       ...(entry.holdsCto === true ? { holdsCto: true } : {}),
-      ...(isRecord(entry.worktreeOf) ? { isWorktree: true } : {}),
+      // An older brain does not say; a lane folder's path still does.
+      ...(isRecord(entry.worktreeOf) || worktreeParentFromPath(rootPath) ? { isWorktree: true } : {}),
     }];
   });
 }

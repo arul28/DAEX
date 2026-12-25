@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Client, ConnectConfig, SFTPWrapper } from "ssh2";
 import type { ProjectIcon } from "../../../shared/types/core";
+import { worktreeParentFromPath } from "../../../shared/linkedWorktree";
 import { DESKTOP_CLIENT_NAMES } from "../../../shared/runtimeClientNames";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import type {
@@ -2175,7 +2176,7 @@ function coerceWorktreeParent(value: unknown): RemoteRuntimeProjectRecord["workt
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const { rootPath, displayName } = value as Record<string, unknown>;
   if (typeof rootPath !== "string" || !rootPath) return undefined;
-  return { rootPath, displayName: typeof displayName === "string" ? displayName : path.basename(rootPath) };
+  return { rootPath, displayName: typeof displayName === "string" ? displayName : rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath };
 }
 
 export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
@@ -2186,7 +2187,8 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
     const projectId = typeof record.projectId === "string" ? record.projectId : "";
     const rootPath = typeof record.rootPath === "string" ? record.rootPath : "";
     if (!projectId || !rootPath) return [];
-    const worktreeOf = coerceWorktreeParent(record.worktreeOf);
+    // An older host, or one whose disk was slow, does not say; a lane folder's path still does.
+    const worktreeOf = coerceWorktreeParent(record.worktreeOf) ?? worktreeParentFromPath(rootPath);
     return [{
       projectId,
       rootPath,
