@@ -35420,6 +35420,12 @@ export function createAgentChatService(args: {
     }
     if (event.type === "user_message" && event.steerId && steerReachedModel(event.deliveryState)) {
       clientSends.noteSteerDelivered(managed.session.id, event.steerId);
+    } else if (
+      event.type === "user_message"
+      && event.steerId
+      && (event.deliveryState === "failed" || event.deliveryState === "unprocessed")
+    ) {
+      clientSends.noteSteerFailed(managed.session.id, event.steerId);
     }
     // A reaction and a file rewind name the message by id; a Codex send writes
     // the person's message before its turn has one, and Droid, OpenCode and
@@ -90913,6 +90919,63 @@ export function createAgentChatService(args: {
     unsent: (reason) => Promise.reject(unsentError(sessionId, reason, undefined)),
   });
 
+  const checkTranscriptClientSendId = async (
+    sessionId: string,
+    targetClientSendId: string,
+  ): Promise<"delivered" | "absent" | "unknown"> => {
+    const latestStateBySteerId = new Map<string, string | undefined>();
+    const steerStateRank = (state: string | undefined): number => {
+      if (state === "failed" || state === "unprocessed" || state === "delivered") return 2;
+      if (state === "accepted" || state === "queued") return 1;
+      return 0;
+    };
+    const recordSteerStates = (envelopes: readonly AgentChatEventEnvelope[]): void => {
+      for (let i = envelopes.length - 1; i >= 0; i -= 1) {
+        const event = envelopes[i]?.event;
+        if (!event || event.type !== "user_message" || !event.steerId) continue;
+        if (!latestStateBySteerId.has(event.steerId)) {
+          latestStateBySteerId.set(event.steerId, event.deliveryState);
+        } else if (steerStateRank(event.deliveryState) > steerStateRank(latestStateBySteerId.get(event.steerId))) {
+          latestStateBySteerId.set(event.steerId, event.deliveryState);
+        }
+      }
+    };
+    const hasDeliveredMatch = (envelopes: readonly AgentChatEventEnvelope[]): boolean => {
+      for (let i = envelopes.length - 1; i >= 0; i -= 1) {
+        const event = envelopes[i]?.event;
+        if (!event || event.type !== "user_message" || event.clientSendId !== targetClientSendId) continue;
+        const effectiveState = (event.steerId ? latestStateBySteerId.get(event.steerId) : undefined) ?? event.deliveryState;
+        if (effectiveState !== "failed" && effectiveState !== "unprocessed") return true;
+      }
+      return false;
+    };
+    const buffered = eventHistoryBySession.get(sessionId);
+    try {
+      const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
+      // Reconcile newest steer states across BOTH in-memory buffer and persisted tail
+      // before checking any match so a newer failed/unprocessed row on disk or in memory
+      // always overrides a stale buffered queued/accepted row.
+      if (buffered) recordSteerStates(buffered);
+      recordSteerStates(log.envelopes);
+      if (buffered && hasDeliveredMatch(buffered)) return "delivered";
+      if (hasDeliveredMatch(log.envelopes)) return "delivered";
+      if (!log.truncated) return "absent";
+      const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
+      if (!transcriptPath) return "unknown";
+      let beforeOffset = log.startOffset;
+      while (beforeOffset > 0 && !serviceDisposed) {
+        const page = await readTranscriptHistoryPage({ transcriptPath, sessionId, beforeOffset });
+        recordSteerStates(page.envelopes);
+        if (hasDeliveredMatch(page.envelopes)) return "delivered";
+        if (page.startOffset >= beforeOffset) return "unknown";
+        beforeOffset = page.startOffset;
+      }
+      return serviceDisposed ? "unknown" : "absent";
+    } catch {
+      return "unknown";
+    }
+  };
+
   /**
    * `messageSession` (the CLI's `ade chat send`, MCP, drafts). A retry that
    * carries the client id of a message already written answers with the first
@@ -90938,6 +91001,7 @@ export function createAgentChatService(args: {
       awaitingInputBefore: false,
       delivery: "sent",
     }),
+    args.metadata?.terminalWatchWake ? { namesSteer: true } : undefined,
   ));
 
   const pendingInputBlocksMessageError = (managed: ManagedChatSession): Error => {
@@ -91000,6 +91064,19 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(sessionId);
     const statusBefore = managed.session.status;
     const awaitingInputBefore = hasLivePendingInput(managed) || Boolean(noteSender && childNoteBlocked(managed));
+    const remoteTwSendId = metadata?.terminalWatchWake ? normalizeClientSendId(clientSendId) : null;
+    if (
+      remoteTwSendId
+      && (remoteTwSendId.startsWith("remote-tw:") || remoteTwSendId.startsWith("remote-tw-lost:"))
+    ) {
+      const priorDelivery = await checkTranscriptClientSendId(sessionId, remoteTwSendId);
+      if (priorDelivery === "delivered") {
+        return { sessionId, kind: normalizedKind, statusBefore, awaitingInputBefore, routedAction: "sendMessage", delivery: "sent" };
+      }
+      if (priorDelivery === "unknown") {
+        throw new Error("Could not verify prior terminal watch delivery from chat history.");
+      }
+    }
     const key = noteSender && normalizeClientSendId(clientSendId);
     const retryId = noteSender && key ? childNoteId(noteSender, key) : null;
     if (retryId && managed.deliveredChildNoteIds?.has(retryId)) {
@@ -91186,6 +91263,7 @@ export function createAgentChatService(args: {
         };
       }
       const wakeId = randomUUID();
+      clientSends.noteSteer(sessionId, wakeId);
       const queued = enqueueSteerOrDrop(
         managed,
         runtime,
@@ -114619,6 +114697,14 @@ ${schedule.prompt}`
    * the chat, so work from before this brain started is released too.
    */
   const releaseRemoteWorkOfEndedChat = (sessionId: string, ended: "archived" | "deleted"): void => {
+    try {
+      getExternalParentRouter()?.retireRemoteTerminalWatchesForChat?.(sessionId);
+    } catch (error) {
+      logger.warn("agent_chat.remote_terminal_watch_end_release_failed", {
+        ended,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     const uses = remoteWorkUsesFor(sessionId);
     if (!onRemoteWorkChatEnded || !uses.length) return;
     const machines = new Map<string, RemoteWorkChatEnded["uses"][number]>();

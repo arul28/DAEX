@@ -311,6 +311,7 @@ A chat can be woken when a terminal prints something new instead of polling.
 - The wake is `messageSession({ kind: "wake" })` with a `terminal_watch_wake` card, held until a running turn ends. A settled chat is still woken.
 - Caps: 5 per chat, 100 per brain, 2 h default lifetime (1 min–24 h), 20 wakes an hour. Exit, lifetime or the cap end the watch with one final wake.
 - Actions `terminal.watch` / `unwatch` / `listWatches` run on the brain that owns the chat. The chat's **Watching** section reads them through the chat's pin. In memory only; a brain restart ends them.
+- Cross-machine (`daex terminal watch <terminal-id> --machine <name>`): requires an existing shell owned by the calling chat on the target (no `--command`), advertised via the `remoteTerminalWatch` capability. The caller brain persists a token-authenticated grant (`cross-machine/remote-terminal-watches.json`) before sending, builds the wake prose and `terminal_watch_wake` card locally with the authoritative machine name, deduplicates by monotonic `seq`, holds non-final wakes while mid-turn (`pending`), enforces the 20/hr cap and `expiresAt + 60s` `watch_lost` watchdog, and merges remote watches into `terminal.listWatches` / `unwatch` and chat archive/delete cleanup. Final wakes (exit/expiry/restart) queue durably on the target; only final and `--match` wakes may start a sleeping DAEX Cloud caller, and remote watches use a renewable 30 min Cloud keep-awake lease on the target.
 
 ## Type-ahead on a slow link
 

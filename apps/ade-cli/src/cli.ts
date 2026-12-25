@@ -3532,6 +3532,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   one last wake that carries the exit code.
 
     $ daex terminal watch <terminal-id> --text       Wake this chat on new output
+    $ daex terminal watch <terminal-id> --machine <name> --text
+                                                    Watch a shell you started on another machine
     $ daex terminal watch <terminal-id> --match error Only on lines containing "error"
     $ daex terminal watch <terminal-id> --match "ready|listening" --lifetime 30m
     $ daex terminal watch --command "npm run dev" --match "error|ready"
@@ -3540,8 +3542,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex terminal unwatch <watch-id>              Stop one quietly (no id: all of this chat's)
 
   Lifetime defaults to 2h (max 24h). A watch stops itself after 20 wakes in
-  an hour. Watches run on the machine that runs the chat, watch only that
-  machine's terminals, and end if that machine's ${BRAND.NAME} restarts.
+  an hour. With --machine <name>, watch an existing shell you started on another
+  machine (no --command); wakes arrive in this chat and end if that machine's
+  ${BRAND.NAME} restarts.
 `,
   files: `${ADE_BANNER}
   Files
@@ -14197,6 +14200,25 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
   if (sub === "watch") {
     // The chat to wake: an agent's own shell names it in ADE_CHAT_SESSION_ID.
     const explicitChat = readValue(args, ["--chat", "--chat-session", "--chat-session-id"]);
+    const command = readValue(args, ["--command", "-c"]);
+    const ptyId = readValue(args, ["--pty", "--pty-id"]);
+    const terminalId = readValue(args, ["--terminal", "--terminal-id"]) ?? firstStandalonePositional(args);
+    if (remote != null) {
+      if (command?.trim()) {
+        throw new CliUsageError(
+          `terminal watch --machine does not accept --command. Start the shell there first with \`daex shell start${onMachineFlags(remote)} -- <command>\`, then watch its terminal id.`,
+        );
+      }
+      if (explicitChat) {
+        throw new CliUsageError("terminal watch --machine always wakes the current chat (ADE_CHAT_SESSION_ID); omit --chat.");
+      }
+      if (!asString(process.env.ADE_CHAT_SESSION_ID)) {
+        throw new CliUsageError("terminal watch --machine must be run from a chat's shell (ADE_CHAT_SESSION_ID is required).");
+      }
+      if (!terminalId && !ptyId) {
+        throw new CliUsageError("terminal watch --machine requires an explicit <terminal-id> (or --pty <pty-id>).");
+      }
+    }
     const chat = explicitChat ?? asString(process.env.ADE_CHAT_SESSION_ID);
     const input: JsonObject = {
       chatSessionId: requireValue(chat, "chatSessionId (--chat, or run from a chat's shell)"),
@@ -14205,16 +14227,11 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     };
     maybePut(input, "match", readValue(args, ["--match", "--grep"]) ?? undefined);
     maybePut(input, "lifetime", readValue(args, ["--lifetime", "--for"]) ?? undefined);
-    const command = readValue(args, ["--command", "-c"]);
     maybePut(input, "command", command ?? undefined);
     if (command?.trim()) Object.assign(input, callerProviderHomeEnv(remote != null));
     maybePut(input, "laneId", readValue(args, ["--lane", "--lane-id"]) ?? undefined);
-    maybePut(input, "ptyId", readValue(args, ["--pty", "--pty-id"]) ?? undefined);
-    maybePut(
-      input,
-      "terminalId",
-      readValue(args, ["--terminal", "--terminal-id"]) ?? firstStandalonePositional(args) ?? undefined,
-    );
+    maybePut(input, "ptyId", ptyId ?? undefined);
+    maybePut(input, "terminalId", terminalId ?? undefined);
     return {
       kind: "execute",
       label: "terminal watch",
@@ -14225,9 +14242,11 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     };
   }
   if (sub === "unwatch") {
-    const chat =
-      readValue(args, ["--chat", "--chat-session", "--chat-session-id"])
-      ?? asString(process.env.ADE_CHAT_SESSION_ID);
+    const explicitChat = readValue(args, ["--chat", "--chat-session", "--chat-session-id"]);
+    if (remote != null && explicitChat) {
+      throw new CliUsageError("terminal unwatch --machine acts on the current chat's remote watches; omit --chat.");
+    }
+    const chat = explicitChat ?? asString(process.env.ADE_CHAT_SESSION_ID);
     const terminal = readValue(args, ["--terminal", "--terminal-id"]);
     const watchId = readValue(args, ["--watch", "--watch-id"]) ?? firstStandalonePositional(args);
     const input: JsonObject = {};
@@ -14247,6 +14266,9 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     };
   }
   if (sub === "watches" || sub === "list-watches") {
+    if (remote != null && readFlag(args, ["--all"])) {
+      throw new CliUsageError("terminal watches --machine only lists this chat's watches on that machine; omit --all.");
+    }
     const input: JsonObject = {};
     if (!readFlag(args, ["--all"])) {
       maybePut(
@@ -39454,6 +39476,8 @@ async function runServe(
     : {
       call: async (input) => (await getAgentMachineBridge()).call(input),
       listMachines: async (input) => (await getAgentMachineBridge()).listMachines(input),
+      listAccountMachines: async () => (await getAgentMachineBridge()).listAccountMachines(),
+      localMachineKey: async () => (await getAgentMachineBridge()).localMachineKey(),
     };
 
   // Account-wide usage: this brain pulls each online machine's usage rollup
@@ -39698,6 +39722,8 @@ async function runServe(
       deliverRemote: async (machineKey, payload) => (await getAgentMachineBridge()).deliverWake(machineKey, payload),
       // The same road: a card is about a child, proven by the same token.
       deliverRemoteCard: async (machineKey, payload) => (await getAgentMachineBridge()).deliverWake(machineKey, payload),
+      // Structured terminal-watch wakes over the same paired wake channel.
+      deliverRemoteTerminalWatch: async (machineKey, payload) => (await getAgentMachineBridge()).deliverWake(machineKey, payload),
       thisMachineKey: () => machineIdentity.getOrCreateLocalAccountMachineIdentity().machineKey || null,
       callRemote: async ({ machineKey, scope, method, params, callerChatSessionId }) => (await (await getAgentMachineBridge()).call({
         machine: machineKey,
@@ -48193,9 +48219,28 @@ function formatTerminalWatch(value: unknown, remote: ShellRemoteTarget | null): 
   const watch = isRecord(result.watch) ? result.watch : {};
   const watchId = asString(watch.watchId);
   const terminalId = asString(watch.terminalId);
+  const machineLabel = asString(watch.machine) ?? remote?.machine ?? null;
+  const exited = isRecord(result.exited) ? result.exited : null;
+  if (exited) {
+    const exitCode = typeof exited.exitCode === "number" ? String(exited.exitCode) : "unknown";
+    const tail = typeof exited.tail === "string" && exited.tail.trim() ? exited.tail.trim() : null;
+    const details = renderKeyValues(`${BRAND.NAME} terminal watch (already exited)`, [
+      ["terminal", terminalId],
+      ["machine", machineLabel],
+      ["title", watch.terminalTitle],
+      ["status", `exited (code ${exitCode})`],
+    ], ["terminal"]);
+    return [
+      details,
+      ...(tail ? ["", "last lines:", tail] : []),
+      ...(terminalId ? [`read with  daex terminal read --terminal ${terminalId}${onMachineFlags(remote)} --text`] : []),
+    ].join("\n");
+  }
+  const initialTail = typeof result.initialTail === "string" && result.initialTail.trim() ? result.initialTail.trim() : null;
   const details = renderKeyValues(`${BRAND.NAME} terminal watch`, [
     ["watch", watchId],
     ["terminal", terminalId],
+    ["machine", machineLabel],
     ["title", watch.terminalTitle],
     ["wakes on", asString(watch.match) ?? "any new output"],
     ["until", watch.expiresAt],
@@ -48203,22 +48248,38 @@ function formatTerminalWatch(value: unknown, remote: ShellRemoteTarget | null): 
   ], ["watch", "terminal", "wakes on"]);
   return [
     details,
+    ...(initialTail ? ["", "recent output:", initialTail] : []),
     ...(terminalId ? [`read with  daex terminal read --terminal ${terminalId}${onMachineFlags(remote)} --text`] : []),
     ...(watchId ? [`stop with  daex terminal unwatch ${watchId}${onMachineFlags(remote)}`] : []),
   ].join("\n");
 }
 
 function terminalWatchTable(watches: JsonObject[], emptyMessage: string): string {
+  const hasMachine = watches.some((watch) => Boolean(asString(watch.machine)));
   return renderTable(
-    ["watch", "terminal", "status", "wakes on", "until", "title"],
-    watches.map((watch) => [
-      watch.watchId,
-      watch.terminalId,
-      asString(watch.stopReason) ?? watch.status,
-      asString(watch.match) ?? "any new output",
-      watch.expiresAt,
-      watch.terminalTitle,
-    ]),
+    hasMachine
+      ? ["watch", "terminal", "machine", "status", "wakes on", "until", "title"]
+      : ["watch", "terminal", "status", "wakes on", "until", "title"],
+    watches.map((watch) => (
+      hasMachine
+        ? [
+            watch.watchId,
+            watch.terminalId,
+            asString(watch.machine) ?? "local",
+            asString(watch.stopReason) ?? watch.status,
+            asString(watch.match) ?? "any new output",
+            watch.expiresAt,
+            watch.terminalTitle,
+          ]
+        : [
+            watch.watchId,
+            watch.terminalId,
+            asString(watch.stopReason) ?? watch.status,
+            asString(watch.match) ?? "any new output",
+            watch.expiresAt,
+            watch.terminalTitle,
+          ]
+    )),
     emptyMessage,
     { fullColumns: ["watch", "terminal"] },
   );

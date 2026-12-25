@@ -97,6 +97,8 @@ export type ClientSendLedger = {
   claimSteerSend(sessionId: string, steerId: string): { clientSendId: string; sentAt: string | null } | null;
   /** The steer `steerId` reached the agent: its send is taken, also when the call for it fails after this. */
   noteSteerDelivered(sessionId: string, steerId: string): void;
+  /** The steer `steerId` failed or went unprocessed before delivery: drop any cached queued receipt so retries run. */
+  noteSteerFailed(sessionId: string, steerId: string): void;
   /** Runs `work` outside any send, so a message it writes (a `/compact` before the send) is not the send's. */
   outsideSend<T>(work: () => T): T;
 };
@@ -116,6 +118,7 @@ export type ClientSendExtras<T> = {
 };
 
 type SendScope = {
+  key: string;
   sessionId: string;
   id: string;
   writtenAt: number | null;
@@ -192,7 +195,7 @@ export function createClientSendLedger(options: {
       }
       let settle = (): void => {};
       put(key, { state: "running", settled: new Promise<void>((resolve) => { settle = resolve; }) });
-      const scope: SendScope = { sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false, steerDelivered: false };
+      const scope: SendScope = { key, sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false, steerDelivered: false };
       try {
         const value = await scopes.run(scope, send);
         if (extras?.taken?.(value) === false) entries.delete(key);
@@ -251,6 +254,13 @@ export function createClientSendLedger(options: {
     noteSteerDelivered(sessionId, steerId) {
       const scope = steers.get(steerId);
       if (scope?.sessionId === sessionId) scope.steerDelivered = true;
+    },
+    noteSteerFailed(sessionId, steerId) {
+      const scope = steers.get(steerId);
+      if (!scope || scope.sessionId !== sessionId || scope.steerDelivered) return;
+      steers.delete(steerId);
+      const existing = entries.get(scope.key);
+      if (existing && existing.state === "taken") entries.delete(scope.key);
     },
     outsideSend(work) {
       return scopes.exit(work);

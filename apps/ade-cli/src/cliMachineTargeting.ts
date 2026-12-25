@@ -836,6 +836,7 @@ function isTerminalByIdCall(method: string, params: JsonObject | undefined): boo
   if (call?.name !== "run_ade_action" || call.action === "create") return false;
   const { ptyId, terminalId, sessionId, watchId } = call.args ?? {};
   if (call.domain === "session") return call.action === "get" && Boolean(asString(sessionId));
+  if (call.domain === "terminal" && (call.action === "unwatch" || call.action === "listWatches")) return true;
   return (call.domain === "pty" || call.domain === "terminal")
     && [ptyId, terminalId, sessionId, watchId].some((id) => Boolean(asString(id)));
 }
@@ -953,11 +954,17 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
   });
 }
 
-/** `terminal read` / `terminal list`: reading a shell already running there. */
+/** `terminal read` / `terminal list` / remote `terminal watch` (existing shell) / `unwatch` / `listWatches`: never wake a sleeping computer. */
 function isTerminalPollCall(method: string, params: JsonObject | undefined): boolean {
   if (method !== "ade/actions/call" || !isRecord(params) || params.name !== "run_ade_action") return false;
   const call = isRecord(params.arguments) ? params.arguments : {};
-  return call.domain === "terminal" && (call.action === "read" || call.action === "list");
+  if (call.domain !== "terminal") return false;
+  if (call.action === "read" || call.action === "list" || call.action === "unwatch" || call.action === "listWatches") return true;
+  if (call.action === "watch") {
+    const args = isRecord(call.args) ? call.args : {};
+    return !(typeof args.command === "string" && args.command.trim().length > 0);
+  }
+  return false;
 }
 
 export async function createMachineRemoteConnection(

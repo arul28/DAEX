@@ -682,6 +682,8 @@ Attached terminal
   one last wake that carries the exit code.
 
     $ daex terminal watch <terminal-id> --text       Wake this chat on new output
+    $ daex terminal watch <terminal-id> --machine <name> --text
+                                                    Watch a shell you started on another machine
     $ daex terminal watch <terminal-id> --match error Only on lines containing "error"
     $ daex terminal watch <terminal-id> --match "ready|listening" --lifetime 30m
     $ daex terminal watch --command "npm run dev" --match "error|ready"
@@ -690,8 +692,9 @@ Attached terminal
     $ daex terminal unwatch <watch-id>              Stop one quietly (no id: all of this chat's)
 
   Lifetime defaults to 2h (max 24h). A watch stops itself after 20 wakes in
-  an hour. Watches run on the machine that runs the chat, watch only that
-  machine's terminals, and end if that machine's DAEX restarts.
+  an hour. With --machine <name>, watch an existing shell you started on another
+  machine (no --command); wakes arrive in this chat and end if that machine's
+  DAEX restarts.
 
 ## daex chat --help
 Work chats
