@@ -2978,6 +2978,9 @@ extension SyncService {
               action: "chat.getSummary",
               args: ["sessionId": id],
               disconnectOnTimeout: false,
+              // Shorter than the pause between two list reads, or a computer that never answers starts them in a loop.
+              timeoutNanoseconds: 10_000_000_000,
+              targetProjectId: project,
               queueWhenOffline: false,
               as: AgentChatSessionSummary.self
             )
