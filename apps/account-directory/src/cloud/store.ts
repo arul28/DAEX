@@ -3247,8 +3247,9 @@ export async function applyCloudCompChange(
 }
 
 
-export function unverifiedSql() {
-  return `deleted_at is null and not ${PAID_RULES_SQL} and free_card_unlocked_at is null
+/** SQL that is true for a Free account with neither GitHub nor a card. `deletedToo`: a deleted one as well, for a limit on what its sign-in token may still do. */
+export function unverifiedSql(deletedToo = false) {
+  return `${deletedToo ? "" : "deleted_at is null and "}not ${PAID_RULES_SQL} and free_card_unlocked_at is null
     and stripe_subscription_id is null and free_github_exempt = 0
     and not exists (select 1 from cloud_free_github_claims g where g.user_id = cloud_accounts.user_id)`;
 }

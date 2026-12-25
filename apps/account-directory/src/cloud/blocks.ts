@@ -157,12 +157,12 @@ export async function newWorkRefusal(env: CloudEnv, userId: string, what: NewWor
 
 /**
  * A 429 when the account made {@link CREATES_PER_HOUR} computers in the last
- * hour (deleted ones count; a reservation the provider refused is released
- * and doesn't), else null.
+ * hour (deleted ones count, also the ones its own deletion moved to its hash;
+ * a reservation the provider refused is released and doesn't), else null.
  */
 async function createRateRefusal(env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
-  const row = await env.DB.prepare("select count(*) as n from cloud_computers where user_id = ? and created_at > ?")
-    .bind(userId, now - HOUR_MS).first<{ n: number }>();
+  const row = await env.DB.prepare("select count(*) as n from cloud_computers where user_id in (?, ?) and created_at > ?")
+    .bind(userId, await deletedAccountKey(userId), now - HOUR_MS).first<{ n: number }>();
   if ((row?.n ?? 0) < CREATES_PER_HOUR) return null;
   await rateLimited(env, userId, "creates", row?.n ?? 0, now, waitUntil);
   return fail("rate_limited", TOO_MANY_CREATES_MESSAGE, 429);

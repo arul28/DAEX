@@ -18,13 +18,12 @@ export async function deletedAccountKey(userId: string): Promise<string> {
 
 /**
  * SQL that is true when the account `?1` is deleted; `?2` is its `deletedAccountKey`. The list of deletions knows it for
- * a day and its `cloud_accounts` row for good. One that never had that row is known by a sign-up or a block its deletion
- * moved to its key.
+ * a day and its `cloud_accounts` row for good. One that never had that row is known by a sign-up or a block under its key.
  */
 export const ACCOUNT_DELETED_SQL = `(exists (select 1 from account_erasures where user_id = ?1)
   or exists (select 1 from cloud_accounts where user_id = ?1 and deleted_at is not null)
-  or exists (select 1 from cloud_signup_ips where user_id = ?2)
-  or exists (select 1 from cloud_blocks where user_id = ?2))`;
+  or (not exists (select 1 from cloud_accounts where user_id = ?1)
+    and (exists (select 1 from cloud_signup_ips where user_id = ?2) or exists (select 1 from cloud_blocks where user_id = ?2))))`;
 
 /** The key to write under for an account that is deleted already (a webhook sent again, an owner's block), else null. */
 export async function deletedKeyOf(env: { DB: D1Database }, userId: string): Promise<string | null> {

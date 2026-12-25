@@ -103,17 +103,17 @@ export async function unverifiedLimit(
  * - `tight`: its network had more than `CROWDED_NETWORK_ACCOUNTS` Free accounts in the last week, with GitHub or
  *   a card or without (`freeNetworks.ts`); or it is unverified, and the spending backstop tripped in the last day or
  *   that many unverified accounts used its network (`unverifiedLimit`, which also reads networks no device reported).
- * An account the owner exempted is neither, and a paid one never is.
+ * An account the owner exempted is neither, and a paid one never is. A deleted one is held the same while its sign-in token works.
  */
 export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ unverified: boolean; tight: boolean }> {
   const crowded = (table: string, at: string, only = "1") => `exists (select 1 from ${table} mine where mine.user_id = ?1 and mine.${at} >= ?3
     and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3 and ${only}) > ${CROWDED_NETWORK_ACCOUNTS})`;
   const row = await env.DB.prepare(`
     select unverified, crowded or (unverified and (tripped or crowded_unverified)) as tight from (
-      select (${unverifiedSql()}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at", `other.counts <> ${NETWORK_COUNTS.copied}`)} as crowded,
+      select (${unverifiedSql(true)}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at", `other.counts <> ${NETWORK_COUNTS.copied}`)} as crowded,
         ${crowded("cloud_unverified_ip_accounts", "created_at")} as crowded_unverified,
         exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2) as tripped
-      from cloud_accounts where user_id = ?1 and deleted_at is null and not ${PAID_RULES_SQL} and free_github_exempt = 0
+      from cloud_accounts where user_id = ?1 and not ${PAID_RULES_SQL} and free_github_exempt = 0
     )
   `).bind(userId, now - DAY, now - 7 * DAY).first<{ unverified: number; tight: number }>();
   return { unverified: row?.unverified === 1, tight: row?.tight === 1 };

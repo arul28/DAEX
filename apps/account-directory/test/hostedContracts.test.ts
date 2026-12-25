@@ -484,7 +484,10 @@ it("a deleted account's sign-in that still works never writes its ID by a networ
   expect(rows("select user_id from cloud_unverified_ip_accounts order by user_id"))
     .toEqual((await Promise.all(ids.map(deletedAccountKey))).sort().map((user_id) => ({ user_id })));
   expect(rows("select user_id from cloud_free_ip_accounts where user_id not like 'deleted:%'")).toEqual([]);
-  // Deleting the account is no way around a crowded network, then a full one.
+  // Deleting the account is no way around the tripped spending cap, a crowded network, then a full one.
+  exec("insert into cloud_settings (key, value, updated_at) values ('unverified_backstop_tripped_at', '1', ?)", now);
+  for (const id of ids) expect(await use(id)).toEqual({ refusal: null, soft: true });
+  exec("delete from cloud_settings");
   const crowd = (count: number) => {
     for (let index = 0; index < count; index += 1) exec("insert or ignore into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", `user_crowd_${index}`, now);
   };
@@ -492,7 +495,7 @@ it("a deleted account's sign-in that still works never writes its ID by a networ
   expect(await use("user_plain")).toEqual({ refusal: null, soft: true });
   crowd(17);
   expect((await use("user_plain")).refusal?.status).toBe(429);
-  // Nor around the hourly limit, whose one record an hour has the hash too.
+  // What it starts after the deletion still meets the hourly limit, whose one record an hour has the hash too.
   for (let index = 0; index < 15; index += 1) exec("insert into cloud_launches (launch_id, user_id, state, created_at, updated_at, expires_at) values (?, 'user_plain', 'failed', ?, ?, ?)", `launch_${index}`, now, now, now);
   for (let index = 0; index < 2; index += 1) expect((await newWorkRefusal(env, "user_plain", "launch", now))?.status).toBe(429);
   const key = await deletedAccountKey("user_plain");
@@ -609,17 +612,21 @@ it("an alert the account's deletion overlaps goes out once and is kept once, und
   expect(emails[0]).not.toContain("user_failed");
   await keptOnce("user_failed");
 
-  // The deletion runs while the email is on its way: a later look, past the time an unsent try is given up, sends no second one.
-  answer = async () => {
-    await recordAccountErasure(env.DB, "user_during", now);
-    expect(await eraseAccountData(env, "user_during")).toBeNull();
-    return Response.json({ id: "email" });
-  };
-  emails.length = 0;
-  await alert("user_during");
-  await alert("user_during", now + 3_600_000);
-  expect(emails).toHaveLength(1);
-  await keptOnce("user_during");
+  // The deletion runs while the email is on its way. One that landed: a later look, past the time an unsent try is given
+  // up, sends no second. One that failed: the next look sends it at once.
+  for (const [id, status, sends] of [["user_during", 200, 1], ["user_during_failed", 500, 2]] as const) {
+    answer = async () => {
+      answer = async () => Response.json({ id: "email" });
+      await recordAccountErasure(env.DB, id, now);
+      expect(await eraseAccountData(env, id)).toBeNull();
+      return Response.json({ id: "email" }, { status });
+    };
+    emails.length = 0;
+    await alert(id);
+    await alert(id, status === 200 ? now + 3_600_000 : now);
+    expect(emails).toHaveLength(sends);
+    await keptOnce(id);
+  }
 });
 
 it("a card page Stripe reports after the account's deletion claims no card and alarms nobody, its own earlier claim included", async () => {
@@ -680,8 +687,12 @@ it("an owner's block of a deleted account finds the block it has, adds the netwo
   vi.stubGlobal("fetch", async () => new Response("{}", { status: 503 }));
   await blockAccount(env, null, "user_clerk_down", "spam", now);
   expect(await isCloudBlocked(env, "user_clerk_down")).toBe(true);
-  const expected = [{ user_id: await deletedAccountKey("user_never_had_row") }, { user_id: "user_has_row" }, { user_id: await deletedAccountKey("user_clerk_down") }];
-  expect([rows("select user_id from cloud_blocks order by id"), events()]).toEqual([expected, expected]);
+  // Alive after all: with a row, a block goes by its ID again, whatever is still kept under its hash.
+  await loadAccount(env, "user_clerk_down", now);
+  await blockAccount(env, null, "user_clerk_down", "spam", now);
+  const expected = [{ user_id: await deletedAccountKey("user_never_had_row") }, { user_id: "user_has_row" }];
+  expect(rows("select user_id from cloud_blocks order by id")).toEqual([...expected, { user_id: "user_clerk_down" }]);
+  expect(events()).toEqual([...expected, { user_id: await deletedAccountKey("user_clerk_down") }]);
 });
 
 it("migration 0160 takes the ID of an account deleted before it out of what its deletion kept", async () => {
