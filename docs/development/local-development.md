@@ -294,9 +294,9 @@ GitHub CLI sign-ins still work, as in `--first-run`.
   DAEX has a database for it, for a folder above it, or for the checkout its Git
   worktree belongs to, and when Git cannot say which that is.
 - A `--project-root` inside `--harness-root` is made if it is not there, and can be
-  opened again. One outside has to exist. The marker file in the harness folder
-  names the project that passed, so the app can restart after a rebuild, and the
-  last one named can be opened again with the same `--harness-root`.
+  opened again. One outside has to exist. The last one named can be opened again
+  with the same `--harness-root`, as long as its database is the very file a
+  harness made there. One that DAEX itself made since is refused.
 - Its CDP port is, in this order, `ADE_APP_CONTROL_CDP_PORT`,
   `ADE_APP_CONTROL_REMOTE_DEBUGGING_PORT`, then `--remote-debugging-port` or
   `ADE_ELECTRON_REMOTE_DEBUGGING_PORT` (the flag wins). A port named there and

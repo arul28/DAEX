@@ -33,6 +33,8 @@ const watchMain = process.env.ADE_DEV_NO_WATCH
 const isHarness = process.env.ADE_DEV_HARNESS === "1";
 /** Browsers refuse some ports (6000, 6665 and others); none is this close above 5173 or 9222. */
 const HARNESS_PORT_SPREAD = 512;
+/** How much later than a child this process can hear of the same Ctrl+C. */
+const SIGNAL_LAG_MS = 250;
 const forceViteOptimize =
   process.argv.includes("--force-vite") || process.env.ADE_VITE_FORCE_OPTIMIZE === "1";
 
@@ -307,12 +309,15 @@ async function main() {
   if (!watchMain) process.stdout.write("[ade] main process is built once; run this again to pick up changes\n");
 
   const onUnexpectedExit = (child) => (code, signal) => {
-    if (shuttingDown) return;
-    process.stderr.write(
-      `[ade] ${child.__adeName ?? "process"} exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})\n`
-    );
-    teardown("SIGTERM");
-    process.exit(code ?? 1);
+    // One Ctrl+C reaches every process here, and a child can be gone before this one is told.
+    setTimeout(() => {
+      if (shuttingDown) return;
+      process.stderr.write(
+        `[ade] ${child.__adeName ?? "process"} exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})\n`
+      );
+      teardown("SIGTERM");
+      process.exit(code ?? 1);
+    }, SIGNAL_LAG_MS);
   };
 
   vite.on("exit", onUnexpectedExit(vite));

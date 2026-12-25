@@ -394,6 +394,10 @@ export async function runUntilInterrupted(work, { leaveNow, events = process, ex
   for (const [name, listener] of listeners) events.on(name, listener);
   try {
     return await work(controller.signal);
+  } catch (error) {
+    // Whatever a stop broke on the way is part of the stop.
+    if (!controller.signal.aborted || isInterrupted(error)) throw error;
+    throw Object.assign(interruptedError("The launch"), { cause: error });
   } finally {
     for (const [name, listener] of listeners) events.off(name, listener);
   }
@@ -401,6 +405,20 @@ export async function runUntilInterrupted(work, { leaveNow, events = process, ex
 
 /** How long a command gets to end by itself (Electron closes its windows) before it is killed. */
 const COMMAND_STOP_GRACE_MS = 5_000;
+
+/** How much later than a command it runs this process can hear of the same Ctrl+C. */
+const SIGNAL_LAG_MS = 250;
+
+/** Resolves when `signal` aborts, or once it would have for a Ctrl+C that has already happened. */
+function abortOrLag(signal) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, SIGNAL_LAG_MS);
+    signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+}
 
 /** `signal` ends the command and everything under it; the promise rejects once they are gone. */
 export function run(command, args, extraEnv = {}, { signal = null, graceMs = COMMAND_STOP_GRACE_MS } = {}) {
@@ -434,16 +452,17 @@ export function run(command, args, extraEnv = {}, { signal = null, graceMs = COM
       ended();
       reject(error);
     });
-    child.once("exit", (code, exitSignal) => {
-      if (stopping) {
-        // What is under the command can outlast it.
-        void stopping.finally(() => {
-          ended();
-          reject(interruptedError(label));
-        });
+    child.once("exit", async (code, exitSignal) => {
+      const wasStopped = signal !== null && STOP_SIGNALS.includes(exitSignal);
+      // A Ctrl+C reaches the command as well, and it can be gone before this process is told.
+      if (signal && !stopping && !wasStopped && code !== 0) await abortOrLag(signal);
+      // What is under the command can outlast it.
+      await stopping?.catch(() => {});
+      ended();
+      if (stopping || wasStopped) {
+        reject(interruptedError(label));
         return;
       }
-      ended();
       if (exitSignal) {
         reject(new Error(`${label} exited with signal ${exitSignal}.`));
         return;

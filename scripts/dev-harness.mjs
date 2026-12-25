@@ -5,11 +5,16 @@
 // This half picks and seeds the folders. `apps/desktop/src/main/harnessIsolation.ts`
 // owns the rule for what counts as scratch; the app checks it again itself.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { assertHarnessIsolationPaths, HARNESS_MARKER } from "../apps/desktop/src/main/harnessIsolation.ts";
+import {
+  assertHarnessIsolationPaths,
+  HARNESS_LAUNCH_ID_NAME,
+  HARNESS_MARKER,
+  projectDatabaseIds,
+} from "../apps/desktop/src/main/harnessIsolation.ts";
 import { isReallyInside } from "../apps/desktop/src/main/services/shared/pathCompare.ts";
 import { ADE_WELCOME_VIDEO_ID, ADE_WELCOME_VIDEO_VERSION } from "../apps/desktop/src/shared/welcomeVideo.ts";
 import { canConnectToSocket, repoRoot, resolveDevSocketPath } from "./dev-shared.mjs";
@@ -61,21 +66,69 @@ function seedDesktopState(userData) {
   fs.writeFileSync(file, `${JSON.stringify({ ...state, welcomeVideo, askBeforeQuit: false }, null, 2)}\n`);
 }
 
+/** How often a launch looks for the database DAEX makes in its project. */
+const DATABASE_CHECK_MS = 1_000;
+
+/**
+ * Writes the marker of a launch on `root`, and keeps it true while the launch
+ * runs. A `project` outside `root` can be opened again only with the database
+ * this launch made there (`HarnessApproval`), which appears after the brain
+ * starts. A launch that ends before that leaves no approval of any database.
+ */
+function keepMarker(root, project) {
+  const file = path.join(root, HARNESS_MARKER);
+  const lastUsedAt = new Date().toISOString();
+  const approvedProjectRoot = project && fs.realpathSync.native(project);
+  const launchId = project && randomUUID();
+  let written = null;
+  const write = (runningId) => {
+    const text = `${JSON.stringify({
+      lastUsedAt,
+      ...(project ? { approvedProjectRoot, databases: projectDatabaseIds(approvedProjectRoot), launchId: runningId } : {}),
+    })}\n`;
+    if (text === written) return;
+    // In one step: the app reads it on every restart.
+    fs.writeFileSync(`${file}.tmp`, text);
+    fs.renameSync(`${file}.tmp`, file);
+    written = text;
+  };
+  const tryWrite = (runningId) => {
+    try {
+      write(runningId);
+    } catch {
+      // Busy for a moment, or the folder is gone. Unrecorded, a database is refused next time.
+    }
+  };
+  write(launchId);
+  // Until the end: DAEX can put another file in the first one's place.
+  const timer = project ? setInterval(tryWrite, DATABASE_CHECK_MS, launchId).unref() : null;
+  return {
+    launchId,
+    end: () => {
+      clearInterval(timer);
+      tryWrite(null);
+    },
+  };
+}
+
 /**
  * Sets this process up for a harness launch and returns what to open. After
  * it, `env` names scratch folders only, so every child started from it does.
  *
- * `finish(ok)` removes a folder this launch made once the app closed cleanly;
- * after a failure it stays, for its logs.
+ * `finish(ok)` ends the launch. It removes a folder this launch made once the
+ * app closed cleanly; after a failure it stays, for its logs.
  */
 export async function prepareHarness({ harnessRoot = null, projectRoot = null, socketPath = null, env = process.env } = {}) {
   clearInheritedDaexEnv(env);
   if (projectRoot != null && !projectRoot.trim()) throw new Error("--project-root requires a path.");
   const { root, fresh } = prepareHarnessRoot(harnessRoot);
+  let marker = null;
   let finished = false;
   const finish = (ok) => {
-    if (!fresh || finished) return;
+    if (finished) return;
     finished = true;
+    marker?.end();
+    if (!fresh) return;
     if (!ok) {
       process.stdout.write(`[ade] harness kept its folder: ${root}\n`);
       return;
@@ -113,9 +166,10 @@ export async function prepareHarness({ harnessRoot = null, projectRoot = null, s
       checkoutRoot: repoRoot,
     });
     const { userDataPath } = assertScratch({});
+    const isOutside = !isReallyInside(project, root);
     if (projectRoot) {
       // The root has passed, so a project inside it may be made here. One anywhere else has to exist.
-      if (isReallyInside(project, root)) madeForProject = fs.mkdirSync(project, { recursive: true });
+      if (!isOutside) madeForProject = fs.mkdirSync(project, { recursive: true });
       assertScratch({ ADE_PROJECT_ROOT: project });
     }
 
@@ -130,11 +184,9 @@ export async function prepareHarness({ harnessRoot = null, projectRoot = null, s
     for (const folder of [env.ADE_HOME, userDataPath, ...(projectRoot ? [] : [project])]) {
       fs.mkdirSync(folder, { recursive: true });
     }
+    marker = keepMarker(root, isOutside ? project : null);
     // The app checks its folders on every restart, and by then DAEX keeps a database in the project.
-    fs.writeFileSync(path.join(root, HARNESS_MARKER), `${JSON.stringify({
-      lastUsedAt: new Date().toISOString(),
-      approvedProjectRoot: fs.realpathSync.native(project),
-    })}\n`);
+    if (marker.launchId) env[HARNESS_LAUNCH_ID_NAME] = marker.launchId;
     madeForProject = undefined;
     seedDesktopState(userDataPath);
     process.stdout.write(`[ade] harness   : ${root} (signed out, no sync${fresh ? "; removed when the app closes" : ""})\n`);

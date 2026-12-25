@@ -322,12 +322,14 @@ async function main() {
       options.socketPath = session.harness.socketPath;
       options.home = session.harness.home;
     }
-    let closed = false;
+    let failed = false;
     try {
       await launch(options, session, devTools, signal);
-      closed = true;
+    } catch (error) {
+      failed = !isInterrupted(error) && !signal.aborted;
+      throw error;
     } finally {
-      session.harness?.finish(closed || signal.aborted);
+      session.harness?.finish(!failed);
     }
   }, {
     leaveNow: () => {

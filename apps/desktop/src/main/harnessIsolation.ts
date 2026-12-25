@@ -13,10 +13,25 @@ import { restoreNamedPipePath } from "../shared/namedPipePath.ts";
 
 /**
  * Written in every folder a harness ran on. The launcher takes no named folder
- * without it unless it is empty. `approvedProjectRoot` in it is the real path of
- * the project the last launch there passed these rules with.
+ * without it unless it is empty. It also says which project outside that folder
+ * the last launch passed these rules with (`HarnessApproval`).
  */
 export const HARNESS_MARKER = "daex-dev-harness.json";
+/** The launch an app belongs to. The launcher gives it to its own children only. */
+export const HARNESS_LAUNCH_ID_NAME = "ADE_HARNESS_LAUNCH_ID";
+/**
+ * A project may hold a database only when a harness made it. While the launch
+ * `launchId` runs, that is any database in the project: it started with none, or
+ * with one of these. Afterwards it is only `databases`, each named by
+ * `projectDatabaseIds`, so one that DAEX itself makes there later is a person's.
+ */
+export type HarnessApproval = {
+  /** The project's real path. */
+  approvedProjectRoot: string;
+  databases: string[];
+  /** Null once the launch is over. */
+  launchId: string | null;
+};
 /**
  * The folders a launch writes to. Agent tools and compiled code do not follow
  * `ADE_HOME`: unnamed, they go beside the real home and in the real cache.
@@ -67,6 +82,25 @@ function existingDataHomes(homeDir: string): string[] {
 
 function isSameFolder(a: string, b: string): boolean {
   return isReallyInside(a, b) && isReallyInside(b, a);
+}
+
+function databasesIn(dir: string): string[] {
+  return [".ade", ".daex"].map((name) => path.join(dir, name, "ade.db")).filter((file) => fs.existsSync(file));
+}
+
+/** One file, whatever path leads to it. Another at the same path, a copy too, is not it. */
+function fileId(file: string): string | null {
+  try {
+    const { dev, ino, birthtimeNs } = fs.statSync(file, { bigint: true });
+    return `${dev}:${ino}:${birthtimeNs}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The databases DAEX keeps in `project` itself, for `HarnessApproval`. */
+export function projectDatabaseIds(project: string): string[] {
+  return [...new Set(databasesIn(project).flatMap((file) => fileId(file) ?? []))];
 }
 
 /** `target` and each folder above it. */
@@ -147,8 +181,8 @@ function gitFolders(folder: string): string[] {
  * outright, and none may be, hold, or lead into a real DAEX home, DAEX's cache
  * folder, Electron's app data folder or the DAEX checkout. A project is also
  * refused when DAEX already keeps a database for it or for anything around it;
- * the one this launch made for the project itself does not count (see
- * `HARNESS_MARKER`). The launcher, the boot shim and `main.ts` all ask, so a
+ * one a harness made in the project itself does not count (see
+ * `HarnessApproval`). The launcher, the boot shim and `main.ts` all ask, so a
  * launch that skips one meets the next.
  */
 export function assertHarnessIsolationPaths(args: {
@@ -197,7 +231,12 @@ export function assertHarnessIsolationPaths(args: {
   scratchFolders(NODE_CACHE_NAME);
 
   for (const project of scratchFolders("ADE_PROJECT_ROOT")) {
-    refuseIf("ADE_PROJECT_ROOT", project, projectReason(project, path.dirname(adeHome), homeDirs, folderReason));
+    refuseIf("ADE_PROJECT_ROOT", project, projectReason(project, {
+      scratchRoot: path.dirname(adeHome),
+      launchId: args.env[HARNESS_LAUNCH_ID_NAME],
+      homeDirs,
+      folderReason,
+    }));
   }
 
   for (const name of SOCKET_NAMES) {
@@ -214,26 +253,37 @@ export function assertHarnessIsolationPaths(args: {
 }
 
 /**
- * The project the last launch on `scratchRoot` passed these rules with, or null.
- * The app asks again on every restart, when DAEX has made a database there. A
- * path that now leads somewhere else is not that project any more.
+ * Whether a harness made the database `file` in `project`. The app asks on every
+ * restart, when the launch has made one, and the launcher on the next launch. A
+ * path that now leads somewhere else is not the approved project any more.
  */
-function approvedProjectOf(scratchRoot: string): string | null {
+function databaseCheck(project: string, scratchRoot: string, launchId: string | undefined): (file: string) => boolean {
   try {
-    const { approvedProjectRoot } = JSON.parse(fs.readFileSync(path.join(scratchRoot, HARNESS_MARKER), "utf8")) as { approvedProjectRoot?: unknown };
-    if (typeof approvedProjectRoot !== "string" || !path.isAbsolute(approvedProjectRoot)) return null;
-    return pathsEqual(fs.realpathSync.native(approvedProjectRoot), approvedProjectRoot) ? approvedProjectRoot : null;
+    const { approvedProjectRoot, databases, launchId: running } =
+      JSON.parse(fs.readFileSync(path.join(scratchRoot, HARNESS_MARKER), "utf8")) as Partial<HarnessApproval>;
+    if (typeof approvedProjectRoot !== "string" || !path.isAbsolute(approvedProjectRoot)) return () => false;
+    if (!pathsEqual(fs.realpathSync.native(approvedProjectRoot), approvedProjectRoot)) return () => false;
+    // The project asked for has to be that one, not a folder in it: the database would be above that.
+    if (!isSameFolder(project, approvedProjectRoot)) return () => false;
+    if (launchId && launchId === running) return () => true;
+    return (file) => {
+      const id = fileId(file);
+      return id !== null && Array.isArray(databases) && databases.includes(id);
+    };
   } catch {
-    return null;
+    return () => false;
   }
 }
 
 /** Why a project may hold a person's work, or null. `folderReason` has already passed the folder itself. */
 function projectReason(
   project: string,
-  scratchRoot: string,
-  homeDirs: readonly string[],
-  folderReason: (folder: string) => string | null,
+  { scratchRoot, launchId, homeDirs, folderReason }: {
+    scratchRoot: string;
+    launchId: string | undefined;
+    homeDirs: readonly string[];
+    folderReason: (folder: string) => string | null;
+  },
 ): string | null {
   if (!fs.existsSync(project)) return "it does not exist";
   const places = [project, fs.realpathSync.native(project)];
@@ -253,15 +303,14 @@ function projectReason(
   }
   // What a harness made is in the folder that holds its home and its marker.
   const isHarnessRoot = fs.existsSync(path.join(scratchRoot, HARNESS_MARKER));
-  const approved = isHarnessRoot ? approvedProjectOf(scratchRoot) : null;
+  const isHarnessMade = isHarnessRoot ? databaseCheck(project, scratchRoot, launchId) : () => false;
   // Every folder above it as well: the project of a plain subfolder, and of a lane in `.ade/worktrees`.
   for (const dir of new Set(places.flatMap(withParents))) {
     // The database in a person's home folder is DAEX's own, and temp folders are under it on Windows.
     if (homeDirs.some((homeDir) => isSameFolder(dir, homeDir))) continue;
     if (isHarnessRoot && isReallyInside(dir, scratchRoot)) continue;
-    // That folder only: a database above it was there before, or is somebody else's.
-    if (approved && isSameFolder(dir, approved)) continue;
-    const database = [".ade", ".daex"].map((name) => path.join(dir, name, "ade.db")).find((file) => fs.existsSync(file));
+    // The project's own folder only: a database above it was there before, or is somebody else's.
+    const database = databasesIn(dir).find((file) => !(isSameFolder(dir, project) && isHarnessMade(file)));
     if (database) return `DAEX already keeps a database for it (${database}). Use a throwaway copy, or one inside --harness-root to open it again later`;
   }
   return null;

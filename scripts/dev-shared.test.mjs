@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { assertHarnessIsolationPaths, HARNESS_MARKER } from "../apps/desktop/src/main/harnessIsolation.ts";
+import { assertHarnessIsolationPaths, HARNESS_LAUNCH_ID_NAME, HARNESS_MARKER } from "../apps/desktop/src/main/harnessIsolation.ts";
 import { prepareHarness } from "./dev-harness.mjs";
 import {
   electronAppDataPath,
@@ -31,6 +31,7 @@ import {
   devRuntimeLogPath,
   ensureRuntime,
   isInterrupted,
+  isPidAlive,
   resolveDevAppVersion,
   runtimeMismatchReason,
   resolveDefaultDevSocketPath,
@@ -456,6 +457,38 @@ test("stopping a launch ends the command it runs and what that started", async (
   await assert.rejects(run(process.execPath, [script, "1", "parent"], {}, { signal: AbortSignal.abort() }), isInterrupted);
 });
 
+test("a Ctrl+C that ends the command first is a stop, and a command that fails by itself is not", async () => {
+  const dir = tempDir("daex-dev-ctrl-c-");
+  const [script, pidFile] = [path.join(dir, "command.cjs"), path.join(dir, "pid")];
+  fs.writeFileSync(script, `
+    require("node:fs").writeFileSync(process.argv[2], String(process.pid));
+    if (process.argv[3] === "SIGINT") { setInterval(() => {}, 1000); process.kill(process.pid, "SIGINT"); }
+    else process.exit(3);
+  `);
+  const command = (how, signal) => run(process.execPath, [script, pidFile, how], {}, { signal });
+
+  const events = new EventEmitter();
+  const launch = runUntilInterrupted((signal) => command("exit", signal), { events, exit: () => assert.fail("one signal") });
+  const isGone = () => {
+    const pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) : 0;
+    return pid > 0 && !isPidAlive(pid);
+  };
+  while (!isGone()) await new Promise(setImmediate);
+  events.emit("SIGINT");
+  await assert.rejects(launch, isInterrupted);
+
+  await assert.rejects(command("exit", new AbortController().signal), /exited with code 3/);
+  // Off Windows a command says that a signal ended it.
+  if (process.platform !== "win32") await assert.rejects(command("SIGINT", new AbortController().signal), isInterrupted);
+
+  // What a stop breaks in the launch is not a failure either.
+  const broken = runUntilInterrupted((signal) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("socket closed")));
+  }), { events });
+  events.emit("SIGINT");
+  await assert.rejects(broken, isInterrupted);
+});
+
 test("a second signal cleans up and leaves, and one Ctrl+C is one signal", async () => {
   const events = new EventEmitter();
   const seen = [];
@@ -867,8 +900,9 @@ test("the harness runs only on scratch folders, never on a real DAEX home or app
 test("the harness opens no project that leads to a person's DAEX database", (t) => {
   const tmp = fs.realpathSync.native(tempDir("daex-harness-project-"));
   const harnessRoot = path.join(tmp, "harness");
-  const check = (project) => assertHarnessIsolationPaths({
+  const check = (project, launchId) => assertHarnessIsolationPaths({
     env: {
+      [HARNESS_LAUNCH_ID_NAME]: launchId,
       ADE_HOME: path.join(harnessRoot, "home"),
       ADE_DESKTOP_USER_DATA_PATH: path.join(harnessRoot, "app"),
       ADE_TOOLS_ROOT: path.join(harnessRoot, "tools"),
@@ -934,22 +968,26 @@ test("the harness opens no project that leads to a person's DAEX database", (t) 
   check(own);
   assert.throws(() => check(plain), /already keeps a database/);
 
-  // So does one outside that passed when the harness started: DAEX has made its database there since.
-  const approve = (project) => fs.writeFileSync(path.join(harnessRoot, HARNESS_MARKER), JSON.stringify({ approvedProjectRoot: project }));
+  // So does one outside that passed when the running launch started: DAEX has made its database there since.
+  const approve = (project) => fs.writeFileSync(
+    path.join(harnessRoot, HARNESS_MARKER),
+    JSON.stringify({ approvedProjectRoot: project, databases: [], launchId: "running" }),
+  );
   withDatabase(throwaway);
-  assert.throws(() => check(throwaway), /already keeps a database/);
+  assert.throws(() => check(throwaway, "running"), /already keeps a database/);
   approve(throwaway);
-  check(throwaway);
-  // That folder only: neither another one, nor one with a person's database above it.
-  assert.throws(() => check(plain), /already keeps a database/);
+  check(throwaway, "running");
+  for (const launchId of [undefined, "", "another"]) assert.throws(() => check(throwaway, launchId), /already keeps a database/);
+  // That folder only: neither one in it or beside it, nor one with a person's database above it.
+  for (const other of [folder("throwaway", "src"), plain]) assert.throws(() => check(other, "running"), /already keeps a database/);
   const nested = withDatabase(folder("plain", "nested"));
   approve(nested);
-  assert.throws(() => check(nested), /already keeps a database/);
+  assert.throws(() => check(nested, "running"), /already keeps a database/);
   // A link put in its place leads to a project nobody approved.
   const swapped = path.join(tmp, "swapped");
   fs.symlinkSync(plain, swapped, "junction");
   approve(swapped);
-  assert.throws(() => check(swapped), /already keeps a database/);
+  assert.throws(() => check(swapped, "running"), /already keeps a database/);
 });
 
 test("a harness launch keeps nothing of the shell's DAEX, and refuses what is not scratch", async () => {
@@ -1014,14 +1052,42 @@ test("a harness project passes again on every restart, inside its folder or not"
   fs.mkdirSync(outside);
   // Not there yet: a harness makes a folder in its own root.
   const inside = path.join(harnessRoot, "projects", "one");
-  for (const projectRoot of [outside, inside]) {
+  const makeDatabase = (projectRoot) => {
+    const file = path.join(projectRoot, ".ade", "ade.db");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // Beside the old one first, so the file system cannot give both the same number.
+    fs.writeFileSync(`${file}.new`, "");
+    fs.renameSync(`${file}.new`, file);
+  };
+  const launch = async (projectRoot) => {
     const env = {};
-    assert.equal((await prepareHarness({ harnessRoot, projectRoot, env })).projectRoot, projectRoot);
+    const harness = await prepareHarness({ harnessRoot, projectRoot, env });
+    assert.equal(harness.projectRoot, projectRoot);
+    return { ...harness, restart: () => assertHarnessIsolationPaths({ env: { ...env, ADE_PROJECT_ROOT: projectRoot }, checkoutRoot: repoRoot }) };
+  };
+  for (const projectRoot of [inside, outside]) {
+    const first = await launch(projectRoot);
     // The brain opens the project before the first rebuild restarts Electron, which checks again.
-    fs.mkdirSync(path.join(projectRoot, ".ade"), { recursive: true });
-    fs.writeFileSync(path.join(projectRoot, ".ade", "ade.db"), "");
-    assertHarnessIsolationPaths({ env: { ...env, ADE_PROJECT_ROOT: projectRoot }, checkoutRoot: repoRoot });
+    makeDatabase(projectRoot);
+    first.restart();
+    first.finish(true);
+    (await launch(projectRoot)).finish(true);
   }
+  // A folder in it is another project, with a database above it, and asking for one costs the first nothing.
+  fs.mkdirSync(path.join(outside, "src"));
+  await assert.rejects(launch(path.join(outside, "src")), /already keeps a database/);
+  (await launch(outside)).finish(true);
+
+  // Another database in its place is not the one the harness made.
+  makeDatabase(outside);
+  await assert.rejects(launch(outside), /already keeps a database/);
+  // Nor is one made after a launch that failed before it had any.
+  fs.rmSync(path.join(outside, ".ade"), { recursive: true });
+  const failed = await launch(outside);
+  failed.finish(false);
+  makeDatabase(outside);
+  assert.throws(() => failed.restart(), /already keeps a database/);
+  await assert.rejects(launch(outside), /already keeps a database/);
 
   // Outside, it is a typing mistake. And a refused launch leaves nothing that makes the next one fail.
   await assert.rejects(prepareHarness({ harnessRoot, projectRoot: path.join(tmp, "missing"), env: {} }), /does not exist/);
@@ -1059,10 +1125,14 @@ test("Electron's entry keeps a harness out of the user's compile cache", () => {
   };
   const isIn = (dir, folder) => fs.realpathSync.native(dir).startsWith(fs.realpathSync.native(folder) + path.sep);
 
-  for (const flag of ["ADE_DEV_HARNESS", "DAEX_DEV_HARNESS"]) assert.equal(cacheOf({ [flag]: "1" }), null, flag);
-  assert.equal(fs.existsSync(person), false);
   const [one, two] = [path.join(app, "one"), path.join(app, "two")];
-  assert.ok(isIn(cacheOf({ ADE_DEV_HARNESS: "1", ADE_COMPILE_CACHE_DIR: one }), one));
+  // Not even a folder named for it: nothing has checked yet that it is scratch.
+  for (const flag of ["ADE_DEV_HARNESS", "DAEX_DEV_HARNESS"]) {
+    for (const env of [{}, { ADE_COMPILE_CACHE_DIR: one }, { DAEX_COMPILE_CACHE_DIR: two }]) {
+      assert.equal(cacheOf({ [flag]: "1", ...env }), null, flag);
+    }
+  }
+  for (const folder of [person, one, two]) assert.equal(fs.existsSync(folder), false, folder);
   assert.ok(isIn(cacheOf({ ADE_COMPILE_CACHE_DIR: one, DAEX_COMPILE_CACHE_DIR: two }), two));
   assert.ok(isIn(cacheOf({}), person));
 });
