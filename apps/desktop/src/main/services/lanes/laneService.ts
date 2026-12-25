@@ -2440,7 +2440,7 @@ export function createLaneService({
       /**
        * Issues the lane is linked to: its own link (a lane made for an issue,
        * stored under the session id `lane:<laneId>`) and every chat in it that
-       * was handed one.
+       * was handed one. Newest first; `listForLaneSessions` sorts by role first.
        */
       listForLane: (laneId: string): LaneIssueLink<TIssue>[] => readIssueLinks(
         tracker.laneReadFailedEvent,
@@ -7582,7 +7582,7 @@ export function createLaneService({
       return githubIssueLinks.listForLaneSessions(args.laneId);
     },
 
-    /** Attach Jira issues to a chat or CLI session, and mirror them onto its lane. */
+    /** Attach Jira issues to a chat or CLI session. Like GitHub links, they stay session-scoped. */
     attachJiraIssueToSession(args: AttachSessionIssuesArgs<LaneJiraIssue>): SessionJiraIssueLink[] {
       return jiraIssueLinks.attach(args);
     },
