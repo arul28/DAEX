@@ -42,7 +42,8 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
   if (isWindowsPlatform(options.platform)) {
     return quoteWindowsArg(arg);
   }
-  if (/^[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
+  // zsh, the macOS shell, reads a leading `=` as a program to look up (`=ls`).
+  if (/^(?!=)[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
   if (/[\n\r\t\v\f]/.test(arg)) {
     const escaped = arg
       .replace(/\\/g, "\\\\")
@@ -55,6 +56,16 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
     return `$'${escaped}'`;
   }
   return `"${arg.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+/**
+ * One word of a command that is printed for a person or an agent to run: bare
+ * when no shell on `platform` acts on it, so a plain command reads as typed. A
+ * `\` separates folders on Windows only; a POSIX shell takes it off.
+ */
+export function quotePrintedWord(word: string, platform: ShellPlatform = currentShellPlatform()): string {
+  const plain = isWindowsPlatform(platform) ? /^(?!=)[\w@%+=:,./\\-]+$/ : /^(?!=)[\w@%+=:,./-]+$/;
+  return plain.test(word) ? word : quoteShellArg(word, { platform });
 }
 
 /**

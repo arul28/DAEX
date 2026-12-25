@@ -2221,8 +2221,8 @@ async function sameRepositoryCheckout(records: readonly ProjectRecord[], identit
     return Boolean(theirs) && sameRepositoryOnThisComputer(theirs, identity, accountUserId);
   });
   if (checkouts.length === 0) return undefined;
-  const presence = await readProjectFolderPresence(checkouts);
-  const picked = pickLiveCheckout(checkouts.map((record, index) => ({ ...record, exists: presence[index] })));
+  const marks = await readProjectFolderMarks(checkouts);
+  const picked = pickLiveCheckout(checkouts.map((record, index) => ({ ...record, ...marks[index] })));
   return records.find((record) => record.projectId === picked?.projectId);
 }
 
@@ -6046,7 +6046,7 @@ export function createMultiProjectRpcRequestHandler(
       const accountUserId = records.some((record) => record.accountProjectId)
         ? getMachineAccountStores(machineProjectLogger).accountUserId()
         : null;
-      // Additive: older callers ignore `exists`, `worktreeOf`, `isMain`, `holdsCto`,
+      // Additive: older callers ignore `exists`, `folderState`, `worktreeOf`, `isMain`, `holdsCto`,
       // `accountProjectId` and `githubRepoId`, and an unknown answer is left out
       // (`worktreeOf: null` is an answer: the folder is no worktree).
       return withMainFolders(decorated, accountUserId).map((record, index) => {

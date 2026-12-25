@@ -70,8 +70,10 @@ import {
   THIS_MACHINE_ID,
   THIS_MACHINE_NAME,
 } from "../../shared/machineIdentity";
-import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
+import { normalizeGitRemoteIdentity, pickCtoCheckoutOf } from "../../shared/crossMachineHandoff";
 import { isLinkedWorktree } from "../../shared/linkedWorktree";
+import { preferFoldersThatMayBeThere } from "../../shared/projectFolderState";
+import { lastOpenedMs } from "../../shared/repositoryTab";
 import {
   EMPTY_MACHINE_BRANCH_STATES,
   toMachineBranchState,
@@ -443,6 +445,16 @@ function isCheckoutOfRepository(
   return linkedRoots.has(localPathKey(candidate.rootPath));
 }
 
+function localBindingOf(project: Pick<RecentProjectSummary, "rootPath" | "displayName" | "gitOriginUrl">): Extract<OpenProjectBinding, { kind: "local" }> {
+  return {
+    kind: "local",
+    key: `local:${project.rootPath}`,
+    rootPath: project.rootPath,
+    displayName: project.displayName,
+    gitOriginUrl: project.gitOriginUrl ?? null,
+  };
+}
+
 export function resolveThisMachineBindingForOrigin(
   projects: readonly RecentProjectSummary[],
   originUrl: string | null | undefined,
@@ -453,21 +465,31 @@ export function resolveThisMachineBindingForOrigin(
   // The repository's main folder first, under any of its addresses. Else a
   // checkout with the tab's own origin, which main accepts on the origin
   // alone; a linked checkout on the other origin only when there is none.
-  const checkouts = projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots));
+  // A folder whose drive is not plugged in comes after all of them.
+  const checkouts = preferFoldersThatMayBeThere(
+    projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots)),
+  );
   const ownOrigin = originIdentity
     ? checkouts.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
     : [];
   const localProject = checkouts.find((candidate) => candidate.isMain)
     ?? ownOrigin[0]
     ?? checkouts[0];
-  if (!localProject) return null;
-  return {
-    kind: "local",
-    key: `local:${localProject.rootPath}`,
-    rootPath: localProject.rootPath,
-    displayName: localProject.displayName,
-    gitOriginUrl: localProject.gitOriginUrl ?? null,
-  };
+  return localProject ? localBindingOf(localProject) : null;
+}
+
+/** This computer's folder of a repository's CTO, whose addresses are `origins` (`pickCtoCheckoutOf`). */
+export function resolveThisMachineCtoBinding(
+  projects: readonly RecentProjectSummary[],
+  origins: readonly string[],
+): Extract<OpenProjectBinding, { kind: "local" }> | null {
+  const folder = pickCtoCheckoutOf(
+    projects
+      .filter((project) => project.kind !== "remote")
+      .map((project) => ({ ...project, lastOpenedAt: lastOpenedMs(project.lastOpenedAt) })),
+    origins,
+  );
+  return folder ? localBindingOf(folder) : null;
 }
 
 /**
@@ -504,13 +526,7 @@ function resolveThisMachineCheckoutsForOrigin(
     .filter((candidate) =>
       !sameLocalPath(candidate.rootPath, exceptRootPath)
       && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
-    .map((candidate) => ({
-      kind: "local" as const,
-      key: `local:${candidate.rootPath}`,
-      rootPath: candidate.rootPath,
-      displayName: candidate.displayName,
-      gitOriginUrl: candidate.gitOriginUrl ?? null,
-    }))
+    .map(localBindingOf)
     .sort((a, b) => a.rootPath.localeCompare(b.rootPath));
 }
 
@@ -5256,7 +5272,7 @@ function useCheckoutCatalog(active: boolean): readonly RecentProjectSummary[] {
   const held = useRef<{ key: string; folders: readonly RecentProjectSummary[] }>({ key: "[]", folders: [] });
   return useMemo(() => {
     const key = JSON.stringify(catalog.map((folder) => [
-      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.isMain === true, folder.worktreeOf != null,
+      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.folderState ?? null, folder.isMain === true, folder.worktreeOf != null,
     ]));
     if (held.current.key !== key) held.current = { key, folders: catalog };
     return held.current.folders;

@@ -41,6 +41,23 @@ export function stripAnsiSequences(text: string): string {
     .replace(/[\u0090\u0098\u009b-\u009f]/g, "");
 }
 
+/** Marks that reorder the text after them on screen. A ZWJ (U+200D) is not one: it joins an emoji. */
+const BIDI_CONTROLS_REGEX = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Text from another computer, safe to print: no terminal sequence, no control
+ * character (each run becomes one space, line breaks too) and no mark that
+ * reorders the line. Spaces stay as they are.
+ */
+export function printableText(text: string): string {
+  return stripAnsiSequences(text).replace(BIDI_CONTROLS_REGEX, "").replace(/\p{Cc}+/gu, " ");
+}
+
+/** `printableText` on one line, with each run of spaces as one. */
+export function oneLine(text: string): string {
+  return printableText(text).replace(/\s+/g, " ").trim();
+}
+
 export function stripAnsi(text: string): string {
   return stripAnsiWithOptions(text);
 }

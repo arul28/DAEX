@@ -24,7 +24,25 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import { authorizeRecentProjectRuntimeRoot } from "./recentProjectRuntimeAuthorization";
-import { readGitOriginUrlAsync } from "./recentProjectSummary";
+import { readGitOriginUrlAsync, toShallowRecentProjectSummary } from "./recentProjectSummary";
+
+// Taken for a clone, the folder would be offered as a copy of the repository and get its work.
+it.each<[string, (root: string) => string, string | null]>([
+  ["its main checkout is on a drive that is not plugged in", (root) => path.join(root, "drive", "app"), "app"],
+  ["what its pointer names is a file", (root) => { fs.writeFileSync(path.join(root, "app"), ""); return path.join(root, "app"); }, null],
+])("lists a Git worktree when %s", (_label, mainOf, displayName) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-recent-worktree-")));
+  try {
+    const main = mainOf(root);
+    const worktree = path.join(root, "feature");
+    fs.mkdirSync(worktree);
+    fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${path.join(main, ".git", "worktrees", "feature")}\n`);
+    expect(toShallowRecentProjectSummary({ rootPath: worktree, displayName: "feature", lastOpenedAt: "" }).worktreeOf ?? null)
+      .toEqual(displayName ? { rootPath: main, displayName, missing: true } : null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 describe("authorizeRecentProjectRuntimeRoot", () => {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-runtime-root-")));
