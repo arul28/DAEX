@@ -5327,6 +5327,7 @@ export type CloudScoutTexts =
     phoneLast4: string;
     /** Opens the chat in Messages. */
     link: string;
+    /** Null until they text this scout: the text that turned texting on is not one. */
     lastTextAt: number | null;
     problem?: CloudScoutTextsProblem;
   };
