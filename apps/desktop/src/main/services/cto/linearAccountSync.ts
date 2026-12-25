@@ -267,7 +267,13 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
           encodeLinearAccountCredential(record),
           { refreshOwner: owner, expectedAccountUserId: target.userId },
         );
-        if (written.ok && turn === publishTurn) recordSharedWith(target.userId);
+        if (written.ok && turn === publishTurn) {
+          recordSharedWith(target.userId);
+          // A sign-in replaced the connection that still had to go, but not one that the person disconnected after it.
+          const owed = unsharedSignInAt === null ? null : owedRemoval.read(target.userId);
+          if (owed && unsharedSignInAt !== null && owed.askedAt <= unsharedSignInAt) owedRemoval.clear(target.userId, owed);
+          unsharedSignInAt = null;
+        }
         return written;
       }));
     }
@@ -281,18 +287,16 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     }
   };
 
-  /** When a sign-in here found no account to go to. */
+  /** When the person made the sign-in here that the account has not taken yet. */
   let unsharedSignInAt: number | null = null;
-  /** Shares a sign-in made here. It replaces a connection that still had to go. */
+  /** Shares a sign-in made here. A removal that is still owed stays owed until the account took the new connection. */
   const publishSignIn = (record: LinearAccountCredential): void => {
     // A publish of the connection before it that still tries must not bring that one back.
     publishTurn += 1;
     recordSharedWith(null);
     const target = accountTarget();
-    unsharedSignInAt = target ? null : Date.now();
-    if (!target) return;
-    owedRemoval.clear(target.userId);
-    publish(record, target);
+    unsharedSignInAt = Date.now();
+    if (target) publish(record, target);
   };
 
   /**
@@ -435,7 +439,9 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     } catch (error) {
       logFailure("owed_removal_read_local", error);
     }
-    if (!isReplaced && local && !localIsFromAccount() && unsharedSignInAt !== null && unsharedSignInAt >= owed.askedAt) {
+    // A disconnect after the sign-in, also in another process, was for that one too.
+    if (unsharedSignInAt !== null && unsharedSignInAt < owed.askedAt) unsharedSignInAt = null;
+    if (!isReplaced && local && !localIsFromAccount() && unsharedSignInAt !== null) {
       // The person signed in here again before the account could take the removal. The new connection replaces the old one.
       publishSignIn(local);
       return false;
@@ -500,6 +506,9 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
           publishTurn += 1;
           args.clearFromAccount();
           args.logger?.info?.("linear_sync.account_vault_removed_elsewhere", {});
+        } else if (local && unsharedSignInAt !== null) {
+          // Another process here finished the removal of the connection before this sign-in.
+          publishSignIn(local);
         } else if (local) {
           // The account gave it up, so it is only this machine's again.
           recordSharedWith(null);
@@ -526,6 +535,8 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
         args.logger?.info?.("linear_sync.account_vault_adopted", { authMode: remote.value.authMode });
         return;
       }
+      // A sign-in of another computer came after the one here, so a removal after that one is not for this one.
+      if (unsharedSignInAt !== null && Date.parse(remote.item?.updatedAt ?? "") > unsharedSignInAt) unsharedSignInAt = null;
       const me = deviceId();
       const owner = remote.item?.refreshOwner?.trim() || "";
       if (sameCredential(local, remote.value)) {
@@ -648,38 +659,58 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
   };
 
   /**
+   * One try to give the account a renewed turn, under every proved address
+   * (`publishScopes`). It replaces only the turn that Linear just spent
+   * (`spent`): a sign-in or a disconnect that reached the account during the
+   * exchange stays, and a copy of the account follows it here.
+   */
+  const writeRenewed = async (vault: AccountVaultBridge, record: LinearAccountCredential, target: LinearAccountTarget, spent: string): ReturnType<VaultWrite> => {
+    const isCurrent = watchConnection();
+    const ref = { kind: LINEAR_ACCOUNT_VAULT_KIND, key: LINEAR_ACCOUNT_VAULT_KEY };
+    const remote = await readAccountVaultItemAcross(vault, target.scopes, ref, decodeLinearAccountCredential, logFailure);
+    if (!remote) return { ok: false, message: "The account can't be read now." };
+    // The person disconnected it during the renewal, in another process.
+    if (!isCurrent() || owedRemoval.read(target.userId)) return { ok: true };
+    const inAccount = remote.value?.refreshToken ?? null;
+    if (remote.item && inAccount !== spent && inAccount !== record.refreshToken) {
+      if (localIsFromAccount()) {
+        if (remote.item.deleted === true) args.clearFromAccount();
+        else if (remote.value) args.writeFromAccount(remote.value, target.userId);
+      }
+      return { ok: true };
+    }
+    for (const address of target.scopes) {
+      const seen = address === remote.scope ? remote : await readAccountVaultItem(vault, { scope: address, ...ref }, decodeLinearAccountCredential, logFailure);
+      if (!seen) return { ok: false, message: "The account can't be read now." };
+      const written = await vault.set(address, ref.kind, ref.key, encodeLinearAccountCredential(record), {
+        refreshOwner: deviceId(),
+        expectedAccountUserId: target.userId,
+        ...(seen.revision ? { expectedRevision: seen.revision } : {}),
+      });
+      // Also when the item changed after the read: the next try looks at the new one.
+      if (!written.ok) return { ok: false, message: written.message };
+    }
+    return { ok: true };
+  };
+
+  /**
    * Publish a renewed turn and wait for the first attempt, so a sibling
    * process waiting on the refresh lock finds it. Falls back to the retried
    * fire-and-forget write.
    */
-  const publishNow = async (record: LinearAccountCredential, target: LinearAccountTarget): Promise<void> => {
-    // The person disconnected it during the renewal, in another process.
-    if (owedRemoval.read(target.userId)) return;
-    const owner = deviceId();
+  const publishNow = async (record: LinearAccountCredential, target: LinearAccountTarget, spent: string): Promise<void> => {
+    const guarded = startPublish(target);
+    const turn = publishTurn;
     const vault = resolveVault();
     if (vault) {
-      const guarded = startPublish(target);
-      const turn = publishTurn;
       try {
-        // The renewed turn, under every proved address (`publishScopes`).
-        let allWritten = true;
-        for (const address of target.scopes) {
-          const written = await guarded(() => vault.set(
-            address,
-            LINEAR_ACCOUNT_VAULT_KIND,
-            LINEAR_ACCOUNT_VAULT_KEY,
-            encodeLinearAccountCredential(record),
-            { refreshOwner: owner, expectedAccountUserId: target.userId },
-          ));
-          allWritten = allWritten && written.ok;
-        }
-        if (allWritten) return;
-      } catch {
-        // Retried below.
+        if ((await guarded(() => writeRenewed(vault, record, target, spent))).ok) return;
+      } catch (error) {
+        logFailure("publish_renewed", error);
       }
       if (turn !== publishTurn) return;
     }
-    publish(record, target);
+    void fireAndForgetVaultWrite(vaultWriteOptions, "set", (again) => guarded(() => writeRenewed(again, record, target, spent)));
   };
 
   const storage = (): IntegrationCredentialStorage => describeIntegrationCredentialStorage({

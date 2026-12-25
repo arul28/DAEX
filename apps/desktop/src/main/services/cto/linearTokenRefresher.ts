@@ -95,7 +95,7 @@ export function createLinearTokenRefresher(args: {
         // process here (or another machine) reads it instead of exchanging.
         // Also when the store refused it: the spent refresh token must not stay
         // the shared one, or the next process to send it ends the connection everywhere.
-        if (options.shared) await accountSync.publishNow(renewed, options.shared);
+        if (options.shared) await accountSync.publishNow(renewed, options.shared, refreshToken);
       }
       args.logger?.info("linear_sync.oauth_token_refreshed", { expiresAt: result.expiresAt });
       return;

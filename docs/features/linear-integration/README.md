@@ -126,7 +126,10 @@ DAEX's own home, so it survives a restart while the project's drive is away. Eac
 later try names the revision that it saw, and gives up when an item is newer than
 the disconnect. Nobody renews the connection meanwhile, because a new turn would
 look like a new sign-in. A sign-in to Linear made here before the account took the
-removal replaces the old connection. While the account can't be read, the removal waits for that same
+removal replaces the old connection; until the account took that sign-in, each
+sync of the same process tries it again. A renewed turn replaces only the turn
+that it spent (`writeRenewed`), so a sign-in or a disconnect that came during the
+exchange stays. While the account can't be read, the removal waits for that same
 account; after a DAEX sign-out, a disconnect stays on this computer.
 
 ### Connecting and managing from mobile
