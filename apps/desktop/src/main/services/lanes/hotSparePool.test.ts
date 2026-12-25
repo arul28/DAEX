@@ -1202,13 +1202,19 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       const [realpath, readFile] = [unlessNamed(fs.realpathSync.native), unlessNamed(fs.readFileSync as never)];
       const spies = [vi.spyOn(fs.realpathSync, "native").mockImplementation(realpath), vi.spyOn(fs, "readFileSync").mockImplementation(readFile)];
       logger.events.length = 0;
-      expect(await attempt()).toBe("failed");
-      for (const spy of spies) spy.mockRestore();
-      expect(logger.events.some((e: { event: string }) => e.event === "lane_env_init.command_done")).toBe(false);
-      expect(pool.getLaneProvenance((lane as { id: string }).id)?.unusedInstalls).toEqual(["apps/web/node_modules"]);
+      expect(await attempt().finally(() => spies.forEach((spy) => spy.mockRestore()))).toBe("failed");
+      const ran = logger.events.some((e: { event: string }) => e.event === "lane_env_init.command_done");
+      expect({ ran, unused: pool.getLaneProvenance((lane as { id: string }).id)?.unusedInstalls }).toEqual({ ran: false, unused: ["apps/web/node_modules"] });
     };
     // Whether the copy is there, or still is the copy, can't be told: that is not the same as gone or changed.
-    for (const [name, text] of [["node_modules"], [".dep-manifest.json"], [".dep-manifest.json", "{"], [".dep-manifest.json", "{}"], ["111111111111.meta.json"]] as const) await failsWithout(held, name, text);
+    const [record, manifest] = [{ version: 1, laneId: "00000011-1111-4111-8111-111111111111", worktreePath: "", depRoots: [] }, { version: 1, roots: ["apps/web/node_modules"], entries: [] }];
+    const manifests = [{}, { ...manifest, version: 9 }, { ...manifest, roots: [...manifest.roots, null] }, ...[null, ["d", "a"], ["d", "a", "1"], ["d", "a", 1, 1], ["x", "a", 1], ["f", "a", 1]].map((entry) => ({ ...manifest, entries: [entry] }))];
+    const records = [{}, { ...record, version: 9 }, { ...record, unusedInstalls: "bad" }, { ...record, unusedInstalls: ["../a"] }, { ...record, depRoots: [1] }, { ...record, verifiedInstalls: [null] }, { ...record, depManifestFile: 1 }];
+    const damaged = [[".dep-manifest.json", "close it, or delete the folder", manifests], ["111111111111.meta.json", `${record.laneId}.meta.json. Close any program that has this file open, or delete the file`, records]] as const;
+    for (const [name, hint, values] of damaged) for (const text of [undefined, "{", ...values.map((value) => JSON.stringify(value))]) {
+      await failsWithout(held, name, text);
+      expect(envService.getProgress(record.laneId)!.steps[0]!.error).toContain(hint);
+    }
     expect(await setUp(held.lane, installsOnTop(held.web))).toEqual({ status: "completed", reused: false });
 
     // Someone installed by hand after a first try, whatever stopped that: those packages are theirs, and stay.

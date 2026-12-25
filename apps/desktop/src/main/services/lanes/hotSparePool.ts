@@ -117,6 +117,32 @@ function readJsonFile<T>(file: string): T | null | undefined {
   }
 }
 
+/** The type of each field of a manifest entry, by its kind: see `DepTreeManifestEntry`. */
+const MANIFEST_ENTRY_FIELDS = new Map<unknown, readonly string[]>([
+  ["d", ["string", "string", "number"]],
+  ["f", ["string", "string", "string", "string", "string", "number", "string"]],
+  ["l", ["string", "string", "string", "string", "string", "number", "string"]],
+]);
+
+function isManifestEntry(entry: unknown): boolean {
+  if (!Array.isArray(entry)) return false;
+  const fields = MANIFEST_ENTRY_FIELDS.get(entry[0]);
+  return fields !== undefined && entry.length === fields.length && fields.every((type, i) => typeof entry[i] === type);
+}
+
+/** Whether a saved manifest has the form that `buildDepTreeManifest` gives it, down to each entry. */
+function isDepTreeManifest(value: unknown): value is DepTreeManifest {
+  const manifest = value as Partial<Record<keyof DepTreeManifest, unknown>> | null;
+  return manifest?.version === 1
+    && Array.isArray(manifest.roots) && manifest.roots.every((root) => typeof root === "string" && root !== "")
+    && Array.isArray(manifest.entries) && manifest.entries.every(isManifestEntry);
+}
+
+/** The pool moves the folders of unused copies: each must be a path below the lane. */
+function isDepRootPath(root: unknown): root is string {
+  return typeof root === "string" && normalizeDepRootRelPath(root) === root;
+}
+
 function errnoCodeOf(error: unknown): string | null {
   const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
   return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : null;
@@ -1231,13 +1257,35 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     return { hit: false, fallbackReason: lastFailureReason };
   };
 
-  const getLaneProvenance = (laneId: string, read: typeof readJsonFile = readJsonFileSafe): LaneSpareProvenance | null => {
-    const meta = read<LaneSpareProvenance>(laneMetaPath(laneId));
+  const getLaneProvenance = (laneId: string): LaneSpareProvenance | null => {
+    const meta = readJsonFileSafe<LaneSpareProvenance>(laneMetaPath(laneId));
     if (!meta || meta.version !== 1 || meta.laneId !== laneId) return null;
     const unused: unknown[] = Array.isArray(meta.unusedInstalls) ? meta.unusedInstalls : [];
-    // The pool moves these folders: each must be a path below the lane.
-    const isDepRoot = (root: unknown): root is string => typeof root === "string" && normalizeDepRootRelPath(root) === root;
-    return { ...meta, unusedInstalls: unused.filter(isDepRoot) };
+    return { ...meta, unusedInstalls: unused.filter(isDepRootPath) };
+  };
+
+  /**
+   * The same before an install, null only when the lane has no record. Throws when
+   * the record can't say which copies are there: the install must not run on top of one.
+   */
+  const readProvenanceForCleanup = (laneId: string): LaneSpareProvenance | null => {
+    const file = laneMetaPath(laneId);
+    let meta: Partial<Record<keyof LaneSpareProvenance, unknown>> | null | undefined = null;
+    try {
+      meta = readJsonFile(file);
+    } catch {
+      // A program holds it.
+    }
+    if (meta === undefined) return null;
+    const isListOf = (value: unknown, isItem: (item: unknown) => boolean): boolean => Array.isArray(value) && value.every(isItem);
+    if (
+      meta?.version === 1 && meta.laneId === laneId && typeof meta.worktreePath === "string"
+      && isListOf(meta.depRoots, (root) => typeof root === "string")
+      && isListOf(meta.unusedInstalls ?? [], isDepRootPath)
+      && isListOf(meta.verifiedInstalls ?? [], (entry) => typeof (entry as SpareVerifiedInstall | null)?.path === "string")
+      && typeof (meta.depManifestFile ?? "") === "string"
+    ) return meta as LaneSpareProvenance;
+    throw new Error(`DAEX can't read its record of the packages in this lane: ${file}. Close any program that has this file open, or delete the file, then run the lane's setup again.`);
   };
 
   const saveLaneProvenance = (provenance: LaneSpareProvenance): void =>
@@ -1254,14 +1302,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     lockfileHashes: Record<string, string>,
   ): Promise<"same" | "changed" | "unreadable"> => {
     if (!provenance.depManifestFile) return "changed";
-    let savedManifest: DepTreeManifest | null | undefined;
+    let savedManifest: unknown;
     try {
-      savedManifest = readJsonFile<DepTreeManifest>(path.join(laneManifestsDir, provenance.depManifestFile));
+      savedManifest = readJsonFile(path.join(laneManifestsDir, provenance.depManifestFile));
     } catch {
       return "unreadable";
     }
     if (savedManifest === undefined) return "changed";
-    if (!Array.isArray(savedManifest?.roots) || !Array.isArray(savedManifest.entries)) return "unreadable";
+    if (!isDepTreeManifest(savedManifest)) return "unreadable";
     if (!savedManifest.roots.includes(norm)) return "changed";
     const prefix = `${norm}/`;
     const singleRootManifest: DepTreeManifest = {
@@ -1382,8 +1430,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     freshClaimDepHandoffs.delete(laneId);
     const isNewLane = handoff !== undefined && Date.now() - handoff.claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS;
 
-    // This throws when it can't be read: a copy may be there.
-    const provenance = getLaneProvenance(laneId, readJsonFile);
+    const provenance = readProvenanceForCleanup(laneId);
     const going = provenance?.unusedInstalls?.filter(goes) ?? [];
     if (!provenance || going.length === 0) {
       if (handoff) freshClaimDepHandoffs.set(laneId, handoff);
