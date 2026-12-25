@@ -59,7 +59,11 @@ export type LifecycleEmailEnv = WelcomeEmailEnv & {
   /** `0` stops every lifecycle send (the owner's switches stay as they are). */
   LIFECYCLE_EMAILS?: string;
   CLOUD_OWNER_TOKEN?: string;
+  /** `1` pauses new cloud computers (`cloud/blocks.ts`). */
+  CLOUD_CREATES_PAUSED?: string;
 };
+
+const createsPaused = (env: LifecycleEmailEnv): boolean => env.CLOUD_CREATES_PAUSED?.trim() === "1";
 
 /** The share of each campaign's eligible accounts held out. */
 export const HOLDOUT_SHARE = 0.1;
@@ -262,7 +266,10 @@ export async function processRecipient(
   if (!user.email || isExampleAddress(user.email)) return skip("no_address");
 
   const phLink = options.phLink ?? null;
-  const prepared = await campaign.prepare({ db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, githubLinked: user.githubAccount != null, now, phLink });
+  const prepared = await campaign.prepare({
+    db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, githubLinked: user.githubAccount != null, now, phLink,
+    createsPaused: createsPaused(env),
+  });
   if (prepared.kind === "skip") return skip(prepared.reason);
   if (prepared.kind === "wait") return { userId, result: "retry_later", reason: prepared.reason };
   const heldOut = campaign.holdout !== false && await isHeldOut(campaign.id, userId);
@@ -572,7 +579,7 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
  */
 async function previewOf(env: LifecycleEmailEnv, campaign: LifecycleCampaign, phLink: string | null): Promise<{ subject: string; text: string; html: string } | null> {
   if (!env.DB) return null;
-  const prepared: PreparedSend = campaign.preview ? { kind: "send", content: campaign.preview() } : await campaign.prepare({ db: env.DB, userId: "user_preview", occurrence: "", firstName: null, githubLinked: false, now: Date.now(), phLink });
+  const prepared: PreparedSend = campaign.preview ? { kind: "send", content: campaign.preview() } : await campaign.prepare({ db: env.DB, userId: "user_preview", occurrence: "", firstName: null, githubLinked: false, now: Date.now(), createsPaused: createsPaused(env), phLink });
   if (prepared.kind !== "send") return null;
   const origin = publicOrigin(env) ?? "https://<public origin>";
   const email = renderLifecycleEmail({

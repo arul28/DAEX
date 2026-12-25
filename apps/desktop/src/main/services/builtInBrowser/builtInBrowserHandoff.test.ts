@@ -601,7 +601,6 @@ describe("built-in browser — agents beside the person", () => {
       for (const tabId of [popup, second]) {
         await expect(service.navigate({ ...caller, tabId, url: "https://evil.test" })).rejects.toThrow(active);
         await expect(service.observe({ ...caller, tabId, includeScreenshot: false })).rejects.toThrow(active);
-        expect(() => service.startHandoff({ ...caller, tabId, reason: "again" })).toThrow(active);
       }
       await service.navigate({ ...caller, url: "https://app.test/2", newTab: true, openPanel: true });
       expect(service.getStatus().activeTabId).toBe(popup);
@@ -613,6 +612,33 @@ describe("built-in browser — agents beside the person", () => {
       const next = await service.navigate({ ...caller, url: "https://app.test/3" });
       expect([popup, second]).not.toContain(next.targetTabId);
       expect(popupPage.getURL()).not.toContain("app.test");
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each([
+    ["an outside app", { agentCaller: true }],
+    ["a chat", { laneId: "lane-1", chatSessionId: "chat-1" }],
+  ])("lets the person hand %s its tab back from the window the sign-in opened", async (_who, caller) => {
+    const { service } = attachedService();
+    try {
+      const { targetTabId } = await service.navigate({ ...caller, url: "https://app.test/1", newTab: true });
+      const page = fakes.webContentsInstances.at(-1)!;
+      service.startHandoff({ ...caller, tabId: targetTabId, reason: "sign in" });
+      const open = () => {
+        page.openWindow("https://accounts.test/oauth", "foreground-tab");
+        return service.getStatus().tabs.at(-1)!;
+      };
+      // Providers close their window when they are done: the sign-in goes on in the page.
+      await service.closeTab({ tabId: open().id });
+      await expect(service.reload({ ...caller, tabId: targetTabId })).rejects.toThrow(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE);
+      const popup = open();
+      expect(popup.handoff).toMatchObject({ reason: "sign in", startedAtOrigin: null });
+      expect(service.endHandoff({ tabId: popup.id }).handoff?.reason).toBe("sign in");
+      expect(service.getStatus().tabs.filter((tab) => tab.handoff)).toEqual([]);
+      const back = await service.navigate({ ...caller, reuseOwnedTab: true, url: "https://app.test/2" });
+      expect(back.targetTabId).toBe(targetTabId);
     } finally {
       service.dispose();
     }

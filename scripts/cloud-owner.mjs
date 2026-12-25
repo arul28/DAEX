@@ -116,7 +116,8 @@ Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign sta
                                          rule stopped and that never came back, 50 a request, no holdout. A dry run
                                          unless --confirm: prints the email and how many would get it, sends nothing.
                                          --confirm needs: lifecycle-set no_github_unlocked on. While free_github_gate
-                                         isn't open it sends nothing and the accounts wait. Ends as launch-live does
+                                         isn't open, or new computers are paused, it sends nothing and the accounts
+                                         wait. Ends as launch-live does
 
 Environment: CLOUD_OWNER_TOKEN (required), ADE_ACCOUNT_ORIGIN (default https://account.ade-app.dev).`;
 
@@ -608,9 +609,10 @@ switch (command) {
     });
     console.log(confirm ? "SENDING the No GitHub needed letter" : "Dry run (nothing is sent)");
     const first = await pass("pass 1", true);
-    const waiting = first["retry_later:github_gate_closed"] ?? 0;
-    if (waiting) {
-      endUnfinished(`${waiting} accounts wait: free_github_gate isn't open, so the letter would be untrue. ${first.sent ? `${first.sent} got it before the gate closed.` : "Nothing was sent."}`);
+    const closed = [["github_gate_closed", "free_github_gate isn't open"], ["creates_paused", "new cloud computers are paused (CLOUD_CREATES_PAUSED)"]]
+      .find(([reason]) => first[`retry_later:${reason}`]);
+    if (closed) {
+      endUnfinished(`${first[`retry_later:${closed[0]}`]} accounts wait: ${closed[1]}, so the letter would be untrue. ${first.sent ? `${first.sent} got it before that.` : "Nothing was sent."}`);
       break;
     }
     if (!confirm) {

@@ -459,7 +459,7 @@ describe("lifecycle email guards", () => {
     expect(Math.max(...[...perAccount.values()].map((subjects) => subjects.size))).toBe(1);
   });
 
-  it("no_github_unlocked: only Free accounts the GitHub rule stopped and that never came back, once each, and nothing while the gate is closed", async () => {
+  it("no_github_unlocked: only Free accounts the GitHub rule stopped and that never came back, once each, and nothing while the gate is closed or new computers are paused", async () => {
     const now = Date.UTC(2026, 11, 26, 15, 0, 0);
     const unlocked = Date.UTC(2026, 11, 23, 3, 52, 21);
     vi.setSystemTime(now);
@@ -493,10 +493,10 @@ describe("lifecycle email guards", () => {
     answerLost.add("user_lost");
 
     type Page = { listed: number; nextAfter: string | null; preview?: { subject: string; text: string; html: string }; recipients: Array<{ userId: string; result: string; reason?: string }> };
-    const run = async (extra: Record<string, unknown> = {}) => {
+    const run = async (extra: Record<string, unknown> = {}, worker = env) => {
       const pages: Page[] = [];
       for (let after: string | null | undefined; after !== null; after = pages.at(-1)!.nextAfter) {
-        const response = await untilDone(ownerCall(env, { action: "send", campaign: "no_github_unlocked", ...(after ? { after } : {}), ...extra }));
+        const response = await untilDone(ownerCall(worker, { action: "send", campaign: "no_github_unlocked", ...(after ? { after } : {}), ...extra }));
         expect(response.status).toBe(200);
         pages.push(await response.json() as Page);
       }
@@ -515,6 +515,10 @@ describe("lifecycle email guards", () => {
     expect(logged().map((row) => row.user_id)).not.toContain("user_ok");
     data.exec("delete from lifecycle_email_log where campaign_id = 'no_github_unlocked'");
     data.exec("insert into cloud_settings (key, value, updated_at) values ('free_github_gate', 'open', ?)", now);
+    const pausedEnv = { ...env, CLOUD_CREATES_PAUSED: "1" };
+    expect((await run({ confirm: true }, pausedEnv)).outcomes.user_ok).toBe("retry_later:creates_paused");
+    expect(logged().map((row) => row.user_id)).not.toContain("user_ok");
+    data.exec("delete from lifecycle_email_log where campaign_id = 'no_github_unlocked'");
 
     const dry = await run();
     expect(dry.outcomes).toEqual(expected("would_send"));

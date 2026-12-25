@@ -71,6 +71,8 @@ export type LifecycleSendContext = {
   /** Clerk has a verified GitHub sign-in on the account now (the stored hold may be older than that). */
   githubLinked: boolean;
   now: number;
+  /** The owner's kill switch: nobody can make a cloud computer now. */
+  createsPaused: boolean;
   /** `launch_live`: the owner's Product Hunt link for this run (`phLinkOf`), or null (a dry run without one). */
   phLink: string | null;
 };
@@ -854,8 +856,9 @@ const launchLive: LifecycleCampaign = {
 // stopped. The hold (`free_github_hold` 'no_github') is written when a person
 // reads their DAEX Cloud account and lifted by their first read after
 // `free_github_gate` opened, so one that is still there is a person who met
-// the GitHub wall and never came back. No holdout. While the gate is closed
-// the letter would be untrue: it waits, and settles nobody.
+// the GitHub wall and never came back. No holdout. While the gate is closed or
+// new computers are paused the letter would be untrue: it waits, and settles
+// nobody.
 
 const NO_GITHUB_UNLOCKED_UTM = "no_github_unlocked";
 /** #3653 merged: DAEX Cloud works without GitHub from here on. */
@@ -909,7 +912,8 @@ const noGithubUnlocked: LifecycleCampaign = {
     return results.map((row) => row.user_id);
   },
   preview: () => noGithubUnlockedLetter(null),
-  async prepare({ db, userId, firstName, githubLinked }) {
+  async prepare({ db, userId, firstName, githubLinked, createsPaused }) {
+    if (createsPaused) return { kind: "wait", reason: "creates_paused" };
     if (!(await githubGateOpen(db))) return { kind: "wait", reason: "github_gate_closed" };
     // Clerk's verified GitHub sign-in: the wall wasn't theirs, or a new GitHub account still waits its 30 days.
     if (githubLinked) return { kind: "skip", reason: "github_linked" };
