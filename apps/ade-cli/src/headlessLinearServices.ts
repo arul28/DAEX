@@ -128,6 +128,8 @@ export type HeadlessLinearDeps = {
   getAccountAccessToken?: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   getAccountVault?: () => AccountVaultBridge | null | undefined;
   getAccountUserId?: () => string | null;
+  /** See `absentAccountUserId`. */
+  getAbsentAccountUserId?: () => string | null | undefined;
   getAccountSetting?: (scope: string, key: string) => unknown;
   productAnalyticsService?: GithubAuthTelemetryCapture | null;
   /** The account directory address, for the account's GitHub App sign-in. */

@@ -521,10 +521,6 @@ export function validateHarnessPreset(draft: Partial<HarnessPresetDraft> | null 
   return errors;
 }
 
-export function harnessPresetIsValid(draft: Partial<HarnessPresetDraft> | null | undefined): boolean {
-  return Object.keys(validateHarnessPreset(draft)).length === 0;
-}
-
 // ---------------------------------------------------------------------------
 // Normalisation — what comes back out of storage
 // ---------------------------------------------------------------------------
@@ -720,21 +716,6 @@ export function presetLabel(preset: Pick<HarnessPreset, "name" | "harness">): st
   return name.length ? name : harnessBodyLabel(preset.harness);
 }
 
-/**
- * The muted second line everywhere a preset is listed: `Harness · model`.
- *
- * `resolveModelName` lets a surface that has the model registry in hand show
- * "Claude Opus 4.5" where a surface that does not shows the raw id, without
- * this module reaching for the registry itself.
- */
-export function presetSummary(
-  preset: Pick<HarnessPreset, "harness" | "model">,
-  resolveModelName?: (modelId: string) => string | null | undefined,
-): string {
-  const model = resolveModelName?.(preset.model)?.trim() || preset.model;
-  return `${harnessBodyLabel(preset.harness)} · ${model}`;
-}
-
 /** "Claude" or "Codex": a provider that holds accounts, by its plain name. */
 export function harnessAccountProviderLabel(provider: HarnessPresetAccountProvider): string {
   return provider === "claude" ? "Claude" : "Codex";
@@ -782,15 +763,6 @@ export function presetSourceLabel(
   const account = source.kind === "account" ? { label: resolveAccountLabel?.(source.instanceId) } : null;
   const { title, detail } = presetSourceSummary(source, account);
   return detail ? `${title} · ${detail}` : title;
-}
-
-/** Subagent row copy. `"inherit"` reads as the sentence, not as the token. */
-export function presetSubagentLabel(
-  preset: Pick<HarnessPreset, "subagentModel">,
-  resolveModelName?: (modelId: string) => string | null | undefined,
-): string {
-  if (preset.subagentModel === HARNESS_PRESET_SUBAGENT_INHERIT) return "Same as main";
-  return resolveModelName?.(preset.subagentModel)?.trim() || preset.subagentModel;
 }
 
 // ---------------------------------------------------------------------------

@@ -25,37 +25,6 @@ import {
 
 export type ProviderGroupKey = ModelProviderGroup | "ollama" | "lmstudio";
 
-export type ProviderCategory = "cloud-api" | "local" | "router";
-
-export const PROVIDER_CATEGORY_MAP: Record<string, ProviderCategory> = {
-  anthropic: "cloud-api",
-  openai: "cloud-api",
-  google: "cloud-api",
-  deepseek: "cloud-api",
-  mistral: "cloud-api",
-  xai: "cloud-api",
-  groq: "cloud-api",
-  together: "cloud-api",
-  opencode: "cloud-api",
-  openrouter: "router",
-  ollama: "local",
-  lmstudio: "local",
-  qwen: "cloud-api",
-  moonshot: "cloud-api",
-  "github-copilot": "cloud-api",
-  muse: "cloud-api",
-};
-
-export const PROVIDER_CATEGORY_LABELS: Record<ProviderCategory, string> = {
-  "cloud-api": "Cloud",
-  local: "Local",
-  router: "Router",
-};
-
-export function getProviderCategory(family: string): ProviderCategory {
-  return PROVIDER_CATEGORY_MAP[family] ?? "cloud-api";
-}
-
 export type ModelSubsection = {
   key: string;
   label: string;
@@ -344,23 +313,6 @@ function compareProviderKeys(a: string, b: string): number {
   const ia = PROVIDER_ORDER.indexOf(a);
   const ib = PROVIDER_ORDER.indexOf(b);
   return (ia === -1 ? Number.MAX_SAFE_INTEGER : ia) - (ib === -1 ? Number.MAX_SAFE_INTEGER : ib);
-}
-
-export function sortOpenCodeProvidersByCategory(providers: ModelProviderBlock[]): {
-  cloud: ModelProviderBlock[];
-  local: ModelProviderBlock[];
-  router: ModelProviderBlock[];
-} {
-  const cloud: ModelProviderBlock[] = [];
-  const local: ModelProviderBlock[] = [];
-  const router: ModelProviderBlock[] = [];
-  for (const p of providers) {
-    const cat = getProviderCategory(p.key);
-    if (cat === "local") local.push(p);
-    else if (cat === "router") router.push(p);
-    else cloud.push(p);
-  }
-  return { cloud, local, router };
 }
 
 export function buildProviderGroupBlocks(

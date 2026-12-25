@@ -499,6 +499,7 @@ import { createHeadlessLinearServices } from "./headlessProjectServices";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { watchCredentialsForRelayRepair } from "./services/credentials/credentialChangeRelayRepair";
 import {
+  absentAccountUserId,
   getSignedInAccountAccessToken,
   type AccountAuthService,
 } from "./services/account/accountAuthService";
@@ -3786,6 +3787,7 @@ export async function createAdeRuntime(args: {
       getAccountAccessToken,
       getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
+      getAbsentAccountUserId: () => absentAccountUserId(accountAuthService),
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       getAccountSetting: (scope, key) => effectiveSettingsStore?.get(scope, key),
       productAnalyticsService,

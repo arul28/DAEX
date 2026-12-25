@@ -485,6 +485,7 @@ import {
 } from "../shared/updateTrack";
 import { normalizeProjectRootPath } from "../../../ade-cli/src/services/projects/projectRoots";
 import {
+  absentAccountUserId,
   ACCOUNT_SESSION_CREDENTIAL_KEY,
   getSignedInAccountAccessToken,
   isTransientAccountTokenError,
@@ -7274,6 +7275,7 @@ app.whenReady().then(async () => {
       credentialStore: linearCredentialStore,
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
+      getAbsentAccountUserId: () => absentAccountUserId(accountAuthService),
       getDeviceId: () => {
         try {
           return fs.readFileSync(
