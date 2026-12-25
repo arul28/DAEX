@@ -1837,14 +1837,16 @@ the only caller of `inference.trygravity.ai`.
   `free_models_limit` with a sentence that says when they come back (a 429 to
   wait out while running calls only hold the rest). When the call
   ends its hold becomes the cost OpenRouter reported (`usage.cost`), or with
-  none the tokens at the ceiling (Sentry `cloud.free_models.cost_missing`). An
+  none the tokens at the highest price they can get (Sentry `cloud.free_models.cost_missing`). An
   answer that ended without its usage (the person stopped it) keeps its hold,
   and the minute cron settles it from OpenRouter's record of it
   (`settleStoppedCalls`, `GET /generation`): the record comes 10 to 60 seconds
   later (measured 2026-12-15), and one still missing after 10 minutes was never
-  billed and costs nothing. Only with no id of the answer, or no reply about it
-  for 10 minutes, does its estimated input and the text streamed back (content,
-  reasoning, tool calls) count, at the ceiling. A call OpenRouter
+  billed and costs nothing. With no id of the answer, or no reply about it for
+  10 minutes, the bill is unknown: the hold keeps its whole room in that day of
+  every account, is read again each minute, and only once the day is over counts
+  as its estimated input and the text streamed back (content, reasoning, tool
+  calls). A call OpenRouter
   refused, or a stream that broke before its answer began, gives its hold
   back; a plain call whose answer was lost (the connection broke, or its
   body couldn't be read) keeps it, since its work may have been done,

@@ -48,7 +48,7 @@ export type FreeModelsBar = { day: string; usedMicros: number; limitMicros: numb
 export type HoldCost = { usual: number; most: number; ceiling: number };
 export type AllowanceHold = { id: string; day: string; userId: string };
 /** A hold whose call ended without its cost, with the upstream's id of that answer. */
-export type ParkedHold = AllowanceHold & { micros: number; alias: string; generationId: string; stoppedAt: number };
+export type ParkedHold = AllowanceHold & { micros: number; alias: string; generationId: string | null; stoppedAt: number };
 
 export const usdMicros = (usd: string): number => Math.round(Number(usd) * 1_000_000);
 
@@ -86,8 +86,8 @@ export type HoldRefusal = { limit: "bar" | "unverified" | "fleet"; spent: boolea
 /**
  * SQL: a day's money, the account's and everyone's, spent and held (?1 the day, ?2 the account, ?3 when a hold is
  * too old to be running, ?4 every account's row). For everyone, a hold counts at the most its call can cost until the
- * real cost replaces it: a stopped answer's guess can be far under it (`parkHold`). A stopped one is never `stale`
- * there: its cost comes within minutes, and most of that room comes back.
+ * real cost replaces it: a stopped answer's guess can be far under it (`parkHold`). A stopped one is not `stale`
+ * there while its cost can come within minutes, which gives most of that room back.
  */
 const DAY_MONEY_CTE = `
   mine as (select coalesce(sum(micros), 0) as own, coalesce(sum(micros + gravity_micros), 0) as bar from cloud_free_model_spend where day = ?1 and user_id = ?2),
@@ -95,7 +95,7 @@ const DAY_MONEY_CTE = `
     coalesce(sum(stopped_at is null and created_at >= ?3), 0) as running from cloud_free_model_holds where day = ?1 and user_id = ?2),
   fleet as (select coalesce((select micros from cloud_free_model_spend where day = ?1 and user_id = ?4), 0) as spent,
     coalesce(sum(max(micros, most_micros)), 0) as held,
-    coalesce(sum(case when created_at < ?3 and stopped_at is null then max(micros, most_micros) end), 0) as stale from cloud_free_model_holds where day = ?1)`;
+    coalesce(sum(case when created_at < ?3 and coalesce(stopped_at, 0) < ?3 then max(micros, most_micros) end), 0) as stale from cloud_free_model_holds where day = ?1)`;
 
 /**
  * Holds part of the account's day for a call about to go, or says which limit
@@ -145,17 +145,17 @@ export async function releaseHold(env: GravityEnv, hold: AllowanceHold): Promise
 }
 
 /** The call ended without its cost: its hold stays, at the best guess, until the upstream's record of the answer says what it was. */
-export async function parkHold(env: GravityEnv, hold: AllowanceHold, alias: string, generationId: string, guessMicros: number, now: number): Promise<void> {
+export async function parkHold(env: GravityEnv, hold: AllowanceHold, alias: string, generationId: string | null, guessMicros: number, now: number): Promise<void> {
   await env.DB.prepare("update cloud_free_model_holds set micros = ?, alias = ?, generation_id = ?, stopped_at = ? where id = ?")
     .bind(Math.max(0, Math.ceil(guessMicros)), alias, generationId, now, hold.id).run();
 }
 
-/** The parked holds, oldest first: one indexed read when there are none. */
-export async function parkedHolds(env: GravityEnv, limit: number): Promise<ParkedHold[]> {
+/** The parked holds, oldest first, those stopped before `lateBefore` last (the upstream can't say what they cost): one indexed read when there are none. */
+export async function parkedHolds(env: GravityEnv, lateBefore: number, limit: number): Promise<ParkedHold[]> {
   return (await env.DB.prepare(`
     select id, day, user_id as userId, micros, alias, generation_id as generationId, stopped_at as stoppedAt
-    from cloud_free_model_holds where stopped_at is not null order by stopped_at limit ?
-  `).bind(limit).all<ParkedHold>()).results ?? [];
+    from cloud_free_model_holds where stopped_at is not null order by stopped_at < ?, stopped_at limit ?
+  `).bind(lateBefore, limit).all<ParkedHold>()).results ?? [];
 }
 
 /** SQL: the account a charge goes to (?2, or for every account `ALL`). With a hold, whose it is now: an account deleted while its call ran left it under its hash. */

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_FREE_MODELS_TERMS_VERSION } from "../src/cloud/contract";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { refreshCostEstimate } from "../src/cloud/costReport";
+import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { handleCloudRequest, linuxTimedWakeCheck } from "../src/cloud/routes";
@@ -163,7 +164,7 @@ describe("DAEX Free Models on DAEX's own key", () => {
       if (url.startsWith("https://inference.trygravity.ai/")) return answer()();
       if (url.startsWith("https://openrouter.ai/")) {
         ownKeyCalls += 1;
-        ownKeyBody = JSON.parse(String(init?.body)) as Row;
+        if (init?.body) ownKeyBody = JSON.parse(String(init.body)) as Row;
         return ownKeyAnswer();
       }
       if (/trygravity\./.test(url)) {
@@ -235,6 +236,25 @@ describe("DAEX Free Models on DAEX's own key", () => {
     await vi.waitFor(() => expect(harness.rows("select kind from cloud_owner_alerts where kind = 'free_models_fallback_hard_cap' and sent_at is not null")).toHaveLength(1));
     // Gravity's models cost DAEX nothing: they go on.
     expect([(await chat()).status, ownKeyCalls]).toEqual([200, 1]);
+
+    // Room for one call again: the person stops it, and OpenRouter can't say what it cost. Its whole room stays taken
+    // until the day is over, and only then does it count at the guess.
+    harness.exec("update cloud_free_model_spend set micros = 19500000 where user_id = '*'");
+    ownKeyAnswer = () => new Response(new ReadableStream({ start: (stream) => stream.enqueue(new TextEncoder().encode('data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n')) }), {
+      headers: { "content-type": "text/event-stream", "x-generation-id": "gen-1" },
+    });
+    const reader = (await chat(SOL)).body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    ownKeyAnswer = () => new Response("{}", { status: 503 });
+    clock = NOW + 16 * 60_000;
+    harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
+    await settleStoppedCalls(harness.env, clock, undefined);
+    expect((await chat(SOL)).status).toBe(403);
+    expect(harness.row("select micros from cloud_free_model_spend where user_id = '*'").micros).toBe(19_500_000);
+    await settleStoppedCalls(harness.env, clock + DAY, undefined);
+    expect(harness.rows("select * from cloud_free_model_holds")).toEqual([]);
+    expect(harness.row("select micros from cloud_free_model_spend where user_id = '*'").micros).toBeGreaterThan(19_500_000);
   });
 
   it("DAEX's own money spent with no card asked for slows the account at 50 cents and pauses it at a dollar, long before the calls would; a card request covers the half hour after it", async () => {

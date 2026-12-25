@@ -168,6 +168,13 @@ export function fallbackCeilingLabel(env: GravityEnv): string {
   return keySet(env) ? env.FREE_MODELS_FALLBACK?.trim().toLowerCase() || "off" : "off (no key)";
 }
 
+/** What tokens of the model cost at the highest price they can get. */
+const highestMicros = (prices: FallbackPrices, inputTokens: number, outputTokens: number): number => {
+  const { cacheWrite, longOver, longPrompt, longCompletion } = prices.extra ?? { cacheWrite: 1, longOver: Infinity, longPrompt: 1, longCompletion: 1 };
+  const long = inputTokens > longOver;
+  return Math.ceil(inputTokens * prices.prompt * cacheWrite * (long ? longPrompt : 1) + outputTokens * prices.completion * (long ? longCompletion : 1));
+};
+
 /**
  * What a call may cost, in micros, held before it goes: its text at
  * `BYTES_PER_TOKEN` and its images, at the price ceiling with nothing cached,
@@ -180,13 +187,10 @@ export function fallbackCeilingLabel(env: GravityEnv): string {
  */
 function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxInputTokens: number; maxTokens: number }): HoldCost {
   const withAnswer = (tokens: number) => Math.ceil(sent.inputTokens * prices.prompt + tokens * prices.completion);
-  const input = Math.min(sent.maxInputTokens, MAX_CONTEXT_TOKENS);
-  const { cacheWrite, longOver, longPrompt, longCompletion } = prices.extra ?? { cacheWrite: 1, longOver: Infinity, longPrompt: 1, longCompletion: 1 };
-  const long = input > longOver;
   return {
     usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)),
     most: withAnswer(sent.maxTokens),
-    ceiling: Math.ceil(input * prices.prompt * cacheWrite * (long ? longPrompt : 1) + sent.maxTokens * prices.completion * (long ? longCompletion : 1)),
+    ceiling: highestMicros(prices, Math.min(sent.maxInputTokens, MAX_CONTEXT_TOKENS), sent.maxTokens),
   };
 }
 
@@ -204,7 +208,8 @@ const generationIdOf = (answer: Response): string | null => {
 };
 
 /** What the upstream billed for an answer, in micros; null: it has no record of it (yet). Throws when it couldn't say. */
-async function billedMicros(env: GravityEnv, generationId: string): Promise<number | null> {
+async function billedMicros(env: GravityEnv, generationId: string | null): Promise<number | null> {
+  if (!generationId) throw new Error("the answer named no record");
   const answer = await fetch(`${FALLBACK_BASE}/generation?id=${encodeURIComponent(generationId)}`, {
     headers: { authorization: `Bearer ${env.OPENROUTER_FREE_MODELS_KEY!.trim()}`, accept: "application/json" },
     signal: AbortSignal.timeout(RECORD_TIMEOUT_MS),
@@ -218,26 +223,33 @@ async function billedMicros(env: GravityEnv, generationId: string): Promise<numb
 /**
  * The minute cron: each answer that ended without its cost, settled to what
  * the upstream billed for it. With no record after `RECORD_WAIT_MS` it was
- * never billed, and costs nothing; while the upstream can't say, it waits as
- * long, then counts at its guess.
+ * never billed, and costs nothing. While the upstream can't say, the bill is
+ * unknown and not small: the hold keeps its whole room in that day of every
+ * account, and is read again each minute until the day is over. Only then does
+ * it count at its guess.
  */
 export async function settleStoppedCalls(env: GravityEnv, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   if (!keySet(env)) return;
-  const parked = await parkedHolds(env, RECORDS_PER_TICK);
+  const parked = await parkedHolds(env, now - RECORD_WAIT_MS, RECORDS_PER_TICK);
   if (!parked.length) return;
   const settings = await readCloudSettings(env);
+  let unread = 0;
   await Promise.all(parked.map(async (hold) => {
     const waited = now - hold.stoppedAt >= RECORD_WAIT_MS;
     let micros: number | null;
     try {
       micros = (await billedMicros(env, hold.generationId)) ?? (waited ? 0 : null);
-    } catch (error) {
+    } catch {
       if (!waited) return;
-      reportCloudFailure("cloud.free_models.record_unread", { message: error instanceof Error ? error.message : "unknown" });
+      unread += 1;
+      if (hold.day === utcDay(now)) return;
       micros = hold.micros;
     }
     if (micros !== null) await settleFallback(env, hold, hold.alias, micros, settings, now, waitUntil);
   }));
+  if (!unread) return;
+  logCloud("cloud.free_models.record_unread", { holds: unread });
+  await reportOutage(env, "cloud.free_models.record_unread", { holds: unread, provider: "openrouter" }, now, { key: "free_models_records", windowMs: RECORD_WAIT_MS });
 }
 
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(2)}`;
@@ -355,16 +367,17 @@ const costMicros = (usd: number): number => Math.ceil(Math.round(usd * 1e9) / 1_
 
 /**
  * A call's real cost in micros: the cost the upstream reported in its usage
- * (`usage.cost`, dollars), or with none its tokens at the price ceiling.
- * With no usage at all (a stream stopped or broken): the request's estimated
- * input tokens and the answer's text bytes (a stream's content, reasoning
- * and tool calls; a plain answer's whole body) as tokens, at the ceiling.
+ * (`usage.cost`, dollars), or with none its tokens at the highest price they
+ * can get. With no usage at all (a stream stopped or broken), a guess until
+ * the upstream's record says more (`settleStoppedCalls`): the request's
+ * estimated input tokens and the answer's text bytes (a stream's content,
+ * reasoning and tool calls; a plain answer's whole body) as tokens.
  */
 function realCostMicros(prices: FallbackPrices, usage: Record<string, unknown> | null, sent: { inputTokens: number; answerBytes: number }): number {
   if (usage && typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) return costMicros(usage.cost);
   if (usage) {
     reportCloudFailure("cloud.free_models.cost_missing", { model: prices.model });
-    return Math.ceil(tokenCount(usage.prompt_tokens ?? usage.input_tokens) * prices.prompt + tokenCount(usage.completion_tokens ?? usage.output_tokens) * prices.completion);
+    return highestMicros(prices, tokenCount(usage.prompt_tokens ?? usage.input_tokens), tokenCount(usage.completion_tokens ?? usage.output_tokens));
   }
   return Math.ceil(sent.inputTokens * prices.prompt + (sent.answerBytes / BYTES_PER_TOKEN) * prices.completion);
 }
@@ -524,7 +537,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
   const generationId = generationIdOf(answer);
   const ended = (usage: Record<string, unknown> | null, answerBytes: number) => call.keep((async () => {
     const micros = realCostMicros(prices, usage, { inputTokens: sent.inputTokens, answerBytes });
-    await (!usage && generationId
+    await (!usage
       ? parkHold(env, hold, model.alias, generationId, micros, Date.now())
       : settleFallback(env, hold, model.alias, micros, call.settings, Date.now(), defer))
       .catch((error: unknown) => {
