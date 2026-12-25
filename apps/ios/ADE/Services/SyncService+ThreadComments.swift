@@ -117,6 +117,9 @@ struct ThreadCommentOutboxSession {
   var tasks: [UUID: Task<Void, Never>] = [:]
   var retryTask: Task<Void, Never>?
   var retryAttempt = 0
+  /// A send woke the chat's computer, and its list has not come since: `host`
+  /// may miss a guest's edit or another device's send.
+  var unreadSinceWake = false
 
   var hasUnsyncedWork: Bool {
     !changes.isEmpty || !deletedClientIds.isEmpty || locals.contains { $0.failure == nil }
@@ -464,10 +467,11 @@ extension SyncService {
     let sessionId = sending.sessionId
     let intendedIds = Set(sending.comments.map(\.id))
     // One the host refused since the tap is no longer pending, and still stops the send below.
+    // A read that failed after the last wake is owed too.
     guard hasPendingThreadCommentSync(sessionId: sessionId)
+      || threadCommentSession(sessionId).unreadSinceWake
       || threadCommentSession(sessionId).locals.contains(where: { intendedIds.contains($0.comment.id) })
     else { return }
-    var wokeForSend = false
     if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // A deleted computer took its comments with it; its chat still queues the text.
       if cloudServerInstance(fleetKey: key.machineKey)?.isGone == true { return }
@@ -475,8 +479,6 @@ extension SyncService {
       if savedCloudChatAccountKey(forThreadKey: key) != nil, let failure = cloudWakeFailure(fleetKey: key.machineKey) {
         throw threadCommentUserError(47, failure)
       }
-      // Still no link: the send wakes it again, and reads the comments then.
-      wokeForSend = savedCloudChatAccountKey(forThreadKey: key) == nil
     }
     let deadline = Date().addingTimeInterval(timeoutSeconds)
     // Two passes: a try from before the link came back may still have to fail.
@@ -508,20 +510,27 @@ extension SyncService {
     if session.locals.contains(where: { intendedIds.contains($0.comment.id) }) || hasBlockingChange {
       throw threadCommentsUnsyncedError()
     }
-    if wokeForSend { try await readThreadCommentsAfterWake(sessionId: sessionId) }
+    // Still no link: the send wakes it again, and reads the comments then.
+    if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil { return }
+    try await readThreadCommentsAfterWake(sessionId: sessionId)
+  }
+
+  func noteThreadCommentsUnreadAfterWake(sessionId: String) {
+    mutateThreadCommentSession(sessionId) { $0.unreadSinceWake = true }
   }
 
   /// A send that woke the chat's computer reads its comments before
-  /// `confirmThreadCommentsForSend`: the phone's list is from before the sleep,
-  /// and a guest's edit or another device's send may be missing from it. The
-  /// host skips such a comment without a word, so an unread list stops the send.
+  /// `confirmThreadCommentsForSend`, unless the computer's own list came first.
+  /// The host skips a comment that changed without a word, so an unread list
+  /// stops the send.
   func readThreadCommentsAfterWake(sessionId: String) async throws {
+    guard threadCommentSession(sessionId).unreadSinceWake else { return }
     do {
       // A live update or a save can overtake a read.
       for _ in 0..<3 {
         if try await refreshThreadComments(sessionId: sessionId) { return }
       }
-      threadCommentLog.error("read after wake kept being overtaken session=\(sessionId, privacy: .public)")
+      threadCommentLog.error("read after wake showed no list session=\(sessionId, privacy: .public)")
     } catch {
       threadCommentLog.error("read after wake failed: \(error.localizedDescription, privacy: .public)")
       CrashReporting.capture(error, context: ["area": "thread-comments.wake-read"])
@@ -565,6 +574,7 @@ extension SyncService {
       uniquingKeysWith: { first, _ in first }
     )
     mutateThreadCommentSession(sessionId) { session in
+      session.unreadSinceWake = false
       for (commentId, change) in session.changes where !session.working.contains(commentId) {
         if let host = hostById[commentId], !change.isStale(for: host), !change.isApplied(to: host) {
           session.changes[commentId]?.clientId = host.clientId

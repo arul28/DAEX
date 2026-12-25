@@ -22892,7 +22892,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // is actually deleted.
       return cloudServerInstance(fleetKey: fleetKey).map { !$0.isGone } ?? false
     }()
-    var wokeForSend = false
     if (attachments ?? []).isEmpty,
        !threadCommentsNeedComputer,
        let key = chatThreadKey(for: sessionId),
@@ -22910,7 +22909,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       case .routeMissing:
         // An older computer with no queue.
         await wakeSavedCloudChatComputer(key, reason: .userMessage)
-        wokeForSend = true
       }
     } else if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // Files and thread comments ride a live link only: wake the computer first.
@@ -22924,14 +22922,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
             ?? "This chat's \(Brand.cloudName) computer didn't wake. Your message is still here; try again.",
         ])
       }
-      wokeForSend = true
     }
     // No queue took the picks. Also when `flushThreadCommentsForSend` woke the
     // computer already, and the chat reads live by now.
     if let key = chatThreadKey(for: sessionId) {
       try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
     }
-    if wokeForSend, let sendingThreadComments {
+    if let sendingThreadComments {
       try await readThreadCommentsAfterWake(sessionId: sessionId)
       try confirmThreadCommentsForSend(
         sendingThreadComments,
@@ -37585,6 +37582,7 @@ extension SyncService: ChatThreadTransport {
   /// computer and wait for it. The focused computer wakes through its own
   /// link; the fleet never dials it.
   func wakeSavedCloudChatComputer(_ key: ChatThreadKey, reason: CloudWakeReason) async {
+    noteThreadCommentsUnreadAfterWake(sessionId: key.sessionId)
     _ = await wakeCloudComputer(
       fleetKey: key.machineKey,
       reason: reason,

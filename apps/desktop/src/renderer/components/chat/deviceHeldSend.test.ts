@@ -20,7 +20,7 @@ import {
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
 } from "./threadCommentsSend";
-import { beginSendingThreadComments, changeHostThreadComments, clearHostThreadCommentsForTests, setThreadComments, shownThreadComments, visibleThreadComments } from "./threadCommentsState";
+import { beginSendingThreadComments, changeHostThreadComments, clearHostThreadCommentsForTests, readHostThreadComments, setThreadComments, shownThreadComments, visibleThreadComments } from "./threadCommentsState";
 import {
   changeThreadComment,
   createThreadComment,
@@ -685,17 +685,18 @@ describe("prepareDeviceHeldForSend", () => {
       (id) => id === wokePin.targetId,
       { pinFor: vi.fn(async () => wokePin), reached: vi.fn() },
     );
+    const send = () => prepareDeviceHeldForSend({
+      api,
+      sessionId,
+      pin: syntheticPin,
+      attachments: [],
+      carriesComments: true,
+      machineRests: true,
+      machineName: "DAEX Cloud",
+    });
 
     try {
-      await prepareDeviceHeldForSend({
-        api,
-        sessionId,
-        pin: syntheticPin,
-        attachments: [],
-        carriesComments: true,
-        machineRests: true,
-        machineName: "DAEX Cloud",
-      });
+      await send();
       expect(listSpy).toHaveBeenCalledWith({ sessionId }, wokePin);
       expect(deleteSpy).toHaveBeenCalledTimes(1);
       expect(host.list({ sessionId })).toEqual([]);
@@ -713,15 +714,7 @@ describe("prepareDeviceHeldForSend", () => {
       expect(heldChat(sessionId).changes).toHaveLength(1);
       // Guest edits the comment to rev 1 on the host before Send wakes the computer.
       host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 1" });
-      await expect(prepareDeviceHeldForSend({
-        api,
-        sessionId,
-        pin: syntheticPin,
-        attachments: [],
-        carriesComments: true,
-        machineRests: true,
-        machineName: "DAEX Cloud",
-      })).rejects.toThrow(/guest.*comment.*changed/i);
+      await expect(send()).rejects.toThrow(/guest.*comment.*changed/i);
       expect(heldChat(sessionId).changes).toEqual([]);
       expect(visibleThreadComments(sessionId)).toMatchObject([
         { id: guestComment.id, body: "Edited rev 1", revision: 1, includeInNextSend: false },
@@ -733,20 +726,34 @@ describe("prepareDeviceHeldForSend", () => {
       setThreadComments(sessionId, host.list({ sessionId }));
       const atEnter = visibleThreadComments(sessionId);
       host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 2" });
-      const send = () => prepareDeviceHeldForSend({
-        api,
-        sessionId,
-        pin: syntheticPin,
-        attachments: [],
-        carriesComments: true,
-        machineRests: true,
-        machineName: "DAEX Cloud",
-      });
       expect((await send()).pin).toBe(wokePin);
       expect(guestCommentsForNextSend(atEnter, visibleThreadComments(sessionId))).toEqual({ picks: [], changed: true });
       // Unread, it stops: the host would skip the comment without a word.
       listSpy.mockRejectedValueOnce(new Error("The computer refused the read."));
       await expect(send()).rejects.toThrow(/^Not sent\./);
+      // The next send owes that read, also when the pane reads the woken computer at the same time and slower.
+      const newest = host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 3" });
+      let answerPane = () => {};
+      let paneRead: Promise<boolean> | null = null;
+      listSpy.mockImplementationOnce(async (args) => {
+        paneRead = readHostThreadComments(sessionId, async () => {
+          await new Promise<void>((resolve) => { answerPane = resolve; });
+          return host.list(args);
+        });
+        queueMicrotask(() => queueMicrotask(() => answerPane()));
+        return host.list(args);
+      });
+      await prepareDeviceHeldForSend({
+        api,
+        sessionId,
+        pin: wokePin,
+        attachments: [],
+        carriesComments: true,
+        machineRests: false,
+        machineName: "DAEX Cloud",
+      });
+      expect(paneRead).not.toBeNull();
+      expect(visibleThreadComments(sessionId)).toEqual([newest]);
     } finally {
       resetThreadCommentsForTests(sessionId);
       fs.rmSync(dir, { recursive: true, force: true });

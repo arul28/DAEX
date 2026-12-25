@@ -10,6 +10,7 @@ import { hasHeldAttachments, isHeldAttachmentPath, stageHeldAttachments } from "
 import { GUEST_COMMENT_CHANGED_NOT_SENT, isThreadCommentRevisionChanged } from "./threadCommentErrors";
 import { threadCommentsHeldOnDevice } from "./threadCommentsHeldOnDevice";
 import { handOverHeldThreadComments } from "./threadCommentsSend";
+import { markThreadCommentsUnread, threadCommentsUnread } from "./threadCommentsState";
 import { reconcileThreadComments } from "./threadCommentsSync";
 import { BRAND } from "../../../shared/brand";
 
@@ -192,8 +193,10 @@ export async function prepareDeviceHeldForSend(args: {
   // The list shown is from before the computer went to sleep: a guest's edit or
   // another device's send may be missing from it, and the host skips such a
   // comment without a word. The send wakes the computer anyway.
+  // A read that failed is owed by the next send too, when the computer is awake.
   const { threadComments } = api;
-  if (sessionId && args.carriesComments && (args.machineRests || isAccountAnsweredPin(pin)) && threadComments) {
+  if (sessionId && args.carriesComments && (args.machineRests || isAccountAnsweredPin(pin))) markThreadCommentsUnread(sessionId);
+  if (sessionId && args.carriesComments && threadComments && threadCommentsUnread(sessionId)) {
     let readError: unknown;
     try {
       await onSendMachine(async (callPin) => {
