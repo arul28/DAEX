@@ -55,6 +55,7 @@ export function useWorkFocusQueueReport({
   busySubagentParentIds,
   excludedSessionIds,
   excludedFromUngroupedLaneIds,
+  laneOwnedOutsideLaneIds,
   unfoldedGroupSessionIds,
   activeLeadSessionIds,
   nowMs,
@@ -81,8 +82,10 @@ export function useWorkFocusQueueReport({
   busySubagentParentIds?: ReadonlySet<string>;
   /** Sessions folded intact inside a Working Workstream Group (never shown in the Focus queue). */
   excludedSessionIds?: ReadonlySet<string>;
-  /** Sessions owned by a Workstream Group or the Leads shelf (never evaluated in ungrouped lane Focus passes). */
+  /** Sessions owned by a live Workstream Group or active Lead (never evaluated in ungrouped lane Focus passes). */
   excludedFromUngroupedLaneIds?: ReadonlySet<string>;
+  /** Lane-shape ownership set (without `liveGroupRootIds`) so asking nested children of quiet/remote-nested parents are rescued even if their host lane folded. */
+  laneOwnedOutsideLaneIds?: ReadonlySet<string>;
   /** Sessions anchored upstairs inside an unfolded Workstream Group (keep in Focus even if their lane folded). */
   unfoldedGroupSessionIds?: ReadonlySet<string>;
   /** Active Leads anchored on the top Leads shelf plus their tucked subagents/shells (keep in Focus even if an unrelated chat in their origin lane folded). */
@@ -105,19 +108,20 @@ export function useWorkFocusQueueReport({
       if (!row.binding) continue;
       const binding = row.binding;
       const compositeLaneId = `${row.machineId}:${row.lane.id}`;
-      const { ungrouped, unfoldedGroup, leads } = selectFocusQueueSlices({
+      const { ungrouped, unfoldedGroup, leads, rescuedNested } = selectFocusQueueSlices({
         sessions: row.sessions,
         skipUngrouped: foldedForeignLaneIds.has(compositeLaneId),
         excludedFromUngroupedIds: excludedFromUngroupedLaneIds,
+        laneOwnedOutsideIds: laneOwnedOutsideLaneIds,
         unfoldedGroupIds: unfoldedGroupSessionIds,
         activeLeadOwnedIds: activeLeadSessionIds,
       });
-      if (ungrouped.length + unfoldedGroup.length + leads.length === 0) continue;
+      if (ungrouped.length + unfoldedGroup.length + leads.length + rescuedNested.length === 0) continue;
       const filingBuckets = filingBucketsFor(row.sessions);
       const nestedSessionIds = foreignNesting.get(compositeLaneId)?.excludedTopLevelIds ?? EMPTY_ID_SET;
       const byId = new Map(row.sessions.map((session) => [session.id, session] as const));
       const rowBuckets = appendFocusQueueSlices({
-        slices: [ungrouped, unfoldedGroup, leads],
+        slices: [ungrouped, unfoldedGroup, leads, rescuedNested],
         filingBuckets,
         laneWaiting: () => false,
         seenAtBySessionId,
@@ -131,7 +135,7 @@ export function useWorkFocusQueueReport({
     const combined = [...urgent, ...done];
     if (!excludedSessionIds || excludedSessionIds.size === 0) return combined;
     return combined.filter((item) => !excludedSessionIds.has(item.session.id));
-  }, [active, activeLeadSessionIds, busySubagentParentIds, excludedFromUngroupedLaneIds, excludedSessionIds, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, localBuckets, localSessions, nowMs, seenAtBySessionId, unfoldedGroupSessionIds]);
+  }, [active, activeLeadSessionIds, busySubagentParentIds, excludedFromUngroupedLaneIds, excludedSessionIds, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, laneOwnedOutsideLaneIds, localBuckets, localSessions, nowMs, seenAtBySessionId, unfoldedGroupSessionIds]);
   // Every field a tile's header reads, plus the machine it routes to and its urgency tier.
   const key = items
     .map(({ session, binding, urgent }) => [
