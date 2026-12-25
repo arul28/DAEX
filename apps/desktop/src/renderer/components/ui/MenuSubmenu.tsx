@@ -268,6 +268,7 @@ export function MenuSubmenu({
           <div
             ref={panelRef}
             role="menu"
+            tabIndex={-1}
             className={panelClassName ?? "ade-liquid-glass-menu py-1"}
             style={{
               position: "absolute",
@@ -344,15 +345,18 @@ export function focusHoveredMenuItem(event: React.PointerEvent<HTMLDivElement>):
   if (event.pointerType === "touch" || !(event.target instanceof Element)) return;
   const panel = event.currentTarget;
   const row = event.target.closest<HTMLElement>('button, [role="menuitem"]');
-  if (!row || row === document.activeElement || row.closest(MENU_SURFACE_SELECTOR) !== panel) return;
-  if (row.matches(':disabled, [aria-disabled="true"]') || hasActiveEditorIn(panel)) return;
-  row.focus({ preventScroll: true });
+  if (!row || row.closest(MENU_SURFACE_SELECTOR) !== panel) return;
+  // A disabled row cannot take focus. Keep arrow navigation in this panel
+  // without leaving Enter armed on the previously hovered command.
+  const target = row.matches(':disabled, [aria-disabled="true"]') ? panel : row;
+  if (target === document.activeElement || hasActiveEditorIn(panel)) return;
+  target.focus({ preventScroll: true });
 }
 
 /** The panel's own enabled rows; a nested submenu's rows are its own. */
 function focusableItems(panel: HTMLElement | null): HTMLElement[] {
   if (!panel) return [];
-  return Array.from(panel.querySelectorAll<HTMLElement>("button:not([disabled])"))
+  return Array.from(panel.querySelectorAll<HTMLElement>('button:not(:disabled, [aria-disabled="true"])'))
     .filter((item) => item.closest("[role='menu']") === panel);
 }
 

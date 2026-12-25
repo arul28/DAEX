@@ -162,7 +162,7 @@ function EntryRows({
                 data-ph-unmask=""
                 className={
                   (entry.danger ? DESTRUCTIVE_ITEM_CLASS : MENU_ITEM_CLASS)
-                  + (entry.disabled ? " pointer-events-none opacity-40" : "")
+                  + (entry.disabled ? " cursor-not-allowed opacity-40 disabled:hover:bg-transparent" : "")
                 }
                 onClick={() => {
                   onClose();
@@ -245,7 +245,7 @@ export function ContextMenu({
 function menuRows(panel: HTMLElement): HTMLElement[] {
   const ownMenu = panel.getAttribute("role") === "menu" ? panel : null;
   return Array.from(
-    panel.querySelectorAll<HTMLElement>("button:not([disabled]), [role='menuitem']:not([disabled]):not([aria-disabled='true'])"),
+    panel.querySelectorAll<HTMLElement>(":is(button, [role='menuitem']):not([disabled], [aria-disabled='true'])"),
   ).filter((row) => row.offsetParent !== null && row.closest("[role='menu']") === ownMenu);
 }
 
