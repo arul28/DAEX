@@ -596,11 +596,21 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
   @MainActor
   func testCurrentLeadSnapshotAndGeneratedLeadPrecedenceRespectAuthoritativeNullAndRosterOnlyLeads() throws {
     let activeProjectIdKey = "ade.sync.activeProjectId"
+    let activeProjectRootPathKey = "ade.sync.activeProjectRootPath"
     let previousActiveProjectId = UserDefaults.standard.object(forKey: activeProjectIdKey)
+    let previousActiveProjectRootPath = UserDefaults.standard.object(forKey: activeProjectRootPathKey)
     UserDefaults.standard.set("proj-open", forKey: activeProjectIdKey)
+    UserDefaults.standard.set("/tmp/open", forKey: activeProjectRootPathKey)
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ade-lead-precedence-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let db = DatabaseService(baseURL: dir)
+    try db.executeSqlForTesting("""
+      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at) values
+      ('proj-open', '/tmp/open', 'Open', 'main', '2026-12-25T09:00:00.000Z', '2026-12-25T09:00:00.000Z');
+    """)
+    db.setActiveProjectId("proj-open")
+    let lane = RemoteRosterLane(id: "lane-1", name: "Main", color: "#3b82f6", icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    try db.replaceLaneSnapshots([lane])
     let sync = SyncService(database: db)
     defer {
       sync.disconnect(clearCredentials: false)
@@ -611,15 +621,13 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
       } else {
         UserDefaults.standard.removeObject(forKey: activeProjectIdKey)
       }
+      if let previousActiveProjectRootPath {
+        UserDefaults.standard.set(previousActiveProjectRootPath, forKey: activeProjectRootPathKey)
+      } else {
+        UserDefaults.standard.removeObject(forKey: activeProjectRootPathKey)
+      }
     }
-
-    try db.executeSqlForTesting("""
-      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at) values
-      ('proj-open', '/tmp/open', 'Open', 'main', '2026-12-25T09:00:00.000Z', '2026-12-25T09:00:00.000Z');
-    """)
-    db.setActiveProjectId("proj-open")
-    let lane = RemoteRosterLane(id: "lane-1", name: "Main", color: "#3b82f6", icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
-    try db.replaceLaneSnapshots([lane])
+    XCTAssertEqual(sync.activeProjectId, "proj-open")
 
     let rosterLead = createDefaultLeadConfig(seed: "roster-lead", promotedAt: "2026-12-25T09:00:00Z")
     let project = RemoteRosterProject(
@@ -657,24 +665,55 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
     )
     sync.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [project]))
 
-    // Open-project roster-only Lead (no SQLite row yet) resolves via focused open-project roster.
+    // Open-project roster-only Lead (no SQLite row yet) resolves via focused open-project roster,
+    // and ignores a copied `.ade` folder on another connected machine with the same session id.
+    let copiedOtherMachine = MachineFleet.Machine(
+      machineKey: "mac-other",
+      name: "Other Mac",
+      state: .live,
+      projects: [
+        RemoteRosterProject(
+          projectId: "proj-copy",
+          rootPath: "/tmp/copy",
+          displayName: "Copy",
+          iconDataUrl: nil,
+          lastOpenedAt: nil,
+          booted: true,
+          runningCount: 0,
+          attentionCount: 0,
+          lanes: [],
+          chats: [
+            RemoteRosterChat(
+              id: "roster-only-lead",
+              laneId: "lane-1",
+              title: "Copied Non-Lead",
+              provider: "claude",
+              model: nil,
+              toolType: "claude-chat",
+              status: .idle,
+              lead: nil
+            ),
+          ]
+        ),
+      ],
+      rosterRevision: 1,
+      lastUpdateAt: nil,
+      isPinned: false
+    )
     XCTAssertEqual(sync.currentLeadSnapshot(sessionId: "roster-only-lead"), .listed(rosterLead))
     XCTAssertEqual(sync.currentLead(sessionId: "roster-only-lead"), rosterLead)
+    XCTAssertEqual(sync.fleetLeadSnapshot(sessionId: "roster-only-lead", machines: [copiedOtherMachine]), .unlisted)
 
     // Authoritative SQLite row with `lead_json = NULL` overrides stale non-nil `rosterChat.lead`.
     let demotedRow = makeTestSession(id: "demoted-local-lead", laneId: "lane-1", lead: nil)
     try db.replaceTerminalSessions([demotedRow])
     XCTAssertEqual(sync.currentLeadSnapshot(sessionId: "demoted-local-lead"), .listed(nil))
     XCTAssertNil(sync.currentLead(sessionId: "demoted-local-lead"))
-
-    // Pure persistence-gate contract: SQLite `lead == nil` overrides stale roster Lead;
-    // roster update is skipped only on clean conditional reject, never on DB failure.
-    XCTAssertNil(syncEffectiveLeadForGeneration(localRowExists: true, localLead: nil, rosterLead: rosterLead))
-    XCTAssertEqual(syncEffectiveLeadForGeneration(localRowExists: false, localLead: nil, rosterLead: rosterLead), rosterLead)
-    XCTAssertFalse(syncShouldUpdateRosterAfterGeneratedLead(localRowExisted: true, dbChanged: false, dbFailed: false))
-    XCTAssertTrue(syncShouldUpdateRosterAfterGeneratedLead(localRowExisted: true, dbChanged: false, dbFailed: true))
-    XCTAssertTrue(syncShouldUpdateRosterAfterGeneratedLead(localRowExisted: true, dbChanged: true, dbFailed: false))
-    XCTAssertTrue(syncShouldUpdateRosterAfterGeneratedLead(localRowExisted: false, dbChanged: false, dbFailed: false))
+    XCTAssertFalse(try db.updateSessionLeadIfNonNil(sessionId: "demoted-local-lead", to: rosterLead))
+    XCTAssertNil(db.fetchSession(id: "demoted-local-lead")?.lead)
+    // Closed database throws rather than silently looking like a non-Lead CAS reject.
+    db.close()
+    XCTAssertThrowsError(try db.updateSessionLeadIfNonNil(sessionId: "demoted-local-lead", to: rosterLead))
   }
 
   func testHiddenNestedLeadShellDrawersRemapAndChatInfoKeepsActiveSameLaneLead() {
@@ -758,15 +797,36 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
     XCTAssertEqual(laneBGroup?.isQuiet, true)
     XCTAssertEqual(laneBGroup?.inWorkingShelf, false)
 
-    // Active same-lane promoted subagent Lead stays listed in its spawner's Chat Info,
-    // while an archived cross-lane Lead (via `archivedSessionIds`) drops out of `managed`.
+    // Active same-lane promoted subagent Leads (direct and grandchild via non-Lead)
+    // stay listed in their spawner's Chat Info, while an archived cross-lane Lead
+    // (via `archivedSessionIds`) drops out of `managed`.
     let activeSameLaneLead = makeTestSession(
       id: "lead-active-same",
       laneId: "lane-a",
       status: "running",
       runtimeState: "running",
+      startedAt: "2026-12-25T09:01:00Z",
       spawnKind: .subagent,
       parentId: "outer",
+      lead: leadConfig
+    )
+    let middleSubagent = makeTestSession(
+      id: "sub-middle",
+      laneId: "lane-a",
+      status: "running",
+      runtimeState: "running",
+      startedAt: "2026-12-25T09:02:00Z",
+      spawnKind: .subagent,
+      parentId: "outer"
+    )
+    let grandchildActiveLead = makeTestSession(
+      id: "lead-active-grandchild",
+      laneId: "lane-a",
+      status: "running",
+      runtimeState: "running",
+      startedAt: "2026-12-25T09:03:00Z",
+      spawnKind: .subagent,
+      parentId: "sub-middle",
       lead: leadConfig
     )
     let crossLaneLead = makeTestSession(
@@ -780,23 +840,23 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
     )
     let roster = workChatChildRoster(
       parentId: "outer",
-      sessions: [outer, activeSameLaneLead, crossLaneLead],
+      sessions: [outer, activeSameLaneLead, middleSubagent, grandchildActiveLead, crossLaneLead],
       chatSummaries: [:],
       archivedSessionIds: [],
       focusedMachineKey: "mac-1",
       now: now
     )
-    XCTAssertEqual(roster.filed.map(\.id), ["lead-active-same"])
+    XCTAssertEqual(roster.filed.map(\.id), ["lead-active-same", "sub-middle", "lead-active-grandchild"])
     XCTAssertEqual(roster.managed.map(\.id), ["lead-cross-lane"])
     let archivedRoster = workChatChildRoster(
       parentId: "outer",
-      sessions: [outer, activeSameLaneLead, crossLaneLead],
+      sessions: [outer, activeSameLaneLead, middleSubagent, grandchildActiveLead, crossLaneLead],
       chatSummaries: [:],
       archivedSessionIds: ["lead-cross-lane"],
       focusedMachineKey: "mac-1",
       now: now
     )
-    XCTAssertEqual(archivedRoster.filed.map(\.id), ["lead-active-same"])
+    XCTAssertEqual(archivedRoster.filed.map(\.id), ["lead-active-same", "sub-middle", "lead-active-grandchild"])
     XCTAssertTrue(archivedRoster.managed.isEmpty)
   }
 

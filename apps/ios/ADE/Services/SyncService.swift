@@ -18100,6 +18100,21 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return machineFleet?.connection(for: machineKey)?.supportsAction("work.setLead") == true
   }
 
+  /// Whether `sessionId` is present in the phone's currently open project
+  /// (either in local SQLite or the focused machine's open-project roster).
+  func hasOpenProjectSessionRow(sessionId: String) -> Bool {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty, activeProject != nil || activeProjectId != nil else { return false }
+    if localSession(id: trimmedId) != nil { return true }
+    let openProjectId = activeProject.flatMap { rosterProject(for: $0) }?.projectId ?? activeProjectId ?? ""
+    return rosterChat(
+      trimmedId,
+      machineKey: focusedMachineKey,
+      projectId: openProjectId.isEmpty ? nil : openProjectId,
+      rootPath: activeProjectRootPath
+    ) != nil
+  }
+
   /// The Lead as it is now: this phone's row, else the roster that lists the
   /// chat. Distinguishes confirmed demotion (`.listed(nil)`) from an absent or
   /// sleeping saved-copy roster (`.unlisted`), and never leaks a copied folder's

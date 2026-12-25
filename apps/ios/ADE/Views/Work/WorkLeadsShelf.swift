@@ -751,7 +751,17 @@ struct WorkLeadCustomizeSheet: View {
     self.session = session
     self.onChanged = onChanged
     let service = SyncService.shared
-    let initial = service?.currentLead(sessionId: session.id) ?? session.lead
+    let initial: SessionLeadConfig?
+    if let service {
+      switch service.currentLeadSnapshot(sessionId: session.id) {
+      case .listed(let lead):
+        initial = lead
+      case .unlisted:
+        initial = session.lead
+      }
+    } else {
+      initial = session.lead
+    }
     _draft = State(initialValue: LeadAvatarDraft(lead: initial, seed: leadAvatarSeed(title: session.title, sessionId: session.id)))
     _lastSyncedLead = State(initialValue: initial)
   }
@@ -865,7 +875,7 @@ struct WorkLeadCustomizeSheet: View {
 
   @MainActor
   private func demote() {
-    guard !demoting, !saving, !requesting, liveLead != nil else { return }
+    guard !demoting, !saving, !requesting, !isConfirmedDemoted else { return }
     demoting = true
     errorMessage = nil
     Task {
@@ -885,6 +895,7 @@ struct WorkLeadCustomizeSheet: View {
   var body: some View {
     let snapshot = liveLeadSnapshot
     let live: SessionLeadConfig? = if case .listed(let lead) = snapshot { lead } else { nil }
+    let isDemoted = snapshot == .listed(nil)
     let effectiveLead = live ?? lastSyncedLead ?? session.lead
     let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
     NavigationStack {
@@ -910,7 +921,7 @@ struct WorkLeadCustomizeSheet: View {
           }
           .buttonStyle(.bordered)
           .tint(ADEColor.danger)
-          .disabled(live == nil || demoting || saving || requesting)
+          .disabled(isDemoted || demoting || saving || requesting)
         }
         .padding(16)
       }
@@ -965,11 +976,11 @@ struct WorkLeadCustomizeSheet: View {
           Button("Done") { dismiss() }
         }
       }
-      .onChange(of: snapshot) { _, now in
+      .onChange(of: snapshot, initial: true) { _, now in
         switch now {
         case .listed(let lead):
           guard let lead else {
-            if lastSyncedLead != nil && !demoting { dismiss() }
+            if !demoting { dismiss() }
             return
           }
           guard lead != lastSyncedLead, !saving, !requesting else { return }
@@ -993,7 +1004,7 @@ struct WorkLeadCustomizeSheet: View {
           lastObserved = observed
           if case .listed(let lead) = observed {
             guard let lead else {
-              if lastSyncedLead != nil && !demoting { dismiss() }
+              if !demoting { dismiss() }
               continue
             }
             if lead != lastSyncedLead && !saving && !requesting {

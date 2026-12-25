@@ -711,9 +711,10 @@ func buildWorkRootSessionPresentation(
       : []
     let rootOwnedIds = topLevelGroupedIds.union(workStreamGroupedIds).union(activeShelfLeadIds)
     // Any unarchived Lead owns its nested descendants and attached CLIs outside
-    // their host lanes (matching desktop `collectOwnedOutsideLaneIds`), while a
-    // top-level quiet Lead itself stays in `laneQuietReferenceSessions` so its
-    // own lane retains its settled/snoozed placement.
+    // their host lanes (matching desktop's lane-shape ownership intent across
+    // both same-roster and cross-machine nested Leads), while a top-level quiet
+    // Lead itself stays in `laneQuietReferenceSessions` so its own lane retains
+    // its settled/snoozed placement.
     let visibleLeadIds = Set(mergedSessions.compactMap { session -> String? in
       guard session.isLead, !archivedSessionIds.contains(session.id) else { return nil }
       let archivedAt = session.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

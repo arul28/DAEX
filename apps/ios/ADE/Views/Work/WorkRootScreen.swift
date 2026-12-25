@@ -4042,7 +4042,7 @@ struct WorkRootListScreen: View, Equatable {
       canDelete: { [syncService] lane in cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService) != nil },
       onStartChat: startChatInLane,
       onToggleWorkPin: toggleWorkPin,
-      isWorkPinned: { [pinned = workPinnedLaneIds] in pinned.contains($0.id) },
+      isWorkPinned: { workPinnedLaneIds.contains($0.id) },
       onOpenInWeb: openLaneInWeb,
       onCopyLaneLink: copyLaneLink,
       onCopyBranchLink: copyLaneBranchLink,

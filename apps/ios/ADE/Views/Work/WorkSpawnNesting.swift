@@ -866,16 +866,34 @@ func workChatChildRoster(
   ).childrenByRootParentId[parentId] ?? []
   var filedIds = Set(filed.map(\.id))
   var appendedActiveSameLaneLead = false
-  // Active same-lane promoted subagent Leads stay on the top Leads shelf
-  // instead of nesting in the Work list, so include them in `filed` here so
-  // their spawner's Chat Info still lists them if the spawn scrolled out.
+  let machineById = Dictionary(machineSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  func sameLaneSubagentFlattensToParent(_ session: TerminalSessionSummary) -> Bool {
+    guard !reportsFromOtherLane(session),
+          workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent,
+          var cursor = workParentChatRowId(workOrchestrationParentId(session, summary: chatSummaries[session.id]))
+    else { return false }
+    var seen: Set<String> = [session.id]
+    while seen.insert(cursor).inserted {
+      if cursor == parentId { return true }
+      guard let ancestor = machineById[cursor],
+            !ancestor.isLead,
+            !reportsFromOtherLane(ancestor),
+            workSpawnKind(ancestor, summary: chatSummaries[ancestor.id]) == .subagent,
+            let next = workParentChatRowId(workOrchestrationParentId(ancestor, summary: chatSummaries[ancestor.id]))
+      else { return false }
+      cursor = next
+    }
+    return false
+  }
+  // Active same-lane promoted subagent Leads (including grandchildren through
+  // non-Lead same-lane subagents) stay on the top Leads shelf instead of
+  // nesting in the Work list, so include them in `filed` here so their
+  // spawner's Chat Info still lists them if the spawn scrolled out.
   for session in machineSessions where session.id != parentId
     && !filedIds.contains(session.id)
     && session.isLead
     && !isArchived(session)
-    && !reportsFromOtherLane(session)
-    && workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent
-    && workParentChatRowId(workOrchestrationParentId(session, summary: chatSummaries[session.id])) == parentId
+    && sameLaneSubagentFlattensToParent(session)
   {
     filedIds.insert(session.id)
     filed.append(session)
