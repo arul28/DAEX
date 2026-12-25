@@ -2149,7 +2149,9 @@ card included, each has a $0.50 daily bar on DAEX Free Models. It is written
 from the person's own devices only (a chat reported open; a new computer,
 hosted project, iPhone or automation), never from DAEX Cloud's network, and an
 owner's block with `blockIp` reads it: `networkBlocked` in its answer says
-whether one was known.
+whether one was known. The migration fills it with the unverified accounts'
+week before it, except addresses noted once the account had a cloud computer:
+those can be DAEX Cloud's own.
 Paid accounts and ones the owner exempted (`free_github_exempt`) are not held.
 
 ## Referrals and the free plan

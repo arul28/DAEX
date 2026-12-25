@@ -29,6 +29,13 @@ create table if not exists cloud_free_ip_accounts (
 );
 create index if not exists cloud_free_ip_accounts_prefix_seen on cloud_free_ip_accounts (ip_prefix_hash, seen_at);
 create index if not exists cloud_free_ip_accounts_user on cloud_free_ip_accounts (user_id, seen_at);
+-- It starts with what the last week already noted, so an owner's block knows the
+-- network of an account not seen since. Only what was noted before the account's
+-- first cloud computer: a later one can be DAEX Cloud's own address, which many
+-- accounts share, and its hash can't tell.
+insert or ignore into cloud_free_ip_accounts (ip_prefix_hash, user_id, seen_at)
+select ip_prefix_hash, user_id, created_at from cloud_unverified_ip_accounts noted
+where not exists (select 1 from cloud_computers c where c.user_id = noted.user_id and c.created_at < noted.created_at);
 
 -- A Free computer that only timers woke since someone last used it: `idle_since`
 -- is its idle clock from before the first of those wakes, which the idle cleanup

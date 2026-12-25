@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { eraseAccountData, recordAccountErasure, runAccountErasureRepeats } from "../src/accountErasure";
 import { githubAppRuntime, saveGrant } from "../src/githubApp/grants";
 import { afterEach, expect, it, vi } from "vitest";
@@ -21,6 +21,7 @@ import { blockAccount } from "../src/cloud/safety";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { d1Over, migratedDb, migrationFiles } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 const user = "user_sync";
@@ -343,6 +344,17 @@ it("more than three Free accounts on one network in a week share the small bar, 
   await seen("free_1", "203.0.113.50", now + 1_200_000);
   await blockAccount(env, null, "free_1", "test", now + 1_200_000, undefined, { blockIp: true });
   expect(rows("select ip_prefix_hash from cloud_blocks where ip_prefix_hash is not null")).toEqual([{ ip_prefix_hash: await clientPrefixHash(env, from("203.0.113.50")) }]);
+
+  // An account last seen before the upgrade keeps its network, unless it had a cloud computer by then: that address may be DAEX Cloud's own.
+  const files = migrationFiles(join(__dirname, "../migrations"));
+  const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0156"))());
+  for (const [id, at] of [["home", now], ["cloud", now - 60_000]] as const) {
+    older.exec("insert into cloud_unverified_ip_accounts values (?, ?, ?)", `net_${id}`, id, now);
+    older.insert("cloud_computers", { instance_id: `i_${id}`, user_id: id, type: "default", cpu: 1, memory_gb: 2, disk_gb: 8, multiplier_milli: 1000, status: "sleeping", status_changed_at: at, created_at: at });
+  }
+  for (const file of files.filter((name) => basename(name) >= "0156")) older.native.exec(readFileSync(file, "utf8"));
+  for (const id of ["home", "cloud"]) await blockAccount({ ...env, DB: older.DB }, null, id, "test", now, undefined, { blockIp: true });
+  expect(older.rows("select user_id, ip_prefix_hash from cloud_blocks order by user_id")).toEqual([{ user_id: "cloud", ip_prefix_hash: null }, { user_id: "home", ip_prefix_hash: "net_home" }]);
 });
 
 it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {
