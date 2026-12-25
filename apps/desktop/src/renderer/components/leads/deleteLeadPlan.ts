@@ -143,7 +143,7 @@ function checkLane(
     outsiders: sessions.filter((session) => !crew.has(session.id)).length,
     running: sessions.filter((session) =>
       !session.chatSessionId
-      && (subagentKeepsParentBusy(session, nowMs) || sessionStatusBucket(canonicalInputFromSummary(session)) === "running"),
+      && (subagentKeepsParentBusy(session, nowMs) || sessionStatusBucket(canonicalInputFromSummary(session, nowMs)) === "running"),
     ).length,
   };
 }
