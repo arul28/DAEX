@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// What a DAEX Lead avatar is doing. There is deliberately no `done` state: a
+/// What a Lead avatar is doing. There is deliberately no `done` state: a
 /// finished Lead rests in `idle` with a happy mood.
 enum LeadAvatarVisualState: String, Equatable, Hashable, CaseIterable, Sendable {
   case idle
@@ -66,7 +66,7 @@ func leadAvatarAppearance(
   )
 }
 
-/// Native SwiftUI `Canvas` renderer for DAEX Lead `open-bot-avatar` identities (zero `WKWebView`).
+/// Native SwiftUI `Canvas` renderer for Lead `open-bot-avatar` identities (zero `WKWebView`).
 ///
 /// Renders:
 /// - Clipped body path from `SvgPathParser` with depth shadow and material finish (`flat`, `fluffy`, `glass`)

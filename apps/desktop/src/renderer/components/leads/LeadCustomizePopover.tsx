@@ -3,6 +3,7 @@ import { MagnifyingGlass, Sparkle, X } from "@phosphor-icons/react";
 import {
   LEAD_AVATAR_CATALOG,
   LEAD_AVATAR_COLOR_PALETTE,
+  LEAD_AVATAR_PROMPT_MAX_CHARS,
   type LeadAvatarCatalogCategory,
   type LeadAvatarConfig,
   type LeadAvatarMaterial,
@@ -40,9 +41,6 @@ const SHAPE_TABS: readonly { id: ShapeTab; label: string }[] = [
   { id: "product", label: "Product" },
   { id: "vibe", label: "Vibe" },
 ];
-
-/** The host keeps this much of a prompt. */
-const PROMPT_MAX_CHARS = 200;
 
 const SECTION_CLASS = "border-t border-fg/[0.06] py-3";
 const SECTION_LABEL_CLASS = "text-[10px] font-medium uppercase tracking-[0.06em] text-muted-fg/65";
@@ -204,7 +202,7 @@ const CustomAvatarForm = React.memo(function CustomAvatarForm({
         placeholder="Describe any character: a sleepy storm cloud, a chunky toy submarine, a cactus in a pot…"
         aria-label="Describe a custom Lead avatar"
         data-testid="lead-avatar-prompt-input"
-        maxLength={PROMPT_MAX_CHARS}
+        maxLength={LEAD_AVATAR_PROMPT_MAX_CHARS}
         className="kit-input block w-full select-text"
         style={{ padding: "10px 12px", fontSize: 13, lineHeight: 1.5 }}
       />
@@ -250,6 +248,8 @@ export function LeadCustomizePopover({
   const lead = useEffectiveSessionLead(session.id, session.lead);
   const title = primarySessionLabel(session);
   const [submitting, setSubmitting] = useState(false);
+  // Also one started before this popover opened.
+  const isGenerating = submitting || lead?.avatar.generating === true;
   // A drawing goes on after the popover closes.
   const mountedRef = useRef(false);
   useEffect(() => {
@@ -293,7 +293,7 @@ export function LeadCustomizePopover({
   );
 
   const generate = useLatestCallback((prompt: string | null) => {
-    if (!lead || submitting) return;
+    if (!lead || isGenerating) return;
     setSubmitting(true);
     void generateSessionLeadAvatar(
       {
@@ -321,7 +321,6 @@ export function LeadCustomizePopover({
   if (!lead) return null;
 
   const activeColor = lead.avatar.color.toLowerCase();
-  const isGenerating = submitting || lead.avatar.generating === true;
   const panelPosition = position ?? { left: anchor.x, top: anchor.y };
 
   return (
@@ -415,7 +414,7 @@ export function LeadCustomizePopover({
 
       <CustomAvatarForm
         initialPrompt={lead.avatar.prompt ?? ""}
-        busy={submitting}
+        busy={isGenerating}
         onGenerate={generate}
       />
     </ContextMenuSurface>

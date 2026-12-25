@@ -1,46 +1,27 @@
-import React, { useMemo } from "react";
-import {
-  LEAD_PROMOTION_MANAGED_THRESHOLD,
-  type SessionLeadConfig,
-} from "../../../shared/lead";
-import {
-  subagentKeepsParentBusy,
-  unwrapParentSessionId,
-} from "../../../shared/sessionSpawnNesting";
+import React, { useMemo, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import type { SessionLeadConfig } from "../../../shared/lead";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { primarySessionLabel } from "../../lib/sessions";
-import {
-  canonicalInputFromSummary,
-  sessionCanonicalUiState,
-  sessionNeedsYou,
-  sessionStatusBucket,
-} from "../../lib/terminalAttention";
 import { projectStateKeyForBinding, useAppStore, useRootAppStore } from "../../state/appStore";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import { LeadAvatar, deriveLeadAvatarState, useFreshlyDone } from "./LeadAvatar";
-import { LeadPromotionCard } from "./LeadPromotionCard";
+import { LeadCustomizePopover } from "./LeadCustomizePopover";
 import {
-  leadWorkOrWait,
-  requestOpenLeadCustomize,
-  resolveEffectiveLead,
-  useOptimisticLeadVersion,
+  managedChildrenByParent,
+  managedChildrenOnOtherMachines,
+  summarizeLeadCrew,
+  useEffectiveSessionLead,
+  type LeadCrewSummary,
 } from "./leadApi";
 
-export type LeadHeaderStatus = {
+export type LeadHeaderStatus = LeadCrewSummary & {
   lead: SessionLeadConfig | null;
   sessionSummary: TerminalSessionSummary | null;
-  isLeadRunning: boolean;
-  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. */
-  activeCrewCount: number;
-  /** The titles of the child chats among them. */
+  /** The titles of the child chats at work. */
   activeManagedTitles: readonly string[];
+  /** Child chats outside this chat's own lane. */
   managedCount: number;
-  needsYou: boolean;
-  hasFailed: boolean;
-  /** At rest with nothing left to do. */
-  isDone: boolean;
-  /** Snoozed, or only watching a pull request or a monitor. */
-  isWaiting: boolean;
 };
 
 /**
@@ -49,7 +30,6 @@ export type LeadHeaderStatus = {
  */
 export function useChatLeadStatus(args: {
   sessionId: string | null | undefined;
-  laneId: string | null | undefined;
   binding: OpenProjectBinding | null | undefined;
   rootPath: string | null | undefined;
   isLeadTurnRunning: boolean;
@@ -65,106 +45,37 @@ export function useChatLeadStatus(args: {
     return key ? state.sessionsCacheByProject[key] ?? null : null;
   });
   const localSessions = pinnedSessions ?? boundSessions;
-  const optimisticVersion = useOptimisticLeadVersion();
 
   const sessionSummary = useMemo(() => {
     if (!sessionId || !localSessions?.length) return null;
     return localSessions.find((s) => s.id === sessionId) ?? null;
   }, [localSessions, sessionId]);
-
-  const effectiveLead = useMemo(() => {
-    void optimisticVersion;
-    return resolveEffectiveLead(sessionId, sessionSummary?.lead);
-  }, [optimisticVersion, sessionId, sessionSummary?.lead]);
-
-  // Subscribe to cross-machine slices only when this session is a Lead.
-  const crossMachineSlices = useRootAppStore((state) =>
-    effectiveLead ? state.crossMachineLanesByMachineId : null,
-  );
+  const lead = useEffectiveSessionLead(sessionId, sessionSummary?.lead);
+  // Before promotion too: a crew on other machines counts toward offering it.
+  const foreignChildren = useRootAppStore(useShallow((state) =>
+    managedChildrenOnOtherMachines(state.crossMachineLanesByMachineId, sessionId)));
 
   return useMemo<LeadHeaderStatus>(() => {
-    if (!sessionId) {
-      return {
-        lead: null,
-        sessionSummary: null,
-        isLeadRunning: false,
-        activeCrewCount: 0,
-        activeManagedTitles: [],
-        managedCount: 0,
-        needsYou: false,
-        hasFailed: false,
-        isDone: false,
-        isWaiting: false,
-      };
-    }
-
-    const nowMs = Date.now();
-    const seen = new Set<string>();
-    let activeCrewCount = nativeSubagentCount;
-    const activeManagedTitles: string[] = [];
-    let managedCount = 0;
-    let needsYou = leadNeedsInput
-      || (sessionSummary ? sessionNeedsYou(canonicalInputFromSummary(sessionSummary)) : false);
-    const leadState = sessionSummary ? sessionCanonicalUiState(canonicalInputFromSummary(sessionSummary)) : null;
-    let hasFailed = leadState?.phase === "failed";
-    const isWaiting = !isLeadTurnRunning && sessionSummary != null && leadState != null
-      && leadWorkOrWait(sessionSummary, leadState.phase, leadState.liveness, nowMs).isWaiting;
-
-    const inspectChild = (candidate: TerminalSessionSummary, isForeign: boolean) => {
-      if (candidate.id === sessionId || candidate.archivedAt || seen.has(candidate.id)) return;
-      if (candidate.spawnKind !== "subagent") return;
-      if (unwrapParentSessionId(candidate.orchestrationParentSessionId) !== sessionId) return;
-      seen.add(candidate.id);
-      if (isForeign || (sessionSummary?.laneId && candidate.laneId !== sessionSummary.laneId)) {
-        managedCount += 1;
-      }
-      const phase = sessionCanonicalUiState(canonicalInputFromSummary(candidate)).phase;
-      if (phase === "needs_you" || sessionNeedsYou(canonicalInputFromSummary(candidate))) {
-        needsYou = true;
-      }
-      if (phase === "failed") hasFailed = true;
-      if (
-        subagentKeepsParentBusy(candidate, nowMs)
-        || sessionStatusBucket(canonicalInputFromSummary(candidate)) === "running"
-      ) {
-        activeCrewCount += 1;
-        activeManagedTitles.push(primarySessionLabel(candidate));
-      }
-    };
-
-    if (localSessions?.length) {
-      for (const s of localSessions) inspectChild(s, false);
-    }
-    if (crossMachineSlices) {
-      for (const slice of Object.values(crossMachineSlices)) {
-        for (const s of slice.sessions) inspectChild(s, true);
-      }
-    }
-
-    const isDone =
-      !isLeadTurnRunning
-      && activeCrewCount === 0
-      && !needsYou
-      && !hasFailed
-      && leadState != null
-      && leadState.phase !== "running";
-
+    const local = sessionId ? managedChildrenByParent(localSessions ?? []).get(sessionId) ?? [] : [];
+    const localIds = new Set(local.map((child) => child.id));
+    const foreign = foreignChildren.filter((child) => !localIds.has(child.id));
+    const crew = summarizeLeadCrew(sessionSummary, [...local, ...foreign], Date.now(), {
+      isTurnRunning: isLeadTurnRunning,
+      needsInput: leadNeedsInput,
+      nativeSubagentCount,
+    });
     return {
-      lead: effectiveLead,
+      ...crew,
+      lead,
       sessionSummary,
-      isLeadRunning: isLeadTurnRunning,
-      activeCrewCount,
-      activeManagedTitles,
-      managedCount,
-      needsYou,
-      hasFailed,
-      isDone,
-      isWaiting,
+      activeManagedTitles: crew.activeThreads.map(primarySessionLabel),
+      managedCount: foreign.length
+        + local.filter((child) => sessionSummary?.laneId && child.laneId !== sessionSummary.laneId).length,
     };
   }, [
-    crossMachineSlices,
-    effectiveLead,
+    foreignChildren,
     isLeadTurnRunning,
+    lead,
     leadNeedsInput,
     localSessions,
     nativeSubagentCount,
@@ -190,61 +101,50 @@ export const LeadHeaderAccessory = React.memo(function LeadHeaderAccessory({
   status: LeadHeaderStatus;
   binding?: OpenProjectBinding | null;
 }) {
+  const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
   const freshlyDone = useFreshlyDone(status.isDone, status.sessionSummary?.lastActivityAt);
   if (!status.lead) return null;
 
   const { state, mood } = deriveLeadAvatarState({ ...status, isDone: freshlyDone });
 
+  const session = status.sessionSummary;
   return (
-    <button
-      type="button"
-      onClick={(event) => {
-        event.stopPropagation();
-        const rect = event.currentTarget.getBoundingClientRect();
-        requestOpenLeadCustomize({
-          sessionId,
-          anchor: { x: rect.left, y: rect.bottom + 6 },
-          binding,
-        });
-      }}
-      title="Customize avatar"
-      aria-label="Customize Lead avatar"
-      data-testid="lead-header-avatar-button"
-      // The header draws accessories after the title; the Lead's face leads it.
-      className="order-first inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-fg/[0.07]"
-    >
-      <LeadAvatar
-        lead={status.lead}
-        seed={title || sessionId}
-        size={28}
-        state={state}
-        mood={mood}
-        still
-      />
-    </button>
+    // The header draws accessories after the title; the Lead's face leads it.
+    <span className="order-first inline-flex shrink-0">
+      <button
+        type="button"
+        // Without its row there is nothing to edit yet.
+        disabled={!session}
+        onClick={(event) => {
+          event.stopPropagation();
+          const rect = event.currentTarget.getBoundingClientRect();
+          setAnchor({ x: rect.left, y: rect.bottom + 6 });
+        }}
+        title={session ? "Customize avatar" : undefined}
+        aria-label="Customize Lead avatar"
+        data-testid="lead-header-avatar-button"
+        className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors enabled:hover:bg-fg/[0.07]"
+      >
+        <LeadAvatar
+          lead={status.lead}
+          seed={title || sessionId}
+          size={28}
+          state={state}
+          mood={mood}
+          still
+        />
+      </button>
+      {anchor && session ? (
+        // A portal's clicks still bubble here in React, and the header acts on clicks.
+        <span
+          className="contents"
+          onClick={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onContextMenu={(event) => event.stopPropagation()}
+        >
+          <LeadCustomizePopover session={session} anchor={anchor} binding={binding} onClose={() => setAnchor(null)} />
+        </span>
+      ) : null}
+    </span>
   );
 });
-
-export function LeadPromotionSlot({
-  sessionId,
-  sessionTitle,
-  status,
-  binding,
-}: {
-  sessionId: string | null | undefined;
-  sessionTitle: string;
-  status: LeadHeaderStatus;
-  binding?: OpenProjectBinding | null;
-}) {
-  if (!sessionId || status.lead || status.managedCount < LEAD_PROMOTION_MANAGED_THRESHOLD) {
-    return null;
-  }
-  return (
-    <LeadPromotionCard
-      sessionId={sessionId}
-      sessionTitle={sessionTitle}
-      managedCount={status.managedCount}
-      binding={binding}
-    />
-  );
-}

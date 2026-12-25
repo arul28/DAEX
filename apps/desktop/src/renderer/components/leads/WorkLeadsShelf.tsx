@@ -1,4 +1,4 @@
-import React, { useCallback } from "react";
+import React, { useState } from "react";
 import { Plus } from "@phosphor-icons/react";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
@@ -7,43 +7,32 @@ import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { cn } from "../ui/cn";
 import { LeadAvatar, deriveLeadAvatarState, useFreshlyDone } from "./LeadAvatar";
+import type { LeadCrewSummary } from "./leadApi";
 
-export type WorkLeadShelfItem = {
+export type WorkLeadShelfItem = LeadCrewSummary & {
   session: TerminalSessionSummary;
   lead: SessionLeadConfig;
   binding?: OpenProjectBinding | null;
   machineName?: string | null;
   machineId?: string | null;
-  isLeadRunning: boolean;
-  activeCrewCount: number;
-  totalCrewCount: number;
   prCount: number;
-  needsYou: boolean;
-  hasFailed: boolean;
-  isDone: boolean;
-  /** Snoozed, or only watching a pull request or a monitor. */
-  isWaiting: boolean;
 };
 
+/** Two rows at the sidebar's usual width; the rest wait behind "Show N more". */
+const SHELF_COLLAPSED_COUNT = 6;
+
 function leadPreviewStatusLine(item: WorkLeadShelfItem): string {
-  if (item.hasFailed) return "Attention needed · Failed";
-  if (item.needsYou) return "Needs you";
+  const prs = item.prCount > 0 ? ` · ${item.prCount} ${item.prCount === 1 ? "PR" : "PRs"}` : "";
+  if (item.needsYou) {
+    return item.activeCrewCount > 0 ? `Needs you · ${item.activeCrewCount} still working` : "Needs you";
+  }
   if (item.isLeadRunning) {
-    return item.activeCrewCount > 0
-      ? `Coordinating… · ${item.activeCrewCount} active`
-      : "Coordinating…";
+    return item.activeCrewCount > 0 ? `Coordinating… · ${item.activeCrewCount} active` : "Coordinating…";
   }
-  if (item.activeCrewCount > 0) {
-    const parts = [`Monitoring · ${item.activeCrewCount} active`];
-    if (item.prCount > 0) parts.push(`${item.prCount} ${item.prCount === 1 ? "PR" : "PRs"}`);
-    return parts.join(" · ");
-  }
+  if (item.activeCrewCount > 0) return `Monitoring · ${item.activeCrewCount} active${prs}`;
+  if (item.hasFailed) return "Attention needed · Failed";
   if (item.isWaiting) return "Waiting";
-  if (item.isDone) {
-    return item.prCount > 0
-      ? `Done · ${item.prCount} ${item.prCount === 1 ? "PR" : "PRs"}`
-      : "Done";
-  }
+  if (item.isDone) return `Done${prs}`;
   if (item.totalCrewCount > 0) {
     return `${item.totalCrewCount} ${item.totalCrewCount === 1 ? "thread" : "threads"} managed`;
   }
@@ -65,15 +54,10 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
 }: LeadShelfTileProps) {
   const title = primarySessionLabel(item.session);
   const freshlyDone = useFreshlyDone(item.isDone, item.session.lastActivityAt);
-  const { state, mood } = deriveLeadAvatarState({
-    isLeadRunning: item.isLeadRunning,
-    activeCrewCount: item.activeCrewCount,
-    needsYou: item.needsYou,
-    hasFailed: item.hasFailed,
-    isDone: freshlyDone,
-    isWaiting: item.isWaiting,
-  });
-  const statusLine = leadPreviewStatusLine(item);
+  const { state, mood } = deriveLeadAvatarState({ ...item, isDone: freshlyDone });
+  const statusLine = item.machineName
+    ? `${leadPreviewStatusLine(item)} · on ${item.machineName}`
+    : leadPreviewStatusLine(item);
   const note = item.session.statusNote?.trim() || null;
   const description = note ? `${statusLine} — ${note}` : statusLine;
 
@@ -140,7 +124,7 @@ const LeadShelfTile = memoWithLatestHandlers<LeadShelfTileProps>(function LeadSh
   );
 });
 
-export type WorkLeadsShelfProps = {
+type WorkLeadsShelfProps = {
   items: readonly WorkLeadShelfItem[];
   selectedSessionId: string | null;
   onSelectLead: (item: WorkLeadShelfItem, event: React.MouseEvent) => void;
@@ -159,11 +143,16 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
   onContextMenuLead,
   onNewLead,
 }: WorkLeadsShelfProps) {
-  const handleNewLead = useCallback(() => {
-    onNewLead?.();
-  }, [onNewLead]);
-
+  const [expanded, setExpanded] = useState(false);
   if (items.length === 0) return null;
+
+  const collapsible = items.length > SHELF_COLLAPSED_COUNT;
+  // The open Lead always shows, in the last tile when it would be hidden.
+  const first = items.slice(0, SHELF_COLLAPSED_COUNT);
+  const open = items.find((item) => item.session.id === selectedSessionId);
+  const shown = !collapsible || expanded
+    ? items
+    : open && !first.includes(open) ? [...first.slice(0, -1), open] : first;
 
   return (
     <section
@@ -179,7 +168,7 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
           <SmartTooltip content={{ label: "New Lead", description: "Start a new Lead chat to coordinate threads." }}>
             <button
               type="button"
-              onClick={handleNewLead}
+              onClick={onNewLead}
               aria-label="New Lead"
               data-testid="work-leads-shelf-new"
               className="inline-flex h-5 w-5 items-center justify-center rounded-md text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg"
@@ -190,7 +179,7 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
         ) : null}
       </div>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(74px,1fr))] gap-2">
-        {items.map((item) => (
+        {shown.map((item) => (
           <LeadShelfTile
             key={item.session.id}
             item={item}
@@ -200,6 +189,17 @@ export const WorkLeadsShelf = React.memo(function WorkLeadsShelf({
           />
         ))}
       </div>
+      {collapsible ? (
+        <button
+          type="button"
+          onClick={() => setExpanded(!expanded)}
+          aria-expanded={expanded}
+          data-testid="work-leads-shelf-more"
+          className="mt-1.5 w-full rounded-md py-1 text-center text-[11px] text-muted-fg/70 transition-colors hover:bg-fg/[0.05] hover:text-fg"
+        >
+          {expanded ? "Show less" : `Show ${items.length - SHELF_COLLAPSED_COUNT} more`}
+        </button>
+      ) : null}
     </section>
   );
 });

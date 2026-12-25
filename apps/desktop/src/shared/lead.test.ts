@@ -13,7 +13,9 @@ import {
   createDefaultLeadConfig,
   extractLeadAvatarSpecFromModelText,
   matchLeadPresetLocally,
+  parseGenerateLeadAvatarArgs,
   parseSessionLeadConfigJson,
+  parseSetSessionLeadArgs,
   serializeSessionLeadConfig,
   validateLeadAvatarSpec,
   type LeadAvatarSpec,
@@ -287,6 +289,26 @@ describe("parseSessionLeadConfigJson & serializeSessionLeadConfig", () => {
     expect(parseSessionLeadConfigJson(JSON.stringify({ v: 99 }))).toBeNull();
     expect(parseSessionLeadConfigJson("{bad json")).toBeNull();
     expect(serializeSessionLeadConfig(null)).toBeNull();
+  });
+});
+
+describe("parseSetSessionLeadArgs & parseGenerateLeadAvatarArgs", () => {
+  it("demotes only when asked to, and refuses a malformed lead instead of reading it as null", () => {
+    const lead = createDefaultLeadConfig({ seed: "s", promotedAt: "2026-12-24T09:00:00.000Z" });
+    expect(parseSetSessionLeadArgs({ sessionId: " a ", lead })).toEqual({ sessionId: "a", lead });
+    expect(parseSetSessionLeadArgs({ sessionId: "a", lead: null })).toEqual({ sessionId: "a", lead: null });
+    expect(parseSetSessionLeadArgs({ sessionId: "a", clearLead: true })).toEqual({ sessionId: "a", lead: null });
+    for (const bad of [undefined, false, "lead", [], { v: 99 }]) {
+      expect(() => parseSetSessionLeadArgs({ sessionId: "a", lead: bad })).toThrow(/lead must be/);
+    }
+  });
+
+  it("keeps a left-out avatar field apart from a null one, and refuses unknown looks", () => {
+    expect(parseGenerateLeadAvatarArgs({ sessionId: "a" })).toEqual({ sessionId: "a" });
+    expect(parseGenerateLeadAvatarArgs({ sessionId: "a", prompt: null, color: "#ABC", material: "glass" }))
+      .toEqual({ sessionId: "a", prompt: null, color: "#abc", material: "glass" });
+    expect(() => parseGenerateLeadAvatarArgs({ sessionId: "a", color: "url(x)" })).toThrow(/color/);
+    expect(() => parseGenerateLeadAvatarArgs({ sessionId: "a", material: "chrome" })).toThrow(/material/);
   });
 });
 

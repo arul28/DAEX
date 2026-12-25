@@ -5,6 +5,7 @@ import type { CloudTier } from "../../../shared/cloudTiers";
 import type { CloudAgentMaker } from "../../../shared/adeCloud";
 import type { CloudLaunchAttachment } from "../../../../../account-directory/src/cloud/contract";
 import { isChatLaunchTerminal } from "../../../shared/chatLaunch";
+import { ensurePrivateDirectory, writePrivateFile } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import { getErrorMessage } from "../shared/utils";
 
 /**
@@ -92,9 +93,10 @@ export function createCloudLaneLaunchRecordStore(args: {
     const target = recordPath(record.snapshot.launchId);
     const tmp = `${target}.${process.pid}.tmp`;
     try {
-      fs.mkdirSync(recordsDir, { recursive: true });
-      // Owner only: the launch can hold the token its chat reports back with.
-      fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+      // Owner only, on Windows too (an ACL on the folder, which its files
+      // inherit): the launch can hold the token its chat reports back with.
+      ensurePrivateDirectory(recordsDir);
+      writePrivateFile(tmp, JSON.stringify(record));
       fs.renameSync(tmp, target);
     } catch (error) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }

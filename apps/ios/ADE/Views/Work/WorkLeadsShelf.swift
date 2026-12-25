@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Grok-style horizontal shelf of active DAEX Leads at the top of the Work list
+/// Grok-style horizontal shelf of active Leads at the top of the Work list
 /// (both iPhone list and Duo split/board).
 ///
 /// Renders Leads only and collapses to nothing when there are 0 active Leads.
@@ -11,9 +11,9 @@ struct WorkLeadsShelf: View {
   let selectedSessionId: String?
   var duoCompact: Bool = false
   let onOpen: (TerminalSessionSummary) -> Void
-  let onCustomize: (TerminalSessionSummary) -> Void
-  let onDemote: (TerminalSessionSummary) -> Void
-  let onDelete: (TerminalSessionSummary) -> Void
+  /// The Lead's list row, for its menu: an active Lead has no row of its own,
+  /// so its tile offers everything the row would.
+  let menuRow: (TerminalSessionSummary) -> WorkSessionListRow
 
   var body: some View {
     if !leads.isEmpty {
@@ -40,9 +40,7 @@ struct WorkLeadsShelf: View {
                 subagentMark: subagentMarkByParentId[lead.id],
                 isSelected: selectedSessionId == lead.id,
                 onOpen: { onOpen(lead) },
-                onCustomize: { onCustomize(lead) },
-                onDemote: { onDemote(lead) },
-                onDelete: { onDelete(lead) }
+                menuRow: { menuRow(lead) }
               )
             }
           }
@@ -63,9 +61,7 @@ private struct WorkLeadShelfTile: View {
   let subagentMark: WorkNestedSubagentMark?
   let isSelected: Bool
   let onOpen: () -> Void
-  let onCustomize: () -> Void
-  let onDemote: () -> Void
-  let onDelete: () -> Void
+  let menuRow: () -> WorkSessionListRow
 
   private var title: String {
     let raw = (chatSummary?.title ?? session.title).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,22 +112,7 @@ private struct WorkLeadShelfTile: View {
     .buttonStyle(.plain)
     .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
     .adeContextMenu {
-      Button {
-        onCustomize()
-      } label: {
-        Label("Customize Lead", systemImage: "sparkles")
-      }
-      Button {
-        onDemote()
-      } label: {
-        Label("Demote from Lead", systemImage: "arrow.down.circle")
-      }
-      Divider()
-      Button(role: .destructive) {
-        onDelete()
-      } label: {
-        Label("Delete", systemImage: "trash")
-      }
+      WorkSessionActionsMenuContent(row: menuRow(), includesSelect: false)
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel(accessibilityLabel)
@@ -210,7 +191,7 @@ struct LeadAvatarDraft: Equatable {
   }
 
   var hasEdits: Bool {
-    pickedSpec || pickedColor || pickedMaterial || trimmedPrompt != (base.avatar.prompt ?? "")
+    hasPicks || trimmedPrompt != (base.avatar.prompt ?? "")
   }
 
   mutating func pick(spec: LeadAvatarSpec) {
@@ -274,6 +255,27 @@ struct LeadAvatarDraft: Equatable {
     prompt = lead.avatar.prompt ?? ""
   }
 
+  /// A shape, color or finish picked and not saved yet.
+  var hasPicks: Bool { pickedSpec || pickedColor || pickedMaterial }
+
+  /// Takes the Lead as the machine has it now. Picks not saved yet and words
+  /// being typed stay.
+  mutating func follow(_ lead: SessionLeadConfig) {
+    let typing = trimmedPrompt != (base.avatar.prompt ?? "")
+    base = lead
+    if !pickedSpec { spec = resolveLeadAvatarSpec(lead, seed: seed) }
+    if !pickedColor { colorHex = lead.avatar.color }
+    if !pickedMaterial { material = lead.avatar.material }
+    if !typing { prompt = lead.avatar.prompt ?? "" }
+  }
+
+  /// `edits`, this draft as it was then, is saved. Later picks are not.
+  mutating func markSaved(_ edits: LeadAvatarDraft) {
+    if spec == edits.spec { pickedSpec = false }
+    if colorHex == edits.colorHex { pickedColor = false }
+    if material == edits.material { pickedMaterial = false }
+  }
+
   func preview(generating: Bool) -> SessionLeadConfig {
     var lead = config()
     lead.avatar.definition = spec
@@ -288,17 +290,25 @@ struct LeadAvatarGenerationRequest: Equatable, Sendable {
   let material: LeadAvatarMaterial?
 }
 
-/// Lead avatar editor used inside both `WorkLeadCustomizeSheet` and
-/// `WorkSessionSettingsSheet`.
+/// The avatar editor of `WorkLeadCustomizeSheet`.
 struct WorkLeadEditorFields: View {
   let seed: String
   @Binding var draft: LeadAvatarDraft
   var isGenerating: Bool = false
+  /// A shape, color or finish was just picked.
+  let onPick: () -> Void
   /// Nil when the machine cannot make avatars.
   var onRegenerate: (() -> Void)? = nil
 
+  @State private var category: LeadAvatarCategory?
+  @State private var search = ""
+
   private var hasPrompt: Bool {
     !draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private var isSearching: Bool {
+    !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   var body: some View {
@@ -312,17 +322,6 @@ struct WorkLeadEditorFields: View {
       .frame(maxWidth: .infinity)
       .padding(.vertical, 4)
 
-      field("Shape") {
-        ScrollView(.horizontal, showsIndicators: false) {
-          LazyHStack(spacing: 6) {
-            ForEach(leadAvatarCatalog) { item in
-              shapeButton(item.spec)
-            }
-          }
-        }
-        .frame(height: 64)
-      }
-
       field("Color") {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 10) {
           ForEach(leadAvatarColorPalette) { swatch in
@@ -334,7 +333,10 @@ struct WorkLeadEditorFields: View {
       field("Finish") {
         Picker("Finish", selection: Binding(
           get: { draft.material },
-          set: { draft.pick(material: $0) }
+          set: { finish in
+            draft.pick(material: finish)
+            onPick()
+          }
         )) {
           ForEach(LeadAvatarMaterial.allCases) { material in
             Text(material.displayLabel).tag(material)
@@ -342,6 +344,8 @@ struct WorkLeadEditorFields: View {
         }
         .pickerStyle(.segmented)
       }
+
+      field("Shape") { shapePicker }
 
       if let onRegenerate {
         field("Custom avatar") {
@@ -384,6 +388,71 @@ struct WorkLeadEditorFields: View {
     }
   }
 
+  private var shapePicker: some View {
+    let shapes = leadAvatarShapes(category: category, query: search)
+    return VStack(alignment: .leading, spacing: 10) {
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 6) {
+          categoryPill(nil, title: "All")
+          ForEach(LeadAvatarCategory.allCases) { categoryPill($0, title: $0.title) }
+        }
+      }
+
+      HStack(spacing: 8) {
+        Image(systemName: "magnifyingglass")
+          .foregroundStyle(ADEColor.textMuted)
+          .accessibilityHidden(true)
+        TextField("Search shapes", text: $search)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+        if isSearching {
+          Button("Clear search", systemImage: "xmark.circle.fill") { search = "" }
+            .labelStyle(.iconOnly)
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+      .font(.subheadline)
+      .adeInsetField(cornerRadius: 12, padding: 9)
+
+      if shapes.isEmpty {
+        Text(onRegenerate == nil ? "No shape matches." : "No shape matches. Describe one below.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(maxWidth: .infinity, minHeight: 72)
+      } else {
+        // Three rows and the top of a fourth, which shows that there is more.
+        ScrollViewReader { proxy in
+          ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 4)], spacing: 4) {
+              ForEach(shapes) { shapeButton($0.spec) }
+            }
+          }
+          .frame(height: shapes.count > 15 ? 220 : nil)
+          .onAppear { proxy.scrollTo(draft.spec.id, anchor: .center) }
+        }
+      }
+    }
+  }
+
+  private func categoryPill(_ value: LeadAvatarCategory?, title: String) -> some View {
+    // A search looks everywhere, so All is what it shows.
+    let isPicked = isSearching ? value == nil : category == value
+    return Button {
+      category = value
+      search = ""
+    } label: {
+      Text(title)
+        .font(.caption.weight(isPicked ? .semibold : .medium))
+        .foregroundStyle(isPicked ? ADEColor.textPrimary : ADEColor.textSecondary)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 30)
+        .background(ADEColor.textPrimary.opacity(isPicked ? 0.12 : 0.05), in: Capsule(style: .continuous))
+        .contentShape(Capsule(style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(isPicked ? .isSelected : [])
+  }
+
   private func field(_ title: String, @ViewBuilder content: () -> some View) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Text(title)
@@ -398,6 +467,7 @@ struct WorkLeadEditorFields: View {
     return Button {
       ADEHaptics.light()
       draft.pick(spec: spec)
+      onPick()
     } label: {
       VStack(spacing: 3) {
         LeadAvatarView(
@@ -413,7 +483,8 @@ struct WorkLeadEditorFields: View {
           .foregroundStyle(isPicked ? ADEColor.textPrimary : ADEColor.textSecondary)
           .lineLimit(1)
       }
-      .frame(width: 68, height: 62)
+      .frame(maxWidth: .infinity)
+      .frame(height: 62)
       .background {
         if isPicked {
           RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -431,6 +502,7 @@ struct WorkLeadEditorFields: View {
     return Button {
       ADEHaptics.light()
       draft.pick(colorHex: swatch.hex)
+      onPick()
     } label: {
       Circle()
         .fill(leadSwiftUIColor(hex: swatch.hex))
@@ -453,76 +525,112 @@ struct WorkLeadEditorFields: View {
   }
 }
 
-/// Standalone sheet for customizing (or demoting) a DAEX Lead from the Work list or Leads shelf.
+/// Customizes (or demotes) a Lead. Every pick is saved as it is made, as on
+/// desktop, so there is nothing to confirm on the way out.
 struct WorkLeadCustomizeSheet: View {
   @Environment(\.dismiss) private var dismiss
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  private var syncService: SyncService { syncPublishes.service }
   let session: TerminalSessionSummary
-  let onSave: @MainActor (LeadAvatarDraft) async throws -> Void
-  /// Nil when the machine cannot make avatars. Returns the Lead with its new avatar.
-  let onRegenerate: (@MainActor (LeadAvatarGenerationRequest) async throws -> SessionLeadConfig?)?
-  let onDemote: @MainActor () async throws -> Void
+  /// Something about the Lead changed: the caller's list reads it again.
+  let onChanged: @MainActor () async -> Void
 
   @State private var draft: LeadAvatarDraft
-  @State private var busy = false
-  @State private var generating = false
+  @State private var saving = false
+  @State private var demoting = false
+  @State private var requesting = false
   @State private var errorMessage: String?
 
-  init(
-    session: TerminalSessionSummary,
-    onSave: @escaping @MainActor (LeadAvatarDraft) async throws -> Void,
-    onRegenerate: (@MainActor (LeadAvatarGenerationRequest) async throws -> SessionLeadConfig?)? = nil,
-    onDemote: @escaping @MainActor () async throws -> Void
-  ) {
+  init(session: TerminalSessionSummary, onChanged: @escaping @MainActor () async -> Void) {
     self.session = session
-    self.onSave = onSave
-    self.onRegenerate = onRegenerate
-    self.onDemote = onDemote
+    self.onChanged = onChanged
     _draft = State(initialValue: LeadAvatarDraft(lead: session.lead, seed: leadAvatarSeed(title: session.title, sessionId: session.id)))
   }
 
-  private func regenerate(_ make: @escaping @MainActor (LeadAvatarGenerationRequest) async throws -> SessionLeadConfig?) {
-    generating = true
+  /// The Lead as it is now, which the machine may have changed since the sheet opened.
+  private var lead: SessionLeadConfig? {
+    syncService.currentLead(sessionId: session.id) ?? session.lead
+  }
+
+  private func save() {
+    guard !saving else { return }
+    saving = true
+    Task {
+      // One save at a time, so quick taps land in order and the last one wins.
+      while draft.hasPicks {
+        let edits = draft
+        let config = edits.config(over: lead)
+        do {
+          try await syncService.setSessionLead(sessionId: session.id, lead: config)
+          draft.markSaved(edits)
+          draft.follow(config)
+          errorMessage = nil
+        } catch {
+          ADEHaptics.error()
+          errorMessage = error.localizedDescription
+          // Back to what the machine has.
+          let words = draft.prompt
+          draft = LeadAvatarDraft(lead: lead, seed: leadAvatarSeed(title: session.title, sessionId: session.id))
+          draft.prompt = words
+        }
+      }
+      saving = false
+      await onChanged()
+    }
+  }
+
+  private func regenerate() {
+    guard !requesting else { return }
+    requesting = true
     errorMessage = nil
     let requested = draft
     // Not tied to the view: closing the sheet leaves the machine drawing.
     Task {
       do {
-        if let made = try await make(requested.generationRequest) { draft.adoptGenerated(made, for: requested) }
+        if let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest) {
+          draft.adoptGenerated(made, for: requested)
+        }
         ADEHaptics.success()
       } catch {
         ADEHaptics.error()
         errorMessage = error.localizedDescription
       }
-      generating = false
+      requesting = false
+      await onChanged()
     }
   }
 
-  private func close(after work: @escaping @MainActor () async throws -> Void) {
-    busy = true
+  private func demote() {
+    demoting = true
     errorMessage = nil
     Task {
       do {
-        try await work()
+        try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true)
         ADEHaptics.success()
         dismiss()
+        await onChanged()
       } catch {
         ADEHaptics.error()
         errorMessage = error.localizedDescription
       }
-      busy = false
+      demoting = false
     }
   }
 
   var body: some View {
+    let lead = lead
+    let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
     NavigationStack {
       ScrollView {
         VStack(spacing: 14) {
-          ADEKitCard(title: session.title.isEmpty ? "DAEX Lead" : session.title) {
+          ADEKitCard(title: title.isEmpty ? "\(Brand.name) Lead" : title) {
             WorkLeadEditorFields(
               seed: leadAvatarSeed(title: session.title, sessionId: session.id),
               draft: $draft,
-              isGenerating: generating,
-              onRegenerate: onRegenerate.map { make in { regenerate(make) } }
+              // Also while a drawing asked for before this sheet opened runs.
+              isGenerating: requesting || lead?.avatar.generating == true,
+              onPick: save,
+              onRegenerate: syncService.supportsLeadAvatarGeneration(sessionId: session.id) ? regenerate : nil
             )
           }
 
@@ -539,18 +647,14 @@ struct WorkLeadCustomizeSheet: View {
             .background(ADEColor.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
           }
 
-          if session.isLead {
-            Button(role: .destructive) {
-              close(after: onDemote)
-            } label: {
-              Label("Demote from Lead", systemImage: "arrow.down.circle")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-            }
-            .buttonStyle(.bordered)
-            .tint(ADEColor.danger)
-            .disabled(busy)
+          Button(role: .destructive, action: demote) {
+            Label(demoting ? "Demoting…" : "Demote to chat", systemImage: "arrow.down.circle")
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 10)
           }
+          .buttonStyle(.bordered)
+          .tint(ADEColor.danger)
+          .disabled(demoting)
         }
         .padding(16)
       }
@@ -559,21 +663,13 @@ struct WorkLeadCustomizeSheet: View {
       .navigationTitle("Customize Lead")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { dismiss() }
-            .disabled(busy)
-        }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Save") {
-            guard draft.hasEdits else {
-              dismiss()
-              return
-            }
-            let edits = draft
-            close { try await onSave(edits) }
-          }
-          .disabled(busy || generating)
+          Button("Done") { dismiss() }
         }
+      }
+      .onChange(of: lead) { _, now in
+        guard let now, !saving, !requesting else { return }
+        draft.follow(now)
       }
     }
   }

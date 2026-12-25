@@ -44,6 +44,8 @@ import {
   Trash,
   ArrowClockwise,
   ArrowSquareOut,
+  Eye,
+  EyeSlash,
 } from "@phosphor-icons/react";
 import { navigateToSpawnedChat } from "../chat/spawnNavigation";
 import { usePopoutAction } from "../popout/popoutChats";
@@ -121,7 +123,11 @@ import { CrossMachineMoveSubmenu } from "./CrossMachineMoveSubmenu";
 import { FallbackChainEditor } from "../chat/fallbackChain/FallbackChainEditor";
 import { fallbackChainUnsupportedReason } from "../../../shared/chatFallbackChain";
 import { isImeComposing } from "../../lib/imeComposition";
-import { useEffectiveSessionLead } from "../leads/leadApi";
+import {
+  setLeadBackgroundActivityShown,
+  useEffectiveSessionLead,
+  useLeadBackgroundActivityShown,
+} from "../leads/leadApi";
 
 const SESSION_METADATA_GENERATION_ACTIONS: ReadonlyArray<{
   label: string;
@@ -482,6 +488,7 @@ function SessionContextMenuPanel({
   const isLiveChat = isLiveChatToolType(session.toolType);
   const effectiveLead = useEffectiveSessionLead(session.id, session.lead);
   const isLead = isLiveChat && Boolean(effectiveLead);
+  const leadBackgroundShown = useLeadBackgroundActivityShown(isLead ? session.id : null);
   const parentName = parentSessionTitle?.trim() || "the chat that started it";
   // An agent CLI (Claude Code, Codex, …) hands off, archives and deletes like a chat.
   const isAgentCli = !isChat && Boolean(session.tracked) && isTrackedAgentCliToolType(session.toolType ?? null);
@@ -1117,6 +1124,24 @@ function SessionContextMenuPanel({
         className="min-w-[180px]"
       >
         <MenuSectionLabel>{cloud.label}</MenuSectionLabel>
+        {/* What a Lead is lives on its computer, so these wait for a wake. */}
+        {isLead && cloud.rest === "asleep" ? ([
+          { key: "customize", label: "Customize Lead…", icon: SlidersHorizontal },
+          { key: "save-as-scout", label: "Save as Scout…", icon: Robot },
+          { key: "demote", label: "Demote to normal chat", icon: UserCircleMinus },
+        ]).map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            className={statusDisabledItemClass}
+            disabled
+            data-testid={`session-menu-rest-lead-${item.key}`}
+          >
+            <MenuRowIcon icon={item.icon} />
+            {item.label}
+            <span className="ml-auto shrink-0 pl-4 text-[10px] text-muted-fg/50">Wake to change</span>
+          </button>
+        )) : null}
         {cloud.wake ? (
           <button type="button" className={MENU_ITEM_CLASS} data-testid="session-menu-cloud-wake" onClick={cloud.wake.onSelect}>
             <MenuRowIcon icon={SunHorizon} />
@@ -1412,10 +1437,11 @@ function SessionContextMenuPanel({
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-stop-reports"
+          title="It stops reporting there and goes back to the normal Work sidebar."
           onClick={() => { void setChatSpawnKind(session, "peer", binding, parentName); onClose(); }}
         >
           <MenuRowIcon icon={ArrowDown} />
-          <span className="min-w-0 truncate">Stop reports to {parentName}</span>
+          <span className="min-w-0 truncate">Release from {parentName}</span>
         </button>
       ) : null}
       {/* A free model runs only in a chat of its own, so that chat cannot
@@ -1506,7 +1532,7 @@ function SessionContextMenuPanel({
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-promote-lead"
-          title="Promote this chat to a DAEX Lead with its own avatar, tucked managed threads, and quiet background wakes"
+          title="Let this chat run other threads for you. They move under it, and you get one answer."
           onClick={() => {
             onPromoteToLead(session, binding);
             onClose();
@@ -1519,44 +1545,57 @@ function SessionContextMenuPanel({
       <MenuSeparator />
       {isLead ? (
         <>
-          {onSaveLeadAsScout || onDemoteFromLead ? (
-            <MenuSubmenu
-              label="Lead"
-              icon={<MenuRowIcon icon={Robot} />}
+          <MenuSubmenu
+            label="Lead"
+            icon={<MenuRowIcon icon={Robot} />}
+            className={MENU_ITEM_CLASS}
+            data-testid="session-menu-lead"
+          >
+            <button
+              type="button"
               className={MENU_ITEM_CLASS}
-              data-testid="session-menu-lead"
+              role="menuitemcheckbox"
+              aria-checked={leadBackgroundShown}
+              data-testid="session-menu-lead-background"
+              title="Show what the Lead does by itself between your messages: reports from its threads and quiet turns."
+              onClick={() => {
+                setLeadBackgroundActivityShown(session.id, !leadBackgroundShown);
+                onClose();
+              }}
             >
-              {onSaveLeadAsScout ? (
-                <button
-                  type="button"
-                  className={MENU_ITEM_CLASS}
-                  data-testid="session-menu-save-lead-as-scout"
-                  onClick={() => {
-                    onSaveLeadAsScout(session, binding, menu.machineName ?? null, menu.machineId ?? null);
-                    onClose();
-                  }}
-                >
-                  <MenuRowIcon icon={Robot} />
-                  Save as Scout…
-                </button>
-              ) : null}
-              {onDemoteFromLead ? (
-                <button
-                  type="button"
-                  className={MENU_ITEM_CLASS}
-                  data-testid="session-menu-demote-lead"
-                  title="Convert back to a regular Work chat and return its managed threads to Work"
-                  onClick={() => {
-                    onDemoteFromLead(session, binding);
-                    onClose();
-                  }}
-                >
-                  <MenuRowIcon icon={UserCircleMinus} />
-                  Demote to normal chat
-                </button>
-              ) : null}
-            </MenuSubmenu>
-          ) : null}
+              <MenuRowIcon icon={leadBackgroundShown ? EyeSlash : Eye} />
+              {leadBackgroundShown ? "Hide background activity" : "Show background activity"}
+            </button>
+            {onSaveLeadAsScout ? (
+              <button
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-save-lead-as-scout"
+                onClick={() => {
+                  onSaveLeadAsScout(session, binding, menu.machineName ?? null, menu.machineId ?? null);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={Robot} />
+                Save as Scout…
+              </button>
+            ) : null}
+            {onDemoteFromLead ? (
+              <button
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-demote-lead"
+                title="Convert back to a regular Work chat and return its managed threads to Work"
+                onClick={() => {
+                  onDemoteFromLead(session, binding);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={UserCircleMinus} />
+                Demote to normal chat
+              </button>
+            ) : null}
+          </MenuSubmenu>
           {laneItem}
           <MenuSubmenu
             label="Organize"

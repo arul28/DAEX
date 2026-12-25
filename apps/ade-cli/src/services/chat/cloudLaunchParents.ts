@@ -34,6 +34,8 @@ export function createCloudLaunchParents(deps: {
       // The same launch sent twice at once keeps the token the first one gave out.
       const known = chats.remoteChild(launchId);
       const wakeToken = known?.parentChatSessionId === parentChatSessionId ? known.wakeToken : randomBytes(24).toString("base64url");
+      // A computer that can't ask this one whether the parent is a Lead learns how it wants its reports.
+      const childReportMode = located.runtime.sessionService.get(parentChatSessionId)?.lead?.childReportMode;
       const planned = create.workGroup ? null : service.planWorkGroupForRemoteChild(parentChatSessionId);
       chats.recordRemoteChild({
         parentChatSessionId,
@@ -53,6 +55,7 @@ export function createCloudLaunchParents(deps: {
           permissionLevel: isPermissionLevel(permissionLevel) ? permissionLevel : null,
           wakeToken,
           spawnKind,
+          ...(childReportMode ? { childReportMode } : {}),
         },
         workGroup: planned?.group ?? null,
         started(launch) {

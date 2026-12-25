@@ -798,11 +798,22 @@ struct WorkLaneContextMenuContent: View {
 /// Single-row renderer for the session list that carries the swipe + context-menu action set.
 /// Used inside the sidebar's grouped loop so the Work root screen can drive the section
 /// organization directly (byLane / byStatus / byTime) without a nested Section wrapper.
-/// DAEX Lead promotion / customization / demotion callbacks for a Work session row's menu.
+/// The Lead items of a Work session row's menu.
 struct WorkSessionLeadMenuActions {
   let onPromote: (TerminalSessionSummary) -> Void
   let onCustomize: (TerminalSessionSummary) -> Void
   let onDemote: (TerminalSessionSummary) -> Void
+  /// Archives the Lead, or restores an archived one.
+  let onToggleArchive: (TerminalSessionSummary) -> Void
+  /// Nil where the Lead's computer can't make a scout.
+  var onSaveAsScout: ((TerminalSessionSummary) -> Void)? = nil
+}
+
+/// "Save as Scout" on a Lead, with the scout's own face.
+struct WorkSaveAsScoutLabel: View {
+  var body: some View {
+    Label { Text("Save as \(Brand.botNoun.capitalized)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+  }
 }
 
 struct WorkSessionListRow: View {
@@ -895,7 +906,7 @@ struct WorkSessionListRow: View {
   /// The host advertises `chat.restartSession`.
   var restartAvailable: Bool = false
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
-  /// DAEX Lead menu actions. Nil hides Lead items when the host cannot accept Lead mutations.
+  /// Lead menu actions. Nil hides Lead items when the host cannot accept Lead mutations.
   var leadMenu: WorkSessionLeadMenuActions? = nil
   /// `Hand off ▸` destinations, asked of the brain that owns THIS chat. Each
   /// false hides its item: `chat.handoff`, `chat.startCrossMachineHandoff`, and
@@ -1426,6 +1437,14 @@ struct WorkSessionListRow: View {
           Label("Stop runtime", systemImage: "stop.fill")
         }
       }
+      // The list archives in bulk with Select, which a shelf tile can't offer.
+      if session.isLead, let leadMenu {
+        Button {
+          leadMenu.onToggleArchive(session)
+        } label: {
+          Label(isArchived ? "Restore" : "Archive", systemImage: isArchived ? "arrow.uturn.backward" : "archivebox")
+        }
+      }
     }
   }
 
@@ -1458,10 +1477,17 @@ struct WorkSessionListRow: View {
             } label: {
               Label("Customize Lead…", systemImage: "sparkles")
             }
+            if let saveAsScout = leadMenu.onSaveAsScout {
+              Button {
+                saveAsScout(session)
+              } label: {
+                WorkSaveAsScoutLabel()
+              }
+            }
             Button {
               leadMenu.onDemote(session)
             } label: {
-              Label("Demote from Lead", systemImage: "arrow.down.circle")
+              Label("Demote to chat", systemImage: "arrow.down.circle")
             }
           } else {
             Button {
@@ -1589,7 +1615,7 @@ struct WorkSessionListRow: View {
         Button(role: .destructive) {
           onDelete(session)
         } label: {
-          Label("Delete chat", systemImage: "trash")
+          Label(session.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
         }
       }
       if canDeleteStoppedSession(status: status) {

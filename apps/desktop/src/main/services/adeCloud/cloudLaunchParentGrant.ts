@@ -1,7 +1,9 @@
 import type { ChatLaunchArgs, ChatLaunchSnapshot } from "../../../shared/types";
+import type { LeadChildReportMode } from "../../../shared/lead";
 import { isPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import type { SessionWorkGroup } from "../../../shared/workGroups";
+import { readLeadChildReportMode } from "../chat/externalChats";
 
 /**
  * A chat that starts another one on DAEX Cloud stays its parent. The computer
@@ -21,6 +23,8 @@ export type CloudLaunchParentGrant = {
   permissionLevel: PermissionLevel | null;
   wakeToken: string;
   spawnKind: "subagent" | "peer";
+  /** How the parent, a DAEX Lead, wants this child's reports: the computer can't read its settings. */
+  childReportMode?: LeadChildReportMode;
 };
 
 const FIELD = "parentGrant";
@@ -79,5 +83,12 @@ export function readCloudParentGrant(appArgs: unknown): CloudLaunchParentGrant |
     permissionLevel: isPermissionLevel(grant.permissionLevel) ? grant.permissionLevel : null,
     wakeToken,
     spawnKind: grant.spawnKind === "peer" ? "peer" : "subagent",
+    ...cloudGrantReportMode(grant),
   };
+}
+
+/** The report mode a grant carries, to spread into the child's create args; nothing when the parent is no Lead. */
+export function cloudGrantReportMode(grant: { childReportMode?: unknown }): Pick<CloudLaunchParentGrant, "childReportMode"> {
+  const childReportMode = readLeadChildReportMode(grant.childReportMode);
+  return childReportMode ? { childReportMode } : {};
 }

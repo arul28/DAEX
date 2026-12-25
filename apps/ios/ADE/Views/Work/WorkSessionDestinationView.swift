@@ -1151,6 +1151,11 @@ struct WorkSessionDestinationContent: View {
   @State var scheduledWorkSnapshotsRenderSignature = 0
   @State var chatInfoPresented = false
   @State var makeScoutPresented = false
+  /// The open Lead's own sheets and questions (`WorkLeadPresentations`).
+  @State var customizeLeadTarget: TerminalSessionSummary?
+  @State var scoutLeadTarget: TerminalSessionSummary?
+  @State var leadDeletePlan: WorkLeadDeletePlan?
+  @State var leadErrorMessage: String?
   /// The GitHub issue picker opened from the composer's Issue context menu.
   @State var githubIssueAttachPresented = false
   @State var expandedSubagentDetailIds: Set<String> = []
@@ -1302,7 +1307,7 @@ struct WorkSessionDestinationContent: View {
     refreshArtifactContentRenderSignature()
   }
 
-  /// The chat's DAEX Lead identity; nil for any other chat.
+  /// The chat's Lead identity; nil for any other chat.
   var chatLead: SessionLeadConfig? {
     let row = session ?? initialSession
     guard var lead = row != nil ? row?.lead : syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
@@ -2256,11 +2261,11 @@ struct WorkSessionDestinationContent: View {
   private func chatInfoDetailsContent(sections: WorkChatInfoSections, embedded: Bool) -> some View {
     let threadSnapshot = threadModel?.frame?.snapshot ?? .empty
     let managedLaneNamesById: [String: String] = Dictionary(
-      uniqueKeysWithValues: effectiveChatChildRoster.managed.compactMap { child in
-        let trimmed = child.laneName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return (child.id, trimmed)
-      }
+      effectiveChatChildRoster.managed.compactMap { child in
+        let name = threadLaneName(child)
+        return name.isEmpty ? nil : (child.id, name)
+      },
+      uniquingKeysWith: { first, _ in first }
     )
     WorkChatInfoDetailsSheet(
       sections: sections,
@@ -2908,7 +2913,8 @@ struct WorkSessionDestinationContent: View {
           answering: currentSideChatStatus.answering,
           turnsBehind: currentSideChatStatus.turnsBehind
         )
-        : nil
+        : nil,
+      isLead: chatLead != nil
     )
   }
 
@@ -3171,8 +3177,9 @@ struct WorkSessionDestinationContent: View {
         )
       }
     }
-    // A plain chat's ⋯ offers "Make this a scout": made on the chat's own machine.
-    .environment(\.workChatMakeScout, personalChat ? { makeScoutPresented = true } : nil)
+    // A plain chat's ⋯ offers "Make this a scout", a Lead's "Save as Scout": made on the chat's own machine.
+    .environment(\.workChatMakeScout, makeScoutAction)
+    .modifier(leadPresentations)
     // Its ⋯ Pin is the account pin: read the account's pins once if nothing has yet.
     .task(id: personalChat) {
       guard personalChat, !BotsStore.shared.loaded, !BotsStore.shared.loading else { return }
@@ -3208,6 +3215,7 @@ struct WorkSessionDestinationContent: View {
         subtitle: sessionDestinationNavigationSubtitle,
         // A still face: the footer above the composer shows the work.
         leadAvatar: chatLead.map { LeadAvatarView(lead: $0, seed: sessionId, size: 32, animated: false) },
+        onTapLeadAvatar: customizeLeadAction,
         connectionState: sessionHeaderConnectionState,
         leadingSymbol: "sidebar.left",
         leadingLabel: duoShowsSidebar ? "Hide chats" : "Show chats",
@@ -4468,6 +4476,8 @@ struct WorkSessionDestinationContent: View {
     )
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
+    chatView.leadPromotion = leadPromotion
+    chatView.onMakeLead = makeLead
     chatView.livePillStore = livePillStore
     chatView.workToolsEnabled = canUseWorkTools
     if let cardAnswerError, errorMessage == cardAnswerError.message {
@@ -6236,6 +6246,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
   let title: String
   let subtitle: String?
   let leadAvatar: LeadAvatarView?
+  let onTapLeadAvatar: (() -> Void)?
   let connectionState: WorkChatHeaderConnectionState
   /// Overrides Back for `.column` and any other mode that supplies one. Nil
   /// keeps the pushed-detail dismiss.
@@ -6289,6 +6300,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
             title: title,
             subtitle: subtitle,
             leadAvatar: leadAvatar,
+            onTapLeadAvatar: onTapLeadAvatar,
             connectionState: connectionState,
             onBack: {
               if let onBack {
@@ -6324,6 +6336,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
             title: title,
             subtitle: subtitle,
             leadAvatar: leadAvatar,
+            onTapLeadAvatar: onTapLeadAvatar,
             connectionState: connectionState,
             onBack: { onBack?() },
             trailingControls: trailingControls,
@@ -6369,6 +6382,7 @@ extension View {
     title: String,
     subtitle: String? = nil,
     leadAvatar: LeadAvatarView? = nil,
+    onTapLeadAvatar: (() -> Void)? = nil,
     connectionState: WorkChatHeaderConnectionState = .connected,
     leadingSymbol: String = "chevron.left",
     leadingLabel: String = "Back",
@@ -6383,6 +6397,7 @@ extension View {
         title: title,
         subtitle: subtitle,
         leadAvatar: leadAvatar,
+        onTapLeadAvatar: onTapLeadAvatar,
         connectionState: connectionState,
         onBack: onBack,
         leadingSymbol: leadingSymbol,
@@ -6450,8 +6465,10 @@ func workChatHeaderSubtitle(machineName: String?) -> String? {
 struct WorkChatGlassHeader<TrailingControls: View>: View {
   let title: String
   let subtitle: String?
-  /// A DAEX Lead's face before its title; nil for any other chat.
+  /// A Lead's face before its title; nil for any other chat.
   var leadAvatar: LeadAvatarView? = nil
+  /// Opens the Lead's avatar editor; nil where its computer can't change it.
+  var onTapLeadAvatar: (() -> Void)? = nil
   var connectionState: WorkChatHeaderConnectionState = .connected
   let onBack: () -> Void
   let trailingControls: () -> TrailingControls
@@ -6494,7 +6511,20 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
 
   private var titleCapsule: some View {
     HStack(spacing: 8) {
-      if let leadAvatar { leadAvatar }
+      if let leadAvatar {
+        if let onTapLeadAvatar {
+          Button(action: onTapLeadAvatar) {
+            leadAvatar
+              .frame(minWidth: 40, minHeight: 44)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Customize Lead")
+          .accessibilityIdentifier("Work.Chat.Header.LeadAvatar")
+        } else {
+          leadAvatar
+        }
+      }
       VStack(alignment: .leading, spacing: 0) {
         Text(title)
           .font(.subheadline.weight(.semibold))
@@ -6505,19 +6535,20 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
           headerSubtitleSlot
         }
       }
+      .accessibilityElement(children: .combine)
+      .accessibilityAddTraits(.isHeader)
+      .accessibilityIdentifier("Work.Chat.Header.TitleCapsule")
     }
-    .padding(.leading, leadAvatar == nil ? 16 : 8)
+    .padding(.leading, leadAvatar == nil ? 16 : onTapLeadAvatar == nil ? 8 : 4)
     .padding(.trailing, 16)
-    .padding(.vertical, 4)
+    // The avatar's button is already a finger tall.
+    .padding(.vertical, onTapLeadAvatar == nil ? 4 : 0)
     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
     // Stops growing where the pills and the prompt box stop, so the largest
     // text sizes keep a title that fits beside the back button.
     .dynamicTypeSize(...workComposerMaxDynamicType)
     .workChatGlass(in: Capsule(style: .continuous))
     .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: connectionState)
-    .accessibilityElement(children: .combine)
-    .accessibilityAddTraits(.isHeader)
-    .accessibilityIdentifier("Work.Chat.Header.TitleCapsule")
   }
 
   @ViewBuilder

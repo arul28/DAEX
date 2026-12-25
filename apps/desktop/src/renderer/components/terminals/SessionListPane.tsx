@@ -149,14 +149,12 @@ import {
   nestedSubagentMark,
   parentsWithAnyBusySubagents,
   sessionParentOrLauncherId,
-  subagentKeepsParentBusy,
-  unwrapParentSessionId,
   buildWorkNesting,
   type NestedSubagentMark,
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
 import { WorkLeadsShelf, type WorkLeadShelfItem } from "../leads/WorkLeadsShelf";
-import { leadWorkOrWait, resolveEffectiveLead, useOptimisticLeadVersion } from "../leads/leadApi";
+import { managedChildrenByParent, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
 import { QUIET_LABEL_CLASS } from "./sessionListStyles";
 import { usePendingChatLaunchLaneIds } from "../../state/chatLaunchStore";
 import { openPrInChatToolsPane } from "../chat/chatPrPaneRequests";
@@ -2731,12 +2729,13 @@ export const SessionListPane = React.memo(function SessionListPane({
 
   const optimisticLeadVersion = useOptimisticLeadVersion();
 
-  // Partition active (non-archived, non-settled) Leads into the top `WorkLeadsShelf`.
-  // Settled and archived Leads stay out of the shelf and flow naturally into Settled/History.
+  // Partition active (non-archived, non-settled, not snoozed) Leads into the top `WorkLeadsShelf`.
+  // Snoozed, settled and archived Leads stay out of the shelf and flow into their own sections.
   const { activeLeadShelfItems, activeLeadIdSet } = useMemo(() => {
     void optimisticLeadVersion;
     const items: WorkLeadShelfItem[] = [];
     const seenIds = new Set<string>();
+    const childrenByLead = managedChildrenByParent(clockSessions);
     const laneMachineBySessionId = new Map<string, string | null>();
     for (const row of foreignRows) {
       for (const s of row.sessions) laneMachineBySessionId.set(s.id, row.machineId);
@@ -2751,13 +2750,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (!lead) return null;
       seenIds.add(session.id);
 
-      const { phase: leadPhase, liveness } = sessionCanonicalUiState(canonicalInputFromSummary(session));
-      const leadActivity = leadWorkOrWait(session, leadPhase, liveness, stallNowMs);
-      const { isLeadRunning } = leadActivity;
-      let needsYou = leadPhase === "needs_you" || sessionNeedsYou(canonicalInputFromSummary(session));
-      let hasFailed = leadPhase === "failed";
-      let activeCrewCount = 0;
-      let totalCrewCount = 0;
+      const children = childrenByLead.get(session.id) ?? EMPTY_SESSIONS;
       const prIds = new Set<string>();
 
       const addLanePrs = (laneId: string, machineId: string | null) => {
@@ -2768,60 +2761,28 @@ export const SessionListPane = React.memo(function SessionListPane({
       };
       addLanePrs(session.laneId, meta?.machineId ?? null);
 
-      for (const candidate of clockSessions) {
-        if (candidate.id === session.id || candidate.archivedAt) continue;
-        if (candidate.spawnKind !== "subagent") continue;
-        if (unwrapParentSessionId(candidate.orchestrationParentSessionId) !== session.id) continue;
-        totalCrewCount += 1;
-        const cPhase = sessionCanonicalUiState(canonicalInputFromSummary(candidate)).phase;
-        if (cPhase === "needs_you" || sessionNeedsYou(canonicalInputFromSummary(candidate))) {
-          needsYou = true;
-        }
-        if (cPhase === "failed") {
-          hasFailed = true;
-        }
-        if (
-          subagentKeepsParentBusy(candidate, stallNowMs)
-          || sessionStatusBucket(canonicalInputFromSummary(candidate)) === "running"
-        ) {
-          activeCrewCount += 1;
-        }
-        addLanePrs(candidate.laneId, laneMachineBySessionId.get(candidate.id) ?? null);
-      }
-
-      const isDone =
-        !isLeadRunning
-        && activeCrewCount === 0
-        && !needsYou
-        && !hasFailed
-        && (leadPhase === "ready" || leadPhase === "idle" || leadPhase === "ended");
+      for (const child of children) addLanePrs(child.laneId, laneMachineBySessionId.get(child.id) ?? null);
 
       return {
+        ...summarizeLeadCrew(session, children, stallNowMs),
         session,
         lead,
         binding: meta?.binding ?? null,
         machineName: meta?.machineName ?? null,
         machineId: meta?.machineId ?? null,
-        isLeadRunning,
-        activeCrewCount,
-        totalCrewCount,
         prCount: prIds.size,
-        needsYou,
-        hasFailed,
-        isDone,
-        isWaiting: leadActivity.isWaiting,
       };
     };
 
     for (const session of allSessions) {
-      if (settledIdSet.has(session.id)) continue;
+      if (settledIdSet.has(session.id) || snoozedIdSet.has(session.id)) continue;
       const built = buildItem(session);
       if (built) items.push(built);
     }
 
     for (const row of visibleForeignRows) {
       const quiet = partitionQuietSessions(row.sessions, filingBucketsForForeignSessions(row.sessions));
-      for (const session of [...quiet.active, ...quiet.snoozed]) {
+      for (const session of quiet.active) {
         const built = buildItem(session, {
           binding: row.binding ?? null,
           machineName: row.machineName,
@@ -2851,6 +2812,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     optimisticLeadVersion,
     prsByLaneId,
     settledIdSet,
+    snoozedIdSet,
     stallNowMs,
     visibleForeignRows,
   ]);

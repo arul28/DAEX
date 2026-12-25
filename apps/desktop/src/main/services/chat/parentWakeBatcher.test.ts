@@ -76,10 +76,13 @@ describe("createParentWakeBatcher", () => {
 
   it("holds every result of a busy Lead, urgent ones too, and sends them as one wake after its turn", async () => {
     const { batcher, running, wakes, state } = setup({ busy: true, holdsWhileBusy: true, runningSiblings: new Set(["a", "b"]), urgent: new Set(["b"]) });
-    const first = batcher.wake("lead", "a", "A done", completion("a"));
+    const onHeld = vi.fn();
+    const first = batcher.wake("lead", "a", "A done", completion("a"), { onHeld });
     running.delete("a");
-    const second = batcher.wake("lead", "b", "B failed", completion("b"));
+    const second = batcher.wake("lead", "b", "B failed", completion("b"), { onHeld });
     running.delete("b");
+    // Told at once, so no caller waits out the Lead's turn.
+    expect(onHeld).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(wakes).toHaveLength(0);
 

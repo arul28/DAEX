@@ -319,6 +319,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
           permissionLevel: "auto-edit",
           wakeToken: "token-token-token-token-1234",
           spawnKind: "subagent",
+          childReportMode: "on_milestone",
         },
       },
     };
@@ -347,7 +348,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       launches: async () => ({
         start: async (args) => {
           started.push(args as Record<string, any>);
-          known.push(childWakeToken(LAUNCH), externalChatContext("remote:device-a:lead-1")?.machineKey, externalChatContext("remote:device-a:lead-1")?.permissionLevel);
+          known.push(childWakeToken(LAUNCH), externalChatContext("remote:device-a:lead-1")?.machineKey, externalChatContext("remote:device-a:lead-1")?.permissionLevel, externalChatContext("remote:device-a:lead-1")?.childReportMode);
           return {} as never;
         },
         get: async () => null,
@@ -360,7 +361,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
 
     // The parent as the grant names it, never one the launch's own args claim.
     expect(started[0]!.chat.create).toMatchObject({ orchestrationParentSessionId: "remote:device-a:lead-1", spawnKind: "subagent" });
-    expect(known).toEqual(["token-token-token-token-1234", "key-a", "auto-edit"]);
+    expect(known).toEqual(["token-token-token-token-1234", "key-a", "auto-edit", "on_milestone"]);
   });
 
   it("saves launch attachments with clean basenames and preserves user_prompt intent (direct and via appArgs fallback)", async () => {

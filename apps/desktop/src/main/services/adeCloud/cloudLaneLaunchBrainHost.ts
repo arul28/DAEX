@@ -348,9 +348,17 @@ export function createCloudLaneLaunchBrainHost(deps: {
 
     async cancel(launchId, options) {
       if (!service.owns(launchId)) return null;
-      if (options?.byParent) cancelledByParent.add(launchId);
-      const launch = await service.cancel({ launchId, ...(options?.deleteComputer ? { deleteComputer: true } : {}) });
-      return launch ? statusOf(launch) : null;
+      // Marked first: the cancel itself tells the parents' record how the launch ended.
+      const marked = options?.byParent === true && !cancelledByParent.has(launchId);
+      if (marked) cancelledByParent.add(launchId);
+      try {
+        const launch = await service.cancel({ launchId, ...(options?.deleteComputer ? { deleteComputer: true } : {}) });
+        return launch ? statusOf(launch) : null;
+      } catch (error) {
+        // Not cancelled: its real end is still news to the parent.
+        if (marked) cancelledByParent.delete(launchId);
+        throw error;
+      }
     },
   };
 }

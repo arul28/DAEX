@@ -1382,10 +1382,6 @@ export type UpdateSessionMetaArgs = {
    * they were previously persisted against a foreign lane.
    */
   laneId?: string;
-  /** Set or update DAEX Lead metadata (`lead_json`). Pass `null` or `clearLead: true` to demote. */
-  lead?: SessionLeadConfig | null;
-  /** Explicit null-safe clear flag for clients (e.g. iOS) that omit `null` values in command dicts. */
-  clearLead?: boolean;
 };
 
 export type ReadTranscriptTailArgs = {

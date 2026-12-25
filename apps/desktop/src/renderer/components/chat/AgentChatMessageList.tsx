@@ -356,6 +356,7 @@ import { ThinkingIndicator, type DaexActivityKind } from "../ui/ThinkingIndicato
 import { ScheduledWorkChips, ScheduledWorkLine, WakeChainChip, WakeChainRow } from "./ScheduledWorkLine";
 import { SCHEDULED_WORK_PENDING_STATUSES } from "../../../shared/chatScheduledWork";
 import { applyWakeChains, foldIdsByHiddenRowKey, foldScheduledWorkRows, insertNewSinceDivider, moveScheduledWorkToTurnEnds } from "./chatScheduledWorkRows";
+import { useLeadBackgroundActivityShown } from "../leads/leadApi";
 import { leadTranscriptRows } from "../leads/leadTranscriptFolds";
 import { LeadWorkingFooter, type LeadWorkingInfo } from "../leads/LeadWorkingFooter";
 import { useWakeLoopFolds } from "./useWakeLoopFolds";
@@ -7984,10 +7985,12 @@ function AgentChatMessageListMain({
   const previousAllGroupedOutputRef = useRef<{
     inputRows: readonly TranscriptRenderEnvelope[];
     surfaceProfile: ChatSurfaceProfile | undefined;
-    leadSurface: boolean;
+    hidesLeadBackground: boolean;
     rows: TranscriptGroupedEnvelope[];
     structureRows: readonly TranscriptGroupedEnvelope[];
   } | null>(null);
+  const leadBackgroundShown = useLeadBackgroundActivityShown(leadSurface ? sessionId : null);
+  const hidesLeadBackground = leadSurface && !leadBackgroundShown;
   const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
     // before grouping: an empty (null-rendered) row still consumes a
@@ -7997,9 +8000,9 @@ function AgentChatMessageListMain({
     () => {
       const prevOut = previousAllGroupedOutputRef.current;
       const cached = collapseCacheState.cache;
-      if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity" && !leadSurface) {
+      if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity" && !hidesLeadBackground) {
         previousAllGroupedRowsRef.current = cached.grouped;
-        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, leadSurface, rows: cached.grouped, structureRows: cached.grouped };
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: cached.grouped, structureRows: cached.grouped };
         return { rows: cached.grouped, chipRows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
@@ -8008,7 +8011,7 @@ function AgentChatMessageListMain({
         && prevOut
         && prevOut.inputRows === tailGrowthInfo.prevRows
         && prevOut.surfaceProfile === surfaceProfile
-        && prevOut.leadSurface === leadSurface
+        && prevOut.hidesLeadBackground === hidesLeadBackground
       ) {
         const patchedRaw = patchTailRow(previousAllGroupedRowsRef.current, tailGrowthInfo.nextTail);
         const patchedOut = prevOut.rows === previousAllGroupedRowsRef.current
@@ -8018,11 +8021,11 @@ function AgentChatMessageListMain({
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
           const { structureRows } = prevOut;
-          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, leadSurface, rows: patchedOut, structureRows };
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: patchedOut, structureRows };
           return { rows: patchedOut, chipRows: patchedRaw, structureRows, prevRows: prevOut.rows, isTailPatched: true };
         }
         // A Lead's hidden background words grew: nothing on screen did.
-        if (leadSurface && patchedRaw && leadTranscriptRows([tailGrowthInfo.nextTail]).length === 0) {
+        if (hidesLeadBackground && patchedRaw && leadTranscriptRows([tailGrowthInfo.nextTail]).length === 0) {
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
           previousAllGroupedOutputRef.current = { ...prevOut, inputRows: rows };
@@ -8036,11 +8039,11 @@ function AgentChatMessageListMain({
       previousAllGroupedRowsRef.current = grouped;
       const output = surfaceProfile === "persistent_identity"
         ? ctoTranscriptRows(grouped, visible)
-        : leadSurface ? leadTranscriptRows(grouped) : grouped;
-      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, leadSurface, rows: output, structureRows: output };
+        : hidesLeadBackground ? leadTranscriptRows(grouped) : grouped;
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: output, structureRows: output };
       return { rows: output, chipRows: grouped, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
-    [collapseCacheState, leadSurface, rows, surfaceProfile, tailGrowthInfo],
+    [collapseCacheState, hidesLeadBackground, rows, surfaceProfile, tailGrowthInfo],
   );
   const allGroupedRows = allGroupedStage.rows;
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather

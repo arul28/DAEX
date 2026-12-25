@@ -115,7 +115,7 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   /// Nil on older hosts and on chats nobody grouped. Optional so every existing
   /// decode keeps working.
   var workGroup: SessionWorkGroup? = nil
-  /// DAEX Lead configuration (`SyncRosterChat.lead`). Nil on older hosts and
+  /// Lead configuration (`SyncRosterChat.lead`). Nil on older hosts and
   /// non-Lead chats.
   var lead: SessionLeadConfig? = nil
   /// Phone-only: an ADE Cloud saved chat whose running turn ADE stopped when

@@ -1,82 +1,149 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { CaretDown, CaretRight, Cloud, GitBranch, Trash, Warning } from "@phosphor-icons/react";
-import type { CloudLaneWorkState } from "../../../shared/cloudLaneLife";
-import { laneDisplayName } from "../../../shared/laneDisplayName";
+import React, { useMemo, useRef, useState } from "react";
+import { CaretDown, CaretRight, Cloud, GitBranch, Trash } from "@phosphor-icons/react";
+import { BRAND } from "../../../shared/brand";
+import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { plainErrorText } from "../../lib/plainError";
+import { listSessionsCached } from "../../lib/sessionListCache";
 import { primarySessionLabel } from "../../lib/sessions";
-import { useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
+import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import { showToast } from "../app/toast/toastStore";
 import { withChatPin } from "../chat/chatMachinePin";
-import {
-  cloudLaneComputerOfLane,
-  cloudLaneWorkState,
-  deleteCloudLane,
-} from "../cloudLane/cloudLaneActions";
-import { sleepLaneComputer } from "../cloudLane/CloudLaneHeaderButton";
-import { boundMachineLanePrs, lanePrsForMachine, useLanePrsByLaneId } from "../terminals/useLanePrs";
-import { setChatSpawnKind } from "../terminals/sessionLifecycleActions";
+import { cloudLanePendingPower, holdCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
+import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
+import { callCloudMachineAction } from "../remoteTargets/useCloudBoxActions";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
+import { deleteChatOrThrow, releaseChatFromParentOrThrow } from "../terminals/sessionLifecycleActions";
+import { useLanePrsByLaneId } from "../terminals/useLanePrs";
 import { Dialog } from "../ui/dialog";
+import { Banner } from "../ui/notice/Banner";
 import { cn } from "../ui/cn";
 import { LeadAvatar } from "./LeadAvatar";
-import { collectLeadManagedChildren, type LeadManagedChildEntry } from "./leadApi";
+import {
+  buildLeadCleanupRows,
+  laneIsFinished,
+  leadCleanupActions,
+  useLeadCloudChecks,
+  useLeadLaneChecks,
+  type LeadCleanupAction,
+  type LeadCleanupRow,
+  type LeadCloudCheck,
+  type LeadLaneCheck,
+} from "./deleteLeadPlan";
+import { collectLeadManagedChildren } from "./leadApi";
 
 type DeleteLeadPreset = "cleanup_finished" | "keep_in_work" | "individual";
 
-type LocalChildAction = "delete_lane" | "archive_lane" | "release";
-type PrimaryChildAction = "release" | "delete_chat";
-type CloudChildAction = "delete_cloud" | "sleep_cloud" | "release";
-type ManagedChildAction = LocalChildAction | PrimaryChildAction | CloudChildAction;
+const PRESETS: readonly { id: DeleteLeadPreset; title: string; hint: string }[] = [
+  {
+    id: "cleanup_finished",
+    title: "Delete Lead & clean up finished lanes",
+    hint: `Deletes lanes that are merged, clean and used only by this Lead. Everything else stays, with every ${BRAND.CLOUD_NAME} computer.`,
+  },
+  {
+    id: "keep_in_work",
+    title: "Delete Lead & keep every lane",
+    hint: "Its threads go back to the normal Work sidebar.",
+  },
+  {
+    id: "individual",
+    title: "Choose for each lane",
+    hint: "Pick what happens to each lane or Cloud computer below.",
+  },
+];
 
-type ManagedLaneRowModel = {
-  key: string;
-  entry: LeadManagedChildEntry;
-  laneName: string;
-  isPrimary: boolean;
-  isDirty: boolean;
-  isMerged: boolean;
-  cloud: {
-    instanceId: string;
-    computer: AdeCloudLaneComputer | null;
-    awake: boolean;
-  } | null;
-};
-
-function defaultActionForRow(
-  row: ManagedLaneRowModel,
-  preset: DeleteLeadPreset,
-  cloudState?: CloudLaneWorkState | null,
-): ManagedChildAction {
-  if (preset === "keep_in_work") return "release";
-  // Safety-first: never pre-select destructive cleanup for primary lanes, dirty
-  // lanes, or DAEX Cloud computers (and never lose unpushed Cloud work).
-  if (row.isPrimary) return "release";
-  if (row.cloud) return "release";
-  if (row.isDirty || cloudState?.unpushed) return "release";
-  if (row.isMerged || !row.isDirty) return "delete_lane";
-  return "release";
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
-export type DeleteLeadDialogProps = {
-  open: boolean;
+function actionLabel(action: LeadCleanupAction, row: LeadCleanupRow): string {
+  switch (action) {
+    case "release":
+      return row.kind === "cloud" ? "Keep computer" : "Keep in Work";
+    case "delete_chats":
+      return row.threads.length === 1 ? "Delete chat only" : "Delete chats only";
+    case "archive_lane":
+      return "Archive lane";
+    case "delete_lane":
+      return "Delete lane";
+    case "sleep_cloud":
+      return "Put to sleep";
+    case "delete_cloud":
+      return "Delete Cloud computer";
+  }
+}
+
+type RowTag = { text: string; tone?: "ok" | "warn" | "accent" };
+
+function rowTags(
+  row: LeadCleanupRow,
+  action: LeadCleanupAction,
+  laneCheck: LeadLaneCheck | undefined,
+  cloudCheck: LeadCloudCheck | undefined,
+): RowTag[] {
+  if (row.kind === "main_checkout") return action === "delete_chats" ? [] : [{ text: "Main checkout — kept" }];
+  if (row.kind === "lead_lane") return action === "delete_chats" ? [] : [{ text: "This Lead's own lane — kept" }];
+  if (row.kind === "unknown") return [{ text: "Lane not loaded — kept" }];
+  if (row.cloud) {
+    const work: RowTag | null = cloudCheck === undefined || cloudCheck === "checking"
+      ? { text: "Checking…" }
+      : cloudCheck === "failed" || cloudCheck.unpushed == null
+        ? { text: "Couldn't check for unpushed work", tone: "warn" }
+        : cloudCheck.unpushed ? { text: "Unpushed work", tone: "warn" } : null;
+    return [
+      row.cloud.awake ? { text: "Cloud · Awake", tone: "accent" } : { text: "Cloud · Asleep" },
+      ...(work ? [work] : []),
+    ];
+  }
+  const tags: RowTag[] = [
+    ...(row.isMerged ? [{ text: "Merged", tone: "ok" as const }] : []),
+    row.isDirty ? { text: "Uncommitted changes", tone: "warn" } : { text: "Clean" },
+  ];
+  if (laneCheck?.state === "failed") tags.push({ text: "Couldn't check its chats", tone: "warn" });
+  else if (laneCheck?.state !== "known") tags.push({ text: "Checking…" });
+  else {
+    if (laneCheck.running > 0) tags.push({ text: `${plural(laneCheck.running, "chat")} running`, tone: "warn" });
+    if (laneCheck.outsiders > 0) tags.push({ text: plural(laneCheck.outsiders, "other chat"), tone: "warn" });
+  }
+  return tags;
+}
+
+/** The person picked this in the dialog, so it goes without the question the lane's own moon button asks. */
+async function sleepCloudComputer(instanceId: string): Promise<void> {
+  if (cloudLanePendingPower(instanceId) === "stopping") return;
+  const hold = holdCloudLanePendingPower(instanceId, "stopping");
+  if (!hold) throw new Error("Its computer is busy. Try again in a moment.");
+  const result = await callCloudMachineAction({ instanceId, action: "sleep" });
+  if (result?.ok) hold.answered();
+  else hold.release();
+  void refreshCloudMachines();
+  if (!result?.ok) throw new Error(result?.message || `This window can't reach ${BRAND.CLOUD_NAME}.`);
+}
+
+type DeleteLeadDialogProps = {
   session: TerminalSessionSummary;
-  binding?: OpenProjectBinding | null;
+  /** The machine the Lead runs on. */
+  binding: OpenProjectBinding | null;
   localSessions: readonly TerminalSessionSummary[];
   localLanes: readonly LaneSummary[];
   onClose: () => void;
-  /** Deletes the Lead chat itself (without showing a second confirm dialog). */
-  onExecuteDeleteLeadChat: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => Promise<void>;
+  /** Deletes the Lead chat itself, with no question of its own. Throws when it could not. */
+  onDeleteLeadChat: (
+    session: TerminalSessionSummary,
+    binding: OpenProjectBinding | null,
+    options: { keepSubagents: boolean },
+  ) => Promise<void>;
 };
 
 export function DeleteLeadDialog({
-  open,
   session,
-  binding = null,
+  binding,
   localSessions,
   localLanes,
   onClose,
-  onExecuteDeleteLeadChat,
+  onDeleteLeadChat,
 }: DeleteLeadDialogProps) {
   const title = primarySessionLabel(session);
   const projectBinding = useAppStore((s) => s.projectBinding);
@@ -84,204 +151,183 @@ export function DeleteLeadDialog({
   const { computers: cloudComputers } = useAdeCloudLaneComputers();
   const prsByLaneId = useLanePrsByLaneId();
 
-  const managedEntries = useMemo(
-    () =>
-      collectLeadManagedChildren({
-        leadSessionId: session.id,
-        localSessions,
-        localLanes,
-        localBinding: binding ?? projectBinding ?? null,
-        crossMachineSlices,
-      }),
-    [binding, crossMachineSlices, localLanes, localSessions, projectBinding, session.id],
-  );
+  const liveRows = useMemo(() => buildLeadCleanupRows({
+    leadLaneId: session.laneId,
+    children: collectLeadManagedChildren({
+      leadSessionId: session.id,
+      localSessions,
+      localLanes,
+      localBinding: projectBinding ?? null,
+      crossMachineSlices,
+    }),
+    cloudComputers,
+    prsByLaneId,
+  }), [cloudComputers, crossMachineSlices, localLanes, localSessions, prsByLaneId, projectBinding, session.id, session.laneId]);
 
-  const rows = useMemo<ManagedLaneRowModel[]>(() => {
-    const byLane = new Map<string, ManagedLaneRowModel>();
-    for (const entry of managedEntries) {
-      const laneId = entry.session.laneId;
-      const laneKey = `${entry.machineId ?? "local"}:${laneId}:${entry.session.id}`;
-      const lane = entry.lane;
-      const laneName = lane ? laneDisplayName(lane) : entry.session.laneName || primarySessionLabel(entry.session);
-      const isPrimary = lane?.laneType === "primary";
-      const isDirty = Boolean(lane?.status?.dirty);
-      const lanePrs = entry.machineId
-        ? lanePrsForMachine(prsByLaneId, entry.machineId, laneId)
-        : boundMachineLanePrs(prsByLaneId, laneId);
-      const isMerged = lanePrs.some((pr) => pr.state === "merged");
-      const cloudRef = cloudLaneComputerOfLane(entry.binding, laneId, cloudComputers);
-      const cloudComputer = cloudRef
-        ? cloudComputers.find((c) => c.instanceId === cloudRef.instanceId) ?? null
-        : null;
-      const cloud = cloudRef
-        ? {
-            instanceId: cloudRef.instanceId,
-            computer: cloudComputer,
-            awake: cloudComputer?.state === "running",
-          }
-        : null;
-      byLane.set(laneKey, {
-        key: laneKey,
-        entry,
-        laneName,
-        isPrimary,
-        isDirty,
-        isMerged,
-        cloud,
-      });
-    }
-    return [...byLane.values()];
-  }, [cloudComputers, managedEntries, prsByLaneId]);
+  const laneChecks = useLeadLaneChecks(session.id, liveRows);
+  const cloudChecks = useLeadCloudChecks(liveRows);
 
   const [preset, setPreset] = useState<DeleteLeadPreset>("cleanup_finished");
-  const [showIndividual, setShowIndividual] = useState(false);
-  const [actionsByKey, setActionsByKey] = useState<Record<string, ManagedChildAction>>({});
-  const [cloudWorkStates, setCloudWorkStates] = useState<Record<string, CloudLaneWorkState | null>>({});
-  const [executing, setExecuting] = useState(false);
+  /** What "Choose for each lane" starts from. */
+  const [basePreset, setBasePreset] = useState<Exclude<DeleteLeadPreset, "individual">>("cleanup_finished");
+  const [chosen, setChosen] = useState<Readonly<Record<string, LeadCleanupAction>>>({});
+  const [showRows, setShowRows] = useState(false);
+  /** The rows as confirmed: their threads leave the live list one by one while it works. */
+  const [runningRows, setRunningRows] = useState<readonly LeadCleanupRow[] | null>(null);
   const [progressText, setProgressText] = useState<string | null>(null);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [failures, setFailures] = useState<readonly string[]>([]);
+  /** What an earlier try finished, as `row:action`: Retry never does it twice. */
+  const doneKeysRef = useRef(new Set<string>());
 
-  // Query resting work state for any DAEX Cloud lanes (never wakes!).
-  useEffect(() => {
-    if (!open) return;
-    const cloudIds = [...new Set(rows.map((r) => r.cloud?.instanceId).filter((id): id is string => Boolean(id)))];
-    if (cloudIds.length === 0) return;
-    let cancelled = false;
-    for (const instanceId of cloudIds) {
-      void cloudLaneWorkState(instanceId, { wake: false })
-        .then((state) => {
-          if (!cancelled) {
-            setCloudWorkStates((prev) => ({ ...prev, [instanceId]: state }));
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setCloudWorkStates((prev) => ({ ...prev, [instanceId]: null }));
-          }
-        });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [open, rows]);
+  const executing = runningRows != null;
+  const rows = runningRows ?? liveRows;
+  const threadCount = rows.reduce((count, row) => count + row.threads.length, 0);
 
-  // Seed default actions when preset or row list changes.
-  useEffect(() => {
-    if (!open) return;
-    if (preset === "individual") {
-      setShowIndividual(true);
+  const actionFor = (row: LeadCleanupRow): LeadCleanupAction => {
+    const picked = chosen[row.key];
+    if (picked && leadCleanupActions(row).includes(picked)) return picked;
+    return basePreset === "cleanup_finished" && laneIsFinished(row, laneChecks[row.key]) ? "delete_lane" : "release";
+  };
+  const awakeKept = rows.filter((row) => row.cloud?.awake && ["release", "delete_chats"].includes(actionFor(row))).length;
+
+  const pickPreset = (next: DeleteLeadPreset) => {
+    setPreset(next);
+    if (next === "individual") {
+      setShowRows(true);
       return;
     }
-    const next: Record<string, ManagedChildAction> = {};
-    for (const row of rows) {
-      const workState = row.cloud ? cloudWorkStates[row.cloud.instanceId] ?? null : null;
-      next[row.key] = defaultActionForRow(row, preset, workState);
+    setBasePreset(next);
+    setChosen({});
+  };
+
+  const releaseThreads = async (row: LeadCleanupRow) => {
+    for (const thread of row.threads) {
+      // A sleeping computer of its own keeps its chats as they are, and nothing
+      // here deletes them: waking it to say so would only cost hours.
+      const rests = row.binding != null && cloudMachineKeyAtRest(row.binding) != null;
+      if (rests && row.binding?.key !== (binding ?? projectBinding)?.key) continue;
+      await releaseChatFromParentOrThrow(thread.id, row.binding);
     }
-    setActionsByKey(next);
-  }, [cloudWorkStates, open, preset, rows]);
+  };
 
-  const effectiveActionFor = useCallback(
-    (row: ManagedLaneRowModel): ManagedChildAction => {
-      return actionsByKey[row.key] ?? defaultActionForRow(row, preset, row.cloud ? cloudWorkStates[row.cloud.instanceId] : null);
-    },
-    [actionsByKey, cloudWorkStates, preset],
-  );
+  const runRow = async (row: LeadCleanupRow, action: LeadCleanupAction) => {
+    switch (action) {
+      case "release":
+        await releaseThreads(row);
+        return;
+      case "delete_chats":
+        for (const thread of row.threads) {
+          await deleteChatOrThrow(thread.id, row.binding, { permanent: cloudComputerGone(row.binding) });
+        }
+        return;
+      case "archive_lane":
+        await releaseThreads(row);
+        await withChatPin(row.binding, (pin) => window.ade.lanes.archive({ laneId: row.laneId }, pin));
+        return;
+      case "delete_lane":
+        await withChatPin(row.binding, (pin) => window.ade.lanes.delete({ laneId: row.laneId, deleteBranch: false }, pin));
+        return;
+      case "sleep_cloud":
+        await releaseThreads(row);
+        if (row.cloud?.awake) await sleepCloudComputer(row.cloud.instanceId);
+        return;
+      case "delete_cloud": {
+        if (!row.cloud) return;
+        // It asks again only about work that is not on GitHub, or that it could not check.
+        const deleted = await deleteCloudLaneWithCheck({
+          instanceId: row.cloud.instanceId,
+          laneName: row.laneName,
+          askFirst: false,
+        });
+        if (!deleted) throw new Error("its Cloud computer was not deleted");
+      }
+    }
+  };
 
-  const setRowAction = (rowKey: string, action: ManagedChildAction) => {
-    setPreset("individual");
-    setShowIndividual(true);
-    setActionsByKey((prev) => ({ ...prev, [rowKey]: action }));
+  /** Archived and long settled threads are in no list here, but they are still attached to the Lead. */
+  const releaseUnlistedThreads = async (listed: ReadonlySet<string>) => {
+    const pin = binding ?? projectBinding ?? null;
+    if (!pin || cloudComputerGone(pin)) return;
+    if (cloudMachineKeyAtRest(pin)) return;
+    const all = await listSessionsCached({ limit: null }, { force: true }, pin);
+    for (const thread of all) {
+      if (thread.spawnKind !== "subagent" || listed.has(thread.id)) continue;
+      if (unwrapParentSessionId(thread.orchestrationParentSessionId) !== session.id) continue;
+      await releaseChatFromParentOrThrow(thread.id, pin);
+    }
   };
 
   const handleConfirm = async () => {
     if (executing) return;
-    setExecuting(true);
-    setErrorText(null);
-    const failures: string[] = [];
-    const deletedLaneKeys = new Set<string>();
+    const plan = liveRows
+      .map((row) => ({ row, action: actionFor(row) }))
+      .filter(({ row, action }) => !doneKeysRef.current.has(`${row.key}:${action}`));
+    setRunningRows(liveRows);
+    setFailures([]);
+    const failed: string[] = [];
 
-    try {
-      for (let i = 0; i < rows.length; i += 1) {
-        const row = rows[i]!;
-        const action = effectiveActionFor(row);
-        const child = row.entry.session;
-        const childPin = row.entry.binding ?? null;
-        const laneDedupKey = `${childPin?.key ?? "local"}:${child.laneId}`;
-
-        setProgressText(`Processing ${row.laneName} (${i + 1}/${rows.length})…`);
-
-        try {
-          if (action === "release") {
-            await setChatSpawnKind(child, "peer", childPin, title);
-          } else if (action === "delete_chat") {
-            await withChatPin(childPin, (pin) =>
-              window.ade.agentChat.delete({ sessionId: child.id }, pin),
-            );
-          } else if (action === "archive_lane") {
-            if (!deletedLaneKeys.has(laneDedupKey)) {
-              deletedLaneKeys.add(laneDedupKey);
-              await withChatPin(childPin, (pin) =>
-                window.ade.lanes.archive({ laneId: child.laneId }, pin),
-              );
-            }
-          } else if (action === "delete_lane") {
-            if (!deletedLaneKeys.has(laneDedupKey)) {
-              deletedLaneKeys.add(laneDedupKey);
-              await withChatPin(childPin, (pin) =>
-                window.ade.lanes.delete({ laneId: child.laneId, deleteBranch: false }, pin),
-              );
-            }
-          } else if (action === "delete_cloud" && row.cloud) {
-            if (!deletedLaneKeys.has(row.cloud.instanceId)) {
-              deletedLaneKeys.add(row.cloud.instanceId);
-              const res = await deleteCloudLane(row.cloud.instanceId, { skipCheck: true });
-              if (!res.ok) throw new Error(res.message || "Couldn't delete Cloud computer.");
-            }
-          } else if (action === "sleep_cloud" && row.cloud) {
-            await setChatSpawnKind(child, "peer", childPin, title);
-            if (row.cloud.awake) {
-              await sleepLaneComputer(
-                row.cloud.instanceId,
-                row.laneName,
-                child.status === "running" ? 1 : 0,
-                "chats",
-                row.cloud.computer?.os === "mac",
-              );
-            }
-          }
-        } catch (err) {
-          failures.push(`${row.laneName}: ${plainErrorText(err, "action failed")}`);
-        }
+    for (const [index, { row, action }] of plan.entries()) {
+      setProgressText(`${row.laneName} (${index + 1}/${plan.length})…`);
+      try {
+        await runRow(row, action);
+        doneKeysRef.current.add(`${row.key}:${action}`);
+      } catch (error) {
+        failed.push(`${row.laneName}: ${plainErrorText(error, "it didn't answer")}`);
       }
-
-      setProgressText("Deleting Lead chat…");
-      await onExecuteDeleteLeadChat(session, binding);
-
-      if (failures.length > 0) {
-        showToast({
-          title: "Lead deleted with some lane errors",
-          message: failures[0],
-          tone: "warning",
-        });
-      }
-      onClose();
-    } catch (err) {
-      setErrorText(plainErrorText(err, "Couldn't delete Lead."));
-      setExecuting(false);
-      setProgressText(null);
     }
+
+    if (failed.length === 0) {
+      setProgressText("Deleting Lead…");
+      const leadPin = binding ?? projectBinding ?? null;
+      const gone = cloudComputerGone(leadPin);
+      const keptOnGone = gone && plan.some(({ row, action }) => action === "release" && row.binding?.key === leadPin?.key);
+      try {
+        if (keptOnGone) {
+          throw new Error("its computer was deleted, so its saved threads can't be kept without it. Choose to delete those chats too");
+        }
+        await releaseUnlistedThreads(new Set(plan.flatMap(({ row }) => row.threads.map((thread) => thread.id))));
+        // On a deleted computer only saved copies are left, and none of them was kept.
+        await onDeleteLeadChat(session, binding, { keepSubagents: !gone });
+      } catch (error) {
+        failed.push(`${title}: ${plainErrorText(error, "it didn't answer")}`);
+      }
+    }
+
+    if (failed.length === 0) {
+      onClose();
+      return;
+    }
+    setFailures(failed);
+    setProgressText(null);
+    setRunningRows(null);
+    setShowRows(true);
+  };
+
+  const handleClose = () => {
+    // What failed must not leave with the dialog.
+    if (failures.length > 0) {
+      showToast({
+        id: `delete-lead-failed:${session.id}`,
+        tone: "error",
+        title: `Lead not deleted: ${plural(failures.length, "problem")}`,
+        message: failures.join("\n"),
+        durationMs: 0,
+        replayMask: { message: true },
+      });
+    }
+    onClose();
   };
 
   return (
     <Dialog
-      open={open}
+      open
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && !executing) onClose();
+        if (!nextOpen && !executing) handleClose();
       }}
       title={`Delete Lead "${title}"?`}
       description={
-        rows.length > 0
-          ? `This Lead manages ${rows.length} ${rows.length === 1 ? "thread" : "threads"}. Choose what happens to them.`
+        threadCount > 0
+          ? `This Lead manages ${plural(threadCount, "thread")}. Choose what happens to them.`
           : "Delete this Lead chat."
       }
       icon={session.lead ? <LeadAvatar lead={session.lead} seed={title} size={24} /> : <Trash size={16} weight="duotone" />}
@@ -299,7 +345,7 @@ export function DeleteLeadDialog({
         },
         {
           label: "Cancel",
-          onClick: onClose,
+          onClick: handleClose,
           disabled: executing,
           variant: "secondary",
         },
@@ -308,25 +354,8 @@ export function DeleteLeadDialog({
       <div className="space-y-3">
         {rows.length > 0 ? (
           <>
-            {/* Preset choices */}
             <div className="space-y-1.5" role="radiogroup" aria-label="Cleanup option">
-              {([
-                {
-                  id: "cleanup_finished" as const,
-                  title: "Delete Lead & clean up finished lanes",
-                  hint: "Deletes merged/clean lanes. Dirty lanes, main checkout, and DAEX Cloud computers are kept safely.",
-                },
-                {
-                  id: "keep_in_work" as const,
-                  title: "Delete Lead & keep lanes in Work",
-                  hint: "Releases every managed thread back to the normal Work sidebar.",
-                },
-                {
-                  id: "individual" as const,
-                  title: "Manage individually",
-                  hint: "Pick an action per lane or Cloud computer below.",
-                },
-              ]).map((option) => {
+              {PRESETS.map((option) => {
                 const selected = preset === option.id;
                 return (
                   <button
@@ -336,10 +365,7 @@ export function DeleteLeadDialog({
                     aria-checked={selected}
                     disabled={executing}
                     data-testid={`delete-lead-preset-${option.id}`}
-                    onClick={() => {
-                      setPreset(option.id);
-                      if (option.id === "individual") setShowIndividual(true);
-                    }}
+                    onClick={() => pickPreset(option.id)}
                     className={cn(
                       "flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
                       selected
@@ -365,95 +391,81 @@ export function DeleteLeadDialog({
               })}
             </div>
 
-            {/* Expandable / per-row list */}
+            {awakeKept > 0 ? (
+              <div className="px-1 text-[11px] text-[color:var(--color-warning)]" data-testid="delete-lead-cloud-awake">
+                {awakeKept === 1
+                  ? "1 Cloud computer stays awake and keeps using hours."
+                  : `${awakeKept} Cloud computers stay awake and keep using hours.`}
+              </div>
+            ) : null}
+
             <div className="rounded-lg border border-fg/[0.08] bg-fg/[0.02]">
               <button
                 type="button"
-                onClick={() => setShowIndividual((v) => !v)}
-                aria-expanded={showIndividual}
+                onClick={() => setShowRows((v) => !v)}
+                aria-expanded={showRows}
                 className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] font-medium text-fg/80 hover:text-fg"
               >
                 <span className="inline-flex items-center gap-1.5">
-                  {showIndividual ? <CaretDown size={11} weight="bold" /> : <CaretRight size={11} weight="bold" />}
-                  Managed lanes ({rows.length})
+                  {showRows ? <CaretDown size={11} weight="bold" /> : <CaretRight size={11} weight="bold" />}
+                  What happens to each lane ({rows.length})
                 </span>
-                <span className="text-[10px] text-muted-fg/65">
-                  {showIndividual ? "Hide details" : "Inspect & customize"}
-                </span>
+                <span className="text-[10px] text-muted-fg/65">{showRows ? "Hide" : "Show"}</span>
               </button>
 
-              {showIndividual ? (
+              {showRows ? (
                 <div className="max-h-[240px] divide-y divide-fg/[0.06] overflow-y-auto border-t border-fg/[0.06]">
                   {rows.map((row) => {
-                    const action = effectiveActionFor(row);
-                    const cloudState = row.cloud ? cloudWorkStates[row.cloud.instanceId] : null;
-                    const cloudUnpushed = cloudState?.unpushed === true || cloudState?.unpushed === null;
+                    const action = actionFor(row);
+                    const options = leadCleanupActions(row);
+                    const cloudCheck = row.cloud ? cloudChecks[row.cloud.instanceId] : undefined;
                     return (
-                      <div key={row.key} className="flex items-center gap-2 px-3 py-2">
+                      <div key={row.key} className="flex items-start gap-2 px-3 py-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             {row.cloud ? (
-                              <Cloud size={12} weight="fill" className="shrink-0 text-violet-300" aria-hidden />
+                              <Cloud size={12} weight="fill" className="shrink-0 text-[color:var(--color-accent)]" aria-hidden />
                             ) : (
                               <GitBranch size={12} className="shrink-0 text-muted-fg/65" aria-hidden />
                             )}
                             <span className="truncate text-[11.5px] font-medium text-fg" title={row.laneName}>
                               {row.laneName}
                             </span>
+                            {row.machineName && !row.cloud ? (
+                              <span className="shrink-0 text-[10px] text-muted-fg/65">on {row.machineName}</span>
+                            ) : null}
                           </div>
+                          <ul className="mt-0.5 space-y-px">
+                            {row.threads.map((thread) => (
+                              <li key={thread.id} className="truncate text-[10.5px] text-muted-fg/75" title={primarySessionLabel(thread)}>
+                                {primarySessionLabel(thread)}
+                              </li>
+                            ))}
+                          </ul>
                           <div className="mt-1 flex flex-wrap items-center gap-1">
-                            {row.isPrimary ? (
-                              <span className="kit-tag">Primary — kept</span>
-                            ) : null}
-                            {row.cloud ? (
-                              <span className="kit-tag" data-tone={row.cloud.awake ? "accent" : undefined}>
-                                {row.cloud.awake ? "Cloud · Awake" : "Cloud · Asleep"}
-                              </span>
-                            ) : null}
-                            {row.cloud && cloudUnpushed ? (
-                              <span className="kit-tag" data-tone="warn">
-                                <Warning size={10} weight="bold" className="mr-0.5 inline" />
-                                Unpushed work
-                              </span>
-                            ) : null}
-                            {!row.cloud && !row.isPrimary && row.isMerged ? (
-                              <span className="kit-tag" data-tone="ok">Merged</span>
-                            ) : null}
-                            {!row.cloud && row.isDirty ? (
-                              <span className="kit-tag" data-tone="warn">Uncommitted changes</span>
-                            ) : !row.cloud && !row.isPrimary && !row.isMerged ? (
-                              <span className="kit-tag">Clean</span>
-                            ) : null}
+                            {rowTags(row, action, laneChecks[row.key], cloudCheck).map((tag) => (
+                              <span key={tag.text} className="kit-tag" data-tone={tag.tone}>{tag.text}</span>
+                            ))}
                           </div>
                         </div>
 
-                        <select
-                          aria-label={`Action for ${row.laneName}`}
-                          value={action}
-                          disabled={executing}
-                          onChange={(event) => setRowAction(row.key, event.target.value as ManagedChildAction)}
-                          className="kit-input shrink-0 text-[11px]"
-                          data-size="sm"
-                        >
-                          {row.cloud ? (
-                            <>
-                              <option value="release">Keep (Release to Work)</option>
-                              {row.cloud.awake ? <option value="sleep_cloud">Put Cloud to sleep</option> : null}
-                              <option value="delete_cloud">Delete Cloud computer</option>
-                            </>
-                          ) : row.isPrimary ? (
-                            <>
-                              <option value="release">Release to Work</option>
-                              <option value="delete_chat">Delete chat only</option>
-                            </>
-                          ) : (
-                            <>
-                              <option value="delete_lane">Delete lane</option>
-                              <option value="archive_lane">Archive lane</option>
-                              <option value="release">Release to Work</option>
-                            </>
-                          )}
-                        </select>
+                        {options.length > 1 ? (
+                          <select
+                            aria-label={`Action for ${row.laneName}`}
+                            value={action}
+                            disabled={executing}
+                            onChange={(event) => {
+                              setPreset("individual");
+                              setChosen((prev) => ({ ...prev, [row.key]: event.target.value as LeadCleanupAction }));
+                            }}
+                            className="kit-input shrink-0 text-[11px]"
+                            data-size="sm"
+                          >
+                            {options.map((option) => (
+                              <option key={option} value={option}>{actionLabel(option, row)}</option>
+                            ))}
+                          </select>
+                        ) : null}
                       </div>
                     );
                   })}
@@ -463,10 +475,24 @@ export function DeleteLeadDialog({
           </>
         ) : null}
 
-        {errorText ? (
-          <div role="alert" className="rounded-lg border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
-            {errorText}
-          </div>
+        {failures.length > 0 ? (
+          <Banner
+            layout="inline"
+            testId="delete-lead-failures"
+            model={{
+              id: `delete-lead:${session.id}`,
+              tone: "error",
+              title: `Lead not deleted: ${plural(failures.length, "problem")}`,
+              detail: "Try again, or choose something else above.",
+              extra: (
+                <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                  {failures.map((failure) => <li key={failure}>{failure}</li>)}
+                </ul>
+              ),
+              actions: [{ label: "Retry", onClick: () => void handleConfirm() }],
+              dismiss: { onDismiss: () => setFailures([]) },
+            }}
+          />
         ) : null}
       </div>
     </Dialog>

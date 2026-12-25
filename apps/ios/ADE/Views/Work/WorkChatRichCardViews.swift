@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import AVKit
 
-/// Compact collapsible row for DAEX Lead quiet background wake activity (`metadata.leadInternal == true`).
+/// Compact collapsible row for a Lead's quiet background wake activity (`metadata.leadInternal == true`).
 struct WorkLeadInternalActivityRow: View {
   let text: String
   let role: String
@@ -3801,7 +3801,7 @@ struct WorkChatInfoDetailsSheet: View {
   /// Child chats in another lane that report back (`WorkChatChildRoster.managedIds`):
   /// their rows go under Managing, not Subagents.
   var managedChildIds: Set<String> = []
-  /// Optional DAEX Lead configuration for this chat, used to enrich the Managing section.
+  /// Optional Lead configuration for this chat, used to enrich the Managing section.
   var leadConfig: SessionLeadConfig? = nil
   /// Optional lane display names keyed by managed child session id.
   var managedLaneNamesById: [String: String] = [:]
@@ -4210,16 +4210,16 @@ struct WorkChatInfoDetailsSheet: View {
                     animated: false
                   )
                   VStack(alignment: .leading, spacing: 2) {
-                    Text("DAEX Lead")
+                    Text("\(Brand.name) Lead")
                       .font(.subheadline.weight(.semibold))
                       .foregroundStyle(ADEColor.textPrimary)
-                    Text("Coordinates other chats")
+                    Text("Runs other threads for you")
                       .font(.caption2)
                       .foregroundStyle(ADEColor.textMuted)
                   }
                   Spacer(minLength: 0)
                   if !managed.isEmpty {
-                    Text("\(managed.count) crew")
+                    Text("\(managed.count) thread\(managed.count == 1 ? "" : "s")")
                       .font(.caption2.monospacedDigit().weight(.semibold))
                       .foregroundStyle(ADEColor.accent)
                       .padding(.horizontal, 8)

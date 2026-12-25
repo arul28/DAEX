@@ -1,21 +1,20 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  buildLeadAvatarJevCriteria,
-  lookupLeadCatalogItem,
+  LEAD_AVATAR_JEV_MAX_CHARS,
+  buildLeadAvatarJevQuestion,
   matchLeadPresetLocally,
+  resolveLeadAvatarJevChoice,
   type LeadAvatarCatalogItem,
 } from "../../../shared/lead";
 import type { JevChoiceQuestion, JevDecideRequest, OpenProjectBinding } from "../../../shared/types";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
 import type { ComposerDraftStore } from "../chat/chatLiveEvents";
 import { stripPendingAttachmentTokens } from "../chat/composerPendingAttachmentChip";
-import { publishLeadDraftAvatar, type LeadDraftAvatar } from "./leadApi";
+import { publishLeadDraftAvatar, type LeadDraftAvatar } from "./leadDraft";
 
 /** Typing has to pause this long before Jev is asked: about one call per thought. */
 const LEAD_AVATAR_SETTLE_MS = 650;
 const LEAD_AVATAR_MIN_CHARS = 8;
-const LEAD_AVATAR_MAX_CHARS = 1_000;
-const LEAD_AVATAR_MIN_CONFIDENCE = 0.5;
 const LEAD_AVATAR_CACHE_MAX = 50;
 
 /** `undefined` means Jev could not answer, so the same words may be asked about again. */
@@ -26,19 +25,12 @@ async function requestLeadAvatarSuggestion(
   const request: JevDecideRequest<{ avatar: JevChoiceQuestion }> = {
     feature: "lead_avatar",
     state,
-    questions: {
-      avatar: {
-        type: "choice",
-        instructions: "Choose the character that best stands for the main subject of this work. Prefer the specific subject (a product area, system or activity) over a general one.",
-        criteria: buildLeadAvatarJevCriteria(),
-      },
-    },
+    questions: { avatar: buildLeadAvatarJevQuestion() },
     priority: "interactive",
   };
   try {
     const answer = (await window.ade.ai.jevDecide(request, pin))?.avatar;
-    if (!answer || answer.type !== "choice") return undefined;
-    return answer.confidence >= LEAD_AVATAR_MIN_CONFIDENCE ? lookupLeadCatalogItem(answer.choice) : null;
+    return answer?.type === "choice" ? resolveLeadAvatarJevChoice(answer) : undefined;
   } catch {
     // Jev is optional: the local match stands.
     return undefined;
@@ -52,30 +44,23 @@ async function requestLeadAvatarSuggestion(
  * Jev's pick holds while the person writes on, until the words point the local
  * match somewhere new. Without that it would flick back on every key.
  */
-export function useLeadAvatarSuggestion({
-  draftText,
-  enabled,
-  pin,
-  pinKey,
-}: {
-  draftText: string;
-  enabled: boolean;
-  pin: OpenProjectBinding | null;
-  pinKey: string | null;
-}): LeadAvatarCatalogItem | null {
+function useLeadAvatarSuggestion(
+  draftText: string,
+  pin: OpenProjectBinding | null,
+): LeadAvatarCatalogItem | null {
   const text = draftText.trim();
-  const local = useMemo(() => (enabled ? matchLeadPresetLocally(text) : null), [enabled, text]);
+  const local = useMemo(() => matchLeadPresetLocally(text), [text]);
   const localId = local?.spec.id ?? null;
   const [settled, setSettled] = useState<{ item: LeadAvatarCatalogItem; localId: string | null } | null>(null);
   const cacheRef = useRef(new Map<string, LeadAvatarCatalogItem | null>());
 
   useEffect(() => {
-    if (!enabled || !text) {
+    if (!text) {
       setSettled(null);
       return undefined;
     }
     if (!pin || Array.from(text).length < LEAD_AVATAR_MIN_CHARS) return undefined;
-    const state = text.slice(0, LEAD_AVATAR_MAX_CHARS);
+    const state = text.slice(0, LEAD_AVATAR_JEV_MAX_CHARS);
     let cancelled = false;
     const settle = (item: LeadAvatarCatalogItem | null) => setSettled(item ? { item, localId } : null);
     if (cacheRef.current.has(state)) {
@@ -94,12 +79,11 @@ export function useLeadAvatarSuggestion({
       cancelled = true;
       window.clearTimeout(timer);
     };
-    // Pin identity is carried by pinKey so rebuilt pin objects don't restart a
-    // pending suggestion for the same machine.
+    // A rebuilt pin object for the same machine must not restart a pending suggestion.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, localId, pinKey, text]);
+  }, [localId, pin?.key, text]);
 
-  if (!enabled || !text) return null;
+  if (!text) return null;
   return settled && settled.localId === localId ? settled.item : local;
 }
 
@@ -120,14 +104,13 @@ export function LeadDraftAvatarPublisher({
   const draftText = useDeferredValue(
     useSyncExternalStore(draftStore.subscribe, () => stripPendingAttachmentTokens(draftStore.get())),
   );
-  const item = useLeadAvatarSuggestion({ draftText, enabled: true, pin, pinKey: pin?.key ?? null });
+  const item = useLeadAvatarSuggestion(draftText, pin);
   const avatar = useMemo<LeadDraftAvatar | null>(
     () => (item ? { definition: item.spec, color: item.defaultColor, eyeColor: item.eyeColor ?? null } : null),
     [item],
   );
-  const hasText = draftText.trim().length > 0;
   useEffect(() => {
-    publishLeadDraftAvatar(scopeKey, avatar, hasText);
-  }, [avatar, hasText, scopeKey]);
+    publishLeadDraftAvatar(scopeKey, avatar);
+  }, [avatar, scopeKey]);
   return null;
 }

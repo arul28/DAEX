@@ -30,9 +30,11 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { CLOUD_CHAT_MESSAGE_PRUNE_MS } from "../../../../account-directory/src/cloud/contract";
 import type { AdeRuntime } from "../../bootstrap";
 import {
+  ChildCardNotWaitingError,
   childWakeToken,
   externalChatContext,
   forwardedParentWakeToken,
+  isChildCardNotWaitingError,
   isHostForwardChildSessionId,
   LOCAL_HOST_MESSAGE_TEXT_MAX,
   LOCAL_HOST_MESSAGE_TURN_ID,
@@ -61,6 +63,7 @@ import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainme
 import { parseForeignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type { PermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
 import type { AgentChatRespondToInputArgs } from "../../../../desktop/src/shared/types";
+import { ensurePrivateDirectory } from "../../lib/trustedWindowsTools";
 import type { MachineCallScope } from "../account/agentMachineBridge";
 import { remoteActionResult } from "../account/agentRemoteRpc";
 import { MachineNotFoundError, errorMessage, isRecord } from "../account/machineBridge";
@@ -194,6 +197,10 @@ type RemoteChildRecord = {
   cloud?: true;
   /** A peer: its reports never wake the parent. */
   peer?: true;
+  /** It has not reported its end yet: started, or its last report was only progress (`countActiveRemoteChildren`). */
+  working?: true;
+  /** Chats it reported to before (`rebindRemoteChildrenParent`): its machine still names the one it was started by. */
+  formerParents?: string[];
   wakeToken: string;
   /** When this token was recorded: the newest recording of a key wins a merge (`mergeUsedRecords`). */
   recordedAt: number;
@@ -278,6 +285,11 @@ const OUTBOX_PREFIX = "external-parent-wakes";
  * a busy parent machine cannot push out a child that is still working.
  */
 const REMOTE_CHILD_UNUSED_MS = 30 * 24 * 60 * 60_000;
+/**
+ * How long a child that says nothing still counts as working: its own machine
+ * gives up a report after this long, so one silent longer may never say it ended.
+ */
+const REMOTE_CHILD_WORKING_MS = GIVE_UP_AFTER_MS;
 /** How stale a report's timestamp may get before it is persisted. */
 const REMOTE_CHILD_TOUCH_MS = 60 * 60_000;
 
@@ -378,6 +390,9 @@ function readRemoteChild(value: unknown): RemoteChildRecord | null {
   if (!parentChatSessionId || !childSessionId || (!machineKey && !cloud) || !wakeToken) return null;
   // Older stores named it `createdAt`.
   const usedAt = typeof record.usedAt === "number" ? record.usedAt : typeof record.createdAt === "number" ? record.createdAt : 0;
+  const formerParents = Array.isArray(record.formerParents)
+    ? record.formerParents.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
   return {
     parentChatSessionId,
     parentScope: readExternalChatScope(record.parentScope),
@@ -386,6 +401,8 @@ function readRemoteChild(value: unknown): RemoteChildRecord | null {
     machineName: text("machineName") ?? machineKey ?? BRAND.CLOUD_NAME,
     ...(cloud ? { cloud: true as const } : {}),
     ...(record.peer === true ? { peer: true as const } : {}),
+    ...(record.working === true ? { working: true as const } : {}),
+    ...(formerParents.length ? { formerParents } : {}),
     wakeToken,
     // Older stores kept none: their last use stands in, as their merge went by it.
     recordedAt: typeof record.recordedAt === "number" ? record.recordedAt : usedAt,
@@ -411,6 +428,11 @@ function readMovedParentGrant(value: unknown): MovedParentGrantRecord | null {
     recordedAt: typeof record.recordedAt === "number" ? record.recordedAt : usedAt,
     usedAt,
   };
+}
+
+/** Whether a report naming `parentChatSessionId` is about this child: the chat it reports to now, or one it reported to before. */
+function reportsTo(child: RemoteChildRecord, parentChatSessionId: string): boolean {
+  return child.parentChatSessionId === parentChatSessionId || child.formerParents?.includes(parentChatSessionId) === true;
 }
 
 function tokensMatch(left: string, right: string): boolean {
@@ -439,9 +461,12 @@ function mergeUsedRecords<T extends { wakeToken: string; recordedAt: number; use
     const key = keyOf(record);
     const kept = merged.get(key);
     if (kept && kept.wakeToken === record.wakeToken) {
-      // One token both copies hold: its latest recording and latest use both stand.
+      // One token both copies hold: its latest recording and latest use both
+      // stand. The rest comes from the later recording, so a child given a new
+      // parent keeps it when a brain that has not read that yet uses the child.
+      const newer = record.recordedAt === kept.recordedAt ? record.usedAt >= kept.usedAt : record.recordedAt > kept.recordedAt;
       merged.set(key, {
-        ...(record.usedAt >= kept.usedAt ? record : kept),
+        ...(newer ? record : kept),
         recordedAt: Math.max(record.recordedAt, kept.recordedAt),
         usedAt: Math.max(record.usedAt, kept.usedAt),
       });
@@ -478,7 +503,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * file of a brain that has not written for the give-up age (it never came
    * back: a dev brain on its own socket, a renamed endpoint). A taken entry
    * still inside the give-up age is tried once more; one past it is given up
-   * with the usual note, never delivered late (`pumpTarget`). Returns the
+   * with the usual note, never delivered late (`pumpLane`). Returns the
    * files taken from; they are deleted only once this brain's file holds
    * their entries, so a restart in between loses nothing.
    */
@@ -517,8 +542,25 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   let movedParentGrants: MovedParentGrantRecord[] = readJsonArray(movedParentsPath)
     .flatMap((entry) => readMovedParentGrant(entry) ?? [])
     .filter((record) => now() - record.usedAt < REMOTE_CHILD_UNUSED_MS);
+  let stateDirSecured = false;
+  /**
+   * These files hold wake tokens, and a file mode protects nothing on Windows:
+   * the folder's owner-only grant covers every file in it. A grant that fails
+   * is logged and tried again with the next save, which still goes through: an
+   * unsaved report would be lost.
+   */
+  const secureStateDir = (): void => {
+    if (stateDirSecured) return;
+    try {
+      ensurePrivateDirectory(deps.stateDir);
+      stateDirSecured = true;
+    } catch (error) {
+      logger?.warn("cross_scope_chats.state_dir_unsecured", { error: errorMessage(error) });
+    }
+  };
   /** False when the write failed (logged): the caller must not count on it being on disk. */
   const persist = (filePath: string, value: unknown, label: string): boolean => {
+    secureStateDir();
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
       writeFileAtomic(filePath, JSON.stringify(value), { mode: 0o600 });
@@ -769,12 +811,89 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return { scope: located.scope, permissionLevel };
   };
 
-  const recordRemoteChild = (record: Omit<RemoteChildRecord, "recordedAt" | "usedAt">): void => {
+  const recordRemoteChild = (record: Omit<RemoteChildRecord, "recordedAt" | "usedAt" | "working" | "formerParents">): void => {
     const at = now();
     remoteChildren = remoteChildren.filter((entry) =>
       entry.childSessionId !== record.childSessionId && at - entry.usedAt < REMOTE_CHILD_UNUSED_MS);
-    remoteChildren.push({ ...record, recordedAt: at, usedAt: at });
+    remoteChildren.push({ ...record, working: true, recordedAt: at, usedAt: at });
     saveChildren();
+  };
+
+  /** What a report or a card says about its child: at work, or done with its turn. */
+  const noteRemoteChildWorking = (childSessionId: string, working: boolean): void => {
+    // Found by id each time: a save merges the file in and may replace the record.
+    const child = remoteChildren.find((entry) => entry.childSessionId === childSessionId);
+    if (!child) return;
+    const stale = now() - child.usedAt > REMOTE_CHILD_TOUCH_MS;
+    if ((child.working === true) === working && !stale) return;
+    if (working) child.working = true;
+    else delete child.working;
+    child.usedAt = now();
+    saveChildren();
+  };
+
+  /**
+   * How many subagents of `parentSessionId` on other machines are still at
+   * work, a DAEX Cloud one whose computer is still starting included. Peers and
+   * questions to a scout are not its crew.
+   */
+  const countActiveRemoteChildren = (parentSessionId: string): number => {
+    const parent = parentSessionId.trim();
+    const at = now();
+    return remoteChildren.filter((child) => child.parentChatSessionId === parent
+      && child.working === true
+      && !child.peer
+      && !isBotAskChildSessionId(child.childSessionId)
+      && at - child.usedAt < REMOTE_CHILD_WORKING_MS).length;
+  };
+
+  /**
+   * A chat's children on other machines, given to the chat that takes its
+   * place here (a Lead saved as a scout). Their machines keep naming the old
+   * chat, so the record keeps that name and their reports go on to the new
+   * one, as do the reports and cards already here. `toScope`: where the new
+   * chat lives, so a report can open it. Returns how many children moved.
+   */
+  const rebindRemoteChildrenParent = (
+    fromParentSessionId: string,
+    toParentSessionId: string,
+    toScope: ExternalChatScope | null = null,
+  ): number => {
+    const from = fromParentSessionId.trim();
+    const to = toParentSessionId.trim();
+    if (!from || !to || from === to) return 0;
+    // Another brain on this home may have recorded a child since this one read the file.
+    mergeChildrenFromDisk();
+    const moved = remoteChildren.filter((child) => child.parentChatSessionId === from);
+    if (!moved.length) return 0;
+    const at = now();
+    for (const child of moved) {
+      child.parentChatSessionId = to;
+      child.parentScope = toScope;
+      child.formerParents = [...new Set([...(child.formerParents ?? []), from])];
+      // Recorded anew, so no brain's older copy undoes it. `usedAt` stays: a new parent is no sign of life.
+      child.recordedAt = at;
+    }
+    saveChildren();
+    const movedIds = new Set(moved.map((child) => child.childSessionId));
+    let requeued = false;
+    for (const entry of outbox) {
+      if (entry.wake.parentSessionId !== from || !movedIds.has(entry.wake.childSessionId) || inFlight.has(entry.key)) continue;
+      entry.wake = { ...entry.wake, parentSessionId: to };
+      entry.key = spawnDeliveryKey(to, entry.wake.childSessionId, entry.wake.spawnCompletion.childTurnId);
+      if (entry.target.kind === "local") entry.target = toScope ? { kind: "local", scope: toScope } : { kind: "local" };
+      requeued = true;
+    }
+    if (requeued) saveOutbox();
+    for (const [key, card] of [...activeMirroredCards]) {
+      if (!card.childMachineKey || card.parentSessionId !== from || !movedIds.has(card.childSessionId)) continue;
+      const event = { ...card, parentSessionId: to };
+      activeMirroredCards.delete(key);
+      activeMirroredCards.set(mirroredCardKey(to, card.childSessionId, card.childItemId), event);
+      void showMirroredCard(event, toScope);
+    }
+    logger?.info("cross_scope_chats.remote_children_rebound", { from, to, children: moved.length });
+    return moved.length;
   };
 
   const remoteChild = (childSessionId: string): Readonly<RemoteChildRecord> | null =>
@@ -889,13 +1008,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     // the wake is held or refused.
     if (wake && wakeToken
       && !remoteChildren.some((entry) => entry.childSessionId === wake.childSessionId
-        && entry.parentChatSessionId === parentChatSessionId && tokensMatch(entry.wakeToken, wakeToken))
+        && reportsTo(entry, parentChatSessionId) && tokensMatch(entry.wakeToken, wakeToken))
       && !movedParentGrants.some((entry) => entry.parentChatSessionId === parentChatSessionId && tokensMatch(entry.wakeToken, wakeToken))) {
       mergeChildrenFromDisk();
       mergeGrantsFromDisk();
     }
     const known = wake ? remoteChildren.filter((entry) => entry.childSessionId === wake.childSessionId) : [];
-    const child = known.find((entry) => entry.parentChatSessionId === parentChatSessionId);
+    const child = known.find((entry) => reportsTo(entry, parentChatSessionId));
     if (wake && known.length === 0) {
       const grants = movedParentGrants.filter((entry) => entry.parentChatSessionId === parentChatSessionId);
       if (grants.length > 0) {
@@ -951,14 +1070,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       });
       return "refused";
     }
-    if (now() - child.usedAt > REMOTE_CHILD_TOUCH_MS) {
-      child.usedAt = now();
-      saveChildren();
-    }
+    // Before the delivery: the parent it wakes counts who is still at work.
+    // Waiting on the person, or reporting mere progress, is not the end.
+    noteRemoteChildWorking(child.childSessionId, Boolean(wake.notice) || wake.spawnCompletion.quietProgress === true);
     bindFromReport(child, record?.fromMachineKey);
     // Its turn ended: a card whose resolution was lost on the way is not open any more.
-    if (!wake.notice) closeRemoteCards(parentChatSessionId, child.childSessionId);
-    return await deliverLocally(parentChatSessionId, {
+    if (!wake.notice) closeRemoteCards(child.parentChatSessionId, child.childSessionId);
+    return await deliverLocally(child.parentChatSessionId, {
       ...wake,
       wakeText: withReadHint(wake.wakeText, child.childSessionId, child.machineName),
       spawnCompletion: { ...wake.spawnCompletion, childMachineName: child.machineName },
@@ -992,17 +1110,18 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   /** A card of a child this brain started on another machine, by the same proof as its reports. */
   const acceptRemoteCard = async (record: Record<string, unknown>): Promise<ExternalWakeDeliveryResult> => {
     const card = readRemoteCard(record.card);
-    const parentSessionId = typeof record.parentChatSessionId === "string" ? record.parentChatSessionId : "";
+    const namedParentId = typeof record.parentChatSessionId === "string" ? record.parentChatSessionId : "";
     const wakeToken = typeof record.wakeToken === "string" ? record.wakeToken : "";
-    if (!card || !parentSessionId || !wakeToken) return "refused";
+    if (!card || !namedParentId || !wakeToken) return "refused";
     if (!remoteChild(card.childSessionId)) mergeChildrenFromDisk();
     const child = remoteChildren.find((entry) => entry.childSessionId === card.childSessionId);
     // Its create may still be on its way back here.
     if (!child) return "pending";
-    if (child.parentChatSessionId !== parentSessionId || !tokensMatch(child.wakeToken, wakeToken)) {
-      logger?.warn("cross_scope_chats.remote_card_refused", { parentSessionId, childSessionId: card.childSessionId });
+    if (!reportsTo(child, namedParentId) || !tokensMatch(child.wakeToken, wakeToken)) {
+      logger?.warn("cross_scope_chats.remote_card_refused", { parentSessionId: namedParentId, childSessionId: card.childSessionId });
       return "refused";
     }
+    const parentSessionId = child.parentChatSessionId;
     bindFromReport(child, record.fromMachineKey);
     const key = mirroredCardKey(parentSessionId, card.childSessionId, card.childItemId);
     if (card.kind === "resolved") {
@@ -1010,6 +1129,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return "delivered";
     }
     if (!child.machineKey) return "pending";
+    // Said again every few minutes while open, so a child waiting on the person stays counted.
+    noteRemoteChildWorking(child.childSessionId, true);
     // Said again while still open: already shown.
     if (activeMirroredCards.has(key)) return "delivered";
     const event = { ...card, parentSessionId, childProjectRoot: "", childMachineKey: child.machineKey };
@@ -1039,7 +1160,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       await answerWithin<unknown>(responding, CARD_ANSWER_TAKEN_MS, () => null);
       return "delivered";
     } catch (error) {
-      if (/no longer waiting/i.test(errorMessage(error))) return "parent_gone";
+      if (isChildCardNotWaitingError(error)) return "parent_gone";
       throw error;
     }
   };
@@ -1073,7 +1194,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (result === "delivered") return;
     if (result === "parent_gone") {
       activeMirroredCards.delete(key);
-      throw new Error("That child chat's request is no longer waiting.");
+      throw new ChildCardNotWaitingError();
     }
     throw new Error(`${BRAND.NAME} couldn't give your answer to that chat on ${where}. Try again, or open the chat to answer there.`);
   };
@@ -1256,17 +1377,28 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
-  const targetKeyOf = (entry: OutboxEntry): string => (entry.target.kind === "remote" ? `machine:${entry.target.machineKey}` : "local");
+  /**
+   * One parent's reports go in order, on a lane of their own, so a parent that
+   * is slow to take one holds up nobody else's.
+   */
+  const laneKeyOf = (entry: OutboxEntry): string => (entry.target.kind === "remote"
+    ? `machine:${entry.target.machineKey}\0${entry.target.parentChatSessionId}`
+    : `local\0${entry.wake.parentSessionId}`);
+
+  /** The pass running for each lane, with the machine it delivers to (null: this one). */
+  const pumping = new Map<string, { machineKey: string | null; pass: Promise<void> }>();
+  /** Machines a delivery failed to reach, until every lane to them has ended. */
+  const darkMachines = new Set<string>();
 
   /**
-   * One target's due entries, oldest first, until none is left that this pass
-   * has not tried: a report queued while the target's delivery ran goes right
-   * after it. One dark machine must not hold up everything queued behind it:
-   * after its first failure in a pass, its other entries wait for the next one.
+   * One lane's due entries, oldest first, until none is left that this pass
+   * has not tried: a report queued while a delivery ran goes right after it.
+   * One dark machine must not hold up everything queued behind it: after the
+   * first failure, the other entries for it wait for the next pass, on every
+   * lane to it.
    */
-  const pumpTarget = async (targetKey: string): Promise<void> => {
+  const pumpLane = async (laneKey: string): Promise<void> => {
     const tried = new Set<string>();
-    let unreachable = false;
     for (;;) {
       const entry = outbox.find((candidate) => candidate.nextAttemptAt <= now()
         && !tried.has(candidate.key)
@@ -1274,7 +1406,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         && !inFlight.has(candidate.key)
         // The account's queue delivers it.
         && candidate.handedOffAt == null
-        && targetKeyOf(candidate) === targetKey);
+        && laneKeyOf(candidate) === laneKey);
       if (!entry) return;
       tried.add(entry.key);
       // Past the give-up age the report is given up, never delivered: an
@@ -1291,14 +1423,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         }
         continue;
       }
-      if (unreachable) {
+      const machineKey = entry.target.kind === "remote" ? entry.target.machineKey : null;
+      if (machineKey && darkMachines.has(machineKey)) {
         await settle(entry, "failed");
         continue;
       }
       const result = await attempt(entry);
+      if (!machineKey) continue;
       // Only a transport failure says the machine is dark; "pending" is one
       // child waiting on its own handshake.
-      if (result === "failed" && entry.target.kind === "remote") unreachable = true;
+      if (result === "failed") darkMachines.add(machineKey);
+      else darkMachines.delete(machineKey);
     }
   };
 
@@ -1319,23 +1454,25 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     saveOutbox();
   };
 
-  /** The pass running for each target: `local`, or `machine:<machineKey>`. */
-  const pumping = new Map<string, Promise<void>>();
   /**
-   * Each target's entries go in order, and the targets go side by side: a
-   * delivery that waits minutes (a sleeping DAEX Cloud Mac starting) holds up
-   * only the reports for that machine. Resolves once every pass running now
-   * has ended.
+   * The lanes go side by side: a delivery that waits minutes (a sleeping DAEX
+   * Cloud Mac starting, a busy parent) holds up only that parent's reports.
+   * Resolves once every pass running now has ended.
    */
   const pump = (): Promise<void> => {
     forgetUnansweredHandoffs();
     for (const entry of outbox) {
       if (entry.handedOffAt != null || entry.nextAttemptAt > now()) continue;
-      const targetKey = targetKeyOf(entry);
-      if (pumping.has(targetKey)) continue;
-      pumping.set(targetKey, pumpTarget(targetKey).finally(() => { pumping.delete(targetKey); }));
+      const laneKey = laneKeyOf(entry);
+      if (pumping.has(laneKey)) continue;
+      const machineKey = entry.target.kind === "remote" ? entry.target.machineKey : null;
+      const pass = pumpLane(laneKey).finally(() => {
+        pumping.delete(laneKey);
+        if (machineKey && ![...pumping.values()].some((lane) => lane.machineKey === machineKey)) darkMachines.delete(machineKey);
+      });
+      pumping.set(laneKey, { machineKey, pass });
     }
-    return Promise.allSettled([...pumping.values()]).then(() => undefined);
+    return Promise.allSettled([...pumping.values()].map((lane) => lane.pass)).then(() => undefined);
   };
 
   const withBootedParentRuntime = (
@@ -1391,7 +1528,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }));
     const summary = await act("getSessionSummary");
     const parent = typeof summary?.orchestrationParentSessionId === "string" ? summary.orchestrationParentSessionId : null;
-    if (!parent || summary?.spawnKind !== "subagent" || parseForeignCallerSessionId(parent)?.chatSessionId !== parentChatSessionId) return;
+    const namedParentId = parent ? parseForeignCallerSessionId(parent)?.chatSessionId : null;
+    if (!parent || !namedParentId || summary?.spawnKind !== "subagent" || !reportsTo(child, namedParentId)) return;
     // Checked there again with the delete: it may be taken over in between.
     await act("deleteSession", { onlyIfSubagentOf: parent });
     logger?.info("cross_scope_chats.remote_subagent_deleted", { machineKey, childSessionId: sessionId, parentChatSessionId });
@@ -1438,6 +1576,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (!remoteChild(wake.childSessionId)) mergeChildrenFromDisk();
     const child = remoteChild(wake.childSessionId);
     if (!child) return false;
+    if (!wake.notice) noteRemoteChildWorking(child.childSessionId, false);
     return queueLocalReport({ ...wake, parentSessionId: child.parentChatSessionId, childProjectRoot: "" }, child.parentScope);
   };
 
@@ -1516,6 +1655,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     },
     queueLocal: (wake) => queueLocalReport(wake, scopeOfProjectRoot(wake.childProjectRoot)),
     recordMovedParentGrant,
+    countActiveRemoteChildren,
     mirrorChildPendingInput(event: ExternalChildPendingInputEvent) {
       const foreign = parseForeignCallerSessionId(event.parentSessionId);
       if (foreign) {
@@ -1590,7 +1730,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
             activeMirroredCards.delete(key);
           }
         }
-        throw new Error("That child chat's request is no longer waiting.");
+        throw new ChildCardNotWaitingError();
       }
       if (args.unattributed && located.runtime.agentChatService.isUserOnlyPendingInput?.({
         sessionId: args.childSessionId,
@@ -1805,6 +1945,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     recordRemoteChild,
     remoteChild,
     bindRemoteChild,
+    countActiveRemoteChildren,
+    rebindRemoteChildrenParent,
     reportForRemoteChild,
     recordMovedParentGrant,
     acceptRemoteWake,

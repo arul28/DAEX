@@ -830,6 +830,9 @@ struct WorkRootListScreen: View, Equatable {
   @State var workGroupErrorMessage: String?
   /// Lead customization sheet target and error state.
   @WorkBoxedState var customizeLeadTarget: TerminalSessionSummary?
+  @WorkBoxedState var scoutLeadTarget: TerminalSessionSummary?
+  /// A Lead waiting on what its delete does with its threads.
+  @WorkBoxedState var leadDeletePlan: WorkLeadDeletePlan?
   @State var leadErrorMessage: String?
 
   // Wide-only layout state. Every property here is inert on a phone-sized
@@ -1830,9 +1833,7 @@ struct WorkRootListScreen: View, Equatable {
           selectedSessionId: duoSelectedRoute?.sessionId,
           duoCompact: false,
           onOpen: openSession,
-          onCustomize: { customizeLeadTarget = $0 },
-          onDemote: demoteSessionFromLead,
-          onDelete: deleteChatSession
+          menuRow: leadMenuRow
         )
       },
       card: { session in
@@ -2702,9 +2703,7 @@ struct WorkRootListScreen: View, Equatable {
                 selectedSessionId: duoLayout.isWide ? duoSelectedRoute?.sessionId : selectedSessionTransitionId,
                 duoCompact: duoColumn,
                 onOpen: openSession,
-                onCustomize: { customizeLeadTarget = $0 },
-                onDemote: demoteSessionFromLead,
-                onDelete: deleteChatSession
+                menuRow: leadMenuRow
               )
               .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
               .listRowBackground(Color.clear)
@@ -3009,7 +3008,7 @@ struct WorkRootListScreen: View, Equatable {
           Task { await performBulkDelete() }
         }
       } message: {
-        Text("This permanently removes the saved chat history from \(Brand.name).")
+        Text(bulkDeleteMessage)
       }
       .alert("Action failed",
              isPresented: Binding(
@@ -3260,17 +3259,7 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text(workGroupErrorMessage ?? "")
       }
-      .sheet(item: $customizeLeadTarget) { target in
-        leadCustomizeSheet(target)
-      }
-      .alert("Couldn't update Lead", isPresented: Binding(
-        get: { leadErrorMessage != nil },
-        set: { if !$0 { leadErrorMessage = nil } }
-      )) {
-        Button("OK", role: .cancel) { leadErrorMessage = nil }
-      } message: {
-        Text(leadErrorMessage ?? "")
-      }
+      .modifier(leadPresentations)
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.
       .task(id: "\(inputs.autoHandoffAvailable)|\(inputs.activeProjectId ?? "")|\(sessions.count)") {
@@ -3744,6 +3733,11 @@ struct WorkRootListScreen: View, Equatable {
   /// List-cell concerns (`.id`, `.listRowInsets`, `.listRowBackground`,
   /// `.listRowSeparator`, the lane accent rail, vertical padding) stay at the
   /// call sites — those really do differ between the two.
+  /// A shelf tile's menu is the row's own, so the two never offer different things.
+  private func leadMenuRow(_ session: TerminalSessionSummary) -> WorkSessionListRow {
+    sessionListRow(session, compact: false, showsLaneIdentity: true, transitionNamespace: nil)
+  }
+
   private func sessionListRow(
     _ session: TerminalSessionSummary,
     compact: Bool,
@@ -3773,7 +3767,11 @@ struct WorkRootListScreen: View, Equatable {
       ? WorkSessionLeadMenuActions(
         onPromote: promoteSessionToLead,
         onCustomize: { customizeLeadTarget = $0 },
-        onDemote: demoteSessionFromLead
+        onDemote: demoteSessionFromLead,
+        onToggleArchive: toggleArchive,
+        onSaveAsScout: session.isLead && syncService.canSaveLeadAsScout(sessionId: session.id)
+          ? { scoutLeadTarget = $0 }
+          : nil
       )
       : nil
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = groupActionsAvailable ? workGroupAssignHandler : nil

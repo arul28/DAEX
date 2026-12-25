@@ -635,7 +635,6 @@ export const IPC = {
   /** Window to main: per-window chat event stream filter (`{ wildcard, sessionIds }`), fail-open until set. */
   chatEventSubscriptions: "ade.agentChat.eventSubscriptions",
   agentChatUpdateSession: "ade.agentChat.updateSession",
-  agentChatPostLeadUserUpdate: "ade.agentChat.postLeadUserUpdate",
   agentChatRegenerateSessionMetadata: "ade.agentChat.regenerateSessionMetadata",
   agentChatCreateEventWait: "ade.agentChat.eventWait.create",
   agentChatListEventWaits: "ade.agentChat.eventWait.list",

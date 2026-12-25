@@ -6,7 +6,7 @@ import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind, type Work
 import { noteNewDraftRequested } from "../../lib/draftLaunchJobs";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { LeadAvatar } from "../leads/LeadAvatar";
-import { setLeadDraftMode, useLeadDraftAvatar } from "../leads/leadApi";
+import { setLeadDraftMode, useLeadDraftAvatar } from "../leads/leadDraft";
 import { cn } from "../ui/cn";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { pressActivation } from "../../lib/pressActivation";

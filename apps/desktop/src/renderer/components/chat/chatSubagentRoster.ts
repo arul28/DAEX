@@ -151,18 +151,24 @@ function buildChatChildRoster(
     const laneId = session.laneId?.trim();
     return Boolean(parentLaneId && laneId && laneId !== parentLaneId);
   };
+  /** `slice`: the other machine the child runs on; left out, the chat's own. */
+  const toChild = (
+    session: TerminalSessionSummary,
+    slice?: LeadCrossMachineSlice,
+    lanes: ReadonlyMap<string, LaneSummary> = localLaneById,
+  ): ChildChat => ({
+    session,
+    phase: spawnNestingPhase(session, nowMs),
+    lane: lanes.get(session.laneId) ?? null,
+    binding: (slice ? slice.binding : options?.localBinding) ?? null,
+    machineId: slice?.machineId ?? null,
+    machineName: slice?.machineName ?? null,
+  });
   const filedRaw = filedSubagentsOf(safeSessions, id, nowMs);
   const filed: ChildChat[] = [];
   const managed: ChildChat[] = [];
   for (const session of filedRaw) {
-    const child: ChildChat = {
-      session,
-      phase: spawnNestingPhase(session, nowMs),
-      lane: localLaneById.get(session.laneId) ?? null,
-      binding: options?.localBinding ?? null,
-      machineId: null,
-      machineName: null,
-    };
+    const child = toChild(session);
     byId.set(session.id, child);
     // A Lead's cross-lane children file under it in Work, and belong under Managing here.
     if (inOtherLane(session, null)) {
@@ -182,14 +188,7 @@ function buildChatChildRoster(
       && inOtherLane(session, null)
       && !byId.has(session.id));
     for (const session of reporting.sort(compareStartedAt)) {
-      const child: ChildChat = {
-        session,
-        phase: spawnNestingPhase(session, nowMs),
-        lane: localLaneById.get(session.laneId) ?? null,
-        binding: options?.localBinding ?? null,
-        machineId: null,
-        machineName: null,
-      };
+      const child = toChild(session);
       byId.set(session.id, child);
       managed.push(child);
     }
@@ -206,14 +205,7 @@ function buildChatChildRoster(
         if (session.id === id || session.archivedAt || byId.has(session.id)) continue;
         if (session.spawnKind !== "subagent") continue;
         if (unwrapParentSessionId(session.orchestrationParentSessionId) !== id) continue;
-        const child: ChildChat = {
-          session,
-          phase: spawnNestingPhase(session, nowMs),
-          lane: sliceLaneById.get(session.laneId) ?? null,
-          binding: slice.binding ?? null,
-          machineId: slice.machineId,
-          machineName: slice.machineName,
-        };
+        const child = toChild(session, slice, sliceLaneById);
         byId.set(session.id, child);
         crossMatches.push(child);
       }
@@ -229,14 +221,7 @@ function buildChatChildRoster(
     for (const namedId of namedChildIds) {
       const session = sessionById.get(namedId);
       if (session && !byId.has(namedId)) {
-        byId.set(namedId, {
-          session,
-          phase: spawnNestingPhase(session, nowMs),
-          lane: localLaneById.get(session.laneId) ?? null,
-          binding: options?.localBinding ?? null,
-          machineId: null,
-          machineName: null,
-        });
+        byId.set(namedId, toChild(session));
       }
     }
   }

@@ -54,7 +54,7 @@ import {
 import { ChatComposerShell } from "../chat/ChatComposerShell";
 import { CliLaunchChips } from "./CliLaunchChips";
 import { WorkStartSurface } from "./WorkStartSurface";
-import { setLeadDraftMode } from "../leads/leadApi";
+import { setLeadDraftMode } from "../leads/leadDraft";
 import { StartModeSwitch, type StartDraftMode } from "../work/StartModeSwitch";
 import { ProjectDashboardSurface } from "../projectDashboard/ProjectDashboardSurface";
 import type { ContextMenuEntry } from "../ui/ContextMenu";

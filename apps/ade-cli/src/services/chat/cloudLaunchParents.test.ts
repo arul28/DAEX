@@ -176,6 +176,31 @@ it("a question on the cloud computer opens in the parent, is answered there, and
   expect(refused).toEqual([]);
 });
 
+it("a Lead made a scout keeps the child it started elsewhere: counted while at work, and reported to the scout after a restart", async () => {
+  const { here, cloud } = await linkedPair();
+  expect(here.service.router.countActiveRemoteChildren!(PARENT)).toBe(1);
+
+  expect(here.service.rebindRemoteChildrenParent(PARENT, "scout-1", { kind: "bots" })).toBe(1);
+  expect(here.service.countActiveRemoteChildren(PARENT)).toBe(0);
+  expect(here.service.countActiveRemoteChildren("scout-1")).toBe(1);
+
+  // The brain restarts. The child still names the chat that started it, which is gone.
+  const scout = { permissionLevelOf: (id: string) => (id === "scout-1" ? "full-auto" : null), deliverExternalChildCompletion: vi.fn(async () => "delivered") };
+  const scouts = Promise.resolve({ agentChatService: scout } as never);
+  const restarted = brain("here", "nobody", {
+    botsScope: { stateRoot: "/bots", runtimeForDelivery: () => scouts, peekRuntime: () => null },
+  });
+  const { parentSessionId: _p, childProjectRoot: _r, ...wake } = report();
+  const sent = { parentChatSessionId: PARENT, wakeToken: here.service.remoteChild(LAUNCH)!.wakeToken, wake };
+  expect(await restarted.service.acceptRemoteWake({ ...sent, parentChatSessionId: "someone-else" })).toBe("refused");
+  expect(await restarted.service.acceptRemoteWake({ ...sent, wake: { ...wake, routeQuietly: true, spawnCompletion: { ...wake.spawnCompletion, quietProgress: true } } })).toBe("delivered");
+  expect(restarted.service.countActiveRemoteChildren("scout-1")).toBe(1);
+  expect(await restarted.service.acceptRemoteWake(sent)).toBe("delivered");
+  expect(scout.deliverExternalChildCompletion).toHaveBeenLastCalledWith(expect.objectContaining({ parentSessionId: "scout-1", childSessionId: LAUNCH }));
+  expect(restarted.service.countActiveRemoteChildren("scout-1")).toBe(0);
+  cloud.service.stop();
+});
+
 it("the launch carries the parent's grant to the computer, and one that ends before its agent ran is reported", async () => {
   const { here, parents } = machines();
   setCloudLaneLaunchParents(parents);

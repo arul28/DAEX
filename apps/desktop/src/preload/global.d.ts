@@ -595,7 +595,6 @@ import type {
   AgentChatUpdateSessionArgs,
   SetSessionLeadArgs,
   GenerateLeadAvatarArgs,
-  PostLeadUserUpdateArgs,
   AutomationsEventPayload,
   AutomationManualTriggerRequest,
   AutomationTestCleanupResult,
@@ -3459,10 +3458,6 @@ declare global {
           args: AgentChatUpdateSessionArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatSession>;
-        postLeadUserUpdate: (
-          args: PostLeadUserUpdateArgs,
-          pin?: OpenProjectBinding | null,
-        ) => Promise<{ ok: boolean }>;
         regenerateSessionMetadata: (
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,

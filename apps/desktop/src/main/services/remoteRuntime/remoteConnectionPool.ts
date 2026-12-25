@@ -73,6 +73,7 @@ import {
   IOS_SIMULATOR_RUN_TESTS_REMOTE_TRANSPORT_TIMEOUT_MS,
   USAGE_REFRESH_HISTORY_REMOTE_TRANSPORT_TIMEOUT_MS,
   AI_STATUS_TIMEOUT_MS,
+  LEAD_AVATAR_DRAWING_TIMEOUT_MS,
   WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS,
   WINDOWS_DESKTOP_TYPE_REMOTE_TRANSPORT_TIMEOUT_MS,
   ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS,
@@ -294,6 +295,7 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   // A forced refresh waits on the other machine's ACP auth probes; see
   // AI_STATUS_TIMEOUT_MS. The renderer's budget for it sits above this.
   ["ai.getStatus", AI_STATUS_TIMEOUT_MS],
+  ["session.generateLeadAvatar", LEAD_AVATAR_DRAWING_TIMEOUT_MS],
   ["chat.suggestLaneNameFromPrompt", 120_000],
   ["chat.generateAutoLaneIdentity", 120_000],
   ["chat.resolveBranchVars", 200_000],

@@ -422,7 +422,7 @@ export {
 } from "./chatHistoryWindow";
 export { mergeAgentChatHistorySnapshot as mergeChatHistorySnapshot } from "../../../shared/chatHistoryMerge";
 import { ChatStatusGlyph } from "./chatStatusVisuals";
-import { chatToolTypeForProvider, isChatToolType } from "../../lib/sessions";
+import { chatToolTypeForProvider, isChatToolType, primarySessionLabel } from "../../lib/sessions";
 import { ToolLogo } from "../terminals/ToolLogos";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import {
@@ -666,6 +666,7 @@ import { autoPickSummary } from "../lanes/machineLoadText";
 import { useMachinePlacement } from "../lanes/useMachinePlacement";
 import { chatLaunchLaneStart } from "../../../shared/chatLaunch";
 import { DEFAULT_LANE_START } from "../../../shared/laneStart";
+import { LEAD_PROMOTION_MANAGED_THRESHOLD, type SessionLeadConfig } from "../../../shared/lead";
 import { DevinCloudMenu } from "./DevinCloudMenu";
 import {
   LaneCombobox,
@@ -748,10 +749,12 @@ import {
 import { CenteredWorkSurfaceHeader } from "../work/WorkSurfaceHeader";
 import {
   LeadHeaderAccessory,
-  LeadPromotionSlot,
   useChatLeadStatus,
 } from "../leads/LeadHeaderBadge";
+import { LeadPromotionCard } from "../leads/LeadPromotionCard";
 import type { LeadWorkingInfo } from "../leads/LeadWorkingFooter";
+import { OPTIMISTIC_LAUNCH_TTL_MS, setSessionLead, showLaunchedLead } from "../leads/leadApi";
+import { endLeadDraft, launchLeadOf, sendLeadDraft, setLeadDraftMode, type WithLaunchLead } from "../leads/leadDraft";
 import { LeadDraftAvatarPublisher } from "../leads/useLeadAvatarSuggestion";
 import { WorkActivityModule } from "../usage/ActivityModule";
 import { SceneFrost } from "../../scene/SceneFrost";
@@ -1867,8 +1870,8 @@ function draftLaunchRequestKey(args: {
     kind: args.kind,
     mode: args.mode,
     autoCreate: args.autoCreate,
-    // The Enter time differs on each press; a double press is still one launch.
-    snapshot: { ...args.snapshot, submittedAtMs: undefined },
+    // The Enter time, and when a Lead's was, differ on each press; a double press is still one launch.
+    snapshot: { ...args.snapshot, submittedAtMs: undefined, lead: launchLeadOf(args.snapshot) != null },
   });
 }
 
@@ -17156,7 +17159,7 @@ function AgentChatPaneContent({
   // The `agentChat.create` args for a chat launched from this composer, minus
   // the lane. Shared by the direct create path and the brain-owned new-lane
   // launch (`chatLaunch.start`), so both start the chat with identical settings.
-  const buildChatCreateArgs = useCallback((launchState?: DraftLaunchSnapshot) => {
+  const buildChatCreateArgs = useCallback((launchState?: DraftLaunchSnapshot, lead = launchLeadOf(launchState)) => {
     const launchModelId = launchState?.modelId ?? modelId;
     // `effectiveReasoningEffort`, not the raw state: the control displays the
     // remembered family effort when nothing explicit is set, and the launch
@@ -17211,6 +17214,8 @@ function AgentChatPaneContent({
       // A draft ADE configured (the tour's first chat) leaves the machine's
       // remembered model alone; a model the person picks clears this.
       ...(draftKeepsMachineDefaultsRef.current ? { rememberLaunchDefaults: false } : {}),
+      // Part of the create, so the first turn already runs as a Lead.
+      ...(lead ? { lead } : {}),
     };
     return {
       createArgs,
@@ -17236,11 +17241,12 @@ function AgentChatPaneContent({
     targetLaneId: string,
     launchState: DraftLaunchSnapshot | undefined,
     pin: OpenProjectBinding | null | undefined,
+    lead = launchLeadOf(launchState),
   ) => {
     if (constrainedModelSelectionError) {
       throw new Error(constrainedModelSelectionError);
     }
-    const built = buildChatCreateArgs(launchState);
+    const built = buildChatCreateArgs(launchState, lead);
     const draftWarm = draftWarmRef.current;
     draftWarmRef.current = null;
     const createPinKey = (pin ?? chatRuntimePinRef.current)?.key ?? null;
@@ -17271,6 +17277,7 @@ function AgentChatPaneContent({
     if (!created?.id) {
       throw new Error(`The chat was not created: this ${BRAND.NAME} runtime returned a session with no id.`);
     }
+    if (built.createArgs.lead) showLaunchedLead(created.id, built.createArgs.lead);
     invalidateAgentChatSessionListCache({ laneId: targetLaneId });
     // ADE's pick stays its own until a person picks a model. Read from the
     // create args: a pick made while the create ran is not this chat's.
@@ -17293,6 +17300,8 @@ function AgentChatPaneContent({
       notify?: boolean;
       notifyOptions?: AgentChatSessionCreatedOptions;
       launchState?: DraftLaunchSnapshot;
+      /** Makes the chat a Lead, for a create with no `launchState` to carry it. */
+      lead?: SessionLeadConfig | null;
       // Draft launches pass a guard that throws if the originating project
       // changed (or the launch timed out).
       assertActive?: () => void;
@@ -17312,7 +17321,7 @@ function AgentChatPaneContent({
     } = {},
   ): Promise<AgentChatSession> => {
       const { built, createArgs } = options.createRequest
-        ?? takeLaneCreateRequest(targetLaneId, options.launchState, options.pin);
+        ?? takeLaneCreateRequest(targetLaneId, options.launchState, options.pin, options.lead ?? undefined);
       const { desc, launchModelId } = built;
       // No pin given: the pane's own lane, on the chat's machine.
       options.onCreateCalled?.();
@@ -17362,12 +17371,17 @@ function AgentChatPaneContent({
       setError({ message: constrainedModelSelectionError, kind: "hint" });
       throw new Error(constrainedModelSelectionError);
     }
+    const lead = draftIsLead ? sendLeadDraft(workDraftProjectStateKey) : null;
     const createPromise = createSessionForLane(laneId ?? "", {
       select: true,
       notify: true,
+      lead,
       ...(machine && machine.key !== chatRuntimePinRef.current?.key ? { pin: machine } : {}),
     })
-      .then((created) => created.id);
+      .then((created) => {
+        if (lead) endLeadDraft(workDraftProjectStateKey, lead);
+        return created.id;
+      });
     createSessionPromiseRef.current = createPromise;
     try {
       return await createPromise;
@@ -17376,9 +17390,9 @@ function AgentChatPaneContent({
         createSessionPromiseRef.current = null;
       }
     }
-  }, [isBoundScopePane, constrainedModelSelectionError, createSessionForLane, laneId]);
+  }, [isBoundScopePane, constrainedModelSelectionError, createSessionForLane, draftIsLead, laneId, workDraftProjectStateKey]);
 
-  const buildDraftLaunchSnapshotForCurrentState = useCallback((): DraftLaunchSnapshot | null => {
+  const buildDraftLaunchSnapshotForCurrentState = useCallback((): WithLaunchLead<DraftLaunchSnapshot> | null => {
     // An upload's placeholder is never words: it never reaches an agent.
     const draft = stripPendingAttachmentTokens(draftStore.get());
     const text = draft.trim();
@@ -17426,6 +17440,7 @@ function AgentChatPaneContent({
       visualContextPrefix,
       visualContextDisplayChips,
       isLiteralSlashCommand: isProviderSlashCommandInput(text),
+      ...(draftIsLead ? { lead: sendLeadDraft(workDraftProjectStateKey) } : {}),
     };
   }, [
     appControlContextItems,
@@ -17443,9 +17458,12 @@ function AgentChatPaneContent({
     isWorkCliLaunchDraft,
     modelId,
     effectiveReasoningEffort,
+    draftIsLead,
+    workDraftProjectStateKey,
   ]);
 
   const restoreDraftLaunchSnapshot = useCallback((snapshot: DraftLaunchSnapshot) => {
+    if (launchLeadOf(snapshot)) setLeadDraftMode(workDraftProjectStateKey, true);
     mergeRestoredIntoComposer({
       text: snapshot.draft,
       attachments: snapshot.attachments,
@@ -17483,7 +17501,7 @@ function AgentChatPaneContent({
         updatedAt: new Date().toISOString(),
       }, { preserveFast: true });
     }
-  }, [applyLaunchConfigToComposer, companionStateKey, draftLaunchConfigScopeKey, mergeRestoredIntoComposer]);
+  }, [applyLaunchConfigToComposer, companionStateKey, draftLaunchConfigScopeKey, mergeRestoredIntoComposer, workDraftProjectStateKey]);
 
   // A cancelled or deleted new-lane launch hands its prompt back here, merged
   // into whatever is already typed (see `chatLaunchDraftRestore`). Scoped to
@@ -17645,6 +17663,8 @@ function AgentChatPaneContent({
      */
     options: { preserveOriginals?: boolean } = {},
   ) => {
+    const launchedLead = launchLeadOf(snapshot);
+    if (launchedLead) endLeadDraft(workDraftProjectStateKey, launchedLead);
     const clearSubmittedContent = (saved: ComposerDraftStorageSnapshot): ComposerDraftStorageSnapshot => {
       const attachmentResult = removeSubmittedDraftItemsById(
         saved.attachments,
@@ -17762,7 +17782,7 @@ function AgentChatPaneContent({
     setBuiltInBrowserContextItems((current) => removeSubmittedDraftItems(current, snapshot.builtInBrowserContextItems, sameStoredDraftItem));
     // The launch is committed: the held files this launch staged may give up their bytes.
     for (const path of snapshot.stagedHeldAttachmentPaths ?? []) sentHeldAttachmentPathsRef.current.add(path);
-  }, [companionStateKey, composerDraftStorageKeyValues, initialNativeControls, setAttachmentsRenumbered, updateSubmittedDraftTextEdit]);
+  }, [companionStateKey, composerDraftStorageKeyValues, initialNativeControls, setAttachmentsRenumbered, updateSubmittedDraftTextEdit, workDraftProjectStateKey]);
 
   // A CLI launch has no thread until the session exists. The prompt stays in
   // the composer through fetch and checkout, and leaves once the session is
@@ -18753,6 +18773,8 @@ function AgentChatPaneContent({
     clearPromptSuggestionForSession(selectedSessionId);
     setError(null);
     clearNewLaneConfig();
+    const launchedLead = run.chat?.create.lead;
+    if (launchedLead) showLaunchedLead(launchId, launchedLead, OPTIMISTIC_LAUNCH_TTL_MS);
     const opensNow = kind === "chat" && mode === "foreground" && canRefreshPinnedProject(launchBinding);
     if (opensNow) {
       stashComposerDockOrigin(launchId, findDraftComposerHandoffElement(shellRef.current), {
@@ -19394,6 +19416,27 @@ function AgentChatPaneContent({
   const launchDraftCliSession = useCallback((mode: DraftLaunchMode) => launchDraftSession("cli", mode), [launchDraftSession]);
 
   /**
+   * A Cursor Cloud or Devin Cloud chat is made by its own create call, which
+   * takes no Lead: it becomes one right after, or the person hears it did not.
+   */
+  const promoteProviderCloudLead = useCallback((
+    snapshot: DraftLaunchSnapshot,
+    sessionId: string,
+    pin: OpenProjectBinding | null,
+  ) => {
+    const lead = launchLeadOf(snapshot);
+    if (!lead) return;
+    endLeadDraft(workDraftProjectStateKey, lead);
+    void setSessionLead({ sessionId, lead }, pin).catch((leadError: unknown) => {
+      showToast({
+        tone: "error",
+        title: "The chat started, but not as a Lead",
+        message: `${errorMessage(leadError)} Turn it into a Lead from its menu.`,
+      });
+    });
+  }, [workDraftProjectStateKey]);
+
+  /**
    * Take over a chat session that a Cursor Cloud or Devin Cloud launch opened:
    * seed the caches a freshly created chat would have seeded, hand it to the
    * parent, and select it so a locked pane (single chat tile) follows the new
@@ -19767,6 +19810,7 @@ function AgentChatPaneContent({
         sessionId: openedSession.id,
         session: openedSession,
       }, cloudPin, opensChat);
+      promoteProviderCloudLead(snapshot, openedSession.id, cloudPin);
       if (onDraftLaunched && opensChat) {
         // The quick prompt pop-up shows the chat started and opens it on request.
         openLaunchedDraftSession({
@@ -19797,6 +19841,7 @@ function AgentChatPaneContent({
     }
   }, [
     adoptCloudChatSession,
+    promoteProviderCloudLead,
     buildDraftLaunchSnapshotForCurrentState,
     chatMachineLanes,
     cursorCloudAutoPr,
@@ -20020,6 +20065,7 @@ function AgentChatPaneContent({
         sessionId: openedSession.id,
         session: openedSession,
       }, cloudPin, opensChat);
+      promoteProviderCloudLead(snapshot, openedSession.id, cloudPin);
       if (onDraftLaunched && opensChat) {
         // The quick prompt pop-up shows the chat started and opens it on request.
         openLaunchedDraftSession({
@@ -20045,6 +20091,7 @@ function AgentChatPaneContent({
   }, [
     adoptCloudChatSession,
     buildDraftLaunchSnapshotForCurrentState,
+    promoteProviderCloudLead,
     chatMachineLanes,
     currentNativeControls,
     cursorCloudServiceTier,
@@ -21543,6 +21590,7 @@ function AgentChatPaneContent({
         setError({ message: "The selected machine project is not available. Reconnect it or choose another machine.", kind: "status" });
         return;
       }
+      const launchedLead = draftIsLead ? sendLeadDraft(workDraftProjectStateKey) : null;
       const launchProjectRoot = launchBinding.rootPath || projectRoot;
       if (parallelModelSlots.length < 2) {
         setError("Add at least two models for a parallel launch.");
@@ -21658,12 +21706,14 @@ function AgentChatPaneContent({
             provider,
             model,
             modelId: slot.modelId,
+            ...(launchedLead ? { lead: launchedLead } : {}),
             sessionProfile: resolveChatSessionProfile(),
             reasoningEffort: slot.reasoningEffort,
             fastMode: slotFastMode,
             ...(provider === "codex" && slotFastMode && slot.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
             ...buildNativeControlPayloadForSlot(slot, provider),
           }, launchBinding);
+          if (launchedLead) showLaunchedLead(created.id, launchedLead);
           sessionByLane.set(childLane.id, created.id);
         }
 
@@ -21765,6 +21815,7 @@ function AgentChatPaneContent({
         }
 
         setDraft("");
+        if (launchedLead) endLeadDraft(workDraftProjectStateKey, launchedLead);
         setAttachments(keepEmptyArray);
         if (parallelStagedHeldPaths.length) {
           for (const heldPath of parallelStagedHeldPaths) sentHeldAttachmentPathsRef.current.add(heldPath);
@@ -26038,7 +26089,6 @@ function AgentChatPaneContent({
   ), isStructurallyEqual);
   const chatLeadStatus = useChatLeadStatus({
     sessionId: selectedSessionId,
-    laneId: selectedSession?.laneId ?? laneId,
     binding: chatRuntimePin,
     rootPath: projectRoot,
     isLeadTurnRunning: Boolean(selectedSessionId && turnActiveBySession[selectedSessionId] === true),
@@ -26052,20 +26102,26 @@ function AgentChatPaneContent({
     && selectedSession?.status !== "ended";
   // A Lead's one working line, for itself and its crew. A card that waits on
   // the person says what is needed, so nothing claims to work above it.
-  const { lead: chatLead, activeCrewCount: chatLeadCrewCount, needsYou: chatLeadNeedsYou } = chatLeadStatus;
+  const { lead: chatLead, activeCrewCount: chatLeadCrewCount, waitingThread: chatLeadWaitingThread } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   const showsLeadWorking = chatLead != null
     && !selectedLeadNeedsInput
-    && (showsWorkingTurn || (chatLeadCrewCount > 0 && !chatLeadNeedsYou));
+    && (showsWorkingTurn || chatLeadCrewCount > 0);
   const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
+  const waitingThreadId = chatLeadWaitingThread?.id ?? null;
+  const waitingThreadLaneId = chatLeadWaitingThread?.laneId ?? null;
+  const waitingThreadTitle = chatLeadWaitingThread ? primarySessionLabel(chatLeadWaitingThread) : null;
   const leadWorkingInfo = useMemo<LeadWorkingInfo | null>(() => (chatLead && showsLeadWorking ? {
     lead: chatLead,
     seed: selectedSession?.title?.trim() || selectedSessionId || "lead",
     statusNote: chatLeadStatusNote,
     subagentLabels: runningNativeSubagents,
     threadTitles: activeManagedTitles,
+    waitingThread: waitingThreadId && waitingThreadTitle
+      ? { title: waitingThreadTitle, onOpen: () => navigateToSpawnedChat(waitingThreadId, waitingThreadLaneId) }
+      : null,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking]);
+  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
@@ -26076,12 +26132,13 @@ function AgentChatPaneContent({
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
-    const leadPromotion = !showDraftLaunchControls && selectedSessionId && !chatLeadStatus.lead && chatLeadStatus.managedCount >= 3
+    const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
+      && !chatLeadStatus.lead && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
       ? (
-        <LeadPromotionSlot
-          sessionId={selectedSessionId}
-          sessionTitle={selectedSession?.title?.trim() || "Lead"}
-          status={chatLeadStatus}
+        <LeadPromotionCard
+          key={selectedSessionId}
+          session={chatLeadStatus.sessionSummary}
+          managedCount={chatLeadStatus.managedCount}
           binding={composerRuntimePin}
         />
       )
@@ -26102,7 +26159,7 @@ function AgentChatPaneContent({
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSession?.title, selectedSessionId, showDraftLaunchControls]);
+  }, [aboveComposer, adeCloudNotice, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same
@@ -27973,7 +28030,7 @@ function AgentChatPaneContent({
     chatLeadStatus.hasFailed,
     chatLeadStatus.isDone,
     chatLeadStatus.isWaiting,
-    chatLeadStatus.sessionSummary?.lastActivityAt,
+    chatLeadStatus.sessionSummary,
     chatRuntimePin,
     selectedSession?.cursorCloudAgentId,
     selectedSession?.devinSessionId,

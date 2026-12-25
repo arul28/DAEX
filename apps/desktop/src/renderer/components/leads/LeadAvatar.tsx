@@ -22,11 +22,14 @@ import {
   type LeadAvatarMaterial,
   type SessionLeadConfig,
 } from "../../../shared/lead";
+import { usePaneOffScreen } from "../../lib/parkedSurface";
 import { isStructurallyEqual, useStableIdentity } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import "./leadAvatar.css";
 
-export type { AvatarMood, AvatarState };
+const NO_ELEMENT: { readonly current: Element | null } = { current: null };
+/** Snow: drawn flat, it all but vanishes on a light surface without an outline. */
+const PALE_AVATAR_COLOR = "#f1f5f9";
 
 const ENGINE_WORKING_STATE = stateDefinition("working");
 
@@ -36,7 +39,7 @@ const ENGINE_WORKING_STATE = stateDefinition("working");
  * the painted body, so it draws the whole fur again; the ring the avatar wears
  * (`LeadAvatarRing`) says "working" in their place, for no redraw at all.
  */
-export const LEAD_WORKING_AVATAR_STATE: AvatarStateDefinition = {
+const LEAD_WORKING_AVATAR_STATE: AvatarStateDefinition = {
   id: "ade-lead-working",
   pose(ctx) {
     // The engine times its sweeps, and the body's turn with them, by the
@@ -45,7 +48,7 @@ export const LEAD_WORKING_AVATAR_STATE: AvatarStateDefinition = {
   },
 };
 
-export type LeadAvatarStateInput = {
+type LeadAvatarStateInput = {
   isLeadRunning: boolean;
   activeCrewCount: number;
   needsYou: boolean;
@@ -120,13 +123,7 @@ function loadMaterial(kind: LeadAvatarMaterial): Promise<AvatarMaterial> {
   return promise;
 }
 
-function isSurfaceParked(el: HTMLElement | null): boolean {
-  if (!el) return true;
-  if (typeof document !== "undefined" && document.hidden) return true;
-  return Boolean(el.closest("[data-ade-surface-hidden]"));
-}
-
-export type LeadAvatarProps = {
+type LeadAvatarProps = {
   lead?: SessionLeadConfig | null;
   avatar?: LeadAvatarConfig | null;
   seed?: string;
@@ -221,9 +218,9 @@ const LeadAvatarRing = React.memo(function LeadAvatarRing({
  *
  * Performance invariants:
  * - At `size <= 24`: pure static SVG via `renderAvatarSvg` (zero rAF, zero WebGL).
- * - At `size > 24`: mounts live `mountAvatar` ONLY while onscreen, unparked
- *   (`[data-ade-surface-hidden]`), and document visible; destroys immediately when
- *   hidden/parked/unmounted so idle/parked surfaces pay zero CPU/GPU.
+ * - At `size > 24`: mounts live `mountAvatar` ONLY while on screen and unparked
+ *   (`usePaneOffScreen`), and destroys it otherwise, so parked surfaces pay zero
+ *   CPU/GPU. A hidden window stops its frames by itself.
  * - `still` at `size > 24`: one painted frame per change of look or state, no loop.
  * - No state it shows has ribbons: they would redraw the fur on every frame.
  */
@@ -263,7 +260,9 @@ export const LeadAvatar = React.memo(function LeadAvatar({
   const outerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef<MountedAvatar | null>(null);
-  const [liveAllowed, setLiveAllowed] = useState(false);
+  // A small avatar never goes live, so it watches nothing.
+  const offScreen = usePaneOffScreen(isStaticSize ? NO_ELEMENT : outerRef, { parked: true });
+  const liveAllowed = !isStaticSize && !offScreen;
   const [resolvedMaterial, setResolvedMaterial] = useState<AvatarMaterial>(() =>
     materialKind === "flat" ? "flat" : (materialCache.get(materialKind) ?? "flat"),
   );
@@ -287,61 +286,6 @@ export const LeadAvatar = React.memo(function LeadAvatar({
       cancelled = true;
     };
   }, [isStaticSize, materialKind]);
-
-  // Visibility + parked surface + tab visibility gate for live (>24px) avatars.
-  useEffect(() => {
-    if (isStaticSize) {
-      setLiveAllowed(false);
-      return;
-    }
-    const el = outerRef.current;
-    if (!el) return;
-
-    let intersecting = true;
-    const recompute = () => {
-      setLiveAllowed(intersecting && !isSurfaceParked(el));
-    };
-
-    let io: IntersectionObserver | null = null;
-    if (typeof IntersectionObserver !== "undefined") {
-      io = new IntersectionObserver(
-        (entries) => {
-          const entry = entries[0];
-          intersecting = entry ? entry.isIntersecting : true;
-          recompute();
-        },
-        { threshold: 0.01 },
-      );
-      io.observe(el);
-    }
-
-    const onVisibilityChange = () => recompute();
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
-    // Watch ancestor `[data-ade-surface-hidden]` transitions on kept-alive tabs.
-    let mo: MutationObserver | null = null;
-    if (typeof MutationObserver !== "undefined") {
-      mo = new MutationObserver(recompute);
-      let cursor = el.parentElement;
-      while (cursor && cursor !== document.body) {
-        if (
-          cursor.hasAttribute("data-ade-surface-hidden")
-          || cursor.style.contentVisibility === "hidden"
-          || cursor.style.contentVisibility === "visible"
-        ) {
-          mo.observe(cursor, { attributes: true, attributeFilter: ["data-ade-surface-hidden", "style"] });
-        }
-        cursor = cursor.parentElement;
-      }
-    }
-
-    recompute();
-    return () => {
-      io?.disconnect();
-      mo?.disconnect();
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [isStaticSize]);
 
   // Mount/update/destroy live `mountAvatar` while visible & unparked.
   useEffect(() => {
@@ -419,6 +363,7 @@ export const LeadAvatar = React.memo(function LeadAvatar({
       className={cn("ade-lead-avatar-host", className)}
       style={{ width: size, height: size, "--ade-lead-color": color } as React.CSSProperties}
       data-lead-avatar-state={generating ? "generating" : state}
+      data-lead-pale={color === PALE_AVATAR_COLOR && (isStaticSize || resolvedMaterial === "flat") ? "" : undefined}
       aria-hidden={label === "" ? true : undefined}
     >
       {isStaticSize || !liveAllowed ? (

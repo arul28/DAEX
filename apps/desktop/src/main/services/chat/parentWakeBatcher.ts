@@ -126,12 +126,17 @@ export function createParentWakeBatcher(deps: {
   };
 
   return {
-    /** False when withdrawn before delivery. Errors still reject for retry. */
+    /**
+     * False when withdrawn before delivery. Errors still reject for retry.
+     * `onHeld` is called at once when the result has to wait here, so a caller
+     * that keeps its own durable copy need not wait out the parent's turn.
+     */
     wake(
       parentSessionId: string,
       childSessionId: string,
       wakeText: string,
       spawnCompletion: AgentChatSpawnCompletion,
+      options?: { onHeld?: () => void },
     ): Promise<boolean> {
       const existing = pending.get(parentSessionId);
       if (!existing && deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) !== true) {
@@ -158,6 +163,7 @@ export function createParentWakeBatcher(deps: {
           : 0;
         batch.dueAt = Math.min(batch.dueAt, now + entryHoldMs);
         pump(parentSessionId);
+        if (pending.get(parentSessionId) === batch) options?.onHeld?.();
       });
     },
     /**

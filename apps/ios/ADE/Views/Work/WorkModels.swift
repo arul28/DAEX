@@ -208,9 +208,9 @@ struct WorkChatMessage: Identifiable, Equatable {
   /// Set for a message a scout wrote (its answer, or its ask): drawn with
   /// that scout's face and name.
   var botAuthor: WorkBotAuthor? = nil
-  /// True on events emitted during a DAEX Lead's quiet background wake.
+  /// True on events emitted during a Lead's quiet background wake.
   var leadInternal = false
-  /// True on explicit user-facing updates emitted by a DAEX Lead.
+  /// True on explicit user-facing updates emitted by a Lead.
   var leadUserUpdate = false
   /// Who sent it, when another scout, chat, agent or the CTO did, named on
   /// its own row (`WorkProvenanceMessageRow`).
@@ -2877,9 +2877,9 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var statusSilentTurn: Bool? = nil
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet = false
-  /// True on events emitted during a DAEX Lead's quiet background wake.
+  /// True on events emitted during a Lead's quiet background wake.
   var leadInternal = false
-  /// True on explicit user-facing updates emitted by a DAEX Lead.
+  /// True on explicit user-facing updates emitted by a Lead.
   var leadUserUpdate = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil

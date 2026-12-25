@@ -1092,10 +1092,6 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         return await callRequiredMutation("chat.clearGoal", args);
       },
     },
-    postLeadUserUpdate: async (args: unknown, pin?: RuntimePinArg): Promise<{ ok: boolean }> => {
-      guardPin("postLeadUserUpdate", pin);
-      return await callRequiredMutation("chat.leadUpdate", args) as { ok: boolean };
-    },
     codex: {
       geminiStart: (args, pin) => voiceCommand("geminiStart", args, pin),
       geminiTool: (args, pin) => voiceCommand("geminiTool", args, pin),

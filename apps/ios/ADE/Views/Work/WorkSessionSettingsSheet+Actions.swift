@@ -151,13 +151,7 @@ extension WorkSessionSettingsSheet {
       break
     }
 
-    let wasLead = initialLead != nil
-    let desiredLeadConfig: SessionLeadConfig? = isLeadEnabled
-      ? leadDraft.config(over: wasLead ? currentLead : nil)
-      : nil
-    let leadChanged = isLeadEnabled ? !wasLead || leadDraft.hasEdits : wasLead
-
-    guard titleChanged || modelChanged || reasoningChanged || runtimeChanged || codexFastModeChanged || leadChanged else {
+    guard titleChanged || modelChanged || reasoningChanged || runtimeChanged || codexFastModeChanged else {
       dismiss()
       return
     }
@@ -195,13 +189,6 @@ extension WorkSessionSettingsSheet {
           manuallyNamed: true
         )
       }
-      if leadChanged {
-        try await syncService.setSessionLead(
-          sessionId: sessionId,
-          lead: desiredLeadConfig,
-          clearLead: desiredLeadConfig == nil
-        )
-      }
       // Mirror a model / access-mode change into the app-wide "last used"
       // selection so the next New Chat restores it (a title-only edit doesn't).
       if modelChanged || runtimeChanged || reasoningChanged || codexFastModeChanged {
@@ -222,33 +209,83 @@ extension WorkSessionSettingsSheet {
     busy = false
   }
 
-  /// The Lead as it is now, which the machine may have changed since the sheet opened.
-  private var currentLead: SessionLeadConfig? {
-    syncService.localSession(id: sessionId)?.lead
-      ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
-      ?? initialLead
-  }
-
-  /// Only for a chat that already is a Lead: a promotion exists once it is saved.
-  var canGenerateLeadAvatar: Bool {
-    initialLead != nil && syncService.supportsLeadAvatarGeneration(sessionId: sessionId)
-  }
-
-  @MainActor
-  func regenerateLeadAvatarFromSettings() async {
-    leadAvatarGenerating = true
-    errorMessage = nil
-    let requested = leadDraft
-    do {
-      if let made = try await syncService.generateLeadAvatar(sessionId: sessionId, request: requested.generationRequest) {
-        leadDraft.adoptGenerated(made, for: requested)
+  /// The chat's Lead settings. Every one is saved as it is tapped, like the
+  /// Lead's own sheet, and none waits for this sheet's Save.
+  var leadCard: some View {
+    let seed = leadAvatarSeed(title: summary.title, sessionId: sessionId)
+    return ADEKitCard(title: "\(Brand.name) Lead") {
+      VStack(alignment: .leading, spacing: 12) {
+        if let lead = knownLead {
+          HStack(spacing: 12) {
+            LeadAvatarView(lead: lead, seed: seed, size: 44, animated: false)
+            Text("Runs other threads for you.")
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+            Spacer(minLength: 0)
+          }
+          Button {
+            ADEHaptics.light()
+            customizeLeadTarget = syncService.localSession(id: sessionId)
+          } label: {
+            leadButtonLabel("Customize Lead", systemImage: "paintpalette")
+          }
+          .buttonStyle(.bordered)
+          Button {
+            changeLead { try await syncService.setSessionLead(sessionId: sessionId, lead: nil, clearLead: true) }
+          } label: {
+            leadButtonLabel("Demote to chat", systemImage: "arrow.down.circle")
+          }
+          .buttonStyle(.bordered)
+        } else {
+          Text("A Lead runs other threads for you, keeps them together under one avatar, and tells you what matters.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+          Button {
+            changeLead { try await syncService.promoteToLead(sessionId: sessionId, title: summary.title) }
+          } label: {
+            leadButtonLabel("Promote to Lead", systemImage: "sparkles")
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(ADEColor.accent)
+        }
+        if let leadError {
+          Text(leadError)
+            .font(.caption)
+            .foregroundStyle(ADEColor.danger)
+        }
       }
-      ADEHaptics.success()
-    } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      .disabled(leadBusy)
     }
-    leadAvatarGenerating = false
+    .sheet(item: $customizeLeadTarget) { lead in
+      WorkLeadCustomizeSheet(session: lead) {
+        knownLead = syncService.currentLead(sessionId: sessionId)
+        await onSaved()
+      }
+    }
+  }
+
+  private func leadButtonLabel(_ title: String, systemImage: String) -> some View {
+    Label(title, systemImage: systemImage)
+      .font(.subheadline.weight(.semibold))
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 8)
+  }
+
+  private func changeLead(_ change: @escaping @MainActor () async throws -> Void) {
+    ADEHaptics.light()
+    leadBusy = true
+    leadError = nil
+    Task { @MainActor in
+      do {
+        try await change()
+      } catch {
+        ADEHaptics.error()
+        leadError = error.localizedDescription
+      }
+      knownLead = syncService.currentLead(sessionId: sessionId)
+      leadBusy = false
+      await onSaved()
+    }
   }
 
   func runtimeCard(option: WorkRuntimeOption, isSelected: Bool) -> some View {

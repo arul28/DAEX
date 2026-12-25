@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { Suspense, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowSquareOut,
@@ -11,14 +11,15 @@ import {
   Square,
   Trash,
 } from "@phosphor-icons/react";
-import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
 import type { OpenProjectBinding, PrSummary } from "../../../shared/types";
-import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { openLanePr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
 import { plainErrorText } from "../../lib/plainError";
 import { primarySessionLabel } from "../../lib/sessions";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { useAppStore } from "../../state/appStore";
+import { cloudComputerGone } from "../../state/cloudSavedChatsSync";
 import { showToast } from "../app/toast/toastStore";
 import { ChatSubagentGlyph, chatSubagentColor, resolveKnownSubagentProvider } from "../chat/chatSubagentIdentity";
 import type { ChatSubagentSnapshot } from "../chat/chatExecutionSummary";
@@ -30,122 +31,17 @@ import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
 import { sleepLaneComputer } from "../cloudLane/CloudLaneHeaderButton";
 import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
 import { LanePrBadge } from "../terminals/LanePrBadge";
-import { setChatSpawnKind } from "../terminals/sessionLifecycleActions";
+import { deleteChatOrThrow, setChatSpawnKind } from "../terminals/sessionLifecycleActions";
 import { boundMachineLanePrs, lanePrsForMachine, useLanePrsByLaneId } from "../terminals/useLanePrs";
 import { cn } from "../ui/cn";
-import { ContextMenuSurface } from "../ui/ContextMenu";
+import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui/ContextMenu";
 import { confirmDialog } from "../ui/dialog/confirm";
-import { DESTRUCTIVE_ITEM_CLASS, MENU_ITEM_CLASS, MenuRowIcon, MenuSeparator } from "../ui/MenuSubmenu";
 
-type ManagedRowMenuProps = {
-  anchor: { x: number; y: number };
-  child: ChildChat;
-  laneName: string;
-  isRunning: boolean;
-  cloud: { instanceId: string; awake: boolean; mac: boolean } | null;
-  onClose: () => void;
-  onOpenChat: () => void;
-  onPopOut: () => void;
-  onStop: () => void;
-  onSleepCloud: () => void;
-  onDeleteCloud: () => void;
-  onDeleteChatOrLane: () => void;
-};
+const WorkManageLaneDialogHost = React.lazy(() =>
+  import("../terminals/WorkManageLaneDialogHost").then((m) => ({ default: m.WorkManageLaneDialogHost })),
+);
 
-function ManagedRowActionMenu({
-  anchor,
-  child,
-  laneName,
-  isRunning,
-  cloud,
-  onClose,
-  onOpenChat,
-  onPopOut,
-  onStop,
-  onSleepCloud,
-  onDeleteCloud,
-  onDeleteChatOrLane,
-}: ManagedRowMenuProps) {
-  const { ref: menuRef, position } = useClampedFixedPosition(anchor, `${child.session.id}:${isRunning}:${cloud?.awake ?? false}`);
-  const menuPos = position ?? { left: anchor.x, top: anchor.y };
-  const isPrimary = child.lane?.laneType === "primary";
-
-  return (
-    <ContextMenuSurface
-      menuRef={menuRef}
-      left={menuPos.left}
-      top={menuPos.top}
-      positioned={Boolean(position)}
-      onClose={onClose}
-      className="min-w-[180px]"
-    >
-      <button
-        type="button"
-        className={MENU_ITEM_CLASS}
-        onClick={() => { onOpenChat(); onClose(); }}
-      >
-        <MenuRowIcon icon={ArrowSquareOut} />
-        Open chat
-      </button>
-      <button
-        type="button"
-        className={MENU_ITEM_CLASS}
-        title="Stop reporting to this Lead and return this thread to the normal Work sidebar"
-        onClick={() => { onPopOut(); onClose(); }}
-      >
-        <MenuRowIcon icon={ArrowUpRight} />
-        Pop out to Work
-      </button>
-      {isRunning ? (
-        <button
-          type="button"
-          className={MENU_ITEM_CLASS}
-          onClick={() => { onStop(); onClose(); }}
-        >
-          <MenuRowIcon icon={Square} />
-          Stop
-        </button>
-      ) : null}
-      {cloud ? (
-        <>
-          <MenuSeparator />
-          {cloud.awake ? (
-            <button
-              type="button"
-              className={MENU_ITEM_CLASS}
-              onClick={() => { onSleepCloud(); onClose(); }}
-            >
-              <MenuRowIcon icon={Moon} />
-              Sleep Cloud
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className={DESTRUCTIVE_ITEM_CLASS}
-            onClick={() => { onDeleteCloud(); onClose(); }}
-          >
-            <MenuRowIcon icon={Trash} danger />
-            Delete Cloud
-          </button>
-        </>
-      ) : (
-        <>
-          <MenuSeparator />
-          <button
-            type="button"
-            className={DESTRUCTIVE_ITEM_CLASS}
-            onClick={() => { onDeleteChatOrLane(); onClose(); }}
-          >
-            <MenuRowIcon icon={Trash} danger />
-            {isPrimary ? "Delete chat" : `Delete ${laneName}`}
-          </button>
-        </>
-      )}
-    </ContextMenuSurface>
-  );
-}
-
-export type ManagedChildRowProps = {
+type ManagedChildRowProps = {
   snapshot: ChatSubagentSnapshot;
   child: ChildChat;
   selected: boolean;
@@ -159,7 +55,7 @@ export type ManagedChildRowProps = {
 /**
  * Enriched Managing row inside Chat Actions -> Managing:
  * shows lane/branch label, PR pill, machine/Cloud computer badge (awake/asleep),
- * model/provider glyph, live 1-line `statusNote`, and a clamped row actions menu.
+ * model/provider glyph, live 1-line `statusNote`, and a row actions menu.
  */
 export const ManagedChildRow = React.memo(function ManagedChildRow({
   snapshot,
@@ -175,7 +71,8 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
   const scope = useChatRuntimeScope();
   const { computers: cloudComputers } = useAdeCloudLaneComputers();
   const prsByLaneId = useLanePrsByLaneId();
-  const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<ContextMenuState>(null);
+  const [managingLane, setManagingLane] = useState(false);
 
   const session = child.session;
   const childBinding: OpenProjectBinding | null = child.binding ?? scope.pin ?? null;
@@ -198,7 +95,7 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
   const isDone = displayStatus === "completed" || displayStatus === "stopped";
 
   const lane = child.lane ?? null;
-  const laneName = lane ? laneDisplayName(lane) : session.laneName || null;
+  const laneName = lane ? laneDisplayName(lane) : sessionLaneDisplayName(session) || null;
   const lanePrs: PrSummary[] = child.machineId
     ? lanePrsForMachine(prsByLaneId, child.machineId, session.laneId)
     : boundMachineLanePrs(prsByLaneId, session.laneId);
@@ -217,77 +114,87 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
 
   const statusNote = session.statusNote?.trim() || null;
 
-  const handlePopOut = useCallback(() => {
-    void setChatSpawnKind(session, "peer", childBinding);
-  }, [childBinding, session]);
+  // Read as the menu opens: a row per thread must not follow the whole session list.
+  const leadTitle = useMemo(() => {
+    if (!menu) return "this Lead";
+    for (const sessions of Object.values(useAppStore.getState().sessionsCacheByProject)) {
+      const lead = sessions?.find((candidate) => candidate.id === scope.sessionId);
+      if (lead) return primarySessionLabel(lead) || "this Lead";
+    }
+    return "this Lead";
+  }, [menu, scope.sessionId]);
 
-  const handleStop = useCallback(() => {
+  const fail = (what: string) => (error: unknown) => {
+    showToast({ title: what, message: plainErrorText(error, "Please try again."), tone: "error" });
+  };
+  const stop = () => {
     if (onStop) {
       onStop();
       return;
     }
-    void withChatPin(childBinding, (pin) =>
-      window.ade.agentChat.interrupt({ sessionId: session.id }, pin),
-    ).catch((err) => {
-      showToast({
-        title: "Couldn't stop chat",
-        message: plainErrorText(err, "Please try again."),
-        tone: "error",
-      });
+    void withChatPin(childBinding, (pin) => window.ade.agentChat.interrupt({ sessionId: session.id }, pin))
+      .catch(fail("Couldn't stop chat"));
+  };
+  const deleteThread = async () => {
+    const permanent = cloudComputerGone(childBinding);
+    const confirmed = await confirmDialog({
+      title: "Delete thread?",
+      message: (
+        <>
+          <span className="line-clamp-2 break-words font-medium text-fg/80" title={title}>{title}</span>
+          <span className="block">
+            {permanent
+              ? "Its computer was deleted, so this can't be undone."
+              : "Its lane stays. A chat with messages can come back from Recently deleted."}
+          </span>
+          <span className="block">Its subagents are deleted too.</span>
+        </>
+      ),
+      confirmLabel: "Delete thread",
+      destructive: true,
     });
-  }, [childBinding, onStop, session.id]);
+    if (!confirmed) return;
+    await deleteChatOrThrow(session.id, childBinding, { permanent }).catch(fail("Couldn't delete thread"));
+  };
 
-  const handleSleepCloud = useCallback(() => {
-    if (!cloud) return;
-    void sleepLaneComputer(
-      cloud.instanceId,
-      laneName || title,
-      isRunning ? 1 : 0,
-      "chats",
-      cloud.mac,
-    );
-  }, [cloud, isRunning, laneName, title]);
-
-  const handleDeleteCloud = useCallback(() => {
-    if (!cloud) return;
-    void deleteCloudLaneWithCheck({
-      instanceId: cloud.instanceId,
-      laneName: laneName || title,
-      askFirst: true,
-    });
-  }, [cloud, laneName, title]);
-
-  const handleDeleteChatOrLane = useCallback(() => {
-    const isPrimary = lane?.laneType === "primary";
-    void (async () => {
-      const confirmed = await confirmDialog({
-        title: isPrimary ? `Delete "${title}"?` : `Delete lane "${laneName || title}"?`,
-        message: isPrimary
-          ? "Deletes this chat. The main checkout stays intact."
-          : "Deletes this managed lane and its chats.",
-        confirmLabel: isPrimary ? "Delete chat" : "Delete lane",
-        destructive: true,
-      });
-      if (!confirmed) return;
-      try {
-        if (isPrimary) {
-          await withChatPin(childBinding, (pin) =>
-            window.ade.agentChat.delete({ sessionId: session.id }, pin),
-          );
-        } else {
-          await withChatPin(childBinding, (pin) =>
-            window.ade.lanes.delete({ laneId: session.laneId, deleteBranch: false }, pin),
-          );
-        }
-      } catch (err) {
-        showToast({
-          title: isPrimary ? "Couldn't delete chat" : "Couldn't delete lane",
-          message: plainErrorText(err, "Please try again."),
-          tone: "error",
-        });
-      }
-    })();
-  }, [childBinding, lane?.laneType, laneName, session.id, session.laneId, title]);
+  // The Lead's own lane, the main checkout and a lane this window hasn't loaded only ever lose the thread.
+  const laneMayGo = lane != null && lane.laneType !== "primary" && session.laneId !== scope.laneId;
+  const entries: ContextMenuEntry[] = !menu ? [] : [
+    { kind: "item", key: "open", label: "Open chat", icon: ArrowSquareOut, onSelect: onOpen },
+    {
+      kind: "item",
+      key: "release",
+      label: `Release from ${leadTitle}`,
+      title: "It stops reporting to the Lead and goes back to the normal Work sidebar.",
+      icon: ArrowUpRight,
+      onSelect: () => void setChatSpawnKind(session, "peer", childBinding, leadTitle),
+    },
+    ...(isRunning ? [{ kind: "item" as const, key: "stop", label: "Stop", icon: Square, onSelect: stop }] : []),
+    { kind: "separator", key: "delete-separator" },
+    ...(cloud?.awake ? [{
+      kind: "item" as const,
+      key: "sleep-cloud",
+      label: "Put Cloud computer to sleep",
+      icon: Moon,
+      onSelect: () => void sleepLaneComputer(cloud.instanceId, laneName || title, isRunning ? 1 : 0, "chats", cloud.mac),
+    }] : []),
+    { kind: "item", key: "delete-thread", label: "Delete thread", icon: Trash, danger: true, onSelect: () => void deleteThread() },
+    ...(laneMayGo ? [cloud ? {
+      kind: "item" as const,
+      key: "delete-cloud",
+      label: "Delete Cloud lane",
+      icon: Trash,
+      danger: true,
+      onSelect: () => void deleteCloudLaneWithCheck({ instanceId: cloud.instanceId, laneName: laneName || title, askFirst: true }),
+    } : {
+      kind: "item" as const,
+      key: "delete-lane",
+      label: "Delete lane…",
+      icon: Trash,
+      danger: true,
+      onSelect: () => setManagingLane(true),
+    }] : []),
+  ];
 
   return (
     <div
@@ -299,7 +206,7 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
         onClick={onOpen}
         onContextMenu={(event) => {
           event.preventDefault();
-          setMenuAnchor({ x: event.clientX, y: event.clientY });
+          setMenu({ x: event.clientX, y: event.clientY });
         }}
         data-selected={selected || undefined}
         title={`Open ${title}`}
@@ -412,28 +319,29 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
           event.preventDefault();
           event.stopPropagation();
           const rect = event.currentTarget.getBoundingClientRect();
-          setMenuAnchor({ x: rect.right, y: rect.bottom + 4 });
+          setMenu({ x: rect.right, y: rect.bottom + 4 });
         }}
         className="mr-1 mt-1 flex h-6 w-6 shrink-0 items-center justify-center self-start rounded-md text-fg/35 opacity-0 transition-opacity hover:bg-fg/[0.07] hover:text-fg/85 group-hover:opacity-100 focus-visible:opacity-100"
       >
         <DotsThree size={14} weight="bold" aria-hidden />
       </button>
 
-      {menuAnchor ? (
-        <ManagedRowActionMenu
-          anchor={menuAnchor}
-          child={child}
-          laneName={laneName || title}
-          isRunning={isRunning}
-          cloud={cloud}
-          onClose={() => setMenuAnchor(null)}
-          onOpenChat={onOpen}
-          onPopOut={handlePopOut}
-          onStop={handleStop}
-          onSleepCloud={handleSleepCloud}
-          onDeleteCloud={handleDeleteCloud}
-          onDeleteChatOrLane={handleDeleteChatOrLane}
-        />
+      <ContextMenu
+        menu={menu}
+        entries={entries}
+        onClose={() => setMenu(null)}
+        label={`Actions for ${title}`}
+        portal
+      />
+      {managingLane && lane ? (
+        <Suspense fallback={null}>
+          <WorkManageLaneDialogHost
+            laneId={lane.id}
+            lane={lane}
+            runtimePin={childBinding ?? undefined}
+            onClose={() => setManagingLane(false)}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

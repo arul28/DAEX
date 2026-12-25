@@ -5757,18 +5757,19 @@ export function createMultiProjectRpcRequestHandler(
           }
         }
         if (callerChat && wakeToken && childSessionId) {
+          const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
           options.crossScopeChats?.recordRemoteChild({
             parentChatSessionId: callerChat,
             parentScope: located?.scope ?? null,
             childSessionId,
             machineKey: answer.machine.machineKey,
             machineName: answer.machine.name,
+            ...(spawned.spawnKind === "peer" ? { peer: true as const } : {}),
             wakeToken,
           });
           // Emit `subagent_started` into the parent immediately so desktop and
           // iOS show the remote child card while it runs.
           try {
-            const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
             located?.runtime.agentChatService?.notifyRemoteChildSpawned?.({
               parentSessionId: callerChat,
               childSessionId,

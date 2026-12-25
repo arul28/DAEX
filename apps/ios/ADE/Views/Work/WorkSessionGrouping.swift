@@ -241,7 +241,7 @@ struct WorkRootSessionPresentation: Equatable {
   let shellDrawerByParentId: [String: WorkShellDrawer]
   /// A parent row's one mark for its nested subagents.
   let subagentMarkByParentId: [String: WorkNestedSubagentMark]
-  /// Active DAEX Leads pinned to the top horizontal Leads shelf (excluded from regular
+  /// Active Leads pinned to the top horizontal Leads shelf (excluded from regular
   /// lane/group sections below so they never duplicate).
   let leadSessions: [TerminalSessionSummary]
   let sessionGroups: [WorkSessionGroup]
@@ -441,7 +441,7 @@ func buildWorkRootSessionPresentation(
   // Active Leads render in the dedicated top Leads shelf and are excluded from
   // regular lane/group rows below so they never duplicate. Archived, snoozed, or
   // settled Leads stay in their normal quiet/archived buckets.
-  let leadSessions: [TerminalSessionSummary] = selectedStatus == .archived
+  let activeLeads: [TerminalSessionSummary] = selectedStatus == .archived
     ? []
     : displaySessions.filter { session in
       guard session.isLead,
@@ -456,6 +456,12 @@ func buildWorkRootSessionPresentation(
       ).phase
       return phase != .settled
     }
+  let leadSessions = workSortedLeadShelf(
+    activeLeads,
+    chatSummaries: chatSummaries,
+    subagentMarks: subagentMarkByParentId,
+    now: now
+  )
   let leadSessionIds = Set(leadSessions.map(\.id))
 
   let workStreamGroups = organization == .byLane
@@ -1596,3 +1602,31 @@ func workSnoozedShelfDetail(_ sessions: [TerminalSessionSummary], now: Date) -> 
 /// Stable id for the Working shelf. Uses the `status:` family so its collapse
 /// marker (`shelf-open:status:working`) persists like the other shelves.
 let workWorkingSectionId = "status:working"
+
+/// The Leads shelf's order, as on desktop: pinned, then the ones that need a
+/// look, then the most recently active. The id settles a tie, so the shelf
+/// never shuffles between two builds.
+func workSortedLeadShelf(
+  _ leads: [TerminalSessionSummary],
+  chatSummaries: [String: AgentChatSessionSummary],
+  subagentMarks: [String: WorkNestedSubagentMark],
+  now: Date
+) -> [TerminalSessionSummary] {
+  leads
+    .map { lead in
+      let summary = chatSummaries[lead.id]
+      let appearance = leadAvatarAppearance(session: lead, summary: summary, crew: subagentMarks[lead.id], now: now)
+      return (
+        lead: lead,
+        isUrgent: appearance.state == .blocked,
+        activeAt: workParsedDate(workSessionActivityTimestamp(session: lead, summary: summary)) ?? .distantPast
+      )
+    }
+    .sorted { lhs, rhs in
+      if lhs.lead.pinned != rhs.lead.pinned { return lhs.lead.pinned }
+      if lhs.isUrgent != rhs.isUrgent { return lhs.isUrgent }
+      if lhs.activeAt != rhs.activeAt { return lhs.activeAt > rhs.activeAt }
+      return lhs.lead.id < rhs.lead.id
+    }
+    .map(\.lead)
+}

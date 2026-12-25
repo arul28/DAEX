@@ -86,91 +86,70 @@ extension WorkRootListScreen {
     }
   }
 
-  /// Promote an ordinary chat to a DAEX Lead with a deterministic default avatar.
   @MainActor
   func promoteSessionToLead(_ session: TerminalSessionSummary) {
-    Task {
-      do {
-        let seed = session.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? session.id : session.title
-        let config = createDefaultLeadConfig(seed: seed)
-        try await syncService.setSessionLead(
-          sessionId: session.id,
-          lead: config,
-          clearLead: false,
-          generateAvatar: syncService.supportsLeadAvatarGeneration(sessionId: session.id)
-        )
-        ADEHaptics.success()
-        scheduleSessionPresentationRebuild()
-        await reload(refreshRemote: false)
-      } catch {
-        ADEHaptics.error()
-        leadErrorMessage = error.localizedDescription
-      }
-    }
+    changeLead { try await syncService.promoteToLead(sessionId: session.id, title: session.title) }
   }
 
-  /// Demote a DAEX Lead back into a regular Work chat.
+  /// Turns a Lead back into a regular Work chat.
   @MainActor
   func demoteSessionFromLead(_ session: TerminalSessionSummary) {
+    changeLead { try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true) }
+  }
+
+  /// `keepsThreads`: the person's answer to the Lead's delete question.
+  @MainActor
+  func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) {
+    changeLead(refreshRemote: true) {
+      try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
+      forgetArchivedSession(plan.lead.id)
+    }
+  }
+
+  /// Shows a change at once (it is in this phone's database before the machine
+  /// answers), then reads the list again, also after a failure puts it back.
+  @MainActor
+  private func changeLead(refreshRemote: Bool = false, _ change: @escaping @MainActor () async throws -> Void) {
     Task {
       do {
-        try await demoteSessionFromLeadAsync(session)
+        try await change()
         ADEHaptics.success()
       } catch {
         ADEHaptics.error()
         leadErrorMessage = error.localizedDescription
       }
+      await reloadAfterLeadChange(refreshRemote: refreshRemote)
     }
   }
 
   @MainActor
-  func demoteSessionFromLeadAsync(_ session: TerminalSessionSummary) async throws {
-    try await syncService.setSessionLead(
-      sessionId: session.id,
-      lead: nil,
-      clearLead: true
-    )
+  private func reloadAfterLeadChange(refreshRemote: Bool = false) async {
     scheduleSessionPresentationRebuild()
-    await reload(refreshRemote: false)
+    await reload(refreshRemote: refreshRemote)
   }
 
-  @MainActor
-  func leadCustomizeSheet(_ target: TerminalSessionSummary) -> some View {
-    let canGenerate = syncService.supportsLeadAvatarGeneration(sessionId: target.id)
-    let regenerate: @MainActor (LeadAvatarGenerationRequest) async throws -> SessionLeadConfig? = { request in
-      try await regenerateLeadAvatar(sessionId: target.id, request: request)
-    }
-    return WorkLeadCustomizeSheet(
-      session: target,
-      onSave: { draft in try await saveLeadAvatar(draft, for: target) },
-      onRegenerate: canGenerate ? regenerate : nil,
-      onDemote: { try await demoteSessionFromLeadAsync(target) }
+  func leadDeletePlan(for session: TerminalSessionSummary) -> WorkLeadDeletePlan? {
+    syncService.leadDeletePlan(
+      for: session,
+      sessions: mergedSessions,
+      chatSummaries: chatSummaries,
+      listedCount: max(
+        sessionPresentation.subagentMarkByParentId[session.id]?.count ?? 0,
+        session.settledSubagentCount ?? 0
+      )
     )
   }
 
-  @MainActor
-  func saveLeadAvatar(_ draft: LeadAvatarDraft, for session: TerminalSessionSummary) async throws {
-    let current = syncService.localSession(id: session.id)?.lead
-      ?? syncService.remoteMachineRosterChat(sessionId: session.id)?.lead
-      ?? session.lead
-    try await syncService.setSessionLead(
-      sessionId: session.id,
-      lead: draft.config(over: current),
-      clearLead: false
+  var leadPresentations: WorkLeadPresentations {
+    WorkLeadPresentations(
+      customizing: $customizeLeadTarget,
+      savingAsScout: $scoutLeadTarget,
+      deleting: $leadDeletePlan,
+      errorMessage: $leadErrorMessage,
+      onChanged: { await reloadAfterLeadChange() },
+      onDelete: deleteLead,
+      onMadeScout: { Task { await reloadAfterLeadChange(refreshRemote: true) } }
     )
-    scheduleSessionPresentationRebuild()
-    await reload(refreshRemote: false)
-  }
-
-  @MainActor
-  func regenerateLeadAvatar(
-    sessionId: String,
-    request: LeadAvatarGenerationRequest
-  ) async throws -> SessionLeadConfig? {
-    let made = try await syncService.generateLeadAvatar(sessionId: sessionId, request: request)
-    scheduleSessionPresentationRebuild()
-    await reload(refreshRemote: false)
-    return made
   }
 
   @MainActor
@@ -1417,19 +1396,27 @@ extension WorkRootListScreen {
       }
       return
     }
+    // A Lead's delete is also about its threads: ask what happens to them.
+    if !confirmed, let plan = leadDeletePlan(for: session) {
+      leadDeletePlan = plan
+      return
+    }
     if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
     Task {
       do {
         try await syncService.deleteChatSession(sessionId: session.id, permanent: confirmed)
-        let localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
-        let prunedLocal = localIds.subtracting([session.id])
-        archivedSessionIdsStorage = prunedLocal.sorted().joined(separator: "\n")
+        forgetArchivedSession(session.id)
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()
         errorMessage = error.localizedDescription
       }
     }
+  }
+
+  private func forgetArchivedSession(_ sessionId: String) {
+    let localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
+    archivedSessionIdsStorage = localIds.subtracting([sessionId]).sorted().joined(separator: "\n")
   }
 
   /// A start this phone runs is listed under its launch id, which no machine

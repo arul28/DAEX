@@ -123,6 +123,8 @@ struct HubInlineComposer: View {
   @State var copilotContextTier: String = "default"
   @State var copilotAutoTier: String? = nil
   @State var sessionMode: WorkNewSessionMode = .chat
+  /// The person picked Lead for this start (`startChoice` says whether it holds).
+  @State var picksLead = false
   /// The catalog option the picker handed us, kept so fast-tier support is read
   /// from the live host-advertised model rather than re-derived from the
   /// curated iOS catalog (which can miss a freshly advertised fast model).
@@ -204,6 +206,7 @@ struct HubInlineComposer: View {
       _copyFirst = State(initialValue: live.copyFirst)
       _copySheet = State(initialValue: live.copySheet)
       _placePresented = State(initialValue: live.placeOpen)
+      _picksLead = State(initialValue: live.picksLead)
       _cloudMac = State(initialValue: live.cloudMac)
       _cloudSizeId = State(initialValue: live.cloudSizeId)
       _cloudSizePicked = State(initialValue: live.cloudSizePicked)
@@ -631,6 +634,7 @@ struct HubInlineComposer: View {
       // Built from the whole list, so read once per change, not per keystroke.
       if isExpanded { placeIcon = pickedEntry?.iconDataUrl ?? pickedProject?.iconDataUrl }
     }
+    .onChange(of: picksLead) { _, _ in rememberLiveSelection() }
     .onChange(of: cloudMac) { _, _ in rememberLiveSelection() }
     .onChange(of: cloudSizeId) { _, _ in rememberLiveSelection() }
     .onChange(of: cloudSizePicked) { _, _ in rememberLiveSelection() }
@@ -998,13 +1002,25 @@ struct HubInlineComposer: View {
 
   // MARK: Chat, CLI, shell, import
 
+  /// The start's computer can take a Lead (Work's rule).
+  private var leadStartAvailable: Bool {
+    !pickedAccountCloud && copyFirst == nil && syncService.supportsLeadStart(machineKey: pickedMachineKey)
+  }
+
+  /// Chat, CLI or Lead, as Send starts it now.
+  var startChoice: WorkStartChoice {
+    WorkStartChoice(mode: sessionMode, isLead: picksLead && leadStartAvailable)
+  }
+
   private var startModeMenu: WorkStartModeMenu {
     WorkStartModeMenu(
-      mode: sessionMode,
+      mode: startChoice,
+      leadAvailable: leadStartAvailable,
       disabled: isSending,
-      onSelect: { mode in
-        sessionMode = mode
-        WorkNewSessionModePreferences.save(mode, projectId: pickedProjectId)
+      onSelect: { choice in
+        sessionMode = choice.mode
+        picksLead = choice == .lead
+        if choice != .lead { WorkNewSessionModePreferences.save(choice.mode, projectId: pickedProjectId) }
       },
       shell: .init(
         blocked: pickedAccountCloud ? "Pick a computer first" : isAutoCreateLane || selectedLaneId.isEmpty ? "Pick a lane first" : nil,
@@ -1741,6 +1757,7 @@ struct HubInlineComposer: View {
     live.copyFirst = copyFirst
     live.copySheet = copySheet
     live.placeOpen = placePresented
+    live.picksLead = picksLead
     live.cloudMac = cloudMac
     live.cloudSizeId = cloudSizeId
     live.cloudSizePicked = cloudSizePicked
@@ -1829,6 +1846,7 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   /// The newest layout of the composer: only it acts on a copy that ended.
   var layoutId: UUID?
   var placeOpen = false
+  var picksLead = false
   var cloudMac = false
   var cloudSizeId = cloudDefaultStartSizeId
   var cloudSizePicked = false
@@ -1866,6 +1884,7 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
     copyFirst = nil
     copySheet = nil
     placeOpen = false
+    picksLead = false
     cloudMac = false
     cloudSizeId = cloudDefaultStartSizeId
     cloudSizePicked = false

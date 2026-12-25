@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 /// Zero-dependency pure-Swift SVG `d` path parser for `open-bot-avatar` v1 geometry
-/// (fixed `0 0 100 100` viewBox).
+/// (fixed `0 0 100 100` viewBox) and the app's own logos (0…24).
 ///
 /// Supports `M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `S/s`, `Q/q`, `T/t`, `A/a`, and `Z/z`,
 /// including implicit repeated coordinate tuples, compact number tokenization,
@@ -16,6 +16,10 @@ enum SvgPathParser {
   private static let cacheLock = NSLock()
   private static var cache: [String: CGPath] = [:]
   private static let cacheLimit = 512
+  /// The longest path taken from a Lead's avatar, which a model may have drawn.
+  static let untrustedMaxLength = 6000
+  /// The app's own logos: a few are longer than an avatar may be.
+  static let bundledMaxLength = 20_000
 
   /// Default fallback pebble circle in the `0...100` viewBox when an SVG path
   /// is empty, malformed, or yields zero geometry.
@@ -36,7 +40,7 @@ enum SvgPathParser {
   /// and falling back to `fallbackPebblePath` when invalid.
   static func parseCGPath(_ d: String) -> CGPath {
     let trimmed = d.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed.count <= 6000 else {
+    guard !trimmed.isEmpty, trimmed.count <= untrustedMaxLength else {
       return fallbackPebblePath
     }
     cacheLock.lock()
@@ -61,13 +65,13 @@ enum SvgPathParser {
 
   /// Strict parse returning `nil` if the SVG `d` string is empty, malformed,
   /// contains invalid syntax, or produces an empty bounding box.
-  static func parseStrict(_ d: String) -> Path? {
-    parseStrictCGPath(d).map(Path.init)
+  static func parseStrict(_ d: String, maxLength: Int = untrustedMaxLength) -> Path? {
+    parseStrictCGPath(d, maxLength: maxLength).map(Path.init)
   }
 
-  static func parseStrictCGPath(_ d: String) -> CGPath? {
+  static func parseStrictCGPath(_ d: String, maxLength: Int = untrustedMaxLength) -> CGPath? {
     let trimmed = d.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed.count <= 6000 else { return nil }
+    guard !trimmed.isEmpty, trimmed.count <= maxLength else { return nil }
 
     var scanner = Scanner(trimmed)
     let path = CGMutablePath()

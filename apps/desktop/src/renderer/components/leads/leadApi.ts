@@ -1,20 +1,27 @@
 import { useSyncExternalStore } from "react";
-import type {
-  LeadAvatarMaterial,
-  LeadAvatarSpec,
-  SessionLeadConfig,
-} from "../../../shared/lead";
 import {
-  isSessionSnoozed,
-  type CanonicalSessionState,
-  type SessionLiveness,
-} from "../../../shared/sessionCanonicalState";
-import { unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
+  createDefaultLeadConfig,
+  type GenerateLeadAvatarArgs,
+  type SessionLeadConfig,
+  type SetSessionLeadArgs,
+} from "../../../shared/lead";
+import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
+import { subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
   LaneSummary,
   OpenProjectBinding,
   TerminalSessionSummary,
 } from "../../../shared/types";
+import { plainErrorText } from "../../lib/plainError";
+import { primarySessionLabel } from "../../lib/sessions";
+import { isStructurallyEqual } from "../../lib/stableIdentity";
+import {
+  canonicalInputFromSummary,
+  sessionCanonicalUiState,
+  sessionNeedsYou,
+  sessionStatusBucket,
+} from "../../lib/terminalAttention";
+import { showToast } from "../app/toast/toastStore";
 
 export type LeadCrossMachineSlice = {
   machineId: string;
@@ -24,23 +31,9 @@ export type LeadCrossMachineSlice = {
   sessions: readonly TerminalSessionSummary[];
 };
 
-export type SetLeadArgs = {
-  sessionId: string;
-  lead: SessionLeadConfig | null;
-  generateAvatar?: boolean;
-  avatarPrompt?: string | null;
-};
-
-export type GenerateLeadAvatarArgs = {
-  sessionId: string;
-  prompt?: string | null;
-  color?: string | null;
-  material?: LeadAvatarMaterial | null;
-};
-
 type SessionsLeadApi = {
   setLead?: (
-    args: SetLeadArgs,
+    args: SetSessionLeadArgs,
     pin?: OpenProjectBinding | null,
   ) => Promise<TerminalSessionSummary | null>;
   generateLeadAvatar?: (
@@ -60,27 +53,49 @@ export function isLeadApiAvailable(): boolean {
 }
 
 /* ── Optimistic Lead config overlay ──
- * Keeps swatch/material/shape clicks instant (0ms) while the IPC write
- * and `sessions:changed` push settle. Entries expire automatically if the
- * backend doesn't echo back within 15s (50s for a drawing, which the backend
- * gives 45s), or clear immediately on write failure.
+ * Keeps swatch, finish and shape clicks instant while the write and the
+ * `sessions:changed` push settle. A session's own config takes over as soon as
+ * it moves on from what it was when the overlay was set, so a change made
+ * elsewhere (the drawing finished, another window) never waits for a timeout.
  */
 
 type OptimisticEntry = {
   lead: SessionLeadConfig | null;
-  setAtMs: number;
-  ttlMs: number;
+  /** The saved config when the overlay was first read; `undefined` until then. */
+  baseline: SessionLeadConfig | null | undefined;
+  /** A write is on its way: what the push says may still be the change before it. */
+  writing: boolean;
+  expiresAtMs: number;
 };
 
 const OPTIMISTIC_TTL_MS = 15_000;
 /** Only for a drawing still under way: longer than the backend may take, so its ring never drops out early. */
 const OPTIMISTIC_GENERATING_TTL_MS = 50_000;
+/** A chat started on a new lane or a new cloud computer: its own row can take minutes. */
+export const OPTIMISTIC_LAUNCH_TTL_MS = 10 * 60_000;
 const optimisticLeads = new Map<string, OptimisticEntry>();
 const optimisticListeners = new Set<() => void>();
 let optimisticVersion = 0;
+let optimisticExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** One timer, for the entry that runs out first. */
+function scheduleOptimisticExpiry(): void {
+  if (optimisticExpiryTimer != null) clearTimeout(optimisticExpiryTimer);
+  optimisticExpiryTimer = null;
+  if (optimisticLeads.size === 0) return;
+  const nextMs = Math.min(...[...optimisticLeads.values()].map((entry) => entry.expiresAtMs));
+  optimisticExpiryTimer = setTimeout(() => {
+    const now = Date.now();
+    for (const [id, entry] of optimisticLeads) {
+      if (entry.expiresAtMs <= now) optimisticLeads.delete(id);
+    }
+    emitOptimisticLeads();
+  }, Math.max(0, nextMs - Date.now()));
+}
 
 function emitOptimisticLeads(): void {
   optimisticVersion += 1;
+  scheduleOptimisticExpiry();
   for (const listener of optimisticListeners) listener();
 }
 
@@ -93,34 +108,51 @@ function getOptimisticVersion(): number {
   return optimisticVersion;
 }
 
-export function setOptimisticLead(
+function putOptimisticLead(
   sessionId: string,
   lead: SessionLeadConfig | null,
-  ttlMs = OPTIMISTIC_TTL_MS,
-): void {
-  if (!sessionId) return;
-  optimisticLeads.set(sessionId, { lead, setAtMs: Date.now(), ttlMs });
+  options: { ttlMs?: number; writing?: boolean } = {},
+): OptimisticEntry {
+  const entry: OptimisticEntry = {
+    lead,
+    baseline: undefined,
+    writing: options.writing === true,
+    expiresAtMs: Date.now() + (options.ttlMs ?? OPTIMISTIC_TTL_MS),
+  };
+  optimisticLeads.set(sessionId, entry);
   emitOptimisticLeads();
+  return entry;
 }
 
-export function clearOptimisticLead(sessionId: string): void {
-  if (!optimisticLeads.delete(sessionId)) return;
-  emitOptimisticLeads();
+/** Shows a chat as a Lead from the moment it is sent until its own row says so. */
+export function showLaunchedLead(sessionId: string, lead: SessionLeadConfig, ttlMs = OPTIMISTIC_TTL_MS): void {
+  if (sessionId) putOptimisticLead(sessionId, lead, { ttlMs });
+}
+
+/** What a call answered replaces its own overlay, never the one of a later change. */
+function settleOptimisticLead(
+  sessionId: string,
+  entry: OptimisticEntry | null,
+  updated: TerminalSessionSummary | null,
+): void {
+  if (entry && optimisticLeads.get(sessionId) !== entry) return;
+  if (updated) {
+    putOptimisticLead(sessionId, updated.lead ?? null);
+  } else if (optimisticLeads.delete(sessionId)) {
+    emitOptimisticLeads();
+  }
 }
 
 export function resolveEffectiveLead(
   sessionId: string | null | undefined,
   persistedLead: SessionLeadConfig | null | undefined,
 ): SessionLeadConfig | null {
-  const id = sessionId?.trim();
-  if (!id) return persistedLead ?? null;
-  const entry = optimisticLeads.get(id);
-  if (!entry) return persistedLead ?? null;
-  if (Date.now() - entry.setAtMs > entry.ttlMs) {
-    optimisticLeads.delete(id);
-    return persistedLead ?? null;
-  }
-  return entry.lead;
+  const persisted = persistedLead ?? null;
+  const entry = sessionId ? optimisticLeads.get(sessionId) : undefined;
+  if (!entry || entry.expiresAtMs <= Date.now()) return persisted;
+  if (entry.baseline === undefined) entry.baseline = persisted;
+  if (entry.writing) return entry.lead;
+  return isStructurallyEqual(persisted, entry.baseline) ? entry.lead : persisted;
 }
 
 /** Subscribe to optimistic Lead updates for React components. */
@@ -137,25 +169,46 @@ export function useEffectiveSessionLead(
 }
 
 export async function setSessionLead(
-  args: SetLeadArgs,
+  args: SetSessionLeadArgs,
   pin?: OpenProjectBinding | null,
 ): Promise<TerminalSessionSummary | null> {
   const api = getSessionsLeadApi();
   if (typeof api?.setLead !== "function") {
     throw new Error("This version of DAEX doesn't support Leads yet.");
   }
-  setOptimisticLead(args.sessionId, args.lead);
+  const entry = putOptimisticLead(args.sessionId, args.lead, { writing: true });
   try {
     const updated = await api.setLead(args, pin ?? null);
-    if (updated) {
-      setOptimisticLead(args.sessionId, updated.lead ?? null);
-    } else {
-      clearOptimisticLead(args.sessionId);
-    }
+    settleOptimisticLead(args.sessionId, entry, updated ?? null);
     return updated ?? null;
   } catch (error) {
-    clearOptimisticLead(args.sessionId);
+    settleOptimisticLead(args.sessionId, entry, null);
     throw error;
+  }
+}
+
+/** Turns a chat into a Lead and says so when it could not. True when it is one. */
+export async function promoteSessionToLead(
+  session: TerminalSessionSummary,
+  pin?: OpenProjectBinding | null,
+): Promise<boolean> {
+  try {
+    await setSessionLead(
+      {
+        sessionId: session.id,
+        lead: createDefaultLeadConfig({ seed: primarySessionLabel(session) || session.id, generating: true }),
+        generateAvatar: true,
+      },
+      pin,
+    );
+    return true;
+  } catch (error) {
+    showToast({
+      title: "Couldn't turn this chat into a Lead",
+      message: plainErrorText(error, "Please try again."),
+      tone: "error",
+    });
+    return false;
   }
 }
 
@@ -168,8 +221,9 @@ export async function generateSessionLeadAvatar(
   if (typeof api?.generateLeadAvatar !== "function") {
     throw new Error("This version of DAEX doesn't support Lead avatar generation yet.");
   }
-  if (currentLead) {
-    setOptimisticLead(args.sessionId, {
+  // Not `writing`: the drawing takes a while, and the saved config says first when it ends.
+  const entry = currentLead
+    ? putOptimisticLead(args.sessionId, {
       ...currentLead,
       avatar: {
         ...currentLead.avatar,
@@ -178,35 +232,128 @@ export async function generateSessionLeadAvatar(
         ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
         generating: true,
       },
-    }, OPTIMISTIC_GENERATING_TTL_MS);
-  }
+    }, { ttlMs: OPTIMISTIC_GENERATING_TTL_MS })
+    : null;
   try {
     const updated = await api.generateLeadAvatar(args, pin ?? null);
-    if (updated) {
-      setOptimisticLead(args.sessionId, updated.lead ?? null);
-    } else {
-      clearOptimisticLead(args.sessionId);
-    }
+    settleOptimisticLead(args.sessionId, entry, updated ?? null);
     return updated ?? null;
   } catch (error) {
-    clearOptimisticLead(args.sessionId);
+    settleOptimisticLead(args.sessionId, entry, null);
     throw error;
   }
 }
 
+/* ── How a Lead and its crew are doing ── */
+
+/** Every chat's managed children, by the chat they report to. Read once per list, not once per Lead. */
+export function managedChildrenByParent(
+  sessions: Iterable<TerminalSessionSummary>,
+): ReadonlyMap<string, readonly TerminalSessionSummary[]> {
+  const byParent = new Map<string, TerminalSessionSummary[]>();
+  const seen = new Set<string>();
+  for (const session of sessions) {
+    if (session.spawnKind !== "subagent" || session.archivedAt || seen.has(session.id)) continue;
+    const parentId = unwrapParentSessionId(session.orchestrationParentSessionId);
+    if (!parentId || parentId === session.id) continue;
+    seen.add(session.id);
+    const siblings = byParent.get(parentId);
+    if (siblings) siblings.push(session);
+    else byParent.set(parentId, [session]);
+  }
+  return byParent;
+}
+
+const NO_CHILDREN: readonly TerminalSessionSummary[] = [];
+const childrenBySlices = new WeakMap<object, ReadonlyMap<string, readonly TerminalSessionSummary[]>>();
+
+/** A chat's managed children on other machines. Every open chat asks, so each store update is indexed once. */
+export function managedChildrenOnOtherMachines(
+  slices: Readonly<Record<string, Pick<LeadCrossMachineSlice, "sessions">>>,
+  parentSessionId: string | null | undefined,
+): readonly TerminalSessionSummary[] {
+  if (!parentSessionId) return NO_CHILDREN;
+  let index = childrenBySlices.get(slices);
+  if (!index) {
+    index = managedChildrenByParent(Object.values(slices).flatMap((slice) => slice.sessions));
+    childrenBySlices.set(slices, index);
+  }
+  return index.get(parentSessionId) ?? NO_CHILDREN;
+}
+
+export type LeadCrewSummary = {
+  isLeadRunning: boolean;
+  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. */
+  activeCrewCount: number;
+  totalCrewCount: number;
+  /** The child chats among the active crew. */
+  activeThreads: readonly TerminalSessionSummary[];
+  /** The first child chat that waits for the person. */
+  waitingThread: TerminalSessionSummary | null;
+  needsYou: boolean;
+  /** Something failed and nobody works on: a crew at work outranks an old failure. */
+  hasFailed: boolean;
+  /** At rest with nothing left to do. */
+  isDone: boolean;
+  /** Snoozed, or only watching a pull request or a monitor. */
+  isWaiting: boolean;
+};
+
 /**
- * A Lead at work, or one that only waits: snoozed, or resting on a watched pull
- * request or a monitor. The canonical phase calls a watch `running` too.
+ * One reading of a Lead and its crew for every place that shows it. What it
+ * says is ranked: needs you, then at work, then failed. `live` is what an open
+ * chat pane knows before the session list does.
  */
-export function leadWorkOrWait(
-  session: Pick<TerminalSessionSummary, "snoozedUntil">,
-  phase: CanonicalSessionState["phase"],
-  liveness: SessionLiveness | null,
+export function summarizeLeadCrew(
+  lead: TerminalSessionSummary | null,
+  children: readonly TerminalSessionSummary[],
   nowMs: number,
-): { isLeadRunning: boolean; isWaiting: boolean } {
-  const watching = liveness === "pr_watch" || liveness === "monitoring";
-  const isLeadRunning = (phase === "running" || phase === "starting") && !watching;
-  return { isLeadRunning, isWaiting: !isLeadRunning && (watching || isSessionSnoozed(session, nowMs)) };
+  live: { isTurnRunning?: boolean; needsInput?: boolean; nativeSubagentCount?: number } = {},
+): LeadCrewSummary {
+  const leadInput = lead ? canonicalInputFromSummary(lead) : null;
+  const leadState = leadInput ? sessionCanonicalUiState(leadInput) : null;
+  const phase = leadState?.phase ?? null;
+  // The canonical phase calls a watch on a pull request or a monitor `running` too.
+  const watching = leadState?.liveness === "pr_watch" || leadState?.liveness === "monitoring";
+  const isLeadRunning = live.isTurnRunning
+    ?? ((phase === "running" || phase === "starting") && !watching);
+
+  const activeThreads: TerminalSessionSummary[] = [];
+  let waitingThread: TerminalSessionSummary | null = null;
+  let anyFailed = phase === "failed";
+  for (const child of children) {
+    const input = canonicalInputFromSummary(child);
+    const childPhase = sessionCanonicalUiState(input).phase;
+    if (childPhase === "needs_you" || sessionNeedsYou(input)) {
+      waitingThread ??= child;
+      continue;
+    }
+    if (childPhase === "failed") anyFailed = true;
+    if (subagentKeepsParentBusy(child, nowMs) || sessionStatusBucket(input) === "running") {
+      activeThreads.push(child);
+    }
+  }
+
+  const activeCrewCount = activeThreads.length + (live.nativeSubagentCount ?? 0);
+  const atWork = isLeadRunning || activeCrewCount > 0;
+  const needsYou = live.needsInput === true
+    || waitingThread != null
+    || phase === "needs_you"
+    || Boolean(leadInput && sessionNeedsYou(leadInput));
+  const hasFailed = anyFailed && !needsYou && !atWork;
+  const isWaiting = lead != null && !isLeadRunning && (watching || isSessionSnoozed(lead, nowMs));
+  return {
+    isLeadRunning,
+    activeCrewCount,
+    totalCrewCount: children.length,
+    activeThreads,
+    waitingThread,
+    needsYou,
+    hasFailed,
+    isDone: !atWork && !needsYou && !hasFailed && !isWaiting
+      && (phase === "ready" || phase === "idle" || phase === "ended"),
+    isWaiting,
+  };
 }
 
 /* ── Cross-lane / cross-machine Lead crew discovery (store reads only, zero polling) ── */
@@ -284,91 +431,45 @@ export function collectLeadManagedChildren(args: {
   );
 }
 
-/* ── Cross-component event bridge for opening Lead Customize from the header ── */
+/* ── "Show background activity": the parts of a Lead's thread it keeps quiet about, per chat ── */
 
-export const OPEN_LEAD_CUSTOMIZE_EVENT = "ade:lead:open-customize";
+const BACKGROUND_ACTIVITY_KEY = "ade.lead.showBackgroundActivity.v1";
+const BACKGROUND_ACTIVITY_MAX = 100;
+let backgroundActivityIds: ReadonlySet<string> | null = null;
+const backgroundActivityListeners = new Set<() => void>();
 
-export type OpenLeadCustomizeDetail = {
-  sessionId: string;
-  anchor: { x: number; y: number };
-  binding?: OpenProjectBinding | null;
-};
-
-export function requestOpenLeadCustomize(detail: OpenLeadCustomizeDetail): void {
-  if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent<OpenLeadCustomizeDetail>(OPEN_LEAD_CUSTOMIZE_EVENT, { detail }));
+function shownBackgroundActivity(): ReadonlySet<string> {
+  if (backgroundActivityIds) return backgroundActivityIds;
+  let ids: string[] = [];
+  try {
+    const saved: unknown = JSON.parse(window.localStorage.getItem(BACKGROUND_ACTIVITY_KEY) ?? "[]");
+    if (Array.isArray(saved)) ids = saved.filter((id): id is string => typeof id === "string");
+  } catch {
+    // Unreadable: every Lead stays quiet, the default.
+  }
+  backgroundActivityIds = new Set(ids);
+  return backgroundActivityIds;
 }
 
-/* ── The new-chat page's Lead draft ──
- * Whether the open draft starts a Lead, and the avatar its words suggest, per
- * project tab. A store of its own: the avatar changes while the person types,
- * and only the Lead pill may render for that, never the draft or its page.
- */
-
-export type LeadDraftAvatar = {
-  definition: LeadAvatarSpec;
-  color: string;
-  eyeColor: string | null;
-};
-
-type LeadDraft = {
-  isLead: boolean;
-  /** The avatar the words in the box suggest now. */
-  avatar: LeadDraftAvatar | null;
-  /** The avatar the last words suggested: Send empties the box before its chat exists. */
-  sendAvatar: LeadDraftAvatar | null;
-};
-
-const EMPTY_LEAD_DRAFT: LeadDraft = { isLead: false, avatar: null, sendAvatar: null };
-const leadDrafts = new Map<string, LeadDraft>();
-const leadDraftListeners = new Set<() => void>();
-
-function readLeadDraft(scopeKey: string | null): LeadDraft {
-  return leadDrafts.get(scopeKey ?? "") ?? EMPTY_LEAD_DRAFT;
+export function setLeadBackgroundActivityShown(sessionId: string, shown: boolean): void {
+  const ids = [...shownBackgroundActivity()].filter((id) => id !== sessionId);
+  if (shown) ids.push(sessionId);
+  const kept = ids.slice(-BACKGROUND_ACTIVITY_MAX);
+  backgroundActivityIds = new Set(kept);
+  try {
+    window.localStorage.setItem(BACKGROUND_ACTIVITY_KEY, JSON.stringify(kept));
+  } catch {
+    // Kept for this window only.
+  }
+  for (const listener of [...backgroundActivityListeners]) listener();
 }
 
-function writeLeadDraft(scopeKey: string | null, patch: Partial<LeadDraft>): void {
-  const current = readLeadDraft(scopeKey);
-  const next = { ...current, ...patch };
-  if (
-    next.isLead === current.isLead
-    && next.avatar === current.avatar
-    && next.sendAvatar === current.sendAvatar
-  ) return;
-  leadDrafts.set(scopeKey ?? "", next);
-  for (const listener of [...leadDraftListeners]) listener();
-}
-
-function subscribeLeadDrafts(listener: () => void): () => void {
-  leadDraftListeners.add(listener);
-  return () => leadDraftListeners.delete(listener);
-}
-
-export function setLeadDraftMode(scopeKey: string | null, isLead: boolean): void {
-  writeLeadDraft(scopeKey, isLead ? { isLead } : EMPTY_LEAD_DRAFT);
-}
-
-/** `hasText` is false once the box is empty; what the last words suggested is then kept for the send. */
-export function publishLeadDraftAvatar(
-  scopeKey: string | null,
-  avatar: LeadDraftAvatar | null,
-  hasText: boolean,
-): void {
-  writeLeadDraft(scopeKey, hasText ? { avatar, sendAvatar: avatar } : { avatar });
-}
-
-/** Ends Lead mode for a draft whose chat now exists. Null when the draft was not a Lead. */
-export function takeLeadDraft(scopeKey: string | null): { avatar: LeadDraftAvatar | null } | null {
-  const draft = readLeadDraft(scopeKey);
-  if (!draft.isLead) return null;
-  setLeadDraftMode(scopeKey, false);
-  return { avatar: draft.sendAvatar };
-}
-
-export function useLeadDraftMode(scopeKey: string | null): boolean {
-  return useSyncExternalStore(subscribeLeadDrafts, () => readLeadDraft(scopeKey).isLead);
-}
-
-export function useLeadDraftAvatar(scopeKey: string | null): LeadDraftAvatar | null {
-  return useSyncExternalStore(subscribeLeadDrafts, () => readLeadDraft(scopeKey).avatar);
+export function useLeadBackgroundActivityShown(sessionId: string | null | undefined): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      backgroundActivityListeners.add(listener);
+      return () => backgroundActivityListeners.delete(listener);
+    },
+    () => Boolean(sessionId && shownBackgroundActivity().has(sessionId)),
+  );
 }

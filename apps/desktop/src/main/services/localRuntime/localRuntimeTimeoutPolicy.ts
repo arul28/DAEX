@@ -130,6 +130,11 @@ export const LOCAL_RUNTIME_ACTION_TIMEOUT_MS = 30_000;
  * ceiling for that older host.
  */
 export const AI_STATUS_TIMEOUT_MS = 150_000;
+/**
+ * `session.generateLeadAvatar`: the model has 45 s to draw
+ * (`leadAvatarGenerator.ts`), after finding which model to use.
+ */
+export const LEAD_AVATAR_DRAWING_TIMEOUT_MS = 65_000;
 export const LOCAL_RUNTIME_FILE_ACTION_TIMEOUT_MS = 8_000;
 export const LOCAL_RUNTIME_SYNC_TIMEOUT_MS = 30_000;
 /** Saves one batch of T3 Code copies, or starts a chat from one: up to 4 MB of text each. */
@@ -360,6 +365,7 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
   ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS],
   ["ai.getStatus", AI_STATUS_TIMEOUT_MS],
+  ["session.generateLeadAvatar", LEAD_AVATAR_DRAWING_TIMEOUT_MS],
   // Lane actions that run a checkout, `worktree add` or `worktree remove`; see
   // LANE_GIT_WRITE_ACTION_TIMEOUT_MS. A shorter budget reported failure while
   // the daemon kept writing the tree to a successful completion.

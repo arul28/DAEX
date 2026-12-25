@@ -1,5 +1,5 @@
 import {
-  AgentChatEventEnvelope,
+  type AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createService,
@@ -9,11 +9,12 @@ import {
 import { createDefaultLeadConfig, LEAD_AVATAR_CATALOG } from "../../../shared/lead";
 import { HELPER_PROMPT_OPENINGS } from "../shared/helperPrompts";
 import { describe, expect, it, vi } from "vitest";
+import type * as ParentWakeBatcher from "./parentWakeBatcher";
 
 /** Children whose report reached the real wake batcher, in order. */
 const reportedChildren = vi.hoisted(() => [] as string[]);
 vi.mock("./parentWakeBatcher", async (importOriginal) => {
-  const original = await importOriginal<typeof import("./parentWakeBatcher")>();
+  const original = await importOriginal<typeof ParentWakeBatcher>();
   return {
     ...original,
     createParentWakeBatcher: (deps: Parameters<typeof original.createParentWakeBatcher>[0]) => {
@@ -217,8 +218,13 @@ describe("DAEX Leads runtime contracts", () => {
   }
 
   async function createLead(service: ReturnType<typeof createService>["service"]): Promise<string> {
-    const lead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Cloud lead" });
-    await service.setSessionLead({ sessionId: lead.id, lead: createDefaultLeadConfig({ seed: lead.id }) });
+    const lead = await service.createSession({
+      laneId: "lane-1",
+      provider: "claude",
+      model: "opus",
+      title: "Cloud lead",
+      lead: createDefaultLeadConfig({ seed: "cloud-lead" }),
+    });
     return lead.id;
   }
 
@@ -268,6 +274,22 @@ describe("DAEX Leads runtime contracts", () => {
     await vi.waitFor(() => expect(reportedChildren).toEqual(expect.arrayContaining([childA, childB])), { timeout: 5_000 });
     const relays = () => eventsOf(events, leadId, "user_message").filter((event) => event.metadata?.spawnCompletion);
     expect(relays()).toEqual([]);
+    // A report from another machine is held too. Its sender is answered now
+    // ("not yet"), and keeps its copy until the Lead has the report.
+    const remoteReport = {
+      parentSessionId: leadId,
+      childSessionId: "cloud-child",
+      childTitle: "Cloud",
+      childProvider: "claude",
+      spawnKind: "subagent" as const,
+      resultStatus: "completed" as const,
+      summary: "Cloud part done.",
+      spawnCompletion: { childSessionId: "cloud-child", childTitle: "Cloud", spawnKind: "subagent" as const, status: "completed" as const, childTurnId: "turn-1" },
+      wakeText: "Cloud part done.",
+    };
+    await expect(service.deliverExternalChildCompletion(remoteReport)).resolves.toBe("pending");
+    await expect(service.deliverExternalChildCompletion(remoteReport)).resolves.toBe("pending");
+    expect(relays()).toEqual([]);
 
     finishReply.resolve();
     await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(2), { timeout: 5_000 });
@@ -277,6 +299,9 @@ describe("DAEX Leads runtime contracts", () => {
     expect(relays()[0].metadata.leadRelay).toBe(true);
     expect(relays()[0].text).toContain("Pump fixed.");
     expect(relays()[0].text).toContain("Restore fixed.");
+    expect(relays()[0].text.split("Cloud part done.")).toHaveLength(2);
+    await expect(service.deliverExternalChildCompletion(remoteReport)).resolves.toBe("delivered");
+    expect(relays()).toHaveLength(1);
     const leadOrder = events.filter((e) => e.sessionId === leadId).map((e) => e.event as any);
     const reply = leadOrder.filter((event) => event.type === "text" && event.turnId === firstDone.turnId);
     expect(reply.map((event) => event.text).join("")).toBe("- First half of the bullet and its second half.");
@@ -373,7 +398,7 @@ describe("DAEX Leads runtime contracts", () => {
     await talk(leadId, ["And write the runbook for it."]);
     expect(avatarRequests).toHaveLength(1);
 
-    // Chosen while the model was still drawing: the person's look stays.
+    // Recolored while the model was still drawing: the new shape, in the person's color.
     answer = deferred();
     const pickedId = await createLead(service);
     await talk(pickedId, messages);
@@ -383,9 +408,31 @@ describe("DAEX Leads runtime contracts", () => {
     answer.resolve();
     await vi.waitFor(() => expect(avatarOf(pickedId).generating).toBeFalsy());
     expect(avatarOf(pickedId)).toMatchObject({ color: "#ff5470", manuallyCustomized: true });
-    expect(avatarOf(pickedId).definition?.id).not.toBe("drawn-for-you");
+    expect(avatarOf(pickedId).definition?.id).toBe("drawn-for-you");
     await talk(pickedId, ["One more thing about the restores."]);
     expect(avatarRequests).toHaveLength(2);
+
+    // Another shape picked, or the chat demoted, while the model drew: the drawing is dropped.
+    const drawDuring = async (change: () => Promise<unknown>) => {
+      answer = deferred();
+      const drawing = service.generateLeadAvatar({ sessionId: pickedId, prompt: "a cloud" });
+      const requested = avatarRequests.length;
+      await vi.waitFor(() => expect(avatarRequests.length).toBeGreaterThan(requested));
+      await change();
+      answer.resolve();
+      await drawing;
+    };
+    const chosen = LEAD_AVATAR_CATALOG[1].spec;
+    await drawDuring(() => {
+      const lead = sessionService.get(pickedId)!.lead!;
+      return service.setSessionLead({ sessionId: pickedId, lead: { ...lead, avatar: { ...lead.avatar, definition: chosen } } });
+    });
+    expect(avatarOf(pickedId).definition?.id).toBe(chosen.id);
+    expect(avatarOf(pickedId).generating).toBeFalsy();
+    await drawDuring(() => service.setSessionLead({ sessionId: pickedId, lead: null }));
+    expect(sessionService.get(pickedId)!.lead).toBeNull();
+    await service.generateLeadAvatar({ sessionId: pickedId, prompt: "a cloud" });
+    expect(sessionService.get(pickedId)!.lead).toBeNull();
   });
 
   it("tries a failed automatic avatar once more on a later turn, then stops", async () => {
@@ -399,7 +446,7 @@ describe("DAEX Leads runtime contracts", () => {
       return { structuredOutput: null, provider: "claude", model: "anthropic/claude-haiku-4-5", sessionId: null, inputTokens: null, outputTokens: null, durationMs: 1, text: "Sorry, no drawing." };
     }) as any);
     const fallbacks = () => vi.mocked(logger.warn).mock.calls
-      .filter(([event]) => event === "agent_chat.lead_avatar_upgrade_fallback")
+      .filter(([event]) => event === "agent_chat.lead_avatar_fallback")
       .map(([, fields]) => fields as unknown as Record<string, unknown>);
     const leadId = await createLead(service);
     const talk = async (text: string) => {

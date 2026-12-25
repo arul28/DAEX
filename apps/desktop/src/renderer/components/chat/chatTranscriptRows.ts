@@ -2147,6 +2147,12 @@ function shouldMergeTextRows(
   if (previous.phase && next.phase && previous.phase !== next.phase) return false;
   const previousIdentity = getTextIdentity(previous);
   const nextIdentity = getTextIdentity(next);
+  // What a Lead tells the person (`update_user`) is a message of its own. Joined
+  // to the background words before it, it would be hidden with them.
+  if (previous.metadata?.leadUserUpdate || next.metadata?.leadUserUpdate) {
+    return previous.metadata?.leadUserUpdate === next.metadata?.leadUserUpdate
+      && previousIdentity != null && previousIdentity === nextIdentity;
+  }
 
   if (previousIdentity || nextIdentity) {
     if (previousIdentity && nextIdentity) {

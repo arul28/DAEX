@@ -7988,6 +7988,11 @@ function readPrLabelValues(args: string[], names: readonly string[]): string[] |
   return labels;
 }
 
+/** The chat this CLI runs in, from its shell's environment; null outside one. */
+function envChatSessionId(): string | null {
+  return (process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null;
+}
+
 function maybePut(target: JsonObject, key: string, value: unknown): void {
   if (value !== undefined && value !== null && value !== "") {
     target[key] = value;
@@ -15082,7 +15087,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     };
   }
   if (sub === "no-reply") {
-    const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
+    const targetSessionId = sessionId ?? envChatSessionId();
     return {
       kind: "execute",
       label: "chat no-reply",
@@ -15102,7 +15107,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
         ?? readValue(args, ["--text", "--message"]) ?? args.join(" "),
       "update text",
     );
-    const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
+    const targetSessionId = sessionId ?? envChatSessionId();
     return {
       kind: "execute",
       label: "chat lead-update",
@@ -15125,7 +15130,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const nameArg = readValue(args, ["--name"]) ?? args.join(" ").trim();
-    const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
+    const targetSessionId = sessionId ?? envChatSessionId();
     if (!targetSessionId) {
       throw new CliUsageError("daex chat group requires --session <id> (or DAEX_CHAT_SESSION_ID in env).");
     }
@@ -17427,7 +17432,7 @@ function collectWorkGroupTargets(args: string[]): {
   sessionIds: string[];
   payload: Record<string, unknown>;
 } {
-  const envChatSessionId = (process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null;
+  const callerSessionId = envChatSessionId();
   const laneId = readValue(args, ["--lane"]);
   const explicitSession = readValue(args, ["--session"]);
   const positionalSessions: string[] = [];
@@ -17439,7 +17444,7 @@ function collectWorkGroupTargets(args: string[]): {
   const sessionIds = Array.from(new Set([
     ...(explicitSession ? [explicitSession] : []),
     ...positionalSessions,
-    ...(!explicitSession && positionalSessions.length === 0 && !laneId && envChatSessionId ? [envChatSessionId] : []),
+    ...(!explicitSession && positionalSessions.length === 0 && !laneId && callerSessionId ? [callerSessionId] : []),
   ]));
   const payload: Record<string, unknown> = {
     ...(sessionIds.length === 1 && !laneId ? { sessionId: sessionIds[0] } : {}),

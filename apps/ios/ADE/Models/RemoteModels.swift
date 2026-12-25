@@ -5094,9 +5094,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// `user_message_reaction` names it by. Kept beside the event so
   /// `AgentChatEvent.userMessage` does not grow a message id.
   var userMessageReactionKey: String?
-  /// True on events emitted during a DAEX Lead's quiet background wake.
+  /// True on events emitted during a Lead's quiet background wake.
   var leadInternal: Bool = false
-  /// True on explicit user-facing updates sent by a DAEX Lead (`update_user`).
+  /// True on explicit user-facing updates sent by a Lead (`update_user`).
   var leadUserUpdate: Bool = false
   /// Byte offset of this row in the host's transcript, when it arrived on a
   /// `chat_history` page that reported one.
@@ -7783,6 +7783,12 @@ struct AgentChatReactToMessageResult: Codable, Equatable {
   var changed: Bool
 }
 
+struct AgentChatDeleteRequest: Codable, Equatable {
+  var sessionId: String
+  /// Left out unless true: a host that does not know it deletes the threads too.
+  var keepSubagents: Bool? = nil
+}
+
 struct AgentChatSessionIdRequest: Codable, Equatable {
   var sessionId: String
 }
@@ -8556,7 +8562,7 @@ struct SessionActivityReport: Codable, Equatable {
   var reportedAt: String? = nil
 }
 
-/// Surface finish for a DAEX Lead's `open-bot-avatar`.
+/// Surface finish for a Lead's `open-bot-avatar`.
 enum LeadAvatarMaterial: String, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
   // Declaration order is the picker order.
   case fluffy
@@ -8582,7 +8588,7 @@ enum LeadAvatarMaterial: String, Codable, Equatable, Hashable, Sendable, CaseIte
   }
 }
 
-/// Default reporting policy for managed children of a DAEX Lead.
+/// Default reporting policy for managed children of a Lead.
 enum LeadChildReportMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
   case onMilestone = "on_milestone"
   case immediate = "immediate"
@@ -8768,6 +8774,16 @@ func createDefaultLeadConfig(
   )
 }
 
+/// What a new Lead starts as: a violet pebble until the machine draws one that
+/// fits its first message. Mirrors `DEFAULT_LEAD_DRAFT_AVATAR` on desktop.
+func newLeadStartConfig() -> SessionLeadConfig {
+  createDefaultLeadConfig(
+    color: "#8b5cf6",
+    material: .flat,
+    definition: lookupLeadCatalogItem("pebble")?.spec
+  )
+}
+
 struct LeadAvatarConfig: Codable, Equatable, Hashable, Sendable {
   var definition: LeadAvatarSpec? = nil
   var color: String = defaultLeadAvatarColor
@@ -8839,7 +8855,7 @@ struct LeadAvatarConfig: Codable, Equatable, Hashable, Sendable {
   }
 }
 
-/// DAEX Lead configuration stored in `terminal_sessions.lead_json`.
+/// Lead configuration stored in `terminal_sessions.lead_json`.
 /// Mirrors `SessionLeadConfig` in `apps/desktop/src/shared/lead.ts`.
 struct SessionLeadConfig: Codable, Equatable, Hashable, Sendable {
   var v: Int = 1
@@ -9035,7 +9051,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// Groups are chat-carried, as on desktop: no group table, and two chats on
   /// two machines join by carrying the same id. Older hosts omit it.
   var workGroup: SessionWorkGroup? = nil
-  /// DAEX Lead configuration (`terminal_sessions.lead_json`). Older hosts omit it.
+  /// Lead configuration (`terminal_sessions.lead_json`). Older hosts omit it.
   var lead: SessionLeadConfig? = nil
   /// Batch move awaiting approval in this caller chat. Older hosts omit it.
   var crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval? = nil

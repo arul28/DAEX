@@ -29,7 +29,7 @@ import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
 import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
-import type { LeadAvatarMaterial, SessionLeadConfig } from "../lead";
+import type { SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
@@ -617,6 +617,8 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
 export type AgentChatSpawnCompletion = {
   /** A child explicitly left routine progress in a chat parent's transcript. */
   quietProgress?: true;
+  /** The child asked to wake its Lead now (`daex chat note --alert-parent`), so this is never folded as routine progress. */
+  alertParent?: boolean;
   childSessionId: string;
   childTitle: string;
   spawnKind: AgentChatSpawnKind;
@@ -5402,6 +5404,11 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   /** Optional workstream group to join on creation. */
   workGroup?: SessionWorkGroup | null;
   /**
+   * Create the chat as a DAEX Lead. The host saves this before the first turn
+   * runs, so that turn already has the Lead's instructions and quiet wakes.
+   */
+  lead?: SessionLeadConfig | null;
+  /**
    * `--no-parent`: the calling agent asked for a separate top-level chat, so
    * its chat is not recorded as the launcher. Only removes a link; the link
    * itself still comes only from the RPC-stamped `runtimeActor`.
@@ -8951,19 +8958,7 @@ export type AgentChatOpenBundleResult = {
   threadComments?: ChatThreadComment[];
 };
 
-export type SetSessionLeadArgs = {
-  sessionId: string;
-  lead: SessionLeadConfig | null;
-  generateAvatar?: boolean;
-  avatarPrompt?: string | null;
-};
-
-export type GenerateLeadAvatarArgs = {
-  sessionId: string;
-  prompt?: string | null;
-  color?: string | null;
-  material?: LeadAvatarMaterial | null;
-};
+export type { GenerateLeadAvatarArgs, SetSessionLeadArgs } from "../lead";
 
 export type PostLeadUserUpdateArgs = {
   sessionId: string;

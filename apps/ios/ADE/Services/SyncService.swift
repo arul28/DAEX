@@ -1117,6 +1117,8 @@ enum SyncRequestTimeout {
   /// A launch cancel waits up to 15 s for an in-flight checkout, then runs a
   /// full lane delete — the desktop gives it 5 minutes for the same reason.
   static let chatLaunchCancelTimeoutNanoseconds: UInt64 = 300_000_000_000
+  /// The host gives the model up to 45 s to draw a Lead's avatar.
+  static let leadAvatarTimeoutNanoseconds: UInt64 = 65_000_000_000
   /// Its own code, never 24: that is the socket-close and transport-silence
   /// error, and code alone must never classify a running write.
   static let stillRunningErrorCode = 39
@@ -1153,6 +1155,8 @@ enum SyncRequestTimeout {
       // Waits out an in-flight checkout, then deletes the lane (worktree,
       // local and remote branch) on the host.
       return chatLaunchCancelTimeoutNanoseconds
+    case "work.generateLeadAvatar":
+      return leadAvatarTimeoutNanoseconds
     case "prs.refresh", "prs.getGitHubSnapshot":
       // These fan out to the GitHub API on the host and routinely take
       // longer than the default budget; a short timeout here surfaced as
@@ -17164,9 +17168,21 @@ final class SyncService: ObservableObject {
   }
 
   /// Whether the host holding `sessionId` can accept Lead promote/customize/demote commands.
+  /// `work.setLead` is the only command that takes them; an older host ignores the
+  /// field anywhere else, so its Lead actions stay hidden.
   func supportsLeadActions(sessionId: String) -> Bool {
     supportsChatRemoteAction("work.setLead", sessionId: sessionId)
-      || supportsChatRemoteAction("work.updateSessionMeta", sessionId: sessionId)
+  }
+
+  /// Whether a new chat on that machine (nil: the focused one) can start as a Lead.
+  func supportsLeadStart(machineKey: String?) -> Bool {
+    guard let machineKey, machineKey != focusedMachineKey else { return supportsRemoteAction("work.setLead") }
+    return machineFleet?.connection(for: machineKey)?.supportsAction("work.setLead") == true
+  }
+
+  /// The Lead as it is now: this phone's row, else the roster of the machine that holds it.
+  func currentLead(sessionId: String) -> SessionLeadConfig? {
+    localSession(id: sessionId)?.lead ?? remoteMachineRosterChat(sessionId: sessionId)?.lead
   }
 
   /// Whether the host holding `sessionId` can generate a custom `open-bot-avatar` for a Lead.
@@ -17174,9 +17190,7 @@ final class SyncService: ObservableObject {
     supportsChatRemoteAction("work.generateLeadAvatar", sessionId: sessionId)
   }
 
-  /// Promote, customize, or demote a DAEX Lead.
-  /// Prefers `work.setLead` and falls back to `work.updateSessionMeta` (with `lead` / `clearLead`)
-  /// on older hosts that have not advertised `work.setLead` yet.
+  /// Promote, customize, or demote a Lead.
   func setSessionLead(
     sessionId: String,
     lead: SessionLeadConfig?,
@@ -17187,6 +17201,9 @@ final class SyncService: ObservableObject {
   ) async throws {
     let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedId.isEmpty else { return }
+    guard supportsLeadActions(sessionId: trimmedId) else {
+      throw sessionLifecycleUnsupportedError("\(Brand.name) Leads")
+    }
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
     let baseline = database.fetchSession(id: trimmedId)?.lead
@@ -17202,45 +17219,25 @@ final class SyncService: ObservableObject {
     let leadPayload = leadCommandPayload(effectiveLead)
 
     do {
-      if supportsChatRemoteAction("work.setLead", sessionId: trimmedId) || supportsRemoteAction("work.setLead") {
-        var args: [String: Any] = [
-          "sessionId": trimmedId,
-          "lead": leadPayload,
-        ]
-        if effectiveClear {
-          args["clearLead"] = true
-        }
-        if generateAvatar {
-          args["generateAvatar"] = true
-        }
-        if let prompt = avatarPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-          args["avatarPrompt"] = prompt
-        }
-        _ = try await sendCommand(
-          action: "work.setLead",
-          args: args,
-          targetProjectId: targetProjectId,
-          targetProjectRootPath: scope.rootPath
-        )
-      } else if supportsChatRemoteAction("work.updateSessionMeta", sessionId: trimmedId) || supportsRemoteAction("work.updateSessionMeta") {
-        var args: [String: Any] = [
-          "sessionId": trimmedId,
-        ]
-        if effectiveClear {
-          args["clearLead"] = true
-          args["lead"] = NSNull()
-        } else {
-          args["lead"] = leadPayload
-        }
-        _ = try await sendCommand(
-          action: "work.updateSessionMeta",
-          args: args,
-          targetProjectId: targetProjectId,
-          targetProjectRootPath: scope.rootPath
-        )
-      } else {
-        throw sessionLifecycleUnsupportedError("DAEX Leads")
+      var args: [String: Any] = [
+        "sessionId": trimmedId,
+        "lead": leadPayload,
+      ]
+      if effectiveClear {
+        args["clearLead"] = true
       }
+      if generateAvatar {
+        args["generateAvatar"] = true
+      }
+      if let prompt = avatarPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+        args["avatarPrompt"] = prompt
+      }
+      _ = try await sendCommand(
+        action: "work.setLead",
+        args: args,
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: scope.rootPath
+      )
     } catch {
       try? database.restoreSessionLead(sessionId: trimmedId, to: baseline, ifStill: effectiveLead)
       scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
@@ -21287,6 +21284,7 @@ final class SyncService: ObservableObject {
     pendingDisplayName: String? = nil,
     presetId: String? = nil,
     instanceId: String? = nil,
+    lead: SessionLeadConfig? = nil,
     /// A start's own id for this create, kept across its Retry: the host's
     /// ledger answers a repeat by the first create's result. Nil makes one.
     commandId requestedCommandId: String? = nil
@@ -21319,7 +21317,8 @@ final class SyncService: ObservableObject {
       computerUse: computerUse,
       requestedCwd: requestedCwd,
       presetId: presetId,
-      instanceId: instanceId
+      instanceId: instanceId,
+      lead: lead
     )
     // Offline: queue the create with a stable command id and record a snapshot
     // so the Work list shows a "Pending sync" row until the queued command
@@ -21503,7 +21502,8 @@ final class SyncService: ObservableObject {
     computerUse: RemoteJSONValue?,
     requestedCwd: String?,
     presetId: String?,
-    instanceId: String? = nil
+    instanceId: String? = nil,
+    lead: SessionLeadConfig? = nil
   ) -> ([String: Any], String) {
     let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
     var args: [String: Any] = [
@@ -21521,6 +21521,10 @@ final class SyncService: ObservableObject {
     // crosses. Claude and Codex are the only providers with more than one.
     if let instanceId, !instanceId.isEmpty {
       args["instanceId"] = instanceId
+    }
+    // The chat is a Lead before its first turn.
+    if let lead {
+      args["lead"] = leadCommandPayload(lead)
     }
     if let reasoningEffort, !reasoningEffort.isEmpty {
       args["reasoningEffort"] = reasoningEffort
@@ -23626,7 +23630,8 @@ final class SyncService: ObservableObject {
   }
 
   /// `permanent`: as for `deleteWorkSession`.
-  func deleteChatSession(sessionId: String, permanent: Bool = false) async throws {
+  /// `keepSubagents`: a deleted Lead's threads stay; without it the host deletes them too.
+  func deleteChatSession(sessionId: String, permanent: Bool = false, keepSubagents: Bool = false) async throws {
     if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
       evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
       return
@@ -23634,7 +23639,7 @@ final class SyncService: ObservableObject {
     let scope = chatCommandScope(for: sessionId)
     _ = try await sendChatCommand(
       action: chatActionName("chat.delete", sessionId: sessionId),
-      payload: AgentChatSessionIdRequest(sessionId: sessionId),
+      payload: AgentChatDeleteRequest(sessionId: sessionId, keepSubagents: keepSubagents ? true : nil),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )

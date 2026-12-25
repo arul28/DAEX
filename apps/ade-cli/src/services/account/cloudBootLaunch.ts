@@ -60,7 +60,7 @@ import {
 import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
-import { readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import { cloudGrantReportMode, readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
 import { rememberChildWakeToken, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
@@ -587,6 +587,7 @@ function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchA
     machineKey: grant.machineKey,
     machineName: grant.machineName,
     permissionLevel: grant.permissionLevel,
+    ...cloudGrantReportMode(grant),
   });
   // The chat's id is the launch's.
   rememberChildWakeToken(args.launchId, grant.wakeToken);
@@ -594,7 +595,12 @@ function underGrantedParent(args: ChatLaunchArgs, appArgs: unknown): ChatLaunchA
     ...args,
     chat: {
       ...args.chat,
-      create: { ...args.chat.create, orchestrationParentSessionId: grant.parentSessionId, spawnKind: grant.spawnKind },
+      create: {
+        ...args.chat.create,
+        orchestrationParentSessionId: grant.parentSessionId,
+        spawnKind: grant.spawnKind,
+        ...cloudGrantReportMode(grant),
+      },
     },
   };
 }

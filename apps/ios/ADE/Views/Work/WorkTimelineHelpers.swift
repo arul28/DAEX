@@ -11,7 +11,7 @@ func buildWorkChatTimelineSnapshot(
   /// Lets the turn footer read as a pause even when the transcript's own `done`
   /// frame carried no 429.
   usageLimitTurnId: String? = nil,
-  /// A DAEX Lead's thread leaves its crew's traffic out (`workLeadTimelineEntries`).
+  /// A Lead's thread leaves its crew's traffic out (`workLeadTimelineEntries`).
   isLead: Bool = false
 ) -> WorkChatTimelineSnapshot {
   // Failures ADE fixed by itself draw nothing (a no-op pass for most chats).
@@ -2059,7 +2059,7 @@ func assembleWorkTimeline(
   turnEndMarkers: [WorkTurnEndMarker],
   artifacts: [ComputerUseArtifactSummary],
   localEchoMessages: [WorkLocalEchoMessage],
-  /// Set for a DAEX Lead's thread only (`workLeadInternalTurnIds`).
+  /// Set for a Lead's thread only (`workLeadInternalTurnIds`).
   leadInternalTurnIds: Set<String>? = nil
 ) -> [WorkTimelineEntry] {
   let backgroundJobs = buildWorkBackgroundJobs(from: scheduledSnapshots)

@@ -22,7 +22,6 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     listClaudeOutputStyles: 1,
     listClaudePlugins: 1,
     listClaudeSessions: 1,
-    postLeadUserUpdate: 1,
     reloadClaudePlugins: 1,
     resolveSmartLinkImage: 1,
     resolveSmartLinkPreview: 1,

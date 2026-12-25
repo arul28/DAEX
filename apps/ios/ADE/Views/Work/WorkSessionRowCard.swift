@@ -298,7 +298,7 @@ private struct WorkSessionRowRenderSignature: Equatable {
   /// The live tool-use marks (`liveSessionToolUse`). No clock in it: the rule
   /// reads only the row's turn state, so it is safe in this signature.
   let toolUse: [SessionToolUse]
-  /// DAEX Lead state & avatar configuration so promotion, demotion, or avatar edits repaint the row.
+  /// Lead state & avatar configuration so promotion, demotion, or avatar edits repaint the row.
   let lead: SessionLeadConfig?
   let leadAppearance: LeadAvatarAppearance
 

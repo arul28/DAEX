@@ -235,7 +235,7 @@ private func workImmediateSubagentParentId(
   }
   guard parentId != session.id,
         let parent = byId[parentId],
-        // Ordinary Work chats file only same-lane subagents; a DAEX Lead also tucks
+        // Ordinary Work chats file only same-lane subagents; a Lead also tucks
         // its managed cross-lane children into Chat Info -> Managing.
         (parent.laneId == session.laneId || parent.isLead),
         // Only a chat lists its subagents (Chat Info). A child of a tracked CLI or
@@ -436,6 +436,23 @@ func workNestedSubagentMarks(
     )
   }
   return marks
+}
+
+/// The threads a Lead manages: every row that reports straight to it, on any
+/// machine. Its delete is about these; a thread's own subagents follow the thread.
+func workLeadThreads(
+  leadId: String,
+  sessions: [TerminalSessionSummary],
+  chatSummaries: [String: AgentChatSessionSummary]
+) -> [TerminalSessionSummary] {
+  var seen: Set<String> = [leadId]
+  return sessions.filter { session in
+    let summary = chatSummaries[session.id]
+    return session.archivedAt == nil
+      && workSpawnKind(session, summary: summary) == .subagent
+      && workParentChatRowId(workOrchestrationParentId(session, summary: summary)) == leadId
+      && seen.insert(session.id).inserted
+  }
 }
 
 private func workNestedChildSort(_ lhs: TerminalSessionSummary, _ rhs: TerminalSessionSummary) -> Bool {

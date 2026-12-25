@@ -1077,7 +1077,6 @@ import type {
   AgentChatUpdateSessionArgs,
   SetSessionLeadArgs,
   GenerateLeadAvatarArgs,
-  PostLeadUserUpdateArgs,
   KeybindingOverride,
   KeybindingsSnapshot,
   OnboardingDetectionResult,
@@ -10896,18 +10895,6 @@ const adeBridge = {
       );
       agentChatSummaryCache.clear();
       return session;
-    },
-    postLeadUserUpdate: async (
-      args: PostLeadUserUpdateArgs,
-      pin?: OpenProjectBinding | null,
-    ): Promise<{ ok: boolean }> => {
-      return callPinnedOrBoundRuntimeActionOr<{ ok: boolean }>(
-        pin,
-        "chat",
-        "leadUpdate",
-        { args },
-        () => ipcRenderer.invoke(IPC.agentChatPostLeadUserUpdate, args),
-      );
     },
     regenerateSessionMetadata: async (
       args: AgentChatRegenerateSessionMetadataArgs,

@@ -2863,19 +2863,6 @@ export function createSessionService({
         }
       }
 
-      if (args.clearLead === true || args.lead !== undefined) {
-        const nextLead = args.clearLead === true
-          ? null
-          : args.lead
-            ? normalizeSessionLeadConfig(args.lead)
-            : null;
-        if (args.lead && !nextLead) {
-          throw new Error("Invalid lead configuration.");
-        }
-        sets.push("lead_json = ?");
-        params.push(serializeSessionLeadConfig(nextLead));
-      }
-
       if (nextResumeCommand !== undefined) {
         sets.push("resume_command = ?");
         params.push(nextResumeCommand);
@@ -3643,6 +3630,26 @@ export function createSessionService({
         );
       });
       return this.get(targetId);
+    },
+
+    /**
+     * At startup: no avatar is being drawn yet, so a Lead still marked as
+     * drawing lost its drawing to a restart. Only chats `runsHere` accepts are
+     * touched: another machine's Lead may really be drawing, and this write
+     * would sync over its result.
+     */
+    clearStaleLeadDrawings(runsHere: (sessionId: string) => boolean): number {
+      const rows = db.all<{ id: string; leadJson: string }>(
+        "select id, lead_json as leadJson from terminal_sessions where lead_json like '%\"generating\":true%'",
+      );
+      let cleared = 0;
+      for (const row of rows) {
+        const lead = parseSessionLeadConfigJson(row.leadJson);
+        if (!lead?.avatar.generating || !runsHere(row.id)) continue;
+        this.setLead(row.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
+        cleared += 1;
+      }
+      return cleared;
     },
 
     setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {

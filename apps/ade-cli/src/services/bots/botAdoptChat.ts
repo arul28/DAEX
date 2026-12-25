@@ -20,8 +20,9 @@
  *   chat is deleted, only once the scout is hosted on the new chat. A failed
  *   registry write deletes the scout's rows already written and takes the new
  *   chat away again; a failed hosting keeps the plain chat.
- * - What stays behind: the chats the plain chat started stay plain chats where
- *   they are, and its proof stays with it in Recently deleted. The scout's
+ * - What stays behind: the chats a plain chat started stay plain chats where
+ *   they are (a project Lead's report to the scout from now on, those on other
+ *   machines and DAEX Cloud included), and its proof stays with it in Recently deleted. The scout's
  *   Activity starts with what it does from now on.
  */
 import { randomUUID } from "node:crypto";
@@ -66,6 +67,8 @@ export type BotAdoptDeps = {
     laneId(runtime: AdeRuntime): Promise<string>;
     hostScout(botId: BotId): Promise<{ runtime: AdeRuntime }>;
   } | null;
+  /** The chat's children on other machines and DAEX Cloud, from now on the scout's (`rebindRemoteChildrenParent`). */
+  rebindRemoteChildren?: (fromSessionId: string, toSessionId: string) => number;
   logger: { info(event: string, meta?: Record<string, unknown>): void; warn(event: string, meta?: Record<string, unknown>): void };
   now?: () => Date;
 };
@@ -167,8 +170,9 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     let origin: string | null = null;
     try {
       origin = readGitOriginUrl(sourceRuntime.projectRoot);
-    } catch {
-      origin = null;
+    } catch (error) {
+      // The note then names this computer's folder instead of the repository.
+      deps.logger.warn("bots.adopt_origin_unread", { botId, sessionId: args.sessionId, error: errorText(error) });
     }
     const repoScope = accountRepoScopeKey(origin);
     const projectName = sourceRuntime.project?.displayName?.trim()
@@ -233,11 +237,13 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
           if (child.sessionId === args.sessionId) continue;
           if (child.orchestrationParentSessionId?.trim() !== args.sessionId) continue;
           if (child.archivedAt) continue;
+          // No kind: it never reported to the Lead, so it is not made to report to the scout.
+          if (!child.spawnKind) continue;
           try {
             source!.setParent({
               sessionId: child.sessionId,
               parentSessionId: newSessionId,
-              spawnKind: child.spawnKind ?? "subagent",
+              spawnKind: child.spawnKind,
               allowExternalParent: true,
             });
           } catch (reparentError) {
@@ -255,6 +261,18 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
           botId,
           from: args.sessionId,
           error: errorText(listError),
+        });
+      }
+    }
+    if (isProjectLead && deps.rebindRemoteChildren) {
+      try {
+        deps.rebindRemoteChildren(args.sessionId, newSessionId);
+      } catch (rebindError) {
+        deps.logger.warn("bots.adopt_remote_children_rebind_failed", {
+          botId,
+          from: args.sessionId,
+          newSessionId,
+          error: errorText(rebindError),
         });
       }
     }

@@ -17,6 +17,7 @@ import { sameMachineKey } from "../../../shared/machineAddress";
 import { execFile } from "node:child_process";
 import type { MachineResetOptions, MachineResetPlan } from "../../../shared/types/machineReset";
 import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
+import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { planMachineResetFromDesktop, startMachineResetFromDesktop } from "../runtime/machineResetLauncher";
 import type { IpcMainInvokeEvent } from "electron";
 import { isUnsupportedAdeActionError, stripElectronErrorWrapper } from "../../../shared/codedError";
@@ -635,7 +636,6 @@ import type {
   AgentChatUpdateSessionArgs,
   SetSessionLeadArgs,
   GenerateLeadAvatarArgs,
-  PostLeadUserUpdateArgs,
   AgentChatSetScheduledWorkPausedArgs,
   AgentChatPrewarmDraftArgs,
   AgentChatPrewarmDraftResult,
@@ -9748,32 +9748,17 @@ export function registerIpc({
     IPC.sessionsSetLead,
     async (_event, arg: SetSessionLeadArgs): Promise<TerminalSessionSummary | null> => {
       const ctx = ensureSessionContext();
-      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
-      if (!sessionId) throw new Error("Session id is required.");
-      if (ctx.agentChatService?.setSessionLead) {
-        return await ctx.agentChatService.setSessionLead({
-          sessionId,
-          lead: arg.lead ?? null,
-          ...(arg.generateAvatar ? { generateAvatar: true } : {}),
-          ...(arg.avatarPrompt !== undefined ? { avatarPrompt: arg.avatarPrompt } : {}),
-        });
-      }
-      return ctx.sessionService.setLead(sessionId, arg.lead ?? null);
+      const parsed = parseSetSessionLeadArgs(arg);
+      return ctx.agentChatService?.setSessionLead
+        ? await ctx.agentChatService.setSessionLead(parsed)
+        : ctx.sessionService.setLead(parsed.sessionId, parsed.lead);
     },
   );
 
   handle(
     IPC.sessionsGenerateLeadAvatar,
     async (_event, arg: GenerateLeadAvatarArgs): Promise<TerminalSessionSummary | null> => {
-      const ctx = ensureAgentChatContext();
-      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
-      if (!sessionId) throw new Error("Session id is required.");
-      return await ctx.agentChatService.generateLeadAvatar({
-        sessionId,
-        ...(arg.prompt !== undefined ? { prompt: arg.prompt } : {}),
-        ...(arg.color !== undefined ? { color: arg.color } : {}),
-        ...(arg.material !== undefined ? { material: arg.material } : {}),
-      });
+      return await ensureAgentChatContext().agentChatService.generateLeadAvatar(parseGenerateLeadAvatarArgs(arg));
     },
   );
 
@@ -10681,18 +10666,6 @@ export function registerIpc({
     const ctx = ensureAgentChatContext();
     return await ctx.agentChatService.updateSession(withoutRendererRuntimeActor(arg));
   });
-
-  handle(
-    IPC.agentChatPostLeadUserUpdate,
-    async (_event, arg: PostLeadUserUpdateArgs): Promise<{ ok: boolean }> => {
-      const ctx = ensureAgentChatContext();
-      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
-      const text = typeof arg?.text === "string" ? arg.text.trim() : "";
-      if (!sessionId) throw new Error("Session id is required.");
-      if (!text) throw new Error("Update text is required.");
-      return ctx.agentChatService.postLeadUserUpdate({ sessionId, text });
-    },
-  );
 
   handle(
     IPC.agentChatRegenerateSessionMetadata,

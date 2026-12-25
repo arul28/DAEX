@@ -170,6 +170,26 @@ export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding, p
   };
 }
 
+/**
+ * Deletes a chat on the machine that has it, or at the account while that
+ * computer rests. A saved delete always takes the chat's subagents with it, so
+ * `keepSubagents` wakes the computer and lets it delete only the chat.
+ */
+export async function deleteChatOrThrow(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  options: { permanent: boolean; keepSubagents?: boolean },
+): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> {
+  return await withChatPin(pin, async (target): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null> => {
+    if (!options.keepSubagents) {
+      const atRest = await deleteAtRest(sessionId, target, options.permanent);
+      if (atRest) return atRest;
+    }
+    const args = { sessionId, ...(options.keepSubagents ? { keepSubagents: true } : {}) };
+    return await window.ade.agentChat.delete(args, await awakeSessionPin(target, sessionId)) ?? null;
+  });
+}
+
 /** What pinning does, said where the user pins and where a pin shows. */
 export const SESSION_PIN_TOOLTIP = "Keep this chat at the top of its lane and of the Work list, on every machine";
 export const SESSION_UNPIN_TOOLTIP = "Let this chat move with the rest of the list again";
@@ -585,7 +605,7 @@ export async function setChatSpawnKind(
   try {
     await withChatPin(pin, (target) => window.ade.agentChat.updateSession({ sessionId: session.id, spawnKind }, target));
     showToast({
-      title: reports ? `Reports back to ${parentName}` : `Stopped reports to ${parentName}`,
+      title: reports ? `Reports back to ${parentName}` : `Released from ${parentName}`,
       tone: "success",
     });
   } catch (error) {
@@ -602,8 +622,17 @@ export async function setChatSpawnKind(
       });
       return;
     }
-    reportFailure(reports ? "Report back" : "Stop reports", session.id, error);
+    reportFailure(reports ? "Report back" : "Release", session.id, error);
   }
+}
+
+/** Ends a chat's reports to its parent. Throws what went wrong and shows nothing: the caller sums up. */
+export async function releaseChatFromParentOrThrow(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+): Promise<void> {
+  await withChatPin(pin, async (target) =>
+    window.ade.agentChat.updateSession({ sessionId, spawnKind: "peer" }, await awakeSessionPin(target, sessionId)));
 }
 
 /** The pin of the session's computer once it is awake. Says so in the action's own toast while it wakes one. */

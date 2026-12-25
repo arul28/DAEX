@@ -573,23 +573,18 @@ import { applySteerOrder, moveSteerId, STEER_NO_LONGER_QUEUED_MESSAGE } from "..
 import { foldsCase } from "../../../shared/pathCase";
 import { extractTypedUserPreviewText } from "../../../shared/chatOutputContext";
 import { createParentWakeBatcher, LEAD_WAKE_BATCH_HOLD_MS, PARENT_WAKE_BATCH_HOLD_MS } from "./parentWakeBatcher";
-import { generateLeadAvatarWithHelper, pickLeadPresetWithJev } from "./leadAvatarGenerator";
+import { createLeadAvatarLifecycle } from "./leadAvatarLifecycle";
 import {
-  buildLeadAvatarTopic,
   buildLeadPrompt,
   buildLeadWakeNote,
   LEAD_CHILD_ALERT_PREFIX,
   LEAD_FINAL_REPLY_MIN_CHARS,
   LEAD_PROMPT_REVOKED,
-  leadHasAvatarContext,
 } from "./leadPrompt";
 import {
-  createDefaultLeadConfig,
   isLeadSession,
-  LEAD_AVATAR_PRESETS,
-  normalizeLeadAvatarMaterial,
-  normalizeLeadHexColor,
-  type LeadAvatarConfig,
+  normalizeSessionLeadConfig,
+  type LeadChildReportMode,
   type SessionLeadConfig,
 } from "../../../shared/lead";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
@@ -604,9 +599,13 @@ import { createChildAncestry, relinkedReportNote, type LiveAncestor, type Relink
 import { createChatDeleteCascade } from "./chatDeleteCascade";
 import { ensureSpawnLineageIndexed } from "../sessions/chatSessionProjection";
 import {
+  ChildCardNotWaitingError,
   externalChatContext,
   getExternalParentRouter,
+  isChildCardNotWaitingError,
   movedChatOfDeletedCopy,
+  readLeadChildReportMode,
+  rememberExternalChat,
   routePastDeletedCopy,
   spawnDeliveryKey,
   type ExternalChildPendingInputEvent,
@@ -965,7 +964,6 @@ import type {
   AgentChatSetSpawnKindArgs,
   AgentChatSetParentArgs,
   SetSessionLeadArgs,
-  GenerateLeadAvatarArgs,
   PostLeadUserUpdateArgs,
   AgentChatDismissSubagentTakeoverPromptArgs,
   AgentChatEventHistoryPage,
@@ -32713,9 +32711,9 @@ export function createAgentChatService(args: {
     );
   };
 
-  /** Children of a Lead still at work, the crew it may still hear from. */
+  /** Children of a Lead still at work, here or on other machines: the crew it may still hear from. */
   const countRunningCrew = (leadSessionId: string): number => {
-    let count = 0;
+    let count = getExternalParentRouter()?.countActiveRemoteChildren?.(leadSessionId) ?? 0;
     for (const child of managedSessions.values()) {
       if (child.deleted || child.session.spawnKind !== "subagent") continue;
       if (child.session.orchestrationParentSessionId?.trim() !== leadSessionId) continue;
@@ -32942,7 +32940,7 @@ export function createAgentChatService(args: {
           // The person wrote or acted in this turn, so it owes them an answer.
           managed.leadWakeTurn = null;
           managed.leadTurnPersonWrote = true;
-          if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) pickStarterLeadAvatarSoon(managed.session.id);
+          if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) leadAvatars.personWrote(managed.session.id);
         }
         if (!decoratedEvent.steerId) {
           // The message that opens the turn decides; a report or a wake that
@@ -33410,8 +33408,11 @@ export function createAgentChatService(args: {
       if (serviceDisposed) return;
       crossMachineHandoff?.onTurnSettled(settledSessionId);
       // Child reports a Lead's running turn held back (`parentWakes`).
-      parentWakes.parentTurnEnded(settledSessionId, { stopped: event.status === "interrupted" && !managed.deleted });
-      if (event.status === "completed") maybeUpgradeLeadAvatar(settledSessionId);
+      // Only a Lead's: any other parent keeps its own hold after a Stop.
+      parentWakes.parentTurnEnded(settledSessionId, {
+        stopped: event.status === "interrupted" && !managed.deleted && Boolean(getSessionLead(settledSessionId)),
+      });
+      if (event.status === "completed") leadAvatars.maybeUpgrade(settledSessionId);
     });
     // Devices this chat drove on other machines are let go of when its turn
     // ends, as a local chat's are when it ends (those machines never see this
@@ -64995,7 +64996,7 @@ export function createAgentChatService(args: {
       const child = managedSessions.get(completion.childSessionId);
       const childRow = sessionService.get(completion.childSessionId);
       if (childRow?.attentionRequestedAt || (child && hasLivePendingInput(child))) return 0;
-      if (completion.summary?.startsWith(LEAD_CHILD_ALERT_PREFIX)) return 0;
+      if (completion.alertParent) return 0;
       return LEAD_WAKE_BATCH_HOLD_MS;
     },
   });
@@ -65509,7 +65510,14 @@ export function createAgentChatService(args: {
    * way. Deduped in flight by key and durably by `spawnCompletion.childTurnId`
    * in the parent transcript.
    */
-  const deliverChildCompletionToParent = (delivery: ChildCompletionDelivery): void => {
+  const deliverChildCompletionToParent = (delivery: ChildCompletionDelivery & {
+    /**
+     * The report waits for a Lead's running turn, or for its siblings. A
+     * caller with its own durable copy stops waiting here and asks again
+     * later: by then the parent's transcript has it, or it is still held.
+     */
+    onHeldByLead?: () => void;
+  }): void => {
     const {
       parentSessionId,
       childSessionId,
@@ -65960,7 +65968,11 @@ export function createAgentChatService(args: {
                 ? spawnCompletion : { ...spawnCompletion, summary: ctoReportLine } },
             });
           } else if (parentShouldWake) {
-            parentWoken = await parentWakes.wake(parent.session.id, childSessionId, delivery.wakeText, spawnCompletion);
+            parentWoken = await parentWakes.wake(parent.session.id, childSessionId, delivery.wakeText, spawnCompletion, {
+              onHeld: () => {
+                if (getSessionLead(parentSessionId)) delivery.onHeldByLead?.();
+              },
+            });
           } else if (spawnKind !== "peer") {
             // A quiet progress report or the parent's own Stop gets
             // the line. A chat that does not report back (`peer`) gets none:
@@ -66057,8 +66069,8 @@ export function createAgentChatService(args: {
    * is not a chat here (a CLI terminal, another project or machine) has no
    * agent this service can message a question to.
    */
-  /** Live mirrored child cards (`childSessionId` -> set of child `itemId`s) currently shown in a parent scout chat. */
-  const mirroredChildCardIdsByChild = new Map<string, Set<string>>();
+  /** Live mirrored child cards, by child: the parent chat that shows them and the child's own `itemId`s. */
+  const mirroredChildCardIdsByChild = new Map<string, { parentSessionId: string; itemIds: Set<string> }>();
   /** Mirrored child cards received from a child living in another local scope (e.g. project lane -> bots scope). */
   const externalMirroredChildCards = new Map<
     string,
@@ -66080,13 +66092,50 @@ export function createAgentChatService(args: {
     return parent;
   };
 
-  const trackMirroredChildCardId = (childSessionId: string, childItemId: string): void => {
+  const trackMirroredChildCardId = (childSessionId: string, parentSessionId: string, childItemId: string): void => {
     let tracked = mirroredChildCardIdsByChild.get(childSessionId);
-    if (!tracked) {
-      tracked = new Set<string>();
+    if (tracked?.parentSessionId !== parentSessionId) {
+      tracked = { parentSessionId, itemIds: new Set<string>() };
       mirroredChildCardIdsByChild.set(childSessionId, tracked);
     }
-    tracked.add(childItemId);
+    tracked.itemIds.add(childItemId);
+  };
+
+  const openMirroredCard = (
+    parentSessionId: string,
+    itemId: string,
+    card: Pick<Extract<AgentChatEvent, { type: "approval_request" }>, "kind" | "requestKind" | "description"> & {
+      detail?: Record<string, unknown> | null;
+    },
+    request: PendingInputRequest,
+  ): void => {
+    emitTransientChatEnvelope(parentSessionId, {
+      type: "approval_request",
+      itemId,
+      kind: card.kind,
+      ...(card.requestKind ? { requestKind: card.requestKind } : {}),
+      description: card.description,
+      detail: { ...(card.detail ?? {}), request },
+    });
+  };
+
+  const closeMirroredCard = (
+    parentSessionId: string,
+    itemId: string,
+    outcome: Pick<Extract<AgentChatEvent, { type: "pending_input_resolved" }>, "resolution" | "answers">,
+  ): void => {
+    emitTransientChatEnvelope(parentSessionId, {
+      type: "pending_input_resolved",
+      itemId,
+      resolution: outcome.resolution,
+      ...(outcome.answers ? { answers: outcome.answers } : {}),
+    });
+  };
+
+  /** The cards a coordinator shows for its children changed: so did its "Needs you". */
+  const mirroredCardsChanged = (parent: ManagedChatSession): void => {
+    scheduleBotStatus(parent);
+    if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
   };
 
   const buildMirroredChildCardRequest = (
@@ -66125,27 +66174,16 @@ export function createAgentChatService(args: {
     const mirroredRequest = buildMirroredChildCardRequest(child, { ...request, itemId: childItemId });
     const parent = scoutParentOfChild(child);
     if (parent) {
-      trackMirroredChildCardId(child.session.id, childItemId);
-      emitTransientChatEnvelope(parent.session.id, {
-        type: "approval_request",
-        itemId: mirroredId,
-        kind: event.kind,
-        ...(event.requestKind ? { requestKind: event.requestKind } : {}),
-        description: event.description,
-        detail: {
-          ...(detail ?? {}),
-          request: mirroredRequest,
-        },
-      });
-      scheduleBotStatus(parent);
-      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
+      trackMirroredChildCardId(child.session.id, parentId, childItemId);
+      openMirroredCard(parentId, mirroredId, { ...event, detail }, mirroredRequest);
+      mirroredCardsChanged(parent);
       return;
     }
     // Same-scope non-coordinator (or deleted) parent: do not mirror across scopes.
     if (managedSessions.has(parentId)) return;
     const router = getExternalParentRouter();
     if (!router?.mirrorChildPendingInput) return;
-    trackMirroredChildCardId(child.session.id, childItemId);
+    trackMirroredChildCardId(child.session.id, parentId, childItemId);
     router.mirrorChildPendingInput({
       kind: "open",
       parentSessionId: parentId,
@@ -66165,19 +66203,12 @@ export function createAgentChatService(args: {
     event: Extract<AgentChatEvent, { type: "pending_input_resolved" }>,
   ): void => {
     const tracked = mirroredChildCardIdsByChild.get(child.session.id);
-    if (!tracked?.has(event.itemId)) return;
-    tracked.delete(event.itemId);
-    if (!tracked.size) mirroredChildCardIdsByChild.delete(child.session.id);
+    if (!tracked?.itemIds.delete(event.itemId)) return;
+    if (!tracked.itemIds.size) mirroredChildCardIdsByChild.delete(child.session.id);
     const parent = scoutParentOfChild(child);
     if (parent) {
-      emitTransientChatEnvelope(parent.session.id, {
-        type: "pending_input_resolved",
-        itemId: mirroredChildCardItemId(child.session.id, event.itemId),
-        resolution: event.resolution,
-        ...(event.answers ? { answers: event.answers } : {}),
-      });
-      scheduleBotStatus(parent);
-      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
+      closeMirroredCard(parent.session.id, mirroredChildCardItemId(child.session.id, event.itemId), event);
+      mirroredCardsChanged(parent);
       return;
     }
     const parentId = child.session.orchestrationParentSessionId?.trim();
@@ -66194,25 +66225,20 @@ export function createAgentChatService(args: {
 
   const clearMirroredChildCardsOnDelete = (childSessionId: string, parentSessionId: string | null): void => {
     const tracked = mirroredChildCardIdsByChild.get(childSessionId);
-    if (!tracked?.size) return;
+    if (!tracked) return;
     mirroredChildCardIdsByChild.delete(childSessionId);
     const parent = parentSessionId ? managedSessions.get(parentSessionId) ?? null : null;
     if (isCoordinatorMirrorParent(parent)) {
-      for (const childItemId of tracked) {
-        emitTransientChatEnvelope(parent.session.id, {
-          type: "pending_input_resolved",
-          itemId: mirroredChildCardItemId(childSessionId, childItemId),
-          resolution: "cancelled",
-        });
+      for (const childItemId of tracked.itemIds) {
+        closeMirroredCard(parent.session.id, mirroredChildCardItemId(childSessionId, childItemId), { resolution: "cancelled" });
       }
-      scheduleBotStatus(parent);
-      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
+      mirroredCardsChanged(parent);
       return;
     }
     if (!parentSessionId) return;
     const router = getExternalParentRouter();
     if (!router?.mirrorChildPendingInput) return;
-    for (const childItemId of tracked) {
+    for (const childItemId of tracked.itemIds) {
       router.mirrorChildPendingInput({
         kind: "resolved",
         parentSessionId,
@@ -66236,30 +66262,13 @@ export function createAgentChatService(args: {
         childItemId: event.childItemId,
         request: event.request,
       });
-      emitTransientChatEnvelope(parent.session.id, {
-        type: "approval_request",
-        itemId: mirroredId,
-        kind: event.eventKind,
-        ...(event.requestKind ? { requestKind: event.requestKind } : {}),
-        description: event.description,
-        detail: {
-          ...(event.detail ?? {}),
-          request: event.request,
-        },
-      });
-      scheduleBotStatus(parent);
-      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
+      openMirroredCard(parent.session.id, mirroredId, { ...event, kind: event.eventKind }, event.request);
+      mirroredCardsChanged(parent);
       return;
     }
     if (!externalMirroredChildCards.delete(mirroredId)) return;
-    emitTransientChatEnvelope(parent.session.id, {
-      type: "pending_input_resolved",
-      itemId: mirroredId,
-      resolution: event.resolution,
-      ...(event.answers ? { answers: event.answers } : {}),
-    });
-    scheduleBotStatus(parent);
-    if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
+    closeMirroredCard(parent.session.id, mirroredId, event);
+    mirroredCardsChanged(parent);
   };
 
   const collectMirroredChildPendingInputsForScout = (parent: ManagedChatSession): PendingInputRequest[] => {
@@ -66311,20 +66320,6 @@ export function createAgentChatService(args: {
     return false;
   };
 
-  const writeSessionLead = (sessionId: string, lead: SessionLeadConfig | null): TerminalSessionSummary | null => {
-    const svc = sessionService as unknown as {
-      setLead?: (id: string, value: SessionLeadConfig | null) => TerminalSessionSummary | null;
-      updateMeta?: (args: { sessionId: string; lead?: SessionLeadConfig | null; clearLead?: boolean }) => TerminalSessionSummary | null;
-    };
-    if (typeof svc.setLead === "function") {
-      return svc.setLead(sessionId, lead);
-    }
-    if (typeof svc.updateMeta === "function") {
-      return svc.updateMeta({ sessionId, lead, ...(lead ? {} : { clearLead: true }) }) ?? sessionService.get(sessionId);
-    }
-    return sessionService.get(sessionId);
-  };
-
   /** What people wrote in this chat, oldest first, without wakes, relays and other agents' messages. */
   const leadPersonMessages = (sessionId: string): string[] => {
     const managed = managedSessions.get(sessionId);
@@ -66340,53 +66335,17 @@ export function createAgentChatService(args: {
     return [...texts.values()];
   };
 
-  const sameLeadLook = (left: LeadAvatarConfig, right: LeadAvatarConfig): boolean =>
-    left.color === right.color && JSON.stringify(left.definition) === JSON.stringify(right.definition);
-
-  /** One retry after a failed drawing; an offline helper is not asked every turn. */
-  const MAX_AUTO_UPGRADE_ATTEMPTS = 2;
-  /** Automatic upgrades started per Lead since this process started. */
-  const leadAvatarUpgradeAttempts = new Map<string, number>();
-
-  const runLeadAvatarGeneration = async (
-    args: GenerateLeadAvatarArgs,
-    options: { automatic?: boolean } = {},
-  ): Promise<TerminalSessionSummary | null> => {
-    const sessionId = args.sessionId?.trim();
-    if (!sessionId) throw new Error("Session id is required.");
-    const row = sessionService.get(sessionId);
-    if (!row) return null;
-    const attempt = (leadAvatarUpgradeAttempts.get(sessionId) ?? 0) + 1;
-    if (options.automatic) setBounded(leadAvatarUpgradeAttempts, sessionId, attempt, 1_024);
-    const existingLead = row.lead ?? createDefaultLeadConfig({ seed: row.title || sessionId });
-    // Only a color the caller sent is locked. Without one, the model picks the
-    // color that suits what it drew.
-    const lockedColor = args.color ? normalizeLeadHexColor(args.color, existingLead.avatar.color) : undefined;
-    const material = args.material ? normalizeLeadAvatarMaterial(args.material) : existingLead.avatar.material;
-    const typedPrompt = typeof args.prompt === "string" && args.prompt.trim() ? args.prompt.trim().slice(0, 200) : null;
-    // Left out, the prompt the avatar already has stands; `null` draws from the conversation.
-    const storedPrompt = args.prompt === undefined ? existingLead.avatar.prompt ?? null : typedPrompt;
-    const personMessages = leadPersonMessages(sessionId);
-    const helperPrompt = storedPrompt || buildLeadAvatarTopic(row.title, personMessages) || null;
-    const started: SessionLeadConfig = {
-      ...existingLead,
-      avatar: {
-        ...existingLead.avatar,
-        ...(lockedColor ? { color: lockedColor } : {}),
-        material,
-        prompt: storedPrompt,
-        generating: true,
-        ...(typedPrompt ? { manuallyCustomized: true } : {}),
-      },
-    };
-    writeSessionLead(sessionId, started);
-    try {
+  const leadAvatars = createLeadAvatarLifecycle({
+    sessionService,
+    logger,
+    jevDecide,
+    personMessages: leadPersonMessages,
+    isDisposed: () => serviceDisposed,
+    resolveHelper: async (sessionId) => {
       const managed = managedSessions.get(sessionId) ?? null;
-      let helperModelId: string | null = null;
       try {
-        const auth = await detectAuth();
-        const availableModels = await getAvailableRegistryModels(auth);
-        const candidates = sessionHelperModelIds({
+        const availableModels = await getAvailableRegistryModels(await detectAuth());
+        const [modelId] = sessionHelperModelIds({
           helper: "lead_avatar",
           sessionId,
           availableModels,
@@ -66394,237 +66353,89 @@ export function createAgentChatService(args: {
           sessionModelId: managed?.session.modelId,
           sessionModel: managed?.session.model,
         });
-        helperModelId = candidates[0] ?? null;
-      } catch {
-        helperModelId = null;
+        if (!modelId) return null;
+        return {
+          modelId,
+          runPrompt: ({ prompt, timeoutMs }) => runSessionIntelligencePrompt({
+            cwd: managed?.laneWorktreePath ?? projectRoot,
+            modelId,
+            prompt,
+            timeoutMs,
+            taskType: "session_summary",
+            ...(managed ? { providerAccount: sessionProviderAccount(managed), forChat: managed } : {}),
+            helperTask: "lead_avatar",
+          }),
+        };
+      } catch (error) {
+        logger.warn("agent_chat.lead_avatar_helper_unavailable", { sessionId, error: getErrorMessage(error) });
+        return null;
       }
-      const generated = await generateLeadAvatarWithHelper({
-        seed: row.title || sessionId,
-        title: row.title,
-        prompt: helperPrompt,
-        color: lockedColor,
-        runPrompt: helperModelId
-          ? ({ prompt: avatarPrompt, timeoutMs }) => runSessionIntelligencePrompt({
-              cwd: managed?.laneWorktreePath ?? projectRoot,
-              modelId: helperModelId!,
-              prompt: avatarPrompt,
-              timeoutMs,
-              taskType: "session_summary",
-              ...(managed ? { providerAccount: sessionProviderAccount(managed), forChat: managed } : {}),
-              helperTask: "lead_avatar",
-            })
-          : null,
-      });
-      if (options.automatic && generated.fromFallback) {
-        logger.warn("agent_chat.lead_avatar_upgrade_fallback", {
-          sessionId,
-          attempt,
-          helperModelId,
-          reason: generated.fallbackReason,
-          detail: generated.fallbackDetail,
-        });
-      }
-      const latestLead = sessionService.get(sessionId)?.lead;
-      if (!latestLead) return sessionService.get(sessionId);
-      // The person picked or edited the look while the model drew: theirs stays.
-      if (
-        !sameLeadLook(latestLead.avatar, started.avatar)
-        || (!typedPrompt && latestLead.avatar.manuallyCustomized && !existingLead.avatar.manuallyCustomized)
-      ) return sessionService.get(sessionId);
-      // An automatic drawing the model could not make is no upgrade over the
-      // current character. A later turn may try again, up to the cap.
-      if (options.automatic && generated.fromFallback) return sessionService.get(sessionId);
-      const { eyeColor, ...avatarWithoutEyeColor } = latestLead.avatar;
-      const color = generated.color ?? latestLead.avatar.color;
-      return writeSessionLead(sessionId, {
-        ...latestLead,
-        avatar: {
-          ...avatarWithoutEyeColor,
-          // An eye color is chosen against its body color.
-          ...(eyeColor && color === latestLead.avatar.color ? { eyeColor } : {}),
-          definition: generated.spec,
-          color,
-          generating: false,
-          // Drawn from a whole conversation once, by either route: no automatic redraw.
-          ...(options.automatic || (!storedPrompt && !generated.fromFallback && leadHasAvatarContext(personMessages))
-            ? { autoUpgradedAt: nowIso() }
-            : {}),
-        },
-      });
-    } finally {
-      const latestLead = sessionService.get(sessionId)?.lead;
-      if (latestLead?.avatar.generating) {
-        writeSessionLead(sessionId, { ...latestLead, avatar: { ...latestLead.avatar, generating: false } });
-      }
-    }
-  };
-
-  const generateLeadAvatar = (args: GenerateLeadAvatarArgs): Promise<TerminalSessionSummary | null> =>
-    runLeadAvatarGeneration(args);
-
-  /** Still the character a Lead starts with (or a catalog one), which nobody chose. */
-  const hasStarterLeadAvatar = (avatar: LeadAvatarConfig): boolean => {
-    if (avatar.manuallyCustomized || avatar.autoUpgradedAt) return false;
-    const definitionId = avatar.definition?.id;
-    return !definitionId || LEAD_AVATAR_PRESETS.some((preset) => preset.id === definitionId);
-  };
-
-  /** Leads Jev already chose a starter character for since this process started. */
-  const leadStartersPicked = new Set<string>();
-
-  /** Stage 1: Jev's quick pick of a catalog character and its color for the work so far. True when it changed. */
-  const pickStarterLeadAvatar = async (sessionId: string): Promise<boolean> => {
-    const row = sessionService.get(sessionId);
-    if (!jevDecide || !row?.lead || leadStartersPicked.has(sessionId) || !hasStarterLeadAvatar(row.lead.avatar)) return false;
-    const text = buildLeadAvatarTopic(row.title, leadPersonMessages(sessionId), 800);
-    if (!text) return false;
-    rememberBoundedId(leadStartersPicked, sessionId, 1_024);
-    const before = row.lead.avatar;
-    const picked = await pickLeadPresetWithJev({ text, decide: jevDecide });
-    const latest = sessionService.get(sessionId)?.lead;
-    if (!picked || !latest || !hasStarterLeadAvatar(latest.avatar) || !sameLeadLook(latest.avatar, before)) return false;
-    const { eyeColor: _eyeColor, ...avatar } = latest.avatar;
-    writeSessionLead(sessionId, {
-      ...latest,
-      avatar: {
-        ...avatar,
-        ...(picked.eyeColor ? { eyeColor: picked.eyeColor } : {}),
-        definition: picked.spec,
-        color: picked.defaultColor,
-      },
-    });
-    return true;
-  };
-
-  /** A new Lead is made before its first message; that message is the first thing to pick a character by. */
-  const pickStarterLeadAvatarSoon = (sessionId: string): void => {
-    if (!jevDecide || leadStartersPicked.has(sessionId) || !getSessionLead(sessionId)) return;
-    // After the message is in the history the pick reads.
-    queueMicrotask(() => {
-      if (serviceDisposed) return;
-      void pickStarterLeadAvatar(sessionId).catch((error) => {
-        logger.warn("agent_chat.lead_avatar_pick_failed", { sessionId, error: getErrorMessage(error) });
-      });
-    });
-  };
-
-  /**
-   * Stage 2: once the person has said enough to know the work, one custom
-   * avatar in the background. Succeeds once per Lead, retries a failed drawing
-   * on a later turn, and never draws over a look the person chose.
-   */
-  const maybeUpgradeLeadAvatar = (sessionId: string): void => {
-    const row = sessionService.get(sessionId);
-    const avatar = row?.lead?.avatar;
-    if (!avatar || avatar.manuallyCustomized || avatar.autoUpgradedAt || avatar.generating) return;
-    if ((leadAvatarUpgradeAttempts.get(sessionId) ?? 0) >= MAX_AUTO_UPGRADE_ATTEMPTS) return;
-    if (!leadHasAvatarContext(leadPersonMessages(sessionId))) return;
-    void runLeadAvatarGeneration({ sessionId, prompt: null }, { automatic: true }).catch((error) => {
-      logger.warn("agent_chat.lead_avatar_upgrade_failed", { sessionId, error: getErrorMessage(error) });
-    });
-  };
+    },
+  });
+  try {
+    // Chats this service keeps state for: a synced row of another machine's Lead is not ours to change.
+    const cleared = sessionService.clearStaleLeadDrawings?.((sessionId) => readPersistedState(sessionId) !== null) ?? 0;
+    if (cleared > 0) logger.info("agent_chat.lead_avatar_stale_drawings_cleared", { count: cleared });
+  } catch (error) {
+    logger.warn("agent_chat.lead_avatar_stale_drawings_failed", { error: getErrorMessage(error) });
+  }
 
   const setSessionLead = async (args: SetSessionLeadArgs): Promise<TerminalSessionSummary | null> => {
     const sessionId = args.sessionId?.trim();
     if (!sessionId) throw new Error("Session id is required.");
     const previousLead = getSessionLead(sessionId);
-    // A new shape or color on a Lead that already has one is the person's own
-    // choice, which no automatic upgrade may replace.
-    const editedLook = Boolean(
-      previousLead && args.lead && !args.generateAvatar && !sameLeadLook(previousLead.avatar, args.lead.avatar),
-    );
-    const updated = writeSessionLead(sessionId, editedLook && args.lead
-      ? { ...args.lead, avatar: { ...args.lead.avatar, manuallyCustomized: true } }
+    const updated = sessionService.setLead(sessionId, previousLead && args.lead && !args.generateAvatar
+      ? leadAvatars.editedLead(sessionId, previousLead, args.lead)
       : args.lead);
     if (!updated) return null;
     const parent = managedSessions.get(sessionId) ?? null;
-    if (args.lead) {
-      if (parent && !parent.deleted) {
-        for (const child of managedSessions.values()) {
-          if (child.deleted || child.session.spawnKind !== "subagent") continue;
-          if (child.session.orchestrationParentSessionId?.trim() !== sessionId) continue;
-          for (const req of collectPendingInputRequests(child)) {
-            if (!isMirrorableChildPendingInput(req)) continue;
-            const childItemId = pendingInputRequestItemId(req);
-            if (!childItemId) continue;
-            const mirroredId = mirroredChildCardItemId(child.session.id, childItemId);
-            const mirroredReq = buildMirroredChildCardRequest(child, { ...req, itemId: childItemId });
-            trackMirroredChildCardId(child.session.id, childItemId);
-            emitTransientChatEnvelope(sessionId, {
-              type: "approval_request",
-              itemId: mirroredId,
-              kind: req.kind === "approval" ? "command" : "tool_call",
-              requestKind: req.kind,
-              description: req.title ?? req.questions?.[0]?.question ?? waitingOnYouDescription(),
-              detail: { request: mirroredReq },
-            });
-          }
+    if (!args.lead) {
+      leadAvatars.demoted(sessionId);
+      if (!parent) return updated;
+      parent.leadWakeTurn = null;
+      // No longer a Lead: what waited for its turns goes as for any chat.
+      parentWakes.parentTurnEnded(sessionId);
+      for (const [childSessionId, tracked] of [...mirroredChildCardIdsByChild]) {
+        if (tracked.parentSessionId !== sessionId) continue;
+        mirroredChildCardIdsByChild.delete(childSessionId);
+        for (const childItemId of tracked.itemIds) {
+          closeMirroredCard(sessionId, mirroredChildCardItemId(childSessionId, childItemId), { resolution: "cancelled" });
         }
-        sessionService.notifyChanged?.(sessionId);
       }
-      const typedPrompt = args.avatarPrompt?.trim() || null;
-      if (!previousLead || args.generateAvatar) {
-        // The caller already matched a character and showed it to the person: no second quick pick may swap it.
-        if (args.lead.avatar.definition && !args.generateAvatar && !typedPrompt) {
-          rememberBoundedId(leadStartersPicked, sessionId, 1_024);
-        }
-        const material = args.lead.avatar.material;
-        void (async () => {
-          // The catalog character shows at once. A drawing waits until there is
-          // something to draw: a prompt, a conversation, or at least a topic
-          // when nothing was picked.
-          const picked = !typedPrompt && await pickStarterLeadAvatar(sessionId);
-          const messages = leadPersonMessages(sessionId);
-          const automatic = !typedPrompt && leadHasAvatarContext(messages);
-          const topic = typedPrompt
-            || args.lead?.avatar.prompt
-            || buildLeadAvatarTopic(sessionService.get(sessionId)?.title, messages);
-          if (args.generateAvatar && topic && (typedPrompt || automatic || !picked)) {
-            await runLeadAvatarGeneration(
-              { sessionId, ...(typedPrompt ? { prompt: typedPrompt } : {}), material },
-              { automatic },
-            );
-            return;
-          }
-          const latest = getSessionLead(sessionId);
-          if (latest?.avatar.generating) {
-            writeSessionLead(sessionId, { ...latest, avatar: { ...latest.avatar, generating: false } });
-          }
-        })().catch((error) => {
-          logger.warn("agent_chat.lead_avatar_generate_failed", {
-            sessionId,
-            error: getErrorMessage(error),
-          });
-        });
+      for (const [mirroredId, entry] of [...externalMirroredChildCards]) {
+        if (entry.parentSessionId !== sessionId) continue;
+        externalMirroredChildCards.delete(mirroredId);
+        closeMirroredCard(sessionId, mirroredId, { resolution: "cancelled" });
       }
-    } else {
-      if (parent) {
-        parent.leadWakeTurn = null;
-        // No longer a Lead: what waited for its turns goes as for any chat.
-        parentWakes.parentTurnEnded(sessionId);
-        for (const [childSessionId, tracked] of Array.from(mirroredChildCardIdsByChild.entries())) {
-          const child = managedSessions.get(childSessionId);
-          if (child && child.session.orchestrationParentSessionId?.trim() !== sessionId) continue;
-          for (const childItemId of tracked) {
-            emitTransientChatEnvelope(sessionId, {
-              type: "pending_input_resolved",
-              itemId: mirroredChildCardItemId(childSessionId, childItemId),
-              resolution: "cancelled",
-            });
-          }
-          mirroredChildCardIdsByChild.delete(childSessionId);
+      sessionService.notifyChanged?.(sessionId);
+      return updated;
+    }
+    if (parent && !parent.deleted) {
+      for (const child of managedSessions.values()) {
+        if (child.deleted || child.session.spawnKind !== "subagent") continue;
+        if (child.session.orchestrationParentSessionId?.trim() !== sessionId) continue;
+        for (const request of collectPendingInputRequests(child)) {
+          if (!isMirrorableChildPendingInput(request)) continue;
+          const childItemId = pendingInputRequestItemId(request);
+          if (!childItemId) continue;
+          trackMirroredChildCardId(child.session.id, sessionId, childItemId);
+          openMirroredCard(sessionId, mirroredChildCardItemId(child.session.id, childItemId), {
+            kind: request.kind === "approval" ? "command" : "tool_call",
+            requestKind: request.kind,
+            description: request.title ?? request.questions?.[0]?.question ?? waitingOnYouDescription(),
+          }, buildMirroredChildCardRequest(child, { ...request, itemId: childItemId }));
         }
-        for (const [mirroredId, entry] of Array.from(externalMirroredChildCards.entries())) {
-          if (entry.parentSessionId !== sessionId) continue;
-          externalMirroredChildCards.delete(mirroredId);
-          emitTransientChatEnvelope(sessionId, {
-            type: "pending_input_resolved",
-            itemId: mirroredId,
-            resolution: "cancelled",
-          });
-        }
-        sessionService.notifyChanged?.(sessionId);
       }
+      sessionService.notifyChanged?.(sessionId);
+    }
+    if (!previousLead || args.generateAvatar) {
+      // The caller already matched a character and showed it to the person: no second quick pick may swap it.
+      if (args.lead.avatar.definition && !args.generateAvatar && !args.avatarPrompt?.trim()) leadAvatars.keepStarter(sessionId);
+      leadAvatars.settleLook(sessionId, {
+        drawing: args.generateAvatar === true,
+        typedPrompt: args.avatarPrompt,
+        material: args.lead.avatar.material,
+      });
     }
     return updated;
   };
@@ -66674,7 +66485,13 @@ export function createAgentChatService(args: {
     const text = typeof args.text === "string" ? args.text.trim() : "";
     if (!sessionId) throw new Error("Session id is required.");
     if (!text) throw new Error("Update text is required.");
+    if (!getSessionLead(sessionId)) {
+      throw new AdeExpectedError("Only a DAEX Lead can post an update in its own chat.", "user");
+    }
     const managed = ensureManagedSession(sessionId);
+    // What the turn wrote before the update stands before it.
+    flushBufferedReasoning(managed);
+    flushBufferedText(managed, "interleave");
     if (managed.leadWakeTurn) managed.leadWakeTurn.surfaced = true;
     const turnId = activeTurnIdForManaged(managed);
     commitChatEvent(managed, {
@@ -67178,7 +66995,10 @@ export function createAgentChatService(args: {
     if (alert?.turnId === resolvedTurnId) delete child.alertParent;
     const activeContinuation = reportContinuation(childSessionId);
     const hasActiveBackgroundTasks = totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0;
-    const parentLead = getSessionLead(parentSessionId);
+    // A Lead on another machine: how it wanted reports when it started this chat.
+    const parentReportMode = parentIsExternal
+      ? externalChatContext(parentSessionId)?.childReportMode
+      : getSessionLead(parentSessionId)?.childReportMode;
     const isIntermediateTurn = source === "done"
       && resultStatus === "completed"
       && spawnKind === "subagent"
@@ -67192,13 +67012,14 @@ export function createAgentChatService(args: {
       && isIntermediateTurn
       && Boolean(assistantFinal?.trim())
       && activeContinuation === quiet.continuation;
-    const leadMilestoneQuiet = parentLead?.childReportMode === "on_milestone" && isIntermediateTurn;
+    const leadMilestoneQuiet = parentReportMode === "on_milestone" && isIntermediateTurn;
     const quietProgress = !alertArmed && (explicitQuietProgress || leadMilestoneQuiet);
     if (quietProgress) spawnCompletion.quietProgress = true;
     if (quiet?.turnId === resolvedTurnId) delete child.quietReport;
     const effectiveSummary = alertArmed && alert?.reason?.trim()
       ? `${LEAD_CHILD_ALERT_PREFIX}${alert.reason.trim()}]\n\n${summary}`
       : summary;
+    if (alertArmed) spawnCompletion.alertParent = true;
     if (effectiveSummary !== summary) spawnCompletion.summary = effectiveSummary;
     const wakeText = composeChildWakeText({ childTitle, childSessionId, relinkNote, summary: effectiveSummary });
     const ctoPrNumber = takenOver ? null : readChildPullRequestNumber(child.session.completion, summary);
@@ -67489,10 +67310,11 @@ export function createAgentChatService(args: {
         })
         .finally(() => externalNoticesInFlight.delete(noticeKey));
     }
-    // The same turn already being delivered answers nothing; let the outbox
-    // try again rather than wait on a callback that never comes.
+    // The same turn already being delivered (or held for a busy Lead) answers
+    // nothing; let the outbox try again rather than wait on a callback that
+    // never comes. Not `failed`: this machine is not dark for its other reports.
     const inFlightKey = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
-    if (spawnCompletionDeliveriesInFlight.has(inFlightKey)) return Promise.resolve("failed");
+    if (spawnCompletionDeliveriesInFlight.has(inFlightKey)) return Promise.resolve("pending");
     return new Promise((resolve) => {
       deliverChildCompletionToParent({
         ...wake,
@@ -67503,6 +67325,10 @@ export function createAgentChatService(args: {
         onDeliveryFailed: () => resolve("failed"),
         // As the hold above: the move began sending meanwhile.
         onHeldForMove: () => resolve("pending"),
+        // `pending`, not `delivered`: the hold is in memory, so the sender
+        // keeps its copy until the Lead really has the report. A Lead's turn
+        // outlasts a remote call, and would block every report behind this one.
+        onHeldByLead: () => resolve("pending"),
         onDelivered: () => resolve("delivered"),
       });
     });
@@ -67823,6 +67649,8 @@ export function createAgentChatService(args: {
     refuseFreeModelUnderParent?: boolean;
     /** Set by `createSession`: invoked only when a brand-new session commits (never on an idempotent replay). */
     onNewSessionCommitted?: () => void;
+    /** With a parent on another machine that is a DAEX Lead: how it wants this chat's reports (`cloudGrantReportMode`). */
+    childReportMode?: LeadChildReportMode;
   };
 
   /**
@@ -68010,6 +67838,8 @@ export function createAgentChatService(args: {
     orchestrationParentSessionId: requestedOrchestrationParentSessionId,
     spawnKind: rawSpawnKind,
     workGroup: requestedWorkGroup,
+    lead: requestedLead,
+    childReportMode: requestedChildReportMode,
     idempotencyKey,
     runtimeActor,
     rememberLaunchDefaults: rememberAsLaunchDefaults,
@@ -68064,6 +67894,11 @@ export function createAgentChatService(args: {
     const requestedSpawnKind = rawSpawnKind ?? (normalizedParentSessionId ? "subagent" : undefined);
     if (!normalizedParentSessionId && requestedSpawnKind) {
       throw new Error("spawnKind requires orchestrationParentSessionId.");
+    }
+    // A personal chat and a scout's own thread are never Leads.
+    const initialLead = surface === "personal" || identityKey ? null : normalizeSessionLeadConfig(requestedLead);
+    if (requestedLead && !initialLead && surface !== "personal" && !identityKey) {
+      throw new AdeExpectedError("lead must be a valid Lead configuration.", "user");
     }
     const createAttachmentRoots = validatePersonalAttachmentRoots(requestedAttachmentRoots, personalHostPathContext());
     if (createAttachmentRoots?.length && surface !== "personal") {
@@ -68725,6 +68560,13 @@ export function createAgentChatService(args: {
             sessionService.setWorkGroup(sessionId, planned.group);
           }
         }
+      }
+      // With the row, before any turn can start: the first one then has the Lead's instructions.
+      if (initialLead) leadAvatars.createAs(sessionId, initialLead);
+      const childReportMode = readLeadChildReportMode(requestedChildReportMode);
+      const externalParent = childReportMode && normalizedParentSessionId ? externalChatContext(normalizedParentSessionId) : null;
+      if (externalParent && normalizedParentSessionId) {
+        rememberExternalChat(normalizedParentSessionId, { ...externalParent, childReportMode });
       }
     }
 
@@ -99997,7 +99839,7 @@ export function createAgentChatService(args: {
         throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
       }
       if (externalEntry.parentSessionId !== args.sessionId.trim()) {
-        throw new Error("That child chat's request is no longer waiting.");
+        throw new ChildCardNotWaitingError();
       }
       const evictDeadExternalCard = (): void => {
         if (!externalMirroredChildCards.delete(trimmedItem)) return;
@@ -100012,7 +99854,7 @@ export function createAgentChatService(args: {
       const router = getExternalParentRouter();
       if (!router?.respondToExternalChildPendingInput) {
         evictDeadExternalCard();
-        throw new Error("That child chat's request is no longer waiting.");
+        throw new ChildCardNotWaitingError();
       }
       try {
         return await router.respondToExternalChildPendingInput({
@@ -100023,9 +99865,7 @@ export function createAgentChatService(args: {
           ...(isUnattributed ? { unattributed: true } : {}),
         });
       } catch (error) {
-        if (error instanceof Error && /no longer waiting/i.test(error.message)) {
-          evictDeadExternalCard();
-        }
+        if (isChildCardNotWaitingError(error)) evictDeadExternalCard();
         throw error;
       }
     }
@@ -100036,7 +99876,7 @@ export function createAgentChatService(args: {
       }
       const child = managedSessions.get(mirrored.childSessionId);
       if (!child || child.deleted || child.session.orchestrationParentSessionId?.trim() !== args.sessionId.trim()) {
-        throw new Error("That child chat's request is no longer waiting.");
+        throw new ChildCardNotWaitingError();
       }
       return await respondToInput(
         { ...args, sessionId: mirrored.childSessionId, itemId: mirrored.childItemId },
@@ -111985,7 +111825,7 @@ ${schedule.prompt}`
     requestQuietReport,
     requestAlertParent,
     setSessionLead,
-    generateLeadAvatar,
+    generateLeadAvatar: leadAvatars.generate,
     postLeadUserUpdate,
     markLeadTurnSilent,
     setParent,

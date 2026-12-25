@@ -3702,7 +3702,6 @@ export type SyncRemoteCommandAction =
   | "chat.pauseGoal"
   | "chat.resumeGoal"
   | "chat.clearGoal"
-  | "chat.leadUpdate"
   | "chat.archive"
   | "chat.unarchive"
   | "chat.delete"

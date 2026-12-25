@@ -1439,9 +1439,12 @@ struct WorkChatSessionView: View, Equatable {
   /// changes instead of the turn-end line, one working line while it runs.
   /// Every other chat leaves it nil and renders exactly as before.
   var ctoLive: CtoLiveModel? = nil
-  /// Set on a DAEX Lead's chat only. Its live status sits above the composer
+  /// Set on a Lead's chat only. Its live status sits above the composer
   /// (`leadWorkingFooter`) instead of in the thread.
   var leadConfig: SessionLeadConfig? = nil
+  /// Set when this chat runs enough threads to be offered to become a Lead.
+  var leadPromotion: WorkLeadPromotionOffer? = nil
+  var onMakeLead: (@MainActor () async -> Void)? = nil
   /// The person's reactions shown before their machine's event arrives, by
   /// reaction key. Pruned once the transcript shows the same state.
   @State var assistantReactionOverrides: [String: WorkAssistantReactionOverride] = [:]
@@ -1910,6 +1913,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.workToolsEnabled == rhs.workToolsEnabled,
           lhs.ctoLive === rhs.ctoLive,
           lhs.leadConfig == rhs.leadConfig,
+          lhs.leadPromotion == rhs.leadPromotion,
           lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
           lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
           lhs.sponsoredHoldsPhone == rhs.sponsoredHoldsPhone,
@@ -3769,6 +3773,17 @@ struct WorkChatSessionView: View, Equatable {
 
       if showsFloatingCloudErrorBanner, let errorText = errorMessageSnapshot {
         floatingCloudErrorBanner(errorText)
+      }
+
+      if let leadPromotion, let onMakeLead {
+        WorkLeadPromotionCard(
+          sessionId: session.id,
+          offer: leadPromotion,
+          enabled: !hostUnreachable,
+          onMakeLead: onMakeLead
+        )
+        // `AppStorage` keeps the key it was built with.
+        .id(session.id)
       }
 
       leadWorkingFooter

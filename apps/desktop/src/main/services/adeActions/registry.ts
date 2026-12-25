@@ -1,5 +1,5 @@
 import { isProfileProvider } from "../../../shared/providerCapabilities";
-import { normalizeLeadAvatarMaterial, normalizeSessionLeadConfig } from "../../../shared/lead";
+import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
   askBeforeSettingChange,
@@ -2902,37 +2902,17 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       };
     },
     setLead: async (args?: unknown) => {
-      const record = readObjectActionArg(args, "session.setLead");
-      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
-      const rawLead = record.lead ?? null;
-      const lead = rawLead === null ? null : normalizeSessionLeadConfig(rawLead);
-      if (rawLead !== null && !lead) {
-        throw new AdeExpectedError("session.setLead requires a valid lead configuration or null.", "user");
-      }
-      const generateAvatar = record.generateAvatar === true;
-      const avatarPrompt = typeof record.avatarPrompt === "string" ? record.avatarPrompt : null;
-      if (runtime.agentChatService?.setSessionLead) {
-        return await runtime.agentChatService.setSessionLead({
-          sessionId,
-          lead,
-          ...(generateAvatar ? { generateAvatar: true } : {}),
-          ...(record.avatarPrompt !== undefined ? { avatarPrompt } : {}),
-        });
-      }
-      return sessionService.setLead(sessionId, lead);
+      const parsed = parseSetSessionLeadArgs(args);
+      return runtime.agentChatService?.setSessionLead
+        ? await runtime.agentChatService.setSessionLead(parsed)
+        : sessionService.setLead(parsed.sessionId, parsed.lead);
     },
     generateLeadAvatar: async (args?: unknown) => {
-      const record = readObjectActionArg(args, "session.generateLeadAvatar");
-      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
+      const parsed = parseGenerateLeadAvatarArgs(args);
       if (!runtime.agentChatService?.generateLeadAvatar) {
         throw new AdeExpectedError("Chat service is unavailable on this runtime.", "user");
       }
-      return await runtime.agentChatService.generateLeadAvatar({
-        sessionId,
-        ...(record.prompt !== undefined ? { prompt: typeof record.prompt === "string" ? record.prompt : null } : {}),
-        ...(record.color !== undefined ? { color: typeof record.color === "string" ? record.color : null } : {}),
-        ...(record.material !== undefined ? { material: record.material === null ? null : normalizeLeadAvatarMaterial(record.material) } : {}),
-      });
+      return await runtime.agentChatService.generateLeadAvatar(parsed);
     },
     updateWorkGroup: (args?: unknown) => {
       const record = readObjectActionArg(args, "session.updateWorkGroup");

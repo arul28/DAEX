@@ -21,6 +21,11 @@
   height: 100%;
 }
 
+/* A flat Snow avatar is almost the color of a light surface: draw its edge. */
+[data-theme="light"] .ade-lead-avatar-host[data-lead-pale] :is(canvas, svg:not(.ade-lead-ring)) {
+  filter: drop-shadow(0 0 0.5px rgb(15 23 42 / 70%)) drop-shadow(0 0 0.5px rgb(15 23 42 / 45%));
+}
+
 /* The ring round an avatar being drawn or at work: only `transform` moves, on its own layer. */
 .ade-lead-ring {
   position: absolute;
