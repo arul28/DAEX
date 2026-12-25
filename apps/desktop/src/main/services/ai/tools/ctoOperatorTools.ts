@@ -75,6 +75,8 @@ import type {
 } from "../../../../shared/types";
 import { CTO_ARCHIVE_KINDS, CTO_TIDY_STALE_DAYS, PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types";
 import { ctoSentByMetadata } from "../../../../shared/types/chat";
+import { isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "../../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { botMayRunOnProvider } from "../../../../shared/botBrain";
 import type {
   TerminalUnwatchArgs,
@@ -567,6 +569,25 @@ function deriveChatProvider(args: { modelId?: string | null }): { provider: Agen
     return { provider: "opencode", model: args.modelId?.trim() || "" };
   }
   return resolveChatProviderForDescriptor(descriptor);
+}
+
+/**
+ * The account a chat started here for `requested` runs on, as its row names
+ * it: an email names its account, and an account that is gone means the
+ * default one (`newChatAccountId` in the chat service). The spawn guard
+ * compares it with the account of a chat stopped at its limit.
+ */
+function accountIdForSpawn(provider: string, requested: string | undefined): string | null {
+  const id = requested?.trim();
+  if (!id) return null;
+  if (!isProviderInstanceProvider(provider)) return id;
+  try {
+    const store = getMachineProviderInstanceStore();
+    const found = store.resolve(provider, id);
+    return (found.fellBack ? store.resolve(provider, undefined) : found).instance.id;
+  } catch {
+    return id;
+  }
 }
 
 /**
@@ -1698,7 +1719,8 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
-        instanceId: instanceId?.trim() || null,
+        // Another machine's account ids are its own: only one used here is looked up here.
+        instanceId: isRemote ? instanceId?.trim() || null : accountIdForSpawn(resolved.provider, instanceId),
         targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: isPrimaryHelperTarget,
