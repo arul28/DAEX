@@ -820,8 +820,10 @@ due there does the same and starts no turn. DAEX lists the rows it paused
 (`freeModelPausedWork`), and a switch to any other model lifts those. A chat or
 a row that the person paused stays paused, and timers made on another computer
 still wait for the person's Resume. DAEX's own continues are not armed there:
-after a restart the hold is `free_model` (`restartResumeHold`), and a usage
-limit shows no resume time.
+after a restart the hold is `free_model` (`restartResumeHold`), a usage limit
+shows no resume time, and a fallback chain that ends there stops. After a limit
+or a model move, the chat's own continue goes before an overdue wake
+(`shouldDefer`).
 
 ### Schedule teardown
 
@@ -1359,7 +1361,8 @@ maximum context; the running thread's reported limit is authoritative. See
   children at shutdown, and the next start reaps what a crashed brain left. On
   Windows a brain crash ends Claude but not what Claude started, so 30 seconds
   after that start it also stops the dead Claude's own children, found by parent
-  pid and start time (`killOrphansOfDeadWindowsProcesses`).
+  pid and start time (`killOrphansOfDeadWindowsProcesses`). The chat continues
+  after that, so its agent never finds a command that DAEX is about to stop.
 - Hook events, progress summaries, prompt suggestions, file checkpointing and
   all skills are on. Retry/refusal/notification events become `system_notice`
   rows; `TaskCreate`/`TaskUpdate` become `todo_update`.

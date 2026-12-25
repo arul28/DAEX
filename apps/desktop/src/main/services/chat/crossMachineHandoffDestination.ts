@@ -214,7 +214,7 @@ export type CrossMachineHandoffDestinationDeps<TManaged extends { session: Agent
   /** A failed step ends in the progress it returns, not in a throw. */
   runLaneSetup: ((laneId: string) => Promise<LaneEnvInitProgress>) | null | undefined;
   /** The scheduler once it has loaded; null when this host has none. */
-  scheduledWork: () => Promise<Pick<ChatScheduledWorkScheduler, "upsert"> | null>;
+  scheduledWork: () => Promise<Pick<ChatScheduledWorkScheduler, "upsert" | "list"> | null>;
   chat: {
     /** The chat's session row, when it is an ADE chat of this project. */
     readChatRow: (sessionId: string) => { laneId: string; archivedAt?: string | null } | null;
@@ -786,9 +786,15 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
     if (!capsule.scheduledWork?.length) return;
     const scheduler = await deps.scheduledWork();
     if (!scheduler) throw new Error("Scheduled work is not ready yet. Try the handoff again in a moment.");
+    // A chat that comes back finds the rows its move away cancelled here. A row
+    // that ran or finished since stays as it is when this step runs again.
+    const cancelledHere = new Set(scheduler.list(destinationSessionId)
+      .filter((schedule) => schedule.status === "cancelled").map((schedule) => schedule.id));
     for (const [index, item] of capsule.scheduledWork.entries()) {
+      const id = item.id?.trim() || crossMachineScheduledWorkId(capsule.handoffId, index);
       await scheduler.upsert({
-        id: item.id?.trim() || crossMachineScheduledWorkId(capsule.handoffId, index),
+        ...(cancelledHere.has(id) ? { status: "scheduled", pausedFlag: false, ...(item.kind === "cron" ? { fireAt: undefined } : {}) } : {}),
+        id,
         sessionId: destinationSessionId,
         kind: item.kind,
         prompt: item.prompt,

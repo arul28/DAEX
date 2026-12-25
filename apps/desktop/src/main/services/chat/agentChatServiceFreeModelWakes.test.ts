@@ -49,25 +49,34 @@ describe("scheduled wakes on a DAEX Free Model", () => {
       },
       cron: () => scheduledWork.readState()!.schedules.find((row) => row.id === item.id)!,
       pausedNotices: () => events.filter(({ event }) => event.type === "system_notice" && /wake-ups are paused/.test(event.message)),
-      failedTurns: () => events.filter(({ event }) => event.type === "status" && event.turnStatus === "failed"),
+      turns: () => events.filter(({ event }) => event.type === "status"),
     };
   };
 
   it.each([
-    ["wake", {}],
+    ["wake an older build left armed", {}, { modelId: FREE_MODEL_ID }],
     // Its check wakes only on news, so most of its runs start no turn.
-    ["wake with a check", { check: "echo same" }],
-  ])("stops a recurring %s an older build left armed there, after one notice and no failed turn", async (_label, stored) => {
+    ["wake with a check", { check: "echo same" }, { modelId: FREE_MODEL_ID }],
+    // The send itself moves the chat, after it allowed the wake on the backup.
+    ["wake that takes the chat back from its backup", {}, {
+      fallbackChain: { steps: [{ provider: "opencode", modelId: PAID_MODEL_ID }], end: "wait", returnWhenReset: true },
+      fallbackChainState: {
+        stepIndex: 0,
+        origin: { provider: "opencode", modelId: FREE_MODEL_ID, model: FREE_MODEL_ID },
+        returnAt: new Date(SCHEDULE_TEST_START).toISOString(),
+      },
+    }],
+  ])("stops a recurring %s there, after one notice and no turn", async (_label, stored, persisted) => {
     const chat = await setUp();
     chat.service.forceDisposeAll();
-    writePersistedChatState(chat.sessionId, { ...readPersistedChatState(chat.sessionId), modelId: FREE_MODEL_ID });
+    writePersistedChatState(chat.sessionId, { ...readPersistedChatState(chat.sessionId), ...persisted });
     const service = chat.restart(stored);
 
     await vi.advanceTimersByTimeAsync(3 * HOUR_MS);
 
     expect(chat.cron().status).toBe("paused");
     expect(chat.pausedNotices()).toHaveLength(1);
-    expect(chat.failedTurns()).toEqual([]);
+    expect(chat.turns()).toEqual([]);
     // No next wake: a cloud computer may sleep.
     expect((await service.getSessionSummary(chat.sessionId))?.nextWakeAt ?? null).toBeNull();
     // Nothing starts it again there.

@@ -86,6 +86,8 @@ export type ClaudeSubprocessRecord = ClaudeSubprocessMetadata & {
   createdAt: string;
   /** Windows: when a start first found this process and its owner gone (`WINDOWS_GONE_RECORD_KEEP_MS`). */
   goneSinceMs?: number;
+  /** Windows, with `goneSinceMs`: the owner crashed, and was last known alive then (`reapWindowsOrphans`). */
+  ownerAliveUntilMs?: number;
 };
 
 /**
@@ -100,6 +102,8 @@ const WINDOWS_GONE_RECORD_KEEP_MS = 60 * 60_000;
  * them; it replaces this brain within that time.
  */
 const WINDOWS_ORPHAN_REAP_DELAY_MS = 30_000;
+/** The time that cleanup may take before a cut-off chat continues. */
+const WINDOWS_ORPHAN_REAP_SETTLE_MS = 3_000;
 
 type ClaudeChildProcess = ChildProcessByStdio<Writable, Readable, Readable>;
 
@@ -310,7 +314,7 @@ export function createClaudeSubprocessReaper(args: {
   /** POSIX identity/process-group probe; overridable for the same reason. */
   readProcessInfo?: (pid: number) => PosixProcessInfo | null;
   /** The brain whose crash this one started after, or null after any orderly stop (see `reapWindowsOrphans`). */
-  crashedOwner?: () => { pid: number; lastAliveMs: number } | null;
+  crashedOwner?: () => { pid: number; lastAliveMs?: number } | null;
 }) {
   const logger = args.logger;
   const platform = args.platform ?? process.platform;
@@ -515,6 +519,19 @@ export function createClaudeSubprocessReaper(args: {
   };
 
   /**
+   * Windows: the record of a Claude that is gone, as it stays on the list: until
+   * its orphans are stopped (`reapWindowsOrphans`), or for an hour. Null: drop it.
+   */
+  const keptGoneRecord = (record: ClaudeSubprocessRecord): ClaudeSubprocessRecord | null => {
+    const goneSinceMs = record.goneSinceMs ?? Date.now();
+    const ownerAliveUntilMs = record.ownerAliveUntilMs
+      ?? (record.ownerPid === crashedOwner?.pid ? crashedOwner.lastAliveMs : undefined);
+    if (Date.now() - goneSinceMs >= WINDOWS_GONE_RECORD_KEEP_MS) return null;
+    if (ownerAliveUntilMs == null && record.pid === process.pid) return null;
+    return { ...record, goneSinceMs, ...(ownerAliveUntilMs != null ? { ownerAliveUntilMs } : {}) };
+  };
+
+  /**
    * Windows: stop what a crashed brain's Claude left running. Node puts each
    * child in a job object that ends it with the brain, but the child's own
    * children leave that job at once. So a crash ends Claude and leaves its MCP
@@ -522,31 +539,28 @@ export function createClaudeSubprocessReaper(args: {
    * the tree from. DAEX makes no job for the whole tree: an update, an
    * installer or a brain started from a chat must outlive this process.
    *
-   * Only after a crash, for the same reason: an update that stops the brain
-   * on purpose may run in one of these trees.
+   * Only in a brain that started after a crash, for the same reason: an update
+   * that stops the brain on purpose may run in one of these trees.
    */
-  const reapWindowsOrphans = (leaders: readonly ClaudeSubprocessRecord[], reason: string): void => {
-    const owner = crashedOwner;
-    const dead = owner
-      ? leaders
-        .filter((record) => record.ownerPid === owner.pid && Number.isFinite(Date.parse(record.createdAt)))
-        .map((record) => ({ pid: record.pid, aliveFromMs: Date.parse(record.createdAt), aliveUntilMs: owner.lastAliveMs }))
-      : [];
-    if (dead.length === 0) return;
-    setTimer(() => {
-      void killOrphansOfDeadWindowsProcesses(dead, { logger }).then((pids) => {
-        logger[pids.length > 0 ? "warn" : "debug"]("agent_chat.claude_subprocess_orphans_reaped", {
-          reason,
-          leaders: dead.map(({ pid }) => pid),
-          pids,
-        });
-      }, (error: unknown) => {
-        logger.warn("agent_chat.claude_subprocess_orphan_reap_failed", {
-          reason,
-          error: error instanceof Error ? error.message : String(error),
-        });
+  const reapWindowsOrphans = (): void => {
+    const records = readRegistry();
+    const due = records.filter((record) => record.ownerAliveUntilMs != null);
+    if (due.length === 0) return;
+    // Off the list first: each open project has a reaper, and one cleanup is enough.
+    writeRegistry(records.filter((record) => record.ownerAliveUntilMs == null));
+    const leaders = due.map(({ pid }) => pid);
+    void killOrphansOfDeadWindowsProcesses(due.map((record) => ({
+      pid: record.pid,
+      aliveFromMs: Date.parse(record.createdAt),
+      aliveUntilMs: record.ownerAliveUntilMs ?? 0,
+    })), { logger }).then((pids) => {
+      logger[pids.length > 0 ? "warn" : "debug"]("agent_chat.claude_subprocess_orphans_reaped", { leaders, pids });
+    }, (error: unknown) => {
+      logger.warn("agent_chat.claude_subprocess_orphan_reap_failed", {
+        leaders,
+        error: error instanceof Error ? error.message : String(error),
       });
-    }, WINDOWS_ORPHAN_REAP_DELAY_MS).unref?.();
+    });
   };
 
   const terminatePid = (record: ClaudeSubprocessRecord, reason: string): void => {
@@ -582,7 +596,8 @@ export function createClaudeSubprocessReaper(args: {
               });
             }
             removeMatchingRegistryRecord(record);
-            reapWindowsOrphans([record], reason);
+            const kept = keptGoneRecord(record);
+            if (kept) writeRegistry([...readRegistry(), kept]);
             return;
           }
           logger.warn("agent_chat.claude_subprocess_terminate", {
@@ -668,7 +683,6 @@ export function createClaudeSubprocessReaper(args: {
     if (!registryPath) return;
     const records = readRegistry();
     const survivors: ClaudeSubprocessRecord[] = [];
-    const goneLeaders: ClaudeSubprocessRecord[] = [];
     for (const record of records) {
       if (record.ownerPid === process.pid) {
         survivors.push(record);
@@ -681,20 +695,18 @@ export function createClaudeSubprocessReaper(args: {
       // Once seen gone, a process that has the pid now is another one: never
       // stopped from this record. Our own pid is such a reused one too.
       if (isWindows && (record.goneSinceMs != null || record.pid === process.pid || !isPidAlive(record.pid))) {
-        const goneSinceMs = record.goneSinceMs ?? Date.now();
-        if (record.ownerPid === crashedOwner?.pid) goneLeaders.push(record);
-        else if (record.pid !== process.pid && Date.now() - goneSinceMs < WINDOWS_GONE_RECORD_KEEP_MS) {
-          survivors.push({ ...record, goneSinceMs });
-        }
+        const kept = keptGoneRecord(record);
+        if (kept) survivors.push(kept);
         continue;
       }
       terminatePid(record, reason);
     }
     writeRegistry(survivors.filter((record) => !live.has(record.pid)));
-    reapWindowsOrphans(goneLeaders, reason);
   };
 
   reapStaleRegistry("startup");
+  const orphanReapAtMs = Date.now() + WINDOWS_ORPHAN_REAP_DELAY_MS;
+  if (crashedOwner) setTimer(reapWindowsOrphans, WINDOWS_ORPHAN_REAP_DELAY_MS).unref?.();
 
   const unregister = (pid: number, reason: string): void => {
     const entry = live.get(pid);
@@ -948,6 +960,15 @@ export function createClaudeSubprocessReaper(args: {
     reapForSession,
     reapAll,
     reapStaleRegistry,
+    /**
+     * When a chat that a crash cut off may continue: after what its dead Claude
+     * left is stopped (`reapWindowsOrphans`), or its agent finds a command still
+     * running and then loses it. 0 when nothing of it waits for that.
+     */
+    continueAfterMs: (sessionId: string): number =>
+      crashedOwner && readRegistry().some((record) => record.sessionId === sessionId && record.ownerAliveUntilMs != null)
+        ? orphanReapAtMs + WINDOWS_ORPHAN_REAP_SETTLE_MS
+        : 0,
     /** Whether ADE itself signalled one of this chat's processes at or after `sinceMs`. */
     terminatedByAdeSince: (sessionId: string, sinceMs: number): boolean =>
       (adeTerminatedAt.get(sessionId) ?? Number.NEGATIVE_INFINITY) >= sinceMs,

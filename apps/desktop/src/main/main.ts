@@ -11921,6 +11921,7 @@ app.whenReady().then(async () => {
             projectName,
             projectRoot,
             ...(chat.continueHold !== undefined ? { continueHold: chat.continueHold } : {}),
+            ...(chat.continueHold === "free_model" ? { resumable: false } : {}),
           });
         }
       } catch (error) {
