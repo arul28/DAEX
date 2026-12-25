@@ -373,23 +373,25 @@ export function BudgetCapEditor({
 
         {validationError || saveError ? <InlineErrorNotice id="settings-budget-cap-save" message={validationError ?? saveError!} /> : null}
 
-        {/* Only while the draft differs: a half-typed cap must not stop agents,
-            so it is saved by hand. */}
-        {changed || saving ? (
+        {/* Only while the draft differs, or when a failed save/cleanup can be retried:
+            a half-typed cap must not stop agents, so it is saved by hand. */}
+        {changed || saving || Boolean(saveError) ? (
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button
-              type="button"
-              className="ade-modern-btn"
-              onClick={() => {
-                setCaps(toDrafts(rules));
-                setOpenIds(new Set());
-                setValidationError(null);
-                setDirty(false);
-              }}
-              disabled={saving}
-            >
-              Reset
-            </button>
+            {changed ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                onClick={() => {
+                  setCaps(toDrafts(rules));
+                  setOpenIds(new Set());
+                  setValidationError(null);
+                  setDirty(false);
+                }}
+                disabled={saving}
+              >
+                Reset
+              </button>
+            ) : null}
             <button
               type="button"
               className="ade-modern-btn"
@@ -414,7 +416,7 @@ export function BudgetCapEditor({
               }}
               disabled={saving || !onSave}
             >
-              {saving ? "Saving…" : "Save"}
+              {saving ? "Saving…" : changed ? "Save" : "Try again"}
             </button>
           </div>
         ) : null}
@@ -550,6 +552,7 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
   const [status, setStatus] = useState<"loading" | "ready" | "failed" | "unavailable">("loading");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingAliasCleanup, setPendingAliasCleanup] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
@@ -593,7 +596,9 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       } catch (caught) {
         if (cancelled) return;
         setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not load the spend cap.`);
-        setStatus("failed");
+        // Once the editor has loaded, keep status "ready" across transient refresh
+        // failures (for example after a partial save) so Save retries still work.
+        setStatus((current) => (current === "ready" ? "ready" : "failed"));
       }
     })();
     return () => { cancelled = true; };
@@ -613,6 +618,7 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
     setSaving(true);
     setError(null);
     let wroteAny = false;
+    let inAliasCleanup = false;
     try {
       const before = loaded?.rules ?? [];
       const rowsOf = (list: readonly CountedSpendCapRule[], counts: SpendCapCounts) => list.filter((rule) => rule.counts === counts);
@@ -642,15 +648,22 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       }
       // Older addresses of a renamed repository hold no cap of their own any
       // more. One left behind comes back when the new address is empty, so a
-      // failed removal fails the save, and Save tries again.
-      for (const scope of projectChanged ? keysId.split("\n").slice(1) : []) {
-        const removed = await store.remove?.({ scope, key: SPEND_CAP_SETTING_KEY });
-        if (removed && !removed.ok) throw new Error(removed.message);
-        if (removed) wroteAny = true;
+      // failed removal fails the save, and Save/Try again retries cleanup.
+      const legacyScopes = projectChanged || pendingAliasCleanup ? keysId.split("\n").slice(1) : [];
+      if (legacyScopes.length > 0) {
+        inAliasCleanup = true;
+        for (const scope of legacyScopes) {
+          const removed = await store.remove?.({ scope, key: SPEND_CAP_SETTING_KEY });
+          if (removed && !removed.ok) throw new Error(removed.message);
+          if (removed) wroteAny = true;
+        }
+        inAliasCleanup = false;
       }
+      setPendingAliasCleanup(false);
       void store.sync?.();
       setReloadNonce((value) => value + 1);
     } catch (caught) {
+      if (inAliasCleanup) setPendingAliasCleanup(true);
       setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not save the spend cap.`);
       // If an earlier scope write succeeded before a later one failed, reload
       // the true server state so Reset and dirty checks stay accurate.
@@ -658,11 +671,21 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
     } finally {
       setSaving(false);
     }
-  }, [keysId, loaded, status, writeKey]);
+  }, [keysId, loaded, pendingAliasCleanup, status, writeKey]);
 
   if (status === "unavailable") return <ComputerSpendCap reason="account_unavailable" />;
   if (status === "loading" && !loaded) return <BudgetLoading />;
-  if (status === "failed" && !loaded) return <BudgetLoadFailed message={error} onRetry={() => setReloadNonce((value) => value + 1)} />;
+  if (status === "failed" && !loaded) {
+    return (
+      <BudgetLoadFailed
+        message={error}
+        onRetry={() => {
+          setError(null);
+          setReloadNonce((value) => value + 1);
+        }}
+      />
+    );
+  }
   return (
     <BudgetCapEditor
       rules={loaded?.rules ?? []}
