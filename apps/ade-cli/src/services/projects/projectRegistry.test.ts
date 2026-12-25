@@ -11,6 +11,7 @@ import {
 } from "./projectRegistry";
 import { findProjectHome, openProjectHome } from "./projectHome";
 import { createTestDirectoryLink, removeTestTree } from "../../test/filesystem";
+import { connectSentry, type SentryApi } from "../../../../desktop/src/shared/sentry/capture";
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
 
@@ -835,17 +836,49 @@ describe("ProjectRegistry", () => {
       expect(journal).not.toContain('"lockWaitMs":null');
     });
 
-    it("keeps an old project id working after the folder resolves to a new one", () => {
+    /** A list that stored `heldId` for a folder whose id is now a different hash, and what Sentry gets. */
+    function makeChangedId(heldId: string) {
       const { layout, makeProject } = makeRegistry("ade-project-registry-id-change-");
       const project = makeProject("project");
-      // A window or phone holds the id the list stored. The folder now
-      // resolves differently, so its id is a different hash.
-      const heldId = "project_000000000000000000c0ffee";
       fs.writeFileSync(layout.projectsPath, JSON.stringify({
         version: 2,
         projects: [{ projectId: heldId, rootPath: project, displayName: "project", addedAt: 1, lastOpenedAt: 1,
           gitOriginUrl: null, catalogVisibility: "recent", registrationSource: "desktop" }],
       }));
+      const captureException = vi.fn();
+      const scope = { setTag: vi.fn(), setExtras: vi.fn(), setFingerprint: vi.fn(), setLevel: vi.fn() };
+      connectSentry({
+        withScope: (callback) => callback(scope),
+        captureException,
+        addBreadcrumb: vi.fn(),
+        logger: { warn: vi.fn(), error: vi.fn() },
+      } satisfies SentryApi);
+      return { layout, project, captureException, scope };
+    }
+
+    afterEach(() => connectSentry(null as unknown as SentryApi));
+
+    it("files an issue when a changed id could not be mapped to the new one", () => {
+      const heldId = "project_000000000000000000badbad";
+      const { layout, captureException, scope } = makeChangedId(heldId);
+      // The alias file cannot be written: a folder stands where it goes.
+      fs.mkdirSync(path.join(layout.adeDir, "project-aliases.json"));
+      const registry = new ProjectRegistry(layout);
+
+      registry.list();
+
+      expect(registry.resolveMovedProjectId(heldId)).toBeNull();
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(scope.setExtras).toHaveBeenCalledWith(expect.objectContaining({
+        storedId: heldId,
+        failure: expect.stringMatching(/^alias_write_failed:/),
+      }));
+    });
+
+    it("keeps an old project id working after the folder resolves to a new one, without an issue", () => {
+      // A window or phone holds the id the list stored.
+      const heldId = "project_000000000000000000c0ffee";
+      const { layout, project, captureException } = makeChangedId(heldId);
       const registry = new ProjectRegistry(layout);
 
       const [record] = registry.list();
@@ -856,6 +889,9 @@ describe("ProjectRegistry", () => {
       // The next write stores the new id; the alias still answers for the old one.
       registry.touch(record!.projectId);
       expect(new ProjectRegistry(layout).resolveMovedProjectId(heldId)).toBe(record?.projectId);
+      expect(captureException).not.toHaveBeenCalled();
+      const journal = fs.readFileSync(path.join(layout.adeDir, "projects.journal.jsonl"), "utf8");
+      expect(journal).toContain('"op":"id_changed"');
     });
   });
 });
