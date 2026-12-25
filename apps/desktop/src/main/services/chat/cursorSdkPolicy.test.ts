@@ -500,6 +500,8 @@ describe("Cursor SDK policy", () => {
         // A here-document that the command around it reads.
         `rm -f $(true; tee f <<'E'\ncd ${app}\nE\n)`, `rm -f $(true; cat <<'E'; : > f\ncd ${app}\nE\n)`, `cd ${sub} && rm -f $(true; bash <<'E'\npwd\nE\n)`,
         `cat > f <<'E'\ncd ${app}\nE\nrm -f $(cat f)`, `cat > f <<'E'\ncd ${app}\nE\nx\\args rm -f < f`,
+        // `git` can run another program: `hash -p` in bash, `hash git=…` in zsh.
+        ...["hash -p ./x git", "hash -r -p ./x git", "hash -rp ./x git", "hash -p./x git", "hash >log -p ./x git", "hash git=./x", "BASH_CMDS[git]=./x", "echo $(( $(git config alias.x !true) ))", "cat <<E\n$(git config alias.x '!rm')\nE"].map((change) => `${change}\ngit -C ${app} x`),
         `ls # x\\\n${app}/../notes`, `: # x\\\nrm -f ${app}`, `cd ${sub} # x\\\npwd | xargs rm -f`,
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
@@ -507,7 +509,7 @@ describe("Cursor SDK policy", () => {
         `cd ${sub} && git log --format=%cd`, `cd ${sub} && node -e "i%=2"`, `cd ${sub} && ls packages/gl`, `cd ${sub}; ls | % { $_.Name }`,
         `cd ${sub} && docker run -v "$PWD:/app" x`, `cd ${sub} && grep -rn "pwd" src | head`, `echo "$(date "+%d")"; cd ${sub} && pwd`,
         // A search text and a commit message define no command.
-        `cd ${app} && grep -rn 'foo()' src`, `cd ${app} && git add . && git commit -m "fix: call foo() once"`, `git -C ${app} grep -n 'function foo'`, `cd ${app} && rg alias .`, `cd ${app} && ENV=test npm test`,
+        `cd ${app} && grep -rn 'foo()' src`, `cd ${app} && git add . && git commit -m "fix: call foo() once"`, `git -C ${app} grep -n 'function foo'`, `cd ${app} && rg alias .`, `hash -r; git -C ${app} status`, `grep hash -p src; git -C ${app} status`, `echo "$(( $(date +%s) / 60 ))"; git -C ${app} status`, `cd ${app} && ENV=test npm test`,
         // A backslash at the line end, a comment and a here-document are of a POSIX shell only.
         ...(process.platform === "win32" ? [] : [
           `npm run build && \\\ncd ${sub}`, `# it's here\ncd ${sub} && npm test`, `cat <<E\nit's\nE\ncd ${sub} && npm test`,
@@ -544,7 +546,7 @@ describe("Cursor SDK policy", () => {
   it.skipIf(process.platform === "win32")("judges the words that the programs get, however the command writes them", () => {
     withLinkedLane(({ root, lane, shell }) => {
       fs.mkdirSync(path.join(lane, ".daex", "secrets"), { recursive: true });
-      fs.symlinkSync(path.join(root, "new"), path.join(lane, "outside"));
+      for (const link of ["outside", "\u00e9link"]) fs.symlinkSync(path.join(root, "new"), path.join(lane, link));
       const answers = (commands: string[]) => commands.map((command) => [command, shell(command)]);
       const all = (commands: string[], answer: string) => commands.map((command) => [command, answer]);
       const leaves = [
@@ -554,6 +556,12 @@ describe("Cursor SDK policy", () => {
         "echo x > \\outside", 'echo x > "out"side', "echo x > o'utsid'e", "echo x > $'\\x6futside'", "bash -c 'echo x > out'side", "b\\ash -c 'cat ../notes'",
         "cat <<'E' > f\nit's\nE\necho x > \\outside", 'cat .daex/"secrets"/key', 'cat ."./notes"',
         "`echo x > \\outside`", "a=($(echo x > \\outside))", 'x="${y:-$(echo x > \\outside)}"', 'echo ${x:-$(echo x > "out"side)}', 'echo "$(( $(cat ../notes) + 1 ))"', "cat <<E\n`echo x > outside`\nE", "cat <<E\n'$(echo x > \\outside)'\nE", 'echo "$((echo a) | cat .\"./notes\")"',
+        // After a NUL, bash leaves out the rest of the quote and zsh the rest of the word.
+        "echo x > outside$'\\x00'", "echo x > out$'\\x00'side", "echo x > outside$'\\0'a", "echo x > outside$'\\u0000'a", "cat .daex/sec$'\\x00'rets/key", "cat .daex/secrets$'\\0'/key", "bash$'\\0'x -c 'cat ../notes'",
+        "echo x > $'\\xc3\\xa9link'", "echo x > $'\\xc3'$'\\xa9link'", "bash -c $'cat\\t../notes'",
+        // The lines of a script that the same command can run.
+        "cat > run.sh <<'E'\necho x > \"out\"side\nE\nbash run.sh", "cat > run.sh <<'E'\ncat .daex/sec\"ret\"s/key\nE\nbash run.sh", "cat > run.sh <<'E'\ncat .\\\n./notes\nE\nbash run.sh",
+        "cat > run.sh <<'E'\nD=$(date)\necho x > $'out\\x73ide'\nE\nbash run.sh", "cat <<'E' | bash\necho x > $'out\\x73ide'\nE", "cat > run.sh <<'E' && bash run.sh\necho x > \"out\"side\nE", "cat > run.sh <<E\necho x > \\\\outside\nE\nbash run.sh", "bash -c \"cat > run.sh <<'E'\necho x > 'out'side\nE\"; bash run.sh",
         "rm \"$(cat <<'E'\n../notes\nE\n)\"", "bash -c \"$(cat <<'E'\necho x > \\outside\nE\n)\"", 'git commit -m "$(cat <<E\n$(cat ../notes)\nE\n)"',
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
@@ -563,8 +571,11 @@ describe("Cursor SDK policy", () => {
         // The output of a command is a part of the word around it.
         "git commit -m \"$(cat <<'E'\nfix: it's /api/users\nE\n)\"", 'gh pr create --body "$(cat <<E\n- GET /api/users: \\`ok\\`\nE\n)"',
         'cat "$(git rev-parse --show-toplevel)/package.json"', 'rm -rf "$(pwd)/dist"', 'echo "$((x / 2))"', 'echo "$(( $(date +%s) / 60 ))"', 'echo "$(git status 2>/dev/null)"',
+        // A NUL at the end of a word changes nothing.
+        "find . -print0 | while IFS= read -r -d $'\\0' f; do echo \"$f\"; done", "echo x > new.txt$'\\0'",
+        "cat > run.sh <<'EOF'\necho hello\nEOF", "cat > run.sh <<'EOF'\n# it's fine\necho \"a > outside\" > new.txt\nEOF\nbash run.sh",
         // Reading it must not take longer with the square of its length.
-        `cat > a.txt <<'E'\n${"-".repeat(300_000)}\nE`,
+        `cat > a.txt <<'E'\n${"-".repeat(300_000)}\nE`, `cat > a.txt <<'E'\n${"-".repeat(300_000)}\nE\nls`,
       ];
       expect(answers(stays)).toEqual(all(stays, "ask"));
     });
@@ -589,6 +600,30 @@ describe("Cursor SDK policy", () => {
       expect(commands.map((command) => [command, shell(command)])).toEqual(commands.map((command) => [command, "ask"]));
       const others = [`cd /d ${app} && cd > p`, `cd ${sub}\nRemove-Item -Force $$`, `cd ${sub}; { cd; } | xargs rm`, `cmd /c "echo&cd..&del,notes"`, `cmd /c cd /d ${sub} && cd ..`, `git.exe rm -- -C ${app}`, `cmd /c rmdir ${app}`, `cd ${sub} && cd.. && del notes`, "cd.. && del notes", "cd\\ && del notes", `cd ${sub} && del %cd%`, `cd ${sub}; rm (pwd)`];
       expect(others.map((command) => [command, shell(command)])).toEqual(others.map((command) => [command, "deny"]));
+    });
+  });
+
+  // WINDOWS-GATE: Git Bash and PowerShell run a `$(…)` in `"…"`, and `\` is a part of a path.
+  it.runIf(process.platform === "win32")("judges the commands in a double-quoted text on Windows, and not the text around them", () => {
+    withLinkedLane(({ root, lane, shell }) => {
+      fs.mkdirSync(path.join(lane, ".daex", "secrets"), { recursive: true });
+      fs.symlinkSync(path.join(root, "new"), path.join(lane, "outside"), "junction");
+      const answers = (commands: string[]) => commands.map((command) => [command, shell(command)]);
+      const all = (commands: string[], answer: string) => commands.map((command) => [command, answer]);
+      const leaves = [
+        'echo "$(echo x > outside)"', 'echo "$(cat ..\\notes)"', 'echo "$(cat ../notes)"', 'echo "$(cat .daex\\secrets\\key)"', 'echo "$(Get-Content C:\\Windows\\win.ini)"', 'echo "`cat ../notes`"',
+        'echo "$(rm -r / 1)"', 'echo "$(cat ".daex\\sec"rets\\key)"', 'echo "a $(echo "b $(cat ..\\notes)")"', 'echo "$(cat ..\\no`tes)"', "echo x > out$'\\0'side",
+        // An apostrophe in a comment or in a here-string opens no quote.
+        '# it\'s\necho "$(cat ..\\notes)"', '<# it\'s #>\necho "$(cat ..\\notes)"', "@'\nit's\n'@; echo \"$(cat ..\\notes)\"",
+      ];
+      expect(answers(leaves)).toEqual(all(leaves, "deny"));
+      const stays = [
+        "git commit -m \"$(cat <<'EOF'\nfix: it's /api/users, see `0156` and ../a\nEOF\n)\"", 'git commit -m "fix: x`nSee /api/users"',
+        'echo "$(( $(date +%s) / 60 ))"', 'echo "size: $($s / 1MB) MB"', 'echo "$(ls | tr \'\\n\' \' \')"',
+        'grep ">" outside', 'echo "a > outside"', 'echo "$(date) > outside"', 'git commit -m "docs: /api/users $(date)"', "git commit -m 'use $(cat /etc/passwd)'",
+        'echo "$(git status 2>$null)"', 'cat "$(git rev-parse --show-toplevel)/package.json"', '$x = (Get-Content src\\a.ts); echo "$($x.Length + 1)"',
+      ];
+      expect(answers(stays)).toEqual(all(stays, "ask"));
     });
   });
 

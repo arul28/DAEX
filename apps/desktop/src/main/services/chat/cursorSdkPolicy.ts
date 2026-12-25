@@ -11,7 +11,7 @@ import { pathComparisonKey } from "../shared/pathCompare";
 import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
 import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
-import { readShellText, readShellTextOfEachShell, shellTextMarks, withJoinedShellLines, type ExecutableText, type ShellText } from "./shellTextMarks";
+import { readShellText, readShellTextOfEachShell, readShellTexts, shellTextMarks, withJoinedShellLines, type DocumentScript, type ExecutableText, type ShellText } from "./shellTextMarks";
 import type {
   CursorSdkAgentMode,
   CursorSdkApprovalPolicy,
@@ -809,21 +809,25 @@ function namesItsFolder(command: string): boolean {
   });
 }
 
+/** `hash -p ./x git` (bash) and `hash git=./x` (zsh): `git` then runs `./x`. */
+const HASH_DEFINES_COMMAND = /(?<![\w-])hash\s+(?:(?:-\w+|\d?>{1,2}\s*\S+)\s+)*(?:-[a-z]*p|(?:--\s+)?[\w.-]+=)/iu;
+/** The tables of a shell with the meaning of each name: `aliases[git]=…`, `BASH_CMDS[git]=…`, and `commands[git]=…` in zsh. */
+const COMMAND_TABLE = /(?<!\w)(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[["']?(?:\$|(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)\b))/iu;
 /** `cd() { …; }`, `alias git=…`, `git config alias.x …`: a name that no longer runs its own program. For a text that a shell runs later. */
 const REDEFINES_COMMAND = new RegExp([
   /\bfunction[ \t]+[^\s(){}]/u,
   /[\w@%+:-][ \t]*\(\s*\)/u,
   /(?<![\w./-])(?:alias|doskey|[sn]al|(?:set|new)-alias)\s/u,
   /\balias\.\w/u,
-  /(?<![\w-])hash\s+-p/u,
-  /(?<!\w)(?:(?:bash_)?aliases|functions)\[/u,
+  HASH_DEFINES_COMMAND,
+  COMMAND_TABLE,
 ].map(({ source }) => source).join("|"), "iu");
 /** Commands that run a text or a file in the same shell, so a definition can be in it. */
 const RUNS_TEXT = /^(?:eval|source|\.|trap|iex|invoke-expression)$/iu;
 const DEFINES_NAME = /^(?:function|alias|doskey|[sn]al|(?:set|new)-alias)$/iu;
 /** `alias.x=!rm`, as git gets it from `-c`, from `git config` or from a variable. */
 const GIT_ALIAS = /^(?:--?[\w-]+=|\w+=)?alias\.\w/iu;
-const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions)\[|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
+const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[(?:\$|(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)\])|(?:(?:bash_)?aliases|functions|bash_cmds|commands)\+?=$|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
 /** Words that come before the command that a shell runs. */
 const NOT_THE_COMMAND = /^(?:builtin|command|exec|env|nohup|nice|time|noglob|nocorrect|coproc|then|do|else|elif|if|while|until)$/iu;
 /** The same definitions in the lines of a new file. Only one of a name that DAEX trusts with a folder counts. */
@@ -831,8 +835,8 @@ const FILE_REDEFINES_COMMAND = new RegExp([
   /(?<![\w./-])(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)[ \t]*\(\s*\)/u,
   /(?<![\w./-])(?:function|alias|doskey|[sn]al|(?:set|new)-alias)\s[^;\n]{0,200}?(?<![\w./-])(?:cd|chdir|pushd|set-location|git|pnpm|g?make|ninja|tar|builtin|command)(?![\w./-])/u,
   /(?<![\w./-])alias\.\w[\w-]*=|(?<![\w./-])alias\.\w[\w-]*\s+["']?!/u,
-  /(?<![\w-])hash\s+-p/u,
-  /(?<!\w)(?:(?:bash_)?aliases|functions)\[/u,
+  HASH_DEFINES_COMMAND,
+  COMMAND_TABLE,
   /\bGIT_CONFIG(?:_\w+)?=/u,
 ].map(({ source }) => source).join("|"), "iu");
 
@@ -861,11 +865,16 @@ function redefinesCommand(read: ExecutableText): boolean {
   /** The program that gets the words here, or null when DAEX does not know it. */
   let program: string | null = null;
   let isBegin = true;
+  /** The words of `hash`, which can give a name another program. */
+  let isHash = false;
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index]!;
     const before = words[index - 1];
     if (word.isOperator) {
-      if (SHELL_OPERATOR.test(word.text)) isBegin = true;
+      if (SHELL_OPERATOR.test(word.text)) {
+        isBegin = true;
+        isHash = false;
+      }
       continue;
     }
     // After a `(` or in a `$(…)`, another command starts.
@@ -882,8 +891,11 @@ function redefinesCommand(read: ExecutableText): boolean {
     if (CHANGES_COMMANDS.test(word.text)) return true;
     if (text[word.begin]) continue;
     if (GIT_ALIAS.test(word.text) && (program === null || /(?:^|[\\/])git(?:\.exe)?$/iu.test(program))) return true;
+    // `-r -p ./x git`, `-rp./x git`, `$x`, and `git=./x` in zsh.
+    if (isHash && /^-[A-Za-z]*p|^[^-]*[=${]/u.test(word.text)) return true;
+    if (/^hash$/iu.test(word.text) && (program === null || program === word.text)) isHash = true;
     if (program !== null) continue;
-    if (DEFINES_NAME.test(word.text) || (/^hash$/iu.test(word.text) && words[index + 1]?.text.startsWith("-p"))) return true;
+    if (DEFINES_NAME.test(word.text)) return true;
     if (RUNS_TEXT.test(word.text)) return [command, withoutQuotes(command)].some((line) => REDEFINES_COMMAND.test(line));
   }
   return false;
@@ -1102,6 +1114,12 @@ function isWrittenFile({ words, text }: ShellLine, index: number): boolean {
     && !stopsNotePromptScan(words[index] ?? "") && !(process.platform === "win32" && /^nul:?$/iu.test(words[index] ?? ""));
 }
 
+/** Whether a command line does more than `cat > notes.md <<E`, so that it can also run the file. */
+function canRunFile({ command }: ExecutableText, { begin, end }: DocumentScript): boolean {
+  const afterLastLine = command.indexOf("\n", end);
+  return /[;&|(){}\n]/u.test(command.slice(0, begin - 1)) || (afterLastLine >= 0 && command.slice(afterLastLine).trim() !== "");
+}
+
 /**
  * Every path that a command line names. The line is read twice, as it is written and as its programs get it, and a path
  * must pass in both. `outer` is what the command line around this text does. `seen` holds the texts that are read already.
@@ -1114,7 +1132,11 @@ function collectShellCommandPaths(command: string, out: PathCandidate[], outer?:
   seen.add(key);
   const read = readShellText(command);
   const found: PathCandidate[] = [];
-  for (const line of [writtenShellLine(read), readShellLine(read)]) collectShellLinePaths(line, found, moves, seen);
+  const texts = readShellTexts(command);
+  for (const line of [writtenShellLine(read), ...texts.map(readShellLine)]) collectShellLinePaths(line, found, moves, seen);
+  for (const text of texts) {
+    for (const document of text.scripts) if (outer || document.isRun || canRunFile(text, document)) collectShellCommandPaths(document.script, found, moves, seen);
+  }
   // Most paths are the same in both, and each one costs calls to the file system.
   out.push(...new Map(found.map((candidate) => [JSON.stringify([candidate.path, candidate.runsIn]), candidate])).values());
 }
@@ -1129,8 +1151,10 @@ function collectShellLinePaths(line: ShellLine, out: PathCandidate[], moves: Fol
     else collectShellCommandPaths(decoded, out, moves, seen);
   }
   for (let index = 0; index < words.length; index += 1) {
-    if (ignored.has(index) || structure.switches.has(index)) continue;
     const word = words[index] ?? "";
+    // Shells do not agree on what comes after a NUL, so DAEX does not know what this word names.
+    if (word.includes("\u0000")) out.push({ path: word });
+    if (ignored.has(index) || structure.switches.has(index)) continue;
     if (structure.commandTexts.has(index)) {
       const escapes = process.platform === "win32" ? /\\(")/gu : /\\(["$`\\])/gu;
       collectShellCommandPaths(line.inDoubleQuotes.has(index) ? word.replace(escapes, "$1") : word, out, moves, seen);
@@ -1174,8 +1198,11 @@ function collectPotentialPaths(value: unknown, out: PathCandidate[] = [], pathCo
   return out;
 }
 
-/** What a file system answers for a name that is not there, or that no file can have (a long word of a command). */
-const MISSING_FILE_CODES: ReadonlySet<string | undefined> = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG", "EINVAL", "ERR_INVALID_ARG_VALUE"]);
+/**
+ * What a file system answers for a name that is not there, or that no file can have (a long word of a command). Not the
+ * error for a NUL: a program gets such a name without the NUL, and then it can be a real file.
+ */
+const MISSING_FILE_CODES: ReadonlySet<string | undefined> = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG", "EINVAL"]);
 const MAX_FOLLOWED_LINKS = 40;
 
 /** Where `name` leads from `folder`. Each `..` goes up from the real folder, as the system does after a link. */
@@ -1387,6 +1414,9 @@ function pathGuardReason(args: {
   for (const { path: candidate, runsIn } of candidates) {
     if (candidate === UNREADABLE_ENCODED_COMMAND) {
       return `${BRAND.NAME} could not read this encoded PowerShell command, so it cannot check the paths in it.`;
+    }
+    if (candidate.includes("\u0000")) {
+      return `${BRAND.NAME} cannot know which file a name with a NUL character is: ${candidate.replaceAll("\u0000", "\\0")}`;
     }
     if (process.platform !== "win32" && isWindowsAbsolutePath(candidate)) {
       return `Path is outside the active lane: ${candidate}`;
