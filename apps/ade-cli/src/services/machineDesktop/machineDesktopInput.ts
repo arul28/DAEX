@@ -1,5 +1,5 @@
 /** Validation and coordinate conversion for the machine desktop wire protocol. */
-import { MACHINE_DESKTOP_ERROR_CODES as CODES, type MachineDesktopInputKind } from "../../../../desktop/src/shared/types/machineDesktop";
+import { MACHINE_DESKTOP_ERROR_CODES as CODES, type MachineDesktopInputKind, type MachineDesktopKind } from "../../../../desktop/src/shared/types/machineDesktop";
 import { MachineDesktopError } from "./machineDesktopError";
 
 const LABEL_MAX = 64;
@@ -32,6 +32,7 @@ export type MachineDesktopCaller = {
 };
 
 type InputSession = {
+  kind: MachineDesktopKind;
   display: { width: number; height: number; origin: { x: number; y: number } } | null;
 };
 
@@ -86,11 +87,12 @@ const globalPoint = (session: InputSession, value: unknown, name: string): { x: 
   return { x: display.origin.x + x, y: display.origin.y + y };
 };
 
-const modifiersOf = (value: unknown): string[] | undefined => {
+const modifiersOf = (value: unknown, physicalPress = false): string[] | undefined => {
   if (value == null) return undefined;
   if (!Array.isArray(value) || value.length > 6) fail(CODES.invalidArgs, "modifiers must be a short list.");
   return value.map((entry) => {
     const name = typeof entry === "string" ? entry.trim().toLowerCase() : "";
+    if (physicalPress && name === "meta") return name;
     if (!MODIFIERS.has(name)) fail(CODES.invalidArgs, `Unknown modifier '${String(entry)}'.`);
     return name;
   });
@@ -140,7 +142,7 @@ export const inputArgs = (session: InputSession, kind: MachineDesktopInputKind, 
     case "press": {
       const key = text(raw.key);
       if (!key || key.length > KEY_MAX) fail(CODES.invalidArgs, "press needs key.");
-      const modifiers = modifiersOf(raw.modifiers);
+      const modifiers = modifiersOf(raw.modifiers, session.kind === "physical");
       return { key, ...(modifiers?.length ? { modifiers } : {}), mode: "real" };
     }
     case "drag": {

@@ -232,10 +232,26 @@ final class MacDesktopLiveSession: ObservableObject {
     pictureWidth == Int(size.width) && pictureHeight == Int(size.height)
   }
 
-  func pictureMatchesAspect(of size: CGSize) -> Bool {
+  /// Both switching back and falling back to sharing are requested changes.
+  /// Keep input suspended until status confirms the host's actual point bounds.
+  func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
+    displayMode = reply.displayMode
+    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
+    if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+      requestedFit = CGSize(width: width, height: height)
+    } else if reply.displayMode != "virtual" {
+      requestedFit = nil
+    }
+  }
+
+  func hasPictureForDisplay(_ size: CGSize) -> Bool {
+    // A shared Retina or ultrawide screen can be encoded at a different
+    // scale. Allow even-pixel rounding on the short edge in either orientation.
+    guard displayMode == "shared" else { return hasPictureSize(size) }
     guard size.width > 0, size.height > 0, let width = pictureWidth, let height = pictureHeight,
           width > 0, height > 0 else { return false }
-    return abs(CGFloat(height) - CGFloat(width) * size.height / size.width) <= 2
+    let error = abs(CGFloat(height) * size.width - CGFloat(width) * size.height)
+    return error <= 2 * max(size.width, size.height)
   }
 
   @Published private(set) var displaySubscription: String?

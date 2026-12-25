@@ -792,9 +792,7 @@ struct MachineDesktopPlayer: View {
           // bounds, or vice versa. Never send clicks in the old coordinates.
           if controlAvailable, lease.controlling, current.displayChanges.isChanging { return }
           if controlAvailable, let fit = current.requestedFit, lease.controlling {
-            let scaledShare = desktop.platform == "win32" && current.displayMode == "shared"
-              && current.pictureMatchesAspect(of: fit)
-            if !requested || (!current.hasPictureSize(fit) && !scaledShare) {
+            if !requested || !current.hasPictureForDisplay(fit) {
               // A new picture triggers its own check. If the host still reports
               // the old bounds, retry briefly instead of waiting for the 3s poll.
               if current.fitDeadline > ProcessInfo.processInfo.systemUptime {
@@ -903,8 +901,9 @@ private struct MachineDisplaySizing: View {
     if next.virtual {
       if session.displayMode == "virtual" && session.hasPictureSize(fit)
           && session.requestedFit == nil { return }
-      if session.requestedFit == fit && session.fitDeadline > ProcessInfo.processInfo.systemUptime { return }
-    } else if session.displayMode == "shared" && (windows || session.requestedFit == nil) {
+      if session.displayMode == "virtual" && session.requestedFit == fit
+          && session.fitDeadline > ProcessInfo.processInfo.systemUptime { return }
+    } else if session.displayMode == "shared" {
       return
     }
     var args: [String: Any] = [
@@ -918,15 +917,8 @@ private struct MachineDisplaySizing: View {
       let raw = try await target.call("streamSubscribe", args, using: service)
       guard session.displaySubscription == next.subscription else { return }
       let reply = try service.decode(raw, as: MacDesktopStreamSubscribeResult.self)
-      session.displayMode = reply.displayMode
-      session.fitDeadline = ProcessInfo.processInfo.systemUptime + 6
-      // Wait for the actual Windows desktop bounds after switching modes.
-      // An ultrawide screen may be encoded at half its desktop resolution.
-      if windows, let width = reply.width, let height = reply.height, width > 0, height > 0 {
-        session.requestedFit = CGSize(width: width, height: height)
-      }
+      session.confirmDisplayChange(reply)
       if next.virtual && reply.displayMode != "virtual" {
-        if !windows || reply.displayMode != "shared" { session.requestedFit = nil }
         if request == next {
           session.wantsVirtualDisplay = false
           notice("Virtual Display is unavailable on this monitor. Sharing the screen instead.")

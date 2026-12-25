@@ -1,10 +1,12 @@
 /**
  * The permission to share this computer's own screen.
  *
- * Established locally by interactive desktop sign-in for same-account phones,
- * or by the owner through the desktop menu or Mac CLI. No sync command, RPC action or agent API
- * writes it. The host and native helper recheck it during sharing, so `off`, the
- * notice's Stop button and an expiry all end a live session.
+ * Established locally for signed-in personal Mac and Windows computers (on
+ * sign-in or first launch with an existing session, when no prior sharing
+ * decision exists), or by the owner through the desktop menu or Mac CLI. No
+ * sync command, RPC action or agent API writes it. The host and native helper
+ * recheck it during sharing, so `off`, the notice's Stop button and an expiry
+ * all end a live session.
  *
  * It guards against remote devices and DAEX's own agents and lanes. It is not
  * a defense against other software that already runs as this user: such
@@ -70,16 +72,51 @@ export function rememberPhysicalConsent(adeDir: string): boolean {
   return true;
 }
 
-export function connectAccountScreens(adeDir: string, userId: string): void {
+export function connectAccountScreens(adeDir: string, userId: string): boolean {
+  const trimmed = userId.trim();
   const file = physicalConsentPath(adeDir);
-  if (!userId.trim() || rememberPhysicalConsent(adeDir)) return;
+  if (!trimmed || rememberPhysicalConsent(adeDir)) return false;
   try {
     markConfigured(file, true);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
     throw error;
   }
-  writePhysicalConsent(adeDir, { accountOwnerUserId: userId, control: true, systemAudio: true, expiresAtMs: null });
+  try {
+    writePhysicalConsent(adeDir, { accountOwnerUserId: trimmed, control: true, systemAudio: true, expiresAtMs: null });
+    return true;
+  } catch (error) {
+    try {
+      if (!fs.existsSync(file)) fs.rmSync(file + ".configured", { force: true });
+    } catch {
+      // Preserve the write failure so the caller logs it.
+    }
+    throw error;
+  }
+}
+
+/**
+ * Auto-enrolls a signed-in personal Mac or Windows computer once when no prior
+ * screen-sharing decision exists. Never enables Linux, DAEX Cloud, or signed-out
+ * machines, and never overrides Turn Off, Stop sharing, View Only, or expiry.
+ */
+export function enrollSignedInAccountScreens(args: {
+  adeDir: string;
+  userId: string | null | undefined;
+  platform?: NodeJS.Platform;
+  isCloud?: boolean;
+  onError?: (error: unknown) => void;
+}): boolean {
+  const platform = args.platform ?? process.platform;
+  if (args.isCloud || (platform !== "darwin" && platform !== "win32")) return false;
+  const userId = args.userId?.trim();
+  if (!userId) return false;
+  try {
+    return connectAccountScreens(args.adeDir, userId);
+  } catch (error) {
+    args.onError?.(error);
+    return false;
+  }
 }
 
 export function writePhysicalConsent(adeDir: string, consent: MachineDesktopPhysicalConsent, now: number = Date.now()): void {

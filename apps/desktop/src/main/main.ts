@@ -432,6 +432,8 @@ import {
   resolveMachineEndpointNames,
 } from "../../../ade-cli/src/services/projects/machineLayout";
 import { screenSharingStatus, showScreenSharing } from "./screenSharing";
+import { enrollSignedInAccountScreens } from "./services/shared/machineDesktopPhysicalConsent";
+import { isAdeCloudComputer } from "./services/adeCloud/cloudComputerRules";
 import { takeMachineResetReceipt } from "./services/runtime/machineResetLauncher";
 import { localIpcListenOptions } from "../../../ade-cli/src/services/runtime/localIpcListenOptions";
 import { readSavedUpdateTrack, writeSavedUpdateTrack } from "../../../ade-cli/src/services/runtime/updateTrackStore";
@@ -12438,6 +12440,19 @@ app.whenReady().then(async () => {
     const status = sharedAccountAuth.getStatus();
     return status.signedIn ? status.userId ?? null : null;
   };
+  const enrollAccountScreens = () => {
+    enrollSignedInAccountScreens({
+      adeDir: resolveMachineAdeDir(),
+      userId: screenSharingAccount(),
+      isCloud: isAdeCloudComputer(),
+      onError: (error) => {
+        updateLogger.warn("phone_screen.enrollment_failed", {
+          errorKind: error instanceof Error ? error.name : "unknown",
+        });
+      },
+    });
+  };
+  enrollAccountScreens();
   const manageScreenSharing = () => showScreenSharing(resolveMachineAdeDir(), screenSharingAccount());
   createTrustedIpcHandle(updateLogger)(IPC.appScreenSharingStatus, () =>
     screenSharingStatus(resolveMachineAdeDir(), screenSharingAccount()));
@@ -12456,7 +12471,10 @@ app.whenReady().then(async () => {
       });
     });
   };
-  const stopAccountUpdatePolicySignIn = sharedAccountAuth.onSignedIn(() => refreshUpdatePolicyOnAuthChange("signed_in"));
+  const stopAccountUpdatePolicySignIn = sharedAccountAuth.onSignedIn(() => {
+    enrollAccountScreens();
+    refreshUpdatePolicyOnAuthChange("signed_in");
+  });
   const stopAccountUpdatePolicySignOut = sharedAccountAuth.onSignedOut?.(() => refreshUpdatePolicyOnAuthChange("signed_out")) ?? (() => undefined);
   const stopClientUpdateGateEvents = registerClientUpdateGateIpc(clientUpdateGate, updateLogger);
   app.on("browser-window-focus", () => clientUpdateGate.noteWindowFocus());

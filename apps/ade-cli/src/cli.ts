@@ -181,6 +181,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import { createMachineDesktopHostForMachine } from "./services/machineDesktop/machineDesktopSeat";
+import { enrollSignedInAccountScreens } from "./services/machineDesktop/machineDesktopPhysicalConsent";
 import { setProcessMachineDesktopHost } from "./services/machineDesktop/machineDesktopProcessHost";
 import path from "node:path";
 import { CURSOR_HOOK_RUNNER_COMMAND, runCursorHookScript } from "../../desktop/src/main/services/chat/cursorSdkHooks";
@@ -38073,14 +38074,30 @@ async function runServe(
       logger: headlessProjectLogger,
     });
   };
+  const signedInMachineUserId = () => {
+    const status = brainAccountAuthService.getStatus();
+    return status.signedIn ? status.userId ?? null : null;
+  };
+  const enrollAccountScreens = () => {
+    if (embedded || !servesMachineEndpoint) return;
+    enrollSignedInAccountScreens({
+      adeDir: layout.adeDir,
+      userId: signedInMachineUserId(),
+      isCloud: isAdeCloudComputer(),
+      onError: (error) => {
+        headlessProjectLogger.warn("phone_screen.enrollment_failed", {
+          errorKind: error instanceof Error ? error.name : "unknown",
+        });
+      },
+    });
+  };
+  enrollAccountScreens();
+  brainAccountAuthService.onSignedIn(enrollAccountScreens);
   // A private desktop on this machine for the owner's own paired phone or
   // browser (`machineDesktop.*`), with no project; both sync ingresses read it.
   // Nothing starts (no helper, no display) until a device opens one.
   const machineDesktopHost = createMachineDesktopHostForMachine({
-    signedInUserId: () => {
-      const status = brainAccountAuthService.getStatus();
-      return status.signedIn ? status.userId ?? null : null;
-    },
+    signedInUserId: signedInMachineUserId,
     adeDir: layout.adeDir,
     logger: headlessProjectLogger,
     machineLabel: () => os.hostname().replace(/\.local$/i, "") || null,

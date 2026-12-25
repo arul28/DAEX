@@ -1184,7 +1184,8 @@ import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } fr
 import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
-import { connectAccountScreens } from "../shared/machineDesktopPhysicalConsent";
+import { enrollSignedInAccountScreens } from "../shared/machineDesktopPhysicalConsent";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -14649,15 +14650,17 @@ export function registerIpc({
     }
   }
 
-  // Only successful interactive desktop sign-ins that disclosed access. Status
-  // checks, renewals, account recovery, sync commands and agents do not enroll.
   const connectPhoneScreens = (status: AdeAccountStatus) => {
-    if (!status.signedIn || !status.userId || (process.platform !== "darwin" && process.platform !== "win32")) return;
-    try {
-      connectAccountScreens(resolveMachineAdeLayout().adeDir, status.userId);
-    } catch {
-      getCtx().logger.warn("phone_screen.enrollment_failed", {});
-    }
+    enrollSignedInAccountScreens({
+      adeDir: resolveMachineAdeLayout().adeDir,
+      userId: status.signedIn ? status.userId : null,
+      isCloud: isAdeCloudComputer(),
+      onError: (error) => {
+        getCtx().logger.warn("phone_screen.enrollment_failed", {
+          errorKind: error instanceof Error ? error.name : "unknown",
+        });
+      },
+    });
   };
 
   handle(IPC.accountStartLogin, async (): Promise<AdeAccountLoginStart> => {

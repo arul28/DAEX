@@ -44,6 +44,31 @@ final class MachineDesktopLifecycleTests: XCTestCase {
     XCTAssertFalse(changes.isChanging)
   }
 
+  @MainActor
+  func testSwitchBackToSharedDisplayWaitsForMatchingRetinaPicture() async throws {
+    let session = MacDesktopLiveSession(laneId: "screen", subscriptionId: "sub", viewerLabel: nil, hostName: "Mac")
+    func picture(_ width: Int, _ height: Int) async throws {
+      let config = MacDesktopStreamConfig(codec: "avc1.640032", width: width, height: height, annexB: true)
+      let data = try JSONEncoder().encode(config)
+      let envelope = try XCTUnwrap(MacDesktopStreamRecordEnvelope([
+        "subscriptionId": "sub", "kind": "config", "data": data.base64EncodedString()
+      ]))
+      await session.consume(MacDesktopStreamRecord(envelope: envelope, data: data))
+    }
+    try await picture(1688, 1200)
+    session.displayMode = "virtual"
+    session.confirmDisplayChange(.init(displayMode: "shared", ok: true, width: 1512, height: 982))
+    let bounds = try XCTUnwrap(session.requestedFit)
+    XCTAssertEqual(bounds, CGSize(width: 1512, height: 982))
+    XCTAssertFalse(session.hasPictureForDisplay(bounds))
+    try await picture(2560, 1662)
+    XCTAssertTrue(session.hasPictureForDisplay(bounds))
+    session.confirmDisplayChange(.init(displayMode: "virtual", ok: true, width: 1512, height: 982))
+    XCTAssertFalse(session.hasPictureForDisplay(bounds))
+    try await picture(1512, 982)
+    XCTAssertTrue(session.hasPictureForDisplay(bounds))
+  }
+
   func testBriefInactivePreservesSingleConnectionWithoutReload() {
     var policy = MachineDesktopStreamPolicy()
     XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
