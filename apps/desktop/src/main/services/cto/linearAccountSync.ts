@@ -205,6 +205,8 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
   let publishTurn = 0;
   /** Removals from the account that still run or wait for another try. */
   let removalsPending = 0;
+  /** A removal that failed at each try, and when it was asked for. The next sync tries it again. */
+  let removalOwed: { userId: string; askedAt: number } | null = null;
   type VaultWrite = () => Promise<{ ok: boolean; message?: string }>;
   /**
    * Guards the writes of one publish. A later publish or a different account
@@ -227,10 +229,12 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
    * connection names this machine as the one that renews it: it is published
    * only on a sign-in here or by the owner after it renews.
    */
-  const publish = (record: LinearAccountCredential | null, target = accountTarget()): void => {
+  const publish = (record: LinearAccountCredential | null, target = accountTarget(), askedAt = Date.now()): void => {
     if (!target) return;
+    removalOwed = null;
     const options = { getAccountVault: args.getAccountVault, logger: args.logger, logEvent: "linear_sync.account_vault_sync_failed" };
     const guarded = startPublish(target);
+    const turn = publishTurn;
     const owner = record?.authMode === "oauth" ? deviceId() : null;
     // A removal goes under every proved address too, or an older copy would come back.
     for (const address of target.scopes) {
@@ -240,15 +244,16 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
           LINEAR_ACCOUNT_VAULT_KIND,
           LINEAR_ACCOUNT_VAULT_KEY,
           encodeLinearAccountCredential(record),
-          { refreshOwner: owner },
+          { refreshOwner: owner, expectedAccountUserId: target.userId },
         )));
         continue;
       }
       removalsPending += 1;
       void fireAndForgetVaultWrite(options, "remove", (vault) => guarded(
-        () => vault.remove(address, LINEAR_ACCOUNT_VAULT_KIND, LINEAR_ACCOUNT_VAULT_KEY),
-      )).finally(() => {
+        () => vault.remove(address, LINEAR_ACCOUNT_VAULT_KIND, LINEAR_ACCOUNT_VAULT_KEY, { expectedAccountUserId: target.userId }),
+      )).then((removed) => {
         removalsPending -= 1;
+        if (!removed && turn === publishTurn) removalOwed = { userId: target.userId, askedAt };
       });
     }
   };
@@ -300,6 +305,12 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     const mayAdopt = watchAdoption();
     const remote = await readRemote(vault, accountScope);
     if (!remote || !mayAdopt()) return;
+    if (removalOwed?.userId === userId) {
+      const { askedAt } = removalOwed;
+      removalOwed = null;
+      // A connection saved after the sign-out here is a new sign-in, or a renewal, of another computer.
+      if (remote.value && !(Date.parse(remote.item?.updatedAt ?? "") > askedAt)) return publish(null, accountTarget(), askedAt);
+    }
 
     let local: LinearAccountCredential | null;
     let fromAccount: boolean;
@@ -456,7 +467,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
             LINEAR_ACCOUNT_VAULT_KIND,
             LINEAR_ACCOUNT_VAULT_KEY,
             encodeLinearAccountCredential(record),
-            { refreshOwner: owner },
+            { refreshOwner: owner, expectedAccountUserId: target.userId },
           ));
           allWritten = allWritten && written.ok;
         }

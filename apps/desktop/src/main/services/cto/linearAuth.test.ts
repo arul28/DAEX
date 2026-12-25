@@ -289,7 +289,7 @@ describe("linearCredentialService", () => {
       "integration",
       "linear",
       linearVaultConnection({ token: "at", authMode: "oauth", refreshToken: "rt-account" }),
-      { refreshOwner: "device-a" },
+      { refreshOwner: "device-a", expectedAccountUserId: "account-a" },
     );
   });
 
@@ -312,7 +312,7 @@ describe("linearCredentialService", () => {
 
     expect(store.getSync("linear.token.v1")).toBeNull();
     expect(store.getSync("linear.refreshToken.v1")).toBeNull();
-    expect(vault.remove).toHaveBeenCalledWith(LINEAR_REPO_SCOPE, "integration", "linear");
+    expect(vault.remove).toHaveBeenCalledWith(LINEAR_REPO_SCOPE, "integration", "linear", { expectedAccountUserId: "account-a" });
   });
 
   it("does not block or throw when the account vault is unavailable", async () => {
@@ -1168,8 +1168,8 @@ describe("linearCredentialService OAuth token refresh", () => {
     fs.renameSync(`${root}-away`, root);
     expect(opened.getToken()).toBe("at_2");
 
-    vi.useFakeTimers();
-    vault.remove.mockResolvedValueOnce({ ok: false, message: "offline" } as never);
+    vi.useFakeTimers({ now: Date.parse("2026-12-25T00:00:00.000Z") });
+    vault.remove.mockResolvedValue({ ok: false, message: "offline" } as never);
     service.clearToken();
     await service.hydrateFromVault();
     expect(service.getToken()).toBeNull();
@@ -1178,6 +1178,14 @@ describe("linearCredentialService OAuth token refresh", () => {
     account.userId = "account-a";
     await vi.advanceTimersByTimeAsync(5_000);
     expect(vault.remove).toHaveBeenCalledTimes(2);
+
+    // Each try failed, so the next sync tries again. It keeps a connection that another computer saved later.
+    await service.hydrateFromVault();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect([service.getToken(), vault.remove.mock.calls.length]).toEqual([null, 5]);
+    vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", "2026-12-26T00:00:00.000Z")] } as never);
+    await service.hydrateFromVault();
+    expect([service.getToken(), vault.remove.mock.calls.length]).toEqual(["at_1", 5]);
     fs.rmSync(root, { recursive: true, force: true });
   });
 
