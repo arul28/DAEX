@@ -11,6 +11,7 @@ import {
   type SessionStatusTone,
 } from "./sessionStatusPresentation";
 import { isHiddenFromWork, type TerminalSessionSummary } from "./types/sessions";
+import { isLeadSession } from "./lead";
 import { pluralCount } from "./formatting";
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
 
@@ -63,6 +64,7 @@ export type SpawnNestingSession = Pick<
   | "archivedAt"
   | "identityKey"
   | "sideChatParentSessionId"
+  | "lead"
 >;
 
 export type SpawnNestingIndex<T extends SpawnNestingSession = SpawnNestingSession> = {
@@ -204,11 +206,17 @@ function immediateSubagentParentId(
   byId: ReadonlyMap<string, SpawnNestingSession>,
 ): string | null {
   if (session.spawnKind !== "subagent") return null;
-  const parentId = session.orchestrationParentSessionId?.trim() ?? "";
+  const rawParentId = session.orchestrationParentSessionId?.trim() ?? "";
+  if (!rawParentId) return null;
+  // Unwrap `remote:<deviceId>:<chatId>` so a Lead on one machine can tuck its
+  // managed lanes even when they carry a cross-machine parent reference.
+  const parentId = byId.has(rawParentId) ? rawParentId : (unwrapParentSessionId(rawParentId) ?? rawParentId);
   if (!parentId || parentId === session.id) return null;
   const parent = byId.get(parentId);
   if (!parent) return null;
-  if (parent.laneId !== session.laneId) return null;
+  // Ordinary Work chats file only same-lane subagents; a DAEX Lead also tucks
+  // its managed cross-lane children into Chat Actions -> Managing.
+  if (parent.laneId !== session.laneId && !isLeadSession(parent)) return null;
   // Only a chat lists its subagents (its actions pane). A child of a tracked
   // CLI or a shell stays a top-level row, or nothing would show it.
   if (!isChatToolType(parent.toolType)) return null;

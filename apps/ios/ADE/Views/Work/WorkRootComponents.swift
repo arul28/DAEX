@@ -883,6 +883,24 @@ struct WorkSteadySessionRow: View, Equatable {
 /// Single-row renderer for the session list that carries the swipe + context-menu action set.
 /// Used inside the sidebar's grouped loop so the Work root screen can drive the section
 /// organization directly (byLane / byStatus / byTime) without a nested Section wrapper.
+/// The Lead items of a Work session row's menu.
+struct WorkSessionLeadMenuActions {
+  let onPromote: (TerminalSessionSummary) -> Void
+  let onCustomize: (TerminalSessionSummary) -> Void
+  let onDemote: (TerminalSessionSummary) -> Void
+  /// Archives the Lead, or restores an archived one.
+  let onToggleArchive: (TerminalSessionSummary) -> Void
+  /// Nil where the Lead's computer can't make a scout.
+  var onSaveAsScout: ((TerminalSessionSummary) -> Void)? = nil
+}
+
+/// "Save as Scout" on a Lead, with the scout's own face.
+struct WorkSaveAsScoutLabel: View {
+  var body: some View {
+    Label { Text("Save as \(Brand.botNoun.capitalized)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+  }
+}
+
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
   let lane: LaneSummary?
@@ -943,7 +961,7 @@ struct WorkSessionListRow: View {
   var onDemoteToPeer: (TerminalSessionSummary) -> Void = { _ in }
   /// Promote a peer chat back to a subagent so it reports to its parent again.
   var onPromoteToSubagent: (TerminalSessionSummary) -> Void = { _ in }
-  /// The parent chat's title, for "Stop reports to …" / "Report back to …".
+  /// The parent chat's title, for "Release from …" / "Report back to …".
   var parentChatTitle: String? = nil
   /// The host advertises `chat.setSpawnKind`. Older hosts have
   /// `chat.updateSession` but cannot apply spawn-kind writes.
@@ -974,6 +992,8 @@ struct WorkSessionListRow: View {
   /// The host advertises `chat.restartSession`.
   var restartAvailable: Bool = false
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
+  /// Lead menu actions. Nil hides Lead items when the host cannot accept Lead mutations.
+  var leadMenu: WorkSessionLeadMenuActions? = nil
   /// `Hand off ▸` destinations, asked of the brain that owns THIS chat. Each
   /// false hides its item: `chat.handoff`, `chat.startCrossMachineHandoff`, and
   /// the three `automations.*` rule commands.
@@ -1577,6 +1597,14 @@ struct WorkSessionListRow: View {
           Label("Stop runtime", systemImage: "stop.fill")
         }
       }
+      // The list archives in bulk with Select, which a shelf tile can't offer.
+      if session.isLead, let leadMenu {
+        Button {
+          leadMenu.onToggleArchive(session)
+        } label: {
+          Label(isArchived ? "Restore" : "Archive", systemImage: isArchived ? "arrow.uturn.backward" : "archivebox")
+        }
+      }
     }
   }
 
@@ -1597,11 +1625,38 @@ struct WorkSessionListRow: View {
     )
   }
 
-  /// Section 5 — the agent itself: restart, promote / demote.
+  /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
-    if isChat && (restartAvailable || canDemoteToPeer || canPromoteToSubagent) {
+    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent) {
       Section {
+        if let leadMenu {
+          if session.isLead {
+            Button {
+              leadMenu.onCustomize(session)
+            } label: {
+              Label("Customize Lead…", systemImage: "sparkles")
+            }
+            if let saveAsScout = leadMenu.onSaveAsScout {
+              Button {
+                saveAsScout(session)
+              } label: {
+                WorkSaveAsScoutLabel()
+              }
+            }
+            Button {
+              leadMenu.onDemote(session)
+            } label: {
+              Label("Demote to chat", systemImage: "arrow.down.circle")
+            }
+          } else {
+            Button {
+              leadMenu.onPromote(session)
+            } label: {
+              Label("Promote to Lead", systemImage: "sparkles")
+            }
+          }
+        }
         if restartAvailable {
           Button {
             onRestartAgent(session)
@@ -1746,7 +1801,7 @@ struct WorkSessionListRow: View {
         Button(role: .destructive) {
           onDelete(session)
         } label: {
-          Label("Delete chat", systemImage: "trash")
+          Label(session.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
         }
       }
       if canDeleteStoppedSession(status: status) {

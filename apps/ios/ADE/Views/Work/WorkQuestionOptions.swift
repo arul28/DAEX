@@ -248,7 +248,7 @@ private struct WorkToolLogoShape: Shape {
   let path: String
 
   func path(in rect: CGRect) -> Path {
-    parseSVGPath(path).applying(
+    (SvgPathParser.parseStrict(path, maxLength: SvgPathParser.bundledMaxLength) ?? Path()).applying(
       CGAffineTransform(translationX: rect.minX, y: rect.minY).scaledBy(x: rect.width / 24, y: rect.height / 24)
     )
   }

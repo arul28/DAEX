@@ -1128,6 +1128,7 @@ struct CtoQuietRunLine: View {
         .padding(.top, 26)
         .padding(.bottom, 44)
       }
+      .scrollIndicators(.hidden)
       .adeAtmosphericBackground(.subtle)
       .presentationDetents([.medium, .large])
       .presentationDragIndicator(.visible)
@@ -1264,6 +1265,7 @@ private struct CtoNotesSheet: View {
       .padding(.top, 26)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle, accent: accent)
     .scrollBounceBehavior(.basedOnSize)
   }

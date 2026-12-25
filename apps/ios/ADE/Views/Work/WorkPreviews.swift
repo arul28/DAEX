@@ -1268,6 +1268,7 @@ private struct WorkRootPreviewHarness: View {
         .listStyle(.plain)
         .listSectionSpacing(.compact)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
         .contentMargins(.bottom, 72, for: .scrollContent)
         .adeScreenBackground()
         .adeNavigationGlass()
@@ -1494,6 +1495,7 @@ private struct WorkStreamGroupsPreviewHost: View {
       .listSectionSpacing(.custom(16))
       .environment(\.defaultMinListRowHeight, 1)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .contentMargins(.bottom, 72, for: .scrollContent)
       .adeScreenBackground()
       .adeNavigationGlass()
@@ -2022,6 +2024,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// in needed, a CLI's own failure, and a goal on an OpenCode row. See
   /// `WorkListPreviewData.statesFixture`.
   case workListStates = "work-list-states"
+  /// Two DAEX Leads on the shelf, one with three managed chats. See
+  /// `WorkListPreviewData.leadsFixture`.
+  case workListLeads = "work-list-leads"
   /// An OpenCode chat with a goal (the shared `ChatGoal` record) in the
   /// composer's goal chip. `-adePreviewOpenGoal` opens its sheet.
   case chatGoal = "chat-goal"
@@ -2694,6 +2699,8 @@ struct ADEPreviewScreenHost: View {
       WorkListPreviewHost()
     case .workListStates:
       WorkListPreviewHost(states: true)
+    case .workListLeads:
+      WorkListPreviewHost(leads: true)
     case .chatGoal:
       NavigationStack {
         workPreviewChatSessionView(
@@ -3926,6 +3933,8 @@ final class WorkRootPreviewFixture {
 struct WorkListPreviewHost: View {
   /// `work-list-states`: the provider-work row states instead of the usual list.
   var states = false
+  /// `work-list-leads`: the DAEX Leads shelf.
+  var leads = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @StateObject private var drawer = ActivityDrawerModel()
@@ -3956,7 +3965,8 @@ struct WorkListPreviewHost: View {
     guard !seeded else { return }
     let defaults = UserDefaults.standard
     syncService.pinActiveProjectForPreview(projectId: WorkListPreviewData.projectId)
-    let fixture = states ? WorkListPreviewData.statesFixture() : WorkListPreviewData.fixture()
+    let fixture = leads ? WorkListPreviewData.leadsFixture()
+      : states ? WorkListPreviewData.statesFixture() : WorkListPreviewData.fixture()
     let pushAfter = defaults.double(forKey: "adeWorkFixturePushChatAfter")
     if pushAfter > 0 {
       fixture.pushChatSessionId = WorkListPreviewData.parentChatId
@@ -4032,6 +4042,7 @@ enum WorkListPreviewData {
     "chat.cancelCrossMachineHandoff", "chat.retryCrossMachineHandoff", "automations.list", "automations.saveDraft", "automations.deleteRule",
     "session.settleSessions", "session.unsettleSessions", "session.setSettleOverride",
     "session.snoozeSession", "session.wakeSession", "work.deleteSession", "lanes.rename", "lanes.updateAppearance",
+    "work.setLead", "work.generateLeadAvatar",
   ]
 
   static let projectId = "ade-work-list-preview"
@@ -4090,6 +4101,27 @@ enum WorkListPreviewData {
     var parentId: String? = nil
     /// The shared goal record on the chat's summary (`chatGoal`).
     var goal: ChatGoal? = nil
+    var lead: SessionLeadConfig? = nil
+  }
+
+  /// `work-list-leads`: a working Lead with a running, a waiting and a finished
+  /// managed chat, a quiet Lead, and a plain chat below the shelf.
+  static func leadsFixture() -> WorkRootPreviewFixture {
+    let rows: [Row] = [
+      Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
+          preview: "Two threads are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
+      Row(id: "wl-lead-1", lane: hub, title: "Retry failed payments", state: "running", minutesAgo: 1,
+          preview: "Writing the retry queue.", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-2", lane: sim, title: "Receipt screen on iPhone", state: "needs-you", minutesAgo: 3,
+          preview: "Which empty state do you want?", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-3", lane: perf, title: "Speed up search", state: "done", minutesAgo: 30,
+          preview: "Search answers in 80 ms.", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-bugs", lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
+          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B")),
+      Row(id: "wl-lead-plain", lane: docs, title: "Rewrite the lanes guide", state: "running", minutesAgo: 3,
+          preview: "Updating the screenshots for the new lane header."),
+    ]
+    return fixture(rows: rows, lanes: [primary, hub, perf, sim, docs])
   }
 
   /// `work-list-states`: one lane per new row state from the provider work:
@@ -4244,6 +4276,7 @@ enum WorkListPreviewData {
         summary: preview
       )
       session.lastActivityAt = at
+      session.lead = row.lead
       if snoozed {
         session.snoozedAt = at
         session.snoozedUntil = iso(-180)

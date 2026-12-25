@@ -18,6 +18,11 @@ struct WorkSessionSettingsSheet: View {
   @State var selectedReasoningEffort: String
   @State var selectedRuntimeMode: String
   @State var selectedCodexFastMode: Bool
+  /// The Lead as last read here, for a sheet whose computer has no row for it.
+  @State var knownLead: SessionLeadConfig?
+  @State var customizeLeadTarget: TerminalSessionSummary?
+  @State var leadBusy = false
+  @State var leadError: String?
   @State var busy = false
   @State var errorMessage: String?
 
@@ -36,6 +41,7 @@ struct WorkSessionSettingsSheet: View {
     _selectedReasoningEffort = State(initialValue: summary.reasoningEffort ?? "")
     _selectedRuntimeMode = State(initialValue: workInitialRuntimeMode(summary))
     _selectedCodexFastMode = State(initialValue: summary.effectiveFastMode)
+    _knownLead = State(initialValue: SyncService.shared?.currentLead(sessionId: sessionId))
   }
 
   var selectedModel: AgentChatModelInfo? {
@@ -260,6 +266,10 @@ struct WorkSessionSettingsSheet: View {
                 }
               }
             }
+          }
+
+          if syncService.supportsLeadActions(sessionId: sessionId) {
+            leadCard
           }
 
           if let errorMessage, !models.isEmpty {

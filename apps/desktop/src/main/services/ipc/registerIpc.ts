@@ -17,6 +17,7 @@ import { sameMachineKey } from "../../../shared/machineAddress";
 import { execFile } from "node:child_process";
 import type { MachineResetOptions, MachineResetPlan } from "../../../shared/types/machineReset";
 import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
+import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { planMachineResetFromDesktop, startMachineResetFromDesktop } from "../runtime/machineResetLauncher";
 import type { IpcMainInvokeEvent } from "electron";
 import { isUnsupportedAdeActionError, stripElectronErrorWrapper } from "../../../shared/codedError";
@@ -634,6 +635,8 @@ import type {
   AgentChatCancelDispatchedSteerArgs,
   AgentChatCancelDispatchedSteerResult,
   AgentChatUpdateSessionArgs,
+  SetSessionLeadArgs,
+  GenerateLeadAvatarArgs,
   AgentChatSetScheduledWorkPausedArgs,
   AgentChatPrewarmDraftArgs,
   AgentChatPrewarmDraftResult,
@@ -9737,6 +9740,24 @@ export function registerIpc({
     async (): Promise<WorkGroupSummary[]> => {
       const ctx = ensureSessionContext();
       return ctx.sessionService.listWorkGroups();
+    },
+  );
+
+  handle(
+    IPC.sessionsSetLead,
+    async (_event, arg: SetSessionLeadArgs): Promise<TerminalSessionSummary | null> => {
+      const ctx = ensureSessionContext();
+      const parsed = parseSetSessionLeadArgs(arg);
+      return ctx.agentChatService?.setSessionLead
+        ? await ctx.agentChatService.setSessionLead(parsed)
+        : ctx.sessionService.setLead(parsed.sessionId, parsed.lead);
+    },
+  );
+
+  handle(
+    IPC.sessionsGenerateLeadAvatar,
+    async (_event, arg: GenerateLeadAvatarArgs): Promise<TerminalSessionSummary | null> => {
+      return await ensureAgentChatContext().agentChatService.generateLeadAvatar(parseGenerateLeadAvatarArgs(arg));
     },
   );
 

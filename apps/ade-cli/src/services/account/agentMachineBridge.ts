@@ -960,6 +960,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       machineKey: local?.machineKey ?? localListed?.machineKey ?? null,
       machineName: localListed ? machineName(localListed) : os.hostname(),
       permissionLevel: input.caller.permissionLevel ?? null,
+      ...(input.caller.childReportMode ? { childReportMode: input.caller.childReportMode } : {}),
       ...(input.caller.turnId ? { turnId: input.caller.turnId } : {}),
     } satisfies RemoteCallerClaim;
     if (project && scope.kind === "repo") {

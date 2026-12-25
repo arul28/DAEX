@@ -136,6 +136,7 @@ struct CtoBrainPage: View {
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .ctoSettingsPage(title: "Brain", store: store)
     .task(id: accountsTaskKey) { await loadAccounts() }
