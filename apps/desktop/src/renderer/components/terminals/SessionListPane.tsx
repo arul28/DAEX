@@ -1386,7 +1386,6 @@ export function resolveLaneMenuForRow(
     fallbackWorktreePath: routable && lane?.archivedAt && lane.worktreeAvailable !== false ? lane.worktreePath : null,
     laneActions: routable && canOfferLaneMenu(lane) ? {
       lane,
-      workPinLaneId: foreign ? foreignLaneKey(foreign.machineId, lane.id) : lane.id,
       ...pins,
     } : null,
   };
@@ -5182,7 +5181,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         groupDropActive={dragOverLaneKey === compositeLaneId}
         laneNote={laneNoteOf(row, row.lane.id)}
         onToggleCollapsed={() => toggleLaneSectionCollapsed(compositeLaneId, laneQuiet)}
-        onContextMenu={row.binding
+        onContextMenu={row.binding && !deleteProgress
           ? (event) => triggerForeignLaneContextMenu(
             row.lane,
             row.binding!,

@@ -15,8 +15,8 @@ import {
   CLOUD_PLANS,
   DISK_COST_MICROS_PER_GB_DAY,
   DISK_COST_MICROS_PER_GB_MONTH,
+  FREE_PLAN_DISK_GB,
   computeCostMicrosFor,
-  cloudSizeForTier,
   extraHoursIncomeMicros,
   isPaidPlanId,
   utcDay,
@@ -88,10 +88,6 @@ const OWNER_COST_STEP_KEY = "owner_cost_step_alert";
 const STEP_ALERT_TOP_ACCOUNTS = 3;
 /** A free account costing more than this in a month is worth a look. */
 const FREE_ACCOUNT_ALARM_MICROS = 3_000_000;
-/** Small's disk maximum. */
-const SMALL_DISK_MAX_GB = cloudSizeForTier("small")!.diskMaxGb;
-/** A free account holding more disk than its computers at Small's maximum is listed (owner only). */
-const FREE_DISK_ALARM_GB = CLOUD_PLANS.free.computerLimit * SMALL_DISK_MAX_GB;
 /** A day whose cost passes this many times the 7-day mean, and this floor, is a jump. */
 const DAY_JUMP_FACTOR = 2;
 const DAY_JUMP_FLOOR_MICROS = 5_000_000;
@@ -524,14 +520,13 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     env.DB.prepare(`select user_id, micros as cost from cloud_free_model_spend where day = ? and user_id <> '${ALL}'`)
       .bind(day).all<{ user_id: string; cost: number }>(),
   ]);
-  // Unusual disk on the free plan: no account-wide disk limits it since Pricing v2
-  // (each size has its own maximum), and disk bills asleep too. Owner-only.
+  // Free accounts over the plan's disk (`accountDiskLimitOf`): it stops new disk only, and disk bills asleep too. Owner-only.
   const bigFreeDiskRows = await env.DB.prepare(`
     select * from (
       select a.user_id, ${accountDiskSql("a.user_id")} as disk_gb
-      from cloud_accounts a where a.deleted_at is null and not ${PAID_RULES_SQL}
+      from cloud_accounts a where a.deleted_at is null and a.plan = 'free' and not ${COMP_PLAN_SQL}
     ) where disk_gb > ?
-  `).bind(FREE_DISK_ALARM_GB).all<{ user_id: string; disk_gb: number }>();
+  `).bind(FREE_PLAN_DISK_GB).all<{ user_id: string; disk_gb: number }>();
   const live = new Set((accountRows.results ?? []).map((row) => row.user_id));
   const [compute, disk, phones, snapshots, computers, models] = await Promise.all([
     byAccount(computeRows.results, live), byAccount(diskRows.results, live), byAccount(phoneRows.results, live), byAccount(snapshotRows.results, live), byAccount(computerRows.results, live), byAccount(modelRows.results, live),
@@ -692,7 +687,7 @@ export async function runDailyCostReport(env: CloudEnv, day: string): Promise<vo
     alarms.push(`${day} cost ${usd(dayCost)}, over ${DAY_JUMP_FACTOR}x the 7-day mean of ${usd(weekMean)}.`);
   }
   for (const row of bigFreeDiskRows.results ?? []) {
-    alarms.push(`Free account ${row.user_id} holds ${row.disk_gb} GB of disk, more than its ${CLOUD_PLANS.free.computerLimit} computers would at Small's ${SMALL_DISK_MAX_GB} GB each (${FREE_DISK_ALARM_GB} GB), about ${usd(row.disk_gb * DISK_COST_MICROS_PER_GB_MONTH)} a month asleep. Nothing limits it but each size's own disk and the idle cleanup.`);
+    alarms.push(`Free account ${row.user_id} holds ${row.disk_gb} GB of disk, over the Free plan's ${FREE_PLAN_DISK_GB} GB, about ${usd(row.disk_gb * DISK_COST_MICROS_PER_GB_MONTH)} a month asleep. The limit stops only new disk: this was there before it, came from a paid plan, or was left by a move. The idle cleanup deletes unused computers.`);
   }
   // Abuse signals (`abuseSignals.ts`): best effort, a failed read never costs the report its email.
   const abuse = async (kind: string, read: () => Promise<string[]>): Promise<string[]> => read().catch((error: unknown) => {
