@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { nonAsarFs } from "../shared/nonAsarFs";
-import { isPathInside, pathsEqual } from "../shared/pathCompare";
+import { isPathInside, pathKey, pathsEqual } from "../shared/pathCompare";
 
 /**
  * Dependency tree safety scanner and recursive integrity manifest.
@@ -485,9 +485,9 @@ export function lockfileHashesOf(hashes: Record<string, string>, depRoot: string
   return Object.fromEntries(Object.entries(hashes).filter(([file]) => dirs.includes(path.posix.dirname(file))));
 }
 
-/** What `manifest` says about those of its roots that are in `roots`, and nothing else. */
+/** What `manifest` says about those of its roots that are in `roots`, however these spell them, and nothing else. */
 export function pickDepTreeRoots(manifest: DepTreeManifest, roots: readonly string[]): DepTreeManifest {
-  const picked = manifest.roots.filter((root) => roots.includes(root));
+  const picked = manifest.roots.filter((root) => roots.some((other) => pathsEqual(root, other)));
   return {
     version: 1,
     roots: picked,
@@ -508,10 +508,12 @@ export function mergeDepTreeManifests(a: DepTreeManifest, b: DepTreeManifest): D
 
 /**
  * Build a complete recursive integrity manifest for `depRoots` inside `worktreeRoot`.
+ * Its lockfile hashes are read once, for `alsoHashedFor` too, so they fit together.
  */
 export async function buildDepTreeManifest(
   worktreeRoot: string,
   depRoots: string[],
+  alsoHashedFor: readonly string[] = [],
 ): Promise<DepTreeManifest> {
   const normalizedRoots: string[] = [];
   const seen = new Set<string>();
@@ -520,8 +522,8 @@ export async function buildDepTreeManifest(
     if (!norm) {
       throw new Error(`Invalid dependency root path: ${raw}`);
     }
-    if (!seen.has(norm)) {
-      seen.add(norm);
+    if (!seen.has(pathKey(norm))) {
+      seen.add(pathKey(norm));
       normalizedRoots.push(norm);
     }
   }
@@ -536,7 +538,7 @@ export async function buildDepTreeManifest(
   }
   allEntries.sort(byEntryPath);
 
-  const lockfileHashes = await computeLockfileHashes(worktreeRoot, normalizedRoots);
+  const lockfileHashes = await computeLockfileHashes(worktreeRoot, [...normalizedRoots, ...alsoHashedFor]);
 
   return {
     version: 1,

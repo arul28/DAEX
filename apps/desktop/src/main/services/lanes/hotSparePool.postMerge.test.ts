@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { foldsCase } from "../../../shared/pathCase";
 import { createLaneHotSparePool, type SpareDepRoot } from "./hotSparePool";
 import { createLaneEnvironmentService } from "./laneEnvironmentService";
 
@@ -116,6 +117,69 @@ describe("the record of a lane whose setup copies packages itself", () => {
     expect(fs.existsSync(path.join(lane, ...WEB.split("/")))).toBe(false);
   });
 
+  it("is not used for a copy whose own lockfile is gone, nor for one that has another lockfile in the manifest", async () => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    const npmInstall = { ignoreScripts: false };
+    const lockfile = path.join(lane, "apps", "web", "package-lock.json");
+    const text = fs.readFileSync(lockfile);
+    fs.rmSync(lockfile);
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB, { npmInstall })).toBe(false);
+    fs.writeFileSync(lockfile, text);
+    // A crash came between the writes of the two files.
+    const file = `${LANE_ID}.dep-manifest.json`;
+    const manifest = JSON.parse(fs.readFileSync(path.join(manifestsDir, file), "utf8"));
+    write(manifestsDir, file, { ...manifest, lockfileHashes: { ...manifest.lockfileHashes, "apps/web/package-lock.json": "other" } });
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(record()).toMatchObject({ depRoots: [DOCS, "node_modules"], verifiedInstalls: [{ path: "node_modules" }] });
+  });
+
+  it("has no copy that no lockfile speaks for", async () => {
+    const { pool, lane, record, recycle } = await claimedLane();
+    fs.rmSync(path.join(lane, "package-lock.json"));
+    write(lane, "tools/node_modules/a/index.js", "a");
+    write(lane, "docs/node_modules/a/index.js", "a");
+    await pool.recordLaneDepManifest(LANE_ID, lane, ["tools/node_modules", DOCS]);
+    expect(record()?.depRoots).toEqual([DOCS]);
+    // The commit has a lockfile that this lane had deleted, so its spare starts without packages.
+    expect(await recycle()).toMatchObject({ recycled: true, depRoots: [] });
+  });
+
+  it.each(["gone", "without the copy"])("still has an unused copy when the manifest is %s, and no install runs on top of it", async (what) => {
+    const { root, pool, lane, record, manifestsDir } = await claimedLane();
+    const file = path.join(manifestsDir, `${LANE_ID}.dep-manifest.json`);
+    if (what === "gone") fs.rmSync(file);
+    else fs.writeFileSync(file, JSON.stringify({ version: 1, roots: [], lockfileHashes: {}, entries: [] }));
+    fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
+    pool.endFreshHandoff(LANE_ID);
+    const drop = () => pool.dropUnusedInstallCopies(LANE_ID, lane, WEB);
+    await expect(drop()).rejects.toThrow("or delete the folder, then run the lane's setup again");
+    await pool.recordLaneDepManifest(LANE_ID, lane, [DOCS]);
+    expect(record()).toMatchObject({ depRoots: [DOCS], verifiedInstalls: [] });
+    expect(record()?.unusedInstalls?.sort()).toEqual([WEB, "node_modules"]);
+    await expect(drop()).rejects.toThrow("or delete the folder, then run the lane's setup again");
+    // What the message says to do helps.
+    fs.rmSync(path.join(lane, ...WEB.split("/")), { recursive: true });
+    await drop();
+    expect(record()?.unusedInstalls).toEqual(["node_modules"]);
+  });
+
+  it.runIf(foldsCase(process.platform))("knows a folder by another spelling", async () => {
+    const { pool, lane, record } = await claimedLane();
+    const spelled = "apps/WEB/node_modules";
+    const file = path.join(lane, ...WEB.split("/"), "a", "index.js");
+    pool.endFreshHandoff(LANE_ID);
+    // Copied over the spare's: it is the lane's own now, under one name.
+    fs.writeFileSync(file, "copied");
+    await pool.recordLaneDepManifest(LANE_ID, lane, [spelled, WEB]);
+    expect(record()).toMatchObject({ depRoots: [spelled, "node_modules"], verifiedInstalls: [{ path: "node_modules" }], unusedInstalls: ["node_modules"] });
+    expect(await pool.canReuseClaimedDepRoot(LANE_ID, lane, WEB)).toBe(true);
+    await pool.dropUnusedInstallCopies(LANE_ID, lane, "NODE_MODULES");
+    await pool.dropUnusedInstallCopies(LANE_ID, lane);
+    expect(fs.existsSync(path.join(lane, "node_modules"))).toBe(false);
+    expect(fs.readFileSync(file, "utf8")).toBe("copied");
+  });
+
   it("stays as it is when the saved manifest can't be read", async () => {
     const { root, pool, lane, record, manifestsDir } = await claimedLane();
     fs.cpSync(path.join(root, "docs", "node_modules"), path.join(lane, "docs", "node_modules"), { recursive: true });
@@ -133,6 +197,8 @@ it("nothing is used, moved or thrown for a lane whose record is damaged, and an 
   write(pool.poolRoot, "escape.json", fs.readFileSync(path.join(manifestsDir, good.depManifestFile!), "utf8"));
   const damage: Record<string, unknown[]> = {
     worktreePath: ["", undefined],
+    claimedFromSpare: ["false", 1, null],
+    claimedAt: [[], 0, "", "yesterday"],
     depRoots: [undefined, ["../a"], ["C:/a"], ["a:b"]],
     lockfileHashes: [undefined],
     unusedInstalls: [["C:/a"]],

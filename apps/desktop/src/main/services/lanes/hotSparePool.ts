@@ -7,7 +7,7 @@ import { refreshNewWorktreeIndexSoon, resolveGitCommit, runGit } from "../git/gi
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { execFileOffThread } from "../shared/offThreadSpawn";
-import { pathsEqual } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { writeFileAtomic } from "../state/durableFile";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
@@ -176,10 +176,17 @@ function isPlainFileName(value: unknown): value is string {
   return isString(value) && value !== "" && value !== "." && value !== ".." && !/[\\/:\0]/.test(value);
 }
 
+/** Whether `root` is one of `roots`. Two spellings of one folder can differ in case, except on Linux. */
+function hasDepRoot(roots: readonly string[], root: string): boolean {
+  return roots.some((other) => pathsEqual(other, root));
+}
+
 /** Whether a lane's record has the form that the pool gives it. It leaves out a field that has no value. */
 function isLaneProvenance(value: unknown, laneId: string): value is LaneSpareProvenance {
   const meta = value as Partial<Record<keyof LaneSpareProvenance, unknown>> | null;
   return meta?.version === 1 && meta.laneId === laneId && isString(meta.worktreePath) && meta.worktreePath !== ""
+    && (meta.claimedFromSpare === undefined || typeof meta.claimedFromSpare === "boolean")
+    && (meta.claimedAt === undefined || (isString(meta.claimedAt) && Number.isFinite(Date.parse(meta.claimedAt))))
     && isListOf(meta.depRoots, isDepRootPath)
     && (meta.unusedInstalls === undefined || isListOf(meta.unusedInstalls, isDepRootPath))
     && (meta.verifiedInstalls === undefined || isListOf(meta.verifiedInstalls, isVerifiedInstall))
@@ -1342,7 +1349,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
   /**
    * Whether `norm` in the lane is still as the saved manifest says. "unreadable"
-   * when that can't be told, as when a program holds the folder or the manifest.
+   * when that can't be told, as when a program holds the folder or the manifest,
+   * or when the manifest is gone or doesn't have `norm`.
    */
   const compareWithSavedManifest = async (
     worktreePath: string,
@@ -1351,9 +1359,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     lockfileHashes: Record<string, string>,
   ): Promise<"same" | "changed" | "unreadable"> => {
     const savedManifest = readSavedManifest(provenance);
-    if (savedManifest === "unreadable") return "unreadable";
-    if (savedManifest === "missing" || !savedManifest.roots.includes(norm)) return "changed";
-    const verified = await verifyDepTreeManifest(worktreePath, { ...pickDepTreeRoots(savedManifest, [norm]), lockfileHashes });
+    if (typeof savedManifest === "string") return "unreadable";
+    const picked = pickDepTreeRoots(savedManifest, [norm]);
+    if (picked.roots.length === 0) return "unreadable";
+    const verified = await verifyDepTreeManifest(worktreePath, { ...picked, lockfileHashes });
     if (verified.ok) return "same";
     return verified.reason === "root-missing" || verified.reason === "walk-error" ? "unreadable" : "changed";
   };
@@ -1368,11 +1377,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     depRelPath: string,
     consumer: DepRootConsumer = "copy-paths",
   ): Promise<boolean> => {
-    const norm = normalizeDepRootRelPath(depRelPath);
-    if (!norm) return false;
+    const asked = normalizeDepRootRelPath(depRelPath);
+    if (!asked) return false;
     const provenance = getLaneProvenance(laneId);
     if (!provenance || !provenance.claimedFromSpare) return false;
-    if (!provenance.depRoots.includes(norm)) return false;
+    // As the record spells it, and so also its lockfiles and the manifest.
+    const norm = provenance.depRoots.find((root) => pathsEqual(root, asked));
+    if (!norm) return false;
     if (consumer !== "copy-paths") {
       const verified = readVerifiedInstalls(provenance.verifiedInstalls, provenance.depRoots).find((entry) => entry.path === norm);
       if (!verified || (verified.ignoreScripts && !consumer.npmInstall.ignoreScripts)) return false;
@@ -1387,20 +1398,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
 
     const currentHashes = await computeLockfileHashes(worktreePath, [norm]);
-    const relevantExpected: Record<string, string> = {};
-    for (const key of Object.keys(currentHashes)) {
-      if (key in provenance.lockfileHashes) {
-        relevantExpected[key] = provenance.lockfileHashes[key]!;
-      }
-    }
-    if (Object.keys(currentHashes).length === 0) return false;
+    // Also one that is gone since: then the install would not be the same either.
+    const relevantExpected = lockfileHashesOf(provenance.lockfileHashes, norm);
     if (!lockfileHashesMatch(relevantExpected, currentHashes)) return false;
 
     /** From now on the copy is the lane's own: no later install takes it away. */
     const markUsed = (): true => {
       const now = getLaneProvenance(laneId);
-      if (now?.unusedInstalls?.includes(norm)) {
-        saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls.filter((root) => root !== norm) });
+      if (now?.unusedInstalls && hasDepRoot(now.unusedInstalls, norm)) {
+        saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls.filter((root) => !pathsEqual(root, norm)) });
       }
       return true;
     };
@@ -1475,7 +1481,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (!pathsEqual(fs.realpathSync.native(worktreePath), provenance.worktreePath)) return;
 
     // First, so whatever happens to the folder, no step is skipped for it.
-    const isStaying = (root: string): boolean => !going.includes(root);
+    const isStaying = (root: string): boolean => !hasDepRoot(going, root);
     saveLaneProvenance({
       ...provenance,
       depRoots: provenance.depRoots.filter(isStaying),
@@ -1518,7 +1524,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    * changed by anyone, go. Throws when one can't be moved: the install must not run on top of it.
    */
   const dropUnusedInstallCopies = (laneId: string, worktreePath: string, depRoot?: string): Promise<void> =>
-    takeAwayInTurn(laneId, worktreePath, (root) => depRoot === undefined || root === depRoot);
+    takeAwayInTurn(laneId, worktreePath, (root) => depRoot === undefined || pathsEqual(root, depRoot));
 
   /**
    * At the start of a lane's setup: take away the copies for installs that this
@@ -1527,12 +1533,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    * `dropUnusedInstallCopies`.
    */
   const keepOnlyAskedInstallCopies = (laneId: string, worktreePath: string, asked: readonly SpareDepRoot[]): Promise<void> => {
-    const keep = new Set(asked.map((root) => (typeof root === "string" ? root : root.path)));
+    const keep = asked.map((root) => (typeof root === "string" ? root : root.path));
     // Setup ran before, and whatever stopped it, someone may have worked in the lane since.
     const handoff = freshClaimDepHandoffs.get(laneId);
     if (handoff?.usedKeys.has("setup")) endFreshHandoff(laneId);
     handoff?.usedKeys.add("setup");
-    return takeAwayInTurn(laneId, worktreePath, (root) => !keep.has(root));
+    return takeAwayInTurn(laneId, worktreePath, (root) => !hasDepRoot(keep, root));
   };
 
   /**
@@ -1560,20 +1566,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
     ensurePoolDirs();
     const before = readProvenanceForCleanup(laneId);
-    const copied = await buildDepTreeManifest(worktreePath, validRoots);
+    const copied = await buildDepTreeManifest(worktreePath, validRoots, before?.depRoots);
     const isCopiedOver = (root: string): boolean =>
-      copied.roots.some((other) => `${root}/`.startsWith(`${other}/`) || other.startsWith(`${root}/`));
-    // The record has one hash for a lockfile. So another copy only stays in use when it was made for the
-    // lockfiles that are there now: else the new hash would say that of packages for the old one.
-    const keptHashes: Record<string, string> = {};
-    const inUse = new Set<string>();
-    for (const root of before?.depRoots ?? []) {
-      if (isCopiedOver(root)) continue;
-      const hashes = await computeLockfileHashes(worktreePath, [root]);
-      if (!lockfileHashesMatch(lockfileHashesOf(before!.lockfileHashes, root), hashes)) continue;
-      Object.assign(keptHashes, hashes);
-      inUse.add(root);
-    }
+      copied.roots.some((other) => isPathInside(root, other) || isPathInside(other, root));
+    const hashesNow = (root: string): Record<string, string> => lockfileHashesOf(copied.lockfileHashes, root);
 
     // Nothing waits from here on, so the record can't change before it is saved.
     const existing = readProvenanceForCleanup(laneId);
@@ -1585,20 +1581,31 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       // Without it nobody could tell any more whether these are still the spare's copies.
       throw new Error("The lane's manifest of its packages can't be read.");
     }
-    const kept = typeof saved === "string" ? null : pickDepTreeRoots(saved, [...inUse, ...unusedInstalls]);
-    const manifest = kept ? mergeDepTreeManifests({ ...kept, lockfileHashes: keptHashes }, copied) : copied;
+    // The record has one hash for a lockfile. So another copy only stays in use when the record and the manifest
+    // both have it for the lockfiles that are there now: else the new hash would say that of packages for the old
+    // one. They differ when a crash came between the writes below.
+    const keptDepRoots = existing && typeof saved !== "string"
+      ? existing.depRoots.filter((root) => !isCopiedOver(root) && hasDepRoot(saved.roots, root)
+        && [existing, saved].every(({ lockfileHashes }) => lockfileHashesMatch(lockfileHashesOf(lockfileHashes, root), hashesNow(root))))
+      : [];
+    // Without a lockfile nothing says what a copy holds, and a spare would only have it by another one's lockfile.
+    const recorded = pickDepTreeRoots(copied, copied.roots.filter((root) => Object.keys(hashesNow(root)).length > 0));
+    const depRootsNow = [...keptDepRoots, ...recorded.roots].sort();
+    const manifest: DepTreeManifest = {
+      ...(typeof saved === "string" ? recorded : mergeDepTreeManifests(pickDepTreeRoots(saved, [...keptDepRoots, ...unusedInstalls]), recorded)),
+      lockfileHashes: Object.assign({}, ...depRootsNow.map(hashesNow)),
+    };
     const manifestFile = `${laneId}.dep-manifest.json`;
     writeFileAtomic(laneManifestPath(laneId), JSON.stringify(manifest));
 
-    const keptDepRoots = kept?.roots.filter((root) => inUse.has(root)) ?? [];
     const provenance: LaneSpareProvenance = {
       version: 1,
       laneId,
       worktreePath: safeRealpathSync(worktreePath),
       claimedFromSpare: existing?.claimedFromSpare ?? false,
       claimedAt: existing?.claimedAt ?? new Date().toISOString(),
-      depRoots: [...keptDepRoots, ...copied.roots].sort(),
-      verifiedInstalls: existing?.verifiedInstalls?.filter((entry) => keptDepRoots.includes(entry.path)),
+      depRoots: depRootsNow,
+      verifiedInstalls: existing?.verifiedInstalls?.filter((entry) => hasDepRoot(keptDepRoots, entry.path)),
       unusedInstalls,
       lockfileHashes: manifest.lockfileHashes,
       depManifestFile: manifestFile,

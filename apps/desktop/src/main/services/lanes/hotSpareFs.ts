@@ -214,7 +214,8 @@ function closeAsOld(fd: number): void {
  * Whether the open file `fd` was deleted. On Windows such a file can keep its
  * name until it is closed (`STATUS_DELETE_PENDING`). Reading it by name then
  * fails with EPERM, as for a file one has no right to, and `lstat` still finds
- * it: only its count of links, which is zero, tells the two apart.
+ * it: only its count of links, which is zero, tells the two apart. Not when the
+ * file has another name too: that one still counts.
  */
 function isDeleted(fd: number): boolean {
   try {
@@ -345,15 +346,25 @@ export function holdLockFile(
     throw error;
   }
 
+  /** Since when every try to read the lock was refused; null when the last one was not. */
+  let refusedSince: number | null = null;
   const holder = (): "us" | "another" | "unknown" => {
     try {
-      const held = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { token?: unknown } | null;
+      const text = fs.readFileSync(lockPath, "utf8");
+      refusedSince = null;
+      const held = JSON.parse(text) as { token?: unknown } | null;
       return held?.token === token ? "us" : "another";
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === "ENOENT") return "another";
+      if (platform === "win32" && (code === "EPERM" || code === "EACCES")) {
+        refusedSince ??= Date.now();
+        // A virus scanner lets go of it again. A deleted file stays like this for as long as it is open.
+        return isDeleted(fd) || Date.now() - refusedSince >= STALE_CLAIM_LOCK_MS ? "another" : "unknown";
+      }
       // Not readable for a moment, or another worker is still writing it.
-      return platform === "win32" && (code === "EPERM" || code === "EACCES") && isDeleted(fd) ? "another" : "unknown";
+      refusedSince = null;
+      return "unknown";
     }
   };
   /** Neither renewed nor open any more: released, or lost to another worker. */
