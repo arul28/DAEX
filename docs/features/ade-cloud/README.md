@@ -764,7 +764,8 @@ computer nobody opens. The warning email says so. A person's use drops the row
 and starts the clock over: a start, a command, a sign-in, a message sent there,
 Sleep, Stop, a person's resize (never the computer's own), Update or a look at a Mac's screen, or the computer's own
 `POST /cloud/instances/:id/use`, which its brain sends at most once an hour
-while a paired person works on it (`syncRemoteUse.ts`). Webhook, event, pull
+while a paired person works on it (`syncRemoteUse.ts`), and again when the
+server couldn't record it (503). Webhook, event, pull
 request and shared-lane wakes count as use as before, also of a computer a
 timer already has awake. A timer's wake that is refused or given up on leaves
 no mark, so the next wake seen is not taken as its own. A computer whose DAEX is too old to send
@@ -1872,7 +1873,8 @@ the only caller of `inference.trygravity.ai`.
   `free_models_fallback_daily_usd` (default $20), which stops nobody, and
   once when the hard cap stopped a call. This spend is part of the month's
   cost and, but for accounts on paid rules, of the free use the owner's cap
-  reads (`costReport.ts`). The fallback's usage never rides on a
+  reads (`costReport.ts`). A Worker from before migration 0156 has no such cap:
+  the account server's README says what to switch off before a rollback to one. The fallback's usage never rides on a
   card (only Gravity's calls' does).
 - **The relay** (`apps/desktop/src/main/services/freeModels/freeModelsRelay.ts`,
   one per process, desktop main and the brain): OpenCode's `ade-free` provider
@@ -2153,7 +2155,9 @@ hosted project, iPhone or automation), never from DAEX Cloud's network, and an
 owner's block with `blockIp` reads it: `networkBlocked` in its answer says
 whether one was known. The migration fills it with the unverified accounts'
 week before it, except addresses noted once the account had a cloud computer:
-those can be DAEX Cloud's own.
+those can be DAEX Cloud's own. Such a copied row only names a network for a
+block (`counts = 0`): it makes none crowded, as requests with no address shared
+one hash there.
 Paid accounts and ones the owner exempted (`free_github_exempt`) are not held.
 
 ## Referrals and the free plan

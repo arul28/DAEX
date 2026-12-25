@@ -352,8 +352,23 @@ it("more than three Free accounts on one network in a week share the small bar, 
     older.exec("insert into cloud_unverified_ip_accounts values (?, ?, ?)", `net_${id}`, id, now);
     older.insert("cloud_computers", { instance_id: `i_${id}`, user_id: id, type: "default", cpu: 1, memory_gb: 2, disk_gb: 8, multiplier_milli: 1000, status: "sleeping", status_changed_at: at, created_at: at });
   }
+  const shared = ["old_1", "old_2", "old_3", "old_4"];
+  for (const id of shared) older.exec("insert into cloud_unverified_ip_accounts values (?, ?, ?)", (await clientPrefixHash(env, from("203.0.113.50")))!, id, now);
   for (const file of files.filter((name) => basename(name) >= "0156")) older.native.exec(readFileSync(file, "utf8"));
-  for (const id of ["home", "cloud"]) await blockAccount({ ...env, DB: older.DB }, null, id, "test", now, undefined, { blockIp: true });
+  const upgraded = { ...env, DB: older.DB };
+  for (const id of ["home", "cloud"]) await blockAccount(upgraded, null, id, "test", now, undefined, { blockIp: true });
+  // Those rows may be of requests that named no address, all under one hash: they crowd nobody until a device is seen there.
+  const held = async () => {
+    const limits = [];
+    for (const [index, id] of shared.entries()) {
+      const account = await loadAccount(upgraded, id, now);
+      older.exec("insert or ignore into cloud_free_github_claims values (?, ?, ?)", 950 + index, id, now);
+      limits.push((await freeAccountLimits(upgraded, id, now)).tight);
+      await noteFreeNetwork(upgraded as GravityEnv, from("203.0.113.50"), account, now);
+    }
+    return limits;
+  };
+  expect([await held(), await held()]).toEqual([[false, false, false, false], [true, true, true, true]]);
   expect(older.rows("select user_id, ip_prefix_hash from cloud_blocks order by user_id")).toEqual([{ user_id: "cloud", ip_prefix_hash: null }, { user_id: "home", ip_prefix_hash: "net_home" }]);
 });
 

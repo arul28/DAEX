@@ -99,12 +99,12 @@ export function throttleOf(meter: Pick<FreeModelMeter, "calls" | "input_tokens" 
 /** Whether the account's network gets no ads, so the models only DAEX's own key runs wait for one. A quiet day doesn't end it: only a real ad does. */
 export const noAdsHere = (meter: Pick<FreeModelMeter, "no_fill_streak"> | null): boolean => (meter?.no_fill_streak ?? 0) >= NO_FILL_PAUSE_STREAK;
 
-/** A turn's card request that Gravity answered with no ad. The meter's clock stays: this is no model call. */
-export async function noteNoFillTurn(env: CloudDb, userId: string, now: number): Promise<void> {
-  await env.DB.prepare(`
-    insert into cloud_free_model_meters (user_id, since_at, updated_at, no_fill_streak) values (?, ?, ?, 1)
+/** A turn's card request that Gravity answered with no ad, while `guard` holds. The meter's clock stays: this is no model call. */
+export function noFillTurnStatement(env: CloudDb, userId: string, now: number, guard: { sql: string; binds: readonly unknown[] }): D1PreparedStatement {
+  return env.DB.prepare(`
+    insert into cloud_free_model_meters (user_id, since_at, updated_at, no_fill_streak) select ?, ?, ?, 1 where ${guard.sql}
     on conflict (user_id) do update set no_fill_streak = no_fill_streak + 1
-  `).bind(userId, now, now).run();
+  `).bind(userId, now, now, ...guard.binds);
 }
 
 /** A real ad came for the account: the streak is over. Writes nothing while there is none. */

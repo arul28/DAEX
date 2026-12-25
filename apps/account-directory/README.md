@@ -1368,7 +1368,12 @@ what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past
 month's cost estimate, and the daily report has its own line. An account with
 neither GitHub nor a card may use $0.50 a day of it, and ten turns in a row
 with no ad to show pause these calls for the account until one comes
-(migration `0156`).
+(migration `0156`). Before a rollback to a Worker from before 0156, set
+`free_models_fallback` to `off`, and check that Terra and Sol answer nobody:
+that Worker has no cap for every account together. Its minute cron also settles
+a stopped answer whose cost it can't read at a guess, which gives that call's
+room in the cap away. So once the new one is back, turn the setting on again
+only after the next midnight UTC, when a new day's cap starts.
 
 ## The account lane index
 

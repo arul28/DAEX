@@ -187,16 +187,22 @@ export async function cardRequestOut(env: GravityEnv, userId: string, chatId: st
  * message, whose no card the reply's end may ask about once more.
  * `sessionChatId`: the chat whose Gravity session the card was asked under,
  * when not `chatId` (a routed or sidebar card): its feedback goes under it.
+ * `withIt`: writes in the answer's own transaction, each only while the guard
+ * it is given holds (this claim saved the answer).
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, prefetchTargets, sessionChatId }: { fromSend?: boolean; fromPrefetch?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string } = {}): Promise<boolean> {
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, prefetchTargets, sessionChatId, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
   const reason = answer.ad
     ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : null)
     : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
-  const saved = await env.DB.prepare(`
+  const save = env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?, session_chat_id = ?
     where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and ad_json is null and reason in (?, ?)
-  `).bind(answer.ad ? JSON.stringify(answer.ad) : null, reason, sessionChatId && sessionChatId !== chatId ? sessionChatId : null, userId, chatId, turnId, claimedAt, PENDING_TURN, PENDING_RETRY).run();
-  return (saved.meta?.changes ?? 0) === 1;
+  `).bind(answer.ad ? JSON.stringify(answer.ad) : null, reason, sessionChatId && sessionChatId !== chatId ? sessionChatId : null, userId, chatId, turnId, claimedAt, PENDING_TURN, PENDING_RETRY);
+  const [saved] = await env.DB.batch([save, ...(withIt?.({
+    sql: "exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and reason is ?)",
+    binds: [userId, chatId, turnId, claimedAt, reason],
+  }) ?? [])]);
+  return (saved?.meta?.changes ?? 0) === 1;
 }
 
 /**

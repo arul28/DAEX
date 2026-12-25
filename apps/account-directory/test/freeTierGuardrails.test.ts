@@ -106,9 +106,14 @@ describe("free computers", () => {
       expect(await repeatOfCountedMessage(harness.env, await loadAccount(harness.env, OWNER, clock), "m-1", clock)).toBe(true);
       expect(harness.rows("select * from cloud_timer_idle")).toHaveLength(kept);
     }
-    // The person works on it, as its own DAEX says: the warning goes, and its clock starts there.
+    // The person works on it, as its own DAEX says: the warning goes, and its clock starts there. A report the server
+    // couldn't record is refused, so the computer sends it again.
     await wokenByTimer(async () => {
-      expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/use`, {})).status).toBe(200);
+      const use = async () => (await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/use`, {})).status;
+      harness.exec("create trigger broken before delete on cloud_timer_idle begin select raise(abort, 'unavailable'); end");
+      expect([await use(), harness.rows("select * from cloud_timer_idle").length]).toEqual([503, 1]);
+      harness.exec("drop trigger broken");
+      expect([await use(), harness.rows("select * from cloud_timer_idle").length]).toEqual([200, 0]);
     });
     const usedAt = clock;
     await run();

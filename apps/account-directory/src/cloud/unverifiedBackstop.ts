@@ -100,11 +100,11 @@ export async function unverifiedLimit(
  * An account the owner exempted is neither, and a paid one never is.
  */
 export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ unverified: boolean; tight: boolean }> {
-  const crowded = (table: string, at: string) => `exists (select 1 from ${table} mine where mine.user_id = ?1 and mine.${at} >= ?3
-    and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3) > ${CROWDED_NETWORK_ACCOUNTS})`;
+  const crowded = (table: string, at: string, only = "1") => `exists (select 1 from ${table} mine where mine.user_id = ?1 and mine.${at} >= ?3
+    and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3 and ${only}) > ${CROWDED_NETWORK_ACCOUNTS})`;
   const row = await env.DB.prepare(`
     select unverified, crowded or (unverified and (tripped or crowded_unverified)) as tight from (
-      select (${unverifiedSql()}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at")} as crowded,
+      select (${unverifiedSql()}) as unverified, ${crowded("cloud_free_ip_accounts", "seen_at", "other.counts = 1")} as crowded,
         ${crowded("cloud_unverified_ip_accounts", "created_at")} as crowded_unverified,
         exists (select 1 from cloud_settings where key = 'unverified_backstop_tripped_at' and updated_at > ?2) as tripped
       from cloud_accounts where user_id = ?1 and deleted_at is null and not ${PAID_RULES_SQL} and free_github_exempt = 0

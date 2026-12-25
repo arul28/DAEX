@@ -688,9 +688,11 @@ export async function keepIdleComputer(env: CloudEnv, waitUntil: CloudWaitUntil,
  * request runs. `deleting`: the run already claimed the delete, so the
  * request must not go on. `unrecorded`: the write failed while a run holds
  * the computer, so the run can't see this use; the request must not go on
- * either. With no run, a failed write is reported and the request goes on.
+ * either. `unmarked`: it failed with no run, so a kept clock may still count
+ * from before this use; a person's request goes on, their computer's report
+ * of the use is sent again (`handleComputerUse`).
  */
-export async function recordIdleUse(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "idle_claimed_at">, now: number, person = true): Promise<"ok" | "deleting" | "unrecorded"> {
+export async function recordIdleUse(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "idle_claimed_at">, now: number, person = true): Promise<"ok" | "deleting" | "unrecorded" | "unmarked"> {
   const instanceId = computer.instance_id;
   try {
     const [marked, checked] = await env.DB.batch([
@@ -712,7 +714,8 @@ export async function recordIdleUse(env: CloudEnv, computer: Pick<ComputerRow, "
     const claimedAt = await env.DB.prepare("select idle_claimed_at from cloud_computers where instance_id = ?").bind(instanceId)
       .first<Pick<ComputerRow, "idle_claimed_at">>()
       .then((row) => row?.idle_claimed_at ?? null, () => computer.idle_claimed_at ?? null);
-    return claimedAt != null && claimedAt >= now - CLAIM_STALE_MS ? "unrecorded" : "ok";
+    if (claimedAt != null && claimedAt >= now - CLAIM_STALE_MS) return "unrecorded";
+    return person ? "unmarked" : "ok";
   }
 }
 

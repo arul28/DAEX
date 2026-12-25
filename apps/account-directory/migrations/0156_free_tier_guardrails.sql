@@ -24,10 +24,12 @@ create index if not exists cloud_free_model_holds_day on cloud_free_model_holds 
 -- keyed hash of the address or its IPv6 /64 (`freeNetworks.ts`). It holds every
 -- Free account, with GitHub or a card too; `cloud_unverified_ip_accounts` keeps
 -- counting the accounts with neither for its own hourly and daily limits.
+-- `counts`: 0 on a row copied from there (below), which makes no network crowded.
 create table if not exists cloud_free_ip_accounts (
   ip_prefix_hash text not null,
   user_id text not null,
   seen_at integer not null,
+  counts integer not null default 1,
   primary key (ip_prefix_hash, user_id)
 );
 create index if not exists cloud_free_ip_accounts_prefix_seen on cloud_free_ip_accounts (ip_prefix_hash, seen_at);
@@ -35,9 +37,10 @@ create index if not exists cloud_free_ip_accounts_user on cloud_free_ip_accounts
 -- It starts with what the last week already noted, so an owner's block knows the
 -- network of an account not seen since. Only what was noted before the account's
 -- first cloud computer: a later one can be DAEX Cloud's own address, which many
--- accounts share, and its hash can't tell.
-insert or ignore into cloud_free_ip_accounts (ip_prefix_hash, user_id, seen_at)
-select ip_prefix_hash, user_id, created_at from cloud_unverified_ip_accounts noted
+-- accounts share, and its hash can't tell. Nor can it tell the one hash that
+-- requests with no address all shared there, so these rows join no accounts.
+insert or ignore into cloud_free_ip_accounts (ip_prefix_hash, user_id, seen_at, counts)
+select ip_prefix_hash, user_id, created_at, 0 from cloud_unverified_ip_accounts noted
 where not exists (select 1 from cloud_computers c where c.user_id = noted.user_id and c.created_at < noted.created_at);
 
 -- A Free computer that only timers woke since someone last used it: `idle_since`

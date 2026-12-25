@@ -50,7 +50,7 @@ import {
   type SponsoredRequester,
 } from "./sponsoredConsent";
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
-import { noteNoFillTurn, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { noFillTurnStatement, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import type { CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
@@ -1656,12 +1656,13 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   const prefetchTargets: PrefetchTargets | undefined = isPrefetch
     ? { instanceId: targets.instanceId, phoneId: targets.phoneId, free: free != null }
     : undefined;
+  // The turn's own card request, answered with no ad: one more in a row, saved with that answer. So a turn taken over
+  // counts once, and never after the real ad a later request of it got, which sets the streak back (`askGravity`).
+  // A second request adds none, and Gravity failing to answer (above) is nobody's streak.
+  const withIt = free && live && cardRequest && !answer.ad
+    ? (saved: { sql: string; binds: unknown[] }) => [noFillTurnStatement(env, userId, now, saved)] : undefined;
   // Its claim was taken over meanwhile (`claimRetry`, a stale claim): the turn's kept answer, never a second card.
-  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, prefetchTargets }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
-  // The turn's own card request, answered with no ad: one more in a row, by the request whose answer was kept, so a
-  // turn taken over counts once. A second request of the turn adds none, a real ad for it sets the streak back
-  // (`askGravity`), and Gravity failing to answer (above) is nobody's streak.
-  if (free && live && cardRequest && !isPrefetch && !answer.ad) await noteFill(() => noteNoFillTurn(env, userId, now));
+  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, prefetchTargets, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
   return drawn(answer);
 }
 
@@ -1804,7 +1805,7 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
   return ad ? { ad } : { ad: null, reason: "no_fill" };
 }
 
-/** The no-ads streak's write (`freeModelsMeter.ts`): a failed one never costs the person their card. */
+/** The end of a no-ads streak (`freeModelsMeter.ts`): a failed write never costs the person their card. */
 async function noteFill(write: () => Promise<void>): Promise<void> {
   await write().catch((error: unknown) => {
     reportCloudFailure("cloud.free_models.fill_note_failed", { message: error instanceof Error ? error.message : "unknown" });

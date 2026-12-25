@@ -490,12 +490,13 @@ const COMPUTER_MOVING_MESSAGE = "DAEX Cloud is moving this lane to another machi
  * (`recordIdleUse`). A response when the request must not run: the cleanup
  * already claimed the delete, or the use couldn't be recorded while its save
  * holds the computer (the save would delete it without seeing this use).
+ * `report`: the request only says a person used it, so any failed write refuses it.
  */
-async function idleUseRefusal(env: CloudEnv, computer: ComputerRow, now: number, person = true): Promise<Response | null> {
+async function idleUseRefusal(env: CloudEnv, computer: ComputerRow, now: number, person = true, report = false): Promise<Response | null> {
   const use = await recordIdleUse(env, computer, now, person);
   const deleting = () => fail("computer_deleting", computer.idle_claimed_at == null ? COMPUTER_MOVING_MESSAGE : COMPUTER_DELETING_MESSAGE, 409);
   if (use === "deleting") return deleting();
-  if (use === "unrecorded") return fail("unavailable", "DAEX Cloud couldn't record that you're using this computer, so it didn't run that. Try again in a moment.", 503);
+  if (use === "unrecorded" || (report && use === "unmarked")) return fail("unavailable", "DAEX Cloud couldn't record that you're using this computer, so it didn't run that. Try again in a moment.", 503);
   // A resting computer this request wakes: taken from any delete in the same write that checks for one.
   if (!isMeteredStatus(computer.status) && !await takeFromDeletes(env, computer.instance_id, now)) return deleting();
   return null;
@@ -3523,7 +3524,8 @@ async function handleComputerUse(request: Request, env: CloudEnv, computer: Comp
     // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
     await noteLaunchComputerUse(env, computer.instance_id, now);
   }
-  const refused = await idleUseRefusal(env, computer, now, !busy);
+  // Not taken unless it is recorded: the computer sends it again (`noteRemoteWork`).
+  const refused = await idleUseRefusal(env, computer, now, !busy, true);
   return refused ?? json({ ok: true });
 }
 
