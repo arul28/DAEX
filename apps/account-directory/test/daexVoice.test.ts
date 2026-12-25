@@ -361,14 +361,15 @@ describe("DAEX Voice account-directory routes", () => {
     expect(zeroEarly.status).toBe(200);
     expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(1_000_000);
     expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
-    // Cron closes expired holds (5 minutes past the token): the settled call's is released, the three calls
-    // that never reported count as spend, once, and keep `settled_at` null so a late report still settles.
+    // Cron closes expired holds (5 minutes past the token): every unrevoked call
+    // counts as spend (including `int_cap_1` which reported 0 without revoking),
+    // once, and unsettled calls keep `settled_at` null so a late report still settles.
     await cleanupVoiceUsageDays(capEnv, NOW + 16 * 60_000);
     expect(capEnv.usageRow("user_cap")).toMatchObject({ reserved_cost_micros: 1_000_000, estimated_cost_micros: 0 });
     await cleanupVoiceUsageDays(capEnv, NOW + 17 * 60_000);
     await cleanupVoiceUsageDays(capEnv, NOW + 18 * 60_000);
     for (const row of ["user_cap", VOICE_FLEET_ROW]) {
-      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 750_000 });
+      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 1_000_000 });
     }
     // A plan that lapsed during the call stops new calls, never the settlement of that one.
     await capEnv.DB.prepare("update cloud_accounts set stripe_status = 'past_due' where user_id = 'user_cap'").run();
@@ -380,9 +381,20 @@ describe("DAEX Voice account-directory routes", () => {
     });
     expect(lateSettle.status).toBe(200);
     expect(await lateSettle.json()).toEqual({ ok: true, estimatedCostMicros: 300_000 });
-    // The report replaces the $0.25 counted for that call; the two others stay.
+    // The higher report replaces the $0.25 counted for that call; the other three stay.
     for (const row of ["user_cap", VOICE_FLEET_ROW]) {
-      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 800_000 });
+      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 1_050_000 });
+    }
+    // A late zero-usage report on an unrevoked expired session MUST NOT erase its $0.25 provisional spend (Path A).
+    const lateZeroUnrevoked = await callVoice(capEnv, "/voice/usage", {
+      sub: "user_cap",
+      nowMs: NOW + 21 * 60_000,
+      body: { interactionId: "int_cap_2", durationSeconds: 0 },
+    });
+    expect(lateZeroUnrevoked.status).toBe(200);
+    expect(await lateZeroUnrevoked.json()).toEqual({ ok: true, estimatedCostMicros: 250_000 });
+    for (const row of ["user_cap", VOICE_FLEET_ROW]) {
+      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 1_050_000 });
     }
     vi.restoreAllMocks();
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -426,5 +438,87 @@ describe("DAEX Voice account-directory routes", () => {
     await forgetDeletedAccountComputers(env, "user_gone");
     expect(env.usageRow("user_gone")).toBeUndefined();
     expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ calls: 2, reserved_cost_micros: 250_000, estimated_cost_micros: 250_000 });
+
+    // An unrevoked session that submitted zero usage before account deletion also counts on the fleet row.
+    await env.setPaidPlan("user_zero_del");
+    mockGemini({ interactionId: "int_zero_del" });
+    expect((await callVoice(env, "/voice/session", { sub: "user_zero_del", body: {} })).status).toBe(200);
+    expect((await callVoice(env, "/voice/usage", { sub: "user_zero_del", nowMs: NOW + 5_000, body: { interactionId: "int_zero_del", durationSeconds: 0 } })).status).toBe(200);
+    await forgetDeletedAccountComputers(env, "user_zero_del");
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 250_000, estimated_cost_micros: 500_000 });
+  });
+
+  it("enforces token-revocation spend floors across revoke/usage orderings and rejects forged revoke tokens", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const env = makeEnv();
+    await env.setPaidPlan("user_1", "pro");
+
+    // 1. Pre-live cancel in BOTH orderings (revoke→usage and usage→revoke) releases the $0.25 hold at $0 spend.
+    const tok1 = `auth_tokens/${"1".repeat(64)}`;
+    let calls = mockGemini({ interactionId: "int_cancel_ru", authToken: tok1 });
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    // Spoofed authToken on /voice/revoke is rejected without calling Google or marking revoked.
+    expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_cancel_ru", authToken: `auth_tokens/${"9".repeat(64)}` } })).status).toBe(400);
+    expect(calls).toHaveLength(2);
+    expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_cancel_ru", authToken: tok1 } })).status).toBe(200);
+    // Revoking again is idempotent without another upstream call.
+    expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_cancel_ru", authToken: tok1 } })).status).toBe(200);
+    expect(calls).toHaveLength(3);
+    expect((await callVoice(env, "/voice/usage", { body: { interactionId: "int_cancel_ru", durationSeconds: 0, skipAnalytics: true } })).status).toBe(200);
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 0 });
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 0 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const tok2 = `auth_tokens/${"2".repeat(64)}`;
+    mockGemini({ interactionId: "int_cancel_ur", authToken: tok2 });
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    expect((await callVoice(env, "/voice/usage", { body: { interactionId: "int_cancel_ur", durationSeconds: 0, skipAnalytics: true } })).status).toBe(200);
+    // Hold stays locked until Google confirms revoke.
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 250_000, estimated_cost_micros: 0 });
+    expect((await callVoice(env, "/voice/revoke", { body: { interactionId: "int_cancel_ur", authToken: tok2 } })).status).toBe(200);
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 0 });
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 0 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    // 2. Late revoke after 10 minutes with zero usage (both R→U and U→R) books the full $0.25 floor.
+    const tok3 = `auth_tokens/${"3".repeat(64)}`;
+    mockGemini({ interactionId: "int_late_ru", authToken: tok3 });
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    expect((await callVoice(env, "/voice/revoke", { nowMs: NOW + 600_000, body: { interactionId: "int_late_ru", authToken: tok3 } })).status).toBe(200);
+    const lateRu = await callVoice(env, "/voice/usage", { nowMs: NOW + 601_000, body: { interactionId: "int_late_ru", durationSeconds: 0 } });
+    expect(lateRu.status).toBe(200);
+    expect(await lateRu.json()).toEqual({ ok: true, estimatedCostMicros: 250_000 });
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 250_000 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const tok4 = `auth_tokens/${"4".repeat(64)}`;
+    mockGemini({ interactionId: "int_late_ur", authToken: tok4 });
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    expect((await callVoice(env, "/voice/usage", { nowMs: NOW + 5_000, body: { interactionId: "int_late_ur", durationSeconds: 0 } })).status).toBe(200);
+    expect((await callVoice(env, "/voice/revoke", { nowMs: NOW + 600_000, body: { interactionId: "int_late_ur", authToken: tok4 } })).status).toBe(200);
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 500_000 });
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 500_000 });
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    // 3. Prompt revoke at 60s + delayed honest usage ($0.05) after cron expiry adjusts provisional $0.25 down to $0.05.
+    const tok5 = `auth_tokens/${"5".repeat(64)}`;
+    mockGemini({ interactionId: "int_prompt_late_settle", authToken: tok5 });
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    expect((await callVoice(env, "/voice/revoke", { nowMs: NOW + 60_000, body: { interactionId: "int_prompt_late_settle", authToken: tok5 } })).status).toBe(200);
+    await cleanupVoiceUsageDays(env, NOW + 17 * 60_000);
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 750_000 });
+    // Honest $0.06 report (20_000 uncached audio tokens @ $3/M = $0.06 > $0.025 floor for 60s).
+    const delayed = await callVoice(env, "/voice/usage", {
+      nowMs: NOW + 20 * 60_000,
+      body: { interactionId: "int_prompt_late_settle", durationSeconds: 60, inputAudioTokens: 20_000 },
+    });
+    expect(delayed.status).toBe(200);
+    expect(await delayed.json()).toEqual({ ok: true, estimatedCostMicros: 60_000 });
+    expect(env.usageRow("user_1")).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 560_000 });
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 560_000 });
   });
 });
