@@ -477,20 +477,43 @@ function isShellCommandKey(key: string): boolean {
   return normalized === "command" || normalized === "cmd" || normalized === "shellcommand";
 }
 
-function shellWords(command: string): string[] {
+/**
+ * `text`: operators that the shell reads as text (`';'`, `\;`). `maybeText`: these, and the ones that only some shells
+ * read so. Such a word never starts a command that gets an exception.
+ */
+type ShellLine = { words: string[]; text: Set<number>; maybeText: Set<number> };
+
+function shellWords(command: string): ShellLine {
   const words: string[] = [];
+  const text = new Set<number>();
+  const maybeText = new Set<number>();
+  const isWindows = process.platform === "win32";
+  // `${x:-; …}`: what is in it is one text for the shell.
+  const expansions = [...command.matchAll(/\$\{[^}]*/gu)].map((found) => [found.index, found.index + found[0].length] as const);
   const pattern = /"((?:\\.|[^"\\])*)"|'([^']*)'|`([^`]*)`|&&|\|\||>>|<<|>&|&>|[;&|><]|\n+|([^\s;&|()<>]+)/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(command)) !== null) {
     if (match[4] == null && (match[0] === "\n" || /^\n+$/.test(match[0]) || match[0] === "&&" || match[0] === "||" || /^(?:>>|<<|>&|&>|[;&|><])$/.test(match[0]))) {
+      let slashes = 0;
+      while (command[match.index - 1 - slashes] === "\\") slashes += 1;
+      if (slashes % 2 === 1 && !isWindows) text.add(words.length);
+      const at = match.index;
+      // Also the escapes of cmd and PowerShell.
+      if (/[\\^`]/.test(command[at - 1] ?? "") || expansions.some(([from, to]) => from < at && at < to)) maybeText.add(words.length);
       words.push(/^\n+$/.test(match[0]) ? "\n" : match[0]);
       continue;
     }
     const word = match[1] ?? match[2] ?? match[3] ?? match[4] ?? "";
     const trimmed = word.trim();
-    if (trimmed.length > 0) words.push(trimmed);
+    if (trimmed.length === 0) continue;
+    if (match[4] == null && stopsNotePromptScan(trimmed)) {
+      // cmd has no single quotes.
+      if (match[1] != null || (match[2] != null && !isWindows)) text.add(words.length);
+      maybeText.add(words.length);
+    }
+    words.push(trimmed);
   }
-  return words;
+  return { words, text, maybeText };
 }
 
 function trimShellToken(token: string): string {
@@ -660,6 +683,8 @@ type ShellCommandStructure = {
   folders: Map<number, RunsIn>;
   /** Decoded `-EncodedCommand` scripts, checked the same way. */
   decodedTexts: string[];
+  /** Folders without a space before them: `cd..`, `cd\x` (Windows). */
+  attachedFolders: string[];
 };
 
 /** Which link outside the lane a call may run in: any link into the lane, or only one to the lane's own folder. */
@@ -678,17 +703,24 @@ const RUN_IN_FOLDER_COMMANDS: ReadonlyMap<string, RegExp> = new Map([
   ["make", /^-[fIoW]$/u],
   ["gmake", /^-[fIoW]$/u],
   ["ninja", /^-[fdw]$/u],
-  ["tar", /^(?:-[A-Za-z]*[fTX]|--(?:file|files-from|exclude-from|exclude))$/u],
+  ["tar", /^(?:-I|-[A-Za-z]*[fTX]|--(?:file|files-from|exclude-from|exclude|use-compress-program))$/u],
 ]);
 
-/** How a command line moves between folders. A shell goes up from the name of a link, not from the folder that it leads to. */
-type FolderMoves = { goesUp: boolean; changes: number };
+/**
+ * How a command line moves between folders. A shell goes up from the name of a link, not from the folder that it leads
+ * to. `namesLink`: `$_` is the last word of the command before, so it can be the link. `namesFolder`: `$PWD` and `pwd`
+ * give the link by which a `cd` without `-P` came.
+ */
+type FolderMoves = { goesUp: boolean; namesLink: boolean; namesFolder: boolean; changes: number };
 
 function folderMovesOf(command: string): FolderMoves {
   // Also without quotes and escapes: `c""d "."."` is `cd ..`.
   const texts = [command, command.replace(/["'`\\^]/gu, "")];
   return {
-    goesUp: texts.some((text) => /(?:^|[^\w.])\.\.(?:$|[^\w.])/u.test(text)),
+    // `cd..` goes up in cmd and PowerShell. A range of git does not: `@{u}..`, `HEAD^..`.
+    goesUp: texts.some((text) => /(?:^|[^\w.]|\b(?:cd|chdir|pushd))(?<!@\{[\w./-]+\}|\w[~^]+)\.\.(?!@\{)(?:$|[^\w.])/iu.test(text)),
+    namesLink: texts.some((text) => /\$\{?_(?!\w)/u.test(text)),
+    namesFolder: texts.some((text) => /(?<![A-Za-z0-9])(?:OLD)?PWD(?![A-Za-z0-9])|~[+-]|(?<![\w-])(?:dirs|dirstack|gl|get-location)(?![\w-])|%(?:cd|=)/iu.test(text)),
     changes: Math.max(...texts.map((text) =>
       text.match(/(?<![\w-])(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)(?![\w-])/giu)?.length ?? 0)),
   };
@@ -706,8 +738,8 @@ function decodePowerShellEncodedCommand(value: string): string | null {
  * assignments and past `env`/`nice`/`nohup`/`time`/`command`/`exec` with
  * their options. `env -S "…"` is itself a command line.
  */
-function commandWordIndexes(words: string[], structure: ShellCommandStructure): number[] {
-  const indexes: number[] = [];
+function commandWordIndexes(words: string[], structure: ShellCommandStructure): Array<{ index: number; start: number }> {
+  const indexes: Array<{ index: number; start: number }> = [];
   for (let start = 0; start < words.length; start += 1) {
     if (start > 0 && !SHELL_OPERATOR.test(words[start - 1] ?? "")) continue;
     let index = start;
@@ -732,7 +764,7 @@ function commandWordIndexes(words: string[], structure: ShellCommandStructure): 
         }
       }
     }
-    if (index < words.length && !stopsNotePromptScan(words[index] ?? "")) indexes.push(index);
+    if (index < words.length && !stopsNotePromptScan(words[index] ?? "")) indexes.push({ index, start });
   }
   return indexes;
 }
@@ -749,8 +781,8 @@ function commandWordIndexes(words: string[], structure: ShellCommandStructure): 
  *   is decoded (base64 UTF-16LE), and refused when it cannot be.
  * Only a bare shell name counts; a shell named by path is a path and checked as one.
  */
-function shellCommandStructure(words: string[], moves: FolderMoves): ShellCommandStructure {
-  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), folders: new Map(), decodedTexts: [] };
+function shellCommandStructure({ words, maybeText }: ShellLine, moves: FolderMoves): ShellCommandStructure {
+  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), folders: new Map(), decodedTexts: [], attachedFolders: [] };
   const restAreCommandTexts = (from: number, onlyWithSpaces: boolean) => {
     for (let cursor = from; cursor < words.length && !stopsNotePromptScan(words[cursor] ?? ""); cursor += 1) {
       if (!onlyWithSpaces || /\s/u.test(words[cursor] ?? "")) structure.commandTexts.add(cursor);
@@ -766,11 +798,11 @@ function shellCommandStructure(words: string[], moves: FolderMoves): ShellComman
       // cmd's switch for a folder on another drive.
       else if (process.platform === "win32" && /^\/d$/iu.test(option) && !stopsNotePromptScan(words[cursor + 1] ?? ";")) structure.switches.add(cursor);
     }
-    if (!moves.goesUp) structure.folders.set(cursor, physical || moves.changes < 2 ? "any-link" : "lane-link");
+    if (!moves.goesUp && !moves.namesLink && (physical || !moves.namesFolder)) structure.folders.set(cursor, physical || moves.changes < 2 ? "any-link" : "lane-link");
   };
   /** `git -C <folder>`, unless the command runs or removes something that DAEX does not see, or goes up from there. */
   const runInFolder = (name: string, valueOption: RegExp, index: number) => {
-    if (moves.goesUp) return;
+    if (moves.goesUp || moves.namesLink) return;
     const folders: number[] = [];
     let cursor = index + 1;
     // tar's first word can be its options without a dash (`tar xzf a.tgz`), and its `f` takes the next word.
@@ -778,6 +810,8 @@ function shellCommandStructure(words: string[], moves: FolderMoves): ShellComman
     for (; cursor < words.length; cursor += 1) {
       const word = words[cursor] ?? "";
       const value = words[cursor + 1] ?? "";
+      // `make V=1 -C <folder>`.
+      if (/^g?make$/u.test(name) && /^[A-Za-z_]\w*[:+?]?=/u.test(word)) continue;
       // A number is the value of an option (`make -j 8`).
       if (word === "--" || stopsNotePromptScan(word) || !/^(?:-|\d+$)/u.test(word)) break;
       if (word === "-C") folders.push(cursor + 1);
@@ -785,19 +819,22 @@ function shellCommandStructure(words: string[], moves: FolderMoves): ShellComman
       if (word === "-C" || valueOption.test(word)) cursor += 1;
     }
     if (name === "pnpm" && /^(?:exec|dlx)$/u.test(words[cursor] ?? "")) return;
-    for (let rest = index + 1; name === "tar" && rest < words.length && !stopsNotePromptScan(words[rest] ?? ""); rest += 1) {
+    for (let rest = index + 1; name === "tar" && rest < words.length && (maybeText.has(rest) || !stopsNotePromptScan(words[rest] ?? "")); rest += 1) {
       if (/^--remove/u.test(words[rest] ?? "")) return;
     }
     for (const folder of folders) structure.folders.set(folder, "any-link");
   };
-  const readCommand = (index: number): void => {
+  /** `isCertain`: not after a word that can be text, such as `rm ';' cd <link>`. */
+  const readCommand = (index: number, isCertain: boolean): void => {
     const command = words[index] ?? "";
     const name = process.platform === "win32" ? command.toLowerCase().replace(/\.(?:exe|cmd|bat)$/u, "") : command;
     const valueOption = RUN_IN_FOLDER_COMMANDS.get(name);
+    const attached = process.platform === "win32" ? /^(?:cd|chdir|pushd)([.\\/].*)$/iu.exec(command)?.[1] : undefined;
+    if (attached) structure.attachedFolders.push(attached);
     if (CHANGE_FOLDER_WORD.test(command)) {
-      changeFolder(index);
+      if (isCertain) changeFolder(index);
     } else if (valueOption) {
-      runInFolder(name, valueOption, index);
+      if (isCertain) runInFolder(name, valueOption, index);
     } else if (process.platform === "win32" && /^cmd(?:\.exe)?$/iu.test(command)) {
       let cursor = index + 1;
       while (cursor < words.length && CMD_SWITCH.test(words[cursor] ?? "")) {
@@ -806,7 +843,7 @@ function shellCommandStructure(words: string[], moves: FolderMoves): ShellComman
         if (CMD_RUN_SWITCH.test(words[cursor - 1] ?? "")) {
           restAreCommandTexts(cursor, true);
           // Without quotes the command goes on in the same words: `cmd /c cd /d <folder>`.
-          if (cursor < words.length && !stopsNotePromptScan(words[cursor] ?? "")) readCommand(cursor);
+          if (cursor < words.length && !stopsNotePromptScan(words[cursor] ?? "")) readCommand(cursor, isCertain);
           break;
         }
       }
@@ -850,22 +887,24 @@ function shellCommandStructure(words: string[], moves: FolderMoves): ShellComman
       }
     }
   };
-  for (const index of commandWordIndexes(words, structure)) readCommand(index);
+  for (const { index, start } of commandWordIndexes(words, structure)) readCommand(index, !maybeText.has(start - 1));
   return structure;
 }
 
 /** `> notes`: a file by its position, also when its name has no slash. `NUL` is no file on Windows. */
-function isWrittenFile(words: string[], index: number): boolean {
-  const operator = words[index - 1] === "|" ? words[index - 2] : words[index - 1];
-  return /^(?:>>?|>&|&>)$/u.test(operator ?? "")
+function isWrittenFile({ words, text }: ShellLine, index: number): boolean {
+  const operator = words[index - 1] === "|" ? index - 2 : index - 1;
+  return /^(?:>>?|>&|&>)$/u.test(words[operator] ?? "") && !text.has(operator)
     && !stopsNotePromptScan(words[index] ?? "") && !(process.platform === "win32" && /^nul:?$/iu.test(words[index] ?? ""));
 }
 
 /** `moves` is what the whole command line does, also for a command text inside it. */
 function collectShellCommandPaths(command: string, out: PathCandidate[], moves: FolderMoves = folderMovesOf(command)): void {
-  const words = shellWords(command);
+  const line = shellWords(command);
+  const { words } = line;
   const ignored = adeSlashCommandPromptIndexes(words);
-  const structure = shellCommandStructure(words, moves);
+  const structure = shellCommandStructure(line, moves);
+  for (const folder of structure.attachedFolders) out.push({ path: folder });
   for (const decoded of structure.decodedTexts) {
     if (decoded === UNREADABLE_ENCODED_COMMAND) out.push({ path: decoded });
     else collectShellCommandPaths(decoded, out);
@@ -885,7 +924,7 @@ function collectShellCommandPaths(command: string, out: PathCandidate[], moves: 
       out.push({ path: assignmentValue });
       continue;
     }
-    if (looksLikePathToken(token) || (token && isWrittenFile(words, index))) out.push({ path: token, runsIn: structure.folders.get(index) });
+    if (looksLikePathToken(token) || (token && isWrittenFile(line, index))) out.push({ path: token, runsIn: structure.folders.get(index) });
   }
 }
 
@@ -1133,17 +1172,20 @@ function pathGuardReason(args: {
     const name = withHomeFolder(candidate, args.userHomeDir);
     const resolved = path.resolve(folder, name);
     const realResolved = realPathWithNearestExistingAncestor(resolved);
-    const placeOfName = realPlaceOfName(resolved);
+    const placesOfName = [realPlaceOfName(resolved)];
     // Every place that the name can lead to. After a link, `..` goes up from the link's own place in a shell, and from
     // the real folder in the system (Windows takes it out of the text first).
     const places = new Set([realResolved]);
     if (folder !== cwd) places.add(realPathWithNearestExistingAncestor(path.resolve(cwd, name)));
-    if (process.platform !== "win32" && /(?:^|\/)\.\.(?:\/|$)/u.test(name)) places.add(knownPlace(name, (budget) => followName(folder, name, budget)));
+    if (process.platform !== "win32" && /(?:^|\/)\.\.(?:\/|$)/u.test(name)) {
+      places.add(knownPlace(name, (budget) => followName(folder, name, budget)));
+      placesOfName.push(path.join(knownPlace(name, (budget) => followName(folder, path.dirname(name), budget)), path.basename(name)));
+    }
     const outside = [...places].filter((place) => !isWithinPath(laneRootReal, place));
     const onlyRunsIn = runsIn === "any-link" || (runsIn === "lane-link" && pathComparisonKey(realResolved) === pathComparisonKey(laneRootReal));
     // The lane's own folder can be a link.
-    const changesOutside = args.risk !== "read" && !onlyRunsIn && !isWithinPath(laneRootReal, placeOfName)
-      && pathComparisonKey(placeOfName) !== pathComparisonKey(realPlaceOfName(laneRoot));
+    const changesOutside = args.risk !== "read" && !onlyRunsIn && placesOfName.some((place) => !isWithinPath(laneRootReal, place)
+      && pathComparisonKey(place) !== pathComparisonKey(realPlaceOfName(laneRoot)));
     // By the real paths only: one folder can have two names (macOS `/var` is `/private/var`).
     if (changesOutside || outside.length > 0) {
       const mayRead = (place: string): boolean => isAllowedCursorSupportRead({
@@ -1163,7 +1205,7 @@ function pathGuardReason(args: {
       if (!changesOutside && outside.every(mayRead)) continue;
       return `Path is outside the active lane: ${candidate}`;
     }
-    for (const place of [...places, placeOfName]) {
+    for (const place of [...places, ...placesOfName]) {
       const normalizedRel = path.relative(laneRootReal, place).split(path.sep).join("/");
       const isSecretReal = secretsRootsReal.some((secretsRootReal) => isWithinPath(secretsRootReal, place));
       const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();

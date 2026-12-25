@@ -196,7 +196,7 @@ function isMcpName(name: unknown): boolean {
  * Whether one word of a title names an MCP tool. A path is judged by its first folder. A file that the call says it
  * uses can have a name with `__` in it, but `github:v1.delete` and `mcp__github__v1.delete` are never a file.
  */
-function wordNamesMcpTool(toolCall: ToolCall, word: string, context: { mayBeFile: boolean; isSearchText: boolean }): boolean {
+function wordNamesMcpTool(toolCall: ToolCall, word: string, context: { mayBeFile: boolean; isOwnTool: boolean; isSearchText: boolean }): boolean {
   if (/^https?:\/\//i.test(word)) return false;
   // `C:\lane\a.ts:12-20`: neither the drive nor the lines are a tool.
   const place = word.replace(/^[a-z]:(?=[\\/])/i, "").replace(/:(?:L?\d+(?:[-:,]L?\d+)*)?$/i, "").replace(/\\/g, "/");
@@ -208,8 +208,9 @@ function wordNamesMcpTool(toolCall: ToolCall, word: string, context: { mayBeFile
   const isUsedFile = (): boolean => hasExtension && context.mayBeFile
     && (toolCall.locations ?? []).some((location) => typeof location?.path === "string"
       && `/${location.path.replace(/\\/g, "/")}`.endsWith(`/${parts.join("/")}`));
-  // `mcp_github_get`, `daex_cto.reply`. An MCP server cannot call its tool an edit.
-  if (parseMcpToolName(first) !== null) return !(CHANGING_KINDS.has(toolCall.kind) && isUsedFile());
+  // `mcp_github_get`, `daex_cto.reply`. It can be a file (`mcp_client.py`) only for the agent's own tool: an MCP server
+  // cannot call its tool an edit, and a tool with one of the agent's own names is not a server's.
+  if (parseMcpToolName(first) !== null) return !((CHANGING_KINDS.has(toolCall.kind) || context.isOwnTool) && isUsedFile());
   if (hasServerPrefix(first) || (!hasExtension && hasServerPrefix(last))) return !isUsedFile();
   return parts.length === 1 && !hasExtension && !context.isSearchText && saysMcp(first);
 }
@@ -229,7 +230,8 @@ function titleNamesMcpTool(provider: string, toolCall: ToolCall, names: readonly
   const words = said.split(/[\s"'`()[\]{}<>,;]+/).filter(Boolean);
   const judged = CHANGING_KINDS.has(toolCall.kind) ? words.filter((word) => /[^a-z]/i.test(word)).slice(0, 1) : words;
   const mayBeFile = names.length > 0 || READING_VERB.test(words[0] ?? "") || EDITING_VERB.test(words[0] ?? "");
-  return judged.some((word) => wordNamesMcpTool(toolCall, word, { mayBeFile, isSearchText: isNamedSearch }));
+  const isOwnTool = names.length > 0 && names.every((name) => OWN_READING_TOOLS[provider]?.has(name));
+  return judged.some((word) => wordNamesMcpTool(toolCall, word, { mayBeFile, isOwnTool, isSearchText: isNamedSearch }));
 }
 
 /**

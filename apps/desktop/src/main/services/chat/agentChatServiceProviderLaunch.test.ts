@@ -450,7 +450,8 @@ describe("Cursor runs what the user picked", () => {
 
   // An update reaches only a runtime that is open, and a worker answers calls by the access it starts with.
   describe.each(["Cursor's list", "the worker"])("a change that comes while a Cursor start waits for %s", (wait) => {
-    const start = async (comes: (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>) => {
+    type Step = (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>;
+    const start = async (comes: Step, after?: Step) => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const { id: sessionId } = await service.createSession({
@@ -472,6 +473,7 @@ describe("Cursor runs what the user picked", () => {
       await comes(service, sessionId);
       goOn();
       const { status } = (await waitForEvent(events, doneFor(sessionId))).event;
+      await after?.(service, sessionId);
       const [opened, released] = [mockState.cursorSdkAcquireCalls.length, vi.mocked(releaseCursorSdkConnection).mock.calls.length];
       const policy = mockState.cursorSdkAcquireCalls.at(-1)?.policy;
       const summary = await service.getSessionSummary(sessionId);
@@ -492,6 +494,18 @@ describe("Cursor runs what the user picked", () => {
       expect(inUse).toBe(0);
       expect(mockState.cursorSdkSendCalls).toEqual([]);
       expect(summary).toMatchObject({ provider: "codex", modelId: "openai/gpt-5.4" });
+    });
+
+    it("runs the next message of a chat that was stopped, left Cursor and came back", async () => {
+      mockState.cursorSdkSendCalls.length = 0;
+      await start(async (service, sessionId) => {
+        await service.interrupt({ sessionId });
+        await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
+      }, async (service, sessionId) => {
+        await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
+        await service.sendMessage({ sessionId, text: "Go on now." });
+        await vi.waitFor(() => expect(mockState.cursorSdkSendCalls).toHaveLength(1));
+      });
     });
   });
 

@@ -102,6 +102,8 @@ describe("acpOwnToolReads", () => {
     ["devin", { title: "Searched for useState in src/mcp", kind: "search" }, true],
     ["devin", { title: "Read notes", kind: "read", _meta: { "cognition.ai/inferenceToolName": "read" } }, true],
     ["qwen", { title: "Read src/mcp/__tests__/a__b.test.ts:3", kind: "read", locations: [{ path: "/lane/src/mcp/__tests__/a__b.test.ts" }], _meta: { toolName: "read_file" } }, true],
+    ...["mcp_client_utils.py", "mcp_server_go/main.go"]
+      .map((title): [string, Record<string, unknown>, boolean] => ["qwen", { title, kind: "read", locations: [{ path: `/lane/${title}` }], _meta: { toolName: "read_file" } }, true]),
   ])("%s %j: %s", (provider, call, reads) => {
     expect(acpOwnToolReads(provider, { toolCallId: "call", ...call })).toBe(reads);
   });

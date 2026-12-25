@@ -458,11 +458,14 @@ describe("Cursor SDK policy", () => {
         `pnpm exec rm -f -- -C ${app}`, `pnpm exec node unlink.js -C ${app}`, `pnpm -C ${app} exec rimraf x`, `pnpm --filter web -C ${app} dlx rimraf x`,
         `git rm -f -- -C ${app}`, `git -c alias.x=!rm x -C ${app}`, `git -c alias.x=!rm -C ${app} x`, `git -C ${app} --config-env=alias.x=RM x`,
         `make clean -C ${app}`, `ninja -- -C ${app}`, `tar -cf a.tar src -C ${app}`, `tar --remove-files -C ${app} -cf a.tar src`, `tar -C ${app} -cf a.tar src --remove-files`,
+        // An operator in quotes or after a backslash starts no command.
+        `rm -f ';' git -C ${app}`, `rm -f \\; git -C ${app}`, `tar -C ${app} -cf a.tar src ';' --remove-files`, `tar -C ${app} -cf a.tar src \\\n --remove-files`,
       ];
       expect(answers(others)).toEqual(all(others, "deny"));
       const own = [
         `git --no-pager -c user.name=x -C ${app} log`, `pnpm --filter web -C ${app} install`, `make -j 8 -C ${app} all`, `ninja -C ${app}`,
         `tar -xzf a.tgz -C ${app}`, `tar xzf a.tgz -C ${app}`, `tar -czf a.tgz -C ${app} src`,
+        `make V=1 -C ${app} test`, `tar -I zstd -xf a.tzst -C ${app}`, `git -C ${app} log @{u}..`, `git -C ${app} log HEAD^..`, `git -C ${app} log ..@{u}`,
       ];
       expect(answers(own)).toEqual(all(own, "ask"));
     });
@@ -478,9 +481,13 @@ describe("Cursor SDK policy", () => {
         `cd ${sub} && cd .. && rm notes`, `pushd ${sub}; pushd ..; rm notes`, `cd ${app} && cd .. && rm notes`, `cd -P ${app} && cd .. && rm notes`,
         `bash -c "cd ${sub} && cd .. && rm notes"`, `cd ${sub} && c""d "."".." && rm notes`, `cd ${sub} && rm $PWD/../notes`,
         `cd ${sub} && cd "$(dirname "$PWD")" && rm notes`, `cd ${src} && cd ${sub} && popd`, `git -C ${app} init ../other`, `make -C ${app} DEST=../other`,
+        `rm -f ';' cd ${app}`, `rm -f \\; cd ${app}`, `rm -f '&&' env cd ${app}`, `rm -f \${x:-; cd ${app} }`,
+        // The shell still knows the link by its name.
+        `cd ${sub} && rm -f $PWD`, `cd ${sub} && rm -f "$(dirname $(pwd))/notes"`, `cd ${app} && cd src && rm -f $OLDPWD`, `cd ${sub} && rm -f ~+`,
+        `cd -P ${sub} && rm -f $_`, `make -C ${app} && rm -f "\${_}"`,
       ];
       expect(answers(leaves)).toEqual(all(leaves, "deny"));
-      const stays = [`cd ${sub} && npm test`, `cd -P ${sub} && cd api && npm test`, `cd ${app} && cd src && npm test`, `cd ${sub} && git log main..HEAD`];
+      const stays = [`cd ${sub} && npm test`, `cd -P ${sub} && cd api && npm test`, `cd ${app} && cd src && npm test`, `cd ${sub} && git log main..HEAD`, `cd ${sub} && git log @{u}..`, `echo ';' && cd ${sub}`, `cd -P ${sub} && ls $PWD`];
       expect(answers(stays)).toEqual(all(stays, "ask"));
     });
   });
@@ -502,6 +509,7 @@ describe("Cursor SDK policy", () => {
       const writes = ["> ./outside", "> outside", ">> outside", ">| outside", "&> chain", "2> secret", "> new.txt", "> inside", "2>&1"];
       expect(writes.map((to) => [to, decide("agent", "shell", { command: `echo x ${to}` }, { laneRoot: lane }).decision]))
         .toEqual(writes.map((to) => [to, /new|inside|&1/.test(to) ? "ask" : "deny"]));
+      expect(decide("agent", "shell", { command: 'grep ">" outside' }, { laneRoot: lane }).decision).toBe("ask");
     });
   });
 
@@ -522,7 +530,8 @@ describe("Cursor SDK policy", () => {
     withLinkedLane(({ app, sub, shell }) => {
       const commands = [`GIT -C ${app} status`, `git.exe -C ${app} status`, `pnpm.cmd -C ${app} install`, `cd /d ${app}`, `cmd /c cd /d ${app}`, `cmd /c "cd /d ${app}"`];
       expect(commands.map((command) => [command, shell(command)])).toEqual(commands.map((command) => [command, "ask"]));
-      expect([shell(`cmd /c cd /d ${sub} && cd ..`), shell(`git.exe rm -- -C ${app}`), shell(`cmd /c rmdir ${app}`)]).toEqual(["deny", "deny", "deny"]);
+      const others = [`cmd /c cd /d ${sub} && cd ..`, `git.exe rm -- -C ${app}`, `cmd /c rmdir ${app}`, `cd ${sub} && cd.. && del notes`, "cd.. && del notes", "cd\\ && del notes"];
+      expect(others.map((command) => [command, shell(command)])).toEqual(others.map((command) => [command, "deny"]));
     });
   });
 
@@ -538,6 +547,8 @@ describe("Cursor SDK policy", () => {
       expect(decide("agent", "read", { path: "linked-outside/secret.txt" }, { laneRoot }).decision).toBe("deny");
       // The system goes up from the folder that the link leads to.
       expect(decide("agent", "read", { path: "linked-outside/../secret.txt" }, { laneRoot }).decision).toBe("deny");
+      fs.symlinkSync(laneRoot, path.join(root, "app"), "dir");
+      expect(decide("agent", "shell", { command: "rm linked-outside/../app" }, { laneRoot }).decision).toBe("deny");
     });
   });
 

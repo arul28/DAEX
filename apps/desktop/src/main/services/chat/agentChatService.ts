@@ -80633,7 +80633,11 @@ export function createAgentChatService(args: {
         cursorRuntimeSetupInterruptRequested.delete(managed);
         throw new Error(CURSOR_CLOSED_IN_START);
       }
-      if (managed.session.provider !== "cursor") throw new Error(CURSOR_START_STOPPED);
+      if (managed.session.provider !== "cursor") {
+        // A Stop in that time was for this start, not for the next one.
+        cursorRuntimeSetupInterruptRequested.delete(managed);
+        throw new Error(CURSOR_START_STOPPED);
+      }
     };
     await assertCursorChatModelCanUseSdk({
       modelRef: launchModelSdkId,
