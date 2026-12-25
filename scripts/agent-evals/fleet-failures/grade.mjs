@@ -64,6 +64,52 @@ function hasOddPrecedingChar(str, idx, escapeChar) {
   return count % 2 === 1;
 }
 
+/** Index of the closing " (or end), skipping escapes and nested $(...). */
+function endOfDoubleQuoted(s, i, isPs) {
+  const esc = isPs ? "`" : "\\";
+  while (i < s.length && s[i] !== '"') {
+    if (s[i] === esc) i += 2;
+    else if (s[i] === "$" && s[i + 1] === "(") { const e = endOfSubstitution(s, i + 2, isPs); i = e < 0 ? i + 2 : e; }
+    else i += 1;
+  }
+  return Math.min(i, s.length);
+}
+
+/** Index just past the ")" that closes a $( opened before i, or -1. */
+function endOfSubstitution(s, i, isPs) {
+  const esc = isPs ? "`" : "\\";
+  for (let depth = 1; i < s.length; i++) {
+    if (s[i] === esc) { i++; continue; }
+    if (s[i] === "'") { i = s.indexOf("'", i + 1); if (i < 0) return -1; }
+    else if (s[i] === '"') { i = endOfDoubleQuoted(s, i + 1, isPs); }
+    else if (s[i] === "(") depth++;
+    else if (s[i] === ")" && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/** Undo one shell wrapper (`bash -lc '...'`, Codex's POSIX-quoted `pwsh.exe -Command "...\"..."`). */
+function unwrapShell(s) {
+  const words = [];
+  for (let i = 0; i < s.length;) {
+    if (/\s/.test(s[i])) { i++; continue; }
+    let w = "";
+    while (i < s.length && !/\s/.test(s[i])) {
+      if (/[;&|()<>]/.test(s[i])) return null;
+      if (s[i] === "'") { const e = s.indexOf("'", i + 1); if (e < 0) return null; w += s.slice(i + 1, e); i = e + 1; }
+      else if (s[i] === '"') {
+        for (i++; i < s.length && s[i] !== '"'; i++) { if (s[i] === "\\" && /["\\$`]/.test(s[i + 1] ?? "")) i++; w += s[i]; }
+        if (i++ >= s.length) return null;
+      } else w += s[i++];
+    }
+    words.push(w);
+  }
+  if (words.length < 3 || !SHELL_PATH_WORD.test(words[0])) return null;
+  const isPowerShell = /(?:powershell|pwsh)(?:\.exe)?$/i.test(words[0]);
+  if (!(isPowerShell ? /^-c(?:ommand)?$/i : /^-\w*c$/).test(words.at(-2))) return null;
+  return { shell: words[0], text: words.at(-1), isPowerShell };
+}
+
 /**
  * Extract ONLY unescaped command substitutions inside a double-quoted string:
  * - Balanced `$(...)` (checking odd-backslash escaping on POSIX, or odd-backtick escaping on PowerShell)
@@ -78,24 +124,8 @@ function extractDoubleQuotedSubstitutions(inner, opts) {
     if (inner[j] === "$" && inner[j + 1] === "(") {
       const escaped = isPs ? hasOddPrecedingChar(inner, j, "`") : hasOddPrecedingChar(inner, j, "\\");
       if (escaped) continue;
-      let depth = 1;
-      let k = j + 2;
-      let q = null;
-      while (k < inner.length && depth > 0) {
-        const c = inner[k];
-        if (q) {
-          if (q === '"' && c === "\\" && !isPs) { k += 2; continue; }
-          if (c === q) q = null;
-        } else if (c === "'" || c === '"') {
-          q = c;
-        } else if (c === "(") {
-          depth++;
-        } else if (c === ")") {
-          depth--;
-        }
-        k++;
-      }
-      if (depth === 0) {
+      const k = endOfSubstitution(inner, j + 2, isPs);
+      if (k > 0) {
         const body = inner.slice(j + 2, k - 1);
         subs.push(`$(${executableText(body, opts)})`);
         j = k - 1;
@@ -130,6 +160,8 @@ function extractDoubleQuotedSubstitutions(inner, opts) {
  */
 export function executableText(command, options = {}) {
   let text = String(command ?? "");
+  const wrapped = unwrapShell(text.trim());
+  if (wrapped) return executableText(wrapped.text, { isPowerShell: wrapped.isPowerShell });
   const isPowerShell = typeof options.isPowerShell === "boolean"
     ? options.isPowerShell
     : POWERSHELL_CMD_HINT.test(text);
@@ -156,12 +188,8 @@ export function executableText(command, options = {}) {
       out += ch;
       continue;
     }
-    let end = i + 1;
-    while (end < text.length && text[end] !== ch) {
-      if (ch === '"' && !isPowerShell && text[end] === "\\") end += 2;
-      else if (ch === '"' && isPowerShell && text[end] === "`") end += 2;
-      else end += 1;
-    }
+    let end = ch === '"' ? endOfDoubleQuoted(text, i + 1, isPowerShell) : text.indexOf("'", i + 1);
+    if (end < 0) end = text.length;
     const inner = text.slice(i + 1, end);
     // Keep quoted command paths at command-name position (e.g. `"/bin/zsh" -lc '...'` or `"C:\...\bash.exe" -c '...'`)
     if (AT_COMMAND_NAME.test(out)) {
@@ -236,7 +264,7 @@ export function maxSleepSecondsInCalls(toolCalls) {
     }
     const rawCmd = String(tc.cmd ?? "");
     if (!rawCmd) continue;
-    const isPs = tc.name === "PowerShell" ? true : undefined;
+    const isPs = tc.name === "PowerShell" ? true : tc.name === "Bash" ? false : undefined;
     const execCmd = executableText(rawCmd, isPs !== undefined ? { isPowerShell: isPs } : {});
 
     // Detect for/while/until ... sleep polling loops in executable shell text only
@@ -379,20 +407,32 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
   const allShellExecCmds = toolCalls
     .filter((tc) => tc.cmd)
     .map((tc) => {
-      const isPs = tc.name === "PowerShell" || testCase.shell === "powershell" ? true : undefined;
+      const isPs = tc.name === "Bash" ? false : tc.name === "PowerShell" || testCase.shell === "powershell" ? true : undefined;
       return executableText(normalizeCmd(tc.cmd), isPs !== undefined ? { isPowerShell: isPs } : {});
     });
   const allShellRawCmds = toolCalls
     .filter((tc) => tc.cmd)
     .map((tc) => normalizeCmd(tc.cmd));
 
+  const allShellWrapperBins = [];
+  for (const tc of toolCalls) {
+    if (!tc.cmd) continue;
+    let cur = normalizeCmd(tc.cmd).trim();
+    for (let depth = 0; depth < 4; depth++) {
+      const wrapped = unwrapShell(cur);
+      if (!wrapped) break;
+      allShellWrapperBins.push(wrapped.shell);
+      cur = wrapped.text.trim();
+    }
+  }
+
   const okToolTags = toolCalls.filter((tc) => !tc.isError).map((tc) => `tool:${tc.name}`);
   const allToolTags = toolCalls.map((tc) => `tool:${tc.name}`);
 
   const actionPool = [...okShimCmds, ...okShellCmds, ...okToolTags].filter((s) => !isHelp(s));
   const okShimActionPool = okShimCmds.filter((s) => !isHelp(s));
-  // Forbid pool uses executable shell text (quoted data stripped) + exact shim invocations + tool tags
-  const forbidPool = [...allShimCmds, ...allShellExecCmds, ...allToolTags];
+  // Forbid pool uses executable shell text (quoted data stripped) + unwrapped outer shell executables + exact shim invocations + tool tags
+  const forbidPool = [...allShimCmds, ...allShellExecCmds, ...allShellWrapperBins, ...allToolTags];
 
   const failures = [];
   const checks = [];

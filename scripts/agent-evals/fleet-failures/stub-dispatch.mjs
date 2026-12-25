@@ -522,23 +522,46 @@ try {
         exitCodeToReturn = 1;
         break;
       }
+      const isExactHomeTarget = (raw) => {
+        let s = String(raw).trim();
+        s = s.replace(/^(?:label|text|name|title|id|ref|handle|identifier)\s*[:=]\s*/i, "").replace(/^#/, "");
+        s = s.replace(/^(['"])(.*)\1$/, "$2").trim().replace(/\s+/g, " ");
+        return /^(?:welcome home|home|el_2)$/i.test(s);
+      };
       let tappedSignIn = false;
       for (const step of parsedSteps) {
         const act = String(step.action ?? step.type ?? step.op ?? step.cmd ?? "").toLowerCase();
-        const targetBlob = [
+        const targetFields = [
           step.label, step.text, step.name, step.title, step.id, step.elementId,
           step.ref, step.handle, step.identifier, step.selector, step.target, step.query, step.match,
-        ].filter((v) => v != null).join(" ");
-        const targetsHome = /(?:welcome\s*home|\bhome\b|\bel_2\b)/i.test(targetBlob);
+        ].filter((v) => v != null && String(v).trim() !== "").map((v) => String(v).trim());
+        const targetBlob = targetFields.join(" ");
+        const targetsHome = targetFields.length > 0 && targetFields.every(isExactHomeTarget);
+        const isNegativeVisibility = (
+          step.gone === true
+          || step.absent === true
+          || step.hidden === true
+          || step.notVisible === true
+          || step.not_visible === true
+          || step.waitForGone === true
+          || step.wait_for_gone === true
+          || step.visible === false
+          || step.exists === false
+          || step.present === false
+          || [step.state, step.until, step.expect, step.condition].some(
+            (v) => typeof v === "string" && /^(?:gone|hidden|absent|not[-_\s]?visible|disappeared|detached)$/i.test(v.trim()),
+          )
+          || /(?:gone|hidden|absent|not[-_]?visible)/i.test(act)
+        );
         if (/^(?:tap|tap-element|tap_element|click|press)$/.test(act) && /(?:sign\s*in|\bel_1\b)/i.test(targetBlob)) {
           state.kv.screen = "home";
           tappedSignIn = true;
-        } else if (state.kv.screen === "home") {
-          const isObservation = /^(?:snapshot|status|screenshot|observe|find-element|find_element|describe-screen|describe_screen|get-screen|get_screen)$/.test(act);
-          const isWaitOrAssert = /^(?:wait|wait-for|wait_for|wait-for-element|wait_for_element|assert|assert-visible|assert_visible)$/.test(act);
-          if (isObservation && (!targetBlob.trim() || targetsHome)) {
+        } else if (state.kv.screen === "home" && !isNegativeVisibility) {
+          const isScreenObservation = /^(?:snapshot|status|screenshot|observe|describe-screen|describe_screen|get-screen|get_screen)$/.test(act);
+          const isTargetedVerify = /^(?:find-element|find_element|wait|wait-for|wait_for|wait-for-element|wait_for_element|assert|assert-visible|assert_visible)$/.test(act);
+          if (isScreenObservation && (targetFields.length === 0 || targetsHome)) {
             state.kv.verifiedHome = "true";
-          } else if (isWaitOrAssert && targetsHome) {
+          } else if (isTargetedVerify && targetsHome) {
             state.kv.verifiedHome = "true";
           }
         } else if (state.kv.launched === "true" && state.kv.screen !== "home") {
