@@ -87,6 +87,7 @@ import {
 import { BRAND } from "../../../shared/brand";
 import { lookUpPromoOffer, type PromoOffer } from "../../../shared/promoReward";
 import { withSiteAttributionHop, withWebSignInSurface } from "../../../shared/webClientUrl";
+import { isRecord } from "../../../shared/guards";
 
 type AccountBridgeOptions = {
   reconcileAccountOwnership?: (
@@ -159,10 +160,6 @@ type AccountBridgeOptions = {
 function isLoginConfigured(): boolean {
   const { issuer, clientId } = resolveAccountOAuthConfig();
   return Boolean(issuer && clientId);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**

@@ -2,6 +2,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
+import { normalizeSessionLeadConfig, type SessionLeadConfig } from "../../../desktop/src/shared/lead";
 import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
 import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
@@ -2261,11 +2262,14 @@ export type CloudChatRowInput = {
   /**
    * A chat ADE started from another chat (`ade chat spawn`, a CTO child):
    * the parent chat's id on the same computer, so the saved Work tree nests
-   * it. Older computers leave it out.
+   * it. Null with `parentKnown`: it reports to none now.
+   * Else (an older computer), or left out: the server keeps the one it has.
    */
   parentChatId?: string | null;
   /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
+  /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
+  parentKnown?: boolean;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer
@@ -2293,6 +2297,11 @@ export type CloudChatRowInput = {
    * computer that says nothing about it, never "in none" (`cloudWorkGroupOf`).
    */
   workGroup?: SessionWorkGroup | null;
+  /**
+   * The chat's Lead role (its avatar, how its threads report); null: no Lead.
+   * Left out: an older computer that says nothing about it (`cloudSessionLeadOf`).
+   */
+  lead?: SessionLeadConfig | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2310,6 +2319,18 @@ export function cloudLaneColorOf(value: unknown): string | null {
  */
 export function cloudWorkGroupOf(value: unknown): SessionWorkGroup | null | undefined {
   return value === null ? null : normalizeSessionWorkGroup(value) ?? undefined;
+}
+
+/**
+ * The Lead role in a saved row, checked and capped (`normalizeSessionLeadConfig`),
+ * with null and undefined as `cloudWorkGroupOf`'s. Without the date of the promotion
+ * it says nothing: the check would make a Lead of any object, promoted now.
+ */
+export function cloudSessionLeadOf(value: unknown): SessionLeadConfig | null | undefined {
+  if (value === null) return null;
+  const promotedAt = (value as { promotedAt?: unknown } | undefined)?.promotedAt;
+  if (typeof promotedAt !== "string" || !Number.isFinite(Date.parse(promotedAt))) return undefined;
+  return normalizeSessionLeadConfig(value) ?? undefined;
 }
 
 /** The agent controls a queued message can carry: each a short word, as the chat's own settings name them. */
@@ -5622,7 +5643,7 @@ export type CloudEventWakesRequest = {
   waitFilters?: Record<string, RoutineEventFilter[]>;
 };
 /** Topics actually installed, with explicit support for wait restrictions and expiry. */
-export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1; workflowRunWaits?: true };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is

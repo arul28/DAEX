@@ -91,7 +91,8 @@ export type CloudSavedChatRow = CloudChatRow;
 export type CloudSavedChatList = { chats: CloudSavedChatRow[]; nextCursor: string | null };
 export type CloudSavedChatPage = CloudChatTranscriptPage;
 
-export type CloudSavedChatsListArgs = { machineKey?: string | null; projectKey?: string | null; limit?: number; cursor?: string | null };
+/** `laneId`: an older computer or server ignores it and lists every lane's, so filter the answer too. */
+export type CloudSavedChatsListArgs = { machineKey?: string | null; projectKey?: string | null; laneId?: string | null; limit?: number; cursor?: string | null };
 export type CloudSavedChatReadArgs = { machineKey: string; chatId: string; before?: number | null; limit?: number };
 /** `ended`: the chats end with these copies, so what they borrowed goes too. Left out by a move, whose chats go on elsewhere. */
 export type CloudSavedChatDeleteArgs = { machineKey: string; chatId: string; ended?: boolean };

@@ -20,6 +20,8 @@ import { CTO_TIDY_STALE_DAYS } from "../../../shared/types/cto";
 import { fallbackProviderListText } from "../../../shared/chatFallbackChain";
 
 const sessionActivityValueInput = SESSION_ACTIVITY_VALUES.map((value) => `"${value}"`).join(" | ");
+/** A size of a DAEX Cloud computer as every `size` takes it (`cloudSizeOfWord`), read against the account's offered sizes. */
+const CLOUD_SIZE_WORDS = "\"small\" | \"medium\" | \"large\" | \"xlarge\", a size's own id from cloud.status such as \"c-4x8\", or its kind and memory such as \"16gb\" or \"full-16gb\"";
 const providerContextProviderInput = PROVIDER_CONTEXT_PROVIDER_IDS.map((value) => `"${value}"`).join(" | ");
 
 /**
@@ -302,7 +304,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   },
   cloud: {
     status: {
-      description: "Read this first. The whole DAEX Cloud account in one call, with no wake and no spend: canStartLane {ok, reason, code} (can a new lane start now; when not, reason is the one sentence to tell the person, code is out_of_hours | computer_limit | signed_out | not_available | unreadable | unreachable | account_unknown), plan {id, label, rulesId, pastDue, includes {computers, smallComputers: unlimited, hours, outsideAgents}}, hours {left, included, used, percentUsed, state, resetsAt, extraHours, unit}, credits {iphonePerMinute} | null (hours is one balance of credits: a Medium computer uses one an hour, the DAEX Cloud iPhone iphonePerMinute a minute), iphone {access: on, creditsUsed, resetsAt} | null (only when this account has the DAEX Cloud iPhone, ios@cloud), plans [{id, label, priceUsdMonth, computers, hours, hoursOnSizes, outsideAgents, extraHourCents (null: bigger sizes stop), current}], smallComputers, computers {inUse, awake, limit} (cloud computers asleep or not, and the plan's limit), lanes [{instanceId, name, machineKey, lane {id, name, projectOrigin} | null, size {id, label}, sizeLabel, hoursRate, state, lastUsedAt, deletesAt, disk {sizeGb, full}, update {image, channel, target, state (auto = updates itself when idle | updating | failed), error} | null}], sizes [{id, label, kind, cpu, memoryGb, hoursRate, usesHours, isDefault}], defaultSize (null when unreadable), message, pricing {creditScale, ads {available, on, discountPct, sentence, setting}, sizes [{id, price}], computers [{instanceId, now: ad | full, price, reason, adUntil}], iphone {price, reason, adUntil} | null} | null. When pricing is present (Pricing v3), the numbers above stay in Medium-hour units: multiply by pricing.creditScale for the credits the person sees, and quote prices from pricing (its words are at that scale): each size has a price with ads and one with no ads, computers[].now says which one a computer pays and reason why it pays the full price; only the person turns ads on or off (ads.setting). Without pricing: Small computers are unlimited and never use credits; a credit is an hour on a Medium computer (Large uses 2.5 an hour, X-Large 4). Say credits as time on each size (plans[].hoursOnSizes), never as a multiplier. Never returns a key or token.",
+      description: "Read this first. The whole DAEX Cloud account in one call, with no wake and no spend: canStartLane {ok, reason, code} (can a new lane start now; when not, reason is the one sentence to tell the person, code is out_of_hours | computer_limit | signed_out | not_available | unreadable | unreachable | account_unknown), plan {id, label, rulesId, pastDue, includes {computers, smallComputers: unlimited, hours, outsideAgents}}, hours {left, included, used, percentUsed, state, resetsAt, extraHours, unit}, credits {iphonePerMinute} | null (hours is one balance of credits: a Medium computer uses one an hour, the DAEX Cloud iPhone iphonePerMinute a minute), iphone {access: on, creditsUsed, resetsAt} | null (only when this account has the DAEX Cloud iPhone, ios@cloud), plans [{id, label, priceUsdMonth, computers, hours, hoursOnSizes, outsideAgents, extraHourCents (null: bigger sizes stop), current}], smallComputers, computers {inUse, awake, limit} (cloud computers asleep or not, and the plan's limit), lanes [{instanceId, name, machineKey, lane {id, name, projectOrigin} | null, size {id, label}, sizeLabel, hoursRate, state, lastUsedAt, deletesAt, disk {sizeGb, full}, update {image, channel, target, state (auto = updates itself when idle | updating | failed), error} | null}], sizes [{id, shapeId, label, kind, cpu, memoryGb, diskMaxGb (null: unknown), hoursRate, usesHours, isDefault}] (the ones offered now: name one by its id or shapeId), defaultSize (null when unreadable), message, pricing {creditScale, ads {available, on, discountPct, sentence, setting}, sizes [{id, price}], computers [{instanceId, now: ad | full, price, reason, adUntil}], iphone {price, reason, adUntil} | null} | null. When pricing is present (Pricing v3), the numbers above stay in Medium-hour units: multiply by pricing.creditScale for the credits the person sees, and quote prices from pricing (its words are at that scale): each size has a price with ads and one with no ads, computers[].now says which one a computer pays and reason why it pays the full price; only the person turns ads on or off (ads.setting). Without pricing: Small computers are unlimited and never use credits; a credit is an hour on a Medium computer (Large uses 2.5 an hour, X-Large 4). Say credits as time on each size (plans[].hoursOnSizes), never as a multiplier. Never returns a key or token.",
       input: "no input",
       example: "daex cloud status --text",
     },
@@ -353,7 +355,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     lane_launch: {
       description: "Start a new lane on DAEX Cloud: this brain makes one new computer for the lane alone, joins it to the account, gets the GitHub repository there, then starts the chat there (chat.startLaunch on that computer, same launch id). Returns at once with {launch, machine, approvalUrl, madeByChat}; read progress with lane_launch_status. The same launch id again answers that launch (a failed one goes on from its failed step), never a second computer. Refused before any card when the account is out of credits, uses all its computers or has a full disk, with status's canStartLane sentence. Costs hours: asks the person first, a full-auto chat too, unless a saved always-allow rule covers it (a person-saved automation runs without stopping to ask; an agent-saved automation does not). The lane starts from the pushed copy of its branch. cloud.os \"mac\" starts a DAEX Cloud Mac instead (one size, no sizeId; only where status's catalog offers a Mac): it asks the person on a card the same way. Without os it is Linux, whatever the person saved for their own new lanes.",
-      input: "object { launch: chat launch args (kind \"chat\", launchId, prompt, chat, laneConfig?) with cloud: { sizeId?: \"small\" | \"medium\" | \"large\" | \"xlarge\", os?: \"linux\" | \"mac\" }, originUrl: string (the project's git origin) }",
+      input: `object { launch: chat launch args (kind "chat", launchId, prompt, chat, laneConfig?) with cloud: { shapeId?: string (a size's own id, e.g. "c-4x8") or sizeId?: string (${CLOUD_SIZE_WORDS}), os?: "linux" | "mac" }, originUrl: string (the project's git origin) }`,
       example: "daex chat create --machine cloud --size medium --provider codex --model openai/gpt-5.6-sol --prompt \"…\"",
     },
     lane_launch_status: {
@@ -363,12 +365,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tier_request: {
       description: "Ask the person to change a lane computer's size (for example Android needs Large): posts a card in your chat with the size, its credits rate and your reason. It changes nothing; the person confirms on the card (when you are idle, or now). An agent never changes a size itself.",
-      input: "object { size: \"small\" | \"medium\" | \"large\" | \"xlarge\", reason: string, machine?: string (default: the cloud computer this runs on) }",
+      input: `object { size: string (${CLOUD_SIZE_WORDS}), reason: string, machine?: string (default: the cloud computer this runs on) }`,
       example: "daex cloud resize --request --size large --reason \"Android needs a full computer\"",
     },
     tier_request_answer: {
       description: "The person's answer to an agent's tier_request card, from their own client on the chat's machine, and how the change they said yes to ended, from the DAEX that ran it (person only; an agent never answers its own card). Reads the card from the chat, marks it answered for every surface and tells the agent once in DAEX's words: at once when the person keeps the size (answer dismiss), a note for its next turn at a yes, and when the change ends (outcome online, failed or cancelled). Answers { answered, toldAgent }.",
-      input: "object { chatSessionId: string, requestId: string (the card's request), answer: \"idle\" | \"now\" | \"dismiss\", outcome?: \"online\" | \"failed\" | \"cancelled\", error?: string }",
+      input: "object { chatSessionId: string, requestId: string (the card's request), answer: \"idle\" | \"now\" | \"dismiss\", outcome?: \"online\" | \"failed\" | \"cancelled\", error?: string, keptTarget?: boolean (a failed move left only the new computer) }",
       example: "The chat's tier request card in DAEX (Keep the size, Change size)",
     },
     runner_status: {
@@ -427,9 +429,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud sign-in \"android vm\"",
     },
     resize: {
-      description: "Change a DAEX Cloud machine's size (same type). It restarts: files stay, running work stops. Asks the person first.",
-      input: "object { machine: string, shape: \"small\" | \"medium\" | \"large\" | \"x-large\" or \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\" }",
-      example: "daex cloud resize \"android vm\" --shape 4x16",
+      description: "Change a DAEX Cloud machine's size (same type; the other type is a move: ask with tier_request). It restarts: files stay, running work stops. Asks the person first.",
+      input: `object { machine: string, size: string (${CLOUD_SIZE_WORDS}) or shape: string (CPU x GB of the machine's own type, "4x16"; its older labels small | medium | large | x-large mean 2x4 | 4x8 | 4x16 | 4x32 here, never the size of that name) }`,
+      example: "daex cloud resize \"android vm\" --size xlarge",
     },
     delete: {
       description: "Delete a DAEX Cloud machine and remove it from the account. Its files are gone for good. Asks the person first; a full-auto chat may delete only a machine it made itself.",
@@ -458,7 +460,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     lane_start: {
       description: "A new computer for a lane whose computer was deleted, on the lane's branch (origin/<branch>), as a lane launch (lane_launch's card and limits). Run it in a folder of the lane's project. Returns the launch status.",
-      input: "object { lane: string (its name, id, branch or DAEX link; a name two lanes share is refused with their ids), size?: \"small\" | \"medium\" | \"large\" | \"xlarge\" }",
+      input: `object { lane: string (its name, id, branch or DAEX link; a name two lanes share is refused with their ids), size?: string (${CLOUD_SIZE_WORDS}) }`,
       example: "daex cloud lanes start fix-login --size medium",
     },
     lane_keep: {
@@ -930,8 +932,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex chat ask --clear",
     },
     createEventWait: {
-      description: "Wake this chat once on a connected GitHub, Linear or private webhook event. Returns immediately. Use for merge-only waits without cron or saved rules.",
-      input: "object { sessionId?: string, event: string, numbers?: number[], match?: all | any, targetBranch?: string, issue?: string, state?: string, prompt?: string, timeoutSeconds?: number }",
+      description: "Wake this chat once on a connected GitHub, Linear or private webhook event. Returns immediately. Use for PR merge or GitHub Actions workflow-run waits without cron or saved rules.",
+      input: "object { sessionId?: string, event: string, numbers?: number[], match?: all | any, targetBranch?: string, runId?: string, workflow?: string, branch?: string, sha?: string, issue?: string, state?: string, prompt?: string, timeoutSeconds?: number }",
       example: "daex prs watch 12,13 --on merge --base main",
     },
     listEventWaits: {

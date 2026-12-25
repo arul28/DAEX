@@ -8,13 +8,16 @@ import {
   CLOUD_SCOUTS_TO_TAKE_FILE, MOVE_EXIT_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, adoptScoutsCommand, landScoutsCommand, leaveScoutsToTakeCommand, moveArchiveUrl, moveCopyProblem,
   moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand, scoutAdoptionOf, stopTakingScoutsCommand,
 } from "../src/cloud/computerCommands";
-import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudMoveRecord } from "../src/cloud/contract";
+import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudInstance, type CloudMoveRecord } from "../src/cloud/contract";
+import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { runCloudMoves } from "../src/cloud/moves";
+import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { createComputer } from "../src/cloud/routes";
 import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
+import { cloudMovedFilesGb, cloudMoveFit } from "../../desktop/src/shared/cloudMoveFit";
 
 /**
  * A server move against what else can happen to its computers: a resize, an
@@ -120,10 +123,15 @@ describe("a move onto a smaller disk", () => {
     ["a measure from two days of work ago", 10, NOW - 2 * DAY, /\b48 GB.*\b20 GB/],
   ])("a 48 GB Large with %s to a 20 GB Medium", async (_label, files, measuredAt, said) => {
     seedLarge(files, measuredAt);
+    const { data } = (await (await harness.send(OWNER, "GET", "/cloud/instances")).json()) as { data: CloudInstance[] };
+    const shown = data.find((entry) => entry.id === INSTANCE)!;
 
     const response = await start();
 
     expect(response.status).toBe(said ? 403 : 201);
+    // The apps' size picker says the same from the same list, before anyone clicks. Only the server knows how old is too old.
+    const stale = files != null && NOW - measuredAt > DAY;
+    expect(cloudMoveFit({ diskGb: shown.resources?.disk, maxGb: 20, movedGb: cloudMovedFilesGb(shown.diskUsage) }).fits).toBe(stale || !said);
     if (!said) return;
     const error = await refusal(response);
     expect(error.code).toBe("disk_limit");
@@ -363,17 +371,25 @@ describe("a computer gone in the middle of a move", () => {
     expect(failed.error).not.toContain("as it was");
   });
 
-  it("the old one before any file arrived: the empty new one goes too, and nothing is charged for it", async () => {
-    await copying();
+  it.each([["copying", "failed"], ["joining", "cancelled"]])("the old one before any file arrived, while %s: the empty new one goes too, and nothing is charged for it", async (during, state) => {
+    if (during === "copying") await copying();
+    else {
+      seedLarge(10);
+      expect((await start()).status).toBe(201);
+      await drive("join");
+    }
     closeRow(INSTANCE);
     harness.net.instances.delete(INSTANCE);
     Object.assign(shell, { copy: "2", received: "0\n" });
+    if (state === "cancelled") expect((await harness.send(OWNER, "DELETE", `/cloud/moves/${MOVE}`)).status).toBe(200);
     await drive("end");
 
     expect(harness.net.instances.has(TARGET)).toBe(false);
     expect(computer(harness, TARGET).deleted_at).not.toBeNull();
-    expect(harness.row("select sum(metered_ms) as ms from cloud_computer_days where instance_id = ?", TARGET).ms).toBe(0);
-    expect((await record()).error).not.toContain("as it was");
+    expect(harness.row("select coalesce(sum(metered_ms), 0) as ms from cloud_computer_days where instance_id = ?", TARGET).ms).toBe(0);
+    const ended = await record();
+    expect([ended.state, ended.error == null]).toEqual([state, state === "cancelled"]);
+    expect(ended.message).not.toContain("as it was");
   });
 
   it("the old one, by a delete on its way as the move fails: the undo waits for its end before it touches the new one", async () => {
@@ -460,6 +476,7 @@ describe("one thing at a time on a computer", () => {
     ["a size change of the new computer of an app's own move", () => { other(); movedFrom("other12345"); }, SIXTEEN],
     ["a size change while a server move waits for its agents", () => live("move", { ...SOURCE, step: "wait_idle" }), SIXTEEN],
     ["a disk grow while a copy of it is made", () => live("copy", SOURCE), GROW],
+    ["a disk grow while a failed move is still undone", () => live("move", { ...SOURCE, state: "failed", step: "undo" }), GROW],
     ["an update while a server move copies from it", () => live("move", SOURCE), {}, "update"],
     ["an update of the new computer of an app's own move", () => { other(); movedFrom("other12345"); }, {}, "update"],
     ["a delete of a server move's old computer", () => live("move", SOURCE), {}, "delete"],
@@ -467,6 +484,7 @@ describe("one thing at a time on a computer", () => {
     ["a delete of a computer a copy is made of", () => live("copy", SOURCE), {}, "delete"],
     ["a person's Sleep of a server move's old computer", () => live("move", SOURCE), {}, "sleep"],
     ["a person's Stop of a server move's new computer", () => live("move", NEW_ONE), {}, "stop"],
+    ["its own idle sleep while a copy of it is made", () => live("copy", SOURCE), {}, "idle"],
   ])("refuses %s", async (_label, seed, body, action = "resize") => {
     seedMedium();
     seed();
@@ -520,6 +538,16 @@ describe("one thing at a time on a computer", () => {
     save("chat-2");
     const setDeleted = async (deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: ["chat-2"], edit: { deleted } })).json();
     expect(await setDeleted(true)).toEqual({ ok: true, sessionIds: ["chat-2"] });
+    harness.exec("update cloud_computers set status = 'running' where instance_id = ?", TARGET);
+    harness.net.instances.get(TARGET)!.status = "running";
+    // The app could not delete it before that: the delete is for both, and one undo takes it back. An earlier change that ended so shared it with another one.
+    harness.exec("update cloud_session_edits set handed_to = 'earlier123'");
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    expect((await ask("delete", { reason: "moved" })).status).toBeGreaterThanOrEqual(500);
+    expect(harness.rows("select machine_key from cloud_session_edits where session_id = 'chat-2' order by machine_key")).toEqual([{ machine_key: "mk_source" }, { machine_key: "mk_target" }]);
+    expect(harness.row("select handed_to from cloud_session_edits where machine_key = 'mk_source'")).toEqual({ handed_to: `earlier123\n${TARGET}` });
+    // The new one is on with its projects open, and reads its edits only when it is told.
+    expect(ran.filter((entry) => entry.id === TARGET && entry.command.includes("ade cloud messages drain"))).toHaveLength(1);
     harness.net.instances.delete(INSTANCE);
     await harness.tick();
     expect(computer(harness).deleted_at).not.toBeNull();
@@ -528,7 +556,7 @@ describe("one thing at a time on a computer", () => {
   });
 
   it.each<["deleted" | "freed" | "lost", string]>([
-    ["deleted", TARGET], ["freed", TARGET], ["lost", TARGET], ["deleted", "later123"],
+    ["deleted", TARGET], ["freed", TARGET], ["lost", TARGET], ["deleted", "later123"], ["freed", "later123"],
   ])("after a size change that left both computers, each chat goes with the one it works on (the old one is %s, the new one is %s)", async (end, holder) => {
     seedMedium({ machine_key: "mk_source", lane_id: "lane-1", lane_name: "Widgets", lane_project_origin: "github.com/acme/widgets", lane_branch: "widgets", created_at: NOW - DAY });
     seedComputer(harness, { instance_id: TARGET, machine_key: "mk_target", lane_id: "lane-1", moving_from: INSTANCE, created_at: NOW - 3 * HOUR });
@@ -545,17 +573,29 @@ describe("one thing at a time on a computer", () => {
     await harness.tick();
     // The server writes a settle on the saved copy: that is no work on the old computer.
     expect((await harness.send(OWNER, "POST", "/cloud/chats/mk_source/settle", { chatIds: ["went-along"], settled: true })).status).toBe(200);
-    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "went-along", pinned: 1, updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "went-along", title_sealed: "older", pinned: 1, settled_at: NOW, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "stayed-agent", deleted_at: NOW, deleted_with: "stayed", updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "agent", deleted_at: NOW, taken_at: NOW, updated_at: NOW });
+    // Deletes the old one shares: with the new one, which did it since (also when a later change shared it once more), and with one of an earlier change.
+    for (const [session_id, handed_to] of [["done-there", TARGET], ["done-and-shared", `${TARGET}\nlater999`], ["shared-before", "earlier123"]]) harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id, deleted_at: NOW, handed_to, updated_at: NOW });
+    const goTarget = () => {
+      harness.exec("update cloud_computers set deleted_at = ?, lane_id = null where instance_id = ?", clock, TARGET);
+      harness.net.instances.delete(TARGET);
+    };
     if (holder !== TARGET) {
       // The new computer changed its size too, and went.
       other({ instance_id: holder, machine_key: "mk_later", lane_id: "lane-1", created_at: NOW });
       provide(harness, holder);
       harness.insert("cloud_computer_moves", { source_instance_id: TARGET, target_instance_id: holder, user_id: OWNER, created_at: clock + HOUR });
-      harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, TARGET);
-      harness.net.instances.delete(TARGET);
+      // And once more, to a computer that is only reserved: nothing took a place there.
+      other({ instance_id: "pending:next", machine_key: null, moving_from: INSTANCE, created_at: clock });
+      if (end === "deleted") goTarget();
     }
+    // A later change waits on the new computer, for the same chat; and a delete of a subagent with its chat, which the old one was told to delete itself.
+    const { machine_key } = computer(harness, holder);
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key, session_id: "went-along", title_sealed: "newer", pinned: 0, snoozed_until: 0, updated_at: NOW + 1 });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key, session_id: "agent", deleted_at: NOW, deleted_with: "its-chat", other_project: 1, updated_at: NOW });
 
     if (end === "lost") {
       harness.net.instances.delete(INSTANCE);
@@ -565,15 +605,25 @@ describe("one thing at a time on a computer", () => {
     // Deleted by the person, the old one takes what stayed with it. The new one has saved nothing yet: its chats are still listed, and still have what they borrowed.
     const stays = end === "deleted" ? [] : ["stayed"];
     expect(harness.rows("select session_id, machine_key from cloud_session_edits order by session_id")).toEqual([
+      { session_id: "agent", machine_key },
+      { session_id: "shared-before", machine_key },
       ...stays.flatMap((id) => [{ session_id: id, machine_key: "mk_source" }, { session_id: `${id}-agent`, machine_key: "mk_source" }]),
-      { session_id: "went-along", machine_key: computer(harness, holder).machine_key },
+      { session_id: "went-along", machine_key },
     ]);
+    // Of each word the newer one, and what only one of them says.
+    expect(harness.row("select title_sealed, pinned, snoozed_until, settled_at from cloud_session_edits where session_id = 'went-along'"))
+      .toEqual({ title_sealed: "newer\nolder", pinned: 0, snoozed_until: 0, settled_at: NOW });
+    expect(harness.row("select deleted_with, other_project, taken_at from cloud_session_edits where session_id = 'agent'")).toEqual({ deleted_with: null, other_project: null, taken_at: NOW });
     expect(harness.rows<{ chat_id: string }>("select chat_id from cloud_chat_copies order by chat_id").map((row) => row.chat_id)).toEqual([...stays, "went-along"]);
     expect(borrowedLeft()).toEqual(end === "deleted" ? ["borrowed1"] : ["borrowed1", "borrowed2"]);
+    expect(harness.rows("select target_instance_id from cloud_computer_moves where source_instance_id = ?", INSTANCE)).toEqual([{ target_instance_id: TARGET }]);
     // Only what the new computer took along goes on there.
     expect([(await edits("went-along", true) as { ok: boolean }).ok, (await edits("stayed", true) as { error?: { code: string } }).error?.code]).toEqual([true, "computer_gone"]);
+    // Of two that are there, the one it came to last.
+    expect(harness.rows("select machine_key from cloud_session_edits where session_id = 'went-along' and deleted_at is not null")).toEqual([{ machine_key }]);
     await edits("went-along", false);
 
+    if (holder !== TARGET && end !== "deleted") goTarget();
     expect((await ask("delete", { reason: "user" }, holder)).status).toBe(200);
     expect(borrowedLeft()).toEqual(end === "deleted" ? [] : ["borrowed2"]);
   });
@@ -596,13 +646,28 @@ describe("one thing at a time on a computer", () => {
     await drive("join");
     await signIn();
     await drive("copy");
+    // Changed while its files are copied: the new computer has the chat from here on, whether the old one goes or not. A
+    // delete is also for an old one that stays, which has the chat on its disk.
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "chat-1", pinned: 1, updated_at: NOW });
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "chat-2", pinned: 1, deleted_at: NOW, updated_at: NOW });
     shell.copy = "0";
     if (!deleted) for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: deleted });
+    expect(harness.rows("select session_id, machine_key, pinned, deleted_at from cloud_session_edits order by session_id, machine_key")).toEqual([
+      { session_id: "chat-1", machine_key: "mk_target", pinned: 1, deleted_at: null },
+      ...(deleted ? [] : [{ session_id: "chat-2", machine_key: "mk_source", pinned: null, deleted_at: NOW }]),
+      { session_id: "chat-2", machine_key: "mk_target", pinned: 1, deleted_at: NOW },
+    ]);
+    expect(ran.filter((entry) => entry.id === TARGET && entry.command.includes("ade cloud messages drain"))).not.toEqual([]);
 
     expect((await ask("resize", { shapeId: "c-4x16" }, TARGET)).status).toBe(200);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${TARGET}/move`, { moveId: MOVE.replace(/^./, "7"), to: "full", sizeId: "large" })).status).toBe(201);
+
+    // The new computer did its delete. The old one, deleted before it did the same, gives it none again.
+    harness.exec("delete from cloud_session_edits where machine_key = 'mk_target'");
+    if (!deleted) expect((await ask("delete", { reason: "user" })).status).toBe(200);
+    expect(harness.rows("select session_id, machine_key from cloud_session_edits")).toEqual([]);
   });
 
   it("an app's own move never takes a scout's computer to the other kind, which would leave its chat behind", async () => {
@@ -656,11 +721,12 @@ describe("one thing at a time on a computer", () => {
     expect(computer(harness)).toMatchObject({ disk_gb: 16, disk_reserved_at: null });
   });
 
-  it.each<[string, () => Response | null, number]>([
+  it.each<[string, () => Response | null, number, boolean?]>([
     ["landed", () => null, 201],
     ["was refused", () => harness.net.reply({ error: { code: "invalid_request" } }, 400), 201],
     ["never answered, until the provider's list settles it", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409],
-  ])("a move waits for a size change on its way: one that %s", async (_label, answer, after) => {
+    ["never answered, until the provider's list shows it done", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409, true],
+  ])("a move waits for a size change on its way: one that %s", async (_label, answer, after, done = false) => {
     seedLarge(10);
     const planned = answer();
     if (planned) harness.net.once.push({ match: /POST .*\/resize$/, reply: planned });
@@ -672,73 +738,90 @@ describe("one thing at a time on a computer", () => {
     expect([during!.status, (await refusal(during!)).code]).toEqual([409, "computer_busy"]);
     expect((await start()).status).toBe(after);
     if (after === 201) return;
+    if (done) harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: 16, disk: 48 };
     clock += MINUTE;
     await harness.tick();
-    expect((await start()).status).toBe(409);
+    expect((await start()).status).toBe(done ? 201 : 409);
+    if (done) return;
     clock += 10 * MINUTE;
     await harness.tick();
     expect((await start()).status).toBe(201);
   });
 
-  it.each<[string, Row, Row, boolean]>([
-    ["a refused size change, beside a disk grow", GROW, SIXTEEN, false],
-    ["a size change that lands, beside a disk grow", GROW, SIXTEEN, true],
-    ["a refused disk grow, beside a size change", SIXTEEN, GROW, false],
-    ["the same disk grow again, refused", GROW, GROW, false],
-  ])("a second resize leaves the computer held for the one already on its way: %s", async (_label, first, second, lands) => {
+  it.each<[string, Row, Row]>([
+    ["a size change beside a disk grow", GROW, SIXTEEN],
+    ["a disk grow beside a size change", SIXTEEN, GROW],
+  ])("one resize runs at a time: %s is refused, and the first one lands", async (_label, first, second) => {
     seedMedium();
-    const held = () => { const { disk_gb, disk_reserved_at, disk_confirmed_gb } = computer(harness); return { disk_gb, disk_reserved_at, disk_confirmed_gb }; };
-    const during: unknown[] = [];
-    harness.net.after.push({
-      match: /POST .*\/resize$/,
-      run: async () => {
-        during.push(held());
-        clock += 1_000;
-        if (!lands) harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code: "invalid_request" } }, 400) });
-        during.push((await ask("resize", second)).ok, held());
-      },
-    });
+    let during: Response | null = null;
+    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { clock += 1_000; during = await ask("resize", second); } });
 
     expect((await ask("resize", first)).status).toBe(200);
 
-    expect(during).toEqual([during[0], lands, during[0]]);
-    expect(during[0]).toMatchObject({ disk_reserved_at: NOW });
-    expect(held()).toEqual({ disk_gb: first === GROW ? 20 : 16, disk_reserved_at: null, disk_confirmed_gb: null });
+    expect([during!.status, (await refusal(during!)).code]).toEqual([409, "computer_busy"]);
+    expect(providerCalls(harness, /POST .*\/resize$/)).toHaveLength(1);
+    expect(computer(harness)).toMatchObject({ ...(first === GROW ? { disk_gb: 20, memory_gb: 8 } : { disk_gb: 16, memory_gb: 16 }), disk_reserved_at: null, disk_confirmed_gb: null });
   });
 
-  it.each<[string, Row, Row, boolean, boolean?]>([
-    ["a refused size change, after a disk grow", GROW, SIXTEEN, false],
-    ["a size change that lands, after a disk grow", GROW, SIXTEEN, true],
-    ["a refused disk grow, after a size change", SIXTEEN, GROW, false],
-    ["a refused size change, after a refused disk grow", GROW, SIXTEEN, false, true],
-    ["a size change that lands, after a refused disk grow", GROW, SIXTEEN, true, true],
-    ["a refused disk grow, after a refused size change", SIXTEEN, GROW, false, true],
-  ])("a resize never brings back the claim of one that finished meanwhile: %s", async (_label, first, second, lands, firstRefused = false) => {
+  // The first one may still happen: whatever the second does, its claim stays until the provider's list settles it.
+  it.each<[string, Row, Row, boolean, Row]>([
+    ["a size change after a disk grow", GROW, SIXTEEN, true, { memory_gb: 16, disk_gb: 20, disk_confirmed_gb: 16, disk_reserved_at: NOW }],
+    ["a refused size change after a disk grow", GROW, SIXTEEN, false, { memory_gb: 8, disk_gb: 20, disk_confirmed_gb: 16, disk_reserved_at: NOW }],
+    ["a refused disk grow after a size change", SIXTEEN, GROW, false, { memory_gb: 8, disk_gb: 16, disk_confirmed_gb: 16, disk_reserved_at: NOW }],
+    ["a disk grow after a size change", SIXTEEN, GROW, true, { memory_gb: 8, disk_gb: 20, disk_confirmed_gb: null, disk_reserved_at: null }],
+  ])("a resize whose answer was lost is followed at once: %s", async (_label, first, second, lands, left) => {
     seedMedium();
-    const refuseNext = () => harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code: "invalid_request" } }, 400) });
-    if (firstRefused) refuseNext();
-    let finished: Promise<Response> | null = null;
-    let followed: Promise<Response> | null = null;
-    await new Promise<void>((bothDone) => {
-      harness.net.after.push({
-        match: /POST .*\/resize$/,
-        run: () => new Promise<void>((letFirstFinish) => {
-          clock += 1_000;
-          if (!lands) refuseNext();
-          harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { letFirstFinish(); await finished; } });
-          followed = ask("resize", second);
-          void followed.then(() => bothDone());
-        }),
-      });
-      finished = ask("resize", first);
-    });
+    const answer = (code: string, status: number) => harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code } }, status) });
+    answer("upstream_timeout", 504);
+    expect((await ask("resize", first)).status).toBe(504);
+    clock += 1_000;
+    if (!lands) answer("invalid_request", 400);
 
-    expect([(await finished!).ok, (await followed!).ok]).toEqual([!firstRefused, lands]);
-    const sixteen = (second === SIXTEEN && lands) || (first === SIXTEEN && !firstRefused);
-    expect(computer(harness)).toMatchObject({ disk_gb: first === GROW && !firstRefused ? 20 : 16, memory_gb: sixteen ? 16 : 8, disk_reserved_at: null, disk_confirmed_gb: null });
+    expect((await ask("resize", second)).ok).toBe(lands);
+
+    expect(computer(harness)).toMatchObject(left);
+  });
+
+  it.each<[string, Row, Row, Row]>([
+    ["a disk grow under a size change", GROW, SIXTEEN, { cpu: 4, memory: 8, disk: 20 }],
+    ["a size change under the same one, tried again", SIXTEEN, SIXTEEN, { cpu: 4, memory: 16, disk: 16 }],
+  ])("an unanswered resize that lands late never ends the claim of the one that runs: %s", async (_label, first, second, landed) => {
+    seedMedium();
+    harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code: "upstream_timeout" } }, 504) });
+    expect((await ask("resize", first)).status).toBe(504);
+    clock += 1_000;
+    let claimDuring: unknown;
+    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => {
+      harness.net.instances.get(INSTANCE)!.resources = landed as { cpu: number; memory: number; disk: number };
+      await harness.tick();
+      claimDuring = computer(harness).disk_reserved_at;
+    } });
+
+    expect((await ask("resize", second)).status).toBe(200);
+
+    expect(claimDuring).toBe(NOW + 1_000);
   });
 
   const updating = (): void => harness.exec("update cloud_computers set update_state = 'updating', update_started_at = ? where instance_id = ?", NOW, INSTANCE);
+  const rollingBack = (): void => harness.exec("update cloud_computers set update_state = 'failed', update_reason = 'rollback', update_started_at = ? where instance_id = ?", NOW, INSTANCE);
+  /** Runs `other` just before the first write that starts with `write`; the answer says whether it did. */
+  const race = (write: string, other: () => void): (() => boolean) => {
+    const prepare = harness.env.DB.prepare.bind(harness.env.DB);
+    let raced = false;
+    vi.spyOn(harness.env.DB, "prepare").mockImplementation((sql: string) => {
+      if (!raced && sql.trim().startsWith(write)) {
+        raced = true;
+        other();
+      }
+      return prepare(sql);
+    });
+    return () => raced;
+  };
+  /** A copy or a free of the computer's lane. */
+  const laneJob = (action: "copy" | "free") => {
+    harness.exec("update cloud_computers set lane_id = 'lane-1', lane_name = 'Widgets', lane_project_origin = 'github.com/acme/widgets', lane_branch = 'widgets' where instance_id = ?", INSTANCE);
+    return ask(action, { [`${action}Id`]: MOVE.replace(/^./, "7") });
+  };
 
   /** The delete of a lane's move from its saved copy: only while the computer rests with every lane saved. */
   const deleteSaved = () => {
@@ -750,38 +833,69 @@ describe("one thing at a time on a computer", () => {
 
   it.each<[string, string, () => void, () => Promise<Response>, string?]>([
     ["a size change that read the computer before a move began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => live("move", SOURCE),
-      () => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { sizeId: "xlarge" })],
+      () => ask("resize", { sizeId: "xlarge" })],
+    ["a size change that read the computer before a delete began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => deleting(), () => ask("resize", { sizeId: "xlarge" }), "computer_deleting"],
     ["a server move that read the computer before a size change began", "insert into cloud_jobs", () => claim(), () => start()],
     ["a server move that read the computer before an app's own move began", "insert into cloud_jobs", () => other({ moving_from: INSTANCE }), () => start()],
     ["an app's own move that read the computer before a size change began", "insert into cloud_computers (", () => claim(), () => appMove()],
     ["an app's own move that read the computer before a server move began", "insert into cloud_computers (", () => live("move", SOURCE), () => appMove()],
     ["an app's own move that read the computer before an update began", "insert into cloud_computers (", () => updating(), () => appMove(), "update_in_progress"],
+    ["an app's own move that read the computer before a rollback began", "insert into cloud_computers (", () => rollingBack(), () => appMove(), "update_in_progress"],
+    ["a server move that read the computer before a rollback began", "insert into cloud_jobs", () => rollingBack(), () => start(), "update_in_progress"],
+    ["a free that read the computer before a rollback began", "insert into cloud_jobs", () => rollingBack(), () => laneJob("free"), "update_in_progress"],
+    ["a free that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => laneJob("free"), "computer_deleting"],
+    ["a copy that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => laneJob("copy"), "computer_deleting"],
+    ["a copy that read a failed move's new computer before its undo was over", "insert into cloud_jobs", () => live("move", { ...NEW_ONE, state: "failed", step: "undo" }), () => laneJob("copy")],
     ["a server move that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => start(), "computer_deleting"],
     ["an app's own move that read the computer before a delete began", "insert into cloud_computers (", () => deleting(), () => appMove(), "computer_deleting"],
     ["a delete that read the computer before a move began", "update cloud_computers set idle_deleting_at", () => live("move", SOURCE), () => ask("delete", {})],
     ["a delete that read the computer before a failed move's undo was over", "update cloud_computers set idle_deleting_at", () => live("move", { ...SOURCE, state: "failed", step: "undo" }), () => ask("delete", {})],
-    ["a delete that read the computer before the idle cleanup's own began", "update cloud_computers set idle_deleting_at", () => harness.exec("update cloud_computers set idle_deleting_at = ?", NOW - 1), () => ask("delete", {}), "computer_deleting"],
+    ["a delete that read the computer before another one began, in the same millisecond", "update cloud_computers set idle_deleting_at", () => deleting(), () => ask("delete", {}), "computer_deleting"],
     ["a delete from the saved copy that read the computer before a move began", "update cloud_computers set idle_deleting_at", () => live("move", SOURCE), () => deleteSaved()],
     ["an update that read the computer before a move began", "update cloud_computers set previous_template", () => live("move", SOURCE), () => ask("update", {})],
   ])("refuses %s, at its own write", async (_label, write, other, send, code = "computer_busy") => {
     seedLarge(10);
     harness.exec("update cloud_computers set disk_gb = 20");
     harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: 8, disk: 20 };
-    const prepare = harness.env.DB.prepare.bind(harness.env.DB);
-    let raced = false;
-    vi.spyOn(harness.env.DB, "prepare").mockImplementation((sql: string) => {
-      if (!raced && sql.trim().startsWith(write)) {
-        raced = true;
-        other();
-      }
-      return prepare(sql);
-    });
+    const raced = race(write, other);
 
     const response = await send();
 
-    expect(raced).toBe(true);
+    expect(raced()).toBe(true);
     expect([response.status, (await refusal(response)).code]).toEqual([409, code]);
     expect(providerCalls(harness, /(POST .*\/(resize|update|instances)|DELETE .*)$/)).toEqual([]);
+  });
+
+  it.each(["copy", "free"] as const)("a %s asked for twice at once answers the one that began", async (action) => {
+    seedLarge(10);
+    const raced = race("insert into cloud_jobs", () => live(action, { ...SOURCE, job_id: MOVE.replace(/^./, "7") }));
+
+    expect([(await laneJob(action)).status, raced()]).toEqual([200, true]);
+  });
+
+  const cleanIdle = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock);
+  it.each<[string, () => Promise<void>, () => void, string]>([
+    ["the idle cleanup deletes no computer that a copy", cleanIdle, () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
+    ["the idle cleanup deletes no computer that a resize", cleanIdle, () => claim(), "update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null"],
+    ["a cheaper plan's pick deletes no computer that a copy", () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock), () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
+  ])("%s began on since it looked", async (_label, clean, begins, over) => {
+    harness.exec("update cloud_accounts set plan = 'free', paid_plan = 'plus', plan_cleanup_choice_json = ? where user_id = ?", JSON.stringify({ planId: "free", push: true, instanceIds: [INSTANCE], at: NOW - HOUR }), OWNER);
+    seedMedium({
+      status: "sleeping", awake_since: null, last_awake_at: NOW - 4 * DAY, created_at: NOW - 40 * DAY, lane_id: "lane-1", backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: NOW - 4 * DAY,
+      idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR,
+    });
+    harness.net.instances.get(INSTANCE)!.status = "sleeping";
+    const raced = race("update cloud_computers set idle_deleting_at", begins);
+    const deletes = () => providerCalls(harness, /DELETE .*\/instances\//).length;
+
+    await clean();
+    expect([raced(), deletes(), computer(harness).idle_deleting_at]).toEqual([true, 0, null]);
+
+    // It was due: once that is over, the next run deletes it.
+    harness.exec(over);
+    clock += HOUR;
+    await clean();
+    expect(deletes()).toBe(1);
   });
 
   it.each<[string, number, string]>([
@@ -873,8 +987,8 @@ describe("a move of a computer a Scout lives on", () => {
   });
   const queuedFor = () => harness.rows("select instance_id, state from cloud_chat_messages");
   /** The new computer is there, signed in, and its DAEX can take a Scout. */
-  const joined = async () => {
-    expect((await start()).status).toBe(201);
+  const joined = async (body?: Row) => {
+    expect((await start(body)).status).toBe(201);
     await drive("scouts_join");
     await signIn();
     updated(TARGET);
@@ -909,14 +1023,16 @@ describe("a move of a computer a Scout lives on", () => {
   });
 
   it.each<[string, 1 | 0 | null, Row, string?]>([
-    ["its own", 1, { ade_bot_id: SCOUT }],
+    ["its own, to a size with no tier", 1, { ade_bot_id: SCOUT }],
     ["a CTO from before Scouts", 0, { ade_cto_home: "1" }],
     ["one the person moved onto a lane's computer", null, {}],
     ["one an agent there made for \"this computer\", whose home names only the device", null, {}, "dev_source"],
   ])("takes along %s: the new computer takes over before the old one goes, and only then gets its messages", async (_label, launched, named, deviceId) => {
     seedHome(launched);
     if (deviceId) homes = [{ botId: GUEST, deviceId }];
-    await joined();
+    // The homes name the new computer's size, so a size with no tier goes by its own id.
+    const size = launched === 1 ? "c-4x16" : "medium";
+    await joined(launched === 1 ? { shapeId: size } : {});
     const steps = new Set<string>();
     const until = async (last: string) => { for (let tick = 0; tick < 120 && job().step !== last; tick += 1) { steps.add(String(job().step)); await step(); } expect(job().step).toBe(last); };
     // The size check counts the Scout's files too.
@@ -946,7 +1062,7 @@ describe("a move of a computer a Scout lives on", () => {
     const { ade_bot_id, ade_cto_home } = providerCalls(harness, /POST .*\/instances$/)[0]!.body!.metadata as Row;
     expect({ ade_bot_id, ade_cto_home }).toEqual({ ade_bot_id: undefined, ade_cto_home: undefined, ...named });
     // Only a Scout's own computer is named as its own on the new one.
-    expect(new Set(asks(TARGET))).toEqual(new Set([`adopt-scouts --from ${INSTANCE} --from-key mk_source --from-device dev_source --size medium${launched ? ` --own-scout ${SCOUT}` : ""} --json`]));
+    expect(new Set(asks(TARGET))).toEqual(new Set([`adopt-scouts --from ${INSTANCE} --from-key mk_source --from-device dev_source --size ${size}${launched ? ` --own-scout ${SCOUT}` : ""} --json`]));
     // A server from before this doesn't know these steps: after a rollback it undoes the move, where it would else copy no Scout and delete the old computer.
     expect([...steps].filter((name) => !name.startsWith("scouts_") && !["make", "delete_source", "confirm_delete", "rename"].includes(name))).toEqual([]);
   });
@@ -981,6 +1097,7 @@ describe("a move of a computer a Scout lives on", () => {
     seedHome();
     await copied();
     harness.exec("update cloud_jobs set facts_json = json_set(facts_json, '$.projects', json(?))", '["/home/node/app"]');
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: job().source_machine_key, session_id: "chat-1", deleted_at: NOW, updated_at: NOW });
     // Gone from the account too, or so far only at the provider.
     if (takes) harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted', awake_since = null where instance_id = ?", clock, INSTANCE);
     harness.net.instances.delete(INSTANCE);
@@ -1000,6 +1117,7 @@ describe("a move of a computer a Scout lives on", () => {
     expect(await record()).toMatchObject({ state: "failed", sourceDeleted: true });
     expect(harness.net.instances.get(TARGET)?.status).toBe("running");
     expect(queuedFor()).toEqual([{ instance_id: TARGET, state: "queued" }]);
+    expect(harness.rows("select machine_key, session_id from cloud_session_edits")).toEqual([{ machine_key: job().target_machine_key, session_id: "chat-1" }]);
     expect(asks(TARGET).at(-1)).toContain("--source-gone");
     // Left there too, so its DAEX goes on by itself once the server stops asking: nothing else would move the home off a
     // computer that is gone. After the projects, for the handoff takes their automations and wakes along.
@@ -1062,6 +1180,8 @@ describe("a move of a computer a Scout lives on", () => {
       shell.copy = "2";
       unsaid();
     }
+    const { source_machine_key: oldKey, target_machine_key: newKey } = job();
+    harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: oldKey, session_id: "chat-1", pinned: 1, updated_at: NOW });
     clock += 16 * MINUTE;
     await drive("undo");
     harness.exec("update cloud_jobs set attempts = 29");
@@ -1070,9 +1190,10 @@ describe("a move of a computer a Scout lives on", () => {
 
     expect([job().step, (await record()).state]).toEqual(["end", "failed"]);
     expect([harness.net.instances.has(INSTANCE), harness.net.instances.has(TARGET)]).toEqual([true, true]);
-    // Its computer, its messages and what its chats borrowed all follow the Scout.
+    // Its computer, its messages, what its chats borrowed and what a client changed meanwhile all follow the Scout.
     expect([live(), queuedFor(), linked().map((row) => row.instance_id)]).toEqual([[keeper], [{ instance_id: keeper, state: "queued" }], [keeper]]);
     expect(harness.rows("select target_instance_id from cloud_computer_moves")).toHaveLength(over ? 1 : 0);
+    expect(harness.rows("select machine_key from cloud_session_edits")).toEqual([{ machine_key: over ? newKey : oldKey }]);
     // The copy, or the undo, held its DAEX down; it stays, so that runs again.
     expect(ran.filter(({ id }) => id === TARGET).map(({ command }) => /(touch|rm -f) "\$ADE_HOME\/brain\.paused"/.exec(command)?.[1]).filter(Boolean).at(-1)).toBe("rm -f");
   });

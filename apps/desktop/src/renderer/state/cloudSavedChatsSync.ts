@@ -10,6 +10,7 @@ import type { CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cl
 import type { CloudLaneOverview, CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import type { LaneSummary } from "../../shared/types/lanes";
+import type { TerminalSessionSummary } from "../../shared/types/sessions";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import type { AgentChatApi } from "../components/chat/agentChatApi";
 import { isRuntimeTransportTimeoutError } from "../../shared/runtimeErrors";
@@ -125,11 +126,13 @@ registerAccountOwnedCache("cloud: saved chats sync state", () => {
   asleepCloudTargetIds = new Set();
   replaceCloudConnectionOnline(new Map(), false);
   deletedSince.clear();
+  patchedSince = [];
+  activeSavedReadTicks.clear();
   hydratedSavedChatRows.clear();
   wakeHolds.clear();
   lastReadAtMs = 0;
   lastReadProjectKey = null;
-  readSucceeded();
+  forgetFailedReads();
 });
 
 const REFRESH_DEBOUNCE_MS = 500;
@@ -268,10 +271,34 @@ function deletedAfter(startTick: number, laneId: string | null | undefined, chat
   return (lane != null && lane > startTick) || (chat != null && chat > startTick);
 }
 
-/** A read that started at `startTick` finished: the deletes and changes it saw are the server's now. */
+/** Active on-demand saved-chat lookup ticks: `forgetChangesBefore` keeps delete/patch records newer than the oldest active tick. */
+const activeSavedReadTicks = new Map<number, number>();
+
+/** Pin current delete/patch history for an in-flight on-demand saved-chat lookup; call `end()` in `finally`. */
+export function beginSavedChatRead(): { tick: number; end: () => void } {
+  const tick = deleteTick;
+  activeSavedReadTicks.set(tick, (activeSavedReadTicks.get(tick) ?? 0) + 1);
+  let ended = false;
+  return {
+    tick,
+    end: () => {
+      if (ended) return;
+      ended = true;
+      const count = activeSavedReadTicks.get(tick) ?? 0;
+      if (count <= 1) activeSavedReadTicks.delete(tick);
+      else activeSavedReadTicks.set(tick, count - 1);
+    },
+  };
+}
+
+/** A read that started at `startTick` finished: the deletes and changes it saw are the server's now, unless an older on-demand lookup still needs them. */
 function forgetChangesBefore(startTick: number): void {
-  for (const [key, tick] of deletedSince) if (tick <= startTick) deletedSince.delete(key);
-  patchedSince = patchedSince.filter((change) => change.tick > startTick);
+  let retainFrom = startTick;
+  for (const activeTick of activeSavedReadTicks.keys()) {
+    if (activeTick < retainFrom) retainFrom = activeTick;
+  }
+  for (const [key, tick] of deletedSince) if (tick <= retainFrom) deletedSince.delete(key);
+  patchedSince = patchedSince.filter((change) => change.tick > retainFrom);
 }
 
 /** Reads the list soon, unless it was read in the last 30 seconds. `force` skips that wait. */
@@ -437,6 +464,11 @@ async function paginateSavedChats(
   return { chats: [...merged.values()], partMissing };
 }
 
+/** The account machine key a saved row routes to under lane-move rules (`routeSavedChatsToLaneComputers`), or null. */
+export function routedSavedChatMachineKey(row: CloudSavedChatRow): string | null {
+  return routeSavedChatsToLaneComputers([row])[0]?.machineKey?.trim() || null;
+}
+
 /**
  * Hydrate a single saved chat row discovered via on-demand paginated lookup
  * into the cross-machine union under its synthetic `cloud-saved:<machineKey>`
@@ -446,21 +478,40 @@ async function paginateSavedChats(
  */
 export function hydrateSavedChatRowInUnion(
   row: CloudSavedChatRow,
-  options?: { accountGeneration?: number },
-): void {
+  options?: { accountGeneration?: number; startDeleteTick?: number; computerGone?: boolean },
+): TerminalSessionSummary | null {
   if (options?.accountGeneration !== undefined && options.accountGeneration !== hydratedAccountGeneration) {
-    return;
+    return null;
   }
-  const machineKey = row.machineKey?.trim();
-  if (!machineKey) return;
+  if (isNativeSubagentCopy(row)) return null;
+  if (options?.startDeleteTick !== undefined && deletedAfter(options.startDeleteTick, row.laneId, row.chatId)) {
+    return null;
+  }
+  const routed = routeSavedChatsToLaneComputers([row])[0];
+  const machineKey = routed?.machineKey?.trim();
+  if (!routed || !machineKey) return null;
+  const effectiveRow: RoutedSavedChatRow = options?.startDeleteTick !== undefined
+    ? withLaterPatches(options.startDeleteTick, routed.chatId, routed)
+    : routed;
   const store = rootAppStoreApi.getState();
   const machineId = `${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`;
   const previous = store.crossMachineLanesByMachineId[machineId] ?? null;
   const machineName = previous?.machineName ?? ADE_CLOUD_NAME;
-  const routed: RoutedSavedChatRow = { ...row };
-  const binding = previous?.binding ?? savedBinding(machineId, routed, machineName);
-  const session = savedChatSession(routed, false, true);
-  const lane = savedChatLane(routed);
+  const binding = previous?.binding ?? savedBinding(machineId, effectiveRow, machineName);
+  const cloud = watchedCloudMachines();
+  const cloudBoxes = cloud?.state === "ok" && !cloud.computersUnread ? cloud.machines : null;
+  const box = cloudBoxes ? cloudBoxForMachine(cloudBoxes, { machineKey, hostname: effectiveRow.instanceId }) : null;
+  const told = !effectiveRow.savedOnMachineKey ? (effectiveRow.computer ?? null) : null;
+  const existsNow = told?.state === "exists" || box != null;
+  const computerGone = goneMachineKeys.has(machineKey.toLowerCase())
+    || (!existsNow && (
+      (!effectiveRow.savedOnMachineKey && options?.computerGone === true)
+      || previous?.computerGone === true
+      || told?.state === "deleted"
+      || cloudBoxes != null
+    ));
+  const session = savedChatSession(effectiveRow, computerGone, true);
+  const lane = savedChatLane(effectiveRow);
   const existingLanes = previous?.lanes ?? [];
   const nextLanes = existingLanes.some((entry) => entry.id === lane.id)
     ? existingLanes
@@ -471,19 +522,21 @@ export function hydrateSavedChatRowInUnion(
   ];
   const location: SavedChatLocation = {
     machineKey,
-    readMachineKey: routed.savedOnMachineKey ?? machineKey,
-    chatId: row.chatId,
+    readMachineKey: effectiveRow.savedOnMachineKey ?? machineKey,
+    chatId: effectiveRow.chatId,
     machineId,
-    computerGone: false,
-    row,
+    computerGone,
+    row: options?.startDeleteTick !== undefined
+      ? withLaterPatches(options.startDeleteTick, row.chatId, row)
+      : row,
   };
-  const hydratedKey = `${machineId}\u0000${row.chatId}`;
+  const hydratedKey = `${machineId}\u0000${effectiveRow.chatId}`;
   hydratedSavedChatRows.delete(hydratedKey);
   hydratedSavedChatRows.set(hydratedKey, {
     pinKey: binding.key,
     machineId,
     location,
-    row: routed,
+    row: effectiveRow,
     accountGeneration: hydratedAccountGeneration,
   });
   while (hydratedSavedChatRows.size > MAX_HYDRATED_SAVED_CHATS) {
@@ -500,10 +553,12 @@ export function hydrateSavedChatRowInUnion(
     projectId: binding.kind === "remote" ? binding.projectId : null,
     binding,
     online: false,
+    computerGone,
     lanes: nextLanes,
     sessions: nextSessions,
     error: null,
   });
+  return session;
 }
 
 /**
@@ -523,9 +578,19 @@ function cancelRetry(): void {
   retryTimer = null;
 }
 
-function readSucceeded(): void {
+function forgetFailedReads(): void {
   failedReads = 0;
   cancelRetry();
+}
+
+/** Nobody shows the list now: a read that still waits could run at the next attach before its first connection snapshot, with the old connections. That snapshot reads at once instead. */
+export function dropWaitingCloudSavedChatsRead(): void {
+  if (!retryTimer && !timer) return;
+  if (timer) clearTimeout(timer);
+  timer = null;
+  forcePending = false;
+  cancelRetry();
+  lastReadAtMs = 0;
 }
 
 /**
@@ -1111,7 +1176,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     forgetChangesBefore(startTick);
     // The list shows what could be read. The rest (older chats, or the project's lanes) comes with the next try.
     if (overviewFailed || list.partMissing) readFailed(context);
-    else readSucceeded();
+    else forgetFailedReads();
   } catch (error) {
     // Keep what the list last showed.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));
@@ -1120,7 +1185,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     inFlight = false;
     const next = queuedContext;
     queuedContext = null;
-    if (next) void refreshCloudSavedChats(next);
+    if (next) {
+      // The read that just failed took none of this one's tries.
+      forgetFailedReads();
+      void refreshCloudSavedChats(next);
+    }
   }
 }
 

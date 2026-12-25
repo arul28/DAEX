@@ -1,4 +1,5 @@
 import { randomBytes, randomFillSync } from "node:crypto";
+import { crc32, deflateSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { PNG } from "pngjs";
 import { decode as decodeJpeg, encode as encodeJpeg } from "jpeg-js";
@@ -6,7 +7,7 @@ import {
   MAX_PROVIDER_INLINE_IMAGE_BYTES,
   PROVIDER_INLINE_IMAGE_TARGET_EDGE_PX,
 } from "../../../shared/chatAttachmentLimits";
-import { fitImageForProviderInline } from "./providerInlineImage";
+import { fitImageForProviderInline, jpegCopyOfPng } from "./providerInlineImage";
 
 function noisePng(width: number, height: number): Buffer {
   const png = new PNG({ width, height });
@@ -187,5 +188,56 @@ describe("fitImageForProviderInline", () => {
     if (fit.kind !== "inline") return;
     const decoded = decodedSize(fit);
     expect(decoded.height).toBeGreaterThan(decoded.width);
+  });
+});
+
+describe("jpegCopyOfPng", () => {
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  /** The PNG with these chunks right after its header. */
+  const withChunks = (png: Buffer, ...chunks: Buffer[]): Buffer => Buffer.concat([png.subarray(0, 33), ...chunks, png.subarray(33)]);
+
+  it("leaves an animated PNG alone, and copies the same picture when it is still", async () => {
+    const still = noisePng(64, 64);
+    const u32 = (...values: number[]): Buffer => {
+      const out = Buffer.alloc(values.length * 4);
+      values.forEach((value, index) => out.writeUInt32BE(value, index * 4));
+      return out;
+    };
+    // Sequence, size, offset, a 100 ms delay, no disposal, no blending.
+    const frame = (sequence: number) => chunk("fcTL", Buffer.concat([u32(sequence, 64, 64, 0, 0), Buffer.from([0, 1, 0, 10, 0, 0])]));
+    const secondFrame = chunk("fdAT", Buffer.concat([u32(2), deflateSync(Buffer.alloc(64 * (1 + 64 * 4)))]));
+    const twoFrames = withChunks(still, chunk("acTL", u32(2, 0)), frame(0));
+    const end = twoFrames.length - 12;
+    const animated = Buffer.concat([twoFrames.subarray(0, end), frame(1), secondFrame, twoFrames.subarray(end)]);
+    // Any reader without animation support still sees the first frame.
+    expect(PNG.sync.read(animated).data).toEqual(PNG.sync.read(still).data);
+
+    expect(await jpegCopyOfPng(animated)).toBeNull();
+    expect(await jpegCopyOfPng(still)).toMatchObject({ width: 64, height: 64, mediaType: "image/jpeg" });
+  });
+
+  it("takes a copy that saves exactly a fifth, and not one byte less", async () => {
+    // A flat picture is smaller as PNG. Black pixels are added until its JPEG
+    // is a multiple of 4 bytes, so five quarters of that is a whole size.
+    const picture = PNG.sync.read(solidPng(64, 64));
+    let jpegBytes = encodeJpeg(picture, 78).data.length;
+    for (let pixel = 0; jpegBytes % 4 !== 0; pixel += 1) {
+      picture.data.fill(0, pixel * 4, pixel * 4 + 3);
+      jpegBytes = encodeJpeg(picture, 78).data.length;
+    }
+    const png = PNG.sync.write(picture);
+    // A text chunk adds bytes to the file and changes no pixel.
+    const ofSize = (bytes: number) => withChunks(png, chunk("tEXt", Buffer.alloc(bytes - png.length - 12, "a")));
+    const exact = jpegBytes * 1.25;
+
+    expect((await jpegCopyOfPng(ofSize(exact)))?.data.length).toBe(jpegBytes);
+    expect(await jpegCopyOfPng(ofSize(exact - 1))).toBeNull();
   });
 });

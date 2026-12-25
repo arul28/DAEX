@@ -41,7 +41,7 @@ import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
 import type { LaneMachineOption } from "./laneMachines";
 import { ComposerPopover, LaneCloudSizeChip, LaneMachineChip, LaneTemplateChip } from "./createLaneComposerChips";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
-import type { CloudTier, CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId, CloudTier } from "../../../shared/cloudTiers";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import type { CloudComputerOs, CloudMacOffer } from "../../../shared/cloudMac";
 import { LaneStartBranchField, LaneStartOnSwitch } from "./LaneStartPicker";
@@ -92,8 +92,8 @@ export type CreateLaneAdeCloud = {
   /** The place is ADE Cloud and can't change: no machine row. */
   fixed: boolean;
   tiers: readonly CloudTier[];
-  tierId: CloudTierId;
-  onChooseTier: (tier: CloudTierId) => void;
+  tierId: CloudSizeId;
+  onChooseTier: (tier: CloudSizeId) => void;
   /** The account's words. */
   words: CloudUnitWords;
   /** The DAEX Cloud Mac offer, or null: nothing about a Mac shows. */

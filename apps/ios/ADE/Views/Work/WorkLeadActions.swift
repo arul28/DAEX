@@ -40,6 +40,9 @@ extension SyncService {
     let scope = chatCommandScope(for: sessionId)
     // Another project on the focused computer: no other computer has its row.
     if copy == nil, scope.projectId != nil || scope.rootPath != nil { return .unlisted }
+    // Owned by the open project on this phone: never let a copied `.ade`
+    // folder on another connected machine overwrite or demote it.
+    if copy == nil, hasOpenProjectSessionRow(sessionId: sessionId) { return .unlisted }
     return workFleetRemoteRosterLeadSnapshot(
       sessionId: sessionId,
       focusedMachineKey: focusedMachineKey,
@@ -375,7 +378,7 @@ struct WorkLeadPresentations: ViewModifier {
         presenting: deleting
       ) { plan in
         if !plan.leadComputerGone {
-          Button("Delete Lead, keep threads") { runDelete(plan, keepsThreads: true) }
+          Button("Delete Lead, keep threads", role: .destructive) { runDelete(plan, keepsThreads: true) }
         }
         Button("Delete Lead & threads", role: .destructive) { runDelete(plan, keepsThreads: false) }
         Button("Cancel", role: .cancel) {}

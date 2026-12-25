@@ -82,7 +82,12 @@ enum CloudNoComputerPreviews {
         ),
       ]))
     case "duo-cloud-deleting-soon":
-      return AnyView(CloudChatFixture(state: .asleep, deletingDays: 3))
+      return AnyView(CloudChatFixture(state: .asleep, deleting: {
+        let now = Date().timeIntervalSince1970 * 1000
+        return CloudIdleDeletingWords(CloudNoComputerFixtureData.decode(
+          #"{"instanceId":"i1","deletesAt":\#(now + 5 * 3_600_000),"laneName":"fix-flaky-upload-test","idleDays":2,"usualDays":10,"bigDiskGb":44}"#
+        ), now: now)
+      }()))
     case "duo-cloud-refused-out_of_hours":
       // The server's code is still `out_of_hours`; the balance is credits.
       return AnyView(CloudChatFixture(state: .refused("This account has no \(Brand.cloudName) credits left this period. Your lanes and chats stay readable.")))
@@ -391,18 +396,22 @@ private struct CloudChatHeldConnectingFixture: View {
 /// and a stand-in composer.
 private struct CloudChatFixture: View {
   let state: CloudLaneState
-  var deletingDays: Int?
+  var deleting: CloudIdleDeletingWords?
   var deleted: CloudDeletedComputerFacts = .unknown
   /// The size picked in the line's menu when the fixture opens.
   var pickedSize: String?
   @ObservedObject private var store = AccountCloudStore.shared
 
-  /// The four sizes, as a signed-in account's catalog lists them.
+  /// The eight sizes, as a signed-in account's catalog lists them.
   private static let tiers: [CloudPhoneTier] = [
-    CloudPhoneTier(id: "small", label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, diskMaxGb: 12),
-    CloudPhoneTier(id: "medium", label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, diskMaxGb: 20),
-    CloudPhoneTier(id: "large", label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, diskMaxGb: 50),
-    CloudPhoneTier(id: "xlarge", label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, diskMaxGb: 100),
+    CloudPhoneTier(id: "small", label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, diskMaxGb: 12, shapeId: "c-2x4"),
+    CloudPhoneTier(id: "medium", label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, diskMaxGb: 20, shapeId: "c-4x8"),
+    CloudPhoneTier(id: "c-4x16", label: "Standard 4 CPU, 16 GB", type: "default", cpu: 4, memoryGb: 16, multiplierMilli: 1650, diskMaxGb: 40, shapeId: "c-4x16"),
+    CloudPhoneTier(id: "c-4x32", label: "Standard 4 CPU, 32 GB", type: "default", cpu: 4, memoryGb: 32, multiplierMilli: 2900, diskMaxGb: 60, shapeId: "c-4x32"),
+    CloudPhoneTier(id: "vm-2x8", label: "Full 2 CPU, 8 GB", type: "vm", cpu: 2, memoryGb: 8, multiplierMilli: 2000, diskMaxGb: 40, shapeId: "vm-2x8"),
+    CloudPhoneTier(id: "large", label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, diskMaxGb: 48, shapeId: "vm-4x8"),
+    CloudPhoneTier(id: "xlarge", label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, diskMaxGb: 60, shapeId: "vm-4x16"),
+    CloudPhoneTier(id: "vm-8x32", label: "Full 8 CPU, 32 GB", type: "vm", cpu: 8, memoryGb: 32, multiplierMilli: 8000, diskMaxGb: 80, shapeId: "vm-8x32"),
   ]
 
   /// The deleted line's size menu, on the real store, as `CloudLaneStateLines` passes it.
@@ -436,7 +445,7 @@ private struct CloudChatFixture: View {
         .padding(16)
       }
       .safeAreaInset(edge: .top, spacing: 0) {
-        CloudLaneStateLinesContent(state: state, deletingDays: deletingDays, deletingSizeLabel: cloudQueueSizeLabel(account: nil), deleted: shownDeleted, sizePick: sizePick, onRetryWake: {})
+        CloudLaneStateLinesContent(state: state, deleting: deleting, deletingSizeLabel: cloudQueueSizeLabel(account: nil), deleted: shownDeleted, sizePick: sizePick, onRetryWake: {})
       }
       .safeAreaInset(edge: .bottom, spacing: 0) {
         composer
@@ -864,7 +873,7 @@ private struct CloudLaneStatusFixture: View {
     }
     .sheet(isPresented: $open) {
       if kind == .borrowed {
-        CloudLaneStatusSheet(subject: .borrowed(instanceId: Self.borrowedMacId, chatOnCloud: true), turnRunning: true)
+        CloudLaneStatusSheet(subject: .borrowed(instanceId: Self.borrowedMacId, chatComputer: "Linux computer"), turnRunning: true)
       } else {
         CloudLaneStatusSheet(subject: .lane(fleetKey: fleetKey), turnRunning: true)
       }

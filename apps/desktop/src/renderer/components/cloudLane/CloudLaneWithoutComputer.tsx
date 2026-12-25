@@ -1,10 +1,10 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Plus, X } from "@phosphor-icons/react";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
 import { cloudLaunchOs, cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
-import { cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudTierOfShape, type CloudSizeId } from "../../../shared/cloudTiers";
 import { repositoryLabel } from "../../../shared/codeHost";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { sameRepositoryNow } from "../../state/useRepositoryCopies";
@@ -16,7 +16,7 @@ import { startAdeCloudLaunch } from "../chat/launch/adeCloudLaunch";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
-import { borrowedRunnersWarningForLanes } from "./cloudRunnerDeleteNotice";
+import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
 import { borrowedLead } from "./borrowedLead";
 import { cn } from "../ui/cn";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
@@ -35,16 +35,19 @@ import { BRAND } from "../../../shared/brand";
  * (`keptLaneFateSentence`) and offers one next step, "New computer on the
  * same branch": a new ADE Cloud launch for the same lane id on
  * `origin/<branch>`, the same launch a new lane uses, so its card shows the
- * same steps. "Forget lane" removes the record; the lane's chats stay
- * readable from the saved copy either way. In Work, Lanes and the chat the
- * same lane shows as a normal row with "Computer deleted"
+ * same steps. "Forget lane" removes the record, the lane's saved
+ * chats and its saved work. In Work, Lanes and the chat the same lane shows
+ * as a normal row with "Computer deleted"
  * (`CloudLaneComputerDeletedBanner`).
  */
 
-/** The size the old computer had, as a tier of today's catalog; the saved default when none matches. */
-export function cloudLaneRestartTier(lane: CloudLaneWithoutComputer, account: CloudAccountState | null, fallback: CloudTierId): CloudTierId {
-  const tiers = cloudTiers(cloudCatalogOf(account));
-  return tiers.find((tier) => tier.type === lane.type && tier.cpu === lane.cpu && tier.memoryGb === lane.memoryGb)?.id ?? fallback;
+/**
+ * The size the old computer had, offered or not: the server makes a lane's
+ * own last size again. The saved default when the catalog doesn't know it, or
+ * for a Mac.
+ */
+export function cloudLaneRestartTier(lane: CloudLaneWithoutComputer, account: CloudAccountState | null, fallback: CloudSizeId): CloudSizeId {
+  return (lane.type === "mac" ? null : cloudTierOfShape(lane, cloudAllSizes(cloudCatalogOf(account))))?.id ?? fallback;
 }
 
 /** Mac for a lane whose old computer was a Mac (`type: "mac"`, sent only while the server offers one); Linux otherwise. */
@@ -134,20 +137,28 @@ export function CloudLaneWithoutComputerNotice({
   const [forgetting, setForgetting] = useState(false);
   const busy = starting || forgetting;
   const problemId = `adecl-nocomp-why-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const onForget = async () => {
-    const runnerWarning = borrowedRunnersWarningForLanes([], "lane", null, [lane.laneId]);
-    const ok = await confirmDialog({
-      title: `Forget ${lane.laneName}?`,
-      message: borrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
-      confirmLabel: "Forget lane",
-    });
-    if (!ok) return;
     setForgetting(true);
     try {
+      const runnerWarning = await readWarningForLaneWithoutComputer(lane.laneId);
+      // Settings closed during the read: no question about a row that is no longer on the screen.
+      if (!mounted.current) return;
+      const ok = await confirmDialog({
+        title: `Forget ${lane.laneName}?`,
+        message: borrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
+        confirmLabel: "Forget lane",
+      });
+      if (!ok) return;
       await forgetCloudLaneWithoutComputer(lane.laneId);
       noteKeptLaneDeleted(lane.laneId);
       requestCloudSavedChatsRead();
+      readBorrowedComputersAgain();
     } catch (error) {
       showToast({ tone: "error", title: `Couldn't forget ${lane.laneName}`, message: ipcErrorMessage(error) || "Try again in a moment." });
     } finally {

@@ -1,5 +1,5 @@
 import { parentPort } from "node:worker_threads";
-import { encodeDisplayCopy, fitDecodableImage } from "./providerInlineImageCodec";
+import { encodeDisplayCopy, encodeFullSizeJpeg, fitDecodableImage } from "./providerInlineImageCodec";
 import type {
   ImageWorkerRequest,
   ImageWorkerResponse,
@@ -34,10 +34,13 @@ async function handle(request: ImageWorkerRequest): Promise<{ response: ImageWor
       const data = ownBuffer(result.data);
       return { response: { id: request.id, ok: true, op: "fit", result: { ...result, data } }, transfer: [data.buffer as ArrayBuffer] };
     }
-    const result = await encodeDisplayCopy(bytes, request.isPng, request.maxEdgePx, request.quality, noPause);
-    if (!result) return { response: { id: request.id, ok: true, op: "display", result: null }, transfer: [] };
+    const { op } = request;
+    const result = op === "jpeg"
+      ? await encodeFullSizeJpeg(bytes, request.quality, noPause)
+      : await encodeDisplayCopy(bytes, request.isPng, request.maxEdgePx, request.quality, noPause);
+    if (!result) return { response: { id: request.id, ok: true, op, result: null }, transfer: [] };
     const data = ownBuffer(result.data);
-    return { response: { id: request.id, ok: true, op: "display", result: { ...result, data } }, transfer: [data.buffer as ArrayBuffer] };
+    return { response: { id: request.id, ok: true, op, result: { ...result, data } }, transfer: [data.buffer as ArrayBuffer] };
   } catch (error) {
     return {
       response: {

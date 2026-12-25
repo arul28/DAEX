@@ -84,13 +84,14 @@ let cloudMacSizeId = "mac"
 /// The queue's size as a sentence says it ("Small or bigger if the project
 /// needs it"): the server can start Medium, and the setup can move it up.
 func cloudQueueSizeLabel(account: CloudPhoneAccount?) -> String {
-  let label = cloudPhoneTiers(account?.catalog).first { $0.id == cloudQueueSizeId }?.label ?? "Small"
+  let label = cloudSizeLabel(key: cloudQueueSizeId, in: cloudAllSizes(account?.catalog)) ?? "Small"
   return "\(label) or bigger if the project needs it"
 }
 
 /// The size menu of the computer that replaces a deleted one: the sizes, the
 /// pick (nil: ADE's size), and how to change it.
 struct CloudNewComputerSizePick {
+  /// The offered sizes, and the lane's last one when it isn't offered (`cloudPickerSizes`).
   let tiers: [CloudPhoneTier]
   let picked: String?
   let pick: (String?) -> Void
@@ -111,11 +112,11 @@ struct CloudNewComputerSizeMenu: View {
   var body: some View {
     let currentId = pick.picked ?? pick.laneSizeId ?? cloudQueueSizeId
     let current = pick.tiers.first { $0.id == currentId }
-    let currentLabel = currentId == cloudMacSizeId ? CloudMacWords.name : current?.label ?? "Small"
+    let currentLabel = currentId == cloudMacSizeId ? CloudMacWords.name : current?.shortLabel ?? "Small"
     ADEMenu {
-      Section("Size of the new computer") {
-        if pick.laneSizeId == cloudMacSizeId {
-          // The lane's own Mac: no pick, so the server makes its last size again.
+      if pick.laneSizeId == cloudMacSizeId {
+        // The lane's own Mac: no pick, so the server makes its last size again.
+        Section("Size of the new computer") {
           Button {
             pick.pick(nil)
           } label: {
@@ -123,20 +124,27 @@ struct CloudNewComputerSizeMenu: View {
           }
           .accessibilityAddTraits(currentId == cloudMacSizeId ? .isSelected : [])
         }
-        ForEach(pick.tiers) { tier in
-          // A button, not a picker row: a menu button shows its second line.
-          Button {
-            pick.pick(tier.id)
-          } label: {
-            Label {
-              Text(tier.label)
-              // At the price paid now, as every size list counts it.
-              Text("\(tier.specs.joined(separator: ", ")). \(tier.atPriceNow(cloudPricing()).hoursLine(leftMilli: pick.leftMilli, words: pick.words)).")
-            } icon: {
-              Image(systemName: tier.id == currentId ? "checkmark" : tier.symbol)
+      }
+      ForEach(CloudSizeKind.allCases, id: \.self) { kind in
+        let steps = pick.tiers.filter { $0.kind == kind }
+        if !steps.isEmpty {
+          Section("\(kind.label) computer") {
+            ForEach(steps) { tier in
+              // A button, not a picker row: a menu button shows its second line.
+              Button {
+                pick.pick(tier.id)
+              } label: {
+                Label {
+                  Text(tier.shortLabel)
+                  // At the price paid now, as every size list counts it.
+                  Text("\(tier.isTier ? "\(tier.specs.joined(separator: ", ")). " : "")\(tier.atPriceNow(cloudPricing()).hoursLine(leftMilli: pick.leftMilli, words: pick.words)).")
+                } icon: {
+                  Image(systemName: tier.id == currentId ? "checkmark" : tier.symbol)
+                }
+              }
+              .accessibilityAddTraits(tier.id == currentId ? .isSelected : [])
             }
           }
-          .accessibilityAddTraits(tier.id == currentId ? .isSelected : [])
         }
       }
     } label: {
@@ -244,12 +252,12 @@ func cloudDeletedComputerFacts(
   // it counts for a message when no kept lane names one.
   let chatSize = viaQueue && kept?.sizeIdKnown != true && computer?.sizeIdKnown == true ? computer : nil
   // A kept Mac lane continues on a Mac, through the queue or its own start.
-  let mac = chatSize.map { $0.sizeId == cloudMacSizeId }
+  let mac = chatSize.map { $0.sizeKey == cloudMacSizeId }
     ?? kept.map { cloudKeptLaneIsMac($0, account: store.account) } ?? false
   guard let kept, !viaQueue else {
     // The lane's last size, when the server names one; else the queue's default (Small, or
     // bigger if the project needs it).
-    let last = chatSize.map { chat in cloudPhoneTiers(store.account?.catalog).first { $0.id == chat.sizeId } }
+    let last = chatSize.map { chat in store.allSizes.first { $0.id == chat.sizeKey } }
       ?? kept.flatMap { cloudKeptLaneLastTier($0, account: store.account) }
     return CloudDeletedComputerFacts(
       fate: fate,
@@ -291,7 +299,7 @@ func cloudDeletedComputerFacts(fleetKey: String?, sync: SyncService, store: Acco
   var facts = cloudDeletedComputerFacts(kept: kept, computer: computer, viaQueue: true, store: store)
   // The size picked in the chat's line wins, also over a Mac lane's Mac; else the lane's last size.
   if let picked = store.newComputerSizes[accountKey],
-     let tier = cloudPhoneTiers(store.account?.catalog).first(where: { $0.id == picked }) {
+     let tier = store.allSizes.first(where: { $0.id == picked }) {
     facts.sizeLabel = tier.label
     facts.mac = false
     facts.blocked = store.startRefusal(cloudStartSize(tierId: tier.id))
@@ -327,15 +335,16 @@ func cloudKeptLaneRestartProblem(_ lane: CloudLaneWithoutComputer) -> String? {
 /// (without it, a new computer is Linux, as the desktop's `cloudLaneRestartOs`).
 /// The server's `sizeId` decides when it sends one (`mac` only while the Mac reaches the account).
 func cloudKeptLaneIsMac(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAccount?) -> Bool {
-  if lane.sizeIdKnown { return lane.sizeId == cloudMacSizeId }
+  if lane.sizeIdKnown { return lane.sizeKey == cloudMacSizeId }
   return lane.type == "mac" && account?.macOffer != nil
 }
 
-/// The lane's last Linux size as the server names it (`sizeId`); nil for a Mac, a size
-/// DAEX no longer offers, or an older server.
+/// The lane's last Linux size as the server names it (`sizeId`, or `shapeId` for one with
+/// no tier), also one the catalog doesn't offer: the server makes it again for this lane.
+/// Nil for a Mac, a size the catalog no longer has, or an older server.
 func cloudKeptLaneLastTier(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAccount?) -> CloudPhoneTier? {
-  guard lane.sizeIdKnown, let id = lane.sizeId, id != cloudMacSizeId else { return nil }
-  return cloudPhoneTiers(account?.catalog).first { $0.id == id }
+  guard lane.sizeIdKnown, let key = lane.sizeKey, key != cloudMacSizeId else { return nil }
+  return cloudAllSizes(account?.catalog).first { $0.id == key }
 }
 
 func cloudKeptLaneRestartSizeId(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAccount?) -> String? {
@@ -348,6 +357,14 @@ func cloudKeptLaneRestartTier(_ lane: CloudLaneWithoutComputer, account: CloudPh
   guard let cpu = lane.cpu, let memory = lane.memoryGb else { return nil }
   let type = lane.type ?? "default"
   return cloudPhoneTiers(account?.catalog).first { $0.type == type && $0.cpu == cpu && $0.memoryGb == memory }
+}
+
+/// What the lane's computer was: "Linux · Standard · 4 CPU · 16 GB"; nil when the server didn't say.
+func cloudKeptLaneSpecs(_ lane: CloudLaneWithoutComputer, account: CloudPhoneAccount?) -> String? {
+  guard let cpu = lane.cpu, let memory = lane.memoryGb else { return nil }
+  let mac = lane.type == "mac"
+  let size = mac ? nil : cloudPhoneTier(type: lane.type, cpu: cpu, memoryGb: memory, in: cloudAllSizes(account?.catalog))
+  return cloudMachineIdentity(isMac: mac, sizeLabel: size?.nameBesideShape, cpu: cpu, memoryGb: memory)
 }
 
 // MARK: - Doing, for a kept lane
@@ -660,6 +677,11 @@ struct CloudKeptLaneRow: View {
         .disabled(deleting || starting || launchHoldsIt)
         .accessibilityLabel("More for \(lane.laneName)")
       }
+      if let specs = cloudKeptLaneSpecs(lane, account: AccountCloudStore.shared.account) {
+        Text(specs)
+          .font(.system(size: 12.5).monospacedDigit())
+          .foregroundStyle(ADEColor.textSecondary)
+      }
       Text(cloudKeptLaneSentence(lane))
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
@@ -729,7 +751,7 @@ struct CloudKeptLaneRow: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      let borrowed = syncService.cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [lane.laneId])
+      let borrowed = syncService.cloudBorrowedInstances(ofKeptLane: lane.laneId, chats: chats)
       Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
     }
   }
@@ -816,6 +838,12 @@ struct CloudKeptLaneActionsCard: View {
     let chats = KeptCloudLane.savedChats(lane, sync: syncService)
     let deleteLabel = KeptCloudLane.deleteLabel
     VStack(alignment: .leading, spacing: 12) {
+      if let specs = cloudKeptLaneSpecs(lane, account: AccountCloudStore.shared.account) {
+        Text("Its computer was \(specs)")
+          .font(.footnote.monospacedDigit())
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       if chats.isEmpty {
         newComputerButton(problem: problem, holds: holds)
       }
@@ -855,7 +883,7 @@ struct CloudKeptLaneActionsCard: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      let borrowed = syncService.cloudBorrowedInstances(deletingChats: Set(chats.map(\.chatId)), inLanes: [lane.laneId])
+      let borrowed = syncService.cloudBorrowedInstances(ofKeptLane: lane.laneId, chats: chats)
       Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
     }
   }

@@ -26,7 +26,7 @@
   filter: drop-shadow(0 0 0.5px rgb(15 23 42 / 70%)) drop-shadow(0 0 0.5px rgb(15 23 42 / 45%));
 }
 
-/* The ring round an avatar being drawn or at work: only `transform` moves, on its own layer. */
+/* The ring round an avatar being drawn: only `transform` moves, on its own layer. */
 .ade-lead-ring {
   position: absolute;
   display: block;
@@ -37,11 +37,7 @@
   color: color-mix(in srgb, var(--ade-lead-color) 85%, var(--color-fg));
   transform-origin: 50% 50%;
   will-change: transform;
-  animation: ade-lead-orbit 2.2s linear infinite;
-}
-
-.ade-lead-ring[data-lead-ring="generating"] {
-  animation-duration: 1.35s;
+  animation: ade-lead-orbit 1.35s linear infinite;
 }
 
 .ade-lead-generating-body {

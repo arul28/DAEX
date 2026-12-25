@@ -182,7 +182,8 @@ export function ProjectScopeRow({
   readOnlyHint,
   onChangeProjects,
 }: {
-  projects: ProjectsScope;
+  /** Null while the person still has to choose. */
+  projects: ProjectsScope | null;
   scopes: IntegrationScopesState;
   disabled?: boolean;
   inDialog?: boolean;
@@ -195,7 +196,7 @@ export function ProjectScopeRow({
   return (
     <ModernRow
       title="Projects"
-      hint={readOnlyHint ?? projectsScopeHint(projects, defaultScopeKind, appName)}
+      hint={readOnlyHint ?? (projects ? projectsScopeHint(projects, defaultScopeKind, appName) : "Choose which projects get it.")}
       control={(
         <ProjectScopePicker
           value={projects}

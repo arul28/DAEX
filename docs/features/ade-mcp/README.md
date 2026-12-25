@@ -279,7 +279,7 @@ and the command tool runs only `scouts list|show|status|ask`
 - **Proof.** `proof_review` runs `daex proof review --json` and returns frames
   plus a contact sheet or picture as an MCP `image` block (PNG/JPEG/WebP/GIF by
   its bytes, under the project's `.ade/cache` or `.ade/artifacts`, at most
-  2.5 MB; `readToolImage` in `remoteMcpImages.ts`). No video bytes cross MCP.
+  2.5 MB sent; `readToolImage` in `remoteMcpImages.ts`). No video bytes cross MCP.
 - **Secrets.** Agent- and shell-written output (chat transcripts, `terminal read`,
   `files search`, …) is masked with `redactOutgoingChatText` on the way out
   (`printsAgentOutput`). Read-only connections cannot read `.env` files.
@@ -300,7 +300,7 @@ All of it lives in `remoteMcpImages.ts`.
 | Do | How | Limit |
 |---|---|---|
 | See a picture in a lane | `files_read` with its path: an `image` block plus `{path, size, mimeType, picture: true}` | 2.5 MB (`MAX_TOOL_IMAGE_BYTES`) |
-| See a picture a chat made | `proof_review` with `session` (its newest) or `proof` | 2.5 MB |
+| See a picture a chat made | `proof_review` with `session` (its newest) or `proof` | 2.5 MB sent; a PNG file of up to 16 MB |
 | See a picture a message carried | `chat_read` lists it in the entry's `attachments` (`{path, type}`); `files_read` with the chat's lane and that path | 10 per message listed; 2.5 MB |
 | Show a picture to a chat | `chat_send` (or `chat_start`) with `images: [{data, name?}]`, `data` in base64 | 700 KB in all per call (`MAX_SEND_IMAGE_BYTES`) |
 | Show a lane file to a chat | `chat_send` (or `chat_start`) with `attach: ["<path from the lane's root>"]` | 10 pictures and files per message, `images` and `attach` together |
@@ -314,6 +314,14 @@ All of it lives in `remoteMcpImages.ts`.
   (an SVG can carry script); BMP, HEIC, TIFF and the like answer their type and
   a next step, never bytes. A larger picture answers its size and to save a
   smaller copy. Text past 200,000 characters is cut (`isPartial`).
+- **Large PNGs.** A PNG over 200 KB goes out as a JPEG copy when that saves at
+  least a fifth of the bytes (`toolImageFromBytes`, `jpegCopyOfPng`, made on the
+  image worker). The copy keeps the exact pixel size, so a place an agent points
+  at in it is the same place on the screen. A text line after the image block
+  gives the type and bytes sent, the original's bytes and the pixel size. The
+  file on disk is never changed. An animated (APNG), interlaced, damaged or
+  over-25-megapixel PNG, and any other type, goes as it is, within 2.5 MB. `files_read` still stops at
+  2.5 MB, the file service's own limit.
 - **Send.** The protocol checks every picture before it saves one, then saves
   each with `stageAttachmentBytes` in the project's `.ade/attachments` (where
   the desktop saves a pasted picture), and the command gets `--attach <path>`
@@ -441,7 +449,7 @@ connection):
 - a first word that is not a plain command word (`--socket`, `--role`, …);
 - `--machine`, `--all-machines`, `--machine-project`, and `--to` on chat
   handoff/move (use the tools' `machine` input), with one exception: exactly
-  `--machine cloud` (and `--size`) on `chat create`, `lanes create` and
+  `--machine cloud` (with `--size`, or `--type`, `--memory` and `--shape`) on `chat create`, `lanes create` and
   `chat launch-status` (`isCloudLaneMachineUse`);
 - `daex devices use`.
 

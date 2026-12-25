@@ -394,6 +394,11 @@ export type AccountRow = {
   extra_owed_milli: number;
   past_due_used_milli: number | null;
   past_due_period_end: number | null;
+  /**
+   * The period's credits warnings (`hoursWarnings.ts`): null until the balance
+   * gets there, then when it did. Below zero (that time, negated) while its
+   * email failed and is still owed.
+   */
   warned_80_at: number | null;
   warned_95_at: number | null;
   warned_zero_at: number | null;
@@ -555,6 +560,8 @@ const REQUESTS_PER_HOUR = {
   upstream_joins: 1_000,
   /** The same from one account, in the app: a flood on the website never closes this way in. */
   upstream_joins_own: 30,
+  /** More tries at a credits email that failed (`hoursWarnings.ts`), for one account. */
+  credit_warnings: 4,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
 } as const;
@@ -688,9 +695,10 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
 /**
  * The Sentry event of a failure: its name, plus the closed codes that say
  * which failure it was. `meta` also carries account and instance ids and free
- * text, which stay in the log.
+ * text, which stay in the log. Not held to one an hour: for a caller that has
+ * its own claim on when to tell.
  */
-function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
+export function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
   Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) }, ...(detail ? { extra: detail } : {}) });
 }
 
@@ -1568,6 +1576,8 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
  * delete, a real failure or a start or wake.
  */
 export const DELETE_POWER_ACTION = "delete";
+/** `cloud_power_log`: a resize ended with no answer from the provider, which may still do it. `created_at` is its claim (`disk_reserved_at`). */
+export const RESIZE_UNANSWERED_ACTION = "resize_unanswered";
 export const DELETE_FAILED_POWER_ACTION = "delete_failed";
 export const DELETE_WAITING_POWER_ACTION = "delete_waiting";
 
@@ -1600,18 +1610,71 @@ export const serverMoveToSql = (job: string, target: string): string =>
 
 /**
  * The live computers that took the place of computer `?2` of account `?1`, through every size change since
- * (`cloud_computer_moves`). A chat with work there after `moved_at` never went along.
+ * (`cloud_computer_moves`). A chat with work there after `moved_at` never went along. `first_id`: the first of them.
  */
-export const REPLACED_BY_SQL = `(
-  with recursive took(instance_id, moved_at) as (
-    select target_instance_id, created_at from cloud_computer_moves where user_id = ?1 and source_instance_id = ?2
+const REPLACED_BY_SQL = `(
+  with recursive took(instance_id, moved_at, first_id) as (
+    select target_instance_id, created_at, target_instance_id from cloud_computer_moves where user_id = ?1 and source_instance_id = ?2
     union
-    select m.target_instance_id, min(m.created_at, took.moved_at) from took
+    select m.target_instance_id, min(m.created_at, took.moved_at), took.first_id from took
     join cloud_computer_moves m on m.source_instance_id = took.instance_id and m.user_id = ?1
   )
-  select t.instance_id, t.machine_key, took.moved_at from took join cloud_computers t on t.instance_id = took.instance_id
+  select t.instance_id, t.machine_key, t.created_at, took.moved_at, took.first_id from took join cloud_computers t on t.instance_id = took.instance_id
   where t.user_id = ?1 and t.deleted_at is null and t.mac_delete_after_save_at is null
 )`;
+
+/** When a live computer took this one's place in a size change, if any did: it has the chats at rest by then, and may have saved none of them yet. */
+export async function replacedAt(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id">): Promise<number | null> {
+  return (await env.DB.prepare(`select max(moved_at) as at from ${REPLACED_BY_SQL}`)
+    .bind(computer.user_id, computer.instance_id).first<{ at: number | null }>())?.at ?? null;
+}
+
+const EDIT_WORDS = ["pinned", "snoozed_until", "settled_at"];
+const EDIT_DELETED_WITH = ["deleted_with", "other_project", "undo_with"];
+
+/**
+ * Puts the edits that `from` reads (`cloud_session_edits e …`) under the machine key `to`, together with what already
+ * waits there for the same session: of each word the newer one stands, and a delete stands (an undo leaves none
+ * waiting, `takeBackDelete`), as a delete of its own when either is, and read when either was. Sealed words can't be read here: both stay, the
+ * newer first (`openEditText`). The time moves on, so a computer that read the row before does not end what came in since.
+ */
+export const handOverEditsSql = (to: string, from: string): string => {
+  const columns = ["title_sealed", ...EDIT_WORDS, ...EDIT_DELETED_WITH, "taken_at", "deleted_at", "updated_at"];
+  const newer = "excluded.updated_at > updated_at";
+  return `
+    insert into cloud_session_edits (user_id, machine_key, session_id, ${columns.join(", ")})
+    select e.user_id, ${to}, e.session_id, ${columns.map((name) => `e.${name}`).join(", ")} from ${from}
+    on conflict (user_id, machine_key, session_id) do update set
+      title_sealed = case when title_sealed is null or excluded.title_sealed is null then coalesce(title_sealed, excluded.title_sealed)
+        when ${newer} then excluded.title_sealed || char(10) || title_sealed else title_sealed || char(10) || excluded.title_sealed end,
+      ${EDIT_WORDS.map((name) => `${name} = case when ${newer} then coalesce(excluded.${name}, ${name}) else coalesce(${name}, excluded.${name}) end`).join(",\n      ")},
+      ${EDIT_DELETED_WITH.map((name) => `${name} = case when deleted_at is null or (excluded.deleted_at is not null and excluded.deleted_with is null) then excluded.${name} else ${name} end`).join(",\n      ")},
+      taken_at = case when deleted_at is null then excluded.taken_at when excluded.deleted_at is null then taken_at else coalesce(taken_at, excluded.taken_at) end,
+      deleted_at = coalesce(deleted_at, excluded.deleted_at),
+      updated_at = max(updated_at + 1, excluded.updated_at)`;
+};
+
+/** Whether the computer `id` got the deletes of the row `e` already (`cloud_session_edits.handed_to`, an id a line). */
+export const handedToSql = (id: string): string => `instr(char(10) || coalesce(e.handed_to, '') || char(10), char(10) || ${id} || char(10)) > 0`;
+
+/**
+ * What clients did to the sessions of a computer that closes, and it never read, is the one's to do that took its
+ * place, and a delete can still be taken back there. By the link, as a change that ended with both computers has no
+ * mark left; a session with later work here never went along, nor did what was deleted with it. What it got while this
+ * one went on (`handed_to`) does not go again: it can be done and taken back there by now.
+ */
+function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key">): D1PreparedStatement[] {
+  if (!computer.machine_key) return [];
+  const taker = `(select machine_key, moved_at, first_id from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc, created_at desc limit 1) m`;
+  const laterWork = (table: string, id: string) => `exists (select 1 from ${table} k where k.user_id = ?1 and k.machine_key = ?3
+    and k.${id} = coalesce(e.deleted_with, e.session_id) and k.last_activity_at > m.moved_at)`;
+  // The same key on both: they are under it already.
+  const wentAlong = `m.machine_key <> ?3 and not ${laterWork("cloud_chat_copies", "chat_id")} and not ${laterWork("cloud_session_copies", "session_id")}`;
+  return [
+    handOverEditsSql("m.machine_key", `cloud_session_edits e join ${taker} where e.user_id = ?1 and e.machine_key = ?3 and not ${handedToSql("m.first_id")} and ${wentAlong}`),
+    `delete from cloud_session_edits as e where e.user_id = ?1 and e.machine_key = ?3 and exists (select 1 from ${taker} where ${wentAlong})`,
+  ].map((sql) => env.DB.prepare(sql).bind(computer.user_id, computer.instance_id, computer.machine_key));
+}
 
 /**
  * The log entry and the closed row for a computer that's gone. A row marked to
@@ -1637,25 +1700,13 @@ export function closedComputerStatements(
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
     // Which computer took its place, for a size change it was in, whoever closes it: a close after a crash (the tick
     // finding the computer gone) says so too. Not before: until its files are copied, the new computer holds none of
-    // its chats, and may never.
+    // its chats, and may never. A reservation (`pending:`) is no computer yet.
     ...(args.reason === "account_deleted" ? [] : [env.DB.prepare(`
       insert or ignore into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at)
       select t.moving_from, t.instance_id, t.user_id, ? from cloud_computers t where t.user_id = ? and t.moving_from = ? and t.deleted_at is null
-        and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
+        and t.instance_id not like 'pending:%' and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
     `).bind(now, computer.user_id, computer.instance_id),
-    // What clients did to its sessions and it never read is the new one's to do, and a delete can still be taken back
-    // there. By the link, as a change that ended with both computers has no mark left; a session with later work here
-    // never went along, nor did what was deleted with it.
-    env.DB.prepare(`
-      update or ignore cloud_session_edits set machine_key = m.machine_key from (
-        select machine_key, moved_at from ${REPLACED_BY_SQL} where machine_key is not null order by moved_at desc limit 1
-      ) m
-      where cloud_session_edits.user_id = ?1 and cloud_session_edits.machine_key = ?3
-        and not exists (select 1 from cloud_chat_copies k where k.user_id = ?1 and k.machine_key = ?3
-          and k.chat_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
-        and not exists (select 1 from cloud_session_copies k where k.user_id = ?1 and k.machine_key = ?3
-          and k.session_id = coalesce(cloud_session_edits.deleted_with, cloud_session_edits.session_id) and k.last_activity_at > m.moved_at)
-    `).bind(computer.user_id, computer.instance_id, computer.machine_key ?? "")]),
+    ...handOverEditsStatements(env, computer)]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
@@ -2539,10 +2590,11 @@ export async function loadAccount(env: CloudEnv, userId: string, now: number): P
     account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
   } else {
     const period = freePeriodFor(now);
+    // A sign-in token works for up to an hour after the account's deletion: a row first made then is a deleted account's.
     await env.DB.prepare(`
-      insert or ignore into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
-      values (?, 'free', ?, ?, ?, ?, ?)
-    `).bind(userId, FREE_INCLUDED_MILLI, period.start, period.end, now, now).run();
+      insert or ignore into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at, deleted_at)
+      values (?1, 'free', ?2, ?3, ?4, ?5, ?5, (select deleted_at from account_erasures where user_id = ?1))
+    `).bind(userId, FREE_INCLUDED_MILLI, period.start, period.end, now).run();
     const [retryAccountRes, retryUpstreamRes] = await env.DB.batch([
       env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
       env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
@@ -3246,8 +3298,9 @@ export async function applyCloudCompChange(
 }
 
 
-export function unverifiedSql() {
-  return `deleted_at is null and not ${PAID_RULES_SQL} and free_card_unlocked_at is null
+/** SQL that is true for a Free account with neither GitHub nor a card. `deletedToo`: a deleted one as well, for a limit on what its sign-in token may still do. */
+export function unverifiedSql(deletedToo = false) {
+  return `${deletedToo ? "" : "deleted_at is null and "}not ${PAID_RULES_SQL} and free_card_unlocked_at is null
     and stripe_subscription_id is null and free_github_exempt = 0
     and not exists (select 1 from cloud_free_github_claims g where g.user_id = cloud_accounts.user_id)`;
 }

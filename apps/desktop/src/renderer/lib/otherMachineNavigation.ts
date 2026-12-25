@@ -18,6 +18,7 @@ import { rootAppStoreApi } from "../state/appStore";
 import { navigateToAppTarget } from "./openExternal";
 import { isAdeAvailable } from "./adeAvailability";
 import { isNativeSubagentCopy, savedChatsMachineKey } from "../../shared/cloudSavedChats";
+import { savedChatLocationForSession } from "../state/cloudSavedChats";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { adeCloudLaneComputersNow, cloudLaneIndexFresh, noteCloudLaneMachines } from "../state/adeCloudLaneIndex";
 import { sameRepositoryNow } from "../state/accountProjectListStore";
@@ -38,11 +39,12 @@ const SAVED_CHAT_LOOKUP_MAX_PAGES = 200;
 
 async function findSavedChatById(
   listSaved: (args: CloudSavedChatsListArgs) => Promise<CloudSavedChatList | null>,
-  query: { chatId: string; machineKey?: string | null; projectKey?: string | null },
+  query: { chatId: string; machineKey?: string | null; projectKey?: string | null; signal?: AbortSignal },
 ): Promise<CloudSavedChatRow | null> {
   let cursor: string | null = null;
   const seenCursors = new Set<string>();
   for (let page = 0; page < SAVED_CHAT_LOOKUP_MAX_PAGES; page += 1) {
+    if (query.signal?.aborted) return null;
     const args: CloudSavedChatsListArgs = {
       ...(query.machineKey ? { machineKey: query.machineKey } : {}),
       ...(query.projectKey ? { projectKey: query.projectKey } : {}),
@@ -50,7 +52,7 @@ async function findSavedChatById(
       ...(cursor ? { cursor } : {}),
     };
     const listed = await listSaved(args);
-    if (!listed) return null;
+    if (query.signal?.aborted || !listed) return null;
     // A provider's own subagent is no chat of its own: every list skips it, and so does a link to it.
     const match = listed.chats?.find((entry) => entry.chatId === query.chatId && !isNativeSubagentCopy(entry)) ?? null;
     if (match) return match;
@@ -66,7 +68,7 @@ async function findSavedChatById(
  * live lookup on a connected machine still does not find an archived/resting chat.
  */
 export async function lookupSavedCopyForSession(
-  query: { sessionId: string; accountMachineKey?: string | null; repoOrigin?: string | null },
+  query: { sessionId: string; accountMachineKey?: string | null; repoOrigin?: string | null; signal?: AbortSignal },
   listSaved?: (args: CloudSavedChatsListArgs) => Promise<CloudSavedChatList | null>,
 ): Promise<{ sessionId: string; laneId: string | null; machineKey: string | null; row: CloudSavedChatRow } | null> {
   const fetcher = listSaved
@@ -76,6 +78,7 @@ export async function lookupSavedCopyForSession(
   const row = await findSavedChatById(fetcher, {
     chatId: query.sessionId,
     ...(explicitKey ? { machineKey: explicitKey } : repoKey ? { projectKey: repoKey } : {}),
+    signal: query.signal,
   });
   if (!row) return null;
   return { sessionId: query.sessionId, laneId: row.laneId ?? null, machineKey: row.machineKey?.trim() || explicitKey, row };
@@ -533,13 +536,19 @@ function unionListsSession(
   ownerMachineKey?: string | null,
 ): boolean {
   const key = ownerMachineKey?.trim() || null;
+  const movedLocation = key ? savedChatLocationForSession(sessionId) : null;
+  const routedMachineKey = movedLocation && sameMachineKey(movedLocation.readMachineKey, key)
+    ? movedLocation.machineKey
+    : null;
   return Object.entries(machines ?? {}).some(([machineId, machine]) => {
     if (key) {
-      const matchesOwner = sameMachineKey(machine.accountMachineKey, key)
-        || sameMachineKey(savedChatsMachineKey(machineId), key)
-        || sameMachineKey(machine.targetId, key)
-        || sameMachineKey(machineId, key);
-      if (!matchesOwner) return false;
+      const matchesKey = (candidate: string | null) => Boolean(candidate) && (
+        sameMachineKey(machine.accountMachineKey, candidate)
+        || sameMachineKey(savedChatsMachineKey(machineId), candidate)
+        || sameMachineKey(machine.targetId, candidate)
+        || sameMachineKey(machineId, candidate)
+      );
+      if (!matchesKey(key) && !matchesKey(routedMachineKey)) return false;
     }
     return machine.sessions.some((session) => session.id === sessionId);
   });
@@ -563,9 +572,11 @@ export async function waitForSavedCopyListing(
   sessionId: string,
   requestRead: () => void,
   onWaitChange: (waiting: boolean) => void,
-  ownerMachineKey?: string | null,
+  ownerMachineKey?: string | null | (() => string | null | undefined),
 ): Promise<boolean> {
-  if (unionListsSession(rootAppStoreApi.getState().crossMachineLanesByMachineId, sessionId, ownerMachineKey)) return true;
+  const resolveOwner = (): string | null | undefined =>
+    typeof ownerMachineKey === "function" ? ownerMachineKey() : ownerMachineKey;
+  if (unionListsSession(rootAppStoreApi.getState().crossMachineLanesByMachineId, sessionId, resolveOwner())) return true;
   onWaitChange(true);
   requestRead();
   try {
@@ -580,7 +591,7 @@ export async function waitForSavedCopyListing(
       const timer = window.setTimeout(() => finish(false), SAVED_COPY_LOOKUP_MS);
       const nudge = window.setTimeout(requestRead, SAVED_COPY_READ_NUDGE_MS);
       unsubscribe = rootAppStoreApi.subscribe((state) => {
-        if (unionListsSession(state.crossMachineLanesByMachineId, sessionId, ownerMachineKey)) finish(true);
+        if (unionListsSession(state.crossMachineLanesByMachineId, sessionId, resolveOwner())) finish(true);
       });
     });
   } finally {

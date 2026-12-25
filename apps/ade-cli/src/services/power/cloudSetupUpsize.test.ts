@@ -40,7 +40,7 @@ describe("cloud setup upsize for a lane setup that ran out of memory", () => {
       if (options.choice === "unreadable") throw new Error("network down");
       return { request: { sizeChoice: options.choice ?? "default" } };
     };
-    const setup = createCloudSetupUpsizer({ instanceId: "i-1", client: async () => server as never, adeHome: home, memTotalMb: () => options.readsMb, readLaunch })
+    const setup = createCloudSetupUpsizer({ instanceId: "i-1", client: async () => server as never, adeHome: home, memTotalMb: () => options.readsMb, isFull: () => options.type === "vm", readLaunch })
       .setupMemory(() => true);
     const move = async () => {
       const controller = new AbortController();
@@ -98,8 +98,9 @@ describe("cloud setup upsize for a lane setup that ran out of memory", () => {
     expect(brain(STEPS[1]!).outOfMemory()).toEqual({ upsize: true, to: "c-4x16" });
   });
 
-  it.each<[string, { from: { cpu: number; memory: number }; readsMb: number; type?: string }]>([
+  it.each<[string, { from: { cpu: number; memory: number }; readsMb: number; type?: string; choice?: "picked" }]>([
     ["a full computer with 8 GB", { from: { cpu: 4, memory: 8 }, readsMb: 7_900, type: "vm" }],
+    ["a full computer whose size was picked", { from: { cpu: 4, memory: 8 }, readsMb: 7_900, type: "vm", choice: "picked" }],
     ["a computer that started with 16 GB", { from: { cpu: 4, memory: 16 }, readsMb: 15_900 }],
   ])("%s is never moved, and setup fails with the guard's own sentence", async (_label, computer) => {
     const at = brain(computer);

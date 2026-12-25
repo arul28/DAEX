@@ -19,11 +19,12 @@ import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSetti
 import { codedError } from "../../../../desktop/src/shared/codedError";
 import { AdeExpectedError, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFsAccessRefusal } from "../../../../desktop/src/shared/fsAccessRefusal";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
-import { readProjectFolderStates } from "./projectFolderPresence";
+import { readProjectFolderMarks, readProjectFolderStates } from "./projectFolderPresence";
 import { assertProjectRootReadable } from "./projectRootAccess";
 import { copyProjectHomeFrom, findProjectHome, openProjectHome, openProjectHomeAsync, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
@@ -283,14 +284,16 @@ function coerceRecord(
   value: unknown,
   registration: ProjectRegistrationIntent,
   ownAdeDir?: string,
+  /** Keep the saved folder and id: a look at the folder would hold this process. */
+  asSaved = false,
 ): ProjectRecord | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const rootPath =
-    typeof record.rootPath === "string" ? normalizeRoot(record.rootPath) : "";
+    typeof record.rootPath !== "string" ? "" : asSaved ? record.rootPath : normalizeRoot(record.rootPath);
   if (!rootPath) return null;
-  if (isDisallowedProjectRoot(rootPath, os.homedir(), ownAdeDir)) return null;
-  const projectId = deriveProjectId(rootPath);
+  if (!asSaved && isDisallowedProjectRoot(rootPath, os.homedir(), ownAdeDir)) return null;
+  const projectId = asSaved && typeof record.projectId === "string" ? record.projectId : deriveProjectId(rootPath);
   const now = Date.now();
   return {
     projectId,
@@ -347,6 +350,24 @@ function rememberOrigin(rootPath: string, raw: string | undefined, now: number):
   if (fileOriginChecks.size >= ORIGIN_CACHE_LIMIT) fileOriginChecks.clear();
   fileOriginChecks.set(rootPath, { at: now, url });
   return url;
+}
+
+type CheckoutOrigins = Awaited<ReturnType<typeof readCheckoutOrigins>>;
+/** How long a project list waits for one checkout's config, for a disk that stopped after its folder answered. */
+const ORIGIN_READ_BUDGET_MS = 1_000;
+/** One read per checkout at a time: a disk that stopped holds one thread of the pool, not one per list. */
+const pendingOriginReads = new Map<string, { startedAt: number; read: Promise<CheckoutOrigins> }>();
+
+/** The checkout's origins off the event loop, or null when its disk did not answer in time. */
+function readCheckoutOriginsInTime(rootPath: string): Promise<CheckoutOrigins | null> {
+  let pending = pendingOriginReads.get(rootPath);
+  if (!pending) {
+    const read = readCheckoutOrigins(rootPath).finally(() => pendingOriginReads.delete(rootPath));
+    pending = { startedAt: Date.now(), read };
+    pendingOriginReads.set(rootPath, pending);
+  }
+  // One already past its time is not waited out again.
+  return withTimeout(pending.read, Math.max(0, pending.startedAt + ORIGIN_READ_BUDGET_MS - Date.now()));
 }
 
 /**
@@ -496,22 +517,30 @@ export class ProjectRegistry {
     this.folderReadSkip = skip;
   }
 
-  /** Same precedence and account-link check as list(), without a serial
-   * .git/config walk on the RPC thread when the file cache is cold. */
+  /**
+   * Same precedence and account-link check as list(), for a project list a
+   * client waits for. Each folder is asked whether it is there first, off the
+   * event loop and in bounded time (`readProjectFolderStates`), and only one
+   * that is has its git config read. Any other (deleted, on a drive that is
+   * away, on a mount that does not answer) keeps its saved origin.
+   */
   async listForRpc(): Promise<ProjectRecord[]> {
+    await this.askSavedFolders();
     const records = this.read().projects;
+    const states = await readProjectFolderStates(records);
     const now = Date.now();
-    return Promise.all(records.map(async (record) => {
+    return Promise.all(records.map(async (record, index) => {
       const { rootPath } = record;
-      if (this.folderReadSkip(record.projectId, rootPath)) return withCanonicalOrigin(record, { readFolder: false });
-      const cached = fileOriginChecks.get(rootPath);
-      if (cached && now - cached.at < FILE_ORIGIN_RECHECK_MS && (cached.url || record.gitOriginUrl)) {
-        return withCanonicalOrigin(record);
+      if (states[index] !== "present" || this.folderReadSkip(record.projectId, rootPath)) {
+        return withCanonicalOrigin(record, { readFolder: false });
       }
-      const origins = await readCheckoutOrigins(rootPath);
-      const url = rememberOrigin(rootPath, origins.simple, now)
-        ?? canonicalGitOriginUrl(record.gitOriginUrl)
-        ?? canonicalGitOriginUrl(origins.raw ?? null);
+      const saved = record.gitOriginUrl ? canonicalGitOriginUrl(record.gitOriginUrl) : null;
+      const cached = fileOriginChecks.get(rootPath);
+      const known = cached && now - cached.at < FILE_ORIGIN_RECHECK_MS ? cached.url ?? saved : null;
+      if (known) return withResolvedOrigin(record, known);
+      const origins = await readCheckoutOriginsInTime(rootPath);
+      if (!origins) return withResolvedOrigin(record, saved);
+      const url = rememberOrigin(rootPath, origins.simple, now) ?? saved ?? canonicalGitOriginUrl(origins.raw ?? null);
       return withResolvedOrigin(record, url);
     }));
   }
@@ -623,6 +652,11 @@ export class ProjectRegistry {
    */
   findAtRootPath(rootPath: string): ProjectRecord | null {
     return this.findAtRootPaths([rootPath]).get(rootPath) ?? null;
+  }
+
+  /** Whether folders are there, and worktrees, off the event loop and in bounded time (`readProjectFolderMarks`), for the desktop. */
+  readFolderMarks(records: readonly { rootPath: string }[]): ReturnType<typeof readProjectFolderMarks> {
+    return readProjectFolderMarks(records);
   }
 
   /** `findAtRootPath` for several roots, from one read of the list. */
@@ -1217,6 +1251,23 @@ export class ProjectRegistry {
     );
   }
 
+  /** Ask the saved folders whether they answer, before `read()` looks at each on the event loop. */
+  private async askSavedFolders(): Promise<void> {
+    let saved: unknown;
+    try {
+      // On this thread, as `read()`: a pool whose threads all wait on hung folders would never get to it.
+      const known = this.readCache;
+      const raw = known?.raw != null && known.identity === statIdentity(fs.statSync(this.layout.projectsPath))
+        ? known.raw
+        : fs.readFileSync(this.layout.projectsPath, "utf8");
+      saved = (JSON.parse(raw) as { projects?: unknown } | null)?.projects;
+    } catch {
+      return; // `read()` reports a file it can't use.
+    }
+    if (!Array.isArray(saved)) return;
+    await readProjectFolderStates(saved.filter((record): record is { rootPath: string } => typeof record?.rootPath === "string"));
+  }
+
   private read(): ProjectRegistryFile {
     // Other processes (CLI, a second brain) rewrite this file by rename, so the
     // inode changes on every write; size and mtime cover in-place edits.
@@ -1256,7 +1307,8 @@ export class ProjectRegistry {
    * Parse `projects.json`. A record's id is not trusted from the file: it is
    * the hash of the folder as this machine resolves it now. `changedIds`
    * lists records whose stored id differs from that, and `dropped` the ones
-   * this read could not keep; `noteReadFindings` reports both.
+   * this read could not keep; `noteReadFindings` reports both. Only a folder
+   * that must not be read now (`folderReadSkip`) stays as saved.
    */
   private readFromDisk(knownRaw?: string): {
     /** Null when the file was missing. */
@@ -1303,7 +1355,7 @@ export class ProjectRegistry {
             registrationSource: isProjectRegistrationSource(stored?.registrationSource)
               ? stored.registrationSource
               : "runtime-auto",
-          }, this.layout.adeDir);
+          }, this.layout.adeDir, !isLegacy && storedId !== null && storedRoot !== null && this.folderReadSkip(storedId, storedRoot));
       if (!record) {
         dropped.push({ storedId, storedRoot, reason: storedRoot ? "disallowed_or_unresolvable_root" : "no_root" });
         continue;
@@ -1342,46 +1394,69 @@ export class ProjectRegistry {
    * Report what a read found, and keep a changed id working: the stored id
    * becomes an alias of the new one, so the brain still finds the project by
    * the id every window and phone holds. Each finding is reported once per
-   * process (`projectRegistryJournal.ts`).
+   * process (`projectRegistryJournal.ts`), and a changed id only after the
+   * aliases are read back, so the report says whether the old id still works.
    */
-  private noteReadFindings(read: { changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): void {
+  private noteReadFindings(read: { file: ProjectRegistryFile; changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): void {
     if (read.dropped.length > 0) reportDroppedRecords(read.dropped, this.layout.projectsPath);
     if (read.changedIds.length === 0) return;
-    reportChangedProjectIds(read.changedIds, this.layout.projectsPath);
-    // Until the next write stores the new ids, every read finds the same
-    // changes; skip the lock when the aliases already say so.
-    const known = this.readAliases();
+    const recordFailures = new Map<ChangedProjectId, string>();
     for (const change of read.changedIds) {
       try {
         fs.copyFileSync(this.databaseIdentityPath(change.storedId), this.databaseIdentityPath(change.projectId), fs.constants.COPYFILE_EXCL);
-      } catch {
-        // The project had no database here yet, or the new id already has its own.
+      } catch (error) {
+        // ENOENT: the project had no database here yet. EEXIST: the new id
+        // already has its own. Anything else leaves the new id without the
+        // record that keeps a lost database from being replaced by an empty one.
+        const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+        if (code !== "ENOENT" && code !== "EEXIST") recordFailures.set(change, `database_record_not_copied:${code}`);
       }
     }
-    if (read.changedIds.every((change) => known[change.storedId] === change.projectId && known[change.projectId] === undefined)) return;
-    try {
-      this.updateAliases((aliases) => {
-        let changed = false;
-        for (const change of read.changedIds) {
-          // The same edge rule `relocate` keeps: the new id never has an alias
-          // of its own, so a folder that flips back and forth cannot make a cycle.
-          if (aliases[change.storedId] !== change.projectId) {
-            aliases[change.storedId] = change.projectId;
-            changed = true;
-          }
-          if (aliases[change.projectId] !== undefined) {
-            delete aliases[change.projectId];
-            changed = true;
-          }
-        }
-        return changed;
-      });
-    } catch (error) {
-      forwardLogToSentry("warn", "project_registry.alias_write_failed", {
-        code: (error as NodeJS.ErrnoException).code ?? null,
-        error,
-      });
+    const isAliased = (aliases: Record<ProjectId, ProjectId>, change: ChangedProjectId) =>
+      aliases[change.storedId] === change.projectId && aliases[change.projectId] === undefined;
+    // Until the next write stores the new ids, every read finds the same
+    // changes; skip the lock when the aliases already say so.
+    let aliases = this.readAliases();
+    let writeFailure: string | null = null;
+    if (!read.changedIds.every((change) => isAliased(aliases, change))) {
+      try {
+        this.aliasChangedIds(read.changedIds);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? null;
+        writeFailure = `alias_write_failed:${code ?? "unknown"}`;
+        forwardLogToSentry("warn", "project_registry.alias_write_failed", { code, error });
+      }
+      aliases = this.readAliases();
     }
+    // An id a listed project has now finds that project, whatever its alias says.
+    const listedIds = new Set(read.file.projects.map((project) => project.projectId));
+    reportChangedProjectIds(read.changedIds.map((change) => ({
+      ...change,
+      failure: listedIds.has(change.storedId)
+        ? "old_id_names_another_project"
+        : !isAliased(aliases, change)
+          ? writeFailure ?? "alias_missing"
+          : recordFailures.get(change) ?? null,
+    })), this.layout.projectsPath);
+  }
+
+  private aliasChangedIds(changedIds: readonly ChangedProjectId[]): void {
+    this.updateAliases((aliases) => {
+      let changed = false;
+      for (const change of changedIds) {
+        // The same edge rule `relocate` keeps: the new id never has an alias
+        // of its own, so a folder that flips back and forth cannot make a cycle.
+        if (aliases[change.storedId] !== change.projectId) {
+          aliases[change.storedId] = change.projectId;
+          changed = true;
+        }
+        if (aliases[change.projectId] !== undefined) {
+          delete aliases[change.projectId];
+          changed = true;
+        }
+      }
+      return changed;
+    });
   }
 
   private journalPath(): string {

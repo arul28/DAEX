@@ -36,6 +36,8 @@ import type {
   ChatLaunchEnvironmentDisk,
   ChatLaunchEnvironmentRoom,
 } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import { isFullCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudMemoryKillNotice";
+import { resizeAnswerLost } from "./cloudDiskGrow";
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -70,9 +72,6 @@ function readMemTotalMb(): number | null {
   }
 }
 
-/** A 5xx that is a clear no: the server changed nothing and let its claim go (`providerMadeNothing` there, and its own `unavailable`). */
-const CLEAR_NO_CODES: ReadonlySet<string> = new Set(["unavailable", "no_capacity", "capacity_unavailable"]);
-
 const trimEnd = (text: string): string => text.replace(/[.\s]+$/, "");
 
 export function createCloudSetupUpsizer(deps: {
@@ -84,6 +83,8 @@ export function createCloudSetupUpsizer(deps: {
   now?: () => number;
   /** This computer's memory in MB (`/proc/meminfo`), or null when unreadable. */
   memTotalMb?: () => number | null;
+  /** Whether this is a Full computer, which no step starts at. */
+  isFull?: () => boolean;
   /**
    * The server launch's record (`GET /cloud/launches/:id`), read before the
    * ask: null when the account server has no such launch (a launch made on
@@ -95,6 +96,7 @@ export function createCloudSetupUpsizer(deps: {
 }) {
   const now = deps.now ?? (() => Date.now());
   const memTotalMb = deps.memTotalMb ?? readMemTotalMb;
+  const isFull = deps.isFull ?? isFullCloudComputer;
   const historyFile = path.join(path.dirname(cloudDiskGrowStatePath(deps.adeHome)), "setup-memory-moves.json");
 
   const readHistory = (): MoveHistory => {
@@ -168,6 +170,8 @@ export function createCloudSetupUpsizer(deps: {
     setupMemory(stillIdle: () => boolean | Promise<boolean>): Required<Pick<ChatLaunchEnvironmentDisk, "outOfMemory" | "moreMemory">> {
       return {
         outOfMemory({ launchId, error }) {
+          // A Full computer never moves, whoever picked its size: the guard's sentence says it all.
+          if (isFull()) return { upsize: false, error };
           const total = memTotalMb();
           const step = total == null ? null : stepFrom(total);
           const history = readHistory();
@@ -219,7 +223,7 @@ export function createCloudSetupUpsizer(deps: {
               return null;
             }
             const instance = await client.getInstance(deps.instanceId);
-            // A full computer: no step starts there, and nobody moved it, so the guard's sentence says it all.
+            // The server's word on the kind, for a Full computer that couldn't tell by itself (`isFull`).
             if (instance.type === "vm") {
               takeBack(key);
               return null;
@@ -265,10 +269,7 @@ export function createCloudSetupUpsizer(deps: {
             }
             // No answer, or one that came after the provider may have resized: the move may have
             // happened and its restart may be coming. Held as started; the history keeps it to one.
-            const lost = !(caught instanceof CloudProviderError)
-              || caught.status === 0
-              || (caught.status >= 500 && !CLEAR_NO_CODES.has(caught.code));
-            if (lost) {
+            if (!(caught instanceof CloudProviderError) || resizeAnswerLost(caught)) {
               deps.logger?.warn("cloud.setup_upsize_answer_lost", { launchId, error: message });
               return { state: "growing", detail: cloudAutoSizeSentence("moving", step), ready: waitForMove(fromMb, signal) };
             }

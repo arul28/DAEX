@@ -100,7 +100,10 @@ macOS watchdog reports `idle_exited`.
 
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
 `projects.journal.jsonl`): each write holds `projects.json.lock` and records
-who wrote what, so a vanished project can be traced.
+who wrote what, so a vanished project can be traced. A project whose id
+changed is an `id_changed` line (`failure` is null when the old id still finds
+it). Only a change that left the old id or the database record behind is a
+Sentry issue.
 
 ## Error tracking (Sentry)
 
@@ -188,7 +191,12 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   missing or failed to copy). A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
-  address in the message replaced by `<address>`.
+  address in the message replaced by `<address>`. A used-up Resend quota is one
+  warning a UTC day for every sender together, `cloud.email_quota_spent`
+  (`cloud/resendBudget.ts`). `directory.grant_revoke_misconfigured`, at most once
+  a day, means `CLERK_SECRET_KEY` or `CLERK_OAUTH_APPLICATION_ID` is unset, or the
+  app is unknown to Clerk or not the one whose client id is
+  `CLERK_OAUTH_CLIENT_ID` (`failure_code` says which).
 
 **What is a Sentry Log, not an issue.** Things the user is shown or can fix:
 

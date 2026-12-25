@@ -675,6 +675,13 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
   };
 }
 
+/** Whether this build's snapshot was deleted, with its account too, or is another build's by now. */
+async function isSnapshotTakenAway(env: CloudEnv, job: JobRow, params: SnapshotJobParams): Promise<boolean> {
+  const row = await env.DB.prepare("select status, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
+    .bind(params.snapshotId, job.user_id).first<{ status: string; build_job_id: string | null }>();
+  return !row || row.status === "deleting" || row.build_job_id !== job.job_id;
+}
+
 async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: SnapshotJobParams): Promise<StepResult> {
   const facts = factsOf(job);
   const started = facts.snapshotCreatedAt ?? job.step_started_at ?? job.created_at;
@@ -689,6 +696,8 @@ async function stepPoll(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
     return { kind: "wait", delayMs: SNAPSHOT_POLL_RETRY_MS };
   }
   if (!tpl) {
+    // Its template goes with a deleted snapshot or account: no failure.
+    if (await isSnapshotTakenAway(env, job, params)) return { kind: "end", patch: { state: "done", message: "Snapshot build superseded or deleted." } };
     return failSnapshotStep(params.snapshotId, "poll", "snapshot_missing", "Snapshot template disappeared while saving.");
   }
   if (tpl.status === "ready") {
@@ -723,9 +732,7 @@ async function runRepoSnapshotStep(env: CloudEnv, job: JobRow, ctx: JobContext):
     return failSnapshotStep(job.job_id, job.step, "bad_params", "Snapshot job parameters are unreadable.");
   }
   if (job.step === "wait_fork" || job.step === "scrub") {
-    const row = await env.DB.prepare("select status, build_job_id from cloud_repo_snapshots where id = ? and user_id = ?")
-      .bind(params.snapshotId, job.user_id).first<{ status: string; build_job_id: string | null }>();
-    if (!row || row.status === "deleting" || row.build_job_id !== job.job_id) {
+    if (await isSnapshotTakenAway(env, job, params)) {
       const forkId = factsOf(job).forkId;
       if (forkId && !await deleteTemporaryFork(ctx.provider, forkId, { snapshotId: params.snapshotId, reason: "aborted_before_scrub" })) {
         if (ctx.now - (job.step_started_at ?? job.created_at) > FORK_READY_MAX_MS) {

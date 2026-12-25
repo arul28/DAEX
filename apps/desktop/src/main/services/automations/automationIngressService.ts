@@ -31,6 +31,7 @@ import {
 } from "./customWebhookService";
 import { lowerCaseHeaders, queryRecord } from "./webhookRequest";
 import { WEBHOOK_MAX_BODY_BYTES } from "../../../shared/automationWebhooks";
+import { workflowRunWaitFact } from "../../../shared/routineEventFilter";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
@@ -1444,17 +1445,47 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           : [name];
       };
       const signalWaits = (
+        githubEvent: string,
         mapped: ReturnType<typeof mapGithubWebhookToTrigger>,
         rawPayload: Record<string, unknown>,
         at: string,
       ): void => {
-        if (!mapped || !waits) return;
-        for (const name of waitRepoNames(mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined)) {
-          waits.signal({
-            event: mapped.triggerType, at, repo: name,
-            number: mapped.pr?.number ?? mapped.issue?.number,
-            targetBranch: mapped.targetBranch ?? undefined,
-          });
+        if (!waits) return;
+        if (mapped) {
+          for (const name of waitRepoNames(mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined)) {
+            waits.signal({
+              event: mapped.triggerType, at, repo: name,
+              number: mapped.pr?.number ?? mapped.issue?.number,
+              targetBranch: mapped.targetBranch ?? undefined,
+            });
+          }
+          return;
+        }
+        // `workflow_run` stays unmapped in `mapGithubWebhookToTrigger` so saved
+        // `github-webhook` rules keep firing; signal one-shot chat waits directly.
+        if (githubEvent === "workflow_run") {
+          const fact = workflowRunWaitFact(rawPayload);
+          if (!fact) return;
+          // Evaluate same-repo head against the payload's own repository name BEFORE
+          // aliasing to an older local checkout name after a GitHub repo rename.
+          const payloadRepo = fact.repo ?? readRepoName(rawPayload) ?? undefined;
+          const sameHeadRepo = Boolean(payloadRepo && fact.headRepo && fact.headRepo.toLowerCase() === payloadRepo.toLowerCase());
+          for (const name of waitRepoNames(payloadRepo)) {
+            waits.signal({
+              event: fact.type,
+              at,
+              repo: name,
+              runId: fact.runId,
+              runAttempt: fact.runAttempt,
+              workflowName: fact.workflowName ?? undefined,
+              workflowPath: fact.workflowPath ?? undefined,
+              branch: fact.branch ?? null,
+              sha: fact.sha ?? undefined,
+              conclusion: fact.conclusion ?? undefined,
+              headRepo: sameHeadRepo ? (name ?? null) : null,
+              htmlUrl: fact.htmlUrl,
+            });
+          }
         }
       };
       // A wait armed before the first drain may already have its event in the
@@ -1481,7 +1512,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           for (const event of page.events ?? []) {
             if (isRecord(event.payload)) {
               const githubEvent = typeof event.githubEvent === "string" ? event.githubEvent : "pull_request";
-              signalWaits(mapRelayEvent(githubEvent, event.payload), event.payload, String(event.createdAt));
+              signalWaits(githubEvent, mapRelayEvent(githubEvent, event.payload), event.payload, String(event.createdAt));
             }
             reachedHead ||= event.cursor === headCursor;
           }
@@ -1557,7 +1588,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }
 
-      const visitedCursors = new Set(startCursor ? [startCursor] : []);
+      // Without the start: when the relay's numbers have stepped back, a later
+      // page can end on that number again. A true loop still repeats a page's cursor.
+      const visitedCursors = new Set<string>();
       let pageCursor = startCursor;
       let lastSeenCursor = startCursor;
       let lastDeliveryAt: string | null = null;
@@ -1575,8 +1608,10 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           nextCursor?: unknown;
           cursorExpired?: unknown;
           retentionDays?: unknown;
+          retentionMs?: unknown;
           hasMore?: unknown;
         };
+        const pageReadAt = Date.now();
         const events = Array.isArray(payload.events)
           ? useLegacyProjectRoute ? [...payload.events].reverse() : payload.events
           : [];
@@ -1670,7 +1705,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
             ? mapRelayEvent(githubEvent, rawPayload)
             : null;
           try {
-            signalWaits(mapped, rawPayload, lastDeliveryAt);
+            if (isRecord(rawPayload)) signalWaits(githubEvent, mapped, rawPayload, lastDeliveryAt);
           } catch (error) {
             // Let saved rules see the page. Their event keys deduplicate
             // retries. Keep the cursor until the wait inbox accepts it too.
@@ -1763,9 +1798,15 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         if (responseCursor) pageLastCursor = responseCursor;
         // A seq: cursor still works after its events are pruned. On a cold
         // start or a long disconnect, repair only numbered waits old enough
-        // to have missed history. Older relays keep at least one day.
+        // to have missed history. A relay whose database was full holds less
+        // than a day and says so in `retentionMs`; older relays send days, and
+        // keep at least one. Count back from the answer, not from the request:
+        // an event the relay dropped in between is then inside the gap.
         const retentionDays = typeof payload.retentionDays === "number" && payload.retentionDays >= 1 ? payload.retentionDays : 1;
-        const cutoff = relayReadAt - retentionDays * 86_400_000;
+        const retentionMs = typeof payload.retentionMs === "number" && payload.retentionMs >= 0
+          ? payload.retentionMs
+          : retentionDays * 86_400_000;
+        const cutoff = pageReadAt - retentionMs;
         const possibleGap = pageCursor === startCursor && lastCompleteRelayReadAt < cutoff;
         if (repo && waits?.reconcile && (payload.cursorExpired === true || possibleGap)) {
           const waitRepo = detectedRepo ?? repo;

@@ -133,8 +133,8 @@ final class CloudLaneSleepRequests: ObservableObject {
 enum CloudLaneStatusSubject: Equatable {
   /// A lane's (or a scout's) own computer.
   case lane(fleetKey: String)
-  /// A computer a chat borrowed. `chatOnCloud`: the chat itself runs on another cloud computer.
-  case borrowed(instanceId: String, chatOnCloud: Bool)
+  /// A computer a chat borrowed. `chatComputer`: the cloud computer the chat itself runs on ("Mac", "Linux computer"); nil on a person's own machine.
+  case borrowed(instanceId: String, chatComputer: String?)
 }
 
 /// The cloud button's sheet: desktop's cloud lane menu on the phone. On top,
@@ -200,9 +200,10 @@ struct CloudLaneStatusSheet: View {
   }
 
   /// True when the borrowing chat itself runs on a cloud computer: no ad pays for the borrowed one.
-  private var chatRunsOnCloudComputer: Bool {
-    if case .borrowed(_, let chatOnCloud) = subject { return chatOnCloud }
-    return false
+  private var chatRunsOnCloudComputer: Bool { chatComputer != nil || instance?.borrowedByCloudChat == true }
+  private var chatComputer: String? {
+    if case .borrowed(_, let chatComputer) = subject { return chatComputer }
+    return nil
   }
 
   /// A Sleep waiting on its question, with the computer it was asked for.
@@ -245,10 +246,13 @@ struct CloudLaneStatusSheet: View {
     return instance?.laneId != nil ? "this lane" : "this computer"
   }
 
+  /// The computer in a sentence: "the borrowed Mac", "web's computer".
+  private var computerInSentence: String {
+    isBorrowed ? "the \(CloudBorrowedDeleteWords.noun(mac: instance?.isMac == true))" : "\(subjectName)'s computer"
+  }
+
   private var sheetTitle: String {
-    if isBorrowed {
-      return instance?.isMac == true ? "Borrowed Mac" : "Borrowed computer"
-    }
+    if isBorrowed { return CloudBorrowedDeleteWords.name(mac: instance?.isMac == true) }
     return instance?.isMac == true ? CloudMacWords.name : "\(Brand.cloudName) computer"
   }
 
@@ -303,7 +307,7 @@ struct CloudLaneStatusSheet: View {
     .fullScreenCover(item: $macScreen) { target in
       CloudMacScreenSheet(instanceId: target.id)
     }
-    .alert(CloudComputerActionWords.clearTitle(subjectName), isPresented: $confirmClear) {
+    .alert(CloudComputerActionWords.clearTitle(isBorrowed ? computerInSentence : subjectName), isPresented: $confirmClear) {
       Button("Clear caches") { clearCaches() }
       Button("Cancel", role: .cancel) {}
     } message: {
@@ -332,26 +336,24 @@ struct CloudLaneStatusSheet: View {
     .alert(
       heldDeleteAsk?.words.confirmTitle ?? "",
       isPresented: Binding(get: { heldDeleteAsk != nil }, set: { if !$0 { heldDeleteAsk = nil } }),
-      presenting: heldDeleteAsk?.words
-    ) { words in
-      Button(CloudIdleHeldWords.confirmLabel, role: .destructive) {
-        if let ask = heldDeleteAsk { deleteHeld(instanceId: ask.instanceId, words: words) }
-      }
+      presenting: heldDeleteAsk
+    ) { ask in
+      // From `ask`: SwiftUI can clear the state before it runs the button.
+      Button(CloudIdleHeldWords.confirmLabel, role: .destructive) { deleteHeld(instanceId: ask.instanceId, words: ask.words) }
       Button("Cancel", role: .cancel) {}
-    } message: { words in
-      Text(words.confirmBody)
+    } message: { ask in
+      Text(cloudHeldDeleteBody(ask.words, instanceId: ask.instanceId, sync: syncService))
     }
     .alert(
-      instance?.isMac == true ? "Delete this borrowed Mac?" : "Delete this borrowed computer?",
+      "Delete this chat's \(CloudBorrowedDeleteWords.noun(mac: instance?.isMac == true))?",
       isPresented: $confirmDeleteBorrowed
     ) {
-      Button(instance?.isMac == true ? "Delete Mac" : "Delete computer", role: .destructive) {
+      Button(CloudBorrowedDeleteWords.button(mac: instance?.isMac == true), role: .destructive) {
         if let current = instance { deleteBorrowed(current) }
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      let what = instance?.isMac == true ? "Mac" : "computer"
-      Text("Stops and deletes this borrowed \(what) on \(Brand.cloudName) so it stops using credits. Your chat and code stay untouched.")
+      Text(CloudBorrowedDeleteWords.message(stays: CloudBorrowedDeleteWords.chatStays(ownComputer: chatComputer)))
     }
     .sheet(isPresented: $cloudPageOpen) {
       CloudPaneSheet(syncService: syncService)
@@ -478,7 +480,7 @@ struct CloudLaneStatusSheet: View {
           account: store.account,
           adWords: CloudAdPriceWords(store.account),
           now: now.timeIntervalSince1970 * 1000,
-          job: isBorrowed ? nil : cloudLaneMoveLine(move, laneName: subjectName, tiers: cloudPhoneTiers(store.account?.catalog)),
+          job: isBorrowed ? nil : cloudLaneMoveLine(move, laneName: subjectName, tiers: store.allSizes),
           setup: isBorrowed ? nil : setupLine(instance),
           timeText: { Date(timeIntervalSince1970: $0 / 1000).formatted(date: .omitted, time: .shortened) },
           inChat: !inTerminal,
@@ -492,7 +494,7 @@ struct CloudLaneStatusSheet: View {
           lineView(CloudLaneStatusLine(
             key: "borrowed",
             text: "This borrowed computer was deleted.",
-            detail: "Your chat and code stay untouched."
+            detail: CloudBorrowedDeleteWords.chatStays(ownComputer: chatComputer)
           ))
           .padding(ADEKit.inset)
         }
@@ -674,7 +676,7 @@ struct CloudLaneStatusSheet: View {
   /// A bigger disk exists for its size: the page offers Grow disk only then.
   private func canGrowDisk(_ instance: CloudServerInstance) -> Bool {
     guard let resources = instance.resources,
-          let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudPhoneTiers(store.account?.catalog)),
+          let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: store.allSizes),
           let maxGb = tier.diskMaxGb else { return false }
     let step = store.account?.catalog?.diskStepGb ?? CloudMachineCardLimits.defaultDiskStepGb
     return !cloudDiskGrowSizes(currentGb: resources.disk, maxGb: maxGb, stepGb: step).isEmpty
@@ -832,8 +834,8 @@ struct CloudLaneStatusSheet: View {
     let rows: [AnyView] = {
       var rows: [AnyView] = []
       if idle != nil {
-        let days = idle.map { cloudDeletingSoonDays(deletesAt: $0.deletesAt) } ?? 1
-        rows.append(AnyView(actionRow(keeping ? "Keeping…" : "Keep this computer", symbol: "clock.arrow.circlepath", hint: "Otherwise it is deleted in \(days) \(days == 1 ? "day" : "days") because it isn't used.", disabled: keeping || deletingHeld) { keep(instance) }))
+        let when = idle.map { cloudIdleCleanupWhen($0.deletesAt, now: Date().timeIntervalSince1970 * 1000) } ?? "deleted soon"
+        rows.append(AnyView(actionRow(keeping ? "Keeping…" : "Keep this computer", symbol: "clock.arrow.circlepath", hint: "Otherwise it is \(when) because it isn't used.", disabled: keeping || deletingHeld) { keep(instance) }))
       }
       // Kept after a failed save: desktop's "Delete anyway" (an account call, no wake).
       if let idle, let held = CloudIdleHeldWords(idle, now: Date().timeIntervalSince1970 * 1000) {
@@ -857,7 +859,7 @@ struct CloudLaneStatusSheet: View {
       // An account delete: no wake, so it works on an asleep computer too.
       if isBorrowed {
         actionRow(
-          deletingBorrowed ? "Deleting…" : (instance.isMac ? "Delete borrowed Mac" : "Delete borrowed computer"),
+          deletingBorrowed ? "Deleting…" : CloudBorrowedDeleteWords.button(mac: instance.isMac),
           symbol: "trash",
           tone: .crit,
           disabled: deletingBorrowed || computerActions.isRunning(instance.id)
@@ -1022,7 +1024,7 @@ struct CloudLaneStatusSheet: View {
   private func clearCaches() {
     guard let instance else { return }
     let instanceId = instance.id
-    let name = subjectName
+    let name = isBorrowed ? computerInSentence : subjectName
     let sync = syncService
     clearing = true
     Task { @MainActor in
@@ -1065,16 +1067,16 @@ struct CloudLaneStatusSheet: View {
     guard !keeping else { return }
     keeping = true
     let instanceId = instance.id
-    let name = subjectName
+    let name = computerInSentence
     Task { @MainActor in
       let failure = await store.keep(instanceId: instanceId, using: syncService)
       keeping = false
       if let failure {
         ADEHaptics.error()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't keep \(name)'s computer", kind: .failure, detail: failure)
+        CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't keep \(name)", kind: .failure, detail: failure)
       } else {
         ADEHaptics.success()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: "Kept \(name)'s computer", kind: .success, detail: "It stays. Its unused days start over.")
+        CloudLaneActions.shared.toast = ADEToastMessage(text: "Kept \(name)", kind: .success, detail: "It stays. Its unused days start over.")
       }
     }
   }

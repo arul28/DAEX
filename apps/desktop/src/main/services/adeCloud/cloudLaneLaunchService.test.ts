@@ -132,7 +132,7 @@ describe("a handed-off cloud lane launch whose setup moves its computer up", () 
     // The one snapshot the brain sends: nothing after it would show the size later.
     await service.get({ launchId: LAUNCH_ID });
 
-    expect(await published).toBe(`4 CPU, 16 GB. ${note}`);
+    expect(await published).toBe(`Standard · 4 CPU, 16 GB. ${note}`);
   });
 });
 

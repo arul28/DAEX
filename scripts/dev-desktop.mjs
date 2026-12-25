@@ -9,9 +9,9 @@ import {
   printDevIsolationReport,
   assertRuntimeFresh,
   canConnectToSocket,
-  defaultDevSocketPath,
   devRuntimeEnv,
   ensureRuntime,
+  resolveDefaultFirstRunSocketPath,
   resolveDevAdeHome,
   resolveDevSocketPath,
   resolveProjectRoot,
@@ -35,7 +35,11 @@ function usage() {
     "  --home                     Open on Home with no project, as an installed ADE does (first-run checks).",
     "  --first-run                Walk setup as a brand-new user, isolated from your ADE (see below).",
     "  --keep                     With --first-run: keep the last run's state (a later visit).",
-    "  --socket <path>            Dev runtime socket. Defaults to /tmp/ade-runtime-dev.sock.",
+    "  --harness                  Signed out on scratch folders, for a test that drives the app (see below).",
+    "  --harness-root <path>      With --harness: keep its folders here, for a later run. A",
+    "                             --project-root inside it can be opened again too.",
+    "  --socket <path>            Dev runtime socket. Defaults to /tmp/ade-runtime-dev.sock, or a",
+    "                             named pipe on Windows, where any /tmp/<name>.sock also becomes one.",
     "  --clean                    Use desktop dev:clean instead of dev.",
     "  --skip-runtime-build       Launch without rebuilding apps/ade-cli.",
     "  -h, --help                 Show this help.",
@@ -50,6 +54,12 @@ function usage() {
     "example one started with `serve --dev-test-machine` to test the account sync.",
     "Sign it in once: ADE_HOME=~/.ade-dev-first-run ade --socket <socket> login",
     "(or through the app's own sign-in card); later launches keep that sign-in.",
+    "",
+    "--harness opens past the sign-in screen without an account: nothing signs in, so",
+    "sync, Cloud and the Lead stay off. It never touches your DAEX: a new temp folder",
+    "holds its home, app data and empty project, and goes when the app closes. It opens",
+    "on Home (or a throwaway --project-root), with its own brain and the first free CDP",
+    "port from 9222, and quits without asking unless a file has unsaved edits.",
   ].join("\n");
 }
 
@@ -63,6 +73,8 @@ function parseArgs(argv) {
     home: false,
     firstRun: false,
     keep: false,
+    harness: false,
+    harnessRoot: null,
     remoteDebuggingPort: null,
     forwardedDebugFlags: [],
   };
@@ -87,6 +99,20 @@ function parseArgs(argv) {
     }
     if (arg === "--keep") {
       options.keep = true;
+      continue;
+    }
+    if (arg === "--harness") {
+      options.harness = true;
+      continue;
+    }
+    if (arg === "--harness-root") {
+      options.harnessRoot = argv[++i] ?? "";
+      if (!options.harnessRoot.trim()) throw new Error("--harness-root requires a path.");
+      continue;
+    }
+    if (arg.startsWith("--harness-root=")) {
+      options.harnessRoot = arg.slice("--harness-root=".length);
+      if (!options.harnessRoot.trim()) throw new Error("--harness-root requires a path.");
       continue;
     }
     if (arg === "--clean") {
@@ -128,21 +154,23 @@ function parseArgs(argv) {
       continue;
     }
     if (arg === "--project-root") {
-      options.projectRoot = argv[++i] ?? null;
-      if (!options.projectRoot) throw new Error("--project-root requires a path.");
+      options.projectRoot = argv[++i] ?? "";
+      if (!options.projectRoot.trim()) throw new Error("--project-root requires a path.");
       continue;
     }
     if (arg.startsWith("--project-root=")) {
       options.projectRoot = arg.slice("--project-root=".length);
+      if (!options.projectRoot.trim()) throw new Error("--project-root requires a path.");
       continue;
     }
     if (arg === "--socket") {
-      options.socketPath = argv[++i] ?? null;
-      if (!options.socketPath) throw new Error("--socket requires a path.");
+      options.socketPath = argv[++i] ?? "";
+      if (!options.socketPath.trim()) throw new Error("--socket requires a path.");
       continue;
     }
     if (arg.startsWith("--socket=")) {
       options.socketPath = arg.slice("--socket=".length);
+      if (!options.socketPath.trim()) throw new Error("--socket requires a path.");
       continue;
     }
     if (arg === "-h" || arg === "--help") {
@@ -151,15 +179,15 @@ function parseArgs(argv) {
     }
     throw new Error(`Unknown option: ${arg}`);
   }
+  // It picks its own project and socket (`prepareHarness`), never this checkout's.
+  if (options.harness) return options;
   return {
     ...options,
     projectRoot: resolveProjectRoot(options.projectRoot),
-    socketPath: resolveDevSocketPath(options.socketPath ?? (options.firstRun ? FIRST_RUN_SOCKET : null)),
+    socketPath: resolveDevSocketPath(options.socketPath ?? (options.firstRun ? resolveDefaultFirstRunSocketPath() : null)),
   };
 }
 
-/** The default dev socket's first-run twin (a named pipe on Windows). */
-const FIRST_RUN_SOCKET = defaultDevSocketPath.replace("ade-runtime-dev", "ade-runtime-first-run");
 /** What a --first-run launch keeps: the home's account sign-in, nothing else. */
 const FIRST_RUN_KEPT = new Set(["secrets", "account-settings.json", "account-vault.json.enc", "account-migration.json"]);
 
@@ -269,9 +297,37 @@ function devToolsEnv() {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
+  // Never from the shell: only `--harness` below hands it to the app, and nothing hands it to a brain.
+  delete process.env.ADE_DEV_HARNESS;
+  delete process.env.DAEX_DEV_HARNESS;
   if (options.keep && !options.firstRun) throw new Error("--keep only applies with --first-run.");
+  if (options.harnessRoot && !options.harness) throw new Error("--harness-root only applies with --harness.");
+  if (options.harness && (options.mode === "attach" || options.firstRun)) {
+    throw new Error("--harness starts a brain and folders of its own; it does not go with --attach or --first-run.");
+  }
+  // Read before a harness clears the launching agent's names from this process.
+  const devTools = devToolsEnv();
+  let harness = null;
+  if (options.harness) {
+    // Loaded here: it reads the app's own TypeScript, which the other modes do without.
+    const { prepareHarness } = await import("./dev-harness.mjs");
+    harness = await prepareHarness(options);
+    options.projectRoot = harness.projectRoot;
+    options.socketPath = harness.socketPath;
+    options.home = harness.home;
+  }
+  let closed = false;
+  try {
+    await launch(options, harness, devTools);
+    closed = true;
+  } finally {
+    harness?.finish(closed || harness.interrupted);
+  }
+}
+
+async function launch(options, harness, devTools) {
   if (options.firstRun) await prepareFirstRun(options.socketPath, { keep: options.keep, attach: options.mode === "attach" });
-  if (!fs.existsSync(`${options.projectRoot}/.ade`)) {
+  if (!harness && !fs.existsSync(`${options.projectRoot}/.ade`)) {
     process.stderr.write(`[ade] warning: ${options.projectRoot} does not contain .ade; desktop may open the project picker.\n`);
   }
   process.stdout.write(`[ade] desktop mode: ${options.mode}\n`);
@@ -282,11 +338,13 @@ async function main() {
   }
   await buildRuntimeCliForDevClient(options.skipRuntimeBuild, options.socketPath);
   let runtimeStartedByLauncher = false;
+  // Known for a harness only: its brain is stopped by name, never whatever holds the socket by then.
+  let ownRuntimePid = null;
   let runtimeStopPromise = null;
   const stopOwnedRuntime = () => {
     if (!runtimeStartedByLauncher) return Promise.resolve();
     if (runtimeStopPromise) return runtimeStopPromise;
-    runtimeStopPromise = shutdownRuntime(options.socketPath)
+    runtimeStopPromise = shutdownRuntime(options.socketPath, { pid: ownRuntimePid })
       .catch((error) => {
         process.stderr.write(
           `[ade] failed to stop owned dev runtime: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -301,6 +359,7 @@ async function main() {
     // signal means the user wants out now: the brain watches this process
     // (exitWithLauncher), so exiting does not leak it.
     signalCount += 1;
+    if (harness) harness.interrupted = true;
     if (signalCount > 1) process.exit(130);
     void stopOwnedRuntime();
   };
@@ -318,7 +377,13 @@ async function main() {
     if (options.mode === "attach") {
       await assertRuntimeFresh(options.socketPath, options.projectRoot);
     } else {
-      runtimeStartedByLauncher = await ensureRuntime(options.socketPath, options.projectRoot, { exitWithLauncher: true });
+      const runtime = await ensureRuntime(options.socketPath, options.projectRoot, {
+        exitWithLauncher: true,
+        // A harness runs on a brain it started, and stops no other.
+        exclusive: harness != null,
+      });
+      runtimeStartedByLauncher = runtime.started;
+      ownRuntimePid = runtime.pid;
     }
     printDevIsolationReport(options.socketPath, options.projectRoot, {
       ownsRuntime: runtimeStartedByLauncher,
@@ -340,7 +405,8 @@ async function main() {
       ...devRuntimeEnv(options.socketPath, options.projectRoot),
       ...laneUserDataEnv(),
       ...appControlDebugEnv,
-      ...devToolsEnv(),
+      ...devTools,
+      ...(harness ? { ADE_DEV_HARNESS: "1" } : {}),
     };
     // `--home`: no startup project, so the window opens on Home the way an
     // installed ADE does. The runtime above still uses the project root.

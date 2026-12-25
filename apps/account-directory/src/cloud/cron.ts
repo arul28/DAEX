@@ -33,7 +33,7 @@ import { runPlanLimitChecks } from "./planCleanup";
 import { idleSleepBusy } from "./idleSleep";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
-import { computersInJobs } from "./jobs";
+import { computersInJobs, liveJobSql } from "./jobs";
 import { KEEP_AWAKE_STATE_COMMAND, onlyTimerKeepsAwake } from "./computerCommands";
 import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
 import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
@@ -72,6 +72,7 @@ import {
   serverMoveToSql,
   tookPlaceStatement,
   writeSetting,
+  RESIZE_UNANSWERED_ACTION,
   type AccountRow,
   type CloudEnv,
   type ComputerRow,
@@ -99,6 +100,13 @@ const ASK_WHY_AWAKE_TIMEOUT_MS = 15_000;
 const ASK_WHY_AWAKE_PER_RUN = 8;
 /** A grow the provider hasn't reported yet is left alone this long, so the tick can't give its room away. */
 const DISK_GROW_SETTLE_MS = 10 * 60_000;
+/**
+ * SQL: the row's claim is of a resize that went over an unanswered one (`handleResize`) and has its own answer to come.
+ * What the provider shows may be the earlier one landing after all, so it doesn't end this claim.
+ */
+const OVER_UNANSWERED_RESIZE_SQL = `(exists (select 1 from cloud_power_log pl where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_UNANSWERED_ACTION}'
+    and pl.created_at < cloud_computers.disk_reserved_at and pl.created_at >= cloud_computers.disk_reserved_at - ${2 * DISK_GROW_SETTLE_MS})
+  and not exists (select 1 from cloud_power_log pl where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_UNANSWERED_ACTION}' and pl.created_at = cloud_computers.disk_reserved_at))`;
 /** Exec gets this long; the command gives itself 40 s. */
 const PREPARE_STOP_TIMEOUT_MS = 45_000;
 /** `ade brain update` puts the newer ADE on the disk (`$ADE_HOME/bin`), which the image's PATH doesn't reach. */
@@ -253,12 +261,15 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     const pending = computer.disk_reserved_at != null;
     // A size change claims the computer the same way with its disk as it was (`handleResize`): the disk says nothing about it.
     const grows = computer.disk_confirmed_gb !== computer.disk_gb;
+    const expired = pending && now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS;
     const settles = pending
-      ? disk != null && disk > 0 && (grows && disk >= computer.disk_gb || now - computer.disk_reserved_at! >= DISK_GROW_SETTLE_MS)
+      ? disk != null && disk > 0 && (grows && disk >= computer.disk_gb || expired)
       : disk != null && disk > 0 && disk !== computer.disk_gb && isRestingStatus(instance.status);
     if (settles && disk) {
-      statements.push(env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_gb = ? and disk_reserved_at is ?")
-        .bind(disk, computer.instance_id, computer.disk_gb, computer.disk_reserved_at));
+      const heldOn = expired ? "0" : OVER_UNANSWERED_RESIZE_SQL;
+      statements.push(env.DB.prepare(`update cloud_computers set disk_gb = ?, disk_confirmed_gb = case when ${heldOn} then ? end, disk_reserved_at = case when ${heldOn} then disk_reserved_at end
+        where instance_id = ? and disk_gb = ? and disk_reserved_at is ?`)
+        .bind(disk, disk, computer.instance_id, computer.disk_gb, computer.disk_reserved_at));
       if (pending) diskConfirmed.set(computer.user_id, true);
       computer.disk_gb = disk;
       computer.disk_reserved_at = null;
@@ -320,6 +331,13 @@ function shapeFromProviderStatements(env: CloudEnv, computer: TickComputer, inst
   computer.memory_gb = size.memoryGb;
   computer.multiplier_milli = size.multiplierMilli;
   computer.ad_full_milli = null;
+  // The size change this claim was for is done. A grow's stays until the disk shows it (`disk_confirmed_gb`).
+  if (computer.disk_reserved_at != null && computer.disk_confirmed_gb === computer.disk_gb) {
+    statements.push(env.DB.prepare(`update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_reserved_at = ? and not ${OVER_UNANSWERED_RESIZE_SQL}`)
+      .bind(computer.instance_id, computer.disk_reserved_at));
+    computer.disk_reserved_at = null;
+    computer.disk_confirmed_gb = null;
+  }
   return statements;
 }
 
@@ -798,7 +816,9 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
   if (now - lastAlert < OWNER_ALERT_REPEAT_MS) return;
   await writeSetting(env, "owner_alert_at", String(now), now);
   const server = isProductionCloud(env) ? "" : ` (${cloudEnvironmentOf(env)})`;
-  await sendCloudEmail(env, { owner: true, subject: `DAEX Cloud${server} needs attention`, text: alerts.join("\n") });
+  const sent = await sendCloudEmail(env, { owner: true, subject: `DAEX Cloud${server} needs attention`, text: alerts.join("\n"), failure: { event: "cloud.owner_alert_not_sent" } });
+  // Given back when it didn't go out, so the next check tries again.
+  if (sent === "failed") await writeSetting(env, "owner_alert_at", String(lastAlert), now);
 }
 
 /**
@@ -810,12 +830,12 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
 async function endMoves(env: CloudEnv, now: number): Promise<void> {
   const rows = await env.DB.prepare(`
     select m.instance_id, m.user_id, m.moving_from, (m.deleted_at is null and s.instance_id is not null) as source_left,
-      exists (select 1 from cloud_jobs f where ${serverMoveToSql("f", "m")} and f.state in ('failed', 'cancelled')) as failed
+      exists (select 1 from cloud_jobs f where ${serverMoveToSql("f", "m")} and f.state in ('failed', 'cancelled')) or m.instance_id like 'pending:%' as failed
     from cloud_computers m
     left join cloud_computers s on s.instance_id = m.moving_from and s.deleted_at is null
     where m.moving_from is not null and (m.deleted_at is not null or s.instance_id is null or (m.created_at <= ?
-      -- A server move still running holds its grace until it ends (it is bounded by its own limits).
-      and not exists (select 1 from cloud_jobs j where j.target_instance_id = m.instance_id and j.state not in ('done', 'failed', 'cancelled'))))
+      -- A server move still running, or being undone, holds its grace until it ends (it is bounded by its own limits).
+      and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "m")} and ${liveJobSql("j")})))
   `).bind(now - MOVE_GRACE_MS).all<{ instance_id: string; user_id: string; moving_from: string; source_left: number; failed: number }>();
   const ended = rows.results ?? [];
   if (ended.length === 0) return;

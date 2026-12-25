@@ -9,6 +9,7 @@ import type { ProviderCompactionSettings } from "../../../shared/compactionSetti
 import type { AgentChatUsageAccountKind } from "../../../shared/types/chat";
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
 import { PI_THINKING_LEVELS } from "../../../shared/piThinkingLevels";
+import { isRecord } from "../../../shared/guards";
 
 export const PI_SDK_PROTOCOL_VERSION = 2 as const;
 export const PI_SDK_MIN_NODE = "22.19.0" as const;
@@ -111,6 +112,8 @@ export type PiSdkWorkerInit = PiSdkPackageLocation & {
    * that once declared `bash` cannot call it.
    */
   readOnly?: boolean;
+  /** With `readOnly`, a side chat: its shells refuse the chat's own status commands (`daex chat note`) too. */
+  refuseOwnStatus?: boolean;
   /**
    * Load the user's Pi extensions and bind them to ADE's UI bridge. Off by
    * default: extensions run arbitrary code, so ADE chat opts in explicitly and
@@ -474,10 +477,6 @@ export type PiSdkWorkerResponse =
     }
   | { protocolVersion: typeof PI_SDK_PROTOCOL_VERSION; type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; detail?: JsonValue };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -704,6 +703,9 @@ export function validatePiSdkWorkerRequest(raw: unknown): string | null {
     }
     if (payload.readOnly != null && typeof payload.readOnly !== "boolean") {
       return "Pi SDK readOnly must be a boolean.";
+    }
+    if (payload.refuseOwnStatus != null && typeof payload.refuseOwnStatus !== "boolean") {
+      return "Pi SDK refuseOwnStatus must be a boolean.";
     }
     if (payload.approvalTools != null && (!Array.isArray(payload.approvalTools)
       || payload.approvalTools.some((tool) => !nonEmptyString(tool)))) {

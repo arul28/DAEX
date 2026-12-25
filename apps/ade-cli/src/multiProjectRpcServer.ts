@@ -97,7 +97,7 @@ import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
 import { setAccountProjectMainCheckout } from "./services/projects/accountProjectMain";
 import { peekSharedUsageTrackingService } from "../../desktop/src/main/services/usage/sharedUsageTracking";
-import { readProjectFolderMarks, readProjectFolderPresence, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderPresence, readProjectFolderStates } from "./services/projects/projectFolderPresence";
 import { createProjectCopyRemoval } from "./services/projects/projectCopyRemoval";
 import {
   clearProjectIconOverride,
@@ -708,7 +708,7 @@ async function mapBootedProjectRuntimes<T>(
   read: (runtime: AdeRuntime, record: ProjectRecord) => T | Promise<T>,
 ): Promise<T[]> {
   const answers = await Promise.all(
-    sources.projectRegistry.list().map(async (record) => {
+    sources.projectRegistry.list({ skipOrigins: true }).map(async (record) => {
       const scope = await sources.scopeRegistry.getIfBooted(record.projectId)?.catch(() => null);
       return scope ? [await read(scope.runtime, record)] : [];
     }),
@@ -1243,7 +1243,7 @@ function requireRegisteredProjectForIcon(
   // The registered root as given first: normalizing reads the folder, which
   // for a refused project is the drive that froze the brain.
   const given = path.resolve(rootPath);
-  const project = projectRegistry.list().find((record) => record.rootPath === given)
+  const project = projectRegistry.list({ skipOrigins: true }).find((record) => record.rootPath === given)
     ?? projectRegistry.findByRootPath(rootPath);
   if (!project) {
     throw new JsonRpcError(
@@ -1706,15 +1706,20 @@ function statStamp(entry: string): Promise<string> {
   return fs.promises.stat(entry).then((stat) => `${stat.mtimeMs}:${stat.size}`, () => "-");
 }
 
-async function projectIconSignature(rootPath: string, sourcePath: string | null): Promise<string> {
+/** Null when the folder's disk is not answering. */
+async function projectIconSignature(rootPath: string, sourcePath: string | null): Promise<string | null> {
+  // First, and off the event loop: finding the settings file reads the folder
+  // on it, which a mount that stopped answering would hold.
+  await readProjectFolderStates([{ rootPath }]);
+  const root = await statStamp(rootPath);
+  if (folderIsNotAnswering(rootPath)) return null;
   const watched = [
-    rootPath,
     path.join(rootPath, "apps"),
     path.join(rootPath, "packages"),
     projectSettingsFile(rootPath) ?? "",
     ...(sourcePath ? [sourcePath] : []),
   ];
-  return (await Promise.all(watched.map(statStamp))).join("|");
+  return [root, ...await Promise.all(watched.map(statStamp))].join("|");
 }
 
 /**
@@ -1737,10 +1742,14 @@ async function resolveRemoteProjectIconInWorker(
   if (timeoutMs <= 0) return EMPTY_PROJECT_ICON;
   const key = projectIconAnswerKey(rootPath, record.mode);
   const kept = projectIconAnswers.get(key);
-  if (kept && kept.signature === await projectIconSignature(rootPath, kept.icon.sourcePath)
-    && projectIconAnswers.get(key) === kept) {
-    if (kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, record);
-    return kept.icon;
+  if (kept) {
+    // Its disk is not answering: the icon it had.
+    if (folderIsNotAnswering(rootPath)) return kept.icon;
+    const signature = await projectIconSignature(rootPath, kept.icon.sourcePath);
+    if (projectIconAnswers.get(key) === kept && (signature === null || signature === kept.signature)) {
+      if (signature !== null && kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, record);
+      return kept.icon;
+    }
   }
   return (await startProjectIconResolve(rootPath, record)) ?? EMPTY_PROJECT_ICON;
 }
@@ -1757,6 +1766,8 @@ function startProjectIconResolve(
   const resolving = (async () => {
     // Taken before the worker reads, so a change while it runs is not hidden.
     const folders = await projectIconSignature(rootPath, null);
+    // No worker for a disk that is not answering: it would only wait there too.
+    if (folders === null) return null;
     // Only the caller has a wait budget. Even a slow signature read can
     // warm the next list. An icon write still cancels a queued resolve.
     const answer = await runProjectIconWorker(rootPath, record.mode, () => projectIconResolves.get(key) === self.promise);
@@ -4954,7 +4965,7 @@ export function createMultiProjectRpcRequestHandler(
       // The push publisher is one per brain, shared by every project, so any
       // project's runtime can send: the caller's, else the sync host's (null
       // while sync is off), else the first registered one.
-      const fallbackProjectId = projectRegistry.list()[0]?.projectId ?? null;
+      const fallbackProjectId = projectRegistry.list({ skipOrigins: true })[0]?.projectId ?? null;
       const scope = callerProject
         ? await scopeRegistry.get(callerProject.projectId)
         : await scopeRegistry.resolveActiveSyncHost()
@@ -5018,7 +5029,7 @@ export function createMultiProjectRpcRequestHandler(
         // only projects whose folders are gone) has no push publisher, and no
         // work to show. A read answers with an empty snapshot, not an
         // "unavailable" error.
-        const hasOpenableProject = projectRegistry.list()
+        const hasOpenableProject = projectRegistry.list({ skipOrigins: true })
           .some((record) => !projectRegistry.isProjectDataMissing(record));
         if (!activeScope && !hasOpenableProject && (action === "getSnapshot" || action === "getMachineSnapshot")) {
           return {
@@ -5541,7 +5552,7 @@ export function createMultiProjectRpcRequestHandler(
     if (method === "machines.call" || method === "machines.list") {
       /** The open project runtime with this session's row (a chat or a tracked CLI session). Never boots one. */
       const locateSessionRuntime = async (sessionId: string): Promise<AdeRuntime | null> => {
-        for (const record of projectRegistry.list()) {
+        for (const record of projectRegistry.list({ skipOrigins: true })) {
           const booted = scopeRegistry.getIfBooted(record.projectId);
           const scope = booted ? await booted.catch(() => null) : null;
           if (scope?.runtime.sessionService.get(sessionId)) return scope.runtime;
@@ -6032,7 +6043,7 @@ export function createMultiProjectRpcRequestHandler(
     const findDeletedChatOnThisMachine = async (sessionId: string): Promise<Record<string, unknown> | null> => {
       const missedAt = deletedChatMisses.get(sessionId);
       if (missedAt !== undefined && Date.now() - missedAt < DELETED_CHAT_MISS_TTL_MS) return null;
-      for (const record of projectRegistry.list()) {
+      for (const record of projectRegistry.list({ skipOrigins: true })) {
         // One project at a time, yielding between them, so a long registry never holds the brain's loop.
         await new Promise<void>((resolve) => setImmediate(resolve));
         const running = await scopeRegistry.getIfBooted(record.projectId)?.catch(() => null);
@@ -6069,7 +6080,7 @@ export function createMultiProjectRpcRequestHandler(
         }
         return { found: true, scope: { kind: "bots", botId } };
       }
-      const record = projectRegistry.list().find((entry) => entry.projectId === scope.projectId);
+      const record = projectRegistry.list({ skipOrigins: true }).find((entry) => entry.projectId === scope.projectId);
       // Archived only when the project is already running here: never a boot.
       // A failed read leaves `archived` out, so the other machine keeps its copy.
       const archivedReadFailed = (error: unknown) => {
@@ -6141,6 +6152,7 @@ export function createMultiProjectRpcRequestHandler(
     };
 
     if (method === "projects.list") {
+      // Asks each folder first, so the icons and marks below skip one whose disk is not answering.
       const records = await projectRegistry.listForRpc();
       const [decorated, marks] = await Promise.all([
         decorateProjectListWithIcons(records, undefined, undefined, projectRecords),
@@ -6339,7 +6351,7 @@ export function createMultiProjectRpcRequestHandler(
       // Never from the cached answer: a folder that came back since the last
       // list must not lose its project (and its identity) to a stale "gone".
       const dryRun = params.dryRun === true;
-      const records = projectRegistry.list();
+      const records = projectRegistry.list({ skipOrigins: true });
       const presence = await readProjectFolderPresence(records, { fresh: true });
       const missing = records.filter((_record, index) => presence[index] === false);
       const removed: typeof missing = [];

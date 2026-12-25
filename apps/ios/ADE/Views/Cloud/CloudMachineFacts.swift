@@ -20,7 +20,7 @@ struct CloudMachineFacts: View {
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
   var body: some View {
-    let tier = cloudPhoneTier(of: machine, in: store.tiers)
+    let tier = cloudPhoneTier(of: machine, in: store.allSizes)
     let instance = store.serverInstance(machine.instanceId)
     let now = max(store.now, observedAt ?? store.now).timeIntervalSince1970 * 1000
     let meters = machine.isAwake ? cloudTelemetryMeters(live: live, instance: instance, isMac: machine.isMac) : []
@@ -83,7 +83,7 @@ struct CloudMachineFacts: View {
   /// The price it pays now (Pricing v3), while awake: the rate, the other
   /// price beside it, and one sentence why.
   private var priceNow: CloudLaneStatusPrice? {
-    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account), let listed = adWords.pricing.computer(machine.instanceId) else { return nil }
+    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account, for: machine), let listed = adWords.pricing.computer(machine.instanceId) else { return nil }
     let price = CloudShownPrice(computer: listed, mac: machine.isMac)
     return CloudLaneStatusPrice(
       text: adWords.rateNow(price),
@@ -104,7 +104,7 @@ struct CloudMachineFacts: View {
     return CloudMachineHero(
       kind: machine.isMac ? .mac : .linux,
       tierId: tier?.id,
-      title: cloudMachineIdentity(isMac: machine.isMac, sizeLabel: tier?.label, cpu: machine.resources?.cpu, memoryGb: machine.resources?.memoryGb),
+      title: cloudMachineIdentity(isMac: machine.isMac, sizeLabel: tier?.nameBesideShape, cpu: machine.resources?.cpu, memoryGb: machine.resources?.memoryGb),
       subtitle: subtitle,
       stateText: machine.stateLabel,
       stateTone: cloudStateTone(machine),
@@ -118,18 +118,22 @@ struct CloudMachineFacts: View {
   /// drive, the last run), then the inspector facts every surface shows.
   private func facts(tier: CloudPhoneTier?, instance: CloudServerInstance?) -> [CloudInspectorFact] {
     var facts: [CloudInspectorFact] = []
+    let adWords = CloudAdPriceWords(accountStore.account, for: machine)
+    let listed = cloudPricing()?.computer(machine.instanceId)
     if let origin = machine.lane?.projectOrigin ?? machine.runnerProjectOrigin { facts.append(.init(key: "repo", label: "Repository", value: origin)) }
     if machine.isMac {
       // Time left on it, as a Linux size says it; the rate's home is the Sizes card.
       if let offer = store.account?.macOffer, let left = store.hoursLeftMilli {
-        facts.append(.init(key: "left", label: store.words.title, value: "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: CloudAdPriceWords(accountStore.account))) on it"))
+        facts.append(.init(key: "left", label: store.words.title, value: "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: adWords, paysNow: listed.map { CloudShownPrice(computer: $0, mac: true).nowMilli })) on it"))
       }
       if let drive = CloudMacWords.driveText(machine.mac) { facts.append(.init(key: "drive", label: "Drive", value: drive)) }
     } else if let tier {
       // At the price this computer pays now (the ad price while ads are on).
       // A size that uses credits, free now only for its ad window: free in its
       // chats with ads, while a wake from here (no message) pays the full price.
-      let priceNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
+      // One that a cloud chat borrowed has no price with ads of its own: it counts at the full price, unless it pays less now.
+      let paysNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
+      let priceNow = adWords?.adsCoverAnother == true && (listed == nil || !paysNow.usesHours) ? tier : paysNow
       facts.append(.init(key: "left", label: store.words.title, value: tier.isFreeOnlyWithAds(now: priceNow)
         ? "Free in chats with ads; a wake from here uses \(store.words.unit)"
         : priceNow.hoursLine(leftMilli: store.hoursLeftMilli, words: store.words)))
@@ -221,8 +225,14 @@ struct CloudDiskParts: View {
   private var growSizes: [Int] {
     guard store.canManage, !machine.isMac, machine.allows("disk_grow"),
           let current = machine.resources?.diskGb,
-          let maxGb = cloudPhoneTier(of: machine, in: store.tiers)?.diskMaxGb else { return [] }
+          let maxGb = cloudPhoneTier(of: machine, in: store.allSizes)?.diskMaxGb else { return [] }
     return cloudDiskGrowSizes(currentGb: current, maxGb: maxGb, stepGb: store.account?.catalog?.diskStepGb ?? CloudMachineCardLimits.defaultDiskStepGb)
+  }
+
+  /// How a bigger disk shortens the days this computer may go unused; nil when it doesn't.
+  private func idleNote(growingTo size: Int) -> String? {
+    guard let account = store.account, let current = machine.resources?.diskGb else { return nil }
+    return cloudIdleDaysAfterGrowSentence(freePlan: account.plan == "free", fromGb: current, toGb: size)
   }
 
   private var canClear: Bool {
@@ -270,7 +280,7 @@ struct CloudDiskParts: View {
         Button("Grow to \(size) GB") { Task { await store.growDisk(machine, toGb: size) } }
         Button("Cancel", role: .cancel) {}
       } message: { size in
-        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. \(cloudDiskGrowBody(awake: machine.isAwake))")
+        Text("\(cloudGbText(machine.resources?.diskGb ?? 0)) GB now. \(cloudDiskGrowBody(awake: machine.isAwake, idleNote: idleNote(growingTo: size)))")
       }
     }
   }
@@ -295,11 +305,13 @@ struct CloudDiskParts: View {
 }
 
 /// What a disk grow does, in desktop's words (`tierChangeDiskOnlyWait`,
-/// `cloudTierChangeFacts.ts`). Change both together.
-func cloudDiskGrowBody(awake: Bool) -> String {
-  awake
+/// `cloudTierChangeFacts.ts`), then what the bigger disk changes about the
+/// idle cleanup (`cloudIdleDaysAfterGrowSentence`). Change both together.
+func cloudDiskGrowBody(awake: Bool, idleNote: String? = nil) -> String {
+  let grow = awake
     ? "It restarts and is back in a few minutes. Chats continue after; terminal commands stop. A disk can't shrink later."
     : "It starts and uses credits while it is on. A disk can't shrink later."
+  return idleNote.map { "\(grow)\n\n\($0)" } ?? grow
 }
 
 /// The disk sizes a computer can grow to: each step above `currentGb` up to

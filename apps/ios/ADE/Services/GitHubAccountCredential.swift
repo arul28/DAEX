@@ -443,7 +443,7 @@ final class GitHubAccountConnection: ObservableObject {
     state = .unknown
     cloudLaunchReadyAfterConnect = false
     pendingHubCloudLaunch = false
-    GitHubDirectClient.shared.clear()
+    GitHubDirectClient.clearIfInitialized()
   }
 
   // MARK: Status
@@ -756,7 +756,7 @@ final class GitHubAccountConnection: ObservableObject {
   /// GitHub. Reads drop what they knew about installations.
   func handleInstalledLink() async {
     installationsRevision &+= 1
-    GitHubDirectClient.shared.forgetInstallations()
+    GitHubDirectClient.forgetInstallationsIfInitialized()
     await refreshStatus(force: true)
   }
 
@@ -804,7 +804,7 @@ final class GitHubAccountConnection: ObservableObject {
       problem = nil
       negative = nil
       dropToken()
-      GitHubDirectClient.shared.clear()
+      GitHubDirectClient.clearIfInitialized()
       installationsRevision &+= 1
       githubAccountLog.info("github_account.connected")
       ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
@@ -845,7 +845,7 @@ final class GitHubAccountConnection: ObservableObject {
         return nil
       }
       dropToken()
-      GitHubDirectClient.shared.clear()
+      GitHubDirectClient.clearIfInitialized()
       negative = (.notConnected, Date().addingTimeInterval(Self.personStateRetry))
       state = .notConnected
       githubAccountLog.info("github_account.disconnected")

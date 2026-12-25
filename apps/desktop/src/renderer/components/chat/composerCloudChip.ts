@@ -27,7 +27,7 @@ import {
   type CloudMentionOs,
   type CloudMentionSize,
 } from "../../../shared/cloudMentions";
-import { CLOUD_TIER_IDS, cloudTiers, type CloudTier } from "../../../shared/cloudTiers";
+import { CLOUD_TIER_IDS, cloudTiers, isCloudTierId, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 
 export type CloudChipSegment = "os" | "size";
@@ -39,10 +39,13 @@ export type CloudChipOption = {
   disabled?: boolean;
 };
 
+type ComposerCloudTier = CloudTier & { id: CloudTierId };
+
 export type ComposerCloudInfo = {
   macAvailable: boolean;
   macDetail: string | null;
-  tiers: CloudTier[];
+  /** The offered sizes a mention can name: the ones with a tier. */
+  tiers: ComposerCloudTier[];
   sizeDetails: Partial<Record<CloudMentionSize, string>>;
   /** When this chat already runs on a DAEX Cloud computer, its OS (same OS cannot be borrowed). */
   hostCloudOs?: CloudMentionOs | null;
@@ -76,7 +79,8 @@ export function composerCloudInfo(
   hostCloudOs: CloudMentionOs | null = null,
 ): ComposerCloudInfo {
   const catalog = cloudCatalogOf(account ?? null);
-  const tiers = cloudTiers(catalog);
+  // A mention's text names a size by its tier (`cloudMentions.ts`), which every app that shows it reads: the sizes with none are left out.
+  const tiers = cloudTiers(catalog).filter((tier): tier is ComposerCloudTier => isCloudTierId(tier.id));
   const macOffer = cloudMacOfferOf(account ?? null);
   const ads = cloudAdsViewOf(account ?? null);
   const words = cloudUnitWords(account ?? null);

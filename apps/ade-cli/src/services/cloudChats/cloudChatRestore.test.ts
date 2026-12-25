@@ -177,12 +177,15 @@ describe("restoreLaneChats", () => {
       ({ chatId, machineKey, laneId, updatedAt, computer, model: "claude-sonnet", title: chatId, lastSeq: 1 });
     const pages = [
       { chats: [row("first", "key-old", "lane-1", 10, gone), row("first", "key-older", "lane-1", 5, gone), row("live", "key-live", "lane-1", 9, { state: "exists" })], nextCursor: "p2" },
-      { chats: [row("mine", "key-new", "lane-1", 8, gone), row("used", "key-old", "lane-1", 8, gone), row("other-lane", "key-old", "lane-2", 7, gone), row("cli", "key-old", "lane-1", 6, gone),
+      // Newer than the chat that it reports to: it still comes back after that one.
+      { chats: [{ ...row("child", "key-old", "lane-1", 12, gone), parentChatId: "first" }, row("mine", "key-new", "lane-1", 8, gone), row("used", "key-old", "lane-1", 8, gone), row("other-lane", "key-old", "lane-2", 7, gone), row("cli", "key-old", "lane-1", 6, gone),
         // A subagent's transcript, saved beside its parent chat: never a chat of its own.
         { ...row("first:sub:a", "key-old", "lane-1", 11, gone), spawnKind: "native_subagent" }], nextCursor: null },
     ];
     const steps: string[] = [];
     const groups: unknown[] = [];
+    const leads: unknown[] = [];
+    const parents: unknown[] = [];
     const warnings: string[] = [];
     const api = {
       savedChats: async (args: { projectKey: string; cursor: string | null }) => {
@@ -192,7 +195,7 @@ describe("restoreLaneChats", () => {
       // The CLI row has no saved transcript: it isn't restored as a chat.
       savedChat: async ({ machineKey, chatId }: { machineKey: string; chatId: string }) => (chatId === "cli"
         ? null
-        : { chat: { ...row(chatId, machineKey, "lane-1", 10, gone), ...(chatId === "first" ? { workGroup: { id: "wg-1", name: "Group" } } : {}) }, parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }),
+        : { chat: { ...row(chatId, machineKey, "lane-1", 10, gone), ...(chatId === "first" ? { workGroup: { id: "wg-1", name: "Group" }, lead: {} } : {}), ...(chatId === "child" ? { parentChatId: "first", spawnKind: "subagent" } : {}) }, parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }),
       capsuleManifest: async () => null,
       moveSavedChat: async (from: string, chatId: string, move: { toMachineKey: string }) => {
         steps.push(`move ${from}/${chatId} -> ${move.toMachineKey}`);
@@ -205,9 +208,11 @@ describe("restoreLaneChats", () => {
       instanceId: "newbox1234",
       machineKey: "key-new",
       logger: { info: () => {}, warn: (event: string) => warnings.push(event) } as never,
-      restore: async (args: { sessionId: string; laneId: string; workGroup?: unknown }) => {
+      restore: async (args: { sessionId: string; laneId: string; workGroup?: unknown; lead?: unknown; parentChatId?: string | null; spawnKind?: string | null }) => {
         steps.push(`restore ${args.sessionId} in ${args.laneId}`);
         groups.push(args.workGroup);
+        leads.push(args.lead);
+        if (args.parentChatId) parents.push([args.sessionId, args.parentChatId, args.spawnKind]);
         return { sessionId: args.sessionId, restoredWith: "replay" as const };
       },
       adopt: async () => true,
@@ -219,15 +224,20 @@ describe("restoreLaneChats", () => {
     // A message restored this one after the list was read: restored again, its new turns would stand twice.
     await restoreCloudChat(deps, { fromMachineKey: "key-old", chatId: "used", laneId: "lane-1", modelId: null, prompt: "", clientMessageId: "m", kind: "chat" });
     steps.length = 0;
-    expect(await restoreLaneChats(deps, { laneId: "lane-1", projectKey: "github.com/acme/widgets" })).toBe(1);
+    expect(await restoreLaneChats(deps, { laneId: "lane-1", projectKey: "github.com/acme/widgets" })).toBe(2);
     expect(steps).toEqual([
       "list github.com/acme/widgets first",
       "list github.com/acme/widgets p2",
       "move key-old/first -> key-new",
       "restore first in lane-1",
+      "move key-old/child -> key-new",
+      "restore child in lane-1",
     ]);
+    expect(parents).toEqual([["child", "first", "subagent"]]);
     // Each keeps the Workstream Group its copy names; one that names none leaves it to the capsule.
-    expect(groups).toEqual([undefined, { id: "wg-1", name: "Group" }]);
+    expect(groups).toEqual([undefined, { id: "wg-1", name: "Group" }, undefined]);
+    // A DAEX Lead stays one on its new computer.
+    expect(leads).toEqual([undefined, {}, undefined]);
     expect(warnings).toEqual(["cloud.lane_chat_restore_failed"]);
   });
 });

@@ -14,7 +14,7 @@ import { waitingOnYouDescription } from "../../../shared/types/chat";
 import { QUESTION_UNANSWERED_MODEL_MESSAGE, withTypedReplyNote } from "../../../shared/pendingInputAnswers";
 import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../../shared/questionOptions";
 import { PI_APPROVAL_ALLOW, PI_APPROVAL_ALLOW_SESSION } from "./piSdkEventMapper";
-import { shellCommandIsReadOnly, shellCommandIsReadOnlyInShell } from "./readOnlyShellCommand";
+import { shellCommandIsReadOnly, shellCommandIsReadOnlyInShell, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import { PI_SHELL_TOOLS } from "../../../shared/piTools";
 import {
@@ -674,11 +674,12 @@ export function withPiApproval(
  * A shell for a read-only (plan or side chat) session: a command that only
  * reads runs, any other is refused without a card. `bash` runs through the
  * shell that the user's Pi settings name, which can be PowerShell or `cmd.exe`.
+ * A side chat's `folder` also refuses the chat's own status (`refuseOwnStatus`).
  */
-export function withPiReadOnlyShell(definition: PiToolDefinitionLike, shellPath: string | null, cwd: string): PiToolDefinitionLike {
+export function withPiReadOnlyShell(definition: PiToolDefinitionLike, shellPath: string | null, folder: ReadOnlyShellOptions): PiToolDefinitionLike {
   const reads = (command: unknown): boolean => definition.name === "powershell"
-    ? shellCommandIsReadOnly(command, "powershell", { cwd })
-    : shellCommandIsReadOnlyInShell(command, shellPath, process.platform, { cwd });
+    ? shellCommandIsReadOnly(command, "powershell", folder)
+    : shellCommandIsReadOnlyInShell(command, shellPath, process.platform, folder);
   return {
     ...definition,
     execute: async (toolCallId, params, signal, onUpdate, ctx) => {

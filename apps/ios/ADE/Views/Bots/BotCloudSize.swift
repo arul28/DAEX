@@ -4,39 +4,39 @@ import SwiftUI
 // picked before the computer exists (the new-scout sheet, the Computer page),
 // then read from the computer and changed on its own page.
 
-/// The size of a computer that isn't made yet: what it is, what it costs, and
-/// the size menu a kept lane's new computer uses.
+/// The size of a computer that isn't made yet: Standard or Full, then ◀ ▶
+/// through its sizes, as a new chat picks one.
 struct BotCloudSizePick: View {
+  /// The picked size's key (`cloudSizeKey`).
   let sizeId: String
   let onPick: (String) -> Void
   @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @State private var memory = CloudSizeMemory()
 
   var body: some View {
     let account = cloudStore.account
-    let tiers = cloudPhoneTiers(account?.catalog)
-    if let tier = tiers.first(where: { $0.id == sizeId }) {
-      HStack(spacing: 12) {
-        BotCloudSizeFacts(tier: tier, title: nil, later: Self.laterLine(tier, tiers: tiers), refusal: cloudStore.startRefusal(cloudStartSize(tierId: sizeId)))
-        Spacer(minLength: 8)
-        CloudNewComputerSizeMenu(pick: CloudNewComputerSizePick(
-          tiers: tiers,
-          picked: sizeId,
-          pick: { onPick($0 ?? cloudDefaultStartSizeId) },
+    let sizes = cloudPickerSizes(cloudStore.allSizes, keeping: sizeId, memory: memory)
+    if let size = sizes.first(where: { $0.id == sizeId }) {
+      VStack(alignment: .leading, spacing: 8) {
+        CloudSizeStepper(
+          sizes: sizes,
+          selected: size,
+          memory: $memory,
           words: CloudBalanceWords(account),
-          leftMilli: account?.displayHoursLeftMilli
-        ))
+          leftMilli: account?.displayHoursLeftMilli,
+          ad: CloudAdPriceWords(account),
+          refusal: cloudStore.startRefusal(cloudStartSize(tierId: sizeId)),
+          onSelect: { onPick($0.id) }
+        )
+        if sizes.count > 1 {
+          Text("You can change it later.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
       .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 11)
+      .padding(.vertical, 13)
     }
-  }
-
-  /// A scout's computer keeps its kind for life (`bot_move_unsupported`), so
-  /// the size it can change to later is said up front.
-  static func laterLine(_ tier: CloudPhoneTier, tiers: [CloudPhoneTier]) -> String? {
-    guard let at = tiers.firstIndex(where: { $0.id == tier.id }),
-          let other = tiers.firstIndex(where: { $0.type == tier.type && $0.id != tier.id }) else { return nil }
-    return "Can \(other > at ? "grow" : "shrink") to \(tiers[other].label) later"
   }
 }
 
@@ -49,6 +49,9 @@ struct BotCloudSizeRow: View {
   @State private var managing: String?
   @State private var error: String?
   @State private var saving = false
+  /// The size stepped to, until it is saved: a few steps in a row are one save.
+  @State private var picked: String?
+  @State private var pendingSave: Task<Void, Never>?
 
   private var computer: CloudServerInstance? { bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) }
 
@@ -60,7 +63,7 @@ struct BotCloudSizeRow: View {
         } else if !syncPublishes.service.cloudComputersKnown {
           BotCloudComputersUnread()
         } else if bot.home?.isUnmadeCloud == true {
-          BotCloudSizePick(sizeId: bot.home?.cloudSizeId ?? cloudDefaultStartSizeId) { sizeId in Task { await save(sizeId) } }
+          BotCloudSizePick(sizeId: picked ?? bot.home?.cloudSizeId ?? cloudDefaultStartSizeId, onPick: pick)
             .disabled(saving)
         } else {
           Text("Reading its size…")
@@ -82,7 +85,7 @@ struct BotCloudSizeRow: View {
     return Button { managing = computer.id } label: {
       HStack(spacing: 12) {
         if let tier {
-          BotCloudSizeFacts(tier: tier, title: "\(tier.label) computer", later: nil, refusal: nil, computer: computer)
+          BotCloudSizeFacts(tier: tier, title: "\(tier.nameBesideShape) computer", computer: computer)
         } else {
           CloudKindLogo(mac: false, size: 20)
           Text("Its computer").foregroundStyle(ADEColor.textPrimary)
@@ -98,6 +101,18 @@ struct BotCloudSizeRow: View {
     }
     .buttonStyle(ADEKitRowButtonStyle())
     .accessibilityHint("Opens the computer, where you can change its size")
+  }
+
+  /// Saves once the steps stop; leaving the page doesn't cancel it.
+  private func pick(_ sizeId: String) {
+    picked = sizeId
+    pendingSave?.cancel()
+    pendingSave = Task {
+      try? await Task.sleep(for: .milliseconds(700))
+      guard !Task.isCancelled else { return }
+      await save(sizeId)
+      if picked == sizeId { picked = nil }
+    }
   }
 
   @MainActor
@@ -136,7 +151,7 @@ struct BotCloudSizeKept: View {
   var body: some View {
     HStack(spacing: 12) {
       if let tier = computer.cloudTier(cloudStore.account?.catalog) {
-        BotCloudSizeFacts(tier: tier, title: "Goes back to its \(tier.label) computer", later: nil, refusal: nil, computer: computer)
+        BotCloudSizeFacts(tier: tier, title: "Goes back to its \(tier.nameBesideShape) computer", computer: computer)
       } else {
         CloudKindLogo(mac: false, size: 20)
         Text("Goes back to its computer").foregroundStyle(ADEColor.textPrimary)
@@ -197,7 +212,7 @@ extension BotSummary {
 
 extension CloudServerInstance {
   func cloudTier(_ catalog: CloudPhoneAccount.Catalog?) -> CloudPhoneTier? {
-    resources.flatMap { cloudPhoneTier(type: type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudPhoneTiers(catalog)) }
+    resources.flatMap { cloudPhoneTier(type: type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudAllSizes(catalog)) }
   }
 }
 
@@ -205,11 +220,9 @@ private struct ManagedComputer: Identifiable { let id: String }
 
 private struct BotCloudSizeFacts: View {
   let tier: CloudPhoneTier
-  let title: String?
-  let later: String?
-  let refusal: String?
-  /// The computer itself once it exists: using credits, it shows the server's price for it.
-  var computer: CloudServerInstance?
+  let title: String
+  /// The computer itself: using credits, it shows the server's price for it.
+  let computer: CloudServerInstance
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
   var body: some View {
@@ -217,7 +230,7 @@ private struct BotCloudSizeFacts: View {
     let shape = "Linux · \(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB"
     let ad = CloudAdPriceWords(account)
     // Using credits, it can pay the full price while ads are on, and says why. Else its size's price.
-    let listed = computer?.isCharged == true ? ad?.pricing.computer(computer?.id).map { CloudShownPrice(computer: $0, mac: false) } : nil
+    let listed = computer.isCharged ? ad?.pricing.computer(computer.id).map { CloudShownPrice(computer: $0, mac: false) } : nil
     let reason = listed.flatMap { ad?.reasonLine($0) }
     let price = listed.flatMap { reason == nil ? ad?.priceNow($0) : ad?.rateNow($0) }
       ?? CloudStartWords.linuxPrice(tier, words: CloudBalanceWords(account), ad: ad)
@@ -225,22 +238,12 @@ private struct BotCloudSizeFacts: View {
       CloudKindLogo(mac: false, size: 20)
         .foregroundStyle(ADEColor.textPrimary)
       VStack(alignment: .leading, spacing: 2) {
-        Text(title ?? shape)
+        Text(title)
           .font(.system(size: 15, weight: .medium))
           .foregroundStyle(ADEColor.textPrimary)
         Group {
-          if let refusal {
-            Text(refusal).foregroundStyle(ADEColor.warning).fixedSize(horizontal: false, vertical: true)
-          } else if title != nil {
-            Text("\(shape) · \(price)")
-            if let reason { Text(reason) }
-          } else {
-            // The later size only where it fits on the price's line.
-            ViewThatFits(in: .horizontal) {
-              if let later { Text("\(price). \(later)").lineLimit(1) }
-              Text(price)
-            }
-          }
+          Text("\(shape) · \(price)")
+          if let reason { Text(reason) }
         }
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)

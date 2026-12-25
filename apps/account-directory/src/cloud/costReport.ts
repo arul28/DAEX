@@ -2,7 +2,7 @@ import { signupBurstAlarms, sustainedCpuAlarms } from "./abuseSignals";
 import { smallCloudLookAlarms } from "./sponsoredSmall";
 import { captureCloudSafety, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { blockCommand, sendOwnerAlert } from "./blocks";
-import { deletedAccountKey } from "./accountDeletion";
+import { deletedAccountKey } from "./deletedAccount";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudPlanId } from "./contract";
 import { sendCloudEmail } from "./email";
 import { ALL } from "./gravity";

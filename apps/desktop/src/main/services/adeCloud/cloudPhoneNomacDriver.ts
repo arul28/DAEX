@@ -20,6 +20,7 @@ import {
   STOREKIT_UUID_PATTERN,
   envValues,
   readVerifiedStoreKitFile,
+  removePackedFile,
   sleep,
   textAnswer,
   type CloudPhoneDriver,
@@ -68,6 +69,9 @@ function phoneEnv(text: string): { env: string } | { refused: CloudPhoneToolAnsw
 }
 
 const CALL_POLL_MS = 1_000;
+const PHONE_BUSY_WAIT_MS = 60_000;
+/** Parts of a project (pages of its file list, pieces of its files) sent at a time: more, and the phone refuses them, or the calls of another chat. */
+const SYNC_CALLS_AT_ONCE = 2;
 /**
  * A saved state's save is read back this long: an empty phone's snapshot is
  * about 1.2 GB and took 3 to 4 minutes (2026-12-09). Its restore restarts the
@@ -115,38 +119,60 @@ const TERMINAL_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:finished|c
 const FAILED_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:cancelled|canceled|failed|not found)|no such job)\b/i;
 const TERMINAL_JOB_STATES = new Set(["done", "completed", "finished", "succeeded", "failed", "error", "cancelled", "canceled"]);
 const FAILED_JOB_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
+const RUNNING_JOB_STATES = new Set(["running", "queued", "pending", "starting", "in_progress"]);
+
+/** The last lines of an answer, where NoMac writes about its job: a build log above them can name a job too. */
+const tailLinesOf = (rawText: string): string[] => rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
+
+/**
+ * What an answer's last lines say of a job that still runs, and the ids they name, its own last. NoMac never hands back a
+ * finished one, so the hint alone says it runs, unless a line below it says that the job ended. `again`: NoMac's own
+ * last words ask to call again, whatever job the output above them names.
+ */
+function jobHintOf(rawText: string): { again: boolean; jobIds: string[] } {
+  const lines = tailLinesOf(rawText);
+  const tail = lines.slice(lines.reduce((after, line, index) => (TERMINAL_JOB_TEXT.test(line) ? index + 1 : after), 0)).join("\n");
+  const named = [...tail.matchAll(new RegExp(JOB_PATTERN, "g"))];
+  const last = named.at(-1);
+  return { again: STILL_RUNNING.test(last ? tail.slice(last.index + last[0].length) : tail), jobIds: named.map((match) => match[1]!) };
+}
 
 /**
  * Shared terminal-state classifier used by `answerOf` and `isNomacJobStillRunning` (#28).
  * Restricts textual job-state interpretation strictly to `job_status` responses (`isJobStatus = true`)
  * so ordinary application stdout (e.g. `History: last job failed`) is preserved verbatim without false failures.
+ * `followed`: the job that was asked about. A hint that names another one is the app's or a test's own output.
  */
 function classifyNomacJobBody(
   body: Record<string, unknown> | null,
   rawText: string,
   isJobStatus = false,
-): { terminalState: string | null; failed: boolean } {
+  followed: string | null = null,
+): { terminalState: string | null; failed: boolean; running: boolean } {
   const result = body?.result as { isError?: unknown; status?: unknown; state?: unknown } | undefined;
   const jobRecord = body?.job && typeof body.job === "object" ? body.job as Record<string, unknown> : undefined;
   // Normalize both `status` and `state` at every supported level (`body`, `result`, `job`) (#28).
-  const states = [
-    body?.state,
-    body?.status,
-    result?.state,
-    result?.status,
-    jobRecord?.state,
-    jobRecord?.status,
-  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
-  const terminalState = states.find((s) => TERMINAL_JOB_STATES.has(s)) ?? null;
-  const structuredFailed = states.some((s) => FAILED_JOB_STATES.has(s));
+  const statesOf = (...values: unknown[]) => values.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
+  const callStates = statesOf(body?.state, body?.status);
+  const jobStates = statesOf(result?.state, result?.status, jobRecord?.state, jobRecord?.status);
+  const failedState = [...callStates, ...jobStates].find((s) => FAILED_JOB_STATES.has(s));
+  // The answer around the result says how the call ended (`state: "done"`), also when the job it hands over still runs.
+  // Read as the job's end, a build that still ran came back as built and a test run as finished.
+  const hint = jobHintOf(rawText);
+  const saysRunning = jobStates.some((s) => RUNNING_JOB_STATES.has(s));
+  const hintRuns = hint.again || (followed ? hint.jobIds.includes(followed) : hint.jobIds.length > 0);
+  const callEnded = (s: string): boolean => TERMINAL_JOB_STATES.has(s) && !(s === "done" && (saysRunning || hintRuns));
+  const terminalState = failedState ?? jobStates.find((s) => TERMINAL_JOB_STATES.has(s)) ?? callStates.find(callEnded) ?? null;
   let textFailed = false;
-  if (isJobStatus) {
-    const tailLines = rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
-    textFailed = tailLines.some((line) => FAILED_JOB_TEXT.test(line));
+  // A build's own output can say "job failed" too: with the hint below it, the job goes on.
+  if (isJobStatus && !saysRunning && !hintRuns) {
+    textFailed = tailLinesOf(rawText).some((line) => FAILED_JOB_TEXT.test(line));
   }
   return {
     terminalState,
-    failed: result?.isError === true || structuredFailed || textFailed,
+    failed: result?.isError === true || failedState != null || textFailed,
+    // The job's own state, or the hint below its output, says that it goes on.
+    running: terminalState == null && (saysRunning || hintRuns),
   };
 }
 const FILE_LINK = /https:\/\/nomac\.app\/api\/v1\/simulator\/files\/[A-Za-z0-9_.-]+/g;
@@ -187,19 +213,10 @@ export function pageManifestEntries(
  * errors, structured terminal states, or finished/cancelled responses so we
  * never re-poll an already-finished job and trigger the 10s penalty.
  */
-export function isNomacJobStillRunning(answer: NomacAnswer, result: CloudPhoneToolAnswer): boolean {
+export function isNomacJobStillRunning(answer: NomacAnswer, result: CloudPhoneToolAnswer, job: string | null = null): boolean {
   if (answer.status !== 200 || !answer.body?.result || result.failed) return false;
-  const classified = classifyNomacJobBody(answer.body, result.text, true);
-  if (classified.terminalState || classified.failed) {
-    return false;
-  }
-  // Inspect only the tail directive lines (last 6 non-empty lines) so build log output mentioning "job_cancel" can't false-positive.
-  const tailLines = result.text.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
-  if (tailLines.some((line) => TERMINAL_JOB_TEXT.test(line))) return false;
-  // A finished job is never handed back, so the hint alone means it still runs.
-  // Read as finished, an unfinished test run came back as a pass.
-  const tail = tailLines.join("\n");
-  return STILL_RUNNING.test(tail) || JOB_PATTERN.test(tail);
+  const classified = classifyNomacJobBody(answer.body, result.text, true, job);
+  return classified.running && !classified.failed;
 }
 
 type NomacAnswer = { status: number; body: Record<string, unknown> | null };
@@ -208,7 +225,7 @@ type NomacAnswer = { status: number; body: Record<string, unknown> | null };
 const LIVE_STATES = new Set(["queued", "provisioning", "ready"]);
 
 /** Answers to a phone tool call that mean the phone is gone (ended, its token no longer good). */
-const PHONE_GONE = new Set([401, 404, 409, 410]);
+const PHONE_GONE = new Set([401, 404, 410]);
 const PHONE_STOPPING_PATTERN = /\b(?:this )?phone is stopping\b|\b(?:phone|session)_stopping\b/i;
 
 function isPhoneStoppingAnswer(answer: NomacAnswer): boolean {
@@ -222,7 +239,21 @@ function isPhoneStoppingAnswer(answer: NomacAnswer): boolean {
   return candidates.some((value) => typeof value === "string" && PHONE_STOPPING_PATTERN.test(value));
 }
 
-const isGone = (answer: NomacAnswer): boolean => PHONE_GONE.has(answer.status) || isPhoneStoppingAnswer(answer);
+/** The code of a refusal: NoMac's own, or the HTTP status. */
+function errorCodeOf(answer: NomacAnswer): string {
+  const error = answer.body?.error as { code?: unknown } | string | undefined;
+  return typeof error === "string" ? error : typeof error?.code === "string" ? error.code : `http_${answer.status}`;
+}
+
+/** Why the phone did not do it: NoMac sends a text, or a code with a message. */
+function whyOf(answer: NomacAnswer, otherwise: unknown): string {
+  const error = answer.body?.error as { code?: unknown; message?: unknown } | string | undefined;
+  if (typeof error === "string" && error) return error;
+  const words = typeof error === "object" && error ? [error.code, error.message].filter((value): value is string => typeof value === "string" && value.length > 0) : [];
+  return words.join(": ") || String(otherwise ?? "unknown");
+}
+
+const isPhoneBusy = (answer: NomacAnswer): boolean => answer.status === 429 && errorCodeOf(answer) === "phone_busy";
 
 /** Why and when a NoMac session ended, as it answers it. */
 function endOf(session: Record<string, unknown>): CloudPhoneRunEnd {
@@ -232,8 +263,9 @@ function endOf(session: Record<string, unknown>): CloudPhoneRunEnd {
   return { why, at };
 }
 
-/** A session read in the driver's words. 409 (busy with another call) still runs: unreadable, never gone. */
+/** A session read in the driver's words. 409 (busy with another call) still runs: unreadable, never gone. One with all its calls in use is on (`busy`). */
 function readOf(answer: NomacAnswer): CloudPhoneRead {
+  if (isPhoneBusy(answer)) return { state: "ready", busy: true };
   const session = answer.body?.session as Record<string, unknown> | undefined;
   const state = session && typeof session === "object" ? session.state : undefined;
   if (answer.status === 200 && typeof state === "string") {
@@ -271,7 +303,8 @@ function withAdeToolNames(text: string): string {
   return out;
 }
 
-function answerOf(body: Record<string, unknown> | null, isJobStatus = false): CloudPhoneToolAnswer {
+/** `followed`: the job that a `job_status` answers for. */
+function answerOf(body: Record<string, unknown> | null, followed: string | null = null): CloudPhoneToolAnswer {
   const result = body?.result as { content?: unknown; isError?: unknown; status?: unknown } | undefined;
   const content = Array.isArray(result?.content) ? result.content as Array<Record<string, unknown>> : [];
   const rawText = content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n");
@@ -279,7 +312,7 @@ function answerOf(body: Record<string, unknown> | null, isJobStatus = false): Cl
     ? [{ mimeType: typeof block.mimeType === "string" ? block.mimeType : "image/jpeg", data: block.data }]
     : []);
   const notice = body?.stop_notice as { message?: unknown } | null | undefined;
-  const { terminalState, failed } = classifyNomacJobBody(body, rawText, isJobStatus);
+  const { terminalState, failed } = classifyNomacJobBody(body, rawText, followed != null, followed);
   const text = rawText || (failed && terminalState ? `The cloud iPhone job ${terminalState}.` : "");
   return {
     text,
@@ -378,13 +411,32 @@ function packSingleFileTarGz(filename: string, bytes: Buffer): Buffer {
   return gzipSync(tar);
 }
 
+/** How long a call waits for a phone that is busy: `busyWaitMs` (0: not at all), and never past `by`. */
+type BusyWait = { busyWaitMs?: number; by?: number };
+
 export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDriver {
   const { fetcher } = ctx;
 
+  /**
+   * One request to the phone, answered. The phone runs a few calls at a time and refuses the next with `phone_busy`,
+   * before it starts: asked again for up to a minute (`busyWaitMs`), and never past the caller's own end (`by`).
+   * Passed on, a status question refused once ended a build that ran.
+   */
+  async function send(url: string, init: RequestInit, wait: BusyWait = {}): Promise<NomacAnswer> {
+    const by = Math.min(Date.now() + (wait.busyWaitMs ?? PHONE_BUSY_WAIT_MS), wait.by ?? Number.POSITIVE_INFINITY);
+    for (;;) {
+      const response = await fetcher(url, { ...init, signal: AbortSignal.timeout(90_000), redirect: "error" });
+      const parsed = await response.json().catch(() => null) as unknown;
+      const answer: NomacAnswer = { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
+      if (!isPhoneBusy(answer) || Date.now() + CALL_POLL_MS > by) return answer;
+      await sleep(CALL_POLL_MS);
+    }
+  }
+
   /** One call to the phone's NoMac session. A POST that must run once passes an `idempotencyKey` (`newKey()`, or one its retries share). */
-  async function nomac(phone: CloudPhoneHeld, method: string, route: string, body?: unknown, idempotencyKey?: string): Promise<NomacAnswer> {
+  async function nomac(phone: CloudPhoneHeld, method: string, route: string, body?: unknown, idempotencyKey?: string, wait?: BusyWait): Promise<NomacAnswer> {
     if (phone.provider !== "nomac") throw new CloudPhoneError("This cloud iPhone takes its calls another way.", "wrong_provider");
-    const response = await fetcher(`${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}${route}`, {
+    return await send(`${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}${route}`, {
       method,
       headers: {
         authorization: `Bearer ${phone.token}`,
@@ -393,14 +445,68 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(90_000),
-      redirect: "error",
-    });
-    const parsed = await response.json().catch(() => null) as unknown;
-    return { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
+    }, wait);
   }
 
+  /** The phone's own state, asked once: a phone that is busy is on, and that is the answer. */
+  const readPhone = async (phone: CloudPhoneHeld): Promise<CloudPhoneRead> => readOf(await nomac(phone, "GET", "", undefined, undefined, { busyWaitMs: 0 }));
+
   const newKey = (): string => `ade-${randomUUID()}`;
+
+  /**
+   * Sends the parts of a project, a few at a time. A part that answers false, or fails, stops the ones after it, and
+   * nothing is on its way any more when this ends. That the phone is gone counts most: a fresh one is tried then.
+   */
+  async function sendParts(count: number, sendPart: (index: number) => Promise<boolean>): Promise<void> {
+    let next = 0;
+    let stopped = false;
+    const errors: unknown[] = [];
+    const sender = async () => {
+      while (next < count && !stopped) {
+        try {
+          if (!await sendPart(next++)) stopped = true;
+        } catch (error) {
+          stopped = true;
+          errors.push(error);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(SYNC_CALLS_AT_ONCE, count) }, sender));
+    if (errors.length) throw errors.find((error) => error instanceof CloudPhoneGoneError) ?? errors[0];
+  }
+
+  /** Sends a packed file to the link that the phone gave, streamed from disk with its length: up to 2 GB is never held in memory. */
+  async function putPacked(uploadUrl: string, packed: { file: string; size: number }, what: string): Promise<void> {
+    const file = fs.createReadStream(packed.file);
+    try {
+      const put = await fetcher(uploadUrl, {
+        method: "PUT",
+        headers: { "content-length": String(packed.size) },
+        body: Readable.toWeb(file) as unknown as BodyInit,
+        duplex: "half",
+        signal: AbortSignal.timeout(30 * 60_000),
+      } as RequestInit);
+      if (!put.ok) throw new CloudPhoneError(`Uploading ${what} failed (${put.status}).`, "upload_failed");
+    } finally {
+      // Windows removes no file that is still open.
+      file.destroy();
+    }
+  }
+
+  /**
+   * Whether a refusal means that the phone ended. A 409 alone doesn't say: a phone that runs answers it too when it
+   * can't take the call now, so its own state decides. Read as ended, that phone was "started again" and refused the
+   * same call once more, and the person read that it had ended.
+   */
+  async function isGone(phone: CloudPhoneHeld, answer: NomacAnswer): Promise<boolean> {
+    let gone = PHONE_GONE.has(answer.status) || isPhoneStoppingAnswer(answer);
+    if (!gone && answer.status === 409) {
+      const read = await readPhone(phone).catch(() => null);
+      gone = read?.state === "gone" || read?.state === "ended";
+    }
+    if (gone) ctx.logger?.info?.("cloud_phone.gone", { status: answer.status, code: errorCodeOf(answer) });
+    return gone;
+  }
 
   /**
    * Jobs already observed in a terminal state (completed, failed, cancelled, or 404),
@@ -420,7 +526,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
   function failureOf(answer: NomacAnswer, doing: string): CloudPhoneError {
     const error = answer.body?.error as { code?: unknown; message?: unknown } | string | undefined;
-    const code = typeof error === "string" ? error : typeof error?.code === "string" ? error.code : `http_${answer.status}`;
+    const code = errorCodeOf(answer);
     const message = typeof answer.body?.message === "string"
       ? answer.body.message
       : typeof error === "object" && typeof error?.message === "string" ? error.message : null;
@@ -435,7 +541,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     while (answer.status === 200 && answer.body?.state === "running" && typeof answer.body.id === "string") {
       if (Date.now() >= by) throw new CloudPhoneError(`${doing} is still running at its time limit.`, "tool_timeout");
       await sleep(CALL_POLL_MS);
-      answer = await nomac(phone, "GET", `/calls/${encodeURIComponent(answer.body.id)}`);
+      answer = await nomac(phone, "GET", `/calls/${encodeURIComponent(answer.body.id)}`, undefined, undefined, { by });
     }
     return answer;
   }
@@ -534,15 +640,16 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   async function jobLeft(phone: CloudPhoneHeld, job: string): Promise<"running" | "ended" | "gone"> {
     if (isJobFinished(phone, job)) return "ended";
     try {
-      const read = readOf(await nomac(phone, "GET", ""));
+      const read = await readPhone(phone);
       if (read.state === "gone" || read.state === "ended") return "gone";
-      const answer = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: job }, newKey()), "Reading the previous build", Date.now() + 60_000);
+      const by = Date.now() + 60_000;
+      const answer = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: job }, newKey(), { by }), "Reading the previous build", by);
       if (answer.status === 404 || answer.status === 410) {
         markJobFinished(phone, job);
         return "ended";
       }
       if (answer.status !== 200 || !answer.body?.result) return "running";
-      const still = isNomacJobStillRunning(answer, answerOf(answer.body));
+      const still = isNomacJobStillRunning(answer, answerOf(answer.body, job), job);
       if (!still) markJobFinished(phone, job);
       return still ? "running" : "ended";
     } catch (error) {
@@ -599,23 +706,20 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       // Its limits run from its own request: waiting for an older build to stop doesn't count.
       const by = Date.now() + TOOL_WAIT_MS;
       let answer = await nomac(phone, "POST", `/tools/${name}`, body, newKey());
-      if (isGone(answer)) throw new CloudPhoneGoneError();
+      if (await isGone(phone, answer)) throw new CloudPhoneGoneError();
       const commandAccepted = answer.status === 200;
       if (commandAccepted) ctx.touched(phone);
       answer = await calledThrough(phone, answer, doing, by);
       // Once the initial POST /tools/<name> was accepted (200), ANY subsequent phone-loss or stopping response
       // (including `/calls/<id>` returning `phone_stopping`) must NOT trigger replay via CloudPhoneGoneError (#27).
-      if (commandAccepted && (isPhoneStoppingAnswer(answer) || isGone(answer))) {
+      if (commandAccepted && await isGone(phone, answer)) {
         throw new CloudPhoneError(`${doing} was interrupted because the cloud iPhone stopped while the command was running.`, "phone_ended");
       }
-      if (!commandAccepted && isGone(answer)) throw new CloudPhoneGoneError();
       if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);
       let result = answerOf(answer.body);
       const initialClassified = classifyNomacJobBody(answer.body, result.text);
       // Never follow a job_id hint after a terminal failure/completion has already been established (#28).
-      job = !result.failed && !initialClassified.terminalState && JOB_TOOLS.has(name)
-        ? JOB_PATTERN.exec(result.text)?.[1] ?? null
-        : null;
+      job = !result.failed && !initialClassified.terminalState && JOB_TOOLS.has(name) ? jobHintOf(result.text).jobIds.at(-1) ?? null : null;
       // One deadline from the call's start (`by` is that start plus the call's wait).
       const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
       const startedAt = Date.now();
@@ -658,7 +762,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         }
         // job_status is a tool call too: one that runs past 45 s is read back like any other.
         const currentJob = job;
-        const next = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: currentJob }, newKey()), doing, jobBy);
+        const askedAt = Date.now();
+        const next = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: currentJob }, newKey(), { by: jobBy }), doing, jobBy);
         // Cancelled while that read waited: its answer is the cancel's, not the build's.
         if (slot?.cancelling) await slot.cancelling;
         if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
@@ -681,9 +786,12 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           throw failureOf(next, doing);
         }
         ctx.touched(phone);
-        result = answerOf(next.body, true);
-        if (isNomacJobStillRunning(next, result)) {
+        result = answerOf(next.body, currentJob);
+        if (isNomacJobStillRunning(next, result, currentJob)) {
           if (slot) report(result.text);
+          // NoMac holds this question while the job works. One that waits its turn is answered at once: not asked without a pause.
+          const pause = CALL_POLL_MS - (Date.now() - askedAt);
+          if (pause > 0) await sleep(pause);
         } else {
           markJobFinished(phone, currentJob);
           job = null;
@@ -721,23 +829,16 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   /** Uploads a raw binary chunk to NoMac's inline blob sync endpoint (`PUT /sync/blobs/:sum`). */
   async function nomacPutBlob(phone: CloudPhoneHeld, sum: string, totalSize: number, offset: number, chunk: Buffer): Promise<NomacAnswer> {
     if (phone.provider !== "nomac") throw new CloudPhoneError("This cloud iPhone takes its calls another way.", "wrong_provider");
-    const response = await fetcher(
-      `${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}/sync/blobs/${encodeURIComponent(sum)}?size=${totalSize}&offset=${offset}`,
-      {
-        method: "PUT",
-        headers: {
-          authorization: `Bearer ${phone.token}`,
-          accept: "application/json",
-          "content-type": "application/octet-stream",
-          "content-length": String(chunk.length),
-        },
-        body: new Uint8Array(chunk),
-        signal: AbortSignal.timeout(90_000),
-        redirect: "error",
+    return await send(`${phone.apiBase}/sessions/${encodeURIComponent(phone.phoneId)}/sync/blobs/${encodeURIComponent(sum)}?size=${totalSize}&offset=${offset}`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${phone.token}`,
+        accept: "application/json",
+        "content-type": "application/octet-stream",
+        "content-length": String(chunk.length),
       },
-    );
-    const parsed = await response.json().catch(() => null) as unknown;
-    return { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
+      body: new Uint8Array(chunk),
+    });
   }
 
   /**
@@ -755,7 +856,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     if (!answer) return null;
     // Older hosts without `/sync/git` answer 404/405/501: fall back cleanly instead of treating the phone as gone.
     if (answer.status === 404 || answer.status === 405 || answer.status === 501) return null;
-    if (isGone(answer)) throw new CloudPhoneGoneError();
+    if (await isGone(phone, answer)) throw new CloudPhoneGoneError();
     if (answer.status === 200 && typeof answer.body?.root === "string" && answer.body.root) {
       ctx.logger?.info?.("cloud_phone.nomac_sync_git", { ref: remote.ref.slice(0, 12) });
       return answer.body.root;
@@ -767,7 +868,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * Fast Path B: NoMac incremental manifest/delta sync (`POST /sync` manifest ->
    * pack & upload ONLY changed/missing files -> `POST /sync` place). Avoids
    * packing & uploading full project tarballs on repeat `app_run` / `tests_run`.
-   * Returns workspace root on success, or null if unsupported so caller falls back.
+   * Returns workspace root on success, or null (unsupported, or a file changed meanwhile) so caller falls back.
    */
   async function tryDeltaSync(phone: CloudPhoneHeld, root: string): Promise<string | null> {
     const plan = await prepareNomacDeltaSync(root).catch((error: unknown) => {
@@ -786,36 +887,32 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       answered = new Array<string[]>(book.length);
       let unsupported = false;
       let payloadTooLarge = false;
-      let nextPage = 0;
-      const worker = async () => {
-        while (nextPage < book.length && !unsupported && !payloadTooLarge) {
-          const page = nextPage++;
-          const pageEntries = book[page]!;
-          const answer = await nomac(phone, "POST", "/sync", {
-            op: "manifest",
-            sync: syncId,
-            project: plan.projectId,
-            page,
-            pages: book.length,
-            entries: pageEntries,
-          });
-          // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
-          if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
-            unsupported = true;
-            return;
-          }
-          if (answer.status === 413) {
-            payloadTooLarge = true;
-            return;
-          }
-          if (isGone(answer)) throw new CloudPhoneGoneError();
-          if (answer.status !== 200) throw failureOf(answer, "Syncing the project manifest");
-          const listed = new Set(pageEntries.map((entry) => entry.path));
-          const missingList = Array.isArray(answer.body?.missing) ? answer.body.missing : [];
-          answered[page] = missingList.filter((item): item is string => typeof item === "string" && listed.has(item));
+      await sendParts(book.length, async (page) => {
+        const pageEntries = book[page]!;
+        const answer = await nomac(phone, "POST", "/sync", {
+          op: "manifest",
+          sync: syncId,
+          project: plan.projectId,
+          page,
+          pages: book.length,
+          entries: pageEntries,
+        });
+        // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
+        if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
+          unsupported = true;
+          return false;
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(4, book.length) }, worker));
+        if (answer.status === 413) {
+          payloadTooLarge = true;
+          return false;
+        }
+        if (await isGone(phone, answer)) throw new CloudPhoneGoneError();
+        if (answer.status !== 200) throw failureOf(answer, "Syncing the project manifest");
+        const listed = new Set(pageEntries.map((entry) => entry.path));
+        const missingList = Array.isArray(answer.body?.missing) ? answer.body.missing : [];
+        answered[page] = missingList.filter((item): item is string => typeof item === "string" && listed.has(item));
+        return true;
+      });
       if (unsupported) return null;
       if (payloadTooLarge) {
         if (pageByteLimit <= SYNC_MIN_PAGE_BYTES) return null;
@@ -825,67 +922,57 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       synced = true;
     }
     const missing = answered.flat();
+    // An agent saved, or deleted, a file between the list and the upload. The archive packed before this call is whole: that one goes.
+    const changedMeanwhile = (why: string): null => {
+      ctx.logger?.info?.("cloud_phone.nomac_sync_delta_changed", { files: plan.entries.length, sent: missing.length, why: why.slice(0, 200) });
+      return null;
+    };
     let archive: unknown;
     if (missing.length > 0) {
-      const subset = await plan.packSubset(missing);
+      let subset: Awaited<ReturnType<typeof plan.packSubset>>;
+      try {
+        subset = await plan.packSubset(missing);
+      } catch (error) {
+        // Its code only: the words name the file.
+        return changedMeanwhile(String((error as { code?: unknown } | null)?.code ?? "pack_failed"));
+      }
       try {
         if (subset.size <= SYNC_INLINE_MAX) {
           const data = await fs.promises.readFile(subset.file);
           const offsets: number[] = [];
           for (let offset = 0; offset < data.length; offset += SYNC_INLINE_CHUNK) offsets.push(offset);
-          let nextChunk = 0;
-          let goneError: CloudPhoneGoneError | null = null;
-          let firstError: unknown = null;
-          const uploadWorker = async () => {
-            while (nextChunk < offsets.length && !goneError && !firstError) {
-              const offset = offsets[nextChunk++]!;
-              try {
-                const put = await nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length)));
-                if (isGone(put)) throw new CloudPhoneGoneError();
-                if (put.status < 200 || put.status >= 300) throw failureOf(put, "Uploading changed project files");
-              } catch (error) {
-                if (error instanceof CloudPhoneGoneError) goneError ??= error;
-                else firstError ??= error;
-                return;
-              }
-            }
-          };
-          await Promise.all(Array.from({ length: Math.min(4, offsets.length) }, uploadWorker));
-          // Always prioritize CloudPhoneGoneError deterministically so fresh-phone recovery is never masked by a concurrent 5xx.
-          if (goneError) throw goneError;
-          if (firstError) throw firstError;
+          await sendParts(offsets.length, async (index) => {
+            const offset = offsets[index]!;
+            const put = await nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length)));
+            if (await isGone(phone, put)) throw new CloudPhoneGoneError();
+            if (put.status < 200 || put.status >= 300) throw failureOf(put, "Uploading changed project files");
+            return true;
+          });
           archive = { blob: subset.sha256 };
         } else {
           const link = await nomac(phone, "POST", "/sync/upload", { size: subset.size, sha256: subset.sha256 });
-          if (isGone(link)) throw new CloudPhoneGoneError();
+          if (await isGone(phone, link)) throw new CloudPhoneGoneError();
           const uploadUrl = link.body?.upload_url;
           if (link.status !== 200 || typeof uploadUrl !== "string" || !uploadUrl.startsWith("https://")) throw failureOf(link, "Uploading changed project files");
-          const put = await fetcher(uploadUrl, {
-            method: "PUT",
-            headers: { "content-length": String(subset.size) },
-            body: Readable.toWeb(fs.createReadStream(subset.file)) as unknown as BodyInit,
-            duplex: "half",
-            signal: AbortSignal.timeout(30 * 60_000),
-          } as RequestInit);
-          if (!put.ok) throw new CloudPhoneError(`Uploading changed project files failed (${put.status}).`, "upload_failed");
+          await putPacked(uploadUrl, subset, "changed project files");
           archive = link.body?.archive ?? { sha256: subset.sha256 };
         }
       } finally {
-        await fs.promises.rm(subset.file, { force: true });
+        await removePackedFile(subset.file, ctx.logger, "cloud_phone.nomac_sync_delta_leftover");
       }
     }
     const deadline = Date.now() + 10 * 60_000;
     for (;;) {
-      const placed = await nomac(phone, "POST", "/sync", { op: "place", sync: syncId, ...(archive ? { archive } : {}) });
-      if (isGone(placed)) throw new CloudPhoneGoneError();
+      const placed = await nomac(phone, "POST", "/sync", { op: "place", sync: syncId, ...(archive ? { archive } : {}) }, undefined, { by: deadline });
+      if (await isGone(phone, placed)) throw new CloudPhoneGoneError();
+      const why = whyOf(placed, placed.body?.state);
+      if (why.startsWith("archive_incomplete")) return changedMeanwhile(why);
       if (placed.status !== 200) throw failureOf(placed, "Applying synced project files");
       if (placed.body?.state === "done" && typeof placed.body.root === "string") {
         ctx.logger?.info?.("cloud_phone.nomac_sync_delta", { files: plan.entries.length, sent: missing.length });
         return placed.body.root;
       }
-      if (placed.body?.state !== "running") {
-        throw new CloudPhoneError(`Syncing the project failed: ${String(placed.body?.error ?? placed.body?.state ?? "unknown")}.`, "fetch_failed");
-      }
+      if (placed.body?.state !== "running") throw new CloudPhoneError(`Syncing the project failed: ${why}.`, "fetch_failed");
       if (Date.now() >= deadline) throw new CloudPhoneError("Syncing the project took over 10 minutes.", "fetch_timeout");
       await sleep(CALL_POLL_MS);
     }
@@ -905,24 +992,18 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   /** Uploads a packed archive with the closed link, then has the phone unpack it under `name`. */
   async function uploadPacked(phone: CloudPhoneHeld, packed: CloudPhonePacked, name: string, what: string): Promise<{ root: string; app: string | null }> {
     const link = await nomac(phone, "POST", "/sync/upload", { size: packed.size, sha256: packed.sha256 });
-    if (isGone(link)) throw new CloudPhoneGoneError();
+    if (await isGone(phone, link)) throw new CloudPhoneGoneError();
     const uploadUrl = link.body?.upload_url;
     if (link.status !== 200 || typeof uploadUrl !== "string" || !uploadUrl.startsWith("https://")) throw failureOf(link, `Uploading ${what}`);
-    // Streamed from disk with its length: up to 2 GB is never held in memory.
-    const put = await fetcher(uploadUrl, {
-      method: "PUT",
-      headers: { "content-length": String(packed.size) },
-      body: Readable.toWeb(fs.createReadStream(packed.file)) as unknown as BodyInit,
-      duplex: "half",
-      signal: AbortSignal.timeout(30 * 60_000),
-    } as RequestInit);
-    if (!put.ok) throw new CloudPhoneError(`Uploading ${what} failed (${put.status}).`, "upload_failed");
+    await putPacked(uploadUrl, packed, what);
     // The same content unpacked under another name is another fetch; a retry of this one keeps its key.
     const key = `ade-fetch-${createHash("sha256").update(`${packed.sha256}\0${name}`).digest("hex").slice(0, 32)}`;
-    for (let attempt = 0; attempt < 600; attempt += 1) {
-      const response = await nomac(phone, "POST", "/sync/fetch", { sha256: packed.sha256, name }, key);
+    // By the clock, not by tries: each one can wait for a busy phone (`send`).
+    const deadline = Date.now() + 10 * 60_000;
+    while (Date.now() < deadline) {
+      const response = await nomac(phone, "POST", "/sync/fetch", { sha256: packed.sha256, name }, key, { by: deadline });
       const body = response.body;
-      if (isGone(response)) throw new CloudPhoneGoneError();
+      if (await isGone(phone, response)) throw new CloudPhoneGoneError();
       if (response.status !== 200) throw failureOf(response, `Unpacking ${what}`);
       const state = body?.state;
       // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
@@ -930,7 +1011,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         return { root: body.root, app: typeof body.app === "string" ? body.app : null };
       }
       if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
-        throw new CloudPhoneError(`Unpacking ${what} failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`, "fetch_failed");
+        throw new CloudPhoneError(`Unpacking ${what} failed: ${whyOf(response, state === "done" ? "no folder answered" : state)}.`, "fetch_failed");
       }
       await sleep(CALL_POLL_MS);
     }
@@ -946,7 +1027,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const archiveSha = createHash("sha256").update(archive).digest("hex");
     const folder = `storekit-${archiveSha.slice(0, 32)}`;
     const link = await nomac(phone, "POST", "/sync/upload", { size: archive.length, sha256: archiveSha });
-    if (isGone(link)) throw new CloudPhoneGoneError();
+    if (await isGone(phone, link)) throw new CloudPhoneGoneError();
     const uploadUrl = link.body?.upload_url;
     if (link.status !== 200 || typeof uploadUrl !== "string" || !uploadUrl.startsWith("https://")) {
       throw failureOf(link, "Uploading the StoreKit configuration");
@@ -960,10 +1041,11 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     });
     if (!put.ok) throw new CloudPhoneError(`Uploading the StoreKit configuration failed (${put.status}).`, "upload_failed");
     const key = `ade-fetch-${createHash("sha256").update(`${archiveSha}\0${folder}`).digest("hex").slice(0, 32)}`;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
-      const response = await nomac(phone, "POST", "/sync/fetch", { sha256: archiveSha, name: folder }, key);
+    const deadline = Date.now() + 2 * 60_000;
+    while (Date.now() < deadline) {
+      const response = await nomac(phone, "POST", "/sync/fetch", { sha256: archiveSha, name: folder }, key, { by: deadline });
       const body = response.body;
-      if (isGone(response)) throw new CloudPhoneGoneError();
+      if (await isGone(phone, response)) throw new CloudPhoneGoneError();
       if (response.status !== 200) throw failureOf(response, "Unpacking the StoreKit configuration");
       const state = body?.state;
       // Only a finished fetch (or a server from before `state`) is read; one still going is polled, any other end failed.
@@ -983,7 +1065,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       }
       if (state !== undefined && state !== "running" && state !== "queued" && state !== "pending") {
         throw new CloudPhoneError(
-          `Unpacking the StoreKit configuration failed: ${String(body?.error ?? (state === "done" ? "no folder answered" : state))}.`,
+          `Unpacking the StoreKit configuration failed: ${whyOf(response, state === "done" ? "no folder answered" : state)}.`,
           "fetch_failed",
         );
       }
@@ -1023,13 +1105,14 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
   return {
     async read(phone) {
-      return readOf(await nomac(phone, "GET", ""));
+      return await readPhone(phone);
     },
 
     async keepAlive(phone) {
-      const answer = await nomac(phone, "POST", "/tools/ui_look", {}, newKey());
-      if (answer.status === 200) return "alive";
-      if (isGone(answer)) return "gone";
+      const answer = await nomac(phone, "POST", "/tools/ui_look", {}, newKey(), { busyWaitMs: 0 });
+      // A busy phone is in use: that keeps it on too.
+      if (answer.status === 200 || isPhoneBusy(answer)) return "alive";
+      if (await isGone(phone, answer)) return "gone";
       throw failureOf(answer, "Keeping the cloud iPhone awake");
     },
 

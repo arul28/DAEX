@@ -26,6 +26,7 @@ import {
   isRecord,
   limitChatRows,
   resolveRoots,
+  warnInheritedProjectRoot,
   type CliPlan,
   type GlobalOptions,
   type JsonObject,
@@ -176,6 +177,14 @@ function throughFirstLink(folder: string): string | null {
 /** Links to follow before a loop of them is given up. */
 const MAX_LINKS = 40;
 
+/** The deepest registered project that holds `folder`, by the paths as written. */
+function projectHolding(projects: readonly JsonObject[], folder: string): JsonObject | null {
+  const rootOf = (project: JsonObject): string => asString(project.rootPath) ?? "";
+  return projects
+    .filter((project) => rootOf(project) !== "" && isPathInside(folder, rootOf(project)))
+    .sort((a, b) => rootOf(b).length - rootOf(a).length)[0] ?? null;
+}
+
 /**
  * The registered project that holds `folder`, when its disk can't be read now.
  * By the paths as written, since a look at the folder itself would hold this
@@ -185,17 +194,65 @@ const MAX_LINKS = 40;
  */
 function unreadProjectAt(projects: readonly JsonObject[], folder: string): JsonObject | null {
   if (!projects.some((project) => unreadFolder(project).length > 0)) return null;
-  const rootOf = (project: JsonObject): string => asString(project.rootPath) ?? "";
   let wanted: string | null = path.resolve(folder);
   for (let links = 0; wanted !== null && links <= MAX_LINKS; links += 1) {
     const at: string = wanted;
-    const [holder] = projects
-      .filter((project) => isPathInside(at, rootOf(project)))
-      .sort((a, b) => rootOf(b).length - rootOf(a).length);
+    const holder = projectHolding(projects, at);
     if (holder && unreadFolder(holder).length > 0) return holder;
     wanted = throughFirstLink(at);
   }
   return null;
+}
+
+/** The folder the command or this shell names, which needs no look at the shell's own folder; null when neither does. */
+function namedRoot(options: GlobalOptions): string | null {
+  const root = options.projectRoot ?? process.env.ADE_PROJECT_ROOT?.trim();
+  return root ? path.resolve(root) : null;
+}
+
+/**
+ * `--project-root owner/name` is the folder of that name when a project here
+ * holds it. That project's disk answers, by this machine's brain; no other
+ * folder is looked at, since the shell's own disk may never answer.
+ */
+function withSelectorFolder(options: GlobalOptions, registeredHere: readonly JsonObject[]): GlobalOptions {
+  const folder = options.selectorFolder;
+  if (folder && projectHolding(registeredHere, folder) && !unreadProjectAt(registeredHere, folder) && fs.existsSync(folder)) {
+    return { ...options, projectRoot: folder, machineProject: null, accountProject: null };
+  }
+  if (options.selectorRefusal) throw new CliUsageError(options.selectorRefusal);
+  return options;
+}
+
+/**
+ * Says, as a command on one machine does, that `ADE_PROJECT_ROOT` was used in
+ * another project's folder. By the registered paths only: the shell's folder
+ * can be on a disk that never answers.
+ */
+function warnOtherProjectHere(options: GlobalOptions, registeredHere: readonly JsonObject[]): void {
+  const inherited = options.projectRoot == null && !options.machineProject?.trim() ? namedRoot(options) : null;
+  const here = inherited ? projectHolding(registeredHere, process.cwd()) : null;
+  const root = asString(here?.rootPath);
+  if (!inherited || !here || !root || pathsEqual(root, inherited)) return;
+  const main = worktreeParentOf({ rootPath: root, worktreeOf: here.worktreeOf });
+  if (!main || !pathsEqual(main.rootPath, inherited)) warnInheritedProjectRoot({ inherited, here: root });
+}
+
+/**
+ * The project the usage limits of this machine are asked through. They are the
+ * same from every one, so another stands in for one whose disk is not answering.
+ */
+function usageSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalSide {
+  const side = { repository: { identities: new Set<string>(), accountProjectIds: new Set<string>() }, oneFolder: true };
+  const root = namedRoot(options);
+  const unread = unreadProjectAt(registeredHere, root ?? process.cwd());
+  if (!unread) return { ...side, folder: { rootPath: root ?? resolveRoots(options).projectRoot, projectId: null } };
+  const isThere = folderIsThere(registeredHere);
+  const standIn = registeredHere.find((project) =>
+    isThere(project) && unreadFolder(project).length === 0 && asString(project.rootPath) && asString(project.projectId));
+  return standIn
+    ? { ...side, folder: { rootPath: standIn.rootPath as string, projectId: standIn.projectId as string } }
+    : { ...side, folder: null, unread: unreadFolder(unread) };
 }
 
 /**
@@ -248,9 +305,10 @@ function localSide(options: GlobalOptions, registeredHere: JsonObject[]): LocalS
   };
   const named = options.machineProject?.trim();
   if (!named) {
-    // The same order as `resolveRoots`, which looks at the folder.
-    const unread = unreadProjectAt(registeredHere, options.projectRoot ?? (process.env.ADE_PROJECT_ROOT?.trim() || process.cwd()));
-    return unread ? ofRecord(unread) : ofFolder(resolveRoots(options).projectRoot, null);
+    // The same order as `resolveRoots`, which looks at the shell's folder even when another one is named.
+    const root = namedRoot(options);
+    const unread = unreadProjectAt(registeredHere, root ?? process.cwd());
+    return unread ? ofRecord(unread) : ofFolder(root ?? resolveRoots(options).projectRoot, null);
   }
   if (options.accountProject) {
     const { ids, repoKeys } = options.accountProject;
@@ -319,7 +377,7 @@ function mergeCheckoutRows(kind: MachineListKind, lists: JsonObject[][]): JsonOb
  */
 export async function executePlanOnAllMachines(
   plan: CliPlan & { kind: "execute" },
-  options: GlobalOptions,
+  typed: GlobalOptions,
 ): Promise<unknown> {
   const kind = plan.machineList ?? null;
   if (!kind) {
@@ -329,10 +387,12 @@ export async function executePlanOnAllMachines(
   }
   const perProject = kind === "chats" || kind === "inbox" || kind === "lanes";
   let projectsUnread: string | null = null;
-  const [roster, localProjects, cloudKeys] = await withMachineBrain(options, async (client) => await Promise.all([
+  const [roster, localProjects, cloudKeys] = await withMachineBrain(typed, async (client) => await Promise.all([
     client.request("machines.list", { includeProjects: perProject }),
-    perProject
+    // The machine's own list needs no project. Every other read starts with which folders answer.
+    kind !== "projects"
       ? client.request("projects.list", {}).catch((error: unknown) => {
+        if (!perProject) return [];
         projectsUnread = failureCause(error);
         process.stderr.write(`daex: couldn't read this machine's projects (${projectsUnread}). Another folder of this repository here is not listed.\n`);
         return [];
@@ -345,26 +405,36 @@ export async function executePlanOnAllMachines(
     process.stderr.write(`daex: ${String(roster.message ?? "Other machines are unavailable.")} Showing this machine only.\n`);
   }
   const registeredHere = Array.isArray(localProjects) ? localProjects.filter(isRecord) : [];
+  const options = kind === "projects" ? typed : withSelectorFolder(typed, registeredHere);
+  warnOtherProjectHere(options, registeredHere);
   // Accounts and project lists belong to the machine, whichever project is named.
   const here: LocalSide = perProject
     ? localSide(options, registeredHere)
-    : { folder: { rootPath: resolveRoots(options).projectRoot, projectId: null }, repository: { identities: new Set(), accountProjectIds: new Set() }, oneFolder: true };
+    : kind === "usageLimits"
+      ? usageSide(options, registeredHere)
+      : { folder: { rootPath: os.homedir(), projectId: null }, repository: { identities: new Set(), accountProjectIds: new Set() }, oneFolder: true };
   const named = perProject ? options.machineProject?.trim() || null : null;
   const projectHere = here.folder ? registeredFolder(registeredHere, here.folder.rootPath) : null;
   // The name as another machine can read it. This machine's own project id
   // means nothing there: a folder here stands for it, by its repository.
   const namedThere = named && here.folder && !here.oneFolder && !options.accountProject ? null : named;
+  // Named in full, so no read looks for them from the shell's folder, whose disk may not answer.
+  const rootsHere: Partial<GlobalOptions> = !here.folder
+    // Every other machine is asked by a project's id or address, so no folder is read here.
+    ? { projectRoot: os.homedir(), workspaceRoot: os.homedir() }
+    : here.folder.projectId !== null
+      ? { projectRoot: here.folder.rootPath, workspaceRoot: here.folder.rootPath, registeredProjectId: here.folder.projectId }
+      : {
+        projectRoot: here.folder.rootPath,
+        workspaceRoot: options.workspaceRoot ?? (process.env.ADE_WORKSPACE_ROOT?.trim() || here.folder.rootPath),
+      };
   const single: GlobalOptions = {
     ...options,
     allMachines: false,
+    listsOnly: true,
     machine: null,
     machineProject: null,
-    ...(here.folder && (named || here.notReadHere)
-      ? { projectRoot: here.folder.rootPath, workspaceRoot: here.folder.rootPath, registeredProjectId: here.folder.projectId }
-      : {}),
-    // Every other machine is then asked by a project's id or address, so no
-    // folder is read here: the one the command is for would hold it open.
-    ...(!here.folder && here.notReadHere ? { projectRoot: os.homedir(), workspaceRoot: os.homedir() } : {}),
+    ...rootsHere,
   };
   // The folders of this repository to read on a machine. A project the caller
   // named by its folder name or path is that one only.

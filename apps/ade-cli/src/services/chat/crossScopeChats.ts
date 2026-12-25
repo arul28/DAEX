@@ -240,6 +240,13 @@ type MovedParentGrantRecord = {
   usedAt: number;
 };
 
+type DeletedParentRecord = {
+  parentSessionId: string;
+  deletedAt: number;
+  /** Present once healed; covers `deletedAt` when `clearedAt >= deletedAt`. */
+  clearedAt?: number;
+};
+
 export type CloudQueueWakeHandoffTarget = {
   machineKey: string;
   parentChatSessionId: string;
@@ -457,6 +464,27 @@ function readMovedParentGrant(value: unknown): MovedParentGrantRecord | null {
   };
 }
 
+function readDeletedParent(value: unknown): DeletedParentRecord | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const parentSessionId = typeof record.parentSessionId === "string" ? record.parentSessionId.trim() : "";
+  const deletedAt = typeof record.deletedAt === "number" && Number.isFinite(record.deletedAt) ? record.deletedAt : null;
+  const clearedAt = typeof record.clearedAt === "number" && Number.isFinite(record.clearedAt) ? record.clearedAt : undefined;
+  if (!parentSessionId || deletedAt === null) return null;
+  return clearedAt !== undefined && clearedAt >= deletedAt
+    ? { parentSessionId, deletedAt, clearedAt }
+    : { parentSessionId, deletedAt };
+}
+
+function deletedParentActivityAt(entry: { deletedAt: number; clearedAt?: number }): number {
+  return entry.clearedAt !== undefined && entry.clearedAt > entry.deletedAt ? entry.clearedAt : entry.deletedAt;
+}
+
+function deletedParentEffectiveAt(entry: { deletedAt: number; clearedAt?: number; firstSeenAt: number }): number {
+  const activityAt = deletedParentActivityAt(entry);
+  return activityAt < entry.firstSeenAt ? activityAt : entry.firstSeenAt;
+}
+
 /** Whether a report naming `parentChatSessionId` is about this child: the chat it reports to now, or one it reported to before. */
 function reportsTo(
   child: { parentChatSessionId: string; formerParents?: readonly string[] },
@@ -524,6 +552,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   );
   const childrenPath = path.join(deps.stateDir, "remote-children.json");
   const movedParentsPath = path.join(deps.stateDir, "moved-parent-grants.json");
+  const deletedParentsPath = path.join(deps.stateDir, "deleted-parents.json");
   const readOutboxFile = (filePath: string): OutboxEntry[] =>
     readJsonArray(filePath).flatMap((entry) => readOutboxEntry(entry) ?? []);
   let outbox: OutboxEntry[] = readOutboxFile(outboxPath);
@@ -635,9 +664,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       outbox = [...outbox.slice(0, index), ...outbox.slice(index + 1)];
     }
   };
-  // Unlike the outbox, every brain on this home reads and writes these two
-  // files: a write merges the file in first, so it never drops a child or a
-  // grant another brain recorded since this one read it.
+  // Unlike the outbox, every brain on this home reads and writes these shared
+  // files (children, moved-parent grants, deleted-parent tombstones): a write
+  // merges the file in first, so it never drops a record another brain saved
+  // since this one read it.
   const childKey = (record: RemoteChildRecord): string => record.childSessionId;
   const grantKey = (record: MovedParentGrantRecord): string => `${record.parentChatSessionId}\0${record.sourceMachineKey}`;
   /**
@@ -678,7 +708,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * not be read: writing then would erase what another brain recorded. The
    * in-memory copy still serves, and the next save tries again.
    */
-  const lockedSave = (filePath: string, merge: () => boolean, value: () => unknown, label: string): boolean => {
+  const lockedSave = (
+    filePath: string,
+    merge: () => boolean,
+    value: () => unknown,
+    label: string,
+    onSaved?: () => void,
+  ): boolean => {
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     } catch {
@@ -690,7 +726,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           logger?.warn(`cross_scope_chats.${label}_save_failed`, { error: "the file could not be read, so it was left as it is" });
           return false;
         }
-        return persist(filePath, value(), label);
+        const ok = persist(filePath, value(), label);
+        if (ok) onSaved?.();
+        return ok;
       }, { logger, event: `cross_scope_chats.${label}_lock_timeout`, strict: true });
     } catch (error) {
       logger?.warn(`cross_scope_chats.${label}_save_failed`, { error: errorMessage(error) });
@@ -812,6 +850,219 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return false;
     }
     return at >= since;
+  };
+  /**
+   * Parents whose mirrored cards were pruned on delete; stops stale heartbeats/re-opens
+   * from reviving `activeMirroredCards`, persisted across brain restarts for `REMOTE_CHILD_UNUSED_MS`.
+   * Healed entries persist `clearedAt >= deletedAt` so sibling brains sharing `stateDir`
+   * converge via last-writer-wins instead of resurrecting cleared tombstones.
+   */
+  const MAX_DELETED_PARENTS = 1024;
+  type DeletedParentEntry = { gen: number; deletedAt: number; clearedAt?: number; firstSeenAt: number };
+  const deletedParents = new Map<string, DeletedParentEntry>();
+  let nextDeletedParentGen = 0;
+  let deletedParentsLoaded = false;
+  let deletedParentsDirty = false;
+  let deletedParentsFileStamp: string | null = null;
+  let deletedParentsCorruptStamp: string | null = null;
+  const pendingTombstonedOpens = new Map<string, symbol>();
+  const readFileStamp = (filePath: string): string | null => {
+    try {
+      const stat = fs.statSync(filePath);
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "" : null;
+    }
+  };
+  const mergeDeletedParentsFromDisk = (options?: { setAside?: boolean }): boolean => {
+    const stampBefore = readFileStamp(deletedParentsPath);
+    const rawOnDisk = readSharedJsonArray(deletedParentsPath);
+    let onDisk: unknown[] | null;
+    if (rawOnDisk === "unreadable") {
+      onDisk = null;
+    } else if (rawOnDisk === "corrupt") {
+      if (options?.setAside === true) {
+        const aside = setAsideCorruptFile(deletedParentsPath, now());
+        logger?.warn("cross_scope_chats.deleted_parents_file_corrupt", { setAside: aside !== null });
+        onDisk = aside ? [] : null;
+      } else {
+        // Schedule lock-guarded repair on the next pump/shutdown without re-parsing the same corrupt file on every check.
+        deletedParentsDirty = true;
+        deletedParentsCorruptStamp = stampBefore;
+        onDisk = null;
+      }
+    } else {
+      onDisk = rawOnDisk;
+    }
+    if (!onDisk) return false;
+    const at = now();
+    type Candidate = { parentSessionId: string; deletedAt: number; clearedAt?: number; firstSeenAt: number; gen: number | null; order: number };
+    const merged = new Map<string, Candidate>();
+    for (const [parentSessionId, entry] of deletedParents) {
+      if (at - deletedParentEffectiveAt(entry) < REMOTE_CHILD_UNUSED_MS) {
+        merged.set(parentSessionId, {
+          parentSessionId,
+          deletedAt: entry.deletedAt,
+          ...(entry.clearedAt !== undefined ? { clearedAt: entry.clearedAt } : {}),
+          firstSeenAt: entry.firstSeenAt,
+          gen: entry.gen,
+          order: entry.gen,
+        });
+      }
+    }
+    for (const raw of onDisk) {
+      const record = readDeletedParent(raw);
+      if (!record) continue;
+      const existing = merged.get(record.parentSessionId);
+      if (!existing) {
+        const candidate: Candidate = {
+          parentSessionId: record.parentSessionId,
+          deletedAt: record.deletedAt,
+          ...(record.clearedAt !== undefined ? { clearedAt: record.clearedAt } : {}),
+          firstSeenAt: at,
+          gen: null,
+          order: 0,
+        };
+        if (at - deletedParentEffectiveAt(candidate) < REMOTE_CHILD_UNUSED_MS) {
+          merged.set(record.parentSessionId, candidate);
+        }
+        continue;
+      }
+      const nextDeletedAt = Math.max(existing.deletedAt, record.deletedAt);
+      const bestClearedAt = existing.clearedAt === undefined
+        ? record.clearedAt
+        : record.clearedAt === undefined
+          ? existing.clearedAt
+          : Math.max(existing.clearedAt, record.clearedAt);
+      const nextClearedAt = bestClearedAt !== undefined && bestClearedAt >= nextDeletedAt ? bestClearedAt : undefined;
+      const diskAdvanced = record.deletedAt > existing.deletedAt
+        || (record.clearedAt !== undefined && (existing.clearedAt === undefined || record.clearedAt > existing.clearedAt));
+      // Bump `gen` only when the disk carries a strictly newer active delete so
+      // in-flight heals for unchanged tombstones are never falsely superseded.
+      const becameNewerActiveDelete = nextClearedAt === undefined && record.deletedAt > existing.deletedAt;
+      const nextCandidate: Candidate = {
+        parentSessionId: record.parentSessionId,
+        deletedAt: nextDeletedAt,
+        ...(nextClearedAt !== undefined ? { clearedAt: nextClearedAt } : {}),
+        firstSeenAt: diskAdvanced ? at : existing.firstSeenAt,
+        gen: becameNewerActiveDelete ? null : existing.gen,
+        order: existing.order,
+      };
+      if (at - deletedParentEffectiveAt(nextCandidate) < REMOTE_CHILD_UNUSED_MS) {
+        merged.set(record.parentSessionId, nextCandidate);
+      } else {
+        merged.delete(record.parentSessionId);
+      }
+    }
+    const kept = [...merged.values()]
+      .sort((a, b) => (deletedParentEffectiveAt(a) - deletedParentEffectiveAt(b)) || (a.order - b.order))
+      .slice(-MAX_DELETED_PARENTS);
+    deletedParents.clear();
+    for (const entry of kept) {
+      deletedParents.set(entry.parentSessionId, {
+        gen: entry.gen ?? ++nextDeletedParentGen,
+        deletedAt: entry.deletedAt,
+        ...(entry.clearedAt !== undefined ? { clearedAt: entry.clearedAt } : {}),
+        firstSeenAt: entry.firstSeenAt,
+      });
+    }
+    deletedParentsLoaded = true;
+    deletedParentsFileStamp = stampBefore;
+    deletedParentsCorruptStamp = null;
+    return true;
+  };
+  if (!mergeDeletedParentsFromDisk()) {
+    logger?.warn("cross_scope_chats.deleted_parents_load_failed", { error: "the file could not be read at startup; will retry" });
+  }
+  const syncDeletedParentsFromDiskIfChanged = (): void => {
+    const stamp = readFileStamp(deletedParentsPath);
+    if (stamp !== null && deletedParentsCorruptStamp !== null && stamp === deletedParentsCorruptStamp) return;
+    if (deletedParentsLoaded && stamp !== null && stamp === deletedParentsFileStamp) return;
+    mergeDeletedParentsFromDisk({ setAside: false });
+  };
+  const saveDeletedParents = (): boolean =>
+    lockedSave(
+      deletedParentsPath,
+      () => mergeDeletedParentsFromDisk({ setAside: true }),
+      () => [...deletedParents.entries()].map(([parentSessionId, entry]): DeletedParentRecord => ({
+        parentSessionId,
+        deletedAt: entry.deletedAt,
+        ...(entry.clearedAt !== undefined ? { clearedAt: entry.clearedAt } : {}),
+      })),
+      "deleted_parents",
+      () => {
+        // Capture the stamp while still holding the file lock so a sibling write
+        // right after release can never be mistaken for our own save.
+        deletedParentsDirty = false;
+        deletedParentsLoaded = true;
+        deletedParentsCorruptStamp = null;
+        deletedParentsFileStamp = readFileStamp(deletedParentsPath);
+      },
+    );
+  const deletedParentGen = (trimmedParentId: string): number | undefined => {
+    if (!trimmedParentId) return undefined;
+    syncDeletedParentsFromDiskIfChanged();
+    const entry = deletedParents.get(trimmedParentId);
+    if (!entry) return undefined;
+    if (now() - deletedParentEffectiveAt(entry) >= REMOTE_CHILD_UNUSED_MS) {
+      deletedParents.delete(trimmedParentId);
+      return undefined;
+    }
+    return entry.clearedAt === undefined ? entry.gen : undefined;
+  };
+  const recordDeletedParents = (parents: Iterable<string>): void => {
+    syncDeletedParentsFromDiskIfChanged();
+    const at = now();
+    let changed = false;
+    for (const id of parents) {
+      const trimmed = id.trim();
+      if (!trimmed) continue;
+      const existing = deletedParents.get(trimmed);
+      // Beat any prior `deletedAt` or `clearedAt` by at least 1 ms so a same-ms
+      // re-delete or delete->heal->delete under a frozen/stepped-back clock
+      // stays strictly newer than sibling heals on merge.
+      const nextDeletedAt = Math.max(
+        at,
+        existing ? existing.deletedAt + 1 : -Infinity,
+        existing?.clearedAt !== undefined ? existing.clearedAt + 1 : -Infinity,
+      );
+      deletedParents.delete(trimmed);
+      deletedParents.set(trimmed, { gen: ++nextDeletedParentGen, deletedAt: nextDeletedAt, firstSeenAt: at });
+      changed = true;
+    }
+    if (!changed) return;
+    for (const [id, entry] of deletedParents) {
+      if (at - deletedParentEffectiveAt(entry) >= REMOTE_CHILD_UNUSED_MS) deletedParents.delete(id);
+    }
+    while (deletedParents.size > MAX_DELETED_PARENTS) {
+      const oldest = deletedParents.keys().next().value;
+      if (oldest === undefined) break;
+      deletedParents.delete(oldest);
+    }
+    deletedParentsDirty = true;
+    saveDeletedParents();
+  };
+  const clearDeletedParent = (parentSessionId: string): void => {
+    const trimmed = parentSessionId.trim();
+    if (!trimmed) return;
+    syncDeletedParentsFromDiskIfChanged();
+    const existing = deletedParents.get(trimmed);
+    if (!existing || existing.clearedAt !== undefined) return;
+    // Stamp `clearedAt` with the observed `deletedAt` (not `now()`) so a heal
+    // never erases a sibling brain's newer delete and still wins under clock step-back.
+    deletedParents.delete(trimmed);
+    deletedParents.set(trimmed, {
+      gen: existing.gen,
+      deletedAt: existing.deletedAt,
+      clearedAt: existing.deletedAt,
+      firstSeenAt: now(),
+    });
+    deletedParentsDirty = true;
+    saveDeletedParents();
+  };
+  const isTombstoneSuperseded = (trimmedParentId: string, tombGen: number): boolean => {
+    const currentGen = deletedParentGen(trimmedParentId);
+    return currentGen !== undefined && currentGen !== tombGen;
   };
   const cardSender = deps.deliverRemoteCard
     ? createRemoteCardSender({
@@ -950,6 +1201,27 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return null;
   };
 
+  /** Non-blocked scopes that have a readable transcript file for `sessionId` on disk. Never boots. */
+  const findChatsOnDisk = (sessionId: string): ExternalChatScope[] => {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return [];
+    const matches: ExternalChatScope[] = [];
+    if (deps.botsScope) {
+      const layout = resolveAdeLayout(deps.botsScope.stateRoot);
+      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
+        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
+      if (onDisk) matches.push({ kind: "bots" });
+    }
+    for (const record of deps.projectRegistry.list()) {
+      // A refused project's transcripts are not stat'd here, on the brain's thread.
+      if (deps.scopeRegistry.isOpenBlocked(record.projectId)) continue;
+      const layout = resolveAdeLayout(record.rootPath);
+      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
+        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
+      if (onDisk) matches.push({ kind: "project", projectId: record.projectId });
+    }
+    return matches;
+  };
+
   /**
    * Where a chat id lives on this machine, for another machine (or this CLI)
    * asking "do you have it?". Booted scopes first, then each project's
@@ -963,36 +1235,22 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       const located = await locateChat(sessionId, { boot: false });
       if (located) return located.scope;
     }
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return null;
-    if (deps.botsScope) {
-      const layout = resolveAdeLayout(deps.botsScope.stateRoot);
-      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
-        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
-      if (onDisk) return { kind: "bots" };
-    }
-    for (const record of deps.projectRegistry.list()) {
-      // A refused project's transcripts are not stat'd here, on the brain's thread.
-      if (deps.scopeRegistry.isOpenBlocked(record.projectId)) continue;
-      const layout = resolveAdeLayout(record.rootPath);
-      const onDisk = resolveReadableHistoryPath(path.join(layout.chatTranscriptsDir, `${sessionId}.jsonl`))
-        ?? resolveReadableHistoryPath(path.join(layout.transcriptsDir, `${sessionId}.chat.jsonl`));
-      if (onDisk) return { kind: "project", projectId: record.projectId };
-    }
-    return null;
+    return findChatsOnDisk(sessionId)[0] ?? null;
   };
 
   /**
    * Finds `sessionId` in booted scopes first; when missed (e.g. after a
-   * machine restart/sleep or unloaded project scope), looks it up on disk via
-   * `findChat` (falling back to `hint`) and boots only that non-blocked scope.
+   * machine restart/sleep or unloaded project scope), boots each matching
+   * non-blocked on-disk scope first and then falls back to `hint`.
    *
-   * Returns `null` only when absence is confirmed (no scope on disk without
-   * open-blocked projects, or the discovered scope booted cleanly without the
-   * row). Returns `undefined` when reachability is indeterminate (open-blocked
-   * project or transient boot error) so callers (`resolveParentAfterCall` failing
-   * open, `acceptRemoteCardAnswer` returning `"failed"`, and
-   * `respondToExternalChildPendingInput` throwing a retryable error) never
-   * mistake an unbootable scope for a deleted chat.
+   * Returns `null` only when absence is confirmed (no matching scope had the
+   * row and no unchecked scope is open-blocked). Returns `undefined` when
+   * reachability is indeterminate (open-blocked project or transient boot
+   * error) so callers (`resolveParentAfterCall` failing open, `deliverLocally`
+   * and `acceptRemoteCardAnswer` returning `"failed"`, `cloudLaunchParents`
+   * rejecting without marking orphaned, and `respondToExternalChildPendingInput`
+   * throwing a retryable error) never mistake an unbootable scope for a deleted
+   * chat.
    */
   const locateChatBootingIfFound = async (
     sessionId: string,
@@ -1000,55 +1258,72 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   ): Promise<{ scope: ExternalChatScope; runtime: AdeRuntime } | null | undefined> => {
     const booted = await locateChat(sessionId, { boot: false, hint });
     if (booted) return booted;
-    const discovered = (await findChat(sessionId, { skipBootedLookup: true })) ?? hint ?? null;
-    if (!discovered) {
-      return deps.projectRegistry.list().some((record) => deps.scopeRegistry.isOpenBlocked(record.projectId))
-        ? undefined
-        : null;
-    }
-    if (discovered.kind === "project") {
-      if (deps.scopeRegistry.isOpenBlocked(discovered.projectId)) return undefined;
+    const bootScope = async (
+      scope: ExternalChatScope,
+    ): Promise<{ scope: ExternalChatScope; runtime: AdeRuntime } | null | undefined> => {
+      if (scope.kind === "project") {
+        if (deps.scopeRegistry.isOpenBlocked(scope.projectId)) return undefined;
+        try {
+          const opened = await deps.scopeRegistry.get(scope.projectId);
+          return hasChat(opened.runtime, sessionId) ? { scope, runtime: opened.runtime } : null;
+        } catch (error: unknown) {
+          logger?.warn("cross_scope_chats.locate_boot_failed", {
+            sessionId,
+            projectId: scope.projectId,
+            error: errorMessage(error),
+          });
+          return undefined;
+        }
+      }
+      if (scope.kind === "bots") {
+        if (!deps.botsScope) return null;
+        try {
+          const runtime = await deps.botsScope.runtimeForDelivery();
+          return hasChat(runtime, sessionId) ? { scope, runtime } : null;
+        } catch (error: unknown) {
+          logger?.warn("cross_scope_chats.locate_boot_failed", {
+            sessionId,
+            scope: "bots",
+            error: errorMessage(error),
+          });
+          return undefined;
+        }
+      }
+      if (!deps.personalChatScope) return null;
       try {
-        const scope = await deps.scopeRegistry.get(discovered.projectId);
-        if (hasChat(scope.runtime, sessionId)) return { scope: discovered, runtime: scope.runtime };
+        const runtime = await deps.personalChatScope.runtimeForDelivery();
+        return hasChat(runtime, sessionId) ? { scope, runtime } : null;
       } catch (error: unknown) {
         logger?.warn("cross_scope_chats.locate_boot_failed", {
           sessionId,
-          projectId: discovered.projectId,
+          scope: "personal",
           error: errorMessage(error),
         });
         return undefined;
       }
-      return (await locateChat(sessionId, { boot: false })) ?? null;
+    };
+    const candidates = findChatsOnDisk(sessionId);
+    if (hint && !candidates.some((candidate) => sameExternalChatScope(candidate, hint))) {
+      candidates.push(hint);
     }
-    if (discovered.kind === "bots") {
-      if (!deps.botsScope) return undefined;
-      try {
-        const runtime = await deps.botsScope.runtimeForDelivery();
-        if (hasChat(runtime, sessionId)) return { scope: discovered, runtime };
-      } catch (error: unknown) {
-        logger?.warn("cross_scope_chats.locate_boot_failed", {
-          sessionId,
-          scope: "bots",
-          error: errorMessage(error),
-        });
+    let indeterminate = false;
+    for (const candidate of candidates) {
+      const result = await bootScope(candidate);
+      if (result) return result;
+      if (result === undefined) indeterminate = true;
+    }
+    if (indeterminate) return undefined;
+    const rechecked = await locateChat(sessionId, { boot: false });
+    if (rechecked) return rechecked;
+    const hintUnconfigured = !hint
+      || (hint.kind === "bots" && !deps.botsScope)
+      || (hint.kind === "personal" && !deps.personalChatScope);
+    if (hintUnconfigured) {
+      if (deps.projectRegistry.list().some((record) => deps.scopeRegistry.isOpenBlocked(record.projectId))) {
         return undefined;
       }
-      return (await locateChat(sessionId, { boot: false })) ?? null;
     }
-    if (!deps.personalChatScope) return undefined;
-    try {
-      const runtime = await deps.personalChatScope.runtimeForDelivery();
-      if (hasChat(runtime, sessionId)) return { scope: discovered, runtime };
-    } catch (error: unknown) {
-      logger?.warn("cross_scope_chats.locate_boot_failed", {
-        sessionId,
-        scope: "personal",
-        error: errorMessage(error),
-      });
-      return undefined;
-    }
-    return (await locateChat(sessionId, { boot: false })) ?? null;
+    return null;
   };
 
   /** The registered bots or project scope matching `rootPath`, or null when unregistered. */
@@ -1203,6 +1478,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       void pump();
     }
     let movedCards = 0;
+    clearDeletedParent(to);
     const oldParentScope = externalChatContext(from)?.scope ?? null;
     for (const [key, card] of [...activeMirroredCards]) {
       if (card.parentSessionId !== from) continue;
@@ -1323,17 +1599,56 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return forwarded.result;
   };
 
+  const hasUnbootedScopeOnDisk = async (
+    sessionId: string,
+    hint: ExternalChatScope | null,
+  ): Promise<boolean> => {
+    if (hint?.kind === "project" && deps.scopeRegistry.isOpenBlocked(hint.projectId)) return true;
+    for (const scope of findChatsOnDisk(sessionId)) {
+      const runtime = scope.kind === "project"
+        ? (await deps.scopeRegistry.getIfBooted(scope.projectId)?.catch(() => null))?.runtime ?? null
+        : scope.kind === "bots"
+          ? await deps.botsScope?.peekRuntime()?.catch(() => null) ?? null
+          : await deps.personalChatScope?.peekRuntime()?.catch(() => null) ?? null;
+      // If the scope finished booting concurrently after `locateChat` missed it
+      // and actually holds `sessionId`, treat as pending so retry heals instead
+      // of permanently deleting the card.
+      if (!runtime || hasChat(runtime, sessionId)) return true;
+    }
+    return false;
+  };
+
+  const deliverToRuntimeAndHeal = async (
+    runtime: AdeRuntime,
+    parentSessionId: string,
+    wake: ExternalParentWakePayload,
+    tombGenBefore: number | undefined,
+  ): Promise<ExternalWakeDeliveryResult> => {
+    const result = await runtime.agentChatService!.deliverExternalChildCompletion({ ...wake, parentSessionId });
+    const trimmedParentId = parentSessionId.trim();
+    if (
+      (result === "delivered" || result === "pending")
+      && tombGenBefore !== undefined
+      && deletedParentGen(trimmedParentId) === tombGenBefore
+    ) {
+      clearDeletedParent(trimmedParentId);
+    }
+    return result;
+  };
+
   const deliverLocally = async (
     parentSessionId: string,
     wake: ExternalParentWakePayload,
     hint: ExternalChatScope | null,
     childProjectRoot?: string,
   ): Promise<ExternalWakeDeliveryResult> => {
-    const located = await locateChat(parentSessionId, { boot: true, hint });
+    const tombGenBefore = deletedParentGen(parentSessionId.trim());
+    const located = await locateChatBootingIfFound(parentSessionId, hint);
     if (!located?.runtime.agentChatService) {
-      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot) ?? "parent_gone";
+      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot)
+        ?? (located === undefined ? "failed" : "parent_gone");
     }
-    return await located.runtime.agentChatService.deliverExternalChildCompletion({ ...wake, parentSessionId });
+    return await deliverToRuntimeAndHeal(located.runtime, parentSessionId, wake, tombGenBefore);
   };
 
   /**
@@ -1554,9 +1869,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return "refused";
     }
     const parentSessionId = child.parentChatSessionId;
-    bindFromReport(child, record.fromMachineKey);
+    const trimmedParentId = parentSessionId.trim();
     const key = mirroredCardKey(parentSessionId, card.childSessionId, card.childItemId);
     if (card.kind === "resolved") {
+      pendingTombstonedOpens.delete(key);
+      bindFromReport(child, record.fromMachineKey);
       const existing = activeMirroredCards.get(key);
       if (deleteMirroredCard(key)) {
         const sanitizedAnswers = card.resolution === "accepted" && existing
@@ -1573,6 +1890,30 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       }
       return "delivered";
     }
+    const tombGen = deletedParentGen(trimmedParentId);
+    if (tombGen !== undefined) {
+      const token = Symbol();
+      pendingTombstonedOpens.set(key, token);
+      let liveParent: Awaited<ReturnType<typeof locateChat>>;
+      let unbootedOnDisk = false;
+      let stillCurrent = false;
+      try {
+        liveParent = await locateChat(trimmedParentId, { boot: false, hint: child.parentScope });
+        if (!liveParent?.runtime.agentChatService) {
+          unbootedOnDisk = await hasUnbootedScopeOnDisk(trimmedParentId, child.parentScope);
+        }
+        stillCurrent = pendingTombstonedOpens.get(key) === token;
+      } finally {
+        if (pendingTombstonedOpens.get(key) === token) pendingTombstonedOpens.delete(key);
+      }
+      if (!stillCurrent) return "delivered";
+      if (isTombstoneSuperseded(trimmedParentId, tombGen)) return "parent_gone";
+      if (!liveParent?.runtime.agentChatService) return unbootedOnDisk ? "pending" : "parent_gone";
+      clearDeletedParent(trimmedParentId);
+    } else {
+      pendingTombstonedOpens.delete(key);
+    }
+    bindFromReport(child, record.fromMachineKey);
     if (!child.machineKey) return "pending";
     // Said again every few minutes while open, so a child waiting on the person stays counted.
     noteRemoteChildWorking(child.childSessionId, true);
@@ -1743,6 +2084,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     wake: ExternalParentWakePayload,
     childProjectRoot?: string,
   ): Promise<ExternalWakeDeliveryResult> => {
+    const tombGenBefore = deletedParentGen(parentSessionId.trim());
     let runtime: AdeRuntime | null = null;
     try {
       runtime = scope.kind === "personal"
@@ -1758,7 +2100,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     if (!runtime?.agentChatService) return "failed";
     if (hasChat(runtime, parentSessionId)) {
-      return await runtime.agentChatService.deliverExternalChildCompletion({ ...wake, parentSessionId });
+      return await deliverToRuntimeAndHeal(runtime, parentSessionId, wake, tombGenBefore);
     }
     // Not in the pinned scope. The pin came from a path match against the
     // project registry, which can miss (a project re-registered under another
@@ -1768,7 +2110,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (!located?.runtime.agentChatService) {
       return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot) ?? "parent_gone";
     }
-    return await located.runtime.agentChatService.deliverExternalChildCompletion({ ...wake, parentSessionId });
+    return await deliverToRuntimeAndHeal(located.runtime, parentSessionId, wake, tombGenBefore);
   };
 
   const noteOnChild = async (entry: OutboxEntry, reason: ExternalWakeUndeliveredReason): Promise<void> => {
@@ -2348,6 +2690,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
 
   const prunePartsForParents = (parents: ReadonlySet<string>): void => {
     deps.onDeleteParents?.([...parents]);
+    recordDeletedParents(parents);
     pruneActiveMirroredCards(parents);
     // Another brain on this home may have recorded a child since this one read the file.
     mergeChildrenFromDisk();
@@ -2393,8 +2736,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     pruneMirroredCardsForDeletedParents(parentSessionIds) {
       const parents = parentSetOf(parentSessionIds);
       if (!parents.size) return;
+      recordDeletedParents(parents);
       pruneActiveMirroredCards(parents);
     },
+    clearDeletedParent,
     async localLineageOfRemoteChild(foreignSessionId) {
       const childSessionId = parseForeignCallerSessionId(foreignSessionId)?.chatSessionId;
       const machineKey = externalChatContext(foreignSessionId)?.machineKey;
@@ -2463,7 +2808,44 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         if (machineKey && foreign.chatSessionId) cardSender?.push(event, { machineKey, parentChatSessionId: foreign.chatSessionId });
         return;
       }
+      const trimmedParentId = event.parentSessionId.trim();
       const cardKey = mirroredCardKey(event.parentSessionId, event.childSessionId, event.childItemId);
+      const tombGen = event.kind === "open" ? deletedParentGen(trimmedParentId) : undefined;
+      if (event.kind === "open" && tombGen !== undefined) {
+        const token = Symbol();
+        pendingTombstonedOpens.set(cardKey, token);
+        void locateChat(trimmedParentId, { boot: false, hint: externalChatContext(event.parentSessionId)?.scope ?? null })
+          .then((liveParent) => {
+            if (pendingTombstonedOpens.get(cardKey) !== token || isTombstoneSuperseded(trimmedParentId, tombGen)) return;
+            if (!liveParent?.runtime.agentChatService) return;
+            clearDeletedParent(trimmedParentId);
+            const at = now();
+            const existing = activeMirroredCards.get(cardKey);
+            activeMirroredCards.set(cardKey, {
+              ...event,
+              openedAt: existing?.openedAt ?? at,
+              lastSeenAt: at,
+              ...(existing?.shownRuntime ? { shownRuntime: existing.shownRuntime } : {}),
+            });
+            const accepted: boolean | void = liveParent.runtime.agentChatService.receiveExternalChildPendingInput?.(event);
+            const active = activeMirroredCards.get(cardKey);
+            if (accepted !== false && active) active.shownRuntime = new WeakRef(liveParent.runtime);
+            else if (active) delete active.shownRuntime;
+          })
+          .catch((error: unknown) => {
+            deps.logger?.warn("cross_scope_chats.mirror_child_card_failed", {
+              parentSessionId: event.parentSessionId,
+              childSessionId: event.childSessionId,
+              kind: event.kind,
+              error: errorMessage(error),
+            });
+          })
+          .finally(() => {
+            if (pendingTombstonedOpens.get(cardKey) === token) pendingTombstonedOpens.delete(cardKey);
+          });
+        return;
+      }
+      pendingTombstonedOpens.delete(cardKey);
       if (event.kind === "open") {
         const at = now();
         const existing = activeMirroredCards.get(cardKey);
@@ -2824,6 +3206,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     start(): void {
       if (timer) return;
       timer = setInterval(() => {
+        if (deletedParentsDirty) saveDeletedParents();
         void pump();
         void cardSender?.retryDue();
       }, PUMP_INTERVAL_MS);
@@ -2833,10 +3216,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     stop(): void {
       if (timer) clearInterval(timer);
       timer = null;
+      if (deletedParentsDirty) saveDeletedParents();
+      deletedParentsDirty = false;
+      deletedParentsLoaded = false;
+      deletedParentsFileStamp = null;
+      deletedParentsCorruptStamp = null;
       activeMirroredCards.clear();
       pendingAnsweredMirroredCards.clear();
       reboundParents.clear();
       cascadeDeletedParents.clear();
+      deletedParents.clear();
+      pendingTombstonedOpens.clear();
       cardSender?.clear();
     },
   };

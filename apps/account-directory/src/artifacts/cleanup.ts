@@ -1,5 +1,5 @@
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
-import { deletedAccountKey } from "../cloud/accountDeletion";
+import { deletedAccountKey } from "../cloud/deletedAccount";
 import { artifacts, DeletionRefusedError, deleteRepository, missing, type ArtifactsEnv } from "./binding";
 import { CREATION_GRACE_MS } from "./contract";
 import { inventory, isManifest, uniqueSaves, verifyDestination, type Manifest } from "./manifest";

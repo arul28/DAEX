@@ -257,7 +257,7 @@ describe("ADE Cloud account", () => {
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/idle`)).status).toBe(200);
     }, 1000],
     ["two deletes at once", async () => {
-      harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(200); } });
+      harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(409); } });
       expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(200);
       expect(computer(harness).status).toBe("deleted");
     }, 1000],
@@ -3504,6 +3504,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     seedComputer(harness);
     provide(harness);
     const secret = Buffer.from("clerk-webhook-secret-for-this-test");
+    clock = dayStart + 11 * HOUR;
     for (let index = 0; index < signups; index += 1) {
       const body = JSON.stringify({ type: "user.created", data: { id: `user_burst_${index}`, created_at: dayStart + 10 * HOUR + index * 10 * 60_000 }, event_attributes: { http_request: { client_ip: "203.0.113.9", user_agent: "x" } } });
       const timestamp = String(Math.floor(Date.now() / 1000));
@@ -10358,14 +10359,14 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     expect(await started.json()).toEqual(expect.objectContaining({ freeId: FREE, instanceId: INSTANCE, laneId: "lane-1", state: "checking", cancellable: true }));
     // The same id again answers the same free.
     expect((await start()).status).toBe(200);
+    let wake: Response | null = null; // Nothing starts on it while it goes.
+    harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { wake = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {}); } });
     await drive();
-
+    expect(wake!.status).toBe(409);
     expect(await record()).toEqual(expect.objectContaining({ state: "done", laneKept: true, branchRef: "ade/fix-login", error: null }));
     // Nothing deleted before the push and the check after it.
-    const push = ran.findIndex((command) => command.includes("ade cloud push-work"));
-    const check = ran.findIndex((command) => command.includes("ade cloud work-state"));
-    expect(push).toBeGreaterThan(-1);
-    expect(check).toBeGreaterThan(push);
+    const [push, check] = ["push-work", "work-state"].map((verb) => ran.findIndex((command) => command.includes(`ade cloud ${verb}`))) as [number, number];
+    expect([push > -1, check > push]).toEqual([true, true]);
     expect(harness.net.instances.has(INSTANCE)).toBe(false);
     expect(computer(harness).deleted_at).not.toBeNull();
     expect(await keptLanes()).toEqual([expect.objectContaining({ laneId: "lane-1", branchRef: "ade/fix-login" })]);

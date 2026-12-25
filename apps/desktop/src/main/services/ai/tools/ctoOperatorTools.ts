@@ -41,7 +41,6 @@ import {
   showFileAsCtoProof,
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
-import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
 import { createEventWaitSchema } from "../../chat/eventWaitInput";
 import { CHAT_WAIT_EVENTS, type EventWaitApi } from "../../../../shared/chatEventWait";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
@@ -550,10 +549,16 @@ const laneMachineArgSchema = machineArgSchema.describe(
   + "The person approves it in this chat, with the size and its credits rate.",
 );
 
+/** A tier, a size's own id, or its kind and memory (`cloudSizeOfWord`): the brain that starts the lane reads it against the account's sizes. */
 const cloudSizeArgSchema = z
-  .enum(CLOUD_TIER_IDS as unknown as [CloudTierId, ...CloudTierId[]])
+  .string()
+  .regex(/^(?:small|medium|large|xlarge|(?:c|vm)-\d{1,3}x\d{1,4}|(?:standard|full)(?:-\d{1,4}gb)?|\d{1,4}gb)$/)
   .optional()
-  .describe("machine \"cloud\" only: the computer's size. Omit for the person's saved size. Large or X-Large only for Android or Docker.");
+  .describe(
+    "machine \"cloud\" only: the computer's size. Omit for the person's saved size. small, medium, large or xlarge; "
+    + "or a kind with its memory (\"standard-16gb\", \"full-32gb\"), when DAEX Cloud offers it (a refusal lists the sizes). "
+    + "A full computer (Large, X-Large) only for Android, Docker or a Windows VM.",
+  );
 
 /** The home machine's own clamp on one action call: the approval card can outlast it, and the launch goes on. */
 const CLOUD_LANE_START_TIMEOUT_MS = 180_000;
@@ -1355,7 +1360,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
    * the approval card (or a saved always-allow rule) decides. Returns as
    * soon as the launch starts; the computer, the clone and the chat follow.
    */
-  const startCloudLane = async (launch: Record<string, unknown>, size: CloudTierId | undefined, project?: string | null) => {
+  const startCloudLane = async (launch: Record<string, unknown>, size: string | undefined, project?: string | null) => {
     const cross = deps.crossMachine;
     if (!cross) {
       throw new Error("A lane on DAEX Cloud starts where DAEX runs in the background. Ask the person to start it in the DAEX app (Run on: DAEX Cloud).");
@@ -2437,11 +2442,16 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "waitForEvent", () => core({
     description: "Wake this chat once on a connected GitHub or Linear event or a new private webhook URL. "
-      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. Returns immediately. "
+      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. "
+      + "For a GitHub Actions workflow run use event github.workflow_run_completed with at least one of runId, workflow, branch, or sha. Returns immediately. "
       + "End the turn. No cron, repeated checks or saved automation needed. A webhook URL is private and accepts one unsigned callback.",
     inputSchema: createEventWaitSchema.omit({ sessionId: true }).extend({
       event: z.enum(CHAT_WAIT_EVENTS as [string, ...string[]]),
       numbers: createEventWaitSchema.shape.numbers.describe("GitHub PR or issue numbers in this project."),
+      runId: createEventWaitSchema.shape.runId.describe("GitHub Actions workflow run ID (decimal string) for github.workflow_run_completed."),
+      workflow: createEventWaitSchema.shape.workflow.describe("Workflow display name, path, or filename (e.g. ci.yml) for github.workflow_run_completed."),
+      branch: createEventWaitSchema.shape.branch.describe("Exact branch name for github.workflow_run_completed."),
+      sha: createEventWaitSchema.shape.sha.describe("Commit SHA (7-40 hex chars) for github.workflow_run_completed."),
       issue: createEventWaitSchema.shape.issue.describe("Linear issue ID or identifier."),
       state: createEventWaitSchema.shape.state.describe("New Linear status."),
       prompt: createEventWaitSchema.shape.prompt.describe("What to do on waking."),

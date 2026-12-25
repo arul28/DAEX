@@ -6,14 +6,15 @@ import {
   claimPeriodicRun,
   contentLengthExceedsLimit,
   type CursorRow,
-  DEFAULT_RETENTION_DAYS,
   hasValidGitHubSignatureShape,
   isRecord,
   json,
+  pageStartSql,
   parseLimit,
   parseSequenceCursor,
   quotaAddress,
   readBodyWithinLimit,
+  readPageAfter,
   readString,
   type RelayEnv,
   runAfterResponse,
@@ -23,6 +24,7 @@ import {
 } from "./shared";
 import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
 import { authenticateAccount, readBearerToken } from "./auth";
+import { pruneEventsAfterDelivery } from "./eventRetention";
 import { logCloudflareTransient } from "../../worker-common/src/cloudflareTransient";
 
 type CursorCloudEventRow = {
@@ -396,18 +398,6 @@ export async function handleCursorRegister(request: Request, env: RelayEnv): Pro
   return json({ ok: true, secretId: id });
 }
 
-async function pruneOldCursorEvents(env: RelayEnv): Promise<void> {
-  // Retention is measured in days; sweeping on every webhook only adds D1 reads/writes.
-  if (!claimPeriodicRun(env.DB, "prune-cursor-events", 10 * 60 * 1000)) return;
-  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-  const retentionDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
-  await env.DB
-    .prepare("delete from cursor_events where received_at < ?")
-    .bind(cutoff)
-    .run();
-}
-
 export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   if (contentLengthExceedsLimit(request.headers, MAX_CURSOR_WEBHOOK_BODY_BYTES)) {
@@ -503,7 +493,7 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
         `)
         .bind(matchedSecret.id, matchedSecret.id, MAX_CURSOR_STORED_EVENTS_PER_SECRET)
         .run(),
-      pruneOldCursorEvents(env),
+      pruneEventsAfterDelivery(env, "cursor_events"),
     ], "cursor_background_task_failed");
   }, "cursor_background_task_failed");
   return json({ ok: true, duplicate: false, eventId });
@@ -534,7 +524,7 @@ export async function handleListCursorEvents(request: Request, env: RelayEnv): P
 
   const url = new URL(request.url);
   const limit = parseLimit(url);
-  const after = url.searchParams.get("after")?.trim() || "";
+  let after = url.searchParams.get("after")?.trim() || "";
   const accountPredicate = auth.accountId ? " and account_id = ?" : auth.secretId ? " and secret_id = ?" : "";
   const accountBinding = auth.accountId ? [auth.accountId] : auth.secretId ? [auth.secretId] : [];
   let rows: CursorCloudEventRow[];
@@ -543,16 +533,15 @@ export async function handleListCursorEvents(request: Request, env: RelayEnv): P
   if (after) {
     const sequenceCursor = parseSequenceCursor(after);
     if (sequenceCursor != null) {
-      rows = (await env.DB
+      ({ rows, after } = await readPageAfter<CursorCloudEventRow>(env.DB, "cursor_events", sequenceCursor, env.DB
         .prepare(`
           select rowid as event_seq, event_id, event_type, status, agent_id, received_at, body
             from cursor_events
-           where 1 = 1${accountPredicate} and rowid > ?
+           where 1 = 1${accountPredicate} and rowid > ${pageStartSql("cursor_events")}
            order by rowid asc
            limit ?
         `)
-        .bind(...accountBinding, sequenceCursor, limit)
-        .all<CursorCloudEventRow>()).results ?? [];
+        .bind(...accountBinding, sequenceCursor, sequenceCursor, limit)));
     } else {
       const cursor = await env.DB
         .prepare(`select rowid as event_seq, event_id from cursor_events where 1 = 1${accountPredicate} and event_id = ? limit 1`)

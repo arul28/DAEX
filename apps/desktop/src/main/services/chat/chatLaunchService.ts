@@ -1026,9 +1026,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
 
   const runEnvironmentOnce = async (record: LaunchRecord): Promise<EnvironmentOutcome | SetupShort> => {
     const laneId = record.snapshot.laneId;
-    const resumes = record.roomMark?.resumes ?? 0;
+    const mark = record.roomMark ?? null;
+    const resumes = mark?.kind === "memory" ? 0 : mark?.resumes ?? 0;
     // Kept from here on, also through a later run after the disk grew: the person sees why the computer is bigger.
-    const step = record.roomMark?.kind === "memory" ? memoryStep(record.roomMark.to) : null;
+    const step = mark?.kind === "memory" && !mark.checking ? memoryStep(mark.to) : null;
     setStage(record, "environment", "running", {
       ...(step ? { autoSize: { why: "setup_memory" as const, to: step.to } } : {}),
       detail: step
@@ -1221,7 +1222,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // A new grow, a new mark: its own clock and restart count (a regrow during a
     // rerun never spends the last grow's resumes; the grow cap bounds the grows).
     const previousMark = record.roomMark ?? null;
-    record.roomMark = { at: nowIso(), resumes: 0, ...(step ? { kind: "memory" as const, to: step.to } : {}) };
+    record.roomMark = { at: nowIso(), resumes: 0, ...(step ? { kind: "memory" as const, to: step.to, checking: true as const } : {}) };
     setStage(record, "environment", "running", {
       // Not "moving" yet: the server may keep the size (it was picked), and says so.
       detail: step ? cloudAutoSizeSentence("checking", step) : "The disk filled up during setup. Making room…",
@@ -1234,6 +1235,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     publish(record, { persist: false });
     runtime.growInFlight = true;
+    /** The move is asked for: a restart from here on is most likely its own. Written down by the publish that follows. */
+    const moveAsked = (): void => {
+      if (record.roomMark) delete record.roomMark.checking;
+    };
     let room: ChatLaunchEnvironmentRoom | null = null;
     try {
       room = await (memory ? host.moreMemory! : host.makeRoom)({
@@ -1245,12 +1250,14 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
           const stage = stageOf(record, "environment");
           if (!stage || stage.status !== "running") return;
           stage.detail = detail;
+          moveAsked();
           publish(record);
         },
       });
       if (room?.state === "growing") {
         const stage = stageOf(record, "environment");
         if (stage) stage.detail = room.detail;
+        moveAsked();
         publish(record);
         logger.info("chat_launch.environment_making_room", { launchId, kind: memory ? "memory" : "disk" });
         if (await room.ready.catch(() => false)) return true;

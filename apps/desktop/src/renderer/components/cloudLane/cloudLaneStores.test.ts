@@ -4,7 +4,7 @@ import { SAVED_CHATS_MACHINE_PREFIX } from "../../../shared/cloudSavedChats";
 import { cloudTierHoldsDisk, type CloudTier, type CloudTierShape } from "../../../shared/cloudTiers";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { cloudLaneWithoutComputerForBinding } from "./cloudLaneStores";
-import { tierChangeComputerOf, tierChangeDiskLine } from "./cloudTierChangeFacts";
+import { tierChangeComputerOf, tierChangeRefusal } from "./cloudTierChangeFacts";
 
 function kept(laneId: string, formerInstanceId: string, formerMachineKey: string | null): CloudLaneWithoutComputer {
   return {
@@ -65,10 +65,10 @@ describe("the kept lane a chat's machine pin points at", () => {
 
 describe("grandfathered and legacy disks stay allowed on matching sizes (keepsItsDisk parity)", () => {
   const tiers: Record<CloudTier["id"], CloudTier> = {
-    small: { id: "small", label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, adMultiplierMilli: null, diskMaxGb: 12 },
-    medium: { id: "medium", label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, adMultiplierMilli: null, diskMaxGb: 20 },
-    large: { id: "large", label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, adMultiplierMilli: null, diskMaxGb: 48 },
-    xlarge: { id: "xlarge", label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, adMultiplierMilli: null, diskMaxGb: 60 },
+    small: { id: "small", shapeId: "c-2x4", offered: true, label: "Small", type: "default", cpu: 2, memoryGb: 4, multiplierMilli: 0, adMultiplierMilli: null, diskMaxGb: 12 },
+    medium: { id: "medium", shapeId: "c-4x8", offered: true, label: "Medium", type: "default", cpu: 4, memoryGb: 8, multiplierMilli: 1000, adMultiplierMilli: null, diskMaxGb: 20 },
+    large: { id: "large", shapeId: "vm-4x8", offered: true, label: "Large", type: "vm", cpu: 4, memoryGb: 8, multiplierMilli: 2500, adMultiplierMilli: null, diskMaxGb: 48 },
+    xlarge: { id: "xlarge", shapeId: "vm-4x16", offered: true, label: "X-Large", type: "vm", cpu: 4, memoryGb: 16, multiplierMilli: 4000, adMultiplierMilli: null, diskMaxGb: 60 },
   };
   const legacy4x32: CloudTierShape = { type: "vm", cpu: 4, memoryGb: 32 };
   const legacy2x4: CloudTierShape = { type: "vm", cpu: 2, memoryGb: 4 };
@@ -91,7 +91,7 @@ describe("grandfathered and legacy disks stay allowed on matching sizes (keepsIt
     expect(cloudTierHoldsDisk(tiers[toId], diskGb, from)).toBe(fits);
   });
 
-  it("tierChangeComputerOf carries shape facts so tierChangeDiskLine allows legacy vm-4x32 -> X-Large", () => {
+  it("tierChangeComputerOf carries shape facts so tierChangeRefusal allows legacy vm-4x32 -> X-Large", () => {
     const computer = tierChangeComputerOf({
       type: "vm",
       resources: { cpu: 4, memoryGb: 32, diskGb: 100 },
@@ -99,7 +99,7 @@ describe("grandfathered and legacy disks stay allowed on matching sizes (keepsIt
       state: "stopped",
     });
     const from: CloudTierShape = { type: computer.type ?? null, cpu: computer.cpu ?? null, memoryGb: computer.memoryGb ?? null };
-    expect(tierChangeDiskLine({ to: tiers.xlarge, move: false, currentGb: computer.diskGb, from })).toBe("Disk stays 100 GB.");
-    expect(tierChangeDiskLine({ to: tiers.large, move: false, currentGb: computer.diskGb, from })).toContain("up to 48 GB");
+    expect(tierChangeRefusal({ to: tiers.xlarge, computer, from })).toBeNull();
+    expect(tierChangeRefusal({ to: tiers.large, computer, from })).toContain("up to 48 GB");
   });
 });

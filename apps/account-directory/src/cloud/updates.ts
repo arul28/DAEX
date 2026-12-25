@@ -1214,6 +1214,9 @@ async function deferUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> 
   logCloud(isMeteredStatus(computer.status) ? "cloud.update_deferred_signed_out" : "cloud.update_deferred_while_resting", { instanceId: computer.instance_id, template: computer.template_version, status: computer.status });
 }
 
+/** SQL: no server job works on the computer (`notInJobSql`): a rollback restarts it, which would cut a copy, so it waits for the job's end. A move that only waits for its agents waits the rollback out itself. */
+const rollbackMayRunSql = (): string => notInJobSql("cloud_computers", { waitingMoveOk: true });
+
 /**
  * No boot report (or an explicit `dbHealthy: false` boot report): roll back
  * once to the image before, ONLY when the earlier image is compatible with the
@@ -1282,6 +1285,7 @@ async function failUpdate(
     update cloud_computers set update_state = 'failed', update_reason = 'rollback', update_failed_template = ?,
       template_version = ?, update_started_at = ?, update_error = ?
     where instance_id = ? and update_state = 'updating' and update_started_at = ?
+      and ${rollbackMayRunSql()}
       and not exists (
         select 1 from cloud_computer_update_meta
          where instance_id = ?
@@ -1410,6 +1414,7 @@ export async function rollbackFailedRestingUpdate(
        and update_failed_template = ?
        and previous_template = ?
        and status in ('sleeping', 'stopped')
+       and ${rollbackMayRunSql()}
        and not exists (
          select 1 from cloud_computer_update_meta
           where instance_id = ?

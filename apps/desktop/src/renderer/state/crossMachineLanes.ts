@@ -149,7 +149,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { cloudMachineKeyAtRest, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, dropWaitingCloudSavedChatsRead, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -2330,6 +2330,8 @@ onKeptSlicesForgotten(() => {
   restingCloud.machineIds.clear();
   // A drop remembers that its saved chats were read: for the last account.
   runtime.dropsByMachineId.clear();
+  // With nobody attached, the connections are the last account's too: no snapshot replaces them.
+  if (!connectionSnapshotSeen) runtime.connections = [];
   publishCloudConnectionStates();
   clearRetainedSlots();
   hydratedForeignSessionsByBinding.clear();
@@ -4733,7 +4735,9 @@ function savedChatsContext(): SavedChatsContext {
     projectKey,
     machineKey,
     projectId,
+    // Before the first snapshot of an attach the connections are old ones.
     isActive: () => runtime.refCount > 0
+      && connectionSnapshotSeen
       && isDocumentVisible()
       && isAccountReadCurrent(account)
       && projectKeyOf() === projectKey
@@ -4742,11 +4746,13 @@ function savedChatsContext(): SavedChatsContext {
 }
 
 let connectionSnapshotSeen = false;
+/** The keys of the cloud computers that the last snapshot named as paired. ADE Web lists a connection first and its key in a later snapshot. */
+let pairedCloudKeys: readonly string[] = [];
 
 function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
   // Before the first snapshot of this attach the connections are old ones: a
   // computer paired again in between is a new one here too.
-  const listedBefore = new Set(connectionSnapshotSeen ? runtime.connections.map((connection) => connection.target.id) : []);
+  const pairedBefore = connectionSnapshotSeen ? pairedCloudKeys : [];
   runtime.connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
   connectionSnapshotSeen = true;
   // A computer named asleep on a live connection that then dropped rests as a
@@ -4768,9 +4774,10 @@ function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
   // A machine going to sleep is when its saved chats start to matter. One that
   // is paired here again still lists them with no connection until a read moves them.
   const listedMachineIds = Object.keys(rootAppStoreApi.getState().crossMachineLanesByMachineId);
-  const pairedAgain = runtime.connections.some((connection) =>
-    !listedBefore.has(connection.target.id)
-    && listedMachineIds.some((machineId) => sameMachineKey(savedChatsMachineKey(machineId), cloudKeyOfConnection(connection))));
+  pairedCloudKeys = runtime.connections.flatMap((connection) => cloudKeyOfConnection(connection) ?? []);
+  const pairedAgain = pairedCloudKeys.some((key) =>
+    !pairedBefore.some((before) => sameMachineKey(before, key))
+    && listedMachineIds.some((machineId) => sameMachineKey(savedChatsMachineKey(machineId), key)));
   scheduleCloudSavedChatsRefresh(savedChatsContext, { force: pairedAgain });
   connectUnpairedRunningCloudLanes();
   // A machine that just appeared has no rows at all, so its first read has to be
@@ -4908,6 +4915,7 @@ function retargetTabFeed(): void {
 
 function detach(): void {
   connectionSnapshotSeen = false;
+  dropWaitingCloudSavedChatsRead();
   runtime.tabFeed?.dispose();
   runtime.tabFeed = null;
   sessionFeeds.disposeSessionFeeds();

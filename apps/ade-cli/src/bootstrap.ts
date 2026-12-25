@@ -422,6 +422,7 @@ import { repointMovedDataFolders } from "./services/projects/dataFolderRepoint";
 import { captureProblem } from "../../desktop/src/shared/sentry/capture";
 import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
+import { redactedSessionLead } from "../../desktop/src/shared/lead";
 import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
 import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
@@ -1784,7 +1785,7 @@ export async function createAdeRuntime(args: {
     sessionService.onChanged((event) => {
       pushEvent("runtime", { type: "terminal_session_changed", event });
       const session = sessionService.get(event.sessionId);
-      if (session) cloudChatUploaderRef.current?.noteWorkGroup(session.id, session.workGroup ?? null);
+      if (session) cloudChatUploaderRef.current?.noteFiling(session.id, session);
       // Lane sharing: guests of the lane see a new or removed session at once,
       // other updates at most every few seconds; nothing runs with no guest.
       syncService?.getLaneShareService().noteLaneChanged(session?.laneId ?? null, event.reason !== "meta-updated");
@@ -3975,8 +3976,11 @@ export async function createAdeRuntime(args: {
               lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
               // A chat another chat spawned (`ade chat spawn`, a CTO child):
               // the saved Work tree nests it under its parent.
-              parentChatId: summary?.orchestrationParentSessionId ?? row.orchestrationParentSessionId ?? null,
-              spawnKind: summary?.spawnKind ?? row.spawnKind ?? null,
+              // Null says that it reports to nobody now. With no summary that
+              // isn't known: left out, so the copy keeps what it has.
+              parentChatId: summary ? summary.orchestrationParentSessionId ?? null : row.orchestrationParentSessionId || undefined,
+              spawnKind: summary ? summary.spawnKind ?? null : row.spawnKind || undefined,
+              ...(summary ? { parentKnown: true } : {}),
               // The composer's settings (thinking level, Fast, access mode):
               // a client shows them while this computer rests.
               settings: cloudChatRowSettingsOf(summary),
@@ -3985,6 +3989,7 @@ export async function createAdeRuntime(args: {
               pinned: row.pinned === true,
               snoozedUntil: row.snoozedUntil ?? null,
               workGroup: redactedWorkGroup(row.workGroup, redactSecrets),
+              lead: redactedSessionLead(row.lead, redactSecrets),
             };
           },
           // A settle a client made while this computer rested (ADE-325): the

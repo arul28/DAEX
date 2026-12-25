@@ -19,6 +19,7 @@ import {
   webSignupEntry,
   webSignupSource,
 } from "../preConnectAnalytics";
+import { isAppRoute, WELCOME_PATH } from "./appRoutes";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
@@ -27,36 +28,26 @@ import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
-import { reloadForStaleChunk } from "../../lib/staleChunkReload";
+import {
+  cancelPendingStaleChunkReload,
+  reloadForStaleChunk,
+  subscribeStaleChunkReloading,
+  triggerManualChunkReload,
+} from "../../lib/staleChunkReload";
 
-const WELCOME_PATH = "/work";
+/** Retired routes that must not survive a reload. */
 const LEGACY_PATHS = new Set(["/pair", "/hub"]);
-const APP_ROUTE_ROOTS = [
-  "/work",
-  "/activity",
-  "/attention",
-  "/lanes",
-  "/files",
-  "/prs",
-  "/history",
-  "/automations",
-  "/cto",
-  "/settings",
-  "/chats",
-  "/shared",
-  "/bots",
-  "/upstream",
-];
 
-function isAppRoute(pathname: string): boolean {
-  return APP_ROUTE_ROOTS.some((root) => pathname === root || pathname.startsWith(`${root}/`));
-}
-
+/** The computer a `/sign-in?continue=` page finishes a sign-in for (`withWebSignInSurface`); a suggestion the account server checks. */
 function handoffSignupSurface(search: string): "desktop" | "cli" | null {
   const surface = new URLSearchParams(search).get("surface");
   return surface === "desktop" || surface === "cli" ? surface : null;
 }
 
+/**
+ * DAEX's own sign-in card for the signed-out page. Undefined when this build
+ * has no Clerk configuration; the card then shows its one button.
+ */
 function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: boolean, landingUrl: string): ClerkSignInSetup | undefined {
   const fapiBase = accountClient.clerkFrontendApiBase();
   if (!fapiBase) return undefined;
@@ -107,6 +98,7 @@ function preloadSignedInWorkspace(): void {
 type BootPhase =
   | { kind: "signing-in" }
   | { kind: "booting"; message: string }
+  | { kind: "updating"; message: string }
   | { kind: "signed-out"; SignIn: React.ComponentType }
   | { kind: "signed-in"; SignedIn: React.ComponentType }
   | { kind: "error"; message: string };
@@ -129,6 +121,21 @@ export function WebClientBoot() {
 
   useEffect(() => {
     let disposed = false;
+    let bootUpdating = false;
+    const unsubscribeReloading = subscribeStaleChunkReloading((active) => {
+      if (disposed || !bootUpdating) return;
+      if (active) {
+        setPhase({ kind: "updating", message: "Loading the latest version now." });
+        return;
+      }
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      setPhase({
+        kind: "error",
+        message: offline
+          ? `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`
+          : `A new version of ${BRAND.NAME} is available. Reload this tab to continue.`,
+      });
+    });
 
     void (async () => {
       // `?invite=<CODE>`: a friend's invite (the website's invite page) or an
@@ -150,6 +157,10 @@ export function WebClientBoot() {
       const path = window.location.pathname;
       const landingUrl = window.location.href;
       const signInRoute = path === WEB_CLIENT_SIGN_IN_PATH || path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
+      // A sign-in started on a computer (the desktop app, `daex login`) opens
+      // this page with its authorize URL in `?continue=`. The card signs the
+      // person in to Clerk and goes on there; this browser's own DAEX Web
+      // session, signed in or not, plays no part.
       const handoff = signInRoute ? accountClient.signInHandoff(window.location.search) : null;
       const handoffFapiBase = handoff ? accountClient.clerkFrontendApiBase() : null;
       if (handoff) {
@@ -159,6 +170,9 @@ export function WebClientBoot() {
         Object.assign(window.ade, {
           account: {
             ...account,
+            // The card's fallback button (Clerk unreachable) must finish the
+            // computer's sign-in on Clerk's own page, not sign this browser in
+            // to DAEX Web.
             startLogin: async () => {
               window.location.assign(handoff.hostedUrl);
               return {
@@ -169,6 +183,7 @@ export function WebClientBoot() {
             },
           },
         });
+        // `?surface=` goes along to Google, GitHub or Apple and back, where a new account is made.
         const handoffSurface = handoffSignupSurface(window.location.search);
         // The computer's sign-in carries its code on this address, never in this browser's own held code.
         const handoffPromo = codeInUrl?.kind === "promo" ? codeInUrl.code : null;
@@ -216,6 +231,8 @@ export function WebClientBoot() {
 
       const resumeOAuth = path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
       if (signInRoute) window.history.replaceState(null, "", WELCOME_PATH);
+      // A link in this URL replaces any stored one. A stored link keeps its own
+      // age, so revisiting DAEX Web does not keep an abandoned link alive.
       const linkInUrl = path === "/open" || isAppRoute(path);
       const searchAtBoot = window.location.search;
       const wasCallback = path === "/account/callback";
@@ -269,6 +286,7 @@ export function WebClientBoot() {
         if (disposed) return;
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
+        // A link waits for the sign-in; the card says so.
         const linkWaiting = (pendingTarget ?? readPendingTarget() ?? readPendingUpstreamPage()) != null || peekCloudLink() != null;
         const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl);
         captureWebPreConnectStep("gate_viewed", null);
@@ -314,7 +332,11 @@ export function WebClientBoot() {
       });
     })().catch((error) => {
       if (disposed) return;
-      if (reloadForStaleChunk(error)) return;
+      if (reloadForStaleChunk(error, { allowDelayed: true })) {
+        bootUpdating = true;
+        setPhase({ kind: "updating", message: "Loading the latest version now." });
+        return;
+      }
       setPhase({
         kind: "error",
         message: error instanceof Error ? error.message : String(error),
@@ -323,6 +345,8 @@ export function WebClientBoot() {
 
     return () => {
       disposed = true;
+      unsubscribeReloading();
+      if (bootUpdating) cancelPendingStaleChunkReload();
     };
   }, [accountClient]);
 
@@ -331,13 +355,25 @@ export function WebClientBoot() {
       return <ProgressScreen title="Signing in…" message="Completing secure sign-in…" />;
     case "booting":
       return <ProgressScreen title={`Starting ${BRAND.NAME}`} message={phase.message} />;
+    case "updating":
+      return (
+        <ScreenShell title={`Updating ${BRAND.NAME}…`} subtitle={phase.message}>
+          <button
+            type="button"
+            style={primaryButton({ height: 36 })}
+            onClick={() => triggerManualChunkReload()}
+          >
+            Reload now
+          </button>
+        </ScreenShell>
+      );
     case "error":
       return (
         <ScreenShell title={`${BRAND.NAME} Web couldn't start`} subtitle={phase.message}>
           <button
             type="button"
             style={primaryButton({ height: 36 })}
-            onClick={() => window.location.reload()}
+            onClick={() => triggerManualChunkReload()}
           >
             Retry
           </button>

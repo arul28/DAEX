@@ -190,6 +190,22 @@ describe("createAgentChatService", () => {
       expect(resolved.event.resolution).toBe("cancelled");
     });
 
+    it("allows an MCP call in plan mode once, also when the answer is for the whole chat", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "plan" });
+      await service.sendMessage({ sessionId, text: "Plan it." }, { awaitDispatch: true });
+      for (const persist of ["session", "always"]) {
+        mockState.emitCodexPayload({
+          jsonrpc: "2.0", id: `plan-${persist}`, method: "mcpServer/elicitation/request",
+          params: { threadId: "thread-1", turnId: "turn-1", serverName: "github", mode: "form", _meta: { persist: [persist] }, message: "Allow?", requestedSchema: { type: "object", properties: {} } },
+        });
+        const itemId = `mcp-elicitation:github:plan-${persist}`;
+        await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual([itemId]));
+        await service.respondToInput({ sessionId, itemId, decision: "accept_for_session" });
+        expect(mockState.codexRequestPayloads.find(({ id }) => id === `plan-${persist}`)?.result).toEqual({ action: "accept", content: {}, _meta: null });
+      }
+    });
+
     it("routes Codex /inject to thread/inject_items and emits a notice", async () => {
       mockState.codexResponseOverrides.set("thread/inject_items", () => ({}));
       const onEvent = vi.fn();

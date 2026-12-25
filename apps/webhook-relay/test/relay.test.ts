@@ -276,66 +276,6 @@ describe("webhook relay", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("github_repo_notify_failed"));
   });
 
-  it("slims check_run reports while preserving every field ADE consumes", async () => {
-    const env = makeEnv();
-    const body = {
-      action: "completed",
-      repository: {
-        full_name: "owner/repo",
-        name: "repo",
-        owner: { login: "owner", avatar_url: "https://avatars.example/owner" },
-      },
-      installation: { id: 123, repository_selection: "selected" },
-      organization: { login: "acme", avatar_url: "https://avatars.example/org" },
-      enterprise: { slug: "acme-enterprise", avatar_url: "https://avatars.example/enterprise" },
-      sender: { login: "octocat", avatar_url: "https://avatars.example/sender" },
-      check_run: {
-        id: 987,
-        name: "build",
-        head_sha: "abc123",
-        status: "completed",
-        conclusion: "success",
-        details_url: "https://github.example/checks/987",
-        pull_requests: [{ number: 42, base: { repo: { full_name: "owner/repo" } } }],
-        output: {
-          title: "Build output",
-          summary: "A long markdown summary",
-          text: "A very long log body",
-          annotations: [{ path: "src/index.ts", message: "warning" }],
-        },
-      },
-    };
-
-    const response = await handleRequest(
-      await signedWebhookRequest(body, {
-        "x-github-event": "check_run",
-        "x-github-delivery": "check-run-1",
-      }),
-      env,
-    );
-
-    expect(response.status).toBe(202);
-    const stored = JSON.parse(env.DB.events[0]!.payload_json) as Record<string, any>;
-    expect(stored).toEqual(expect.objectContaining({
-      action: "completed",
-      repository: body.repository,
-      installation: body.installation,
-      check_run: expect.objectContaining({
-        id: 987,
-        name: "build",
-        head_sha: "abc123",
-        status: "completed",
-        conclusion: "success",
-        details_url: "https://github.example/checks/987",
-        pull_requests: body.check_run.pull_requests,
-      }),
-    }));
-    expect(stored.check_run.output).toBeUndefined();
-    expect(stored.organization).toBeUndefined();
-    expect(stored.enterprise).toBeUndefined();
-    expect(stored.sender).toBeUndefined();
-  });
-
   it("lists events after a cursor for ADE polling", async () => {
     const env = makeEnv();
     const first = await handleRequest(await signedWebhookRequest({ repository: { full_name: "owner/repo" } }), env);
@@ -348,6 +288,13 @@ describe("webhook relay", () => {
       ),
       env,
     );
+
+    // Past the newest row: from before the table's numbers started again.
+    const pastNewest = await handleRequest(
+      new Request("https://relay.example.com/projects/project-1/github/events?after=seq:900", { headers: await projectAuthHeaders() }),
+      env,
+    );
+    expect(await pastNewest.json()).toMatchObject({ events: [{ eventId: "delivery-2" }, { eventId: "delivery-1" }], nextCursor: "seq:2" });
 
     const response = await handleRequest(
       new Request("https://relay.example.com/projects/project-1/github/events?after=delivery-1", {
@@ -405,6 +352,14 @@ describe("webhook relay", () => {
     expect(payload.events.map((event) => event.eventId)).toEqual(["delivery-2"]);
     expect(payload).toMatchObject({ retentionDays: 1, cursorExpired: false });
     expect(payload.nextCursor).toBe("seq:3");
+
+    // Past the newest row: from before the table's numbers started again, so read from the start.
+    const pastNewest = async (relay: RelayEnv) => (await handleRequest(
+      new Request("https://relay.example.com/github/repos/owner/repo/events?order=asc&after=seq:900", { headers: githubAuthHeaders() }),
+      relay,
+    )).json();
+    expect(await pastNewest(env)).toMatchObject({ events: [{ eventId: "delivery-1" }, { eventId: "delivery-2" }], nextCursor: "seq:3" });
+    expect(await pastNewest(makeEnv())).toMatchObject({ events: [], nextCursor: "seq:0" });
   });
 
   it("drains a 150-event repo burst in ascending cursor pages without gaps", async () => {

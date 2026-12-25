@@ -14,7 +14,7 @@ import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./ch
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import type { CloudProvider } from "./provider";
-import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, borrowedNotReleased, releaseBorrowedComputersForChats, type RunnerReleaseRuntime } from "./runnerComputers";
+import { LAUNCHED_CHATS_SQL, SAVED_RUNNER_OWNERS_SQL, borrowedNotReleased, chatsOnOwnMachines, releaseBorrowedComputersForChats, type RunnerReleaseRuntime } from "./runnerComputers";
 import { userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter, subagentSessionIdsUnder } from "./sessionCopies";
 import { editValues, openEditText, pendingValues, sealEditText, showPendingSettles, takeBackDelete, type EditRow, type EditText, type SummaryPatch } from "./sessionEditRows";
@@ -134,11 +134,13 @@ async function maybeInOtherProjects(env: CloudEnv, userId: string, chatId: strin
   return new Set(rows.map((row) => row.id));
 }
 
-/** Marks each session, and its subagents with it, as deleted for the computer to do. Returns all marked session ids. */
+/** Marks each session, and its subagents with it, as deleted for the computer to do. One on another computer that is still there, or on the person's own machine, goes on. Returns all marked session ids. */
 async function markDeleted(env: CloudEnv, userId: string, machineKey: string, sessionIds: string[], now: number): Promise<string[]> {
   const allIds: string[] = [];
   for (const root of sessionIds) {
-    const ids = await withSubagents(env, userId, root, now);
+    const members = await withSubagents(env, userId, root, now);
+    const stays = await subagentsElsewhere(env, userId, members, root, machineKey);
+    const ids = members.filter((id) => id === root || !stays.has(id));
     allIds.push(...ids);
     // Read now: at its next wake the computer can remove the copies before it answers for the delete.
     const elsewhere = ids.length > 1 ? await maybeInOtherProjects(env, userId, root, ids) : new Set<string>();
@@ -191,24 +193,46 @@ async function savedRows(env: CloudEnv, userId: string, machineKey: string | nul
 /**
  * The live computers that hold any of these sessions now, for ones whose named computer is gone: one that saved them
  * too, as a lane moves with its chats, or the one that took a saved copy's computer's place in a size change
- * (`cloud_computer_moves`) and has not saved them yet. One with later work on the old one never went along.
+ * (`cloud_computer_moves`) and has not saved them yet. One with later work on the old one never went along: each change
+ * of size asks that of the computer it left, as work on another one says nothing of it.
+ * On more than one, the one it worked on or moved to last. `notOn`: only of sessions that are not on this computer.
+ * `materialized`: the person's saved copies are read once, not again for each change of size.
  */
-async function movedTo(env: CloudEnv, userId: string, sessionIds: string[]): Promise<Map<string, string>> {
+async function movedTo(env: CloudEnv, userId: string, sessionIds: string[], notOn = ""): Promise<Map<string, string>> {
   const rows = (await env.DB.prepare(`
-    with recursive held(id, instance_id, machine_key, worked_at) as (
-      select chat_id, instance_id, machine_key, coalesce(last_activity_at, 0) from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+    with recursive copies(id, instance_id, machine_key, last_activity_at) as materialized (
+      select chat_id, instance_id, machine_key, last_activity_at from cloud_chat_copies where user_id = ?1 and chat_id in (select value from json_each(?2))
+      union all
+      select session_id, instance_id, machine_key, last_activity_at from cloud_session_copies where user_id = ?1 and session_id in (select value from json_each(?2))
+    ), held(id, instance_id, machine_key, came_at) as (
+      select id, instance_id, machine_key, coalesce(last_activity_at, 0) from copies
       union
-      select session_id, instance_id, machine_key, coalesce(last_activity_at, 0) from cloud_session_copies where user_id = ?1 and session_id in (select value from json_each(?2))
-      union
-      select held.id, m.target_instance_id, null, held.worked_at from held
+      select held.id, m.target_instance_id, null, m.created_at from held
       join cloud_computer_moves m on m.source_instance_id = held.instance_id and m.user_id = ?1
-      where held.worked_at <= m.created_at
+      where not exists (select 1 from copies k where k.id = held.id and k.instance_id = m.source_instance_id and k.last_activity_at > m.created_at)
     )
-    select distinct held.id, c.machine_key from held
+    select held.id, c.machine_key from held
     join cloud_computers c on c.user_id = ?1 and c.machine_key is not null and c.deleted_at is null and c.mac_delete_after_save_at is null
       and (c.instance_id = held.instance_id or lower(c.machine_key) = lower(held.machine_key))
+    group by held.id, c.machine_key order by max(held.came_at), max(c.created_at)
   `).bind(userId, JSON.stringify(sessionIds)).all<{ id: string; machine_key: string }>()).results ?? [];
-  return new Map(rows.map((row) => [row.id, row.machine_key]));
+  const here = new Set(rows.flatMap((row) => (row.machine_key.toLowerCase() === notOn.toLowerCase() ? [row.id] : [])));
+  return new Map(rows.flatMap((row) => (here.has(row.id) ? [] : [[row.id, row.machine_key] as const])));
+}
+
+/**
+ * Of a chat and its subagents (`members`), the subagents that a delete of the chat `root` leaves alone: they live on another
+ * computer that is still there, or on one of the person's own machines without the chat. `machineKey`: the chat's computer,
+ * when the delete is for it to do.
+ */
+async function subagentsElsewhere(env: CloudEnv, userId: string, members: string[], root: string, machineKey?: string): Promise<Set<string>> {
+  const subagents = members.filter((id) => id !== root);
+  if (!subagents.length) return new Set();
+  const [onComputers, onOwnMachines] = await Promise.all([
+    movedTo(env, userId, subagents, machineKey),
+    copyKeys(env, userId, root).then((keys) => chatsOnOwnMachines(env, userId, subagents, keys)),
+  ]);
+  return new Set([...onComputers.keys(), ...onOwnMachines]);
 }
 
 /** `POST /cloud/chats/:machine/edits`. */
@@ -294,7 +318,7 @@ async function editDelete(
   let notReleased = false;
   for (const id of sessionIds) {
     if (!deleted) {
-      if (await takeBackDelete(env, userId, machineKey, id, now)) changed.push(id);
+      if (await takeBackDelete(env, userId, id, now)) changed.push(id);
       continue;
     }
     // The chat last: one that fails part way is still listed, and can be deleted again.
@@ -305,7 +329,9 @@ async function editDelete(
       notReleased = true;
       continue;
     }
-    for (const member of [...members].reverse()) {
+    // A subagent that lives elsewhere goes on: its copy says where, and what it borrowed is its own.
+    const elsewhere = await subagentsElsewhere(env, userId, members, id);
+    for (const member of members.filter((entry) => !elsewhere.has(entry)).reverse()) {
       for (const key of await copyKeys(env, userId, member)) {
         if (await deleteCopies(env, userId, key, member) && member === id) gone = true;
       }
@@ -475,10 +501,11 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
     `).bind(userId, machineKey, sessionId).all<{ session_id: string; keep: number | null }>()).results ?? [];
     // Saved before a copy goes: a second try, after a write that failed below, finds no copy to tell by.
     const kept = computerGone ? [] : subagents.filter((entry) => entry.keep === 1).map((entry) => entry.session_id);
-    if (kept.length) {
-      await env.DB.prepare("update cloud_session_edits set deleted_with = null where user_id = ? and machine_key = ? and deleted_with = ? and session_id in (select value from json_each(?))")
-        .bind(userId, machineKey, sessionId, JSON.stringify(kept)).run();
-    }
+    // Another computer that has this delete to do too (`movePendingEditsStatements`) could not tell any more: each of its own that can be in another project keeps one.
+    await env.DB.prepare(`
+      update cloud_session_edits set deleted_with = null where user_id = ?1 and deleted_with = ?3
+        and case when machine_key = ?2 then session_id in (select value from json_each(?4)) else other_project = 1 end
+    `).bind(userId, machineKey, sessionId, JSON.stringify(kept)).run();
     const ended = [...subagents.map((entry) => entry.session_id), sessionId];
     if (computerGone && !await releaseBorrowed(env, userId, ended, { instanceId: null, machineKey }, { now })) return;
     for (const id of ended) {
@@ -486,6 +513,8 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
     }
   }
   await env.DB.batch([
+    // The mark goes with this row. A delete that waits for another computer too (`movePendingEditsStatements`) keeps it: the chat is gone here, so an undo is too late.
+    ...(row.deleted_at != null ? [env.DB.prepare("update cloud_session_edits set taken_at = coalesce(taken_at, ?) where user_id = ? and session_id = ? and machine_key <> ? and deleted_at is not null").bind(now, userId, sessionId, machineKey)] : []),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and deleted_with = ? and deleted_at is not null").bind(userId, machineKey, row.deleted_at != null ? sessionId : ""),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?").bind(userId, machineKey, sessionId, updatedAt),
   ]);

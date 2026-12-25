@@ -792,7 +792,7 @@ export type ScoutAdoption = {
   fromDeviceId?: string | null;
   /** The Scout this computer was launched for, whose claim it keeps from now on; none for a computer that only hosts some. */
   ownScoutId: string | null;
-  /** This computer's size, for the homes that name it from now on; none for one outside the four of the main list. */
+  /** This computer's size (`sizeKeyOf`), for the homes that name it from now on. A DAEX from before sizes without a tier reads only the four. */
   sizeId?: string | null;
   /** The old computer is gone with what didn't arrive: a Scout whose files aren't whole here comes from its account copy instead of failing. */
   sourceGone?: boolean;

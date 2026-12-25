@@ -20,12 +20,16 @@ struct CloudComputerLimit: Equatable, Identifiable {
   /// A computer the card offers to free up or delete, least recently used first.
   struct Lane: Equatable, Identifiable {
     let instanceId: String
-    let laneName: String
+    var laneName: String
     let awake: Bool
     let lastAwakeAt: Double?
     /// False for a computer that holds no lane: it can only be deleted.
     /// Unsaid means it holds one, so the checked lane delete is the default.
     var hasLane = true
+    /// A chat borrowed it: it can only be deleted, and no chat is on it.
+    var borrowed = false
+    /// The chat that borrowed it, when this phone knows its title.
+    var borrowedBy: String?
     var id: String { instanceId }
   }
 
@@ -229,26 +233,29 @@ struct CloudComputerLimitSheet: View {
   /// The account's computers, least recently used first.
   private var lanes: [CloudComputerLimit.Lane] {
     // The refusal names them and says which hold a lane; the account's list can lag a new lane.
-    if !limit.lanes.isEmpty { return limit.lanes }
+    if !limit.lanes.isEmpty { return limit.lanes.map(namingBorrowed) }
     return syncService.cloudServerInstances
       .filter { !$0.isGone }
       .sorted { ($0.lastActiveAt ?? 0) < ($1.lastActiveAt ?? 0) }
       .map { instance in
-        let label: String
-        if instance.isBorrowed {
-          let chatTitle = instance.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
-          label = chatTitle.map { "\($0) (borrowed)" } ?? (instance.isMac ? "Borrowed Mac" : "Borrowed computer")
-        } else {
-          label = instance.laneName ?? instance.name.flatMap { nonEmptyTrimmed($0) } ?? "Computer \(instance.id.prefix(6))"
-        }
-        return CloudComputerLimit.Lane(
+        namingBorrowed(CloudComputerLimit.Lane(
           instanceId: instance.id,
-          laneName: label,
+          laneName: instance.laneName ?? instance.name.flatMap { nonEmptyTrimmed($0) } ?? "Computer \(instance.id.prefix(6))",
           awake: instance.isAwake,
           lastAwakeAt: instance.lastActiveAt,
           hasLane: instance.laneId != nil
-        )
+        ))
       }
+  }
+
+  /// A borrowed computer by what it is, with the chat that borrowed it; any other as it came, and one that holds a lane too: that lane's work is checked first.
+  private func namingBorrowed(_ lane: CloudComputerLimit.Lane) -> CloudComputerLimit.Lane {
+    guard !lane.hasLane, let instance = syncService.cloudServerInstances.first(where: { $0.id == lane.instanceId }), instance.isBorrowed else { return lane }
+    var named = lane
+    named.laneName = CloudBorrowedDeleteWords.name(mac: instance.isMac)
+    named.borrowed = true
+    named.borrowedBy = instance.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+    return named
   }
 
   /// The next plan's computers, as the server says it: the account's,
@@ -485,11 +492,15 @@ struct CloudComputerLimitSheet: View {
     question("Which lane?")
     picker(chosen: deleteLane?.instanceId, freeOnly: false) { deleteId = $0 }
     if let lane = deleteLane {
+      // The lane's own question comes next and warns of what its chats borrowed; the others are deleted from here.
+      if !lane.hasLane, !lane.borrowed, let warning = cloudBorrowedDeleteSentence(syncService.cloudBorrowedInstances(onComputer: lane.instanceId), subject: .computer) {
+        ADESettingsNotice(message: warning, tone: .warn)
+      }
       what(lane.hasLane
         ? "The lane, its computer and its chats are deleted. \(Brand.name) asks first if any work isn't on GitHub."
-        : "This computer has no lane, so only the computer goes.")
+        : lane.borrowed ? CloudBorrowedDeleteWords.goes : "This computer has no lane. It is deleted with any chats on it.")
       confirm(
-        title: lane.hasLane ? "Delete lane and computer" : "Delete this computer",
+        title: lane.hasLane ? "Delete lane and computer" : lane.borrowed ? "Delete \(lane.laneName.prefix(1).lowercased())\(lane.laneName.dropFirst())" : "Delete this computer",
         busyTitle: "Deleting…",
         busy: actions.freeing.contains(lane.instanceId),
         tone: .crit
@@ -575,7 +586,7 @@ struct CloudComputerLimitSheet: View {
                 .foregroundStyle(ADEColor.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-              Text(actions.freeing.contains(lane.instanceId) ? "Working on it…" : disabled ? "No lane · delete only" : stateLine(lane))
+              Text(actions.freeing.contains(lane.instanceId) ? "Working on it…" : disabled ? "\(lane.borrowed ? "Borrowed" : "No lane") · delete only" : stateLine(lane))
                 .font(.system(size: 12))
                 .foregroundStyle(ADEColor.textSecondary)
                 .lineLimit(1)
@@ -597,10 +608,11 @@ struct CloudComputerLimitSheet: View {
     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ADEKit.edge, lineWidth: 0.75))
   }
 
-  /// "Awake · in use now", "Asleep 3 days", "Asleep · no lane" (`laneStateLine`).
+  /// "Awake · in use now", "Asleep 3 days", "Asleep · no lane", "Asleep · borrowed by Fix the map" (`laneStateLine`).
   private func stateLine(_ lane: CloudComputerLimit.Lane) -> String {
     let when = lane.lastAwakeAt.flatMap { cloudLimitSince($0, now: now) }
     let state = lane.awake ? "Awake · in use now" : when.map { "Asleep \($0)" } ?? "Asleep"
+    if lane.borrowed { return "\(state) · borrowed\(lane.borrowedBy.map { " by \($0)" } ?? "")" }
     return lane.hasLane ? state : "\(state) · no lane"
   }
 

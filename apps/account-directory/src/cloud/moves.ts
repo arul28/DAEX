@@ -50,8 +50,8 @@ import {
   JOB_RECORD_TTL_MS,
   MOVE_WAIT_STEP,
   deleteClaimCutoff,
-  notDeletingSql,
-  notInJobSql,
+  jobMayStartSql,
+  notUpdatingSql,
   nudgeJob,
   readJob,
   registerJobKind,
@@ -68,9 +68,10 @@ import {
 import { BOT_COMPUTER_BUSY_MESSAGE, MOVE_UNDONE_DELETE_REASON, liveBotLaunchSql, machineLaunchMinVersion, markDeleteOwed, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
-import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, sizeFactsOf, sizeKeyOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import { computerDeviceId, scoutsHomedOn } from "./scoutFacts";
+import { hasPendingEdits, movePendingEditsStatements } from "./sessionEditRows";
 import {
   deleteComputer,
   endFreeWindow,
@@ -442,8 +443,9 @@ async function handOverHeldMessages(env: CloudEnv, job: JobRow, ctx: JobContext)
   const count = moved?.meta?.changes ?? 0;
   const cutCount = cut?.meta?.changes ?? 0;
   if (count || cutCount) logCloud("cloud.move_messages_handed_over", { jobId: job.job_id, count, cut: cutCount });
-  // Asked whenever some wait, so a run that died between the hand-over and the ask asks on its next try.
-  if (count || await hasQueuedMessages(env, job.user_id, to)) await tryExec(ctx, to, DRAIN_MESSAGES_DETACHED_COMMAND, SHORT_EXEC_MS);
+  // Asked whenever some wait, so a run that died between the hand-over and the ask asks on its next try. The same ask
+  // does what clients changed on its sessions meanwhile.
+  if (count || await hasQueuedMessages(env, job.user_id, to) || (job.target_machine_key && await hasPendingEdits(env, job.user_id, job.target_machine_key))) await tryExec(ctx, to, DRAIN_MESSAGES_DETACHED_COMMAND, SHORT_EXEC_MS);
 }
 
 /**
@@ -923,6 +925,8 @@ async function adoptScouts(ctx: JobContext, onInstanceId: string, ask: ScoutAdop
 const ownScoutOf = async (env: CloudEnv, computer: ComputerRow | null): Promise<string | null> =>
   (computer?.bot_id && await botLinkLaunched(env, computer.instance_id) ? computer.bot_id : null);
 
+const sizeWordOf = (size: CloudSize | null): string | null => size && sizeKeyOf(size);
+
 /** What the new computer takes over from the old one. */
 const handoffAsk = async (env: CloudEnv, job: JobRow, holder: ComputerRow | null): Promise<ScoutAdoption> => ({
   jobId: job.job_id,
@@ -930,7 +934,7 @@ const handoffAsk = async (env: CloudEnv, job: JobRow, holder: ComputerRow | null
   fromMachineKey: job.source_machine_key,
   fromDeviceId: factsOf(job).sourceDeviceId,
   ownScoutId: await ownScoutOf(env, holder),
-  sizeId: sizeOf(paramsOf(job))?.tier,
+  sizeId: sizeWordOf(sizeOf(paramsOf(job))),
 });
 
 /**
@@ -997,7 +1001,7 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
   if (taken && taken.length === 0) return true;
   const answer = await adoptScouts(ctx, source.instance_id, {
     jobId: job.job_id, fromInstanceId: target.instanceId, fromMachineKey: target.machineKey, ownScoutId: await ownScoutOf(env, source),
-    sizeId: cloudSizeFor(source.type, source.cpu, source.memory_gb)?.tier, back: true,
+    sizeId: sizeWordOf(cloudSizeFor(source.type, source.cpu, source.memory_gb)), back: true,
   });
   logCloud("cloud.move_scouts_taken_back", { jobId: job.job_id, sourceId: source.instance_id, answer: answer.kind });
   if (answer.kind !== "done") return false;
@@ -1008,8 +1012,15 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
 const dropBotLinkStatement = (env: CloudEnv, instanceId: string): D1PreparedStatement =>
   env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(instanceId);
 
+/** What clients changed during the move: its chats are the new computer's now. `stays`: the old computer goes on too. */
+async function handOverEdits(env: CloudEnv, job: JobRow, stays = true): Promise<void> {
+  if (!job.source_machine_key || !job.target_machine_key || job.source_machine_key === job.target_machine_key) return;
+  await env.DB.batch(movePendingEditsStatements(env, { userId: job.user_id, fromMachineKey: job.source_machine_key, toMachineKey: job.target_machine_key, ...(stays ? { besideInstanceId: job.target_instance_id! } : {}) }));
+}
+
 /** The old computer is kept (its delete failed, or wasn't safe): its ADE starts again, and the move is done without it gone. */
 async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams, why = "The old computer couldn't be deleted, so it's still there. Delete it from its card."): Promise<StepResult> {
+  await handOverEdits(env, job);
   // First, so the old computer's ADE, starting again, finds none of the lane's messages left to send.
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, job.source_instance_id!, `${MOVE_UNPAUSE_COMMAND}\n${releaseSourceCommand()}`, SHORT_EXEC_MS);
@@ -1160,7 +1171,9 @@ const nothingArrived = async (job: JobRow, ctx: JobContext): Promise<boolean> =>
 
 /** The failure's end when the old computer isn't as it was: it was deleted beside the move. */
 async function saySourceGone(job: JobRow, ctx: JobContext, left: string, patch: Parameters<JobContext["save"]>[0] = {}): Promise<void> {
-  const sentence = (job.error ?? "").replace(asWasSentence(job), `${sourceNameOf(job)} was deleted meanwhile${left}`);
+  const gone = `${sourceNameOf(job)} was deleted meanwhile${left}`;
+  if (job.state === "cancelled") return await ctx.save({ ...patch, message: `The move was cancelled. ${gone}` });
+  const sentence = (job.error ?? "").replace(asWasSentence(job), gone);
   if (sentence || Object.keys(patch).length) await ctx.save({ ...patch, ...(sentence ? { message: sentence, error: sentence } : {}) });
 }
 
@@ -1192,8 +1205,12 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
       if (!last) return false;
     }
   }
+  // The projects first: what waits for the chats goes to their projects.
+  if (!scouts && register.length) await tryExec(ctx, target.instance_id, register.join("\n"), EXEC_MS);
+  // Now, not once the old one's row closes: nothing tells a computer that is on of a change that comes later.
+  await handOverEdits(env, job, false);
   await handOverHeldMessages(env, job, ctx);
-  await tryExec(ctx, target.instance_id, [...(scouts ? [] : register), cloudReleaseHoldCommand("move")].join("\n"), EXEC_MS);
+  await tryExec(ctx, target.instance_id, cloudReleaseHoldCommand("move"), SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
   await env.DB.batch(tookPlaceStatements(env, job, target.instance_id, ctx.now));
   // `source_deleted`: the lane's messages go to the new computer from now on (`moveMessageRouteOf`).
@@ -1290,6 +1307,7 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
     dropBotLinkStatement(env, scoutsOver ? source.instance_id : target.instance_id),
   ]);
   if (scoutsOver) {
+    await handOverEdits(env, job);
     await handOverHeldMessages(env, job, ctx);
     const kept = `DAEX couldn't undo all of it, so both computers are still there, and its ${BRAND.BOT_NOUN} is on the new one.`;
     const said = (job.error ?? "").replace(asWasSentence(job), kept);
@@ -1440,9 +1458,7 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ?
-      where exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.disk_reserved_at is null and coalesce(c.update_state, '') <> 'updating'
-        and ${notDeletingSql("c")} and ${notInJobSql("c")})
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ? where ${jobMayStartSql(notUpdatingSql)}
         and ${noBotLaunch}
     `).bind(
       moveId, MOVE_JOB_KIND, source.user_id, source.instance_id, source.name ?? source.instance_id, source.machine_key, crypto.randomUUID(),

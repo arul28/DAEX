@@ -1,17 +1,17 @@
-import { PRICING_SIZES, SMALL_SIZE, formatCount } from "../../lib/cloudPricing";
+import { formatCount, type PricingSize } from "../../lib/cloudPricing";
 import { adPriceRuleLines, type LivePricing, type Machine } from "../../lib/pricingView";
 import { MachineMark } from "./MachineMark";
 
 type Rate = { value: string; note?: string };
-type Row = { id: string; kind: Machine["kind"]; name: string; specs: string; rates: Rate[] };
+type Row = { id: string; kind: Machine["kind"]; step?: number; name: string; specs: string[]; more: string[]; rates: Rate[] };
 
-/** "4 CPUs · 8 GB · Full VM · Docker, Android"; a phone leaves out what comes after the size and "Full VM". */
-function Specs({ specs, vm }: { specs: string; vm: boolean }) {
-  const [cpu, memory, ...more] = specs.split(", ");
+/** "4 CPUs · 8 GB · Full VM · Docker, Android"; a phone leaves out `more` when something stands before it. */
+function Specs({ specs, more }: { specs: string[]; more: string[] }) {
+  if (!specs.length) return more.length ? <span>{more.join(" · ")}</span> : null;
   return (
     <span>
-      {[cpu, memory, vm ? "Full VM" : null].filter(Boolean).join(" · ")}
-      {more.length ? <i> · {more.join(" · ").replace(" and ", ", ")}</i> : null}
+      {specs.join(" · ")}
+      {more.length ? <i> · {more.join(" · ")}</i> : null}
     </span>
   );
 }
@@ -21,32 +21,51 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
   const { full, withAds } = pricing;
   const views = withAds ? [withAds, full] : [full];
   const columns = withAds ? ["With ads", "No ads"] : ["Credits"];
-  const machines: Row[] = full.machines.map((machine, index) => ({
-    id: machine.id,
-    kind: machine.kind,
-    name:
-      machine.kind === "mac"
-        ? "Cloud Mac"
-        : machine.kind === "iphone"
-          ? "Cloud iPhone"
-          : (PRICING_SIZES.find((size) => size.id === machine.id)?.label ?? machine.name),
-    specs: machine.kind === "iphone" ? machine.name : machine.specs,
-    rates: views.map((view) => ({ value: formatCount((view.machines[index] ?? machine).price.now) })),
-  }));
-  // Small is free on paid plans; only the Free plan pays for it, and only with no ads.
-  const small: Row = {
-    id: SMALL_SIZE.id,
-    kind: "linux",
-    name: SMALL_SIZE.label,
-    specs: SMALL_SIZE.specs,
-    rates: views.map((view) => ({
-      value: "Free",
-      note: view.freeSmall.now > 0 ? `${formatCount(view.freeSmall.now)} on Free` : undefined,
-    })),
+  const rate = (price: number): Rate => ({ value: formatCount(price) });
+  const linuxRow = (size: PricingSize, step: number, split: boolean): Row => {
+    const shape = [`${size.cpu} CPUs`, `${size.memoryGb} GB`];
+    return {
+      id: size.id,
+      kind: "linux",
+      step,
+      // Two lists of sizes go by CPU and memory, where most have no other name.
+      name: split ? shape.join(" · ") : size.label,
+      specs: split ? (size.named ? [size.label] : []) : [...shape, ...(size.full ? ["Full VM"] : [])],
+      more: size.full ? ["Docker, Android"] : [],
+      rates: views.map((view): Rate => {
+        const machine = view.machines.find((item) => item.id === size.id);
+        if (machine) return rate(machine.price.now);
+        // Small is free on paid plans; only the Free plan pays for it, and only with no ads.
+        return { value: "Free", note: view.freeSmall.now > 0 ? `${formatCount(view.freeSmall.now)} on Free` : undefined };
+      }),
+    };
   };
+  const split = full.linux.length > 1;
   const groups = [
-    { id: "linux", title: "Linux", unit: "per hour", rows: [small, ...machines.filter((row) => row.kind === "linux")] },
-    { id: "apple", title: full.mac ? "Mac & iPhone" : "iPhone", unit: "per minute", rows: machines.filter((row) => row.kind !== "linux") },
+    ...full.linux.map((group) => ({
+      id: group.id as string,
+      title: group.title,
+      unit: "per hour",
+      rows: group.sizes.map((size, step) => linuxRow(size, step, split)),
+    })),
+    {
+      id: "apple",
+      title: full.mac ? "Mac & iPhone" : "iPhone",
+      unit: "per minute",
+      rows: full.machines.flatMap((machine): Row[] => {
+        if (machine.kind === "linux") return [];
+        const mac = machine.kind === "mac";
+        const [cpu, memory, ...more] = machine.specs.split(", ");
+        return [{
+          id: machine.id,
+          kind: machine.kind,
+          name: mac ? "Cloud Mac" : "Cloud iPhone",
+          specs: mac ? [cpu!, memory!] : [machine.name],
+          more: mac ? more : [],
+          rates: views.map((view) => rate((view.machines.find((item) => item.id === machine.id) ?? machine).price.now)),
+        }];
+      }),
+    },
   ];
   return (
     <section className="machine-rates" aria-labelledby="machine-rates">
@@ -54,7 +73,7 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
         <h2 id="machine-rates">Machine rates</h2>
         <p>Credits each machine uses while awake.</p>
       </header>
-      <div className="machine-rates-cards">
+      <div className="machine-rates-cards" data-split={split || undefined}>
         {groups.map((group) => (
           <div key={group.id} data-group={group.id}>
             <table>
@@ -75,9 +94,9 @@ export function MachineRates({ pricing }: { pricing: LivePricing }) {
                   <tr key={row.id}>
                     <th scope="row">
                       <span className="machine-rates-name">
-                        <MachineMark kind={row.kind} size={row.id} />
+                        <MachineMark kind={row.kind} step={row.step} />
                         <b>{row.name}</b>
-                        <Specs specs={row.specs} vm={PRICING_SIZES.some((size) => size.id === row.id && size.full)} />
+                        <Specs specs={row.specs} more={row.more} />
                       </span>
                     </th>
                     {row.rates.map((rate, index) => (

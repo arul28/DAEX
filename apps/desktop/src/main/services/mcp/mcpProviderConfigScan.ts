@@ -38,6 +38,9 @@ import {
   qwenConfigHome,
   xdgConfigHome,
 } from "../shared/providerConfigHomes";
+import { isRecord } from "../../../shared/guards";
+
+export { isRecord };
 
 export type ScannedMcpServer = McpServerDefinition & { providers: McpConfigProvider[] };
 
@@ -52,10 +55,6 @@ export type ProviderMcpScanArgs = {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
 };
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /** A config file may be a megabyte of chat history (`~/.claude.json`); cap what is read. */
 const MAX_CONFIG_BYTES = 32 * 1024 * 1024;
@@ -646,13 +645,22 @@ function claudeServerTables(
  * registry server at one of them stays left to the project's copy.
  */
 export function claudeProjectServerUrls(args: ProviderLoadedMcpArgs): string[] {
+  return claudeProjectTables(args).flatMap((table) => Object.values(table).flatMap((raw) => (isRecord(raw) && typeof raw.url === "string" ? [raw.url] : [])));
+}
+
+/** Those servers by name; the chat's own folder wins over its main checkout. */
+export function claudeProjectServers(args: ProviderLoadedMcpArgs): Record<string, unknown> {
+  return Object.assign({}, ...claudeProjectTables(args).reverse());
+}
+
+function claudeProjectTables(args: ProviderLoadedMcpArgs): Array<Record<string, unknown>> {
   const { project } = claudeServerTables(
     args.env ?? process.env,
     args.baseEnv ?? process.env,
     args.homeDir ?? os.homedir(),
     [args.cwd, ...(args.projectRoots ?? [])],
   );
-  return project.flatMap((table) => Object.values(table ?? {}).flatMap((raw) => (isRecord(raw) && typeof raw.url === "string" ? [raw.url] : [])));
+  return project.filter((table): table is Record<string, unknown> => table !== null);
 }
 
 /**

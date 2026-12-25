@@ -649,6 +649,8 @@ import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeClou
 import { useAdeCloudSignInNeed } from "./useAdeCloudSignInNeed";
 import { CloudLaneChatStatus, CloudTierRequestsAboveComposer, useCloudTierRequestCards } from "../cloudLane/CloudLaneChatCards";
 import { CloudLaneComputerDeletedBanner, cloudLaneComputerDeletedFacts } from "../cloudLane/CloudLaneComputerDeletedBanner";
+import { cloudKeptLaneSizeToAsk } from "../cloudLane/cloudLanesWithoutComputer";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudAccountNow, useCloudAccount, useCloudAccountPhonePriced } from "../../state/cloudAccountStore";
 import { readCloudPhoneStatus, useCloudPhoneForAd, useCloudPhoneHeldBy } from "../../state/cloudPhoneLive";
 import { noteCloudAdsSent, noteCloudAdsSentInChat, type CloudAdsProofTarget } from "../../state/cloudAdsSent";
@@ -656,7 +658,7 @@ import { askCloudCliStart } from "../cloudLane/cloudCliStartNotice";
 import { useFollowLaneMoves } from "../cloudLane/useFollowLaneMoves";
 import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
 import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
-import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
+import { cloudLaneJobIsLive, cloudLaneJobSizes } from "../../../shared/cloudLaneLife";
 import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
 import { CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
@@ -7751,7 +7753,7 @@ function AgentChatPaneContent({
       && savedChatComputerGone(chatForeignPin, selectedSessionId),
     chatCloudLane ? (chatCloudLane.laneName.trim() || laneLabel?.trim() || null) : null,
     chatLaneTransitioning
-      ? { toLabel: cloudSizeLabel(cloudAccountNow(), chatLaneJob?.toSizeId ?? null) }
+      ? { toLabel: cloudSizeLabel(cloudAccountNow(), chatLaneJob ? cloudLaneJobSizes(chatLaneJob).to : null) }
       : null,
   );
   // A project chat on another machine, shown here: this desktop runs its
@@ -18806,7 +18808,7 @@ function AgentChatPaneContent({
      * gets the new computer, on its own id and its branch on GitHub.
      */
     cloud: {
-      sizeId: string;
+      sizeId: CloudSizeId;
       sizeChoice?: "default" | "picked";
       /** `mac`: the person picked a DAEX Cloud Mac for this start. */
       os?: "linux" | "mac";
@@ -21340,8 +21342,8 @@ function AgentChatPaneContent({
     // agent's and a gone computer's launch starts on it.
     const provider = sessionProvider ?? selectedSession?.provider ?? null;
     setError(null);
-    // The size picked in the banner for the new computer; none is ADE's size.
-    const sizeId = peekNewComputerSize(chat.machineKey);
+    // The size picked in the banner for the new computer. None: a kept lane's own last size, else ADE's size.
+    const sizeId = peekNewComputerSize(chat.machineKey) ?? cloudKeptLaneSizeToAsk(freedChatLaneRef.current);
     // The settings picked for the chat go with the message (the picks the composer shows, `shownChatPicks`, then the box's), the
     // agent's controls among them, required when they change the access level: the new computer, or the one the
     // lane moves to, applies them before the message.
@@ -26442,6 +26444,7 @@ function AgentChatPaneContent({
     activeCrewCount: chatLeadCrewCount,
     waitingThread: chatLeadWaitingThread,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
+    onlyThreadNote: chatLeadOnlyThreadNote,
   } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   const showsLeadWorking = chatLead != null
@@ -26457,6 +26460,7 @@ function AgentChatPaneContent({
     statusNote: chatLeadStatusNote,
     subagentLabels: runningNativeSubagents,
     threadTitles: activeManagedTitles,
+    onlyThreadNote: chatLeadOnlyThreadNote,
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
@@ -26470,7 +26474,7 @@ function AgentChatPaneContent({
         }
       : null,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
@@ -26482,7 +26486,7 @@ function AgentChatPaneContent({
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
     const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
-      && !chatLeadStatus.lead && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
+      && !chatLeadStatus.lead && !chatComputerAway && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
       ? (
         <LeadPromotionCard
           key={selectedSessionId}
@@ -26508,7 +26512,7 @@ function AgentChatPaneContent({
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
+  }, [aboveComposer, adeCloudNotice, chatComputerAway, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same
@@ -28384,6 +28388,7 @@ function AgentChatPaneContent({
     chatLeadStatus.isWaiting,
     chatLeadStatus.sessionSummary,
     chatRuntimePin,
+    chatComputerAway,
     selectedSession?.cursorCloudAgentId,
     selectedSession?.devinSessionId,
   ], () => <>
@@ -28393,6 +28398,7 @@ function AgentChatPaneContent({
             title={resolvedTitle}
             status={chatLeadStatus}
             binding={chatRuntimePin}
+            computerAway={chatComputerAway}
           />
         ) : null}
         {selectedSession?.cursorCloudAgentId && cursorCloudAgentWebUrl(selectedSession.cursorCloudAgentId) ? (

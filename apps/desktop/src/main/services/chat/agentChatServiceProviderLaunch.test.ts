@@ -1,8 +1,10 @@
 import {
   AgentChatEventEnvelope,
+  acquireCursorSdkConnection,
   claudeSdkCreateSessionCompat,
   claudeSdkSession,
   clearCursorCliModelsCache,
+  codexAppServerSpawns,
   createAcpRuntime,
   createAcpSessionPool,
   createDynamicPiModelDescriptor,
@@ -17,6 +19,7 @@ import {
   probeCursorSdkModelDiscovery,
   query,
   readPersistedChatState,
+  releaseCursorSdkConnection,
   replaceDynamicPiModelDescriptors,
   respondWithSession,
   spawn,
@@ -392,14 +395,15 @@ describe("Cursor runs what the user picked", () => {
   });
 
   it("keeps a newer effort and a newer preset when a switch to a saved preset waits", async () => {
-    const preset = (model: string) => encodeRoutePresetId({ harness: "claude", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model });
+    const preset = (model: string, reasoningEffort?: string) =>
+      encodeRoutePresetId({ harness: "claude", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model, ...(reasoningEffort ? { reasoningEffort } : {}) });
     const { service } = createService();
     let waitEnds = (): void => {};
     const prepare = vi.spyOn(harnessLaunchPrepare, "prepareHarnessLaunch").mockResolvedValue(false);
-    const waitingSwitch = async (extra: Record<string, unknown> = {}) => {
+    const waitingSwitch = async (extra: Record<string, unknown> = {}, presetId = preset("gpt-5.5")) => {
       const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
       prepare.mockClear().mockImplementationOnce(() => new Promise<boolean>((resolve) => { waitEnds = () => resolve(false); }));
-      const change = service.updateSession({ sessionId, presetId: preset("gpt-5.5"), ...extra });
+      const change = service.updateSession({ sessionId, presetId, ...extra });
       await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
       return { sessionId, change };
     };
@@ -411,6 +415,14 @@ describe("Cursor runs what the user picked", () => {
         await change;
         expect(await service.getSessionSummary(sessionId)).toMatchObject({ provider: "claude", presetId: preset("gpt-5.5"), reasoningEffort: "high" });
       }
+      // The effort that a preset brings counts as set by the switch to it.
+      const atHigh = preset("gpt-5.5", "high");
+      const again = await waitingSwitch({ reasoningEffort: "low" }, atHigh);
+      await service.updateSession({ sessionId: again.sessionId, presetId: atHigh });
+      waitEnds();
+      await again.change;
+      expect(await service.getSessionSummary(again.sessionId)).toMatchObject({ presetId: atHigh, reasoningEffort: "high" });
+
       const { sessionId, change } = await waitingSwitch();
       await service.updateSession({ sessionId, presetId: preset("gpt-5.4") });
       waitEnds();
@@ -435,6 +447,82 @@ describe("Cursor runs what the user picked", () => {
     listArrives();
     expect((await waitForEvent(events, doneFor(sessionId))).event.status).toBe("interrupted");
     expect(await service.getSessionSummary(sessionId)).toMatchObject({ provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+  });
+
+  // An update reaches only a runtime that is open, and a worker answers calls by the access it starts with.
+  describe.each(["Cursor's list", "the worker"])("a change that comes while a Cursor start waits for %s", (wait) => {
+    type Step = (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>;
+    const start = async (comes: Step, after?: Step) => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const { id: sessionId } = await service.createSession({
+        laneId: "lane-1", provider: "cursor", model: "composer-2.5", modelId: "cursor/composer-2.5", permissionMode: "full-auto",
+      });
+      let waits = false;
+      let goOn = (): void => {};
+      const held = () => new Promise<void>((resolve) => { waits = true; goOn = resolve; });
+      mockState.cursorSdkAcquireCalls.length = 0;
+      vi.mocked(releaseCursorSdkConnection).mockClear();
+      if (wait === "the worker") {
+        vi.mocked(acquireCursorSdkConnection).mockImplementationOnce(async (args) => { await held(); return acquireCursorSdkConnection(args); });
+      } else {
+        clearCursorCliModelsCache();
+        cursorModelsListMock.mockClear().mockImplementationOnce(async () => { await held(); return [composer2, composer25]; });
+      }
+      void service.sendMessage({ sessionId, text: "Go on." }).catch(() => undefined);
+      await vi.waitFor(() => expect(waits).toBe(true));
+      await comes(service, sessionId);
+      goOn();
+      const { status } = (await waitForEvent(events, doneFor(sessionId))).event;
+      await after?.(service, sessionId);
+      const [opened, released] = [mockState.cursorSdkAcquireCalls.length, vi.mocked(releaseCursorSdkConnection).mock.calls.length];
+      const policy = mockState.cursorSdkAcquireCalls.at(-1)?.policy;
+      const summary = await service.getSessionSummary(sessionId);
+      service.forceDisposeAll();
+      return { status, policy, inUse: opened - released, summary };
+    };
+
+    it("runs in plan mode when the person takes the chat out of Full access", async () => {
+      const { status, policy, inUse } = await start((service, sessionId) => service.updateSession({ sessionId, permissionMode: "plan" }));
+      expect(status).toBe("completed");
+      expect(policy).toMatchObject({ chatMode: "plan", hardGuards: true });
+      expect(inUse).toBe(1);
+    });
+
+    it("opens no Cursor for a chat that left it", async () => {
+      const { status, inUse, summary } = await start((service, sessionId) => service.updateSession({ sessionId, modelId: "openai/gpt-5.4" }));
+      expect(status).toBe("interrupted");
+      expect(inUse).toBe(0);
+      expect(mockState.cursorSdkSendCalls).toEqual([]);
+      expect(summary).toMatchObject({ provider: "codex", modelId: "openai/gpt-5.4" });
+    });
+
+    it("runs the next message of a chat that was stopped, left Cursor and came back", async () => {
+      mockState.cursorSdkSendCalls.length = 0;
+      await start(async (service, sessionId) => {
+        await service.interrupt({ sessionId });
+        await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
+      }, async (service, sessionId) => {
+        await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
+        await service.sendMessage({ sessionId, text: "Go on now." });
+        await vi.waitFor(() => expect(mockState.cursorSdkSendCalls).toHaveLength(1));
+      });
+    });
+  });
+
+  it("keeps a newer Fast choice when an older client's switch waits with the old Fast option", async () => {
+    let listArrives = (): void => {};
+    const { service } = createService();
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2" });
+    clearCursorCliModelsCache();
+    cursorModelsListMock.mockClear().mockImplementation(() => new Promise((resolve) => { listArrives = () => resolve([composer2, composer25]); }));
+    const change = service.updateSession({ sessionId, modelId: "cursor/composer-2.5", cursorConfigValues: { fast: true } });
+    await vi.waitFor(() => expect(cursorModelsListMock).toHaveBeenCalled());
+    await service.updateSession({ sessionId, fastMode: false });
+    listArrives();
+    await change;
+    const summary = await service.getSessionSummary(sessionId);
+    expect([summary?.modelId, summary?.fastMode === true]).toEqual(["cursor/composer-2.5", false]);
   });
 
   it("switches between two Cursor models while a turn that started in the wait goes on", async () => {
@@ -589,7 +677,10 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     return pooled;
   };
 
-  const createPiSession = async (service: ReturnType<typeof createService>["service"], reasoningEffort?: string) => {
+  const createPiSession = async (
+    service: ReturnType<typeof createService>["service"],
+    more: { reasoningEffort?: string; permissionMode?: string } = {},
+  ) => {
     const descriptor = createDynamicPiModelDescriptor("anthropic", "claude-sonnet-5");
     replaceDynamicPiModelDescriptors([descriptor]);
     return service.createSession({
@@ -597,9 +688,31 @@ describe("Pi follows the chat's effort and names another provider's route", () =
       provider: "pi",
       model: descriptor.id,
       modelId: descriptor.id as never,
-      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...more,
     } as any);
   };
+
+  // Plan mode grants Pi its shells, and only a read-only worker checks what they run.
+  it.each([
+    ["plan", true],
+    ["default", undefined],
+  ] as const)("starts a %s chat's Pi worker with readOnly %s", async (permissionMode, readOnly) => {
+    installFakePiWorker();
+    const acquire = mockState.piAcquire!;
+    const starts: Array<Record<string, unknown>> = [];
+    mockState.piAcquire = (args) => {
+      starts.push(args);
+      return acquire(args);
+    };
+    const { service } = createService();
+    const session = await createPiSession(service, { permissionMode });
+
+    await service.sendMessage({ sessionId: session.id, text: "Go." }, { awaitDispatch: true });
+
+    expect(starts[0]?.tools).toContain("bash");
+    expect(starts[0]?.readOnly).toBe(readOnly);
+    service.forceDisposeAll();
+  });
 
   // A message sent while the first message's Pi worker starts: that turn
   // shows as working but holds no runtime yet. The message once ran its own
@@ -654,17 +767,27 @@ describe("Pi follows the chat's effort and names another provider's route", () =
     service.forceDisposeAll();
   });
 
-  it("keeps a compaction that starts while a model switch waits for the account's list", async () => {
-    const pooled = installFakePiWorker();
+  it.each(["idle", "in a turn"])("keeps a compaction that starts while a model switch waits for the account's list (the chat was %s before)", async (before) => {
+    let turnEnds = (): void => {};
+    const pooled = installFakePiWorker(() => new Promise<unknown>((resolve) => { turnEnds = () => resolve({}); }));
     let compacted = (_: unknown): void => {};
     pooled.compact = vi.fn(() => new Promise((resolve) => { compacted = resolve; }));
     let listArrives = (_: boolean): void => {};
     const readList = vi.spyOn(acpModelDiscovery, "refreshAcpModelCatalog").mockImplementation(() => new Promise<boolean>((resolve) => { listArrives = resolve; }));
     try {
-      const { service } = createService();
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const { id: sessionId, modelId } = await createPiSession(service);
+      if (before === "in a turn") {
+        void service.sendMessage({ sessionId, text: "first" });
+        await vi.waitFor(() => expect(pooled.sendPrompt).toHaveBeenCalled());
+      }
       const change = service.updateSession({ sessionId, modelId: "antigravity/gemini-4-argon" });
       await vi.waitFor(() => expect(readList).toHaveBeenCalled());
+      if (before === "in a turn") {
+        turnEnds();
+        await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done")).toBe(true));
+      }
       const compaction = service.sendMessage({ sessionId, text: "/compact" });
       await vi.waitFor(() => expect(pooled.compact).toHaveBeenCalled());
       replaceDynamicAcpModelDescriptors("antigravity", [createDynamicAcpModelDescriptor("antigravity", "gemini-4-argon")]);
@@ -840,7 +963,7 @@ describe("Pi follows the chat's effort and names another provider's route", () =
   it("clears a live Pi session's thinking level when the chat clears its effort", async () => {
     const pooled = installFakePiWorker();
     const { service } = createService();
-    const session = await createPiSession(service, "high");
+    const session = await createPiSession(service, { reasoningEffort: "high" });
     await service.resumeSession({ sessionId: session.id });
     expect(mockState.piAcquire).not.toBeNull();
 
@@ -944,5 +1067,28 @@ describe("Pi follows the chat's effort and names another provider's route", () =
       servedModel: "openrouter/claude-sonnet-5",
     }));
     service.forceDisposeAll();
+  });
+});
+
+describe("a new chat's warm start", () => {
+  it("writes nothing when the Codex app-server exits after the service stopped", async () => {
+    mockState.delayedCodexMethods.add("initialize");
+    const events: AgentChatEventEnvelope[] = [];
+    const { service, sessionService } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    expect(await service.prewarmDraft({
+      sessionId: "11111111-2222-4333-8444-555555555556", laneId: "lane-1", provider: "codex", model: "gpt-5.4",
+    })).toMatchObject({ warming: true });
+    await vi.waitFor(() => expect(codexAppServerSpawns()).toHaveLength(1));
+    const appServer = vi.mocked(spawn).mock.results[codexAppServerSpawns()[0]!.callIndex]!.value as { on: ReturnType<typeof vi.fn> };
+    const exits = appServer.on.mock.calls.filter(([event]) => event === "exit");
+    expect(exits.length).toBeGreaterThan(0);
+
+    service.forceDisposeAll();
+    for (const [, listener] of exits) (listener as (code: number, signal: null) => void)(1, null);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // The database is closed by now, so a write would end the brain.
+    expect(sessionService.reopen).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
   });
 });

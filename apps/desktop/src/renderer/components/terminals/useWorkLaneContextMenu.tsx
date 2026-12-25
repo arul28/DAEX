@@ -66,8 +66,8 @@ export type LaneMenuActions = {
 
 /**
  * Wires the lane menu's actions once, for every surface that renders lane menu
- * items: the lane divider's own menu here, and the "Lane ▸" submenu a singleton
- * lane's session card carries. Items come from `buildLaneMenuGroups`; this is
+ * items: the lane divider and the "Lane ▸" submenu on every session.
+ * Items come from `buildLaneMenuGroups`; this is
  * the other half of keeping those two surfaces from drifting apart.
  *
  * `onManageLane` is supplied by the host rather than resolved here because the

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { isHiddenFromWork } from "../../../shared/types/sessions";
 import { buildWorkNesting, parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import { buildHandoffLaunchJobsScopeKey, handoffJobLikelyMaterialized } from "../../lib/handoffLaunchJobs";
 import { listSessionsCached, WORK_SESSION_LIST_QUERY } from "../../lib/sessionListCache";
@@ -122,7 +123,7 @@ export function NotchDeskFeed(): null {
         });
         for (const session of roster.sessions) {
           const bucket = filingBuckets.get(session.id);
-          if (session.archivedAt || bucket === "snoozed" || filesAsSettled(bucket, session)) continue;
+          if (session.archivedAt || isHiddenFromWork(session) || bucket === "snoozed" || filesAsSettled(bucket, session)) continue;
           if (isLead(session)) unionActiveLeadIds.add(session.id);
         }
         return {
@@ -146,6 +147,8 @@ export function NotchDeskFeed(): null {
         seenAtBySessionId,
         busySubagentParentIds: unionBusySubagentParentIds,
         crossRosterNestedToRoot,
+        sessionById: parentSessionsById,
+        isLead,
         nowMs,
       });
 

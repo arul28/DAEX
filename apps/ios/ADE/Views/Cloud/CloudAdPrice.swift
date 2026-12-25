@@ -244,6 +244,9 @@ struct CloudAdPriceWords: Equatable {
   let pricing: CloudPricingState
   /// The account is on the Free plan (the notice and the switch say Small is free).
   let freePlan: Bool
+  /// The words are for a computer that a chat on DAEX Cloud borrowed: that chat's ads lower the price of its own
+  /// computer only, so nothing here may promise the price with ads for this one.
+  private(set) var adsCoverAnother = false
 
   init(pricing: CloudPricingState, freePlan: Bool) {
     self.pricing = pricing
@@ -255,6 +258,19 @@ struct CloudAdPriceWords: Equatable {
     guard let pricing = cloudPricing() else { return nil }
     let plan = AccountCloudStore.shared.account?.currentPlanId ?? account?.currentPlanId
     self.init(pricing: pricing, freePlan: plan == "free")
+  }
+
+  /// The words for one computer of the account's list.
+  @MainActor init?(_ account: CloudPhoneAccount?, for machine: CloudPhoneMachine) {
+    self.init(account)
+    adsCoverAnother = machine.borrowedByCloudChat
+  }
+
+  /// These words for one computer; `borrowedByCloudChat`: the chat that borrowed it runs on a cloud computer itself.
+  func forComputer(borrowedByCloudChat: Bool) -> CloudAdPriceWords {
+    var words = self
+    words.adsCoverAnother = borrowedByCloudChat
+    return words
   }
 
   private var ads: CloudPricingState.Ads { pricing.ads }
@@ -290,7 +306,7 @@ struct CloudAdPriceWords: Equatable {
   /// credits an hour · 8 with ads", "10 credits an hour", "Free", "Free with
   /// ads · 5 credits an hour with no ads".
   func rate(_ pair: CloudRatePair, unit: CloudRateUnit = .hour) -> String {
-    twoPrices(pair, unit, adFirst: ads.on)
+    twoPrices(adsCoverAnother ? CloudRatePair(fullMilli: pair.fullMilli, adMilli: nil) : pair, unit, adFirst: ads.on)
   }
 
   /// The compact form for a narrow place: "8/h with ads", "10/h", "Free", "4/min with ads".
@@ -339,7 +355,7 @@ struct CloudAdPriceWords: Equatable {
   /// bare number when the price now carries the unit, the whole rate when
   /// the price now is Free. Nil with one price.
   func otherPrice(_ price: CloudShownPrice) -> String? {
-    guard ads.available, !price.onePrice else { return nil }
+    guard ads.available, !price.onePrice, price.isAd || !adsCoverAnother else { return nil }
     let other = price.otherMilli <= 0 ? "Free" : price.nowMilli <= 0 ? per(price.otherMilli, price.unit) : number(price.otherMilli)
     return "\(other) \(price.isAd ? "with no ads" : "with ads")"
   }
@@ -358,6 +374,7 @@ struct CloudAdPriceWords: Equatable {
     case "cli_session": return "Full price: a CLI session runs here"
     case "automation": return "Full price: an automation runs here"
     case "outside_agent": return "Full price: an outside agent works here"
+    case "not_in_use" where adsCoverAnother: return Self.adsCoverAnotherLine
     case "not_in_use":
       guard let span = cloudAdWindowPhrase(ads.windowMinutes) else { return "Full price: no chat in use lately" }
       return "Full price: no chat in use \(span)"
@@ -387,7 +404,7 @@ struct CloudAdPriceWords: Equatable {
     case "cli_session": return "CLI session"
     case "automation": return "automation"
     case "outside_agent": return "outside agent"
-    case "not_in_use": return "no chat in use"
+    case "not_in_use" where !adsCoverAnother: return "no chat in use"
     default: return "full price"
     }
   }
@@ -404,12 +421,13 @@ struct CloudAdPriceWords: Equatable {
     guard ads.available, !price.onePrice else { return nil }
     if price.isAd {
       let until = price.adUntil.map(timeText)
-      if !ads.on { return until.map { "Price with ads until \($0)." } ?? Self.adTimeLine }
+      if !ads.on || adsCoverAnother { return until.map { "Price with ads until \($0)." } ?? (ads.on ? "Price with ads." : Self.adTimeLine) }
       return until.map { "Price with ads until \($0), or later while you keep chatting." } ?? "Price with ads."
     }
     switch price.reason {
     case "ads_off": return "Full price: ads are off in Settings."
     case "no_ads_here": return nil
+    case "not_in_use" where adsCoverAnother: return "\(Self.adsCoverAnotherLine)."
     case "not_in_use":
       if inChat && ads.on { return nextMessageLine(price) }
       return cloudAdWindowPhrase(ads.windowMinutes).map { "Full price: no chat used it \($0)." } ?? "Full price: no chat used it lately."
@@ -426,6 +444,8 @@ struct CloudAdPriceWords: Equatable {
   private func nextMessageLine(_ price: CloudShownPrice) -> String {
     "Full price until your next message. Then \(price.otherMilli <= 0 ? "free" : per(price.otherMilli, price.unit)) with ads."
   }
+
+  private static let adsCoverAnotherLine = "Full price: a chat's ads cover its own computer"
 
   // MARK: The notice and the switch
 
@@ -711,7 +731,7 @@ enum CloudStartSize: Equatable {
   case unknown
 }
 
-/// The size a computer of `tierId` runs at (`cloudPhoneTiers`); nil: the server picks.
+/// The size a computer of `tierId` (a size's key) runs at; nil: the server picks.
 func cloudStartSize(tierId: String?) -> CloudStartSize {
   guard let tierId else { return .unknown }
   return tierId == "small" ? .small : .usesCredits
@@ -722,7 +742,7 @@ func cloudStartSize(of instance: CloudServerInstance?, account: CloudPhoneAccoun
   guard let instance else { return .unknown }
   if instance.isMac { return .usesCredits }
   guard let resources = instance.resources else { return .unknown }
-  let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudPhoneTiers(account?.catalog))
+  let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudAllSizes(account?.catalog))
   return cloudStartSize(tierId: tier?.id)
 }
 

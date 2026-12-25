@@ -90,7 +90,7 @@ import {
   type ScheduledLook,
 } from "../theme/appearanceSchedule";
 import { captureError } from "../../shared/sentry/capture";
-import { isCloudTierId, type CloudTierId } from "../../shared/cloudTiers";
+import { cloudSizeIdOf, type CloudSizeId } from "../../shared/cloudTiers";
 import type { CloudComputerOs } from "../../../../account-directory/src/cloud/contract";
 import {
   AppearanceStoreContext,
@@ -302,7 +302,7 @@ export type WorkGridSet = {
  * for the saved default), Cursor Cloud or Devin Cloud.
  */
 export type WorkDraftCloudTarget =
-  | { provider: "ade"; laneId: string | null; sizeId: CloudTierId | null }
+  | { provider: "ade"; laneId: string | null; sizeId: CloudSizeId | null }
   | { provider: "cursor" }
   | { provider: "devin" };
 
@@ -643,7 +643,7 @@ function normalizeWorkDraftCloudTarget(value: unknown): WorkDraftCloudTarget | n
     provider: "ade",
     laneId: normalizeOptionalString(candidate.laneId),
     // A size this build doesn't know reads as the saved default.
-    sizeId: isCloudTierId(candidate.sizeId) ? candidate.sizeId : null,
+    sizeId: cloudSizeIdOf(candidate.sizeId),
   };
 }
 
@@ -1363,7 +1363,7 @@ type PersistedUserPreferences = {
    * Small until the person changes it. An account preference: it follows
    * the person to every computer they sign in on.
    */
-  cloudDefaultTier: CloudTierId;
+  cloudDefaultTier: CloudSizeId;
   /**
    * What a new DAEX Cloud lane a person starts runs on: `linux` or `mac`
    * (only while the catalog offers a Mac). Agents, automations and the CLI
@@ -1398,10 +1398,10 @@ type PersistedUserPreferences = {
 };
 
 /** A new ADE Cloud lane starts Small until the person picks another default. */
-const DEFAULT_CLOUD_TIER: CloudTierId = "small";
+const DEFAULT_CLOUD_TIER: CloudSizeId = "small";
 
-function normalizeCloudDefaultTier(value: unknown): CloudTierId {
-  return isCloudTierId(value) ? value : DEFAULT_CLOUD_TIER;
+function normalizeCloudDefaultTier(value: unknown): CloudSizeId {
+  return cloudSizeIdOf(value) ?? DEFAULT_CLOUD_TIER;
 }
 
 function normalizeCloudDefaultOs(value: unknown): CloudComputerOs {
@@ -1543,7 +1543,7 @@ function persistUserPreferencesFrom(state: {
   chatChromeTint: ChatChromeTint;
   chatUserBubbleFill: ChatUserBubbleFill;
   chatShellGeometry: ChatShellGeometry;
-  cloudDefaultTier: CloudTierId;
+  cloudDefaultTier: CloudSizeId;
   cloudDefaultOs: CloudComputerOs;
   cloudMacStopSeen: boolean;
   cloudMacExplainerRead: boolean;
@@ -2024,7 +2024,7 @@ export type AppState = {
   promptClipboardCopyEnabled: boolean;
   launchPromptClipboardNoticeEnabled: boolean;
   draftsButtonEnabled: boolean;
-  cloudDefaultTier: CloudTierId;
+  cloudDefaultTier: CloudSizeId;
   cloudDefaultOs: CloudComputerOs;
   cloudMacStopSeen: boolean;
   cloudMacExplainerRead: boolean;
@@ -2230,7 +2230,7 @@ export type AppState = {
   setCtoAttention: (snapshot: CtoAttentionState) => void;
   setSmartTooltipsEnabled: (enabled: boolean) => void;
   /** Sync calls this too; a person's pick is counted in `lib/cloudDefaultTier.ts`. */
-  setCloudDefaultTier: (tier: CloudTierId) => void;
+  setCloudDefaultTier: (tier: CloudSizeId) => void;
   /** The person's Linux or Mac pick for new lanes they start (sync calls this too). */
   setCloudDefaultOs: (os: CloudComputerOs) => void;
   /** Once true, it stays true: a Mac's first stop said what a stop keeps. */

@@ -69,7 +69,8 @@ struct LaneManageSheet: View {
 
   /// Live borrowed DAEX Cloud computers owned by chats in this lane.
   private var borrowedComputers: [CloudServerInstance] {
-    syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id, accountMachineKey: cloudDelete?.accountMachineKey)
+    cloudDelete.map { syncService.cloudBorrowedInstances(onComputer: $0.instanceId, laneId: $0.laneId) }
+      ?? syncService.cloudBorrowedInstances(forLaneId: snapshot.lane.id)
   }
 
   private var availableTabs: [ManageLaneTab] {
@@ -357,7 +358,10 @@ struct LaneManageSheet: View {
       let base = restsOnCloud
         ? "This lane's computer is asleep. You can delete the lane or manage its computer without waking it."
         : "This lane has its own \(Brand.cloudName) computer. Deleting the lane deletes the computer and the lane's chats too."
-      Text(cloudPrependingBorrowedDelete(borrowedComputers, subject: .lane, to: base))
+      if let borrowedWarning = cloudBorrowedDeleteSentence(borrowedComputers, subject: .lane) {
+        ADESettingsNotice(message: borrowedWarning, tone: .warn)
+      }
+      Text(base)
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)

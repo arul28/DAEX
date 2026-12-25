@@ -22,12 +22,9 @@ import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import type { Logger } from "../logging/logger";
 import { createCloudPhoneViewHost, type CloudPhoneViewHost } from "./cloudPhoneViewHost";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 let host: CloudPhoneViewHost | null = null;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
 
 function readViewId(value: unknown): string {
   return typeof value === "string" && value.length > 0 && value.length <= 128 ? value : "";

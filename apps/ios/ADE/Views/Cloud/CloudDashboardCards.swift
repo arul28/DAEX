@@ -44,7 +44,7 @@ struct CloudDashboardScreen: View {
   @ViewBuilder private var computersRegion: some View {
     // A move of a computer to the other kind, while it runs (and its reason once it failed).
     ForEach(store.shownMoves) { move in
-      CloudMoveCard(store: store, move: move)
+      CloudMoveCard(store: store, move: move, onOpenKept: onOpenComputer, linksKept: onOpenComputer == nil)
     }
     CloudLanesCard(store: store, pushes: pushes, onOpenComputer: onOpenComputer)
     CloudSavedLaneWorkCard(store: store)
@@ -873,7 +873,7 @@ struct CloudLanesCard: View {
   private func row(_ machine: CloudPhoneMachine) -> some View {
     let rowView = CloudMachineRow(
       machine: machine,
-      tier: cloudPhoneTier(of: machine, in: store.tiers),
+      tier: cloudPhoneTier(of: machine, in: store.allSizes),
       words: CloudBalanceWords(store.account),
       idle: store.account?.dueForDeletion.first { $0.instanceId == machine.instanceId },
       now: store.now,
@@ -912,11 +912,11 @@ struct CloudMachineRow: View {
   /// under Pricing v3; today's line otherwise (asleep: the state word says it).
   private var line: String {
     let base = cloudMachineLine(machine, tier: tier, now: now, words: words)
-    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account),
+    guard machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account, for: machine),
           let listed = adWords.pricing.computer(machine.instanceId) else { return base }
     // The server lists a Mac's price per hour; a Mac is priced by the minute ("Mac · 4/min with ads").
     let price = CloudShownPrice(computer: listed, mac: machine.isMac)
-    let label = machine.isMac ? "Mac" : tier?.label ?? machine.size ?? ""
+    let label = machine.isMac ? "Mac" : tier?.shortLabel ?? machine.size ?? ""
     let parts = [label, adWords.compactPriceNow(price), adWords.shortReason(price)].compactMap { $0 }.filter { !$0.isEmpty }
     return parts.joined(separator: " · ")
   }
@@ -985,7 +985,7 @@ struct CloudMachineRow: View {
 
 // MARK: Sizes
 
-/// The four sizes (`CloudSizeCards.tsx`), one row each, read at a glance:
+/// The offered sizes (`CloudSizeCards.tsx`), one row each, read at a glance:
 /// the hours left as time on that size (big; "Unlimited" on Small, which
 /// never uses hours unless the catalog rates it), CPU · memory, and "Full computer" where it is one.
 /// Never a multiplier and never disk. The desktop screen every size has is
@@ -1137,7 +1137,7 @@ struct CloudSizesCard: View {
         .background(CloudBrandColor.violet.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
       VStack(alignment: .leading, spacing: 3) {
         // The name never breaks; the tag goes under it when it doesn't fit beside it.
-        let name = Text(tier.label)
+        let name = Text(tier.nameBesideShape)
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1).fixedSize()

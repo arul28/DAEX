@@ -31,7 +31,7 @@ import type {
 import type { SearchResultItem } from "../../../shared/types/search";
 import type { CrossMachineMachineLanes } from "../../state/appStore";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
-import { parentsWithBusySubagents } from "../../../shared/sessionSpawnNesting";
+import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import { useTurnStallClock } from "../../lib/useTurnStallClock";
 import {
   SESSION_TONE_DOT_CLASS,
@@ -216,7 +216,7 @@ export function buildThreadIndex(
     : true;
   const seen = new Set<string>();
   const entries: ThreadIndexEntry[] = [];
-  const localBusyParents = parentsWithBusySubagents(sessions, nowMs);
+  const localBusyParents = parentsWithAnyBusySubagents(sessions, nowMs);
 
   for (const session of sessions) {
     seen.add(session.id);
@@ -237,7 +237,7 @@ export function buildThreadIndex(
     const foreignLaneById = new Map(
       (machine.lanes ?? []).map((lane) => [lane.id, lane] as const),
     );
-    const foreignBusyParents = parentsWithBusySubagents(machine.sessions ?? [], nowMs);
+    const foreignBusyParents = parentsWithAnyBusySubagents(machine.sessions ?? [], nowMs);
     for (const session of machine.sessions ?? []) {
       // Id dedupe rather than a binding comparison: when the tab is bound to a
       // remote, that machine's slice and the local list are the same sessions,

@@ -52,6 +52,7 @@ import type { NewLaneSettingsStore } from "./newLaneSettingsStore";
 import { assertLaneIdArg } from "./laneIdArg";
 import { slugify } from "./laneWorktreeNaming";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 /** The lane row columns branch naming reads. */
 type LaneBranchRow = {
@@ -62,10 +63,6 @@ type LaneBranchRow = {
   worktree_path: string;
   color: string | null;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 function readNaming(value: unknown): LaneBranchNaming {
   const naming = (isRecord(value) ? value : {}) as Partial<LaneBranchNaming>;

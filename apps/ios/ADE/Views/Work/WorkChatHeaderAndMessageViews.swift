@@ -3601,62 +3601,111 @@ struct WorkAdeMessageRow: View {
   }
 }
 
-/// What a Lead's footer says, or nil when nothing works. The Lead's own step
-/// wins; between its turns the line is about the threads it waits for.
-/// Mirrors desktop `LeadWorkingFooter.tsx`.
-func workLeadStatusLine(isLeadRunning: Bool, activity: String?, crewNames: [String]) -> String? {
-  let namedCrew = crewNames
-    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-    .filter { !$0.isEmpty }
-  let crewCount = crewNames.count
-  if isLeadRunning {
-    let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if !activity.isEmpty {
-      return crewCount > 0
-        ? "\(activity) · \(crewCount) \(crewCount == 1 ? "thread" : "threads")"
-        : activity
-    }
-    if crewCount == 0 { return "Working" }
+/// Steps that say less than the Lead's own note or what its crew does.
+private let workLeadVagueSteps: Set<String> = [
+  "Starting a helper", "Checking helpers", "Running a command", "Finding the right tool",
+  "Reading a file", "Editing a file", "Searching the project", "Planning",
+]
+
+/// A status line that says what goes on now; nil for an empty one, for work
+/// that is over, and for one word that only says that something goes on.
+private func workLeadUsableNote(_ raw: String?) -> String? {
+  guard let note = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty else { return nil }
+  let finished = #"\b(?:done|completed?|summarized|finished)[\s.!…]*$"#
+  let filler = #"^(?:working|thinking|coordinating|monitoring|waiting|planning|running|busy)[\s.!…]*$"#
+  for pattern in [finished, filler]
+  where note.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+    return nil
   }
-  switch crewCount {
-  case 0: return nil
-  case 1:
-    if let only = namedCrew.first {
-      return "\(only) is working"
-    }
-    return "1 thread working"
-  default:
-    let summary = "\(crewCount) threads working"
-    guard !namedCrew.isEmpty else { return summary }
-    let preview = namedCrew.prefix(2).joined(separator: ", ")
-    let more = namedCrew.count > 2 ? " +\(namedCrew.count - 2) more" : ""
-    return "\(summary) · \(preview)\(more)"
-  }
+  return note
 }
 
-/// A Lead's live status, directly above the composer: its working face
-/// and one line. Tapping it opens the steps, or Chat Info between turns.
+/// The newest running step in plain words, with the file's name when it reads one.
+func workLeadLiveStep(_ members: [WorkToolGroupMember]) -> String? {
+  let words = ctoLatestStepWords(members)
+  guard words == "Reading a file" else { return words }
+  for case .tool(let card) in members.reversed() where card.status == .running && card.toolName == "Read" {
+    guard let path = toolResultJSONObject(card.argsText)?["file_path"] as? String,
+          let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
+    else { break }
+    return "Reading \(name)"
+  }
+  return words
+}
+
+/// What a Lead's footer says, or nil when nothing works: one short phrase. A
+/// thread that waits for the person takes its place; else the Lead's own concrete
+/// step, its status line, its only thread's status line, and last how many
+/// threads work. Never a list of titles: a tap opens the sheet that has them.
+/// Mirrors desktop `LeadWorkingFooter.tsx`.
+func workLeadStatusLine(
+  isLeadRunning: Bool,
+  step: String?,
+  statusNote: String?,
+  crew: [WorkSubagentSnapshot]
+) -> String? {
+  guard isLeadRunning || !crew.isEmpty else { return nil }
+  let step = isLeadRunning ? step : nil
+  if let step, !workLeadVagueSteps.contains(step) { return step }
+  if let note = workLeadUsableNote(statusNote) { return note }
+  if crew.count > 1 { return "Working on \(crew.count) threads" }
+  if let only = crew.first {
+    if let note = workLeadUsableNote(only.childStatusNote) { return note }
+    let title = workSubagentMeaningfulName(only)
+      .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
+    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
+    if name.isEmpty { return "Working on 1 thread" }
+    // A subagent's name says what it does; a thread's title only names it.
+    return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
+  }
+  return step ?? "Thinking…"
+}
+
+/// A Lead's live status, directly above the composer: its face and one line.
+/// Tapping it opens the steps, or Chat Info between turns; for a thread that
+/// waits for the person, that thread.
 struct WorkLeadWorkingFooter: View {
   let lead: SessionLeadConfig
   let seed: String
+  /// What goes on, or the title of the thread that needs the person.
   let status: String
+  let needsYou: Bool
   var onOpen: (() -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  /// The line on screen. Quick tool calls would swap it several times a
+  /// second, so each one stays at least `holdSeconds`.
+  @State private var held: (line: String, at: Date)?
+
+  private static let holdSeconds: TimeInterval = 1.5
+
+  private var line: String { needsYou ? status : held?.line ?? status }
+  private var spoken: String { needsYou ? "\(status) needs you" : line }
 
   var body: some View {
     Button {
       onOpen?()
     } label: {
       HStack(spacing: 8) {
-        LeadAvatarView(lead: lead, seed: seed, appearance: .working, size: 30)
-        Text(status)
+        LeadAvatarView(
+          lead: lead,
+          seed: seed,
+          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
+          size: 30
+        )
+        HStack(spacing: 4) {
+          Text(line)
+            .truncationMode(.tail)
+            .contentTransition(.opacity)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
+          if needsYou {
+            // Never clipped: it is what asks the person to act.
+            Text("needs you").fixedSize()
+          }
+        }
           .font(.footnote.weight(.medium))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
-          .truncationMode(.tail)
-          .contentTransition(.opacity)
-          .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: status)
       }
       .padding(.leading, 4)
       .padding(.trailing, 14)
@@ -3667,7 +3716,16 @@ struct WorkLeadWorkingFooter: View {
     .buttonStyle(.plain)
     .allowsHitTesting(onOpen != nil)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityLabel(status)
+    .task(id: needsYou ? nil : status) {
+      guard !needsYou else { held = nil; return }
+      if let held, held.line != status {
+        try? await Task.sleep(for: .seconds(max(0, Self.holdSeconds - Date().timeIntervalSince(held.at))))
+        guard !Task.isCancelled else { return }
+      }
+      if held?.line != status { held = (status, Date()) }
+    }
+    .accessibilityLabel(spoken)
+    .accessibilityHint(needsYou ? "Opens the thread" : "")
     .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

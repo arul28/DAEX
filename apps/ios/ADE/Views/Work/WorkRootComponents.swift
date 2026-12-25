@@ -727,12 +727,13 @@ struct WorkLaneContextMenuContent: View {
         Label("Start chat in lane", systemImage: "plus.bubble")
       }
     }
+    let isPinned = actions.isWorkPinned(lane)
     Button {
       actions.onToggleWorkPin(lane)
     } label: {
       Label(
-        actions.isWorkPinned(lane) ? "Unpin from Work sidebar" : "Pin to Work sidebar",
-        systemImage: actions.isWorkPinned(lane) ? "pin.slash" : "pin"
+        isPinned ? "Unpin from Work sidebar" : "Pin to Work sidebar",
+        systemImage: isPinned ? "pin.slash" : "pin"
       )
     }
     Button {
@@ -1251,19 +1252,20 @@ struct WorkSessionListRow: View {
         .tint(ADEColor.danger)
       } else if computer.blockedLine == nil {
         if canStopRuntime(status: rowStatus) {
-          Button("Stop runtime", role: .destructive) {
+          // No destructive role here or below: SwiftUI then takes the row out at the tap, before a question has its answer.
+          Button("Stop runtime") {
             onStopRuntime(session)
           }
           .tint(ADEColor.danger)
         } else if shouldShowDeleteAction {
-          Button("Delete chat", role: .destructive) {
+          Button("Delete chat") {
             onDelete(session)
           }
           .tint(ADEColor.danger)
         } else if canDeleteStoppedSession(status: rowStatus) {
           // A stopped CLI or shell row. Until `work.deleteSession` was wired there
           // was no way at all to delete one of these from a phone.
-          Button("Delete session", role: .destructive) {
+          Button("Delete session") {
             onDeleteSession(session)
           }
           .tint(ADEColor.danger)
