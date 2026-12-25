@@ -139,7 +139,9 @@ function computer(homes: Partial<Record<BotId, BotHome>> = { [OWN]: onOld }) {
 
 /** Lets file reads and promises go on until it holds, with the clock standing still. */
 const until = async (holds: () => boolean): Promise<void> => {
-  for (let turn = 0; turn < 2_000 && !holds(); turn += 1) await new Promise((resolve) => setImmediate(resolve));
+  // By time, not by turns: on a busy computer one file read can take thousands of turns.
+  const end = performance.now() + 10_000;
+  while (!holds() && performance.now() < end) await new Promise((resolve) => setImmediate(resolve));
   expect(holds()).toBe(true);
 };
 

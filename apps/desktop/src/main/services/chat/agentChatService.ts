@@ -1465,6 +1465,7 @@ import {
   selectCrossMachineReturnSuffix,
   type CrossMachineBatchChatState,
 } from "./crossMachineHandoffSource";
+import { isNewWritingOfPerson, isPersonTypedMessage } from "../../../shared/chatMessageAuthorship";
 import {
   clipReplyToPreview,
   ctoLookingReactTarget,
@@ -3300,25 +3301,6 @@ function persistedCopilotSessionId(
 ): string | undefined {
   return persisted?.copilotSdkSessionId ?? (provider === "copilot" ? persisted?.acpSessionId : undefined) ?? undefined;
 }
-
-/**
- * DAEX Scouts: a message the person typed in this chat. `isPersonAuthoredUserMessage`
- * already refuses every host-written or agent-sent marker (a routine or
- * webhook's `automationRun`, a wake's `scheduledWake`, a child's
- * `spawnCompletion`, `agentRelay`, `hostContinuation`, a PR or terminal watch,
- * a usage-limit resume, `orchestrationOrigin`, `spawnDispatch`, and any
- * `sentBy`: the CTO's, another scout's or a chat's ask). On top of that: not
- * a lane-share guest's, not an outside app's through DAEX MCP (`remoteMcp`),
- * not a recovery prompt, and not a card's answer sent as a message
- * (`pendingInputAnswer`): the turn it starts goes on with the card's work.
- */
-const isPersonTypedMessage = (metadata: AgentChatEventMetadata | null | undefined): boolean =>
-  isPersonAuthoredUserMessage(metadata)
-  && !metadata?.pendingInputAnswer
-  && !metadata?.laneShareGuestSend
-  && metadata?.author?.kind !== "guest"
-  && !metadata?.remoteMcp
-  && metadata?.kind !== "continuity_recovery";
 
 /** True for sessions whose turns run without a person directly driving them. */
 const isUnattendedChatSession = (session: AgentChatSession): boolean =>
@@ -114874,7 +114856,7 @@ ${schedule.prompt}`
       const steersSeen = new Set<string>();
       try {
         for (const { event } of readTranscriptEnvelopes(ensureManagedSession(sessionId), { includeBuffered: true })) {
-          if (event.type === "user_message" && isPersonTypedMessage(event.metadata) && !event.metadata?.boardMove) {
+          if (event.type === "user_message" && isNewWritingOfPerson(event.metadata)) {
             if (!event.steerId || !steersSeen.has(event.steerId)) {
               for (const read of byId.values()) read.personWroteSince = true;
             }
