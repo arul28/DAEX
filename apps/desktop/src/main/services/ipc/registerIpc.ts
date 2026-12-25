@@ -20,7 +20,7 @@ import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGro
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { planMachineResetFromDesktop, startMachineResetFromDesktop } from "../runtime/machineResetLauncher";
 import type { IpcMainInvokeEvent } from "electron";
-import { isUnsupportedAdeActionError, stripElectronErrorWrapper } from "../../../shared/codedError";
+import { isUnsupportedAdeActionError, stripErrorTransportWrapper } from "../../../shared/codedError";
 import { AdeExpectedError, carryExpected, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isExpectedFailure, isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import { withoutCrossMachineCallerFields } from "../../../shared/crossMachineHandoff";
@@ -13995,7 +13995,7 @@ export function registerIpc({
       return response?.result;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
-      throw carryExpected(error, new Error(stripElectronErrorWrapper(error.message)));
+      throw carryExpected(error, new Error(stripErrorTransportWrapper(error.message)));
     }
   };
   // "Sign out" of a Codex account with no project open runs here: the brain knows
@@ -14176,7 +14176,7 @@ export function registerIpc({
         // computer first…"), not the RPC client's "Remote ADE service method …
         // failed" around it, and an expected failure stays expected.
         if (!(error instanceof Error)) throw error;
-        throw carryExpected(error, new Error(stripElectronErrorWrapper(error.message)));
+        throw carryExpected(error, new Error(stripErrorTransportWrapper(error.message)));
       }
     },
     listAccountMachines: () => accountBridge.listMachines(),

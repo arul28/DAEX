@@ -103,7 +103,8 @@ macOS watchdog reports `idle_exited`.
 who wrote what, so a vanished project can be traced. A project whose id
 changed is an `id_changed` line (`failure` is null when the old id still finds
 it). Only a change that left the old id or the database record behind is a
-Sentry issue.
+Sentry issue; while another program holds `project-aliases.json`, the next read
+tries again.
 
 ## Error tracking (Sentry)
 

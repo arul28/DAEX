@@ -28,11 +28,24 @@ const SQLITE_IOERR = 10;
  * the drive stopped answering: a short read (the file is shorter than its
  * pages say, so truncated or damaged), a checksum mismatch, and out of memory.
  */
-const SQLITE_IOERR_NOT_DRIVE_FAULT = new Set([
-  SQLITE_IOERR | (2 << 8), // SQLITE_IOERR_SHORT_READ
-  SQLITE_IOERR | (12 << 8), // SQLITE_IOERR_NOMEM
-  SQLITE_IOERR | (32 << 8), // SQLITE_IOERR_DATA
+const SQLITE_IOERR_SHORT_READ = SQLITE_IOERR | (2 << 8);
+const SQLITE_IOERR_NOMEM = SQLITE_IOERR | (12 << 8);
+const SQLITE_IOERR_DATA = SQLITE_IOERR | (32 << 8);
+const SQLITE_IOERR_NOT_DRIVE_FAULT: ReadonlyMap<number, string> = new Map([
+  [SQLITE_IOERR_SHORT_READ, "sqlite_ioerr_short_read"],
+  [SQLITE_IOERR_NOMEM, "sqlite_ioerr_nomem"],
+  [SQLITE_IOERR_DATA, "sqlite_ioerr_data"],
 ]);
+
+/**
+ * The class name of an I/O failure that is not the drive's, or null. SQLite
+ * words all of them "disk I/O error", so once the number is gone (it does not
+ * cross a wire) only this name tells damaged data from an unplugged drive.
+ */
+export function sqliteIoErrorNotFromDrive(error: unknown): string | null {
+  const code = (error as { errcode?: unknown } | null)?.errcode;
+  return typeof code === "number" ? SQLITE_IOERR_NOT_DRIVE_FAULT.get(code) ?? null : null;
+}
 
 /**
  * True when SQLite could not read or write the file at all ("disk I/O error"):
@@ -42,7 +55,18 @@ const SQLITE_IOERR_NOT_DRIVE_FAULT = new Set([
 export function isSqliteIoError(error: unknown): boolean {
   const code = (error as { errcode?: unknown } | null)?.errcode;
   if (typeof code === "number" && (code & 0xff) === SQLITE_IOERR) return !SQLITE_IOERR_NOT_DRIVE_FAULT.has(code);
-  return /disk I\/O error|SQLITE_IOERR/i.test(sqliteMessage(error));
+  const message = sqliteMessage(error);
+  return /disk I\/O error|SQLITE_IOERR/i.test(message) && !/SQLITE_IOERR_(?:SHORT_READ|NOMEM|DATA)\b/i.test(message);
+}
+
+const SQLITE_CORRUPT = 11;
+const SQLITE_NOTADB = 26;
+
+/** True when SQLite's result code says the file's data is damaged: a truncated read, a failed checksum, or a malformed file. */
+export function isSqliteDamagedDataError(error: unknown): boolean {
+  const code = (error as { errcode?: unknown } | null)?.errcode;
+  return typeof code === "number"
+    && (code === SQLITE_IOERR_SHORT_READ || code === SQLITE_IOERR_DATA || [SQLITE_CORRUPT, SQLITE_NOTADB].includes(code & 0xff));
 }
 
 /** SQLite's primary result codes, by number, as the class names a report shows. */
@@ -55,7 +79,8 @@ const SQLITE_PRIMARY_NAMES: Readonly<Record<number, string>> = {
 
 /**
  * What kind of failure an open hit, as a short code token and never its
- * message: `sqlite_cantopen` from SQLite's own result code, `sqlite_<name>`
+ * message: `sqlite_cantopen` from SQLite's own result code (the extended name
+ * for an I/O failure that is not the drive's), `sqlite_<name>`
  * from a `SQLITE_<NAME>` in the message, a lowercased errno (`eacces`) for a
  * file-system failure, or `unclassified`. What a project-open failure that no
  * recovery bucket fits carries, so it is not just "unknown".
@@ -64,6 +89,8 @@ export function sqliteErrorClass(error: unknown): string {
   const record = error as { errcode?: unknown; code?: unknown } | null;
   const errcode = record?.errcode;
   if (typeof errcode === "number") {
+    const notFromDrive = sqliteIoErrorNotFromDrive(error);
+    if (notFromDrive) return notFromDrive;
     const name = SQLITE_PRIMARY_NAMES[errcode & 0xff];
     if (name) return `sqlite_${name}`;
   }

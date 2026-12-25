@@ -20,6 +20,7 @@ import { codedError } from "../../../../desktop/src/shared/codedError";
 import { AdeExpectedError, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFsAccessRefusal } from "../../../../desktop/src/shared/fsAccessRefusal";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
+import { isWindowsTransientLockError, retryWindowsSyncLock } from "../../../../desktop/src/main/services/shared/layers/layerFileIo";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
@@ -874,8 +875,16 @@ export class ProjectRegistry {
       if (projects.length === file.projects.length) return { file: null, result: false };
       return { file: { ...file, projects }, result: true };
     });
-    if (removed) this.forgetDatabaseIdentity(projectId);
-    return removed;
+    if (!removed) return false;
+    this.forgetDatabaseIdentity(projectId);
+    try {
+      // An alias a listed id had was ignored; now it would lead to a folder
+      // the project only resolved to for a moment.
+      this.updateAliases((aliases) => aliases[projectId] !== undefined && delete aliases[projectId]);
+    } catch (error) {
+      forwardLogToSentry("warn", "project_registry.alias_write_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+    }
+    return true;
   }
 
   private touchRecord(projectId: ProjectId): ProjectRecord {
@@ -1063,8 +1072,12 @@ export class ProjectRegistry {
    * record is re-keyed; the old id is kept as an alias (in its own file, for
    * the same reason as the identity files) so links made before the move
    * still find the project. The database identity moves with it.
+   *
+   * The alias is stored first: when it can't be, the list keeps the old folder
+   * and the caller can try again. A caller that never does passes
+   * `listAnyway`: the list is changed all the same, then the error is thrown.
    */
-  relocate(oldRoots: string[], newRoot: string): ProjectRecord {
+  relocate(oldRoots: string[], newRoot: string, options: { listAnyway?: boolean } = {}): ProjectRecord {
     // The old folder is gone by now, so it can't be resolved to its real
     // path: match every spelling the caller knew (`/tmp` and `/private/tmp`).
     const oldCandidates = oldRoots.map((root) => path.resolve(root));
@@ -1076,6 +1089,7 @@ export class ProjectRegistry {
     // Outside the lock: it can start git, which can take seconds. The new
     // folder's origin first, as in `add`.
     const knownOrigin = currentOriginForSave(newNormalized, this.read().projects.find(isOld)?.gitOriginUrl ?? null);
+    let aliasError: unknown = null;
     const { next, oldId } = this.mutate("relocate", { projectId: newId, rootPath: newNormalized }, (file) => {
       const index = file.projects.findIndex(isOld);
       const existing = index >= 0 ? file.projects[index]! : null;
@@ -1099,10 +1113,21 @@ export class ProjectRegistry {
         (record, i) => i !== index && record.projectId !== newId,
       );
       projects.splice(index >= 0 ? Math.min(index, projects.length) : projects.length, 0, relocated);
-      return {
-        file: { ...file, projects },
-        result: { next: relocated, oldId: existing?.projectId ?? oldCandidateIds[0]! },
-      };
+      const oldId = existing?.projectId ?? oldCandidateIds[0]!;
+      try {
+        this.updateAliases((aliases) => {
+          for (const [from, to] of Object.entries(aliases)) {
+            if (to === oldId) aliases[from] = newId;
+          }
+          aliases[oldId] = newId;
+          delete aliases[newId];
+          return true;
+        });
+      } catch (error) {
+        if (!options.listAnyway) throw error;
+        aliasError = error;
+      }
+      return { file: { ...file, projects }, result: { next: relocated, oldId } };
     });
     this.forgetDatabaseIdentity(oldId);
     this.recordDatabaseIfPresent(newId, newNormalized);
@@ -1112,20 +1137,27 @@ export class ProjectRegistry {
       // The key in the project brings a copy of its settings at the next open.
       forwardLogToSentry("warn", "project_home.relocate_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
     }
-    this.updateAliases((aliases) => {
-      for (const [from, to] of Object.entries(aliases)) {
-        if (to === oldId) aliases[from] = newId;
-      }
-      aliases[oldId] = newId;
-      delete aliases[newId];
-      return true;
-    });
+    if (aliasError) throw aliasError;
     return withCanonicalOrigin(next);
   }
 
-  /** The current id of a project that was moved, given an id it had before. */
+  /**
+   * The current id of a project that was moved, given an id it had before.
+   * Null for an id a listed project has now, whatever an alias says: a folder
+   * that resolved elsewhere for a moment (a mapped drive, a link) leaves one.
+   * An id that changed more than once is followed to the first listed project,
+   * so an alias to an id that came back still leads there.
+   */
   resolveMovedProjectId(projectId: ProjectId): ProjectId | null {
-    return this.readAliases()[projectId] ?? null;
+    const listedIds = new Set(this.read().projects.map((project) => project.projectId));
+    if (listedIds.has(projectId)) return null;
+    const aliases = this.readAliases();
+    const seen = new Set([projectId]);
+    for (let current = aliases[projectId]; current !== undefined && !seen.has(current); current = aliases[current]) {
+      if (listedIds.has(current) || aliases[current] === undefined) return current;
+      seen.add(current);
+    }
+    return null;
   }
 
   /** The project with this id, or, for an id it had before a move, under its current id. */
@@ -1169,10 +1201,12 @@ export class ProjectRegistry {
    * Change `project-aliases.json` under the list's lock. A move and a read
    * that finds a changed id can both rewrite it, and without the lock one
    * erases the other's alias. `change` returns whether it changed anything.
+   * Throws, and writes nothing, when the aliases there cannot be read. It
+   * waits longer for a held file than a read does: nothing repeats a move.
    */
-  private updateAliases(change: (aliases: Record<ProjectId, ProjectId>) => boolean): void {
+  private updateAliases(change: (aliases: Record<ProjectId, ProjectId>) => boolean, readWaitsMs?: readonly number[]): void {
     this.withRegistryLock("aliases", () => {
-      const aliases = this.readAliases();
+      const aliases = this.readAliasesStrict(readWaitsMs);
       if (!change(aliases)) return;
       fs.mkdirSync(path.dirname(this.aliasesPath()), { recursive: true });
       writeFileAtomic(this.aliasesPath(), `${JSON.stringify(aliases, null, 2)}\n`);
@@ -1185,7 +1219,23 @@ export class ProjectRegistry {
 
   private readAliases(): Record<ProjectId, ProjectId> {
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.aliasesPath(), "utf8")) as unknown;
+      return this.readAliasesStrict(ALIASES_READ_RETRY_WAITS_MS);
+    } catch {
+      return {};
+    }
+  }
+
+  /** Throws when the file is there and cannot be read (another program holds it); no file, or a damaged one, holds no aliases. */
+  private readAliasesStrict(waitsMs?: readonly number[]): Record<ProjectId, ProjectId> {
+    let raw: string;
+    try {
+      raw = retryWindowsSyncLock(() => fs.readFileSync(this.aliasesPath(), "utf8"), { waitsMs });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw error;
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
       return Object.fromEntries(
         Object.entries(parsed as Record<string, unknown>).filter(
@@ -1394,14 +1444,26 @@ export class ProjectRegistry {
    * Report what a read found, and keep a changed id working: the stored id
    * becomes an alias of the new one, so the brain still finds the project by
    * the id every window and phone holds. Each finding is reported once per
-   * process (`projectRegistryJournal.ts`), and a changed id only after the
-   * aliases are read back, so the report says whether the old id still works.
+   * process (`projectRegistryJournal.ts`), and a changed id only once its
+   * alias is stored, so the report says whether the old id still works.
+   * Returns the changes whose alias could not be stored, for a write that follows.
    */
-  private noteReadFindings(read: { file: ProjectRegistryFile; changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): void {
+  private noteReadFindings(read: { file: ProjectRegistryFile; changedIds: ChangedProjectId[]; dropped: DroppedProjectRecord[] }): readonly ChangedProjectId[] {
     if (read.dropped.length > 0) reportDroppedRecords(read.dropped, this.layout.projectsPath);
-    if (read.changedIds.length === 0) return;
-    const recordFailures = new Map<ChangedProjectId, string>();
-    for (const change of read.changedIds) {
+    if (read.changedIds.length === 0) return [];
+    const failures = new Map<ChangedProjectId, string>();
+    // Decided before anything is written: an id a listed project has now is
+    // that project's, and one that two folders were stored under names neither.
+    // Carrying such an id would send its holders to the wrong project.
+    const listedIds = new Set(read.file.projects.map((project) => project.projectId));
+    const carried = read.changedIds.filter((change) => {
+      if (listedIds.has(change.storedId)) failures.set(change, "old_id_names_another_project");
+      else if (read.changedIds.some((other) => other.storedId === change.storedId && other.projectId !== change.projectId)) {
+        failures.set(change, "old_id_names_two_projects");
+      }
+      return !failures.has(change);
+    });
+    for (const change of carried) {
       try {
         fs.copyFileSync(this.databaseIdentityPath(change.storedId), this.databaseIdentityPath(change.projectId), fs.constants.COPYFILE_EXCL);
       } catch (error) {
@@ -1409,41 +1471,50 @@ export class ProjectRegistry {
         // already has its own. Anything else leaves the new id without the
         // record that keeps a lost database from being replaced by an empty one.
         const code = (error as NodeJS.ErrnoException).code ?? "unknown";
-        if (code !== "ENOENT" && code !== "EEXIST") recordFailures.set(change, `database_record_not_copied:${code}`);
+        if (code !== "ENOENT" && code !== "EEXIST") failures.set(change, `database_record_not_copied:${code}`);
       }
     }
     const isAliased = (aliases: Record<ProjectId, ProjectId>, change: ChangedProjectId) =>
       aliases[change.storedId] === change.projectId && aliases[change.projectId] === undefined;
     // Until the next write stores the new ids, every read finds the same
     // changes; skip the lock when the aliases already say so.
-    let aliases = this.readAliases();
-    let writeFailure: string | null = null;
-    if (!read.changedIds.every((change) => isAliased(aliases, change))) {
+    let settled: readonly ChangedProjectId[] = read.changedIds;
+    let unsaved: readonly ChangedProjectId[] = [];
+    const aliases = this.readAliases();
+    if (!carried.every((change) => isAliased(aliases, change))) {
       try {
-        this.aliasChangedIds(read.changedIds);
+        this.aliasChangedIds(carried);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code ?? null;
-        writeFailure = `alias_write_failed:${code ?? "unknown"}`;
         forwardLogToSentry("warn", "project_registry.alias_write_failed", { code, error });
+        unsaved = carried;
+        // Another program has the file for a moment: the next read finds the
+        // same changes and stores them, so there is no outcome to report yet.
+        if (code === "EBUSY" || isWindowsTransientLockError(error)) {
+          settled = read.changedIds.filter((change) => !carried.includes(change));
+        } else for (const change of carried) failures.set(change, `alias_write_failed:${code ?? "unknown"}`);
       }
-      aliases = this.readAliases();
     }
-    // An id a listed project has now finds that project, whatever its alias says.
-    const listedIds = new Set(read.file.projects.map((project) => project.projectId));
-    reportChangedProjectIds(read.changedIds.map((change) => ({
-      ...change,
-      failure: listedIds.has(change.storedId)
-        ? "old_id_names_another_project"
-        : !isAliased(aliases, change)
-          ? writeFailure ?? "alias_missing"
-          : recordFailures.get(change) ?? null,
-    })), this.layout.projectsPath);
+    reportChangedProjectIds(
+      settled.map((change) => ({ ...change, failure: failures.get(change) ?? null })),
+      this.layout.projectsPath,
+    );
+    return unsaved;
   }
 
+  /**
+   * Older aliases that lead to a changed id stay as they are, and
+   * `resolveMovedProjectId` follows them. Rewriting them here would lose them
+   * when the folder resolves to its stored id again.
+   */
   private aliasChangedIds(changedIds: readonly ChangedProjectId[]): void {
     this.updateAliases((aliases) => {
+      // The list was read without the lock. A stored id that has left it since
+      // was carried by the write that replaced it, perhaps by a move further on.
+      const list = fs.readFileSync(this.layout.projectsPath, "utf8");
       let changed = false;
       for (const change of changedIds) {
+        if (!list.includes(JSON.stringify(change.storedId))) continue;
         // The same edge rule `relocate` keeps: the new id never has an alias
         // of its own, so a folder that flips back and forth cannot make a cycle.
         if (aliases[change.storedId] !== change.projectId) {
@@ -1456,7 +1527,7 @@ export class ProjectRegistry {
         }
       }
       return changed;
-    });
+    }, ALIASES_READ_RETRY_WAITS_MS);
   }
 
   private journalPath(): string {
@@ -1505,10 +1576,16 @@ export class ProjectRegistry {
   ): T {
     return this.withRegistryLock(op, (lockWaitMs) => {
       const read = this.readFromDisk();
-      this.noteReadFindings(read);
+      const unsaved = this.noteReadFindings(read);
       const { file, result } = change(cloneRegistryFile(read.file));
       if (file) {
-        this.write(file);
+        // The stored id is all that is left to make a missing alias from, so
+        // it stays in the list until a later read has stored the alias.
+        const storedIds = new Map(unsaved.map((entry) => [entry.projectId, entry.storedId]));
+        this.write({
+          ...file,
+          projects: file.projects.map((record) => ({ ...record, projectId: storedIds.get(record.projectId) ?? record.projectId })),
+        });
         try {
           journalRegistryWrite({ journalPath: this.journalPath(), op, detail, before: read.file.projects, after: file.projects, lockWaitMs });
         } catch {
@@ -1539,6 +1616,8 @@ export class ProjectRegistry {
 }
 
 const REGISTRY_LOCK_WAIT_MS = 2_000;
+/** At most about 40 ms: this runs on the brain's event loop. */
+const ALIASES_READ_RETRY_WAITS_MS = [0, 2, 5, 10, 20] as const;
 const heldRegistryLocks = new Set<string>();
 
 /**
