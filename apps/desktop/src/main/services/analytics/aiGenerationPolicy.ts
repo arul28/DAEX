@@ -1,3 +1,4 @@
+import { adeFreeModelById } from "../../../shared/adeFreeModels";
 import { MODEL_REGISTRY } from "../../../shared/modelRegistry";
 import type { ProductAnalyticsAiGeneration } from "../../../shared/types/productAnalytics";
 import { PROVIDER_VALUES } from "./productAnalyticsPolicy";
@@ -10,7 +11,8 @@ const AI_PROVIDER_SOURCE_SET: ReadonlySet<string> = new Set(AI_PROVIDER_SOURCES)
 
 /**
  * A model id leaves the machine only when it names a model in ADE's built-in
- * catalog. Local, custom-endpoint and runtime-discovered models can carry a
+ * catalog or a DAEX Free Model, which has its own list and is sent as that
+ * list's id. Local, custom-endpoint and runtime-discovered models can carry a
  * name the person chose, so they report as `other`.
  */
 function catalogModelId(value: unknown): string {
@@ -18,7 +20,7 @@ function catalogModelId(value: unknown): string {
   const id = value.trim();
   if (!id || id.length > 120) return "other";
   catalogModelIds ??= new Set(MODEL_REGISTRY.map((model) => model.id));
-  return catalogModelIds.has(id) ? id : "other";
+  return catalogModelIds.has(id) ? id : adeFreeModelById(id)?.id ?? "other";
 }
 
 function boundedCount(value: unknown): number | null {

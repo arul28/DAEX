@@ -211,7 +211,10 @@ Two runtime actions in the `ai` domain, reachable remotely:
 {provider}` (calls `retryPinnedToolDownload`, ignores the failure backoff,
 returns at once). The preload methods take a `pin` and route through
 `callPinnedOrBoundRuntimeActionOr`, so Settings and the chat card act on the
-machine that owns the row or chat. `usePinnedToolStatus` reads once per
+machine that owns the row or chat. A pin on this computer goes to its machine
+scope (`toolsCachePin`), not the project: the brain that downloads is then the
+one that answers, and a first-run gate can hold a pin to a folder its window
+may not use yet. `usePinnedToolStatus` reads once per
 provider and `pin?.key`, polling 1 s only while downloading.
 
 Runtime starts, one-shots and automations call

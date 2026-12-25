@@ -659,7 +659,7 @@ describe("a chat after its ADE Cloud computer moved", () => {
     expect(reconcileCrossMachineOptimisticSessions(binding, [newer]).map((row) => row.id)).toEqual(["newer-live"]);
   });
 
-  it("patches foreign workGroup optimistically, holds over stale polls, and rolls back on clearPending", () => {
+  it("patches foreign workGroup optimistically, holds over stale polls, and rolls back when released", () => {
     const binding = bindingOf("target-studio");
     const group = { id: "grp-1", name: "Release", icon: "rocket", color: "blue" };
     const grouped = makeSession({ id: "grouped-1", workGroup: group });
@@ -674,21 +674,21 @@ describe("a chat after its ADE Cloud computer moved", () => {
       sessions: [grouped],
     });
 
-    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), { writing: true });
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), "writing");
     expect(useAppStore.getState().crossMachineLanesByMachineId["target-studio"]?.sessions[0]?.workGroup).toBeNull();
     // Stale pre-mutation poll must not snap the ungrouped row back.
     expect(reconcileCrossMachineOptimisticSessions(binding, [grouped])[0]?.workGroup).toBeNull();
 
-    // Settled hold (`writing: false`) keeps the optimistic value over a stale poll
+    // A landed write's hold keeps the optimistic value over a stale poll
     // and retires once an authoritative poll matches.
-    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), { writing: false });
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), "landed");
     expect(reconcileCrossMachineOptimisticSessions(binding, [grouped])[0]?.workGroup).toBeNull();
     expect(reconcileCrossMachineOptimisticSessions(binding, [{ ...grouped, workGroup: null }])[0]?.workGroup).toBeNull();
     expect(reconcileCrossMachineOptimisticSessions(binding, [grouped])[0]?.workGroup).toEqual(group);
 
     // Rollback on RPC failure restores confirmed group and releases pending hold.
-    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), { writing: true });
-    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", group]]), { clearPending: true });
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", null]]), "writing");
+    patchCrossMachineSessionsWorkGroup(binding, new Map([["grouped-1", group]]), "released");
     expect(useAppStore.getState().crossMachineLanesByMachineId["target-studio"]?.sessions[0]?.workGroup).toEqual(group);
     expect(reconcileCrossMachineOptimisticSessions(binding, [{ ...grouped, workGroup: null }])[0]?.workGroup).toBeNull();
   });
