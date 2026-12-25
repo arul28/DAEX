@@ -829,7 +829,7 @@ armed for restart.
 - Tracked CLIs need the PTY's provider-specific prompt check plus quiet time;
   an ended CLI resumes first. Untracked shells are not targets.
 - One-shots go `scheduled` → `fired` → `completed`; crons record `lastRunAt`
-  and re-arm. Terminal rows keep ≤ 7 days / newest 200.
+  and re-arm. Terminal rows keep ≤ 7 days / newest 200 finished and newest 200 cancelled.
 - Recurring Claude crons expire when Claude says they end: `CronCreate`'s
   `maxAgeMs` (0 means never), else 30 days (Claude Code's lifetime since
   2.1.330). Action crons expire after seven days.
