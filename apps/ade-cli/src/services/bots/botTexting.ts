@@ -316,6 +316,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       for (let attempt = 0; !disposed && state === own; attempt += 1) {
         try {
           const api = await deps.api();
+          if (disposed || state !== own) break;
           if (!api) throw new Error("signed out");
           const answer = await api.sendScoutText(body);
           if (body.kind !== "typing") Object.assign(told, { at: now(), failed: null });
@@ -347,15 +348,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     const sent = await send({ botId, kind: "text", text, key });
     if (disposed || state !== own) return sent;
     if (sent === "failed") {
-      if (!outgoingTimer) {
-        nextOutgoingRetryAt = now() + OUTGOING_RETRY_MS;
-        outgoingTimer = setTimeout(() => {
-          outgoingTimer = null;
-          nextOutgoingRetryAt = null;
-          void flushOutgoing(botId);
-        }, OUTGOING_RETRY_MS);
-        outgoingTimer.unref?.();
-      }
+      flushLater(botId);
       return sent;
     }
     state.outgoing = state.outgoing.filter((entry) => entry.key !== key);
@@ -378,6 +371,16 @@ export function createBotTexting(deps: BotTextingDeps) {
     save();
     return sendKept(botId, entry);
   };
+  const flushLater = (botId: BotId): void => {
+    if (outgoingTimer) return;
+    nextOutgoingRetryAt = now() + OUTGOING_RETRY_MS;
+    outgoingTimer = setTimeout(() => {
+      outgoingTimer = null;
+      nextOutgoingRetryAt = null;
+      void flushOutgoing(botId);
+    }, OUTGOING_RETRY_MS);
+    outgoingTimer.unref?.();
+  };
   /** Tries again what never went out, oldest first. */
   async function flushOutgoing(botId: BotId): Promise<void> {
     if (disposed || !currentKey || state.botId !== botId) return;
@@ -387,8 +390,9 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (!state.outgoing.length) return;
     // They can be hours old, on a computer that slept: another phone may be set up by now.
     const own = state;
-    await hear();
+    const heard = await hear();
     if (disposed || !currentKey || state !== own) return;
+    if (!heard) return flushLater(botId);
     for (const entry of state.outgoing) void sendKept(botId, entry);
   }
 

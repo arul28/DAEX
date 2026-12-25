@@ -31,8 +31,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     isCtoThreadBusy: vi.fn(async () => false),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for; `opening` and `sending`: what a chat or a send waits for. */
-  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, opening: null as Promise<void> | null, sending: null as Promise<void> | null, receivedAt: "" };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. `receivedAt`: when the relay got the texts. `opened`: how often a chat was asked for; `opening`, `account` and `sending`: what a chat, the account or a send waits for. `failPull`: the account's scouts can't be read. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false, opened: 0, opening: null as Promise<void> | null, account: null as Promise<void> | null, sending: null as Promise<void> | null, failPull: false, receivedAt: "" };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -54,7 +54,11 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     const texting = createBotTexting({
       runId: `run-${run}`,
       texting: () => row,
-      pull: async () => { if (news) row = news; return true; },
+      pull: async () => {
+        if (line.failPull) return false;
+        if (news) row = news;
+        return true;
+      },
       isHere: (botId) => homes.has(botId),
       isDeleted: () => false,
       host: async () => {
@@ -63,7 +67,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
         if (line.failHost) throw new Error("the project didn't open");
         return { chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir };
       },
-      api: async () => ({
+      api: async () => (await line.account, {
         scoutTexts: async () => account.texts,
         connectScoutTexts: async () => ({ hookId: HOOK }),
         sendScoutText: async (body: CloudScoutTextSend) => {
@@ -443,8 +447,13 @@ describe("texting a scout from its home computer", () => {
     scout.emit(text("Two fixes.", "m1"), done("turn-1"));
     await quiet();
     expect(scout.words()).toEqual([]);
+    // It goes once the account can be read: another phone may be set up by then.
+    scout.line.failPull = true;
     scout.back();
     await quiet();
+    expect(scout.words()).toEqual([]);
+    scout.line.failPull = false;
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
     scout.emit(inApp, text("App answer.", "m2"), done("turn-2"));
     await quiet();
     expect(scout.words()).toEqual(["Two fixes."]);
@@ -494,6 +503,9 @@ describe("texting a scout from its home computer", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     scout.line.failSend = false;
     scout.setUpUnheard();
+    scout.line.failPull = true;
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    scout.line.failPull = false;
     await vi.advanceTimersByTimeAsync(6 * 60_000);
     expect(scout.words().slice(2)).toEqual([]);
 
@@ -516,6 +528,20 @@ describe("texting a scout from its home computer", () => {
     goOut();
     await vi.waitFor(() => expect(scout.words().at(-1)).toBe("Bye."));
     expect((await check()).lastTextToPersonAt).toBeNull();
+    scout.line.sending = null;
+
+    // One that still waited for the account doesn't go at all.
+    await scout.arrive({ id: "t10", text: "still there?" });
+    scout.emit(read("t10"));
+    await vi.advanceTimersByTimeAsync(100);
+    let openUp = (): void => {};
+    scout.line.account = new Promise((resolve) => { openUp = resolve; });
+    scout.emit(text("Still here.", "m11"), done("turn-12"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    scout.setUpAgain();
+    openUp();
+    await quiet();
+    expect(scout.words().at(-1)).toBe("Bye.");
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
