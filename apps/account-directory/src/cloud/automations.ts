@@ -27,11 +27,12 @@ import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
 import { isCloudBlocked } from "./blocks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
-import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
-import { saveBeforeDelete, stillRestsWithBackups } from "./planCleanup";
+import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
+import { claimComputerDelete, cleanupBusy } from "./jobs";
+import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
 import { askedSize, isLegacySize, launchSizeFields } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
-import { deleteComputer, logCloud, ownedComputer, reportCloudFailure } from "./store";
+import { logCloud, ownedComputer, reportCloudFailure } from "./store";
 
 /**
  * Automations whose home is ADE Cloud (docs/features/ade-cloud/README.md,
@@ -82,6 +83,8 @@ const START_STALE_MS = 10 * 60_000;
 const START_GIVE_UP_MS = 60 * 60_000;
 /** A finishing claim older than this was lost (the Worker died): the next tick takes it again. */
 const FINISH_CLAIM_MS = 20 * 60_000;
+/** A run whose computer is busy tries again after this, not every minute: the runs that can end now come first (`FINISHES_PER_TICK`). */
+const FINISH_RETRY_MS = 5 * 60_000;
 const CRON_ROWS = 40;
 const FINISHES_PER_TICK = 3;
 /** The relay signs at send time, so a forward older than this is a replay. */
@@ -905,7 +908,8 @@ export async function noteAutomationLaunchProgress(env: RelayEnv, record: CloudL
  * After the run: its computer's chats are saved and each lane's work is
  * saved as a lane backup (`saveBeforeDelete`: no wake, nothing pushed), then
  * the computer is deleted and its lane kept as a lane without a computer.
- * Anything short of "every lane saved" keeps the computer and says why.
+ * Anything short of "every lane saved" keeps the computer and says why. While a
+ * move, a copy, a resize or an update works on it, the run waits for its end.
  */
 async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): Promise<void> {
   const rule = await readRule(env, run.user_id, run.rule_id);
@@ -922,19 +926,26 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
   if (rule?.keep_computer === 1) return end("kept", "This rule keeps its computer after a run.");
   // A blocked account's computer stays as it is.
   if (await isCloudBlocked(env, run.user_id)) return end("kept", "Its computer stays: DAEX Cloud is turned off for this account.");
+  const wait = async (): Promise<void> => {
+    await env.DB.prepare("update cloud_automation_runs set claimed_at = ? where run_id = ? and state = 'finishing'")
+      .bind(Date.now() - FINISH_CLAIM_MS + FINISH_RETRY_MS, run.run_id).run();
+    logCloud("cloud.automation_run_free_waits", { runId: run.run_id, instanceId: computer.instance_id });
+  };
   try {
+    if (await cleanupBusy(env, computer.instance_id)) return await wait();
     const saved = await saveBeforeDelete(env, provider, computer, "automation_run");
     if (!saved.ok) return end("kept", `Its computer stays: ${saved.reason}`);
     if (saved.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return end("kept", "Its computer stays: someone started it while DAEX saved it.");
     const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(saved.metadata));
     const laneKept = namesLane(lane);
-    if (laneKept) await markKeepLaneStatement(env, computer, lane, "freed").run();
-    try {
-      await deleteComputer(env, provider, computer, { who: "automation", reason: "automation_run_done" }, Date.now());
-    } catch (error) {
-      if (laneKept) await unmarkKeepLaneStatement(env, computer.instance_id).run();
-      throw error;
+    // As every delete: what began on it during the save is asked in the same write, and nothing starts on it from here on.
+    const now = Date.now();
+    if (await claimComputerDelete(env, computer.instance_id, now, { waits: true })) {
+      if (!saved.resting) await unfreezeComputer(env, provider, computer.instance_id);
+      return await wait();
     }
+    await deleteClaimedComputer(env, provider, computer, { who: "automation", reason: "automation_run_done" },
+      { claimedAt: now, keepLane: laneKept ? { lane, reason: "freed" } : null, frozen: !saved.resting });
     logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: laneKept });
     return end("freed", null);
   } catch (error) {

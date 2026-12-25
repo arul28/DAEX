@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runCloudAutomations } from "../src/cloud/automations";
 import {
   CLOUD_SCOUTS_TO_TAKE_FILE, DRAIN_MESSAGES_DETACHED_COMMAND, MOVE_RECEIVED_COMMAND, MOVE_ROOM_COMMAND, MOVE_SERVED_COMMAND, MOVE_SERVE_PORT, moveArchiveUrl, moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand,
   receiveHomeOnceCommand,
 } from "../src/cloud/computerCommands";
 import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudInstance, type CloudMoveRecord } from "../src/cloud/contract";
+import { runCloudMinuteCron } from "../src/cloud/cron";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { MOVE_HOLDS_MESSAGES_SQL, runCloudMoves } from "../src/cloud/moves";
@@ -733,12 +735,13 @@ describe("one thing at a time on a computer", () => {
     expect(computer(harness)).toMatchObject({ disk_gb: 16, disk_reserved_at: null });
   });
 
-  it.each<[string, () => Response | null, number, boolean?]>([
+  it.each<[string, () => Response | null, number, ("done" | "no disk")?]>([
     ["landed", () => null, 201],
     ["was refused", () => harness.net.reply({ error: { code: "invalid_request" } }, 400), 201],
     ["never answered, until the provider's list settles it", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409],
-    ["never answered, until the provider's list shows it done", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409, true],
-  ])("a move waits for a size change on its way: one that %s", async (_label, answer, after, done = false) => {
+    ["never answered, until the provider's list shows it done", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409, "done"],
+    ["never answered, also when the provider's list shows no disk", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409, "no disk"],
+  ])("a move waits for a size change on its way: one that %s", async (_label, answer, after, listed) => {
     seedLarge(10);
     const planned = answer();
     if (planned) harness.net.once.push({ match: /POST .*\/resize$/, reply: planned });
@@ -750,7 +753,8 @@ describe("one thing at a time on a computer", () => {
     expect([during!.status, (await refusal(during!)).code]).toEqual([409, "computer_busy"]);
     expect((await start()).status).toBe(after);
     if (after === 201) return;
-    if (done) harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: 16, disk: 48 };
+    const done = listed === "done";
+    if (listed) harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: done ? 16 : 8, disk: done ? 48 : 0 };
     clock += MINUTE;
     await harness.tick();
     expect((await start()).status).toBe(done ? 201 : 409);
@@ -847,6 +851,7 @@ describe("one thing at a time on a computer", () => {
     ["a size change that read the computer before a move began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => live("move", SOURCE),
       () => ask("resize", { sizeId: "xlarge" })],
     ["a size change that read the computer before a delete began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => deleting(), () => ask("resize", { sizeId: "xlarge" }), "computer_deleting"],
+    ["a size change that read the computer before an update began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => updating(), () => ask("resize", { sizeId: "xlarge" }), "update_in_progress"],
     ["a server move that read the computer before a size change began", "insert into cloud_jobs", () => claim(), () => start()],
     ["a server move that read the computer before an app's own move began", "insert into cloud_jobs", () => other({ moving_from: INSTANCE }), () => start()],
     ["an app's own move that read the computer before a size change began", "insert into cloud_computers (", () => claim(), () => appMove()],
@@ -856,6 +861,7 @@ describe("one thing at a time on a computer", () => {
     ["a server move that read the computer before a rollback began", "insert into cloud_jobs", () => rollingBack(), () => start(), "update_in_progress"],
     ["a free that read the computer before a rollback began", "insert into cloud_jobs", () => rollingBack(), () => laneJob("free"), "update_in_progress"],
     ["a free that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => laneJob("free"), "computer_deleting"],
+    ["a copy that read the computer before an update began", "insert into cloud_jobs", () => updating(), () => laneJob("copy"), "update_in_progress"],
     ["a copy that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => laneJob("copy"), "computer_deleting"],
     ["a copy that read a failed move's new computer before its undo was over", "insert into cloud_jobs", () => live("move", { ...NEW_ONE, state: "failed", step: "undo" }), () => laneJob("copy")],
     ["a server move that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => start(), "computer_deleting"],
@@ -865,6 +871,9 @@ describe("one thing at a time on a computer", () => {
     ["a delete that read the computer before another one began, in the same millisecond", "update cloud_computers set idle_deleting_at", () => deleting(), () => ask("delete", {}), "computer_deleting"],
     ["a delete from the saved copy that read the computer before a move began", "update cloud_computers set idle_deleting_at", () => live("move", SOURCE), () => deleteSaved()],
     ["an update that read the computer before a move began", "update cloud_computers set previous_template", () => live("move", SOURCE), () => ask("update", {})],
+    ["an update that read the computer before a size change began", "update cloud_computers set previous_template", () => claim(), () => ask("update", {})],
+    ["an update that read the computer before a delete began", "update cloud_computers set previous_template", () => deleting(), () => ask("update", {}), "computer_deleting"],
+    ["a delete from the saved copy that read the computer before an update began", "update cloud_computers set idle_deleting_at", () => updating(), () => deleteSaved(), "update_in_progress"],
   ])("refuses %s, at its own write", async (_label, write, other, send, code = "computer_busy") => {
     seedLarge(10);
     harness.exec("update cloud_computers set disk_gb = 20");
@@ -886,19 +895,33 @@ describe("one thing at a time on a computer", () => {
   });
 
   const cleanIdle = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock);
-  it.each<[string, () => Promise<void>, () => void, string]>([
-    ["the idle cleanup deletes no computer that a copy", cleanIdle, () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
-    ["the idle cleanup deletes no computer that a resize", cleanIdle, () => claim(), "update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null"],
-    ["a cheaper plan's pick deletes no computer that a copy", () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock), () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
-  ])("%s began on since it looked", async (_label, clean, begins, over) => {
+  const cleanPicked = () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock);
+  const endRun = () => runCloudAutomations(harness.env, { provider: createCloudProvider("provider-key"), now: clock, createComputer: async () => { throw new Error("makes none"); } });
+  /** A computer the idle cleanup, a cheaper plan's pick and the end of an automation's run would each delete now. */
+  const seedDueForDelete = () => {
     harness.exec("update cloud_accounts set plan = 'free', paid_plan = 'plus', plan_cleanup_choice_json = ? where user_id = ?", JSON.stringify({ planId: "free", push: true, instanceIds: [INSTANCE], at: NOW - HOUR }), OWNER);
     seedMedium({
-      status: "sleeping", awake_since: null, last_awake_at: NOW - 4 * DAY, created_at: NOW - 40 * DAY, lane_id: "lane-1", backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: NOW - 4 * DAY,
-      idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR,
+      status: "sleeping", awake_since: null, last_awake_at: NOW - 4 * DAY, created_at: NOW - 40 * DAY, lane_id: "lane-1", lane_name: "Widgets", lane_project_origin: "github.com/acme/widgets",
+      backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: NOW - 4 * DAY, idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR,
     });
     harness.net.instances.get(INSTANCE)!.status = "sleeping";
+    harness.insert("cloud_automation_runs", { run_id: "run-1", user_id: OWNER, rule_id: "rule-1", trigger_kind: "manual", state: "finishing", outcome: "done", instance_id: INSTANCE, created_at: NOW - DAY, updated_at: NOW - DAY });
+  };
+  const deletes = () => providerCalls(harness, /DELETE .*\/instances\//).length;
+  const RESIZE_OVER = "update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null";
+  const UPDATE_OVER = "update cloud_computers set update_state = null, update_started_at = null";
+  it.each<[string, () => Promise<void>, () => void, string]>([
+    ["the idle cleanup deletes no computer that a copy", cleanIdle, () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
+    ["the idle cleanup deletes no computer that a resize", cleanIdle, () => claim(), RESIZE_OVER],
+    ["the idle cleanup deletes no computer that an update", cleanIdle, () => updating(), UPDATE_OVER],
+    ["a cheaper plan's pick deletes no computer that a copy", cleanPicked, () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
+    ["a cheaper plan's pick deletes no computer that a resize", cleanPicked, () => claim(), RESIZE_OVER],
+    ["a cheaper plan's pick deletes no computer that an app's own move", cleanPicked, () => other({ moving_from: INSTANCE }), "update cloud_computers set moving_from = null"],
+    ["the end of an automation's run deletes no computer that a copy", endRun, () => live("copy", SOURCE), "update cloud_jobs set state = 'done', step = 'end'"],
+    ["the end of an automation's run deletes no computer that an update", endRun, () => updating(), UPDATE_OVER],
+  ])("%s began on since it looked", async (_label, clean, begins, over) => {
+    seedDueForDelete();
     const raced = race("update cloud_computers set idle_deleting_at", begins);
-    const deletes = () => providerCalls(harness, /DELETE .*\/instances\//).length;
 
     await clean();
     expect([raced(), deletes(), computer(harness).idle_deleting_at]).toEqual([true, 0, null]);
@@ -908,6 +931,24 @@ describe("one thing at a time on a computer", () => {
     clock += HOUR;
     await clean();
     expect(deletes()).toBe(1);
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ["the idle cleanup", cleanIdle], ["a cheaper plan's pick", cleanPicked], ["the end of an automation's run", endRun],
+  ])("a lane outlives its computer that %s deleted, also when only its row couldn't be closed", async (_label, clean) => {
+    seedDueForDelete();
+    harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
+    await clean();
+    harness.injectFault(null);
+    expect([deletes(), computer(harness).deleted_at]).toEqual([1, null]);
+
+    clock += MINUTE;
+    await runCloudMinuteCron(harness.env, { now: clock, provider: createCloudProvider("provider-key") });
+
+    expect(computer(harness).deleted_at).toBe(clock);
+    expect(harness.rows("select lane_id from cloud_lanes_without_computer")).toEqual([{ lane_id: "lane-1" }]);
+    const picked = JSON.parse(String(harness.rows("select plan_cleanup_result_json as done from cloud_accounts")[0]!.done ?? "null")) as { freed: unknown[]; kept: unknown[] } | null;
+    expect(picked?.kept ?? []).toEqual([]);
   });
 
   it.each<[string, number, string]>([
