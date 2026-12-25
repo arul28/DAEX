@@ -1,0 +1,227 @@
+import XCTest
+@testable import ADE
+
+/// The phone's side of DAEX Cloud's sizes: what it lists and asks for, which
+/// computers a size can take, and when an unused one is deleted. A mistake here
+/// starts a computer at another price, or says its files are safe when they aren't.
+final class CloudSizesTests: XCTestCase {
+  // MARK: The catalog
+
+  /// The server's rows (`CLOUD_SIZES`), out of order, with all eight steps offered.
+  private static let rows: [(id: String, type: String, cpu: Int, memory: Int, milli: Int, tier: String?, disk: Int, offered: Bool)] = [
+    ("vm-8x32", "vm", 8, 32, 8000, nil, 80, true),
+    ("c-2x4", "default", 2, 4, 0, "small", 12, true),
+    ("vm-4x8", "vm", 4, 8, 2500, "large", 48, true),
+    ("c-4x32", "default", 4, 32, 2900, nil, 60, true),
+    ("vm-2x8", "vm", 2, 8, 2000, nil, 40, true),
+    ("c-4x8", "default", 4, 8, 1000, "medium", 20, true),
+    ("vm-4x16", "vm", 4, 16, 4000, "xlarge", 60, true),
+    ("c-4x16", "default", 4, 16, 1650, nil, 40, true),
+    ("vm-2x4", "vm", 2, 4, 1250, nil, 48, false),
+    ("vm-4x32", "vm", 4, 32, 7250, nil, 60, false),
+  ]
+
+  private static func catalog(_ sizes: [String]) throws -> CloudPhoneAccount.Catalog {
+    let plan = #"{"includedMilli":5000}"#
+    let json = #"{"plans":{"free":\#(plan),"paid":\#(plan)},"sizes":[\#(sizes.joined(separator: ","))]}"#
+    return try JSONDecoder().decode(CloudPhoneAccount.Catalog.self, from: Data(json.utf8))
+  }
+
+  private static func today() throws -> [CloudPhoneTier] {
+    cloudAllSizes(try catalog(rows.map { row in
+      #"{"id":"\#(row.id)","type":"\#(row.type)","cpu":\#(row.cpu),"memoryGb":\#(row.memory),"multiplierMilli":\#(row.milli),"adMultiplierMilli":\#(row.milli / 2),"tier":\#(row.tier.map { "\"\($0)\"" } ?? "null"),"label":"\#(row.tier ?? row.id)","diskMaxGb":\#(row.disk),"offered":\#(row.offered)}"#
+    }))
+  }
+
+  func testSizesAreGroupedByKindAndOnlyOfferedOnesArePicked() throws {
+    let all = try Self.today()
+    let offered = all.filter(\.offered)
+    XCTAssertEqual(offered.filter { $0.kind == .standard }.map(\.id), ["small", "medium", "c-4x16", "c-4x32"])
+    XCTAssertEqual(offered.filter { $0.kind == .full }.map(\.id), ["vm-2x8", "large", "xlarge", "vm-8x32"])
+
+    // A computer on a size that isn't offered still has its own shape and prices, and its picker keeps it.
+    let old = try XCTUnwrap(cloudPhoneTier(type: "vm", cpu: 4, memoryGb: 32, in: all))
+    XCTAssertEqual([old.multiplierMilli, old.adMultiplierMilli, old.diskMaxGb.map { Int($0) }], [7250, 3625, 60])
+    XCTAssertTrue(cloudPickerSizes(all, keeping: old.id).contains(old))
+    XCTAssertFalse(cloudPickerSizes(all, keeping: "small").contains(old))
+  }
+
+  /// Older servers: rows with no `id` or `offered`, then rows with no `tier` either.
+  func testAnOlderServersCatalogStillListsTheFourTiers() throws {
+    let tiers = ["small", "medium", "large", "xlarge"]
+    for withTier in [true, false] {
+      let sizes = cloudPhoneTiers(try Self.catalog(Self.rows.map { row in
+        let tier = withTier ? row.tier.map { #","tier":"\#($0)""# } ?? "" : ""
+        return #"{"type":"\#(row.type)","cpu":\#(row.cpu),"memoryGb":\#(row.memory),"multiplierMilli":\#(row.milli)\#(tier)}"#
+      }))
+      XCTAssertEqual(sizes.map(\.id), tiers, "with tiers: \(withTier)")
+      XCTAssertEqual(cloudSizeFields("medium", in: sizes), ["sizeId": "medium"], "an old server is asked by tier alone")
+    }
+  }
+
+  func testARequestNamesTheExactSize() throws {
+    let all = try Self.today()
+    XCTAssertEqual(cloudSizeFields("large", in: all), ["sizeId": "large", "shapeId": "vm-4x8"])
+    XCTAssertEqual(cloudSizeFields("c-4x32", in: all), ["shapeId": "c-4x32"], "a resize or a move never ends at another size")
+    XCTAssertEqual(cloudSizeFields("c-4x32", in: all, orNearest: true), ["sizeId": "medium", "shapeId": "c-4x32"])
+    XCTAssertEqual(cloudSizeFields("vm-2x8", in: all, orNearest: true), ["sizeId": "large", "shapeId": "vm-2x8"])
+    XCTAssertEqual(cloudSizeFields(nil, in: all, orNearest: true), [:])
+    // Reading one back: the shape wins over the nearest tier beside it.
+    XCTAssertEqual(cloudSizeKey(shapeId: "c-4x16", sizeId: "medium"), "c-4x16")
+    XCTAssertEqual(cloudSizeKey(shapeId: "vm-4x8", sizeId: nil), "large")
+    XCTAssertEqual(cloudSizeKey(shapeId: nil, sizeId: "mac"), "mac")
+  }
+
+  /// A size the server adds later, with an id this app can't read, is asked for by that id: never left out, which starts the default size.
+  func testASizeWithAnUnfamiliarIdIsStillAskedForByItsId() throws {
+    let all = cloudAllSizes(try Self.catalog([
+      #"{"id":"c-4x12.5","type":"default","cpu":4,"memoryGb":12.5,"multiplierMilli":1300,"tier":null,"offered":true}"#,
+      #"{"id":"gpu-8x64","type":"vm","cpu":8,"memoryGb":64,"multiplierMilli":9000,"tier":null,"offered":true}"#,
+    ]))
+    XCTAssertEqual(cloudSizeFields("c-4x12.5", in: all), ["shapeId": "c-4x12.5"])
+    XCTAssertEqual(cloudSizeFields("c-4x12.5", in: all, orNearest: true), ["sizeId": "medium", "shapeId": "c-4x12.5"])
+    XCTAssertEqual(cloudSizeFields("gpu-8x64", in: all, orNearest: true), ["sizeId": "xlarge", "shapeId": "gpu-8x64"])
+    XCTAssertEqual(cloudSizeFields("mac", in: all, orNearest: true), [:])
+    XCTAssertEqual(cloudSizeKey(shapeId: "gpu-8x64", sizeId: "xlarge"), "gpu-8x64", "not the nearest tier beside it")
+  }
+
+  /// Standard → Full → Standard comes back to the size it left: Small is free, and the nearest size to Large is not.
+  func testChangingTheKindAndBackKeepsTheSize() throws {
+    let all = try Self.today()
+    func roundTrip(_ start: String, in sizes: [CloudPhoneTier]) throws -> (away: String?, back: String?) {
+      var memory = CloudSizeMemory()
+      let from = try XCTUnwrap(all.first { $0.id == start })
+      let away = memory.size(in: from.kind == .full ? .standard : .full, from: from, of: sizes)
+      let back = memory.size(in: from.kind, from: away, of: cloudPickerSizes(all, keeping: away?.id, memory: memory).filter { size in
+        size.id == start || sizes.contains(size)
+      })
+      return (away?.id, back?.id)
+    }
+    // The two steps a kind has today, then all four, then a computer on a size that isn't offered.
+    let tiers = all.filter(\.isTier)
+    for (start, away) in [("small", "large"), ("medium", "large"), ("large", "medium"), ("xlarge", "medium")] {
+      let trip = try roundTrip(start, in: tiers)
+      XCTAssertEqual([trip.away, trip.back], [away, start])
+    }
+    for start in ["small", "c-4x32", "vm-2x8", "vm-8x32", "vm-4x32"] {
+      XCTAssertEqual(try roundTrip(start, in: all.filter(\.offered)).back, start)
+    }
+
+    // Stepped on in the other kind: each kind comes back to its own last size.
+    var memory = CloudSizeMemory()
+    let small = all.first { $0.id == "small" }, xlarge = all.first { $0.id == "xlarge" }
+    _ = memory.size(in: .full, from: small, of: tiers)
+    XCTAssertEqual(memory.size(in: .standard, from: xlarge, of: tiers)?.id, "small")
+    XCTAssertEqual(memory.size(in: .full, from: small, of: tiers)?.id, "xlarge")
+  }
+
+  /// A move deletes the old computer. The request leaves out the size it has now
+  /// when that has no tier, so the computer itself says; when nothing does, it isn't called a restart.
+  func testAMoveIsNeverTakenForARestart() {
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: "vm", fromKey: nil), .move)
+    XCTAssertEqual(cloudSizeChange(to: .full, computerType: "default", fromKey: nil), .move)
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: "default", fromKey: nil), .restart)
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: "vm", fromKey: "small"), .move, "the computer wins over the request")
+    XCTAssertEqual(cloudSizeChange(to: .standard, computerType: nil, fromKey: "xlarge"), .move)
+    XCTAssertEqual(cloudSizeChange(to: .full, computerType: "", fromKey: "vm-8x32"), .restart)
+    XCTAssertNil(cloudSizeChange(to: .standard, computerType: nil, fromKey: nil))
+    XCTAssertNil(cloudSizeChange(to: nil, computerType: "vm", fromKey: nil))
+  }
+
+  // MARK: The disk
+
+  func testAComputerKeepsADiskBiggerThanTheSizesMaximum() throws {
+    let all = try Self.today()
+    func holds(_ key: String, _ diskGb: Double, _ from: String) throws -> Bool {
+      cloudSizeHoldsDisk(try XCTUnwrap(all.first { $0.id == key }), diskGb: diskGb, from: cloudShape(ofId: from))
+    }
+    XCTAssertTrue(try holds("medium", 20, "c-2x4"))
+    XCTAssertTrue(try holds("medium", 40, "c-2x4"), "same kind, no less memory: its disk stays")
+    XCTAssertTrue(try holds("c-4x16", 60, "c-4x16"))
+    XCTAssertFalse(try holds("small", 20, "c-4x8"), "less memory")
+    XCTAssertFalse(try holds("medium", 40, "vm-2x4"), "the other kind")
+    XCTAssertTrue(try holds("xlarge", 100, "vm-4x32"), "the old 4 CPU, 32 GB computer keeps it at X-Large")
+    XCTAssertFalse(try holds("large", 100, "vm-4x32"))
+
+    // Only a resize is refused here: a move copies the files, and the server checks they fit.
+    let medium = try XCTUnwrap(all.first { $0.id == "medium" })
+    let small = try XCTUnwrap(all.first { $0.id == "small" })
+    XCTAssertNotNil(cloudSizeDiskRefusal(small, diskGb: 20, from: cloudShape(ofId: "c-4x8")))
+    XCTAssertNil(cloudSizeDiskRefusal(medium, diskGb: 40, from: cloudShape(ofId: "vm-4x8")))
+  }
+
+  func testABiggerDiskIsDeletedAfterFewerUnusedDays() {
+    let cases: [(free: Bool, from: Double, to: Int, before: Int, after: Int)] = [
+      (false, 12, 20, 10, 10), (false, 20, 30, 10, 4), (false, 30, 40, 4, 4), (false, 30, 50, 4, 2), (false, 10, 60, 10, 2),
+      (true, 20, 30, 3, 3), (true, 20, 50, 3, 2),
+    ]
+    for c in cases {
+      XCTAssertEqual(cloudIdleCleanupDays(freePlan: c.free, diskGb: c.from), c.before, "\(c)")
+      XCTAssertEqual(cloudIdleCleanupDays(freePlan: c.free, diskGb: Double(c.to)), c.after, "\(c)")
+      // The grow is warned about exactly when the days get fewer.
+      XCTAssertEqual(cloudIdleDaysAfterGrowSentence(freePlan: c.free, fromGb: c.from, toGb: c.to) != nil, c.after < c.before, "\(c)")
+    }
+  }
+
+  // MARK: Launches and moves
+
+  func testALaunchMovedUpTo16GbReadsAsItsRealSize() throws {
+    let json = #"{"launchId":"l1","state":"making","sizeId":"medium","shapeId":"c-4x16","autoSize":null,"autoSizeShape":{"shapeId":"c-4x16","note":"Setup needed more than 8 GB."}}"#
+    let record = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(json.utf8))
+    XCTAssertEqual(record.sizeKey, "c-4x16")
+    XCTAssertEqual(record.autoSizeNote, "Setup needed more than 8 GB.")
+    XCTAssertEqual(cloudSizeLabel(key: record.sizeKey, in: []), "Standard 4 CPU, 16 GB")
+  }
+
+  /// A failed move opens the new computer, and tells the agent that asked there is nothing to
+  /// retry, only when the server kept it; neither before the server settled which computer stays.
+  func testAFailedMoveNamesTheComputerItKeptOnceTheServerSettles() throws {
+    func move(_ state: String, deleted: String, step: String = "done", target: String = #""new""#) throws -> CloudServerMove {
+      let json = #"{"moveId":"m1","sourceInstanceId":"old","targetInstanceId":\#(target),"to":"full","state":"\#(state)","step":"\#(step)","error":"The copy stopped.","sourceDeleted":\#(deleted)}"#
+      return try JSONDecoder().decode(CloudServerMove.self, from: Data(json.utf8))
+    }
+    let kept = try move("failed", deleted: "true")
+    XCTAssertEqual(kept.keptTargetId, "new")
+    XCTAssertEqual(CloudTierRequestEnd(kept)?.fields as NSDictionary?, ["outcome": "failed", "error": "The copy stopped.", "keptTarget": true])
+
+    for other in [try move("failed", deleted: "false"), try move("failed", deleted: "null"), try move("failed", deleted: "true", target: "null")] {
+      XCTAssertNil(other.keptTargetId)
+      XCTAssertEqual(CloudTierRequestEnd(other)?.fields as NSDictionary?, ["outcome": "failed", "error": "The copy stopped."])
+    }
+    XCTAssertEqual(CloudTierRequestEnd(try move("done", deleted: "true"))?.fields as NSDictionary?, ["outcome": "online"])
+    XCTAssertEqual(CloudTierRequestEnd(try move("cancelled", deleted: "null"))?.fields as NSDictionary?, ["outcome": "cancelled"])
+
+    let undoing = try move("failed", deleted: "true", step: "undo")
+    XCTAssertNil(undoing.keptTargetId)
+    XCTAssertNil(CloudTierRequestEnd(undoing), "nothing to tell while the server still undoes it")
+    XCTAssertNil(CloudTierRequestEnd(try move("copying", deleted: "null", step: "copy")))
+  }
+
+  /// The request's rows name each size by its tier, or by its own id when it has none.
+  func testAnAgentsRequestNamesAnySize() throws {
+    func facts(to: String, from: String?) throws -> WorkCloudTierRequestFacts? {
+      let fromRow = from.map { #",{"key":"tier_request_from","icon":"info","text":"Now","detail":"\#($0)"}"# } ?? ""
+      let json = #"{"cardId":"cloud-tier-request:r1","variant":"cloud_tier_request","rows":[{"key":"tier_request_computer","icon":"info","text":"lane","detail":"box"},{"key":"tier_request_size","icon":"info","text":"To it","detail":"\#(to)"}\#(fromRow)]}"#
+      return WorkCloudTierRequestFacts(makeWorkAdeCardModel(from: try JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(json.utf8))))
+    }
+    for (to, from, toKey, fromKey) in [
+      ("vm-2x8", "c-4x16", "vm-2x8", "c-4x16"), ("large", "small", "large", "small"), ("c-4x8", "vm-4x16", "medium", "xlarge"), ("gpu-8x64", nil, "gpu-8x64", nil),
+    ] as [(String, String?, String, String?)] {
+      let read = try XCTUnwrap(try facts(to: to, from: from))
+      XCTAssertEqual(read.toSizeKey, toKey)
+      XCTAssertEqual(read.fromSizeKey, fromKey)
+    }
+  }
+
+  func testABootingChatIsInItsWorkstreamGroup() throws {
+    func session(_ group: String) throws -> TerminalSessionSummary {
+      let json = #"{"launchId":"l1","chatSessionId":"c1","laneId":"lane-1"\#(group)}"#
+      let snapshot = try JSONDecoder().decode(ChatLaunchSnapshot.self, from: Data(json.utf8))
+      return workChatLaunchOptimisticSession(ChatLaunchEntry(snapshot: snapshot, projectId: "p1", projectRootPath: nil, provider: "codex", hostAccepted: true))
+    }
+    let grouped = try session(#","workGroup":{"id":"g1","name":"Sizes"}"#)
+    XCTAssertEqual(grouped.workGroup?.id, "g1")
+    XCTAssertEqual(grouped.workGroup?.name, "Sizes")
+    XCTAssertNil(try session("").workGroup)
+  }
+}

@@ -260,6 +260,8 @@
 		C10D000000000000000B0002 /* CloudMachineScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0002 /* CloudMachineScreen.swift */; };
 		C10D000000000000000B0003 /* CloudAlwaysAllowedList.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0003 /* CloudAlwaysAllowedList.swift */; };
 		C10D000000000000000B0004 /* CloudPhoneFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0004 /* CloudPhoneFormat.swift */; };
+		C10D000000000000000B0202 /* CloudSizeStepper.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0202 /* CloudSizeStepper.swift */; };
+		C10D000000000000000B0201 /* CloudSizes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0201 /* CloudSizes.swift */; };
 		C1AD00000000000000AD0002 /* CloudAdPrice.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AD00000000000000AD0001 /* CloudAdPrice.swift */; };
 		C10D000000000000000B0005 /* CloudSignInsCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0005 /* CloudSignInsCard.swift */; };
 		C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */; };
@@ -720,6 +722,7 @@
 		A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000001 /* CloudAccountRequestTests.swift */; };
 		E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */; };
 		A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */; };
+		C10D000000000000000B0203 /* CloudSizesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0203 /* CloudSizesTests.swift */; };
 		A1E700000000000000000008 /* ClientUpdateGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000007 /* ClientUpdateGateTests.swift */; };
 		A1E900000000000000000004 /* MachineCanaryFleetUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E900000000000000000003 /* MachineCanaryFleetUpdateTests.swift */; };
 		A90100000000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A90100000000000000000011 /* PrivacyInfo.xcprivacy */; };
@@ -1387,6 +1390,8 @@
 		C10D000000000000000A0002 /* CloudMachineScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMachineScreen.swift; path = ADE/Views/Cloud/CloudMachineScreen.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0003 /* CloudAlwaysAllowedList.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAlwaysAllowedList.swift; path = ADE/Views/Cloud/CloudAlwaysAllowedList.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0004 /* CloudPhoneFormat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPhoneFormat.swift; path = ADE/Views/Cloud/CloudPhoneFormat.swift; sourceTree = "<group>"; };
+		C10D000000000000000A0202 /* CloudSizeStepper.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSizeStepper.swift; path = ADE/Views/Cloud/CloudSizeStepper.swift; sourceTree = "<group>"; };
+		C10D000000000000000A0201 /* CloudSizes.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSizes.swift; path = ADE/Views/Cloud/CloudSizes.swift; sourceTree = "<group>"; };
 		C1AD00000000000000AD0001 /* CloudAdPrice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAdPrice.swift; path = ADE/Views/Cloud/CloudAdPrice.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0005 /* CloudSignInsCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSignInsCard.swift; path = ADE/Views/Cloud/CloudSignInsCard.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudComputerLimitSheet.swift; path = ADE/Views/Cloud/CloudComputerLimitSheet.swift; sourceTree = "<group>"; };
@@ -1528,6 +1533,7 @@
 		A1D500000000000000000001 /* CloudAccountRequestTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudAccountRequestTests.swift; path = ADETests/CloudAccountRequestTests.swift; sourceTree = "<group>"; };
 		D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkUnifiedToolsContractTests.swift; path = ADETests/WorkUnifiedToolsContractTests.swift; sourceTree = "<group>"; };
 		A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudHoursAtPriceTests.swift; path = ADETests/CloudHoursAtPriceTests.swift; sourceTree = "<group>"; };
+		C10D000000000000000A0203 /* CloudSizesTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudSizesTests.swift; path = ADETests/CloudSizesTests.swift; sourceTree = "<group>"; };
 		A1E700000000000000000007 /* ClientUpdateGateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ClientUpdateGateTests.swift; path = ADETests/ClientUpdateGateTests.swift; sourceTree = "<group>"; };
 		A1E900000000000000000003 /* MachineCanaryFleetUpdateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MachineCanaryFleetUpdateTests.swift; path = ADETests/MachineCanaryFleetUpdateTests.swift; sourceTree = "<group>"; };
 		A90100000000000000000011 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = ADE/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -1710,6 +1716,8 @@
 				C10D000000000000000A0002 /* CloudMachineScreen.swift */,
 				C10D000000000000000A0003 /* CloudAlwaysAllowedList.swift */,
 				C10D000000000000000A0004 /* CloudPhoneFormat.swift */,
+				C10D000000000000000A0202 /* CloudSizeStepper.swift */,
+				C10D000000000000000A0201 /* CloudSizes.swift */,
 				C1AD00000000000000AD0001 /* CloudAdPrice.swift */,
 				C10D000000000000000A0005 /* CloudSignInsCard.swift */,
 				C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */,
@@ -2707,6 +2715,7 @@
 				A1D500000000000000000001 /* CloudAccountRequestTests.swift */,
 				D1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift */,
 				A1D500000000000000000003 /* CloudHoursAtPriceTests.swift */,
+				C10D000000000000000A0203 /* CloudSizesTests.swift */,
 				A1E700000000000000000007 /* ClientUpdateGateTests.swift */,
 				A1E900000000000000000003 /* MachineCanaryFleetUpdateTests.swift */,
 				C5A00000000000000000000E /* SSHBootstrapTests.swift */,
@@ -3235,6 +3244,8 @@
 				C10D000000000000000B0002 /* CloudMachineScreen.swift in Sources */,
 				C10D000000000000000B0003 /* CloudAlwaysAllowedList.swift in Sources */,
 				C10D000000000000000B0004 /* CloudPhoneFormat.swift in Sources */,
+				C10D000000000000000B0202 /* CloudSizeStepper.swift in Sources */,
+				C10D000000000000000B0201 /* CloudSizes.swift in Sources */,
 				C1AD00000000000000AD0002 /* CloudAdPrice.swift in Sources */,
 				C10D000000000000000B0005 /* CloudSignInsCard.swift in Sources */,
 				C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */,
@@ -3799,6 +3810,7 @@
 				A1D500000000000000000002 /* CloudAccountRequestTests.swift in Sources */,
 				E1000000000000000000D406 /* WorkUnifiedToolsContractTests.swift in Sources */,
 				A1D500000000000000000004 /* CloudHoursAtPriceTests.swift in Sources */,
+				C10D000000000000000B0203 /* CloudSizesTests.swift in Sources */,
 				A1E700000000000000000008 /* ClientUpdateGateTests.swift in Sources */,
 				A1E900000000000000000004 /* MachineCanaryFleetUpdateTests.swift in Sources */,
 				C5B00000000000000000000E /* SSHBootstrapTests.swift in Sources */,

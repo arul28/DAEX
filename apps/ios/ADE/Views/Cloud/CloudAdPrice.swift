@@ -731,7 +731,7 @@ enum CloudStartSize: Equatable {
   case unknown
 }
 
-/// The size a computer of `tierId` runs at (`cloudPhoneTiers`); nil: the server picks.
+/// The size a computer of `tierId` (a size's key) runs at; nil: the server picks.
 func cloudStartSize(tierId: String?) -> CloudStartSize {
   guard let tierId else { return .unknown }
   return tierId == "small" ? .small : .usesCredits
@@ -742,7 +742,7 @@ func cloudStartSize(of instance: CloudServerInstance?, account: CloudPhoneAccoun
   guard let instance else { return .unknown }
   if instance.isMac { return .usesCredits }
   guard let resources = instance.resources else { return .unknown }
-  let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudPhoneTiers(account?.catalog))
+  let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudAllSizes(account?.catalog))
   return cloudStartSize(tierId: tier?.id)
 }
 

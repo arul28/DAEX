@@ -146,7 +146,7 @@ func cloudPlanCleanupMessage(_ cleanup: CloudPhoneAccount.PlanCleanup) -> String
 }
 
 /// "in 1 day", "in 5 hours", "within the hour" (`inHowLong`).
-private func cloudInHowLong(_ at: Double, now: Double) -> String {
+func cloudInHowLong(_ at: Double, now: Double) -> String {
   let left = max(0, at - now)
   let hours = Int((left / 3_600_000).rounded())
   if hours < 1 { return "within the hour" }
@@ -174,6 +174,8 @@ struct CloudIdleDeletingWords: Equatable {
   let kept: String
   /// What the delete loses, a line each. Empty for a scout's, and once every lane was read and none held an ignored file.
   let lost: [String]
+  /// A big disk's lane computer: what it holds outside the lane's folder goes too (the last of `lost`).
+  let losesOutsideLane: Bool
 
   init?(_ entry: CloudPhoneAccount.IdleCleanup, now: Double) {
     guard entry.held == nil else { return nil }
@@ -190,6 +192,7 @@ struct CloudIdleDeletingWords: Equatable {
     if entry.scout != nil {
       kept = "Its memory, skills and routines, in your \(Brand.name) account"
       self.lost = []
+      losesOutsideLane = false
       return
     }
     kept = laneName != nil
@@ -206,7 +209,8 @@ struct CloudIdleDeletingWords: Equatable {
     } else {
       lost.append("Files git ignores, such as .env")
     }
-    if laneName != nil, entry.bigDiskGb != nil {
+    losesOutsideLane = laneName != nil && entry.bigDiskGb != nil
+    if losesOutsideLane {
       lost.append("Anything outside the lane's folder, such as Docker volumes and virtual machines")
     }
     self.lost = lost
@@ -264,32 +268,35 @@ struct CloudIdleHeldWords: Equatable {
       }
     }
     if let laneName, reason.hasPrefix("\(laneName): ") { reason = String(reason.dropFirst(laneName.count + 2)) }
-    // A read that missed some lane and found nothing reads as not read yet:
-    // it doesn't mean no files git ignores are there.
-    let ignored = entry.ignoredFiles.flatMap { $0.incomplete == true && cloudIgnoredFilesList($0) == nil ? nil : $0 }
+    let ignored = entry.ignoredFiles
     let list = ignored.flatMap(cloudIgnoredFilesList)
-    let ignoredLine: String? = {
-      guard let ignored else { return "Files git ignores, such as .env, are never saved." }
-      guard let list else { return nil }
-      return "Files git ignores are never saved: \(list).\(ignored.incomplete == true ? " \(Brand.name) couldn't read every lane, so there may be more." : "")"
-    }()
+    let missedLanes = ignored?.incomplete == true
+    let ignoredLine: String?
+    if let list {
+      ignoredLine = "Files git ignores are never saved: \(list).\(missedLanes ? " \(Brand.name) couldn't read every lane, so there may be more." : "")"
+    } else if missedLanes {
+      // A read that missed a lane and found nothing doesn't mean there is nothing.
+      ignoredLine = "Files git ignores, such as .env, are never saved. \(Brand.name) couldn't read every lane to list them."
+    } else {
+      ignoredLine = ignored == nil ? "Files git ignores, such as .env, are never saved." : nil
+    }
     let whose = laneName != nil ? "lane's " : ""
     let when = cloudInHowLong(held.retryAt ?? entry.deletesAt, now: now)
     why = [
-      entry.idleDays.map { "\(Brand.cloudName) deletes a computer after \($0) days without use, and saves its \(whose)work first." }
+      entry.idleDays.map { "\(Brand.cloudName) deletes a computer\(entry.usualDays != nil ? " with a disk this size" : "") after \($0) days without use, and saves its \(whose)work first." }
         ?? "\(Brand.cloudName) deletes a computer that isn't used, and saves its \(whose)work first.",
       reason.isEmpty ? notSaved : reason,
     ] + (ignoredLine.map { [$0] } ?? []) + [
       kind == "none" ? "\(Brand.name) tries again by itself \(when)." : "\(Brand.name) checks again \(when).",
     ]
 
-    let lost = ignored == nil ? "such as .env" : list
+    let lost = list ?? (ignored == nil || missedLanes ? "such as .env" : nil)
     confirmTitle = "Delete \(subject) without saving its work?"
     if laneName != nil {
       let branch = entry.branch.flatMap { nonEmptyTrimmed($0) } ?? "the lane's branch"
-      confirmBody = "Its work that isn't on GitHub is lost for good: changes not pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). The lane and its chats stay."
+      confirmBody = "You permanently lose changes you haven't pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). The lane and its chats stay."
     } else {
-      confirmBody = "Its work that isn't on GitHub is lost for good\(lost.map { ", with files git ignores (\($0))" } ?? "")."
+      confirmBody = "You permanently lose any unpushed work\(lost.map { ", with files git ignores (\($0))" } ?? "")."
     }
   }
 
@@ -299,7 +306,7 @@ struct CloudIdleHeldWords: Equatable {
 
   private static func action(_ kind: String, hasLane: Bool) -> String {
     switch kind {
-    case "too_large": return "Push its work to GitHub, or delete it anyway."
+    case "too_large": return "Push its work to the repository, or delete it anyway."
     case "account_full": return "Push or delete other lanes you don't need, or delete it anyway."
     case "staged_only": return "Open the lane and commit or unstage its staged changes, or delete it anyway."
     case "submodule": return "Open the lane and push the changes in its submodule, or delete it anyway."
@@ -383,7 +390,7 @@ func cloudMachineLine(_ machine: CloudPhoneMachine, tier: CloudPhoneTier?, now: 
   }
   guard let tier else { return machine.size ?? "" }
   if !tier.usesHours { return "\(tier.label) · \(words.smallNever)" }
-  return tier.full ? "\(tier.label) · Full computer" : tier.label
+  return tier.full && tier.isTier ? "\(tier.label) · Full computer" : tier.label
 }
 
 func cloudLastRun(_ machine: CloudPhoneMachine, now: Date) -> String {
@@ -406,20 +413,34 @@ func cloudStateTone(_ machine: CloudPhoneMachine) -> ADEKitTone {
 
 // MARK: - Sizes and words
 
-/// One of the four lane sizes (`shared/cloudTiers.ts`), from the server's
-/// catalog: how fast it uses hours is the catalog's, never a number here.
+/// One Linux size from the server's catalog (`cloudAllSizes`): how fast it
+/// uses hours is the catalog's, never a number here.
 /// Hours show as time on a size ("20 h on a Large"), never as a multiplier.
 struct CloudPhoneTier: Identifiable, Equatable {
+  /// Its key: the tier (`small`), else the shape id (`c-4x16`).
   let id: String
+  /// "Medium"; "Standard 4 CPU, 16 GB" for a size with no tier.
   let label: String
   /// `default` (a standard computer) or `vm` (a full one).
   let type: String
   let cpu: Int
   let memoryGb: Double
-  let multiplierMilli: Int
+  var multiplierMilli: Int
   let diskMaxGb: Double?
   /// Pricing v3: the ad price (`adMultiplierMilli`); nil while Pricing v3 doesn't reach the account.
   var adMultiplierMilli: Int? = nil
+  /// The server's own id for the shape (`c-4x8`); nil from an older server.
+  var shapeId: String? = nil
+  /// The catalog lists it for a new computer or a change. False: only computers that already have it show it.
+  var offered = true
+
+  /// One of the four named sizes.
+  var isTier: Bool { cloudPhoneTierLabel(id: id) != nil }
+  var kind: CloudSizeKind { full ? .full : .standard }
+  /// "Medium"; "4 CPU, 16 GB" for a size with no tier, where there is no room for its kind.
+  var shortLabel: String { isTier ? label : "\(cpu) CPU, \(cloudGbText(memoryGb)) GB" }
+  /// Beside its CPU and memory: "Medium"; "Standard" for a size with no tier.
+  var nameBesideShape: String { isTier ? label : kind.label }
 
   /// The full and ad price, for `CloudAdPriceWords.rate`. Without an ad price both are the full one.
   var ratePair: CloudRatePair { CloudRatePair(fullMilli: multiplierMilli, adMilli: adMultiplierMilli ?? multiplierMilli) }
@@ -451,7 +472,9 @@ struct CloudPhoneTier: Identifiable, Equatable {
   }
 
   private func atRate(_ milli: Int) -> CloudPhoneTier {
-    CloudPhoneTier(id: id, label: label, type: type, cpu: cpu, memoryGb: memoryGb, multiplierMilli: max(0, milli), diskMaxGb: diskMaxGb, adMultiplierMilli: adMultiplierMilli)
+    var tier = self
+    tier.multiplierMilli = max(0, milli)
+    return tier
   }
 
   /// Small on a Pricing v2 server: it never uses hours (`multiplierMilli` 0),
@@ -459,7 +482,7 @@ struct CloudPhoneTier: Identifiable, Equatable {
   var usesHours: Bool { multiplierMilli > 0 }
   var full: Bool { type == "vm" }
   /// "a Medium", "an X-Large".
-  var withArticle: String { "\(cloudSizeArticle(label)) \(label)" }
+  var withArticle: String { "\(cloudSizeArticle(label)) \(label)\(isTier ? "" : " computer")" }
 
   /// An SF Symbol for the size, only where a native menu item draws the
   /// icon (it takes no SwiftUI view). Everywhere else: `CloudSizeIcon`.
@@ -468,7 +491,8 @@ struct CloudPhoneTier: Identifiable, Equatable {
     case "small": return "square"
     case "medium": return "square.split.2x1"
     case "large": return "square.grid.2x2"
-    default: return "square.grid.3x3"
+    case "xlarge": return "square.grid.3x3"
+    default: return full ? "square.grid.3x3" : "square.split.2x2"
     }
   }
 
@@ -483,7 +507,7 @@ struct CloudPhoneTier: Identifiable, Equatable {
     case "small": return "Agents, builds and tests"
     case "medium": return "Bigger builds and test suites"
     case "large": return "Docker and the Android emulator"
-    default: return "Docker, Android and heavy builds"
+    default: return full ? "Docker, Android and heavy builds" : "Builds and tests that need more memory"
     }
   }
 
@@ -506,62 +530,6 @@ struct CloudPhoneTier: Identifiable, Equatable {
     let shown = hours >= 10 ? hours.rounded(.down) : (hours * 10).rounded(.down) / 10
     return "\(shown.formatted(.number.precision(.fractionLength(0...1)).grouping(.never)))\u{00A0}h"
   }
-}
-
-private let cloudTierOrder: [(id: String, label: String, type: String, cpu: Int, memoryGb: Double)] = [
-  ("small", "Small", "default", 2, 4),
-  ("medium", "Medium", "default", 4, 8),
-  ("large", "Large", "vm", 4, 8),
-  ("xlarge", "X-Large", "vm", 4, 16),
-]
-
-/// A size's name by its id ("X-Large"), fixed for the four sizes; nil for another id.
-func cloudPhoneTierLabel(id: String) -> String? {
-  cloudTierOrder.first { $0.id == id }?.label
-}
-
-/// A size's kind by its id (`default` standard, `vm` full), fixed for the four sizes; nil for another id.
-func cloudPhoneTierType(id: String) -> String? {
-  cloudTierOrder.first { $0.id == id }?.type
-}
-
-/// The sizes this catalog offers, Small first. A size the catalog has none
-/// for is left out. A catalog that names no tiers (an older server) is
-/// matched by shape, as the desktop does.
-func cloudPhoneTiers(_ catalog: CloudPhoneAccount.Catalog?) -> [CloudPhoneTier] {
-  guard let sizes = catalog?.sizes, !sizes.isEmpty else { return [] }
-  let named = sizes.contains { size in cloudTierOrder.contains { $0.id == size.tier } }
-  return cloudTierOrder.compactMap { entry in
-    let size = named
-      ? sizes.first { $0.tier == entry.id }
-      : sizes.first { $0.type == entry.type && $0.cpu == entry.cpu && $0.memoryGb == entry.memoryGb }
-    guard let size else { return nil }
-    let label = size.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-    return CloudPhoneTier(
-      id: entry.id,
-      label: label?.isEmpty == false ? label! : entry.label,
-      type: size.type,
-      cpu: size.cpu,
-      memoryGb: size.memoryGb,
-      multiplierMilli: size.multiplierMilli,
-      diskMaxGb: size.diskMaxGb,
-      adMultiplierMilli: size.adMultiplierMilli
-    )
-  }
-}
-
-/// The size a computer runs at, from its CPU and memory; nil without them.
-func cloudPhoneTier(of machine: CloudPhoneMachine, in tiers: [CloudPhoneTier]) -> CloudPhoneTier? {
-  guard let resources = machine.resources else { return nil }
-  return cloudPhoneTier(type: machine.type, cpu: resources.cpu, memoryGb: resources.memoryGb, in: tiers)
-}
-
-/// The size of a computer of this kind (`vm` full, anything else standard)
-/// and shape; nil for a `performance` computer or a shape no size has.
-func cloudPhoneTier(type: String?, cpu: Int, memoryGb: Double, in tiers: [CloudPhoneTier]) -> CloudPhoneTier? {
-  guard type != "performance" else { return nil }
-  let kind = type == "vm" ? "vm" : "default"
-  return tiers.first { $0.type == kind && $0.cpu == cpu && $0.memoryGb == memoryGb }
 }
 
 func cloudPlanLabel(_ id: String) -> String {
@@ -691,13 +659,16 @@ struct CloudBalanceWords: Equatable {
   /// What a size uses, its rate in credits: "Uses 2.5 credits an hour".
   func uses(_ tier: CloudPhoneTier) -> String {
     guard tier.usesHours else { return neverUsesYours }
-    return "Uses \(spelled(tier.multiplierMilli)) an hour"
+    return "Uses \(hourly(milli: tier.multiplierMilli))"
   }
 
   /// A rate, short and lowercase, for a before → after line (`CloudUnitWords.hourly`):
   /// "0 credits an hour", "1 credit an hour", "2.5 credits an hour".
+  /// A price is never rounded down to a tenth as a balance is: 1.65 stays "1.65".
   func hourly(milli: Int) -> String {
-    "\(spelled(max(0, milli))) an hour"
+    let shown = (Double(max(0, milli) * scale) / 10).rounded() / 100
+    let text = shown.formatted(.number.precision(.fractionLength(0...2)).locale(Locale(identifier: "en_US")))
+    return "\(text) \(text == "1" ? "credit" : "credits") an hour"
   }
 
   /// A size change's rates, now → after (`cloudTierChangeRateText`): "4 credits
