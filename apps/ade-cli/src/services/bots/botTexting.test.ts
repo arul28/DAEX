@@ -105,8 +105,9 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     emit: (...events: Array<Record<string, unknown>>) => {
       for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
     },
-    restart() {
-      run += 1;
+    /** `within`: only the service starts again, in the same run of DAEX. */
+    restart({ within = false } = {}) {
+      if (!within) run += 1;
       texting.dispose();
       texting = start();
     },
@@ -301,6 +302,24 @@ describe("texting a scout from its home computer", () => {
     scout.emit(read("t8"), text("Sure.", "m8"), done("turn-11"));
     await quiet();
     expect(scout.words().slice(6)).toEqual(["Sure."]);
+
+    // The texting service starts again while a long turn runs: the text behind that turn is not lost.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t9", text: "still on it?" });
+    scout.emit(...joins("t9", "s9"));
+    scout.restart({ within: true });
+    await quiet();
+    scout.emit(done("turn-12"), queue("s9", "started"), text("Yes.", "m9"), done("turn-13"));
+    await quiet();
+    expect(scout.words().slice(7)).toEqual(["Yes."]);
+
+    // Handed over just as a turn ended, and Claude ends before it gets to it.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t10", text: "and now?" });
+    const [handed, queued] = joins("t10", "s10");
+    scout.emit(done("turn-14"), handed!, queued!);
+    await quiet();
+    expect(scout.words().slice(8)).toEqual([lastOne]);
   });
 
   it("says a failed turn ran into a problem only when nothing came of it", async () => {

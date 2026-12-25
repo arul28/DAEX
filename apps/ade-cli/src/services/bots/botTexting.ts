@@ -132,6 +132,8 @@ type State = {
   /** Texts the scout has not read yet (`phoneText.id`), oldest first. */
   unread: string[];
   handed: Handed[];
+  /** The run of DAEX in which a turn started that isn't over yet. */
+  turnIn: string | null;
   /** The running turn asked something and was answered by text: its last message is owed, whatever becomes of the texts. */
   due: boolean;
   /** The failed turn (its text's key) that left something unanswered. Told once the scout has gone quiet, unless a later turn answers. */
@@ -179,7 +181,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], due: false, snag: null, asked: null, held: [], closes: null, outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -250,8 +252,6 @@ export function createBotTexting(deps: BotTextingDeps) {
   let message: Written = NOTHING_WRITTEN;
   let reaction: string | null = null;
   let turnReports = false;
-  /** Between a turn's start and its `done`. */
-  let turnRuns = false;
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
   const runId = deps.runId ?? PROCESS_RUN;
@@ -265,9 +265,11 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   const load = (): State => {
     try {
-      const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<State> & { owed?: boolean };
-      // `owed`: written by 1.2.154-beta.3 or older, in the middle of a turn that still owes an answer.
-      if (saved?.v === 1) return { ...freshState(null), due: saved.owed === true, ...saved };
+      const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<State> & { owed?: boolean; more?: number };
+      if (saved?.v !== 1) return freshState(null);
+      // Written by 1.2.154-beta.3 or older in the middle of a turn: it counted the texts in Claude's queue as owed too.
+      const waiting = saved.handed?.filter((handed) => handed.waiting && !("left" in handed)).length ?? 0;
+      return { ...freshState(null), due: saved.owed === true && 1 + (saved.more ?? 0) > waiting, ...saved };
     } catch (error) {
       // No file yet means nothing is owed. A broken one may have held an answer; its message can quote a text, so only the kind is logged.
       const kind = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "unknown");
@@ -783,14 +785,16 @@ export function createBotTexting(deps: BotTextingDeps) {
     quietTimer = null;
   };
   const noteTurnRuns = (): void => {
-    turnRuns = true;
     stopQuietWait();
+    if (state.turnIn === runId) return;
+    state.turnIn = runId;
+    save();
   };
   /** Once the scout has gone quiet: says what a failed turn left unanswered, or asks for the texts that were lost. */
   const waitForQuiet = (botId: BotId): void => {
     const waiting = (): Handed[] => state.handed.filter((handed) => handed.waiting);
     stopQuietWait();
-    if (turnRuns || disposed || (!state.snag && !waiting().length)) return;
+    if (disposed || state.turnIn === runId || (!state.snag && !waiting().length)) return;
     quietTimer = setTimeout(() => {
       quietTimer = null;
       const lost = waiting();
@@ -879,7 +883,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     message = NOTHING_WRITTEN;
     reaction = null;
     turnReports = false;
-    turnRuns = false;
+    state.turnIn = null;
     if (!state.unread.length) stopTyping();
     if (event.status === "completed") {
       if (answers && words) reply(botId, words, key);
@@ -927,6 +931,8 @@ export function createBotTexting(deps: BotTextingDeps) {
           handed.waiting = runId;
           // The message that starts a turn passes through the queue as well: that turn is its own.
           if (event.steerId) delete handed.read;
+          // Handed over just as the last turn ended: no `done` comes for it if Claude ends now.
+          waitForQuiet(botId);
         } else if (event.status === "started") {
           noteTurnRuns();
           stopWaiting([handed]);
@@ -1091,7 +1097,6 @@ export function createBotTexting(deps: BotTextingDeps) {
       message = NOTHING_WRITTEN;
       reaction = null;
       turnReports = false;
-      turnRuns = false;
       startedWork.clear();
       stopQuietWait();
     }
