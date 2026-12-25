@@ -14382,7 +14382,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   const provider = requireChatProvider(selected.provider) ?? "codex";
   const launchId = launchIdFlag == null ? randomUUID() : requireCliUuid(launchIdFlag, "--launch-id");
   const laneId = laneIdFlag == null ? randomUUID() : requireCliUuid(laneIdFlag, "--lane-id");
-  refuseWordsBesideChatText(promptTail ? [...args, "--", ...promptTail] : args);
+  findChatTextFlag(args, promptTail);
   const explicitPrompt = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, ["--prompt", "--text", "--message"])
     ?? readValue(args, ["--prompt", "--text", "--message"]);
   // Read before the prompt falls back to the leftover words. The launch keeps
@@ -17589,7 +17589,10 @@ function buildGroupsPlan(args: string[]): CliPlan {
     const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const explicitName = readValue(args, ["--name"]);
     const words = readWorkGroupNameWords(args, literalName, `groups ${sub}`);
-    const name = explicitName ?? (sub === "rename" ? words : undefined);
+    if (words && (explicitName || sub === "update")) {
+      throw new CliUsageError(`daex groups ${sub} does not take "${words}" as well. Put a name with spaces in quotes: --name "<name>".`);
+    }
+    const name = explicitName ?? words;
     if (!groupId || (!name && icon === null && color === null)) {
       throw new CliUsageError("daex groups update <group-id-or-name> [--name <name>] [--icon <icon>] [--color <color>]");
     }
@@ -18258,17 +18261,26 @@ const CHAT_TEXT_FILE_FLAGS = ["--prompt-file", "--text-file"] as const;
 const CHAT_TEXT_FLAGS = ["--text", "--message", "--prompt"] as const;
 
 /**
- * Words beside a text flag are refused; they were dropped before. `chat send
- * <id> Use the --prompt flag` is that too: unquoted, only "flag" would arrive.
+ * The text flag a chat command was given, or null when its words are the text.
+ * Words beside one are refused; they were dropped before. `chat send <id> Use
+ * the --prompt flag` is that too: unquoted, only "flag" would arrive. Words
+ * after `--` (`literal`, when the caller took them off) are never a flag.
  */
-function refuseWordsBesideChatText(args: readonly string[]): void {
-  const flag = findFlagName(args, [...CHAT_TEXT_FILE_FLAGS, ...CHAT_TEXT_FLAGS]);
-  if (flag === null) return;
+function findChatTextFlag(args: readonly string[], literal: readonly string[] | null = null): string | null {
   const rest = [...args];
   const carriers: ValueCarrierFlags = new Set([...VALUE_CARRIER_FLAGS, ...CHAT_TEXT_FLAGS]);
-  const literal = takeArgsAfterTerminator(rest, carriers) ?? [];
-  const word = [...standalonePositionals(rest, carriers), ...literal][0];
-  if (word !== undefined) throw new CliUsageError(`Use ${flag} or words in the command, not both (got "${word}"). Put a message with spaces in quotes.`);
+  const tail = takeArgsAfterTerminator(rest, carriers) ?? literal ?? [];
+  const flag = findFlagName(rest, [...CHAT_TEXT_FILE_FLAGS, ...CHAT_TEXT_FLAGS]);
+  if (flag === null) return null;
+  const word = [...standalonePositionals(rest, carriers), ...tail].find((entry) => entry.trim());
+  if (word !== undefined) {
+    const before = args[args.indexOf(word) - 1];
+    throw new CliUsageError(
+      `Use ${flag} or words in the command, not both (got "${word}"${before?.startsWith("--") ? ` after ${before}` : ""}). `
+      + "Put a message with spaces in quotes.",
+    );
+  }
+  return flag;
 }
 
 /**
@@ -18278,12 +18290,11 @@ function refuseWordsBesideChatText(args: readonly string[]): void {
  * (`chat message <id> --prompt-file brief.md` once sent just that).
  */
 function readChatMessageText(args: string[], label: string): string {
-  refuseWordsBesideChatText(args);
-  return requireValue(
-    readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, CHAT_TEXT_FLAGS)
-      ?? readValue(args, CHAT_TEXT_FLAGS) ?? args.join(" "),
-    label,
-  );
+  if (findChatTextFlag(args) === null) return requireValue(args.join(" "), label);
+  const text = readChatTextFile(args, CHAT_TEXT_FILE_FLAGS, CHAT_TEXT_FLAGS) ?? readValue(args, CHAT_TEXT_FLAGS);
+  const again = findFlagName(args, CHAT_TEXT_FLAGS);
+  if (again !== null) throw new CliUsageError(`Give the text once: ${again} came after another text flag.`);
+  return requireValue(text, label);
 }
 
 /**
@@ -28889,6 +28900,7 @@ function buildUpdatePlan(args: string[]): CliPlan {
     createUsageError: (message) => new CliUsageError(message),
     onPositional: (word) => {
       if (verbs.length) throw new CliUsageError(`daex update ${verbs[0]} does not take "${word}". Run 'daex help update'.`);
+      if (word === "track") throw new CliUsageError("Put track first: daex update track [stable|beta].");
       verbs.push(word);
     },
   });

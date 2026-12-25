@@ -895,7 +895,7 @@ function readValue(args: string[], index: number, flag: string): string {
 function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpdateOptions {
   const args = [...rest];
   if (args[0] === "update") args.shift();
-  let action: BrainUpdateOptions["action"] = "run";
+  let action = "run" as BrainUpdateOptions["action"];
   let repo = env.ADE_RELEASE_REPO?.trim() || DEFAULT_RELEASE_REPO;
   let version = env.ADE_VERSION?.trim() || "latest";
   let installDir: string | null = null;
@@ -999,6 +999,11 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
     }
     throw new BrainUpdateUsageError(`Unknown ${BRAND.NAME} brain update option: ${arg}`);
   }
+
+  // Neither action reads these: `track beta --dry-run` switched the track for real.
+  const trackFlag = action === "track" ? args.find((arg) => arg.startsWith("-")) : undefined;
+  if (trackFlag) throw new BrainUpdateUsageError(`${BRAND.NAME} update track does not take ${trackFlag}.`);
+  if (action === "apply-staged" && dryRun) throw new BrainUpdateUsageError("--apply-staged does not take --dry-run.");
 
   return {
     action,

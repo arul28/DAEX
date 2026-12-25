@@ -55,8 +55,8 @@ describe("daex update", () => {
   });
 
   it("a read with a second action changes nothing: no track switch, no version change", async () => {
-    for (const rest of [["check", "track", "beta"], ["track", "--go-back"], ["check", "--apply-staged", "manifest.json"]]) {
-      await expect(runBrainUpdateCommand(["update", ...rest], { env: { HOME: dir, ADE_HOME: dir } })).rejects.toThrow(/not both/);
+    for (const rest of [["check", "track", "beta"], ["track", "--go-back"], ["check", "--apply-staged", "manifest.json"], ["track", "beta", "--dry-run"]]) {
+      await expect(runBrainUpdateCommand(["update", ...rest], { env: { HOME: dir, ADE_HOME: dir } })).rejects.toThrow(/not both|does not take/);
       if (rest[0] === "check") expect(() => plan("update", ...rest)).toThrow(CliUsageError);
     }
   });
@@ -91,6 +91,10 @@ describe("chat text from a file", () => {
     [["--text-file", "missing.md", "--", "Only review"]],
   ])("refuses words that would be dropped: %j", (words) => {
     expect(() => plan("chat", "send", "session-1", ...words)).toThrow(/or words in the command, not both/);
+  });
+
+  it("sends words after -- as typed, a flag's name among them", () => {
+    expect(firstCall("chat", "send", "session-1", "--", "Fix", "the", "--prompt", "flag")).toMatchObject({ text: expect.stringContaining("Fix the --prompt flag") });
   });
 });
 
