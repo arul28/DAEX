@@ -2894,9 +2894,18 @@ never a pin.
     the copy. A grow and a size change both claim the computer
     (`disk_reserved_at`) in one write under the same rule (`notInJobSql`), and a
     move is recorded only while no such claim is there, so whichever comes first
-    wins. A claim whose answer was lost ends within 10 minutes (`cron.ts`). A move
-    in turn doesn't start on a computer in a job, being updated, resized or held
-    by a delete (`moveCollision`).
+    wins. A resize that is refused gives the computer back as it found it, still
+    held by another resize on its way. A claim whose answer was lost ends within
+    10 minutes (`cron.ts`). A move in turn doesn't start on a computer in a job,
+    being updated, resized or held by a delete (`moveCollision`); a copy or Free
+    up space doesn't start on one being resized (`NO_RESIZE_SQL`).
+  - A move that waits for the agents (`wait_idle`, up to a day) still lets the
+    computer grow its disk, and makes nothing until that grow is over.
+  - From then on, a person's Delete of either end of a server's move or copy, and
+    a Sleep or Stop of either end of its move, answer the same 409
+    (`serverJobHolds`): the files may be half on each. The move is over once it
+    ends, also when its old computer stays: the new one can be resized, updated
+    or moved again at once (`notMovingSql`).
   - A move to a size whose disk is smaller than the computer's goes by what it
     copies, not by the disk (`moveFit.ts`): the files its last usage report
     counted, less Docker's, Playwright's browsers and DAEX's own, plus 4 GB, must fit the new size's
@@ -2904,16 +2913,24 @@ never a pin.
     numbers, the sizes that fit and Clear caches. The report can be old, so after
     the wake, before any chat stops, the `fit` step measures the files that would
     be copied and the free disk of the new computer; no room there undoes the
-    move: the new computer goes and the old one stays as it was, awake.
+    move: the new computer goes and the old one stays as it was, awake. The size
+    it then names is always bigger than the one that had no room.
   - Docker images, containers and volumes, and files outside the home folder,
     aren't copied (`MOVE_LEFT_BEHIND`, `computerCommands.ts`). A move from a full
     computer to a standard one says so when it is refused and when it is done.
   - The old computer goes only after the copy is checked (`moveCopyProblem`): both
     ends count what they packed and unpacked, and a file that couldn't be read,
-    or a count that differs, fails the move and keeps the old computer.
+    or a count that differs, fails the move and keeps the old computer. If the old
+    one is gone by then (deleted at the provider, say), a failed
+    move keeps the new one with what arrived, and says so (`keepTarget`). A new
+    one gone mid-copy ends the move at once.
   - Only the old computer uses credits while both run: the new one's time is free
-    until the old one is gone, or for 3 hours at most (`MOVE_FREE_MAX_MS`), and
-    all of it when the move is undone.
+    until the old one is gone, or for 3 hours at most (`MOVE_FREE_MAX_MS`). That
+    holds for an account's first 3 moves of a UTC day (`FREE_MOVES_PER_DAY`, moves
+    that made no computer not counted); a later one runs the same and charges both.
+  - An undone move deletes its new computer. While the provider refuses that delete
+    the computer is stopped, gone from every list and free, and the minute sweep
+    tries again until it goes (`markDeleteOwed`, as for a cancelled start).
 - **An agent asks**: `daex cloud resize --request --size large --reason "..."`
   (`cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
@@ -2959,7 +2976,7 @@ the server gives it the idle update (`updateKeptAwakeByTimer` in `cron.ts`): aft
 6 hours awake with no agent at work, when the computer itself says that only a
 timer keeps it awake and no question waits for the person. A person's use, a queued
 message, a move or a disk that grows puts it off. The update's free minutes of a day
-are written before that day's reconcile (`recordEndedFreeWindow`), also while the
+are written before that day's reconcile (`recordPastFreeTime`), also while the
 computer stays awake.
 While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
@@ -3464,10 +3481,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   (`c-4x16`), each once, never further and never to a full computer
   (`CLOUD_AUTO_SIZE_STEPS`, `cloudSetupUpsize.ts`, `launchAutoSizeCheck`). Credits,
   the plan and the disk are checked as for any resize. The size is remembered 90
-  days (`cloud_repo_sizes`). A picked size, and a launch whose agent started, are
+  days (`cloud_repo_sizes`); when the provider has no room at it, the launch starts
+  at the size asked for. A picked size, and a launch whose agent started, are
   never moved: the agent asks on a card. The 16 GB size has no tier, so the launch
-  record says it in `autoSizeShape`, and the setup stage in `autoSize`; released
-  apps match the Medium sentence word for word, so that one never changes.
+  record names it in `shapeId` and `autoSizeShape`, and the setup stage in
+  `autoSize`; `sizeId` holds the nearest tier (Medium), so a released app shows a
+  size that uses credits. Released apps match the Medium sentence word for word, so
+  that one never changes.
 - The image adds build tools, a `bwrap` wrapper for Codex's sandbox under gVisor,
   the GitHub CLI with DAEX's `gh` shim, and a login-shell PATH fix
   (`infra/ade-cloud/README.md`).

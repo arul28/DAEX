@@ -39,6 +39,8 @@ import {
   COMPUTER_RESIZING_MESSAGE,
   FINAL_JOB_STATES,
   JOB_RECORD_TTL_MS,
+  MOVE_WAIT_STEP,
+  notInJobSql,
   nudgeJob,
   readJob,
   registerJobKind,
@@ -51,14 +53,13 @@ import {
   type StepResult,
   tryExecIfRunning,
 } from "./jobs";
-import { machineLaunchMinVersion, readLaunch, startMachineLaunch } from "./launches";
+import { MOVE_UNDONE_DELETE_REASON, machineLaunchMinVersion, markDeleteOwed, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
-import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, smallestSizeWith, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, sizeFactsOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import {
   deleteComputer,
-  deleteOwedMeterStatements,
   endFreeWindowStatements,
   handOverQueuedMessagesStatements,
   logCloud,
@@ -95,7 +96,9 @@ import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
  * (`moveCopyProblem`): an archive that ends early unpacks with exit 0.
  *
  * One computer is charged at a time: the new one runs free until the old one
- * is gone (`moveFreeStatement`), or for good when the move is undone.
+ * is gone (`moveFreeStatement`), or for good when the move is undone. So it
+ * is for an account's first `FREE_MOVES_PER_DAY` moves of a day; a later one
+ * runs the same, and charges both.
  *
  * The chats' save runs beside the making: `make` starts it in the background
  * on a running old computer (`startMoveSaveCommand`), `join` notes its end
@@ -104,7 +107,8 @@ import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
  *
  * Until the old computer is deleted, a failure (or a cancel, before the copy
  * starts) lets the old computer's ADE start again and deletes the new one.
- * The old computer is never deleted before the copy is in.
+ * The old computer is never deleted before the copy is in, and the new one
+ * never once the old one is gone: what was copied may be all there is.
  *
  * A message the person sends to the lane's chats from `make` on waits in the
  * account's queue (`chatMessages.ts`): the old computer neither wakes for it
@@ -134,8 +138,8 @@ const FIT_WAIT_MAX_MS = 12 * 60_000;
 /** How long the copy's two counts may take to read once the pull ended. */
 const VERIFY_WAIT_MAX_MS = 5 * 60_000;
 const DELETE_CONFIRM_MAX_MS = 3 * 60_000;
-/** Free time of an undone move's new computer from each delete that failed, until the next: the undo gives up, and is reported, long before. */
-const UNDO_FREE_MS = 24 * 60 * 60_000;
+/** Moves an account starts a UTC day whose new computer runs free beside the old one: a start and a cancel, over and over, is no free computer. */
+const FREE_MOVES_PER_DAY = 3;
 const DELETE_TRIES = 3;
 /** How often each wait looks again. */
 const IDLE_POLL_MS = 12_000;
@@ -160,7 +164,7 @@ const SERVE_LINK_TTL_S = 3_600;
 const LAUNCH_BUSY_STATES = ["making", "joining", "needs_approval", "joined", "waiting_for_sign_in", "running"];
 const LAUNCH_BUSY_WINDOW_MS = 2 * 60 * 60_000;
 /** The steps a cancel may still stop: nothing of the old computer is paused yet. */
-const CANCELLABLE_STEPS: ReadonlySet<string> = new Set(["wait_idle", "make", "join", "wake", "fit", "save"]);
+const CANCELLABLE_STEPS: ReadonlySet<string> = new Set([MOVE_WAIT_STEP, "make", "join", "wake", "fit", "save"]);
 /**
  * The steps in which a live move holds the messages sent to its old
  * computer: from the making (the save stops the turns) until the new
@@ -170,6 +174,8 @@ const CANCELLABLE_STEPS: ReadonlySet<string> = new Set(["wait_idle", "make", "jo
 const HOLDING_STEPS: ReadonlySet<string> = new Set(["make", "join", "wake", "fit", "save", "serve", "receive", "copy", "register"]);
 /** The steps that run beside both computers: the new one's time is free (`keepTargetFree`). */
 const TARGET_FREE_STEPS: ReadonlySet<string> = new Set(["join", "wake", "fit", "save", "serve", "receive", "copy"]);
+/** The steps that need the new computer there: without it the move is over, before the old one is touched any further (`join` reads why from its launch). */
+const TARGET_STEPS: ReadonlySet<string> = new Set(["wake", "fit", "save", "serve", "receive", "copy", "register", "delete_source"]);
 /** The steps after `register`: the lane is on the new computer, which takes the messages. */
 const LANDED_STEPS: ReadonlySet<string> = new Set(["delete_source", "confirm_delete", "rename"]);
 /** The newest records `GET /cloud/moves` answers. */
@@ -412,6 +418,10 @@ async function sourceOf(env: CloudEnv, job: JobRow): Promise<ComputerRow | null>
 }
 
 const SOURCE_GONE: StepResult = { kind: "fail", error: "it's no longer on your account." };
+const TARGET_GONE: StepResult = { kind: "fail", error: "the new computer is gone." };
+
+const targetOf = async (env: CloudEnv, job: JobRow): Promise<ComputerRow | null> =>
+  job.target_instance_id ? await ownedComputer(env, job.user_id, job.target_instance_id) : null;
 
 /** A command on a computer, its answer or null when it couldn't run (the caller decides what that means). */
 async function tryExec(ctx: JobContext, instanceId: string, command: string, timeoutMs: number): Promise<{ exitCode: number; stdout: string } | null> {
@@ -466,16 +476,29 @@ async function waitIdle(env: CloudEnv, job: JobRow, ctx: JobContext, params: Mov
 }
 
 /**
+ * Whether the move is one of the account's free ones of its day: fewer than
+ * `FREE_MOVES_PER_DAY` started before it that made a computer, or still may.
+ * Counted in the order they started, so of many at once the same ones are.
+ */
+async function runsTargetFree(env: CloudEnv, job: JobRow): Promise<boolean> {
+  const before = await env.DB.prepare(`
+    select count(*) as n from cloud_jobs where user_id = ? and kind = ? and created_at >= ?
+      and (created_at < ? or (created_at = ? and job_id < ?))
+      and (target_instance_id is not null or state not in ('done', 'failed', 'cancelled'))
+  `).bind(job.user_id, MOVE_JOB_KIND, Date.parse(`${utcDay(job.created_at)}T00:00:00Z`), job.created_at, job.created_at, job.job_id).first<{ n: number }>();
+  return (before?.n ?? 0) < FREE_MOVES_PER_DAY;
+}
+
+/**
  * One computer is charged at a time: the new one's time is free from its
  * start until the old one is gone (`chargeTarget`). Asked for at each step
  * until then, as its meter may start later than its making (the provider was
  * still booting it). Never in the move's way.
  */
-async function keepTargetFree(env: CloudEnv, job: JobRow, targetId: string | null, now: number): Promise<void> {
-  if (!targetId) return;
+async function keepTargetFree(env: CloudEnv, job: JobRow, target: ComputerRow | null, now: number): Promise<void> {
   try {
-    const target = await ownedComputer(env, job.user_id, targetId);
-    await (target && moveFreeStatement(env, target, now))?.run();
+    const free = target && moveFreeStatement(env, target, now);
+    if (free && await runsTargetFree(env, job)) await free.run();
   } catch (error) {
     reportCloudFailure("cloud.move_free_time_failed", { jobId: job.job_id, message: error instanceof Error ? error.message : "unknown" });
   }
@@ -483,16 +506,22 @@ async function keepTargetFree(env: CloudEnv, job: JobRow, targetId: string | nul
 
 /** The old computer is gone, or stays for its person to delete: the new one is charged from here. */
 async function chargeTarget(env: CloudEnv, job: JobRow, now: number): Promise<void> {
-  const target = job.target_instance_id ? await ownedComputer(env, job.user_id, job.target_instance_id) : null;
+  const target = await targetOf(env, job);
   const statements = target ? endFreeWindowStatements(env, target, now) : [];
   if (statements.length) await env.DB.batch(statements);
 }
+
+/** The move is over for its new computer: a computer like any other from here, that may be resized, updated or moved on. */
+const moveEndedStatement = (env: CloudEnv, targetId: string): D1PreparedStatement =>
+  env.DB.prepare("update cloud_computers set moving_from = null where instance_id = ?").bind(targetId);
 
 async function make(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams): Promise<StepResult> {
   const source = await sourceOf(env, job);
   if (!source) return SOURCE_GONE;
   const size = sizeOf(params);
   if (!size || !job.target_launch_id) return { kind: "fail", error: "that size isn't one DAEX Cloud offers." };
+  // Its disk may still be growing, which restarts it: allowed while the move waited for its agents, and refused from this step on.
+  if (source.disk_reserved_at != null) return { kind: "wait", delayMs: JOIN_POLL_MS };
   const instance = await ctx.provider.getInstance(source.instance_id);
   const moveDiskGb = moveShrinksTo(source, size);
   let facts: MoveFacts = { ...factsOf(job), shrinks: moveDiskGb != null };
@@ -546,7 +575,7 @@ async function make(env: CloudEnv, job: JobRow, ctx: JobContext, params: MovePar
   }
   const instanceId = typeof body?.instanceId === "string" ? body.instanceId : null;
   if (!instanceId) return { kind: "wait", delayMs: JOIN_POLL_MS };
-  await keepTargetFree(env, job, instanceId, Date.now());
+  await keepTargetFree(env, job, await ownedComputer(env, job.user_id, instanceId), Date.now());
   return {
     kind: "next",
     step: "join",
@@ -580,8 +609,8 @@ async function join(env: CloudEnv, job: JobRow, ctx: JobContext, params: MovePar
     return { kind: "wait", delayMs: JOIN_POLL_MS, patch: { ...savePatch, state: "joining", approval_url: null, message: `Signing in the new ${kindLabel(params.to)}…` } };
   }
   // Signed in: its account key is on its row (the brain wrote it before it reported done).
-  const target = job.target_instance_id ? await ownedComputer(env, job.user_id, job.target_instance_id) : null;
-  if (!target) return { kind: "fail", error: "the new computer is gone." };
+  const target = await targetOf(env, job);
+  if (!target) return TARGET_GONE;
   let machineKey = target.machine_key;
   if (!machineKey) machineKey = (await ctx.provider.getInstance(target.instance_id)).metadata[CLOUD_MACHINE_KEY_METADATA] ?? null;
   if (!machineKey) return { kind: "wait", delayMs: JOIN_POLL_MS, patch: savePatch };
@@ -777,6 +806,7 @@ async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: M
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, job.source_instance_id!, `${MOVE_UNPAUSE_COMMAND}\n${releaseSourceCommand()}`, SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
+  await moveEndedStatement(env, job.target_instance_id!).run();
   reportCloudFailure("cloud.move_source_left", { jobId: job.job_id, sourceId: job.source_instance_id });
   return {
     kind: "end",
@@ -789,7 +819,7 @@ async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: M
 }
 
 async function deleteSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveParams): Promise<StepResult> {
-  const source = job.source_instance_id ? await ownedComputer(env, job.user_id, job.source_instance_id) : null;
+  const source = await sourceOf(env, job);
   if (!source) {
     await chargeTarget(env, job, ctx.now);
     return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1 } };
@@ -841,14 +871,14 @@ async function rename(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveP
       logCloud("cloud.move_rename_failed", { jobId: job.job_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     }),
   ]);
-  const updates: D1PreparedStatement[] = [];
+  const updates: D1PreparedStatement[] = [moveEndedStatement(env, targetId)];
   if (renamed) {
     updates.push(env.DB.prepare("update cloud_computers set name = ? where instance_id = ?").bind(name, targetId));
   }
   if (job.target_machine_key) {
     updates.push(env.DB.prepare("update machines set custom_name = ? where user_id = ? and machine_key = ?").bind(name, job.user_id, job.target_machine_key));
   }
-  if (updates.length) await env.DB.batch(updates);
+  await env.DB.batch(updates);
   const facts = factsOf(job);
   logCloud("cloud.machine_moved", { jobId: job.job_id, sourceId: job.source_instance_id, instanceId: targetId, to: params.to, transferMs: facts.transferMs ?? null, warnings: facts.warnings ?? [], renamed });
   const notes = [
@@ -861,9 +891,13 @@ async function rename(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveP
 
 async function runMoveStep(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
   const params = paramsOf(job);
-  if (TARGET_FREE_STEPS.has(job.step)) await keepTargetFree(env, job, job.target_instance_id, ctx.now);
+  if (TARGET_FREE_STEPS.has(job.step) || TARGET_STEPS.has(job.step)) {
+    const target = await targetOf(env, job);
+    if (!target && TARGET_STEPS.has(job.step)) return TARGET_GONE;
+    if (TARGET_FREE_STEPS.has(job.step)) await keepTargetFree(env, job, target, ctx.now);
+  }
   switch (job.step) {
-    case "wait_idle": return await waitIdle(env, job, ctx, params);
+    case MOVE_WAIT_STEP: return await waitIdle(env, job, ctx, params);
     case "make": return await make(env, job, ctx, params);
     case "join": return await join(env, job, ctx, params);
     case "wake": return await wake(env, job, ctx, params);
@@ -888,15 +922,49 @@ function asWasSentence(job: JobRow): string {
 
 const STARTS_WITH_PRODUCT_NAME = new RegExp(String.raw`^${PRODUCT_NAME_PATTERN}\b`);
 
+/** Whether the old computer is really gone: off the account, or at the provider with its row still open. */
+async function sourceGone(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<boolean> {
+  const source = await sourceOf(env, job);
+  if (!source) return true;
+  return await ctx.provider.getInstance(source.instance_id).then(
+    (instance) => instance.status === "deleted" || instance.status === "deleting",
+    (error: unknown) => error instanceof CloudProviderError && error.status === 404,
+  );
+}
+
+/**
+ * A move that failed once its copy had begun, and whose old computer is gone
+ * since (deleted beside it): the new one holds what was copied, maybe the
+ * only copy, so it stays, with the lane's messages, as a computer like any other.
+ */
+async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: ComputerRow): Promise<void> {
+  const projects = factsOf(job).projects ?? [];
+  await handOverHeldMessages(env, job, ctx);
+  await tryExec(ctx, target.instance_id, [...(projects.length ? [registerProjectsCommand(projects)] : []), cloudReleaseHoldCommand("move")].join("\n"), EXEC_MS);
+  await chargeTarget(env, job, ctx.now);
+  await moveEndedStatement(env, target.instance_id).run();
+  const sentence = (job.error ?? "").replace(asWasSentence(job), `${sourceNameOf(job)} was deleted meanwhile, so DAEX kept the new computer with the files that arrived.`);
+  // `source_deleted`: the lane's messages go to the new computer from now on (`moveMessageRouteOf`).
+  await ctx.save({ source_deleted: 1, ...(sentence ? { message: sentence, error: sentence } : {}) });
+  reportCloudFailure("cloud.move_target_kept", { jobId: job.job_id, sourceId: job.source_instance_id, instanceId: target.instance_id });
+}
+
 /**
  * Undoes a move that stopped before its old computer was deleted: lets the
  * old computer's ADE start again, ends the new computer's launch, deletes the
- * new computer (its account machine row goes with it). False while a delete
- * still has to be tried again.
+ * new computer (its account machine row goes with it). A delete the provider
+ * refuses is owed (`markDeleteOwed`): the computer is stopped and charges
+ * nothing, and the launch sweep tries it every tick until it goes. The new
+ * computer stays when the old one is gone and the copy had begun (`keepTarget`).
  */
 async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<boolean> {
   if (job.source_deleted === 1) return true;
   const facts = factsOf(job);
+  if (facts.copyStartedAt != null && await sourceGone(env, job, ctx)) {
+    const target = await targetOf(env, job);
+    if (target) await keepTarget(env, job, ctx, target);
+    return true;
+  }
   if (job.source_instance_id && (facts.pausedAt != null || facts.sourceHeld || facts.sourceMarked)) {
     // The entrypoint clears a pause two hours old by itself, so one this misses comes back on its own.
     // Held or marked but never paused (the save beside the making held it): only the hold and the mark go.
@@ -922,16 +990,16 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
   if (!targetId) return true;
   const target = await ownedComputer(env, job.user_id, targetId);
   if (!target) return true;
+  const why = { who: "move", reason: MOVE_UNDONE_DELETE_REASON };
   try {
-    await deleteComputer(env, ctx.provider, target, { who: "move", reason: "move_failed" }, ctx.now);
-    return true;
+    await deleteComputer(env, ctx.provider, target, why, ctx.now);
   } catch (error) {
-    logCloud("cloud.move_target_delete_failed", { jobId: job.job_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-    // It waits on this delete alone, so its time stays free past the end a running move's has.
-    const free = deleteOwedMeterStatements(env, target, ctx.now, ctx.now + UNDO_FREE_MS);
-    if (free.length) await env.DB.batch(free);
-    return false;
+    if (!job.target_launch_id) throw error;
+    await markDeleteOwed(env, ctx.provider, { launch_id: job.target_launch_id, user_id: job.user_id }, target, why, ctx.now, error);
+    // The old computer is free again: its next move or resize doesn't wait for this delete.
+    await moveEndedStatement(env, target.instance_id).run();
   }
+  return true;
 }
 
 registerJobKind(MOVE_JOB_KIND, {
@@ -958,6 +1026,13 @@ export type MoveRouteDeps = CloudJobDeps & {
 };
 
 const isUuid = (value: unknown): value is string => typeof value === "string" && UUID_PATTERN.test(value.trim().toLowerCase());
+
+/** A move copies the home folder without DAEX's own data, which would drop a scout's chat and memory. */
+export const botMoveRefusal = (): Response => fail(
+  "bot_move_unsupported",
+  `A ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer can't move between Standard and Full yet. You can still resize it within its kind.`,
+  409,
+);
 
 async function liveMoveOf(env: CloudEnv, sourceId: string): Promise<JobRow | null> {
   return await env.DB.prepare("select * from cloud_jobs where kind = ? and source_instance_id = ? and state not in ('done', 'failed', 'cancelled') limit 1")
@@ -1012,15 +1087,8 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
   const timing = body.timing == null ? "now" : body.timing === "now" || body.timing === "idle" ? body.timing : null;
   if (!timing) return badRequest("That timing isn't one DAEX knows.");
   if (body.save != null && typeof body.save !== "boolean") return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  // A move copies /home/node without ~/.ade, which would drop a scout's chat and memory.
   await withBotLink(env, source);
-  if (source.bot_id) {
-    return fail(
-      "bot_move_unsupported",
-      `A ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer can't move between Standard and Full yet. You can still resize it within its kind.`,
-      409,
-    );
-  }
+  if (source.bot_id) return botMoveRefusal();
   if (!(await machineLaunchMinVersion(env))) return fail(SERVER_MOVE_UNAVAILABLE, SERVER_MOVE_UNAVAILABLE_MESSAGE, 409);
   if ((source.type === "vm" ? "vm" : "default") === typeOf(to)) {
     return fail("already_that_kind", `It's already a ${kindLabel(to)}. Use Resize to change its size.`, 409);
@@ -1048,27 +1116,34 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
     save: body.save !== false,
     ...(chatRequest ? { request: chatRequest } : {}),
   };
-  const firstStep = timing === "idle" ? "wait_idle" : "make";
+  const firstStep = timing === "idle" ? MOVE_WAIT_STEP : "make";
   const message = timing === "idle" ? `Waiting for ${source.name ?? source.instance_id}'s agents to finish…` : `Making the new ${kindLabel(to)}…`;
+  /** Another ask for this computer got in first (one live job per computer), or the same id did: its record. */
+  const winnerRecord = async (): Promise<Response | null> => {
+    const winner = await readJob(env, moveId) ?? await liveMoveOf(env, source.instance_id);
+    return winner && winner.user_id === source.user_id ? json(moveRecordOf(winner), 200) : null;
+  };
   try {
-    // Held to the row as it is now, not as it was read: a resize or an update that began since then goes first.
+    // Held to the row as it is now, not as it was read: a resize, an update or another move (an app's too) that began since then goes first.
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
       select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ?
-      where exists (select 1 from cloud_computers where instance_id = ? and deleted_at is null and disk_reserved_at is null and coalesce(update_state, '') <> 'updating')
+      where exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.disk_reserved_at is null and coalesce(c.update_state, '') <> 'updating'
+        and ${notInJobSql("c")})
     `).bind(
       moveId, MOVE_JOB_KIND, source.user_id, source.instance_id, source.name ?? source.instance_id, source.machine_key, crypto.randomUUID(),
       JSON.stringify(params), firstStep, message, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id,
     ).run();
     if (started.meta.changes !== 1) {
+      const winner = await winnerRecord();
+      if (winner) return winner;
       const since = await ownedComputer(env, source.user_id, source.instance_id);
       return (since && await deps.refusal(since, size)) ?? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
     }
   } catch (error) {
-    // Another ask for this computer got in first (one live job per computer), or the same id did.
-    const winner = await readJob(env, moveId) ?? await liveMoveOf(env, source.instance_id);
-    if (winner && winner.user_id === source.user_id) return json(moveRecordOf(winner), 200);
+    const winner = await winnerRecord();
+    if (winner) return winner;
     throw error;
   }
   logCloud("cloud.move_started", { userId: source.user_id, jobId: moveId, sourceId: source.instance_id, to, timing });

@@ -16,6 +16,7 @@
 import { randomUUID } from "node:crypto";
 import {
   cloudShapeHolds,
+  cloudShapeLacksKind,
   type CloudCatalog,
   type CloudComputerOs,
   type CloudComputerShape,
@@ -193,10 +194,10 @@ function runnerTooSmall(runner: CloudRunnerSummary, wanted: CloudTierId | null):
   if (!wants || !runner.shape || cloudShapeHolds(runner.shape, wants)) return null;
   const { type, cpu, memoryGb } = runner.shape;
   const name = runner.size ?? `${type === "vm" ? "full" : "standard"} ${cpu} CPU, ${memoryGb} GB`;
-  const why = type !== "vm" && wants.type === "vm" && memoryGb >= wants.memoryGb
-    ? `which isn't a full computer like ${wanted}`
-    : `which is smaller than ${wanted}`;
-  return `This chat already has a ${name} ${BRAND.CLOUD_NAME} runner, ${why}. Resize it in the chat header or delete it (\`${BRAND.CLI} cloud runner delete\`) before starting a ${wanted} runner.`;
+  const kindOnly = cloudShapeLacksKind(runner.shape, wants);
+  const why = kindOnly ? `which isn't a full computer like ${wanted}` : `which is smaller than ${wanted}`;
+  // No resize changes a kind.
+  return `This chat already has a ${name} ${BRAND.CLOUD_NAME} runner, ${why}. ${kindOnly ? "Delete it" : "Resize it in the chat header or delete it"} (\`${BRAND.CLI} cloud runner delete\`) before starting a ${wanted} runner.`;
 }
 
 /** A Linux shape's rate, in thousandths of a credit an hour; null when the catalog lacks it. */
@@ -207,7 +208,8 @@ const rateOfShape = (shape: CloudComputerShape, catalog: CloudCatalog): number |
  * The kind of device work the runner is for, when the command said it. A
  * Linux size that costs more than the one Android's card names is more than
  * the person agreed to there, so it asks on its own card; so does one whose
- * rate isn't known.
+ * rate the catalog lacks. No shape at all (a server that doesn't say, a tier
+ * the catalog lacks) names nothing to compare, and asks nothing more.
  */
 function deviceWorkOf(args: Record<string, unknown>, os: CloudComputerOs, shape: CloudComputerShape | null, catalog: CloudCatalog): CloudDeviceWork | null {
   const kind = text(args, "deviceKind");

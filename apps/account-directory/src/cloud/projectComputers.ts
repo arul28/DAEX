@@ -9,6 +9,7 @@ import {
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, fail, json, readJson } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
 import { laneWorkOfRow } from "./diskUsage";
+import { serverJobHolds } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
 import { saveBeforeDelete, stillRestsWithBackups } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
@@ -142,6 +143,9 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
   const computer = await ownedComputer(env, row.user_id, row.instance_id);
   if (!computer) return settle(env, row, "gone", null);
   try {
+    // A server move or copy works on it: deleting one end while the other holds half the files could lose both.
+    const busy = await serverJobHolds(env, computer.instance_id);
+    if (busy) return settle(env, row, "kept", busy);
     const work = await saveBeforeDelete(env, provider, computer, "project_delete");
     if (!work.ok) {
       logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: work.code });

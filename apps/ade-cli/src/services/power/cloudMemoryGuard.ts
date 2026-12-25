@@ -36,16 +36,22 @@ export function cloudMemoryFloorKb(totalKb: number): number {
 // Before the kill it reads the victim's `ADE_CHAT_SESSION_ID`: every chat's
 // agent process and the commands it runs carry it (`buildAgentRuntimeEnv`),
 // so the brain can tell that chat. A dead process's environment is gone.
+// The biggest counts what of it is swapped out too (`VmSwap`): on a full
+// computer a process mostly in zram holds the memory, with little of it resident.
 const GUARD_SCRIPT = [
   CLOUD_MEMORY_HEADROOM_SH,
   'brain=$1; floor=$2; me=$$',
   'while kill -0 "$brain" 2>/dev/null; do',
   `  a=$(headroom ${CLOUD_MEMORY_HEADROOM_FILES})`,
   '  if [ -n "$a" ] && [ "$a" -lt "$floor" ]; then',
-  '    victim=$(ps -u "$(id -u)" -o pid=,rss=,args= --sort=-rss | awk -v brain="$brain" -v me="$me" \'',
+  '    victim=$(ps -u "$(id -u)" -o pid=,rss=,args= | awk -v brain="$brain" -v me="$me" \'',
   '      $1 == brain || $1 == me || $1 == 1 { next }',
   '      / __ade-|ade-entrypoint|tini |agent37|sshd|ade-cloud-memory-guard/ { next }',
-  '      { print $1, $2, substr($0, index($0, $3), 160); exit }\')',
+  '      { used = $2; status = "/proc/" $1 "/status"',
+  '        while ((getline line < status) > 0) if (line ~ /^VmSwap:/) { split(line, swap, " "); used += swap[2] }',
+  '        close(status)',
+  '        if (used > most) { most = used; biggest = $1 " " used " " substr($0, index($0, $3), 160) } }',
+  '      END { if (biggest != "") print biggest }\')',
   '    if [ -n "$victim" ]; then',
   '      pid=${victim%% *}',
   '      chat=$(tr "\\000" "\\n" < "/proc/$pid/environ" 2>/dev/null | awk -F= \'$1 == "ADE_CHAT_SESSION_ID" { print $2; exit }\')',
@@ -59,6 +65,7 @@ const GUARD_SCRIPT = [
 
 export type CloudMemoryKill = {
   pid: number;
+  /** What it held, its swapped-out part too. */
   rssMb: number;
   /** The memory left when it was killed (`cloudMemoryHeadroom.ts`). */
   availableMb: number;
@@ -69,7 +76,7 @@ export type CloudMemoryKill = {
 
 const CHAT_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
-/** Parses one line the guard prints: `killed <availableKb> <chat session id|-> <pid> <rssKb> <command…>`. */
+/** Parses one line the guard prints: `killed <availableKb> <chat session id|-> <pid> <heldKb> <command…>`. */
 export function parseCloudMemoryKill(line: string): CloudMemoryKill | null {
   const match = /^killed (\d+) (\S+) (\d+) (\d+) ?(.*)$/.exec(line.trim());
   if (!match) return null;

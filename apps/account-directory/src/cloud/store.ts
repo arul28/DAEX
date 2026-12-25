@@ -1320,8 +1320,7 @@ export function endFreeWindowStatements(env: CloudDb, computer: ComputerRow, now
 
 /**
  * A computer whose delete the person asked for but the provider refused (a
- * launch's owed delete, `markDeleteOwed` in launches.ts), or an undone move's
- * new computer whose delete failed (`undoMove` in moves.ts): charged up to `at`,
+ * launch's or an undone move's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and

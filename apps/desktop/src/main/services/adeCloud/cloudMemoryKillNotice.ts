@@ -64,10 +64,11 @@ function memoryText(mb: number): string {
 
 const totalText = (totalMb: number) => `${Math.max(1, Math.round(totalMb / 1024))} GB`;
 
-/** The chat notice: what was stopped, why, and how to get more memory. */
-export function formatCloudMemoryKillNotice(kill: CloudMemoryKillReport): string {
+/** The chat notice: what was stopped, why, and how to get more memory, when the agent's card has a bigger size to ask for (`cloudMemoryKillResizeHint`). */
+export function formatCloudMemoryKillNotice(kill: CloudMemoryKillReport, type: CloudTier["type"] = isFullCloudComputer() ? "vm" : "default"): string {
+  const { ask } = cloudSizeWithMoreMemory(type, kill.totalMb / 1024);
   return `This ${BRAND.CLOUD_NAME} computer ran out of memory (${totalText(kill.totalMb)}), so ${BRAND.NAME} stopped its biggest process, "${cloudMemoryKillCommandLabel(kill.command)}" (${memoryText(kill.rssMb)}), before the computer had to restart. `
-    + "For more memory, move the lane to a bigger size: the agent can ask you for one.";
+    + (ask ? "For more memory, move the lane to a bigger size: the agent can ask you for one." : "Fewer things running at once use less memory.");
 }
 
 /** Whether this Linux cloud computer is a full one: only those have KVM. */

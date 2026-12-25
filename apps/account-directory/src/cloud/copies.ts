@@ -9,6 +9,8 @@ import {
 import { CLOUD_LAUNCH_METADATA, type CloudCopyList, type CloudCopyRecord, type CloudCopyState, type CloudTierId } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson, shortString } from "./http";
 import {
+  COMPUTER_RESIZING_MESSAGE,
+  NO_RESIZE_SQL,
   JOB_RECORD_TTL_MS,
   nudgeJob,
   readJob,
@@ -561,14 +563,15 @@ export async function handleCopyStart(request: Request, env: CloudEnv, source: C
     madeByAgent,
   };
   try {
-    await env.DB.prepare(`
+    const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, 'copying', 'hold', ?, '{}', ?, ?, ?, ?)
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'copying', 'hold', ?, '{}', ?, ?, ?, ? where ${NO_RESIZE_SQL}
     `).bind(
       copyId, COPY_JOB_KIND, source.user_id, source.instance_id, sourceName, source.machine_key, crypto.randomUUID(),
-      JSON.stringify(params), `Copying ${sourceName} on DAEX Cloud…`, now, now, now, now + JOB_RECORD_TTL_MS,
+      JSON.stringify(params), `Copying ${sourceName} on DAEX Cloud…`, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id,
     ).run();
+    if (started.meta.changes !== 1) return fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
   } catch (error) {
     // The same id got in first, or another job holds this computer (one live job per computer).
     const winner = await readJob(env, copyId);

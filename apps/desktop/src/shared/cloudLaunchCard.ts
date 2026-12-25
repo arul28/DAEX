@@ -173,7 +173,8 @@ export function takeCloudLaunchSize(snapshot: CloudChatLaunchSnapshot, server: C
     cloud.sizeNote = shape.note;
     return true;
   }
-  if (!server.sizeId || (server.sizeId === cloud.sizeId && !cloud.shapeId)) return false;
+  // A shape nobody moved it to (`shapeId` alone) is the one its request asked for; its `sizeId` is only the nearest tier.
+  if (!server.sizeId || server.shapeId || (server.sizeId === cloud.sizeId && !cloud.shapeId)) return false;
   cloud.sizeId = server.sizeId;
   delete cloud.shapeId;
   cloud.sizeNote = server.autoSize ? cloudAutoSizeSentence(server.autoSize.why) : null;

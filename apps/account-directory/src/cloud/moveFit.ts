@@ -100,6 +100,7 @@ export function moveRoomProblem(movedBytes: number, freeBytes: number | null, si
   const roomGb = Math.max(0, freeBytes == null ? size.diskMaxGb - MOVE_DISK_HEADROOM_GB : freeBytes / GB - MOVE_DISK_RESERVE_GB);
   const movedGb = movedBytes / GB;
   if (movedGb <= roomGb) return null;
-  const neededGb = movedGb + MOVE_DISK_HEADROOM_GB;
+  // At least this size's disk and what was short on it: its own room said no, so it is never the size to pick.
+  const neededGb = Math.max(movedGb + MOVE_DISK_HEADROOM_GB, size.diskMaxGb + (movedGb - roomGb));
   return `it has ${gbText(movedGb)} GB of files to copy, so the move needs a ${gbText(neededGb)} GB disk, and a ${size.label} computer holds ${size.diskMaxGb} GB. ${wayOutOf(size, neededGb)}`;
 }

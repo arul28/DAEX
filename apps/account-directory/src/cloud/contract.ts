@@ -3948,6 +3948,9 @@ export type CloudComputerShape = { type: string; cpu: number; memoryGb: number }
  */
 export const cloudShapeHolds = (has: CloudComputerShape, wants: CloudComputerShape): boolean =>
   (has.type === "vm" || wants.type !== "vm") && has.cpu >= wants.cpu && has.memoryGb >= wants.memoryGb;
+/** Whether only the kind is missing: a standard computer with the CPU and memory of the full one wanted. No resize changes a kind. */
+export const cloudShapeLacksKind = (has: CloudComputerShape, wants: CloudComputerShape): boolean =>
+  !cloudShapeHolds(has, wants) && cloudShapeHolds({ ...has, type: "vm" }, wants);
 
 /** One step of `CLOUD_AUTO_SIZE_STEPS`. */
 export type CloudAutoSizeStep = {
@@ -4212,9 +4215,9 @@ export type CloudLaunchRecord = {
   state: CloudLaunchState;
   /** `machine`: a computer that only joins the account (`CloudMachineLaunchRequest`); its `request` is null and `machine` says what it is. */
   kind: CloudLaunchKind | null;
-  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. Null for a size with no tier: `shapeId` names it, and `autoSizeShape` says why it is bigger. */
+  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. For a size with no tier it is the nearest one, for an app that knows only tiers: `shapeId` names the size, and `autoSizeShape` says why it is bigger. Null for a Mac. */
   sizeId: CloudTierId | null;
-  /** The size by its own id, only when it has no tier. */
+  /** The size by its own id, only when it has no tier: it wins over `sizeId`. */
   shapeId?: string;
   /** Why the computer is bigger than the size asked for; absent or null when it isn't. */
   autoSize?: CloudLaunchAutoSize | null;

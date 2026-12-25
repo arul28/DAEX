@@ -372,14 +372,31 @@ export const COMPUTER_IN_MOVE_MESSAGE = "This computer is in the middle of a mov
 /** The other way round: a move of a computer whose resize is still on its way (`disk_reserved_at`). */
 export const COMPUTER_RESIZING_MESSAGE = "This computer is changing its size or disk. Try again in a few minutes.";
 
+/** SQL: the computer has no resize or disk grow on its way, for the write that starts a job on it: either would restart it under the job. Binds its id. */
+export const NO_RESIZE_SQL = "exists (select 1 from cloud_computers rs where rs.instance_id = ? and rs.deleted_at is null and rs.disk_reserved_at is null)";
+
+/** A server move's first step while it waits for its agents (`timing: "idle"`, up to a day): it does nothing to either computer yet. */
+export const MOVE_WAIT_STEP = "wait_idle";
+
+/**
+ * SQL: the `cloud_computers` row `alias` is on neither end of a running move,
+ * a server's or an app's. `moving_from` says so only while the old computer
+ * is there: the move that deleted it is over, whenever the row is cleared.
+ */
+export const notMovingSql = (alias: string): string => `not exists (select 1 from cloud_computers ms where ms.instance_id = ${alias}.moving_from and ms.deleted_at is null)
+  and not exists (select 1 from cloud_computers mv where mv.moving_from = ${alias}.instance_id and mv.deleted_at is null)`;
+
+/** `waitingMoveOk`: a move that still waits for its agents is no reason to say no. */
+type JobBusyOptions = { waitingMoveOk?: boolean };
+const liveJobSql = (alias: string, { waitingMoveOk }: JobBusyOptions): string => `${alias}.state not in ('done', 'failed', 'cancelled')${waitingMoveOk ? ` and ${alias}.step <> '${MOVE_WAIT_STEP}'` : ""}`;
+
 /**
  * SQL: the `cloud_computers` row `alias` is in no move (either end) and no
  * live job. For a write that must hold it, so nothing slips in between a read
  * and the write.
  */
-export const notInJobSql = (alias: string): string => `${alias}.moving_from is null
-  and not exists (select 1 from cloud_computers mv where mv.moving_from = ${alias}.instance_id and mv.deleted_at is null)
-  and not exists (select 1 from cloud_jobs jb where jb.state not in ('done', 'failed', 'cancelled')
+export const notInJobSql = (alias: string, options: JobBusyOptions = {}): string => `${notMovingSql(alias)}
+  and not exists (select 1 from cloud_jobs jb where ${liveJobSql("jb", options)}
     and (jb.source_instance_id = ${alias}.instance_id or jb.target_instance_id = ${alias}.instance_id))`;
 
 /**
@@ -387,15 +404,29 @@ export const notInJobSql = (alias: string): string => `${alias}.moving_from is n
  * from it or into it (its row, or the one `moving_from` it: a move an app
  * runs has no job here), or a live job works on it. Null when it is free.
  */
-export async function computerJobBusy(env: CloudEnv, instanceId: string): Promise<string | null> {
+export async function computerJobBusy(env: CloudEnv, instanceId: string, options: JobBusyOptions = {}): Promise<string | null> {
   const row = await env.DB.prepare(`
-    select
-      exists (select 1 from cloud_computers where deleted_at is null and (moving_from = ?1 or (instance_id = ?1 and moving_from is not null)))
-        or exists (select 1 from cloud_jobs where kind = 'move' and state not in ('done', 'failed', 'cancelled') and (source_instance_id = ?1 or target_instance_id = ?1)) as moving,
-      exists (select 1 from cloud_jobs where state not in ('done', 'failed', 'cancelled') and (source_instance_id = ?1 or target_instance_id = ?1)) as working
-  `).bind(instanceId).first<{ moving: number; working: number }>();
-  if (row?.moving) return COMPUTER_IN_MOVE_MESSAGE;
+    select not (${notMovingSql("c")}) as moving, not (${notInJobSql("c", options)}) as working,
+      exists (select 1 from cloud_jobs jm where jm.kind = 'move' and ${liveJobSql("jm", options)} and (jm.source_instance_id = c.instance_id or jm.target_instance_id = c.instance_id)) as move_job
+    from cloud_computers c where c.instance_id = ? and c.deleted_at is null
+  `).bind(instanceId).first<{ moving: number; working: number; move_job: number }>();
+  if (row?.moving || row?.move_job) return COMPUTER_IN_MOVE_MESSAGE;
   return row?.working ? COMPUTER_IN_JOB_MESSAGE : null;
+}
+
+/**
+ * Why a person may not delete (any live job) or rest (`kind: "move"`) this
+ * computer now: a job of the server's works on it. A delete of either end of
+ * a move or a copy can lose the files both hold in part, and a sleep stops the
+ * transfer. A move that only waits for its agents holds neither, and an app's
+ * own move has no job: it deletes its old computer through the same route.
+ */
+export async function serverJobHolds(env: CloudEnv, instanceId: string, kind: "move" | null = null): Promise<string | null> {
+  const row = await env.DB.prepare(`
+    select kind from cloud_jobs j where ${liveJobSql("j", { waitingMoveOk: true })} and (? is null or kind = ?) and (source_instance_id = ? or target_instance_id = ?) limit 1
+  `).bind(kind, kind, instanceId, instanceId).first<{ kind: string }>();
+  if (!row) return null;
+  return row.kind === "move" ? COMPUTER_IN_MOVE_MESSAGE : COMPUTER_IN_JOB_MESSAGE;
 }
 
 /**

@@ -60,6 +60,10 @@ export function isTransientProviderError(error: unknown): boolean {
   return error.status >= 500 || error.status === 429;
 }
 
+/** The provider's clear no for want of room at a size: nothing was made or changed, though it answers as a 503. */
+export const isNoRoomError = (error: unknown): boolean =>
+  error instanceof CloudProviderError && (error.code === "no_capacity" || error.code === "capacity_unavailable");
+
 /**
  * ADE's own sentence for each provider error code it words itself: these
  * say more than the provider would, so a refusal with one of them never shows

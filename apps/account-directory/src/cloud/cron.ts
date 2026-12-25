@@ -935,30 +935,36 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
 }
 
 /**
- * Writes the free time of an earlier day (an update's window) to its day while the computer stays awake. It is
- * otherwise written when the stretch closes, and the reconcile of that day, which runs next, would charge it. A
+ * Writes the free time of the earlier days (an update's window, a move's, an owed delete's) to its days while the
+ * computer stays awake. It is otherwise written when the stretch closes, and the reconcile of those days, which runs
+ * next, would charge it as minutes nobody metered. A window that ended goes; one still open goes on from today. A
  * window of today stays: a sign-in that finishes still charges its wait from it.
  */
-function recordEndedFreeWindow(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
+function recordPastFreeTime(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
   const start = computer.free_wake_started_at;
-  if (start == null || computer.free_wake_until == null || computer.free_wake_until > now || utcDay(start) === utcDay(now)) return [];
+  const until = computer.free_wake_until;
+  if (start == null || until == null || utcDay(start) === utcDay(now)) return [];
+  const today = Date.parse(`${utcDay(now)}T00:00:00Z`);
+  const ended = until <= now;
   // The window alone: a rate change since this tick read the row moves `awake_since` and keeps the window.
   const guard = freeWindowGuard(computer);
+  const next = ended ? { start: null, until: null } : { start: today, until };
   const statements = [
-    ...freeWakeStatements(env, computer, now, guard),
-    env.DB.prepare(`update cloud_computers set free_wake_started_at = null, free_wake_until = null where instance_id = ? and ${guard.sql}`)
-      .bind(computer.instance_id, ...guard.binds),
+    ...freeWakeStatements(env, computer, ended ? now : today, guard),
+    env.DB.prepare(`update cloud_computers set free_wake_started_at = ?, free_wake_until = ? where instance_id = ? and ${guard.sql}`)
+      .bind(next.start, next.until, computer.instance_id, ...guard.binds),
   ];
-  computer.free_wake_started_at = null;
-  computer.free_wake_until = null;
+  computer.free_wake_started_at = next.start;
+  computer.free_wake_until = next.until;
   return statements;
 }
 
 async function settleOpenStretches(env: CloudEnv, computers: TickComputer[], now: number): Promise<void> {
   const statements: D1PreparedStatement[] = [];
   for (const computer of computers) {
-    if (computer.awake_since == null || computer.awake_since > now) continue;
-    statements.push(...recordEndedFreeWindow(env, computer, now));
+    if (computer.awake_since == null) continue;
+    statements.push(...recordPastFreeTime(env, computer, now));
+    if (computer.awake_since > now) continue;
     // Guarded: a sleep since this tick read the row has already charged this stretch.
     statements.push(...restartStretchStatements(env, computer, now));
   }

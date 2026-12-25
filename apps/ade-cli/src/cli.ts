@@ -36616,7 +36616,8 @@ async function runServe(
         logger: headlessProjectLogger,
       })
     : null;
-  // No swap here: when memory runs out the provider restarts the whole computer. The biggest process goes instead.
+  // When a standard computer's memory runs out (it has no swap) the provider restarts all of it; a full one has zram, and then
+  // the kernel stops a process of its own choice. The biggest process goes instead.
   // The chat whose command it was hears why, and how to ask for more memory (`tellChatsOfCloudMemoryKill`).
   const cloudMemoryGuardModule = isAdeCloudComputer() ? await import("./services/power/cloudMemoryGuard") : null;
   const cloudMemoryGuard = cloudMemoryGuardModule?.startCloudMemoryGuard({

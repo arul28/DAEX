@@ -77,12 +77,12 @@ describe("a default-size launch whose setup runs out of memory at 8 GB", () => {
     expect(resizes()).toBe(2);
   });
 
-  it("says the 16 GB size in a field of its own, so an app that words every `autoSize` as Medium says nothing wrong", async () => {
+  it("says the 16 GB size in fields of its own, beside its nearest tier: an app that knows only tiers shows a size that uses credits, and no wrong reason", async () => {
     await start({ sizeId: "medium" });
     expect(await moveUp(SIXTEEN)).toEqual({ ok: true });
 
     expect(await record()).toMatchObject({
-      sizeId: null,
+      sizeId: "medium",
       shapeId: "c-4x16",
       autoSize: null,
       autoSizeShape: { shapeId: "c-4x16", sizeId: "medium", why: "setup_memory", note: "Setup needed more than 8 GB, so DAEX moved this computer to 16 GB, which uses more credits." },
@@ -104,6 +104,19 @@ describe("a default-size launch whose setup runs out of memory at 8 GB", () => {
 
     expect(size()).toEqual({ type: "default", ...expected });
     expect([autoSize, autoSizeShape?.note ?? null]).toEqual([null, note]);
+  });
+
+  it("starts at the size asked for when the provider has no room for the one its repository needed", async () => {
+    harness.insert("cloud_repo_sizes", { user_id: OWNER, project_origin: "github.com/acme/widgets", setup_key: "", size_id: "c-4x16", launch_id: NEXT, recorded_at: clock - HOUR });
+    harness.net.once.push({ match: /POST .*\/instances$/, reply: harness.net.reply({ error: { code: "no_capacity" } }, 503) });
+
+    const { sizeId, shapeId, autoSize, autoSizeShape } = await start({ sizeId: "small" });
+
+    expect([sizeId, shapeId, autoSize, autoSizeShape]).toEqual(["small", undefined, null, undefined]);
+    expect(size()).toEqual({ type: "default", cpu: 2, memory: 4 });
+    expect(harness.rows("select instance_id from cloud_computers")).toEqual([{ instance_id: MADE }]);
+    // Its setup still moves it up when it needs to.
+    expect(await moveUp(MEDIUM)).toEqual({ ok: true });
   });
 
   it.each<[string, Record<string, unknown>, () => void, string]>([
