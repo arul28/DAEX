@@ -1026,6 +1026,92 @@ describe("linearCredentialService OAuth token refresh", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  /** A project whose connection came from the account, with a refresh token that is due, over the file store as the desktop makes it. */
+  async function signedInFromAccount(fetchImpl: () => Promise<unknown>) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-signed-out-"));
+    withGitRemote(root);
+    const store = new EncryptedFileCredentialStore({ secretsDir: path.join(root, ".ade", "secrets") });
+    const connection = (turn: number, minutes: number) => ({
+      ok: true,
+      value: linearVaultConnection({ token: `at_${turn}`, authMode: "oauth", refreshToken: `rt_${turn}`, expiresAt: new Date(Date.now() + minutes * 60_000).toISOString() }),
+    });
+    const vault = createVaultMock();
+    vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("this-device")] } as never);
+    vault.get.mockResolvedValue(connection(1, -1) as never);
+    const account = { userId: "account-a" as string | null };
+    const linear = vi.fn(fetchImpl);
+    const start = () => createLinearCredentialService({
+      adeDir: path.join(root, ".ade"),
+      logger: createLogger(),
+      credentialStore: store,
+      fetchImpl: linear as unknown as typeof fetch,
+      getAccountVault: () => vault as never,
+      getAccountUserId: () => account.userId,
+      getDeviceId: () => "this-device",
+    });
+    const service = start();
+    await service.hydrateFromVault();
+    expect([service.getToken(), service.getRefreshToken()]).toEqual(["at_1", "rt_1"]);
+    const signOut = (how: "clearToken" | "purgeAccountCredentials") => {
+      if (how === "purgeAccountCredentials") account.userId = null;
+      service[how]();
+    };
+    return { root, store, vault, linear, connection, start, service, signOut };
+  }
+
+  it.each([
+    { how: "clearToken", fault: "the disk is full" },
+    { how: "clearToken", fault: "the drive is away" },
+    { how: "purgeAccountCredentials", fault: "the disk is full" },
+    { how: "purgeAccountCredentials", fault: "the drive is away" },
+  ] as const)("stays signed out after $how while $fault", async ({ how, fault }) => {
+    const { root, store, linear, start, service, signOut } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", expires_in: 86399 }));
+    let repair = () => fs.renameSync(`${root}-away`, root);
+    if (fault === "the drive is away") fs.renameSync(root, `${root}-away`);
+    else {
+      const writes = (["setSync", "deleteSync"] as const).map((write) => vi.spyOn(store, write).mockImplementation(() => {
+        throw new Error("ENOSPC: no space left on device");
+      }));
+      repair = () => writes.forEach((write) => write.mockRestore());
+    }
+    // The person sees that a disconnect is not saved. An account sign-out goes on.
+    if (how === "purgeAccountCredentials" && fault === "the drive is away") signOut(how);
+    else expect(() => signOut(how)).toThrow(fault === "the disk is full" ? "ENOSPC" : "isn't there");
+    await service.ensureFreshToken();
+    expect([service.getToken(), service.getRefreshToken(), service.getStatus().tokenStored]).toEqual([null, null, false]);
+
+    repair();
+    // A plain read saves it: a signed-out project sends Linear no request.
+    expect(service.getToken()).toBeNull();
+    expect([start().getToken(), start().getRefreshToken()]).toEqual([null, null]);
+    service.setToken("lin_new");
+    expect([service.getToken(), start().getToken()]).toEqual(["lin_new", "lin_new"]);
+    expect(linear).not.toHaveBeenCalled();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    { how: "clearToken", during: "the exchange" },
+    { how: "purgeAccountCredentials", during: "the exchange" },
+    { how: "purgeAccountCredentials", during: "the vault read" },
+  ] as const)("a renewal does not undo $how during $during", async ({ how, during }) => {
+    const project = await signedInFromAccount(async () => {
+      project.signOut(how);
+      return okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 });
+    });
+    if (during === "the vault read") {
+      project.vault.get.mockImplementation(async () => {
+        project.signOut(how);
+        return project.connection(2, 600) as never;
+      });
+    }
+    await project.service.ensureFreshToken();
+    expect([project.service.getToken(), project.start().getToken()]).toEqual([null, null]);
+    expect(project.linear).toHaveBeenCalledTimes(during === "the exchange" ? 1 : 0);
+    expect(project.vault.set).not.toHaveBeenCalled();
+    fs.rmSync(project.root, { recursive: true, force: true });
+  });
+
   it("does not refresh a Linear grant owned by another machine", async () => {
     const fetchImpl = vi.fn(async () => okResponse({ access_token: "at_stolen" }));
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refresh-owner-"));

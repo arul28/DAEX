@@ -319,7 +319,9 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     const vault = resolveVault();
     if (!accountScope || !userId || !vault) return { renew: true, publish: false };
     const remote = await readRemote(vault, accountScope);
-    if (!remote || remote.item?.deleted === true || !remote.value || !remote.raw) {
+    // This computer left that account during the read: its connection must not come back.
+    const leftAccount = (): boolean => accountUserId() !== userId;
+    if (leftAccount() || !remote || remote.item?.deleted === true || !remote.value || !remote.raw) {
       // Nothing shared: renew here; publishing would also start sharing a
       // connection this machine has, which hydrate does on its own schedule.
       return { renew: true, publish: false };
@@ -341,10 +343,11 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
       logger: args.logger,
       logContext: { source: "linear_oauth" },
     });
+    if (leftAccount()) return { renew: true, publish: false };
     if (verdict.renew) return { renew: true, publish: true };
     // The vault may have moved while deciding; pick up the owner's turn.
     const after = await readRemote(vault, accountScope);
-    if (after?.value && vaultIsNewerOAuth(local, after.value)) args.writeFromAccount(after.value, userId);
+    if (!leftAccount() && after?.value && vaultIsNewerOAuth(local, after.value)) args.writeFromAccount(after.value, userId);
     return { renew: false, publish: false };
   };
 
@@ -360,6 +363,7 @@ export function createLinearAccountSync(args: LinearAccountSyncArgs) {
     const vault = resolveVault();
     if (!accountScope || !userId || !vault) return false;
     const remote = await readRemote(vault, accountScope);
+    if (accountUserId() !== userId) return false;
     if (!remote?.value || !isShared(local, remote.value) || !vaultIsNewerOAuth(local, remote.value)) return false;
     args.writeFromAccount(remote.value, userId);
     return true;

@@ -19,6 +19,7 @@ import { findProjectHome } from "../projects/projectHome";
 import { createLinearTokenRefresher } from "./linearTokenRefresher";
 import { createLinearUnsavedChange } from "./linearUnsavedChange";
 import { writeFileAtomic } from "../state/durableFile";
+import { BRAND } from "../../../shared/brand";
 
 // Bundled OAuth client ID — ships with ADE so users get "Sign in with Linear"
 // out of the box without configuring their own OAuth app.
@@ -91,11 +92,24 @@ function extractLegacyToken(raw: string): string | null {
 }
 
 export function createLinearCredentialService(args: LinearCredentialServiceArgs) {
+  const projectRoot = path.dirname(args.adeDir);
   const secretsDir = path.join(args.adeDir, "secrets");
   const tokenPath = path.join(secretsDir, TOKEN_FILE);
   const oauthClientPath = path.join(secretsDir, OAUTH_CLIENT_FILE);
   const importSentinelPath = path.join(secretsDir, IMPORT_SENTINEL);
   const credentialStore = args.credentialStore ?? null;
+
+  /**
+   * A store on a drive that is away takes a delete as done, or makes an empty
+   * folder in the drive's place. The saved connection comes back with the drive.
+   */
+  const assertProjectIsThere = (): void => {
+    if (fs.existsSync(projectRoot)) return;
+    throw Object.assign(
+      new Error(`The project folder ${projectRoot} isn't there. Plug its drive in or move it back; ${BRAND.NAME} has not removed its saved Linear sign-in.`),
+      { code: "project_data_missing" },
+    );
+  };
 
   const unlinkIfExists = (filePath: string): void => {
     try {
@@ -456,6 +470,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     refreshSource: CredentialProvenance = source,
   ): void => {
     tokenRefresher.forgetOtherOwner();
+    if (!record?.token?.trim()) assertProjectIsThere();
     if (credentialStore) {
       persistMachineTokenLocally(record, source, refreshSource);
       unlinkIfExists(tokenPath);
@@ -466,8 +481,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     if (!token.length) {
       try {
         fs.unlinkSync(tokenPath);
-      } catch {
-        // best effort — file may not exist
+      } catch (error: unknown) {
+        if (!isEnoentError(error)) throw error;
       }
       deleteCredentialProvenance(MACHINE_TOKEN_KEY);
       deleteCredentialProvenance(MACHINE_REFRESH_TOKEN_KEY);
@@ -509,11 +524,9 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   };
 
   function persistToken(
-    record: StoredLinearToken | null,
-    source: CredentialProvenance = record ? getCredentialProvenance(MACHINE_TOKEN_KEY) : deviceCredentialProvenance(),
-    refreshSource: CredentialProvenance = record
-      ? getCredentialProvenance(MACHINE_REFRESH_TOKEN_KEY)
-      : deviceCredentialProvenance(),
+    record: StoredLinearToken,
+    source: CredentialProvenance = getCredentialProvenance(MACHINE_TOKEN_KEY),
+    refreshSource: CredentialProvenance = getCredentialProvenance(MACHINE_REFRESH_TOKEN_KEY),
     options: { publish?: boolean } = {},
   ): void {
     persistTokenLocally(record, source, refreshSource);
@@ -604,6 +617,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     }
   };
 
+  /** This computer left the account, and the store has not given up all that came from it. */
+  let purgeOwed = false;
   let cachedToken: StoredLinearToken | null | undefined;
   let cachedOAuthCreds: LinearOAuthClientCredentials | null | undefined;
 
@@ -611,27 +626,14 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
    * A read while the OS credential store has not answered cannot open an
    * encrypted token file, so "nothing" then is "not readable yet". The answer
    * is not cached in that state: the next read after the keychain answers
-   * finds the saved token without a restart or a reconnect.
+   * finds the saved token without a restart or a reconnect. A change that the
+   * store has not taken is not cached either, so each read tries it again.
    */
   const getStoredToken = (): StoredLinearToken | null => {
     if (cachedToken !== undefined) return cachedToken;
-    const read = (): StoredLinearToken | null => {
-      const unsaved = unsavedRenewal.settle();
-      if (unsaved) return unsaved.credential;
-      if (credentialStore) {
-        migrateLegacyProjectCredentialsIfNeeded();
-        const machineToken = readMachineToken();
-        if (machineToken) return machineToken;
-      } else {
-        importLegacyTokenIfNeeded();
-        const encryptedToken = readEncryptedToken();
-        if (encryptedToken) return encryptedToken;
-      }
-      const envToken = readEnvToken();
-      return envToken ? { token: envToken, authMode: "manual" } : null;
-    };
-    const token = read();
-    if (!isSecureStorageCheckPending()) cachedToken = token;
+    const envToken = readEnvToken();
+    const token = readConnection() ?? (envToken ? { token: envToken, authMode: "manual" as const } : null);
+    if (!isSecureStorageCheckPending() && !purgeOwed && !unsavedChange.current()) cachedToken = token;
     return token;
   };
 
@@ -649,22 +651,84 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     return readEncryptedToken();
   };
 
-  const unsavedRenewal = createLinearUnsavedChange({
-    readStored: () => toAccountCredential(readLocalStoredToken()),
-    storeIsUnreadable: () => machineReadFailed
-      || isSecureStorageCheckPending()
-      || credentialStore?.getLastReadState?.() === "unreadable"
-      || !fs.existsSync(path.dirname(args.adeDir)),
+  /** After a read that found nothing: true when the store can still hold it. */
+  const storeIsUnreadable = (): boolean => machineReadFailed
+    || isSecureStorageCheckPending()
+    || credentialStore?.getLastReadState?.() === "unreadable"
+    || !fs.existsSync(projectRoot);
+
+  const unsavedChange = createLinearUnsavedChange({
+    readStored: () => {
+      assertProjectIsThere();
+      return toAccountCredential(readLocalStoredToken());
+    },
+    storeIsUnreadable,
   });
 
+  /** A sign-out counts at once. If the store refuses it, it stays in use and is saved later. */
+  const replaceConnection = (credential: LinearAccountCredential | null, write: () => void): void => {
+    tokenRefresher.connectionReplaced();
+    try {
+      unsavedChange.save(credential, write);
+    } finally {
+      invalidateCache();
+    }
+  };
+
+  const clearConnection = (): void => replaceConnection(null, () => persistTokenLocally(null));
+
+  /** The account's copy goes also when the store refuses, or the next sync would connect this computer again. */
+  const clearEverywhere = (): void => {
+    try {
+      clearConnection();
+    } finally {
+      accountSync.publish(null);
+    }
+  };
+
+  /** Removes what came from the account, and keeps what is this device's own. `purgeOwed` stays true until all of it is gone. */
+  const purge = (): void => {
+    purgeOwed = true;
+    invalidateCache();
+    if (!fs.existsSync(projectRoot)) return;
+    const tokenSource = getCredentialProvenance(MACHINE_TOKEN_KEY);
+    if (storeIsUnreadable()) return;
+    const tokenIsFromAccount = tokenSource.source === "account";
+    if (tokenIsFromAccount || getCredentialProvenance(MACHINE_REFRESH_TOKEN_KEY).source === "account") {
+      const unsaved = unsavedChange.current();
+      const inUse = unsaved ? unsaved.credential : toAccountCredential(readLocalStoredToken());
+      const kept = tokenIsFromAccount || !inUse ? null : { ...inUse, refreshToken: null };
+      replaceConnection(kept, () => persistTokenLocally(kept, tokenSource, deviceCredentialProvenance()));
+    }
+    if (getCredentialProvenance(MACHINE_OAUTH_CLIENT_KEY).source === "account") persistOAuthClientCredentials(null);
+    purgeOwed = false;
+  };
+
+  /** The connection in use, never an environment token. It tries a change that the store has not taken again. */
+  const readConnection = (): StoredLinearToken | null => {
+    if (purgeOwed) {
+      try {
+        purge();
+      } catch {
+        // The write logged it, and the purge stays owed.
+      }
+      // Nobody can say whose connection the store holds.
+      if (purgeOwed && storeIsUnreadable()) return null;
+    }
+    const unsaved = unsavedChange.settle();
+    return unsaved ? unsaved.credential : readLocalStoredToken();
+  };
+
   const accountSync = createLinearAccountSync({
-    projectRoot: path.dirname(args.adeDir),
+    projectRoot,
     getAccountVault: args.getAccountVault,
     getAccountUserId: args.getAccountUserId,
     getDeviceId: args.getDeviceId,
     logger: args.logger,
     readLocal: () => {
-      unsavedRenewal.assertSaved();
+      readConnection();
+      if (purgeOwed) throw new Error("The Linear connection of the earlier account is not removed yet.");
+      unsavedChange.assertSaved();
       return toAccountCredential(readLocalStoredToken());
     },
     localIsFromAccount: () => getCredentialProvenance(MACHINE_TOKEN_KEY).source === "account",
@@ -674,10 +738,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       persistTokenLocally(record, provenance, provenance);
       invalidateCache();
     },
-    clearFromAccount: () => {
-      persistTokenLocally(null);
-      invalidateCache();
-    },
+    clearFromAccount: clearConnection,
   });
 
   const readOAuthClientCredentials = (): LinearOAuthClientCredentials | null => {
@@ -723,29 +784,32 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     accountSync,
     fetchImpl: args.fetchImpl,
     store: {
-      // An unsaved renewal goes to the store again before each request.
-      read: () => unsavedRenewal.current() ? reloadStoredCredential() : toAccountCredential(getStoredToken()),
+      read: () => toAccountCredential(getStoredToken()),
       reload: reloadStoredCredential,
       readClient: readOAuthClientCredentials,
       waitUntilWritable: async () => await credentialStore?.waitUntilWritable?.(MACHINE_REFRESH_TOKEN_KEY) ?? true,
       lockDir: credentialStore ? secretsDir : null,
       saveRenewed: (record) => {
         try {
-          unsavedRenewal.save(record, () => persistToken(record, undefined, undefined, { publish: false }));
+          unsavedChange.save(record, () => persistToken(record, undefined, undefined, { publish: false }));
         } finally {
           invalidateCache();
         }
       },
-      saveRevoked: ({ publish }) => {
-        persistToken(null, undefined, undefined, { publish });
-        invalidateCache();
-      },
+      saveRevoked: ({ publish }) => (publish ? clearEverywhere() : clearConnection()),
     },
   });
 
   const hydrateFromVault = async (): Promise<void> => {
     await accountSync.hydrate();
     tokenRefresher.forgetOtherOwner();
+  };
+
+  /** The store took a sign-in made here. Nothing of the connection before it is in use or waits for a save. */
+  const afterDeviceSignIn = (): void => {
+    tokenRefresher.connectionReplaced();
+    unsavedChange.forget();
+    invalidateCache();
   };
 
   return {
@@ -771,8 +835,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
     setToken(token: string): void {
       persistToken({ token, authMode: "manual" }, deviceCredentialProvenance());
-      unsavedRenewal.forget();
-      invalidateCache();
+      afterDeviceSignIn();
     },
 
     setOAuthToken(args: {
@@ -793,15 +856,10 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
         deviceCredentialProvenance(),
         deviceCredentialProvenance(),
       );
-      unsavedRenewal.forget();
-      invalidateCache();
+      afterDeviceSignIn();
     },
 
-    clearToken(): void {
-      persistToken(null);
-      unsavedRenewal.forget();
-      invalidateCache();
-    },
+    clearToken: clearEverywhere,
 
     setOAuthClientCredentials(args: {
       clientId: string;
@@ -825,38 +883,8 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
 
     /** Remove account-hydrated Linear values while retaining device values. */
     purgeAccountCredentials(): void {
-      const tokenSource = getCredentialProvenance(MACHINE_TOKEN_KEY);
-      const refreshSource = getCredentialProvenance(MACHINE_REFRESH_TOKEN_KEY);
-      const oauthClientSource = getCredentialProvenance(MACHINE_OAUTH_CLIENT_KEY);
-      const stored = getStoredToken();
-
-      if (credentialStore) {
-        if (tokenSource.source === "account") writeMachineCredential(MACHINE_TOKEN_KEY, null);
-        if (refreshSource.source === "account") writeMachineCredential(MACHINE_REFRESH_TOKEN_KEY, null);
-        if (oauthClientSource.source === "account") writeMachineCredential(MACHINE_OAUTH_CLIENT_KEY, null);
-        if (tokenSource.source === "account") deleteCredentialProvenance(MACHINE_TOKEN_KEY);
-        if (refreshSource.source === "account") deleteCredentialProvenance(MACHINE_REFRESH_TOKEN_KEY);
-        if (oauthClientSource.source === "account") deleteCredentialProvenance(MACHINE_OAUTH_CLIENT_KEY);
-      } else {
-        if (stored && tokenSource.source === "account") {
-          // The legacy safeStorage token file stores access and refresh tokens
-          // in one envelope. An account-owned access token takes the whole
-          // envelope with it; retaining it after sign-out would be misleading.
-          persistTokenLocally(null);
-        } else if (stored && refreshSource.source === "account") {
-          // The access token can still be device-origin while its refresh
-          // token was hydrated from the account. Preserve the former and
-          // remove only the account-owned half.
-          persistTokenLocally(
-            { ...stored, refreshToken: null },
-            tokenSource,
-            deviceCredentialProvenance(),
-          );
-        }
-        if (oauthClientSource.source === "account") persistOAuthClientCredentials(null);
-      }
-      if (tokenSource.source === "account") unsavedRenewal.forget();
-      invalidateCache();
+      purge();
+      if (purgeOwed) args.logger?.warn("linear_sync.account_purge_deferred", {});
     },
 
     getStatus(): {

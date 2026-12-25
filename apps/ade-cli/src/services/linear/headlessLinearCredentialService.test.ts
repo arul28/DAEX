@@ -298,6 +298,26 @@ describe("headless Linear credential service", () => {
       }
     });
 
+    it.each(["clearToken", "purgeAccountCredentials"] as const)("a renewal does not undo %s during the exchange", async (signOut) => {
+      const { vault, linear, start, cleanUp } = setUp();
+      try {
+        await vault.set("", "", "", JSON.stringify({ v: 1, authMode: "oauth", token: "access-1", refreshToken: "refresh-1", expiresAt: at(-1) }), { refreshOwner: "this-device" });
+        const service = start();
+        await service.hydrateFromVault();
+        vault.set.mockClear();
+        linear.mockImplementation(async () => {
+          service[signOut]();
+          return new Response(JSON.stringify({ access_token: "access-2", refresh_token: "refresh-2", expires_in: 86_399 }));
+        });
+        await service.ensureFreshToken();
+        expect(linear).toHaveBeenCalledTimes(1);
+        expect([service.getToken(), start().getToken()]).toEqual([null, null]);
+        expect(vault.set).not.toHaveBeenCalled();
+      } finally {
+        cleanUp();
+      }
+    });
+
     it("does not put a refused sign-in over a newer one of the account", async () => {
       const { vault, start, cleanUp } = setUp();
       try {

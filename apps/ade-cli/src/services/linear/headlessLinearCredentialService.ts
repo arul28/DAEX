@@ -270,6 +270,7 @@ export function createHeadlessLinearCredentialService(args: {
       deleteCredentialProvenance(refreshTokenKey);
     };
     if (tokenSource !== "account") return purgeRefreshToken();
+    tokenRefresher.connectionReplaced();
     replaceCredential(null, () => {
       writeCredentials({ [tokenKey]: null, [authModeKey]: null, [tokenExpiresAtKey]: null });
       purgeRefreshToken();
@@ -321,14 +322,14 @@ export function createHeadlessLinearCredentialService(args: {
   };
 
   const disconnect = (): void => {
-    tokenRefresher.forgetOtherOwner();
+    tokenRefresher.connectionReplaced();
     clearEverywhere();
   };
 
   /** Saves a sign-in made here, which makes this machine the one that renews the grant. */
   const saveDeviceCredential = (record: LinearAccountCredential): void => {
     if (!record.token) return disconnect();
-    tokenRefresher.forgetOtherOwner();
+    tokenRefresher.connectionReplaced();
     purgeWhenReadable = false;
     writeStoredCredential(record, () => {
       setCredentialProvenance(tokenKey, deviceCredentialProvenance());
