@@ -192,6 +192,8 @@ export async function computeShellNativeHash(root = repoRoot, abi = readElectron
   const devDependencies = Object.fromEntries(
     Object.entries(pkg.devDependencies ?? {}).filter(([name]) => SHELL_DEV_DEPENDENCY.test(name)),
   );
+  // Only decides whether packaging fails; it changes nothing in the shell.
+  const { allowMissingDependencies: _checkOnly, ...shellBuild } = pkg.build ?? {};
   const tracked = listShellNativeFiles(root);
   const bundleInputs = await shellBundleInputs(root);
   return hashObject({
@@ -200,7 +202,7 @@ export async function computeShellNativeHash(root = repoRoot, abi = readElectron
     modulesAbi: abi.modulesAbi,
     packageJson: {
       main: pkg.main ?? null,
-      build: pkg.build ?? null,
+      build: pkg.build ? shellBuild : null,
       dependencies: pkg.dependencies ?? {},
       optionalDependencies: pkg.optionalDependencies ?? {},
       overrides: pkg.overrides ?? {},
