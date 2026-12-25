@@ -440,7 +440,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 - **The composer**: one DAEX Cloud row in "Run on"; a size button (default
   `cloudDefaultTier`, Small). A size pick there, or in the new lane dialog,
   saves `cloudDefaultTier` (a tier, or the size's own id when it has none; an
-  app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`; a
+  app that doesn't know the word starts Small), as the Linux | Mac pick saves `cloudDefaultOs`.
+  A step through the sizes only shows them (`useCloudSizePreview`): closing the
+  popover, or a press outside it (Send), saves the size shown, Escape goes back, and Settings saves with its own button. A
   Linear batch and a deleted computer's banner keep their own pick. Send turns
   off when the account is out of credits,
   at its computer limit, or the disk is full.
@@ -708,8 +710,8 @@ Medium-hour; the person sees credits.
   (container, `default`) and **Full** (`vm`: Docker, the Android emulator, a
   Windows VM), each a row of steps from least to most memory
   (`cloudSizeKinds`). `CloudSizeStepper.tsx` draws them everywhere a size is
-  picked: the kind, then ◀ ▶ (or the arrow keys) through its steps, with each
-  step's CPU, memory, disk and rate. Everything comes from `catalog.sizes`, so a
+  picked: the kind, with the rate it starts from, then ◀ ▶ (or the arrow keys)
+  through its steps, with each step's kind, CPU, memory, disk and rate. Everything comes from `catalog.sizes`, so a
   size appears when the server lists it and nothing in an app names one. A
   server from before `id` and `offered` lists its four rows, which give the same
   two kinds with two steps each.
@@ -2588,7 +2590,10 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
   (`cloudOlderShapeId`). They go to the machine as `shape`, a size's name as `size`,
   so an older command never lowers an X-Large to 8 GB. When a size change does lower
   the memory, the approval card, the agent's request, the change card and the
-  command's answer say so (`cloudMemoryDownText`).
+  command's answer say so (`cloudMemoryDownText`). `--request` reads the same older
+  words, `--free` and `--disk` refuse a size beside them, and a computer that has no
+  Linux size (a Mac, or a kind this app doesn't know) is refused before any card or
+  save (`cloudResizeRefusal`).
 - `daex chat launch --machine cloud` (from the pushed branch; `--on
   uncommitted|local`, `--lane`, `--project`, `--clone` refused; a Linear issue
   must be whole JSON).
@@ -3074,8 +3079,7 @@ never a pin.
     counted, less Docker's, Playwright's browsers and DAEX's own, plus 4 GB, must fit the new size's
     maximum. No report from its last time awake, or no room, refuses with the
     numbers, the sizes that fit and Clear caches. The desktop and web size picker says
-    the same before the click (`shared/cloudMoveFit.ts`), except for a report that
-    is too old, which only the server knows. The report can be old, so after
+    the same before the click (`shared/cloudMoveFit.ts`). The report can be old, so after
     the wake, before any chat stops, the `fit` step measures the files that would
     be copied and the free disk of the new computer; no room there undoes the
     move: the new computer goes and the old one stays as it was, awake. The size
@@ -3084,7 +3088,9 @@ never a pin.
     ([A move takes its scouts along](#a-move-takes-its-scouts-along)).
   - Docker images, containers and volumes, and files outside the home folder,
     aren't copied (`MOVE_LEFT_BEHIND`, `computerCommands.ts`). A move from a full
-    computer to a standard one says so when it is refused and when it is done.
+    computer to a standard one says so when it is refused and when it is done; the
+    change card says it before every move (`tierChangeMoveLoses`), and an agent's
+    request asks a second time before a move starts.
   - The old computer goes only after the copy is checked (`moveCopyProblem`): both
     ends count what they packed and unpacked, and a file that couldn't be read,
     or a count that differs, fails the move and keeps the old computer. If the old
@@ -3107,15 +3113,19 @@ never a pin.
 - **A failed move that kept its new computer** (`keepTarget`: the old one is
   gone) offers **Open the new computer** in place of Retry
   (`openKeptMoveTarget`): it connects that computer and opens the lane there, or
-  opens Settings › DAEX Cloud when this app doesn't know it. The server says
+  opens Settings › DAEX Cloud when this app doesn't know it. An agent's answered
+  request card keeps that in its `tier_request_kept_target` row, so no app offers
+  Retry on it later. The server says
   `failed` before its undo ends, and only that end says which computer the lane is
   on, so until then the change still runs for the card and the asking chat
   (`cloudMoveStillUndoing`).
 - **The app only follows a server's move.** The server deletes the old computer, or
-  the new one when it undoes the move; the app never deletes either. After a
+  the new one when it undoes the move; the app never deletes either. Quitting the
+  app cancels nothing: only the person's Cancel does (`CLOUD_STOP_FOLLOWING`). After a
   relaunch it reads the move by its id and goes on from what the server says. A move
   the server undid leaves the job on the old computer, and Retry starts a new move
-  from it (`cloudLaneLife.ts`, `CloudMoveUndone`). One the server no longer knows
+  from it, with a new save and the same wait for the agent (`cloudLaneLife.ts`,
+  `CloudMoveUndone`, `onStartAgain`). One the server no longer knows
   ends as failed. DAEX on the web tells the asking chat of a move that ended with no tab
   open once, when the next one lists it (`createWebToldEnds`).
 - **An agent asks**: `daex cloud resize --request --memory 16 --reason "..."`

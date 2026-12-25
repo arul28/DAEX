@@ -6152,10 +6152,10 @@ ${ASC_HELP}`,
   computer sleeps on its own after a few idle minutes and uses no credits while
   asleep; a message wakes it in about 20 seconds. Reading a sleeping lane's
   saved chats does not wake it. Two kinds: a standard computer runs agents, builds
-  and tests; a full computer adds Docker, Android and Windows VMs. Name a size
-  with --size small|medium (standard) or large|xlarge (full), with --type
-  standard|full and --memory <GB>, or with --shape <id>. daex cloud status lists
-  the sizes offered now, with each one's CPU, memory, disk and credits an hour.
+  and tests; a full computer adds Docker and Android, and Windows VMs from Large.
+  Name a size with --size small|medium (standard) or large|xlarge (full), with
+  --type standard|full and --memory <GB>, or with --shape <id>. daex cloud status
+  lists the sizes offered now, with each one's CPU, memory, disk and credits an hour.
 
     $ daex cloud status --text                    Everything in one read: can a new lane start (and why not),
                                                     plan, hours, computers (N of your plan's), each lane, sizes
@@ -26622,8 +26622,14 @@ type CloudSizeWord = { word: string; older: boolean };
 
 const olderCloudSizeWord = (value: string): string => value.toLowerCase().replace(/[\s-]+/g, "").replace("/", "x");
 
-function readCloudSizeWord(args: string[]): CloudSizeWord | null {
-  const ask = { size: readValue(args, ["--size"]), shape: readValue(args, ["--shape"]), type: readValue(args, ["--type"]), memoryGb: readValue(args, ["--memory"]) };
+/** The size flags as typed: read before the positionals, and judged only by a command that takes a size. */
+const readCloudSizeAsk = (args: string[]) =>
+  ({ size: readValue(args, ["--size"]), shape: readValue(args, ["--shape"]), type: readValue(args, ["--type"]), memoryGb: readValue(args, ["--memory"]) });
+
+type CloudSizeFlags = ReturnType<typeof readCloudSizeAsk>;
+
+/** The size a resize names in its flags; null for none. */
+function cloudResizeWordOf(ask: CloudSizeFlags): CloudSizeWord | null {
   // `--size` names a tier, as everywhere else; a CPU x GB pair there is the older way too.
   const older = ask.size == null ? ask.shape : /^\s*\d+\s*[x/]\s*\d+\s*$/i.test(ask.size) ? ask.size : null;
   if (older != null && isCloudOlderShapeWord(older) && [ask.size, ask.shape, ask.type, ask.memoryGb].filter((value) => value != null).length === 1) {
@@ -26632,6 +26638,9 @@ function readCloudSizeWord(args: string[]): CloudSizeWord | null {
   const word = cloudSizeWordArg(ask);
   return word === null ? null : { word, older: false };
 }
+
+/** A resize's size as the brain reads it: an older word travels as `shape`, so `large` stays 4 CPU, 16 GB and never the tier. */
+const cloudResizeSizeArgs = (named: CloudSizeWord): { size: string } | { shape: string } => (named.older ? { shape: named.word } : { size: named.word });
 
 /** `daex cloud resize <machine> large`: a size typed with no flag was always the older way. */
 const positionalCloudSizeWord = (value: string | null): CloudSizeWord | null =>
@@ -26642,8 +26651,7 @@ function buildCloudPlan(args: string[]): CliPlan {
     return { kind: "help", text: HELP_BY_COMMAND.cloud ?? topLevelHelpText() };
   }
   // Every value flag first: positionals are what is left.
-  const asked = readCloudSizeWord(args);
-  const size = asked?.word ?? null;
+  const sizeAsk = readCloudSizeAsk(args);
   const reason = readValue(args, ["--reason"]);
   const project = readValue(args, ["--project", "--origin"]);
   const machineKey = readValue(args, ["--machine-key"]);
@@ -26714,6 +26722,9 @@ function buildCloudPlan(args: string[]): CliPlan {
       const free = readValue(args, ["--free", "--need-free"]);
       const disk = readValue(args, ["--disk"]);
       if (free != null || disk != null) {
+        if (Object.values(sizeAsk).some((value) => value != null)) {
+          throw new CliUsageError("daex cloud resize --free|--disk only grows the disk: leave out --size, --shape, --type and --memory. To ask for another size, run it with --request instead.");
+        }
         if (!reason) throw new CliUsageError("daex cloud resize --free <GB> | --disk <GB> --reason \"why\"");
         // It grows only the computer it runs on: a machine named here would be ignored, and the wrong one would grow.
         if (firstPositional(args)) {
@@ -26725,16 +26736,17 @@ function buildCloudPlan(args: string[]): CliPlan {
           reason,
         }, "cloud-result", true);
       }
+      const asked = cloudResizeWordOf(sizeAsk);
       // An agent asks; the person confirms on the card in its chat.
       if (args.includes("--request")) {
-        if (!size || !reason) throw new CliUsageError("daex cloud resize [machine] --request --size large --reason \"why\" (or --type standard|full --memory <GB>)");
+        if (!asked || !reason) throw new CliUsageError("daex cloud resize [machine] --request --size large --reason \"why\" (or --type standard|full --memory <GB>)");
         const machine = firstPositional(args);
-        return cloudStep("resize request", "tier_request", { size, reason, ...(machine ? { machine } : {}) });
+        return cloudStep("resize request", "tier_request", { ...cloudResizeSizeArgs(asked), reason, ...(machine ? { machine } : {}) });
       }
       const machine = target();
       const named = asked ?? positionalCloudSizeWord(firstPositional(args));
       if (!named) throw new CliUsageError("daex cloud resize <machine> --size medium (or --memory <GB>)");
-      return cloudStep("resize", "resize", { machine, ...(named.older ? { shape: named.word } : { size: named.word }) }, "cloud-result", true);
+      return cloudStep("resize", "resize", { machine, ...cloudResizeSizeArgs(named) }, "cloud-result", true);
     }
     case "delete":
     case "rm":
@@ -26745,7 +26757,7 @@ function buildCloudPlan(args: string[]): CliPlan {
       return cloudStep("always-allowed", "limits", {});
     case "lanes":
     case "lane":
-      return buildCloudLanesPlan(args, { project, size });
+      return buildCloudLanesPlan(args, { project, sizeAsk });
     case "chats":
     case "chat": {
       const verb = firstPositional(args) ?? "list";
@@ -26858,7 +26870,7 @@ const CLOUD_LANE_VERBS = new Set(["list", "ls", "show", "delete", "rm", "free", 
  * `ade cloud lanes …`: every lane of the account, one list, on a computer or
  * with its computer deleted. A lane is named by its name, id, branch or link.
  */
-function buildCloudLanesPlan(args: string[], flags: { project: string | null; size: string | null }): CliPlan {
+function buildCloudLanesPlan(args: string[], flags: { project: string | null; sizeAsk: CloudSizeFlags }): CliPlan {
   const first = firstPositional(args);
   const verb = !first ? "list" : CLOUD_LANE_VERBS.has(first) ? first : "show";
   if (verb === "list" || verb === "ls") {
@@ -26879,8 +26891,10 @@ function buildCloudLanesPlan(args: string[], flags: { project: string | null; si
       return cloudStep("lane keep", "lane_keep", { lane });
     case "free":
       return cloudStep("lane free", "lane_free", { lane }, "cloud-result", true);
-    case "start":
-      return cloudStep("lane start", "lane_start", { lane, ...(flags.size ? { size: flags.size } : {}) }, "cloud-result", true);
+    case "start": {
+      const size = cloudSizeWordArg(flags.sizeAsk);
+      return cloudStep("lane start", "lane_start", { lane, ...(size ? { size } : {}) }, "cloud-result", true);
+    }
     default:
       // The person picks on the card; an agent can't keep the chats behind it.
       if (args.includes("--keep-chats")) {
