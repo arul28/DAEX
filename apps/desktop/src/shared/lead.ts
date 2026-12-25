@@ -392,6 +392,23 @@ export function parseGenerateLeadAvatarArgs(raw: unknown): GenerateLeadAvatarArg
   };
 }
 
+/**
+ * The Lead role as it leaves this machine for the account: its texts without
+ * secrets, and never as "drawing": only this machine knows when that ends.
+ */
+export function redactedSessionLead(lead: SessionLeadConfig | null | undefined, redact: (text: string) => string): SessionLeadConfig | null {
+  if (!lead) return null;
+  const { generating: _generating, definition, prompt, ...look } = lead.avatar;
+  return normalizeSessionLeadConfig({
+    ...lead,
+    avatar: {
+      ...look,
+      definition: definition ? { ...definition, name: redact(definition.name) } : null,
+      ...(prompt ? { prompt: redact(prompt) } : {}),
+    },
+  });
+}
+
 export function parseSessionLeadConfigJson(raw: string | null | undefined): SessionLeadConfig | null {
   if (!raw || typeof raw !== "string") return null;
   const trimmed = raw.trim();

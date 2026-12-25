@@ -239,12 +239,16 @@ function useTierRequestAnswer(input: {
     rememberDismissed(request.requestId);
     setError(null);
   };
-  /** The change started: the card says so for every surface; the agent hears when it ends from what runs it. */
-  const started = (job: CloudLaneJobSnapshot) => {
-    if (!cloudTierRequestAnswersAvailable()) return;
-    void send(job.timing).catch((startError: unknown) => {
+  /** The change started: the card says so for every surface; the agent hears when it ends from what runs it. False when it could not. */
+  const started = async (job: CloudLaneJobSnapshot): Promise<boolean> => {
+    if (!cloudTierRequestAnswersAvailable()) return false;
+    try {
+      await send(job.timing);
+      return true;
+    } catch (startError) {
       console.warn("[cloud] marking the size request answered failed", ipcErrorMessage(startError));
-    });
+      return false;
+    }
   };
   /** What the change card needs so the chat hears how the change ended. */
   const changeRequest = request ? { requestId: request.requestId, chatSessionId: request.chatSessionId, chatPin: binding } : null;
@@ -349,7 +353,7 @@ export function CloudTierRequestCard({ card, sessionId }: { card: AdeCardPayload
         request={answer.changeRequest}
         onStarted={(next) => {
           setStarted(next);
-          answer.started(next);
+          void answer.started(next);
         }}
         notNowLabel="Keep the size"
         notNowBusy={answer.busy}
@@ -377,8 +381,10 @@ export function CloudTierRequestsAboveComposer({ cards, sessionId }: { cards: re
   const open = useMemo(() => {
     if (cards.length === 0) return null;
     const asked = new Set<string>();
-    for (let index = cards.length - 1; index >= 0; index -= 1) {
-      const card = cards[index]!;
+    // By the time each was posted: a long chat loads its end only, where a late answer to an older card can come last.
+    const postedAt = (card: AdeCardPayload) => Date.parse(card.createdAt ?? "") || 0;
+    const newestFirst = [...cards].reverse().sort((left, right) => postedAt(right) - postedAt(left));
+    for (const card of newestFirst) {
       const request = isCloudTierRequestClosed(card) ? null : cloudTierRequestOfCard(card, sessionId);
       if (!request || asked.has(request.instanceId)) continue;
       asked.add(request.instanceId);
@@ -408,6 +414,9 @@ function PinnedTierRequest({
   binding: OpenProjectBinding | null;
 }) {
   const [folded, setFolded] = useState(false);
+  const [starting, setStarting] = useState(false);
+  /** The change started: no second answer until the jobs or the answered card close this one. */
+  const [started, setStarted] = useState(false);
   const bodyId = `adecl-tier-pinned-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const { account, computer, computerSize } = useRequestFacts(request, !folded);
   // Closed by the dismissed store: the box above reads it again and lets this go.
@@ -428,6 +437,8 @@ function PinnedTierRequest({
           aria-controls={bodyId}
           aria-label={folded ? "Show the request" : "Fold the request"}
           title={folded ? "Show the request" : "Fold it to one line; it stays here until you answer"}
+          // Folded, the card below forgets that its change is starting.
+          disabled={starting}
           onClick={() => setFolded((value) => !value)}
         >
           <CaretDown size={11} weight="bold" aria-hidden data-open={folded ? "0" : "1"} />
@@ -437,7 +448,7 @@ function PinnedTierRequest({
           className="adecl-job-dismiss"
           aria-label={`Keep ${request.computerName} at its size`}
           title={`Keep the size (${BRAND.NAME} tells the agent)`}
-          disabled={answer.busy}
+          disabled={answer.busy || starting || started}
           onClick={() => void answer.dismiss()}
         >
           <X size={10} weight="bold" aria-hidden />
@@ -458,9 +469,16 @@ function PinnedTierRequest({
             pickable={false}
             headless
             request={answer.changeRequest}
-            onStarted={(job) => answer.started(job)}
+            onStarted={(job) => {
+              setStarted(true);
+              // Not marked: this window's jobs close the card. If they don't have it, it takes an answer again.
+              void answer.started(job).then((marked) => {
+                if (!marked) setStarted(false);
+              });
+            }}
+            onStartingChange={setStarting}
             notNowLabel="Keep the size"
-            notNowBusy={answer.busy}
+            notNowBusy={answer.busy || started}
             onNotNow={() => void answer.dismiss()}
           />
         </div>

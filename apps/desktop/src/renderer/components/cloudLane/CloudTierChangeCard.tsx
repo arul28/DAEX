@@ -191,6 +191,7 @@ export function CloudTierChangeCard({
   onNotNow,
   notNowLabel = "Not now",
   notNowBusy = false,
+  onStartingChange,
   className,
   headless = false,
   computer = null,
@@ -214,6 +215,8 @@ export function CloudTierChangeCard({
   notNowLabel?: string;
   /** The not-now answer is on its way. */
   notNowBusy?: boolean;
+  /** The change is being asked for (true), and that ended (false): a "keep the size" button outside this card waits. */
+  onStartingChange?: (starting: boolean) => void;
   className?: string;
   /** Inside a dialog whose title already names the change: no heading of its own. */
   headless?: boolean;
@@ -322,8 +325,9 @@ export function CloudTierChangeCard({
     : null;
 
   const start = async (timing: CloudLaneTierTiming) => {
-    if (!to || !startable || !diskFits) return;
+    if (!to || !startable || !diskFits || notNowBusy) return;
     setBusy(timing);
+    onStartingChange?.(true);
     setError(null);
     try {
       const job = await changeCloudLaneTier({
@@ -340,6 +344,7 @@ export function CloudTierChangeCard({
       setError(ipcErrorMessage(startError) || `${BRAND.NAME} couldn't ${diskMode ? "grow the disk" : "change the size"}. Try again in a moment.`);
     } finally {
       setBusy(null);
+      onStartingChange?.(false);
     }
   };
 
@@ -474,7 +479,7 @@ export function CloudTierChangeCard({
           </label>
         ) : <span />}
         <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled={busy != null || notNowBusy} onClick={onNotNow}>{notNowLabel}</button>
-        <button type="button" className="kit-btn adecl-btn-sky" data-size="sm" disabled={!startable || !available || !diskFits || busy != null} onClick={() => void start(effectiveTiming)}>
+        <button type="button" className="kit-btn adecl-btn-sky" data-size="sm" disabled={!startable || !available || !diskFits || busy != null || notNowBusy} onClick={() => void start(effectiveTiming)}>
           {busy ? "Starting…" : startLabel}
         </button>
       </div>

@@ -21,6 +21,7 @@
 
 import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
+import type { SessionLeadConfig } from "../../../../desktop/src/shared/lead";
 import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { CloudCapsuleManifest, CloudChatRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
@@ -54,6 +55,8 @@ export type CloudChatRestoreDeps = {
     title: string | null;
     /** The group its saved copy has; null: none. Undefined: the copy doesn't say, so the capsule's. */
     workGroup?: SessionWorkGroup | null;
+    /** The Lead role its saved copy has; null or undefined: none that is known. */
+    lead?: SessionLeadConfig | null;
     envelopes: AgentChatEventEnvelope[];
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     olderPartLeftOut?: boolean;
@@ -406,6 +409,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       modelId,
       title: saved.chat.title ?? null,
       workGroup: saved.chat.workGroup,
+      lead: saved.chat.lead,
       envelopes,
       capsule,
       olderPartLeftOut: saved.olderPartLeftOut,

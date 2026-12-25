@@ -1276,6 +1276,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     );
     const tellAgent = vi.fn(async () => undefined);
     const notices: string[] = [];
+    const notes: string[] = [];
     let resumed = true;
     const { actions } = buildCloudTierRequestActions({
       resolveMachine: async () => { throw new Error("unused"); },
@@ -1285,6 +1286,7 @@ describe("ADE Cloud agent actions: approvals", () => {
         permissionLevel: () => null,
         isAutomationRun: async () => false,
         notice: (_id, message) => { notices.push(message); },
+        noteForNextTurn: (_id, note) => { notes.push(note); },
         readCards: async () => [{ card: storedCard, personWroteSince: false }],
         postCard: async (_id, card) => { storedCard = card; },
         tellAgent,
@@ -1302,6 +1304,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(tellAgent).not.toHaveBeenCalled();
     expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
     expect(notices).toEqual(["DAEX Cloud Approval Flow now runs at X-Large."]);
+    // The notice is the person's: the agent learns it with its next message.
+    expect(notes).toEqual([expect.stringContaining("X-Large")]);
 
     resumed = false;
     storedCard = buildCloudTierRequestCard(
@@ -1352,12 +1356,14 @@ describe("ADE Cloud agent actions: approvals", () => {
         readCards: async () => [...transcript.values()],
         postCard,
         tellAgent: async (_chatId, message) => {
+          await whileTelling?.();
           if (chatUnreachable) throw new Error("The chat can't be reached.");
           told.push(message);
         },
       },
     });
     let chatUnreachable = false;
+    let whileTelling: (() => Promise<unknown>) | null = null;
     const open = () => [...transcript.values()].filter(({ card }) => !cloudTierRequestAnswerOfCard(card)).map(({ card }) => card.cardId);
     const ask = (size: string, reason = "Ran out of memory") => actions.tier_request({ size, reason, approval: agent });
 
@@ -1394,7 +1400,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     await expect(ask("xlarge")).resolves.toMatchObject({ requested: false, requestId: bigger.requestId, message: told[0] });
     expect(open()).toEqual([]);
     for (const read of transcript.values()) read.personWroteSince = true;
-    const last = await ask("xlarge");
+    let last = await ask("xlarge");
     expect(last.requested).toBe(true);
     expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
 
@@ -1403,7 +1409,24 @@ describe("ADE Cloud agent actions: approvals", () => {
     chatUnreachable = true;
     await expect(answerLast("dismiss")).rejects.toThrow(/reached/);
     expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
+
+    // The agent asks while that no is on its way. For the same size it hears the no, so the no stands; for another one, the new card alone is open.
+    let repeated: Promise<unknown> | null = null;
+    whileTelling = async () => { repeated = ask("xlarge"); };
+    await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: true });
+    await expect(repeated).resolves.toMatchObject({ requested: false });
+    expect(open()).toEqual([]);
+    for (const read of transcript.values()) read.personWroteSince = true;
+    const old = await ask("xlarge");
+    let replacedBy = "";
+    whileTelling = async () => { replacedBy = (await ask("large")).requestId; };
+    await expect(actions.tier_request_answer({ chatSessionId: "chat_1", requestId: old.requestId, answer: "dismiss" })).rejects.toThrow(/reached/);
+    expect(open()).toEqual([cloudTierRequestCardId(replacedBy)]);
+    whileTelling = null;
     chatUnreachable = false;
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: replacedBy, answer: "dismiss" });
+    told.length = 1;
+    last = await ask("xlarge");
     await answerLast("now");
     await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: false });
     expect(cloudTierRequestAnswerOfCard(transcript.get(cloudTierRequestCardId(last.requestId))!.card)).toMatchObject({ answer: "now" });

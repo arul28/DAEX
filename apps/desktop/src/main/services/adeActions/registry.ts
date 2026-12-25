@@ -176,7 +176,7 @@ import type {
 import type { AutomationRule } from "../../../shared/types/config";
 import { collectAcpProviderDiagnostics, requireAcpProvider } from "../ai/acpProviderDiagnostics";
 import { stripHostOnlyChatMetadata } from "../../../shared/chatAutoResume";
-import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
+import { isNewWritingOfPerson } from "../../../shared/chatMessageAuthorship";
 import { isDroppedSteerDeliveryState } from "../../../shared/chatTranscript";
 import { areAutomationsEnabledForPackagedState } from "../../../shared/automationAvailability";
 import type { LinearIngressStatus } from "../automations/linearIngressService";
@@ -6309,7 +6309,12 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
           },
         }
       : {}),
-    chatResumedSince: async (chatSessionId: string, requestId: string) => {
+    chatResumedSince: async (chatSessionId: string, requestId: string, askedAt: string | null) => {
+      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
+      // This computer runs since before the agent asked, so it did not restart for the change: that was one of another
+      // computer, and a message they wrote here meanwhile tells the agent nothing about its end. Nor is it known for a
+      // card with no time: hearing it twice is better than never.
+      if (!(Date.parse(askedAt ?? "") < hostBootMs)) return false;
       const holder = await chatHolding(chatSessionId);
       if (!holder || typeof holder.chat.getChatEventHistory !== "function") return false;
       // Host-local clock & transcript sequence only (zero cross-machine clock skew):
@@ -6327,7 +6332,6 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       const initialEvents = history?.events ?? [];
       if (!initialEvents.length) return false;
       const targetCardId = cloudTierRequestCardId(requestId);
-      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
       type ChatEventList = typeof initialEvents;
       const chunks: ChatEventList[] = [initialEvents];
       const findCard = (list: ChatEventList): boolean =>
@@ -6370,28 +6374,16 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
         }
       }
       const events = chunks.length === 1 ? initialEvents : chunks.flat();
-      let cardIndex = -1;
-      let cardTs = Number.NEGATIVE_INFINITY;
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const entry = events[i]!;
-        if (entry.event.type === "ade_card" && entry.event.cardId === targetCardId) {
-          cardIndex = i;
-          const parsed = Date.parse(entry.timestamp);
-          if (Number.isFinite(parsed)) cardTs = parsed;
-          break;
-        }
-      }
-      const anchorMs = Math.max(cardTs, hostBootMs);
-      const tail = cardIndex >= 0 ? events.slice(cardIndex + 1) : events;
-      return tail.some((entry) => {
+      const cardShown = findCard(events);
+      return events.some((entry) => {
         const ts = Date.parse(entry.timestamp);
-        if (!Number.isFinite(ts) || ts < anchorMs) return false;
+        if (!Number.isFinite(ts) || ts < hostBootMs) return false;
         if (entry.event.type === "user_message") {
-          return isPersonAuthoredUserMessage(entry.event.metadata) && !isDroppedSteerDeliveryState(entry.event.deliveryState);
+          return isNewWritingOfPerson(entry.event.metadata) && !isDroppedSteerDeliveryState(entry.event.deliveryState);
         }
         // If even after bounded paging the card scrolled off and a turn completed
         // after this container booted without a hostContinuation marker, treat as resumed.
-        return cardIndex === -1 && entry.event.type === "done";
+        return !cardShown && entry.event.type === "done";
       });
     },
     notice: (chatSessionId, message) => {

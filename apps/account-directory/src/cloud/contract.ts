@@ -2,6 +2,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
+import { normalizeSessionLeadConfig, type SessionLeadConfig } from "../../../desktop/src/shared/lead";
 import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
 import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
@@ -2293,6 +2294,11 @@ export type CloudChatRowInput = {
    * computer that says nothing about it, never "in none" (`cloudWorkGroupOf`).
    */
   workGroup?: SessionWorkGroup | null;
+  /**
+   * The chat's Lead role (its avatar, how its threads report); null: no Lead.
+   * Left out: an older computer that says nothing about it (`cloudSessionLeadOf`).
+   */
+  lead?: SessionLeadConfig | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2310,6 +2316,18 @@ export function cloudLaneColorOf(value: unknown): string | null {
  */
 export function cloudWorkGroupOf(value: unknown): SessionWorkGroup | null | undefined {
   return value === null ? null : normalizeSessionWorkGroup(value) ?? undefined;
+}
+
+/**
+ * The Lead role in a saved row, checked and capped (`normalizeSessionLeadConfig`),
+ * with null and undefined as `cloudWorkGroupOf`'s. Without the date of the promotion
+ * it says nothing: the check would make a Lead of any object, promoted now.
+ */
+export function cloudSessionLeadOf(value: unknown): SessionLeadConfig | null | undefined {
+  if (value === null) return null;
+  const promotedAt = (value as { promotedAt?: unknown } | undefined)?.promotedAt;
+  if (typeof promotedAt !== "string" || !Number.isFinite(Date.parse(promotedAt))) return undefined;
+  return normalizeSessionLeadConfig(value) ?? undefined;
 }
 
 /** The agent controls a queued message can carry: each a short word, as the chat's own settings name them. */
