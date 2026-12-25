@@ -5,6 +5,7 @@ import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transien
 import { handleRequest, type RelayEnv } from "./relay";
 import { handleCustomHookEmail, InboundMailboxFullError, retryHookForwards } from "./customHooks";
 import { purgeDeletedAccounts } from "./accountPurge";
+import { pruneAllExpiredEvents } from "./eventRetention";
 import { scrubString } from "../../worker-common/src/sentryScrub";
 import { reportJobFailure, reportRequest, routeTemplate, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
 import { sentryOptions } from "./sentry";
@@ -71,11 +72,12 @@ export default Sentry.withSentry(sentryOptions, {
     }
   },
 
-  // The cron jobs: start ADE's Beta workflow (src/betaTimer.ts), and send
+  // The cron jobs: start ADE's Beta workflow (src/betaTimer.ts), send
   // forwarded webhook deliveries the account directory didn't take yet
-  // (customHooks.ts; one indexed read when none waits), and purge the
+  // (customHooks.ts; one indexed read when none waits), purge the
   // accounts deleted in the last day (accountPurge.ts; one directory read
-  // each when none was). Awaited, so a throw reaches the Sentry wrapper.
+  // each when none was), and delete expired events (eventRetention.ts).
+  // Awaited, so a throw reaches the Sentry wrapper.
   async scheduled(_event: ScheduledEvent, env: BetaTimerEnv & RelayEnv & SentryEnv & PostHogLogsEnv, ctx: ExecutionContext): Promise<void> {
     const forwards = retryHookForwards({ ...env, DB: retryD1Reads(env.DB) }).catch((error: unknown) => {
       reportJobFailure(env, ctx, WORKER_NAME, "hook_forwards", error);
@@ -83,13 +85,16 @@ export default Sentry.withSentry(sentryOptions, {
     const purges = purgeDeletedAccounts(env).catch((error: unknown) => {
       reportJobFailure(env, ctx, WORKER_NAME, "account_purge", error);
     });
+    const retention = pruneAllExpiredEvents(env).catch((error: unknown) => {
+      reportJobFailure(env, ctx, WORKER_NAME, "event_retention", error);
+    });
     try {
       await runBetaTimer(env);
     } catch (error) {
       reportJobFailure(env, ctx, WORKER_NAME, "beta_timer", error);
       throw error;
     } finally {
-      await Promise.all([forwards, purges]);
+      await Promise.all([forwards, purges, retention]);
     }
   },
 });

@@ -6,7 +6,6 @@ import {
   claimPeriodicRun,
   contentLengthExceedsLimit,
   type CursorRow,
-  DEFAULT_RETENTION_DAYS,
   hasValidGitHubSignatureShape,
   isRecord,
   json,
@@ -23,6 +22,7 @@ import {
 } from "./shared";
 import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
 import { authenticateAccount, readBearerToken } from "./auth";
+import { insertEvent, pruneEventsAfterDelivery } from "./eventRetention";
 import { logCloudflareTransient } from "../../worker-common/src/cloudflareTransient";
 
 type CursorCloudEventRow = {
@@ -396,18 +396,6 @@ export async function handleCursorRegister(request: Request, env: RelayEnv): Pro
   return json({ ok: true, secretId: id });
 }
 
-async function pruneOldCursorEvents(env: RelayEnv): Promise<void> {
-  // Retention is measured in days; sweeping on every webhook only adds D1 reads/writes.
-  if (!claimPeriodicRun(env.DB, "prune-cursor-events", 10 * 60 * 1000)) return;
-  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-  const retentionDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
-  await env.DB
-    .prepare("delete from cursor_events where received_at < ?")
-    .bind(cutoff)
-    .run();
-}
-
 export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   if (contentLengthExceedsLimit(request.headers, MAX_CURSOR_WEBHOOK_BODY_BYTES)) {
@@ -470,7 +458,7 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
   }
 
   const receivedAt = new Date().toISOString();
-  await env.DB
+  await insertEvent(env, env.DB
     .prepare(`
       insert or ignore into cursor_events(event_id, event_type, status, agent_id, received_at, body, account_id, secret_id)
       values (?, ?, ?, ?, ?, ?, ?, ?)
@@ -484,8 +472,7 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
       rawBody,
       matchedSecret.account_id,
       matchedSecret.id,
-    )
-    .run();
+    ));
   // Once the event is durably inserted, trim per-secret cap and run periodic
   // retention pruning after the response when the runtime offers waitUntil.
   await runAfterResponse(ctx, async () => {
@@ -503,7 +490,7 @@ export async function handleCursorWebhook(request: Request, env: RelayEnv, ctx?:
         `)
         .bind(matchedSecret.id, matchedSecret.id, MAX_CURSOR_STORED_EVENTS_PER_SECRET)
         .run(),
-      pruneOldCursorEvents(env),
+      pruneEventsAfterDelivery(env, "cursor_events"),
     ], "cursor_background_task_failed");
   }, "cursor_background_task_failed");
   return json({ ok: true, duplicate: false, eventId });

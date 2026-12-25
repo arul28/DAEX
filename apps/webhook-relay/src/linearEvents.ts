@@ -4,10 +4,8 @@
 import {
   type AccountMappingRow,
   awaitAllBackgroundTasks,
-  claimPeriodicRun,
   contentLengthExceedsLimit,
   type CursorRow,
-  DEFAULT_RETENTION_DAYS,
   encoder,
   isRecord,
   json,
@@ -25,6 +23,7 @@ import { authenticateAccount, linearGraphqlUrl, readAuthorizationHeader, verifyL
 import { notifyLinearTopic, postLinearAgentAcknowledgement } from "./linearAgentCore";
 import { linearAgentMemberAccountMatches, routeLinearAgentSessionEvent, subscribeLinearTopic } from "./linearAgent";
 import { linearEventFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
+import { insertEvent, pruneEventsAfterDelivery } from "./eventRetention";
 
 type LinearEventRow = {
   event_seq: number;
@@ -235,18 +234,6 @@ export function handleLinearOAuthCallback(request: Request): Response {
   });
 }
 
-async function pruneOldLinearEvents(env: RelayEnv): Promise<void> {
-  // Retention is measured in days; sweeping on every webhook only adds reads.
-  if (!claimPeriodicRun(env.DB, "prune-linear-events", 10 * 60 * 1000)) return;
-  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-  const retentionDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
-  await env.DB
-    .prepare("delete from linear_events where received_at < ?")
-    .bind(cutoff)
-    .run();
-}
-
 export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   if (contentLengthExceedsLimit(request.headers, MAX_LINEAR_WEBHOOK_BODY_BYTES)) {
@@ -342,7 +329,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   const agentRoute = eventType === "AgentSessionEvent"
     ? await routeLinearAgentSessionEvent(env, organizationId, action, payload, receivedAt)
     : null;
-  await env.DB
+  await insertEvent(env, env.DB
     .prepare(`
       insert or ignore into linear_events(org_id, event_id, event_type, action, received_at, body, account_id, routed_account_id)
       values (?, ?, ?, ?, ?, ?,
@@ -360,8 +347,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
       agentRoute?.routed ? agentRoute.accountId : null,
       organizationId,
       agentRoute?.routed ? agentRoute.accountId : null,
-    )
-    .run();
+    ));
   // Linear retries unless it sees a 2xx within 5 s, and the first agent
   // activity must land within 10 s of `created`: acknowledgements, wake-ups,
   // and periodic retention pruning run after the response when the runtime
@@ -369,7 +355,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   await runAfterResponse(ctx, async () => {
     const tasks: Promise<unknown>[] = [
       notifyLinearTopic(env, `linear-org:${organizationId}`, { t: "linear_delivery", orgId: organizationId }),
-      pruneOldLinearEvents(env),
+      pruneEventsAfterDelivery(env, "linear_events"),
     ];
     if (agentRoute?.routed) {
       tasks.push(notifyLinearTopic(env, `linear-account:${agentRoute.accountId}`, { t: "linear_delivery" }));

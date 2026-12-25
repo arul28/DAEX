@@ -28,11 +28,13 @@ the repositories ADE should track.
 - ADE reads with `after=seq:<n>`. Old delivery-id cursors still work.
 - If the relay fails, ADE keeps its GitHub polling path.
 - D1 bills rows scanned, so every hot query is an index seek (check with
-  `EXPLAIN QUERY PLAN`). Retention deletes run at most once per 10 minutes per
-  isolate (`claimPeriodicRun`). Events are kept 7 days by default
-  (`EVENT_RETENTION_DAYS`).
-- Check-family events are slimmed before storage. WebSocket fan-out sends at
-  most one frame per second per repository.
+  `EXPLAIN QUERY PLAN`).
+- D1 refuses every insert once the database holds 10 GB, so events expire
+  (see "Retention").
+- Check-family events (`check_run`, `check_suite`, `workflow_run`, `status`)
+  are stored with only the fields ADE reads (`KEPT_GITHUB_FIELDS` in
+  `src/relay.ts`), about a tenth of their size. Other events are stored whole.
+- WebSocket fan-out sends at most one frame per second per repository.
 
 Check Cloudflare's current [Workers](https://developers.cloudflare.com/workers/platform/pricing/)
 and [D1](https://developers.cloudflare.com/d1/platform/pricing/) pricing before a launch.
@@ -340,6 +342,29 @@ GET /cloud/internal/deleted-accounts   header x-ade-event-wake-secret
   run. A refusal from the production directory, and a failed purge, are
   reported after the other accounts ran.
 
+### Retention
+
+`src/eventRetention.ts` deletes expired events:
+
+| Table | Kept |
+|---|---|
+| `github_events` | 2 days (`EVENT_RETENTION_DAYS` in `wrangler.jsonc`) |
+| `linear_events`, `cursor_events` | 7 days |
+| `custom_hook_events` | 3 days |
+
+- Each cron run deletes up to 25 batches of 1,000 rows from each table. A
+  stored delivery also starts a short sweep of its table, at most once per 10
+  minutes per isolate. Never put a large backlog in one `delete`: past D1's 30 s
+  limit it is rolled back and frees nothing.
+- If an insert finds the database full, the relay deletes the 500 oldest GitHub
+  events, expired or not, and tries that insert once more. It reports
+  `relay_database_full` to Sentry. ADE can read a repository's state from
+  GitHub again, so only GitHub events give way.
+- A sweep keeps the newest row of `github_events`, `linear_events` and
+  `cursor_events`, even when it has expired. Those tables have no
+  AUTOINCREMENT: an emptied one starts again at rowid 1, behind every client's
+  `seq:<n>` cursor.
+
 ## Beta timer
 
 The cron (`17,47 * * * *`) also starts ADE's Beta workflow
@@ -442,11 +467,14 @@ The Worker writes single-line JSON to `npx wrangler tail`. ADE Cloud lines:
 - `hook_forward_refused`, `hook_forward_failed`, `hook_forward_dropped`
   (Sentry too), `hook_forward_gone`, `hook_forward_key_refused`.
 
+Retention lines: `event_retention_ran` (`deleted`, rows per table) and
+`relay_database_full` (`deleted`; Sentry too).
+
 ## Source file map
 
 | File | What |
 |---|---|
-| `src/index.ts` | The Worker entry and the cron (Beta timer, forward retries, deleted accounts). |
+| `src/index.ts` | The Worker entry and the cron (Beta timer, forward retries, deleted accounts, retention). |
 | `src/relay.ts` | Routing, GitHub deliveries and reads, the access cache, account integrations. |
 | `src/repoEventsDurableObject.ts` | Wake-up sockets for repositories and topics. |
 | `src/linearEvents.ts` | Linear deliveries, organization registration and reads. |
@@ -456,6 +484,7 @@ The Worker writes single-line JSON to `npx wrangler tail`. ADE Cloud lines:
 | `src/inboundEmail.ts` | Email address parsing and the small MIME reader for inbound email. |
 | `src/cloudEventWakes.ts` | ADE Cloud event wakes. |
 | `src/accountPurge.ts` | Purges deleted accounts, listed by the account directories. |
+| `src/eventRetention.ts` | How long events are kept, the sweeps, and inserts into a full database. |
 | `src/betaTimer.ts` | The Beta timer. |
 | `src/auth.ts` | Account token checks. |
 | `src/shared.ts` | The Worker env and shared helpers. |
