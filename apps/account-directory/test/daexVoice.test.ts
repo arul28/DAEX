@@ -648,6 +648,23 @@ describe("DAEX Voice account-directory routes", () => {
       for (const row of ["user_legacy", VOICE_FLEET_ROW]) {
         expect(legacyEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 350_000 });
       }
+
+      // Old-Worker settlement on a backfilled row during the migrate-before-deploy gap
+      // (booked $0.025, left $0.225 residual hold, `settled_cost_micros = 0`) must not double-charge on 60s revoke.
+      const tokOldSettle = `auth_tokens/${"c".repeat(64)}`;
+      mockGemini({ interactionId: "int_old_worker_settle", authToken: tokOldSettle });
+      await legacyEnv.DB.batch([
+        legacyEnv.DB.prepare(
+          "update voice_usage_days set estimated_cost_micros = estimated_cost_micros + 25000, reserved_cost_micros = reserved_cost_micros + 225000 where day = ? and user_id in (?, ?)",
+        ).bind(DAY, "user_legacy", VOICE_FLEET_ROW),
+        legacyEnv.DB.prepare(
+          "insert into voice_sessions (interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros, provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash) values ('int_old_worker_settle', 'user_legacy', ?, 225000, 250000, 0, 0, ?, ?, null, null)",
+        ).bind(DAY, NOW, NOW + 60_000),
+      ]);
+      expect((await callVoice(legacyEnv, "/voice/revoke", { sub: "user_legacy", nowMs: NOW + 60_000, body: { interactionId: "int_old_worker_settle", authToken: tokOldSettle } })).status).toBe(200);
+      for (const row of ["user_legacy", VOICE_FLEET_ROW]) {
+        expect(legacyEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 375_000 });
+      }
     }
   });
 });

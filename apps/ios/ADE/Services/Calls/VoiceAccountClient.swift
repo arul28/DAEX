@@ -143,7 +143,13 @@ struct VoiceAccountClient {
     }
     var (data, status) = try await request(token)
     if status == 401 {
-      guard let fresh = try? await AccountService.shared.freshRelaySession(expectedAuthorization: lease.authorization) else {
+      let fresh: AccountPairingSession
+      do {
+        fresh = try await AccountService.shared.freshRelaySession(expectedAuthorization: lease.authorization)
+      } catch AccountRelayTokenError.authorizationChanged {
+        throw Refusal.signedOut
+      } catch {
+        if route == "usage" || route == "revoke" { throw error }
         throw Refusal.signedOut
       }
       (data, status) = try await request(fresh.token)

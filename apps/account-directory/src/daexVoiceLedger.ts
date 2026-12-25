@@ -36,12 +36,19 @@ const SQL_INITIAL_HOLD =
 // `revokedExpr`: pro-rated across the 10-minute call window, capped at the
 // admission hold. Same-second cancel (<1s) floors to 0; >=10m floors to full hold.
 const sqlRevokedFloor = (revokedExpr: string): string =>
-  `((${SQL_INITIAL_HOLD} * min(${VOICE_FLOOR_WINDOW_SECONDS}, max(0, (${revokedExpr} - created_at) / 1000)) + ${Math.floor(VOICE_FLOOR_WINDOW_SECONDS / 2)}) / ${VOICE_FLOOR_WINDOW_SECONDS})`;
+  `cast(((${SQL_INITIAL_HOLD} * min(${VOICE_FLOOR_WINDOW_SECONDS}, max(0, cast((${revokedExpr} - created_at) / 1000 as integer))) + ${Math.floor(VOICE_FLOOR_WINDOW_SECONDS / 2)}) / ${VOICE_FLOOR_WINDOW_SECONDS}) as integer)`;
+
+// Spend already booked on a settled row. Covers both new-Worker settlements
+// (`settled_cost_micros`) and old-Worker settlements made during the
+// migrate-before-deploy window (which reduced `reserved_cost_micros` without
+// populating `settled_cost_micros`).
+const SQL_BOOKED_SETTLED_COST =
+  "max(settled_cost_micros, max(0, initial_hold_micros - reserved_cost_micros))";
 
 // Additional spend to book against a remaining hold when a settled session is
 // later revoked or expires after having already reported lower spend.
 const sqlRevokedShortfall = (revokedExpr: string): string =>
-  `min(reserved_cost_micros, max(0, (${sqlRevokedFloor(revokedExpr)}) - settled_cost_micros))`;
+  `min(reserved_cost_micros, max(0, (${sqlRevokedFloor(revokedExpr)}) - ${SQL_BOOKED_SETTLED_COST}))`;
 
 // Effective settled spend for `/voice/usage`:
 // - Confirmed revoked: at least the pro-rated floor for how long the token lived.
@@ -469,6 +476,6 @@ export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: numb
   const sessionCutoffMs = nowMs - SESSION_RETENTION_MS;
   await env.DB.batch([
     env.DB.prepare("delete from voice_usage_days where day < ?").bind(cutoffDay),
-    env.DB.prepare("delete from voice_sessions where created_at < ?").bind(sessionCutoffMs),
+    env.DB.prepare("delete from voice_sessions where created_at < ? and reserved_cost_micros = 0").bind(sessionCutoffMs),
   ]);
 }
