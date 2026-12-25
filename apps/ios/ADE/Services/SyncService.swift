@@ -5783,33 +5783,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Bumped on every change, so a list request that started before a live
   /// update cannot overwrite it with older data.
   var threadCommentsWriteVersion: [String: Int] = [:]
-  /// Authoritative host baseline per session (underneath local optimistic overlay).
-  var hostThreadCommentsBySession: [String: [ChatThreadComment]] = [:]
-  /// Optimistic local creates (`local:<clientId>`) waiting for host confirmation.
-  var localThreadCommentsBySession: [String: [ChatThreadComment]] = [:]
-  /// Pending host comment edits/toggles/deletes layered over host snapshots.
-  var pendingHostThreadCommentChangesBySession: [String: [String: PendingHostThreadCommentChange]] = [:]
-  /// Client ids of deleted local comments whose copy may have landed on host.
-  var pendingDeleteThreadCommentClientIdsBySession: [String: Set<String>] = [:]
-  /// Client ids whose `create` was dispatched at least once.
-  var attemptedLocalThreadCommentClientIds: Set<String> = []
-  /// Edits/toggles applied to a `local:<clientId>` while its `create` was in flight.
-  var dirtyLocalThreadCommentFields: [String: PendingLocalThreadCommentDirtyFields] = [:]
-  /// Local comments retrying after a transient link error.
-  var retryingLocalThreadCommentIds: Set<String> = []
-  /// Local comments permanently rejected by the host.
-  var failedLocalThreadCommentErrors: [String: String] = [:]
-  /// Maps settled `local:<clientId>` -> host `id`.
-  var settledLocalThreadCommentIds: [String: String] = [:]
-  /// Active optimistic send hides (clears composer chip at 0ms while send imprints).
-  var sendingHiddenThreadCommentsBySession: [String: [SendingHiddenThreadCommentsEntry]] = [:]
-  /// Tracked in-flight comment mutations per session for pre-send flush.
-  var threadCommentMutationTasksBySession: [String: [UUID: Task<Void, Never>]] = [:]
-  var activeHostThreadCommentWorkerKeys: Set<String> = []
-  var activeLocalThreadCommentWorkerIds: Set<String> = []
-  var threadCommentRetryTasksBySession: [String: Task<Void, Never>] = [:]
-  var threadCommentRetryAttemptsBySession: [String: Int] = [:]
-  var threadCommentsOutboxHydrated = false
+  /// How each comment's own change is doing (`SyncService+ThreadComments.swift`).
+  @Published var threadCommentSaveStatesBySession: [String: [String: ThreadCommentSaveState]] = [:]
+  /// The user's comment changes the host has not confirmed, and its last list.
+  var threadCommentOutbox = ThreadCommentOutboxState()
   /// Chat launches (instant new-lane chats) this device knows about: host
   /// snapshots plus the per-launch local state (retry request, in-flight start,
   /// deferred messages). Its own observable so a transcript card re-renders on
@@ -10233,6 +10210,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // account, the account project, and the open chat's saved transcript.
     AccountService.shared.openStoredOwnerAtLaunch()
     restoreAccountProjectRoute()
+    // After the sign-out above, which clears it: comments the last run did not
+    // finish saving.
+    loadThreadCommentsOutbox()
     // Whose Hub it is and whether it shows are known from here on.
     if projectHubPresented, let hubScope = HubCardsModel.currentScope(sync: self) {
       HubSavedCardsStore.preload(scope: hubScope)
@@ -14392,6 +14372,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         var profiles = loadSavedProfilesRaw()
         profiles.removeValue(forKey: key)
         saveSavedProfiles(profiles)
+        forgetThreadComments(machineKeys: [key])
         PushNotificationService.shared.machineRemoved(machineKeys: [key])
       }
       keychain.clearToken()
@@ -14462,6 +14443,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
     keychain.clearToken(hostKey: key)
     chatThreadRegistry.purgeMachine(key)
+    forgetThreadComments(machineKeys: [key])
     machineFleet?.savedMachinesChanged()
     if let removedProfile = profiles[key] {
       for legacyKey in legacyProfileStorageKeys(removedProfile) {
@@ -14708,6 +14690,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     rosterPersistTask = nil
     rosterPersistDirty = false
     forgetAccountAutoPairAttempts()
+    forgetThreadComments()
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
     WorkHeldModelPickStore.shared.removeAll()
@@ -31271,14 +31254,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         if let threadKey = chatThreadKey(for: snapshotSessionId) {
           chatThreadRegistry.routeSnapshot(threadSnapshot, key: threadKey)
         }
-        if let snapshotComments = threadSnapshot.threadComments {
-          applyHostThreadComments(snapshotComments, sessionId: snapshotSessionId)
-        }
-        if hasPendingThreadCommentSync(sessionId: snapshotSessionId) {
-          Task { @MainActor [weak self] in
-            await self?.flushPendingThreadCommentSync(sessionId: snapshotSessionId)
-          }
-        }
+        ingestThreadCommentSnapshot(threadSnapshot.threadComments, sessionId: snapshotSessionId)
         recentFullChatSnapshotRequestBySession.removeValue(forKey: snapshotSessionId)
         clearChatSnapshotWatchdogState(sessionId: snapshotSessionId)
         let resumed = threadSnapshot.resumed
@@ -31330,14 +31306,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         if let threadKey = chatThreadKey(for: snapshotSessionId) {
           chatThreadRegistry.routeSnapshot(threadSnapshot, key: threadKey)
         }
-        if let snapshotComments = threadSnapshot.threadComments {
-          applyHostThreadComments(snapshotComments, sessionId: snapshotSessionId)
-        }
-        if hasPendingThreadCommentSync(sessionId: snapshotSessionId) {
-          Task { @MainActor [weak self] in
-            await self?.flushPendingThreadCommentSync(sessionId: snapshotSessionId)
-          }
-        }
+        ingestThreadCommentSnapshot(threadSnapshot.threadComments, sessionId: snapshotSessionId)
         recentFullChatSnapshotRequestBySession.removeValue(forKey: snapshotSessionId)
         clearChatSnapshotWatchdogState(sessionId: snapshotSessionId)
         let resumed = threadSnapshot.resumed

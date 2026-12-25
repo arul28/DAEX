@@ -111,15 +111,6 @@ export type CollapsedText = {
   /** Parallel arrays for each char of `text`: its text node and offset (avoids per-char object churn). */
   nodes: Text[];
   offsets: number[];
-  /** Per-text-node slice `[start, end)` in `nodes`/`offsets` for O(log k) selection lookup. */
-  nodeRanges: Map<Text, { start: number; end: number }>;
-};
-
-const EMPTY_COLLAPSED_TEXT: CollapsedText = {
-  text: "",
-  nodes: [],
-  offsets: [],
-  nodeRanges: new Map(),
 };
 
 const BLOCK_BOUNDARY_TAGS = new Set([
@@ -133,8 +124,8 @@ function isWhitespaceChar(str: string, index: number): boolean {
   return code > 0x7f && /\s/.test(str[index]!);
 }
 
-export function collapsedTextOf(root: HTMLElement): CollapsedText {
-  if (root.closest("[data-thread-comment-ignore]")) return EMPTY_COLLAPSED_TEXT;
+function collapsedTextOf(root: HTMLElement): CollapsedText {
+  if (root.closest("[data-thread-comment-ignore]")) return { text: "", nodes: [], offsets: [] };
   // Prune ignored subtrees at the element boundary instead of calling `closest`
   // on every text node in the reply.
   const walker = document.createTreeWalker(
@@ -154,13 +145,11 @@ export function collapsedTextOf(root: HTMLElement): CollapsedText {
   const chunks: string[] = [];
   const nodes: Text[] = [];
   const offsets: number[] = [];
-  const nodeRanges = new Map<Text, { start: number; end: number }>();
   let lastWasSpace = true;
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     const raw = node.data;
     const len = raw.length;
     if (len === 0) continue;
-    const rangeStart = nodes.length;
     let runStart = -1;
     for (let index = 0; index < len; index += 1) {
       if (isWhitespaceChar(raw, index)) {
@@ -194,40 +183,21 @@ export function collapsedTextOf(root: HTMLElement): CollapsedText {
         lastWasSpace = true;
       }
     }
-    if (nodes.length > rangeStart) {
-      nodeRanges.set(node, { start: rangeStart, end: nodes.length });
-    }
   }
-  return { text: chunks.join(""), nodes, offsets, nodeRanges };
+  return { text: chunks.join(""), nodes, offsets };
 }
 
+/** The first collapsed char at or after `(node, offset)`. Chars are in document order, so a binary search finds it. */
 function collapsedIndexOf(collapsed: CollapsedText, node: Node, offset: number): number {
-  const total = collapsed.nodes.length;
-  if (total === 0) return 0;
-  // Fast path: selection boundary sits directly inside a Text node (99% of selections).
-  if (node.nodeType === Node.TEXT_NODE) {
-    const span = collapsed.nodeRanges.get(node as Text);
-    if (span) {
-      let lo = span.start;
-      let hi = span.end;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (collapsed.offsets[mid]! < offset) lo = mid + 1;
-        else hi = mid;
-      }
-      return lo;
-    }
-  }
-  // Fallback for Element boundaries or collapsed-whitespace-only Text nodes:
-  // `collapsed.nodes`/`offsets` are monotonic in document order, so binary
-  // search finds the first collapsed char at or after `(node, offset)` in O(log N).
   const probe = document.createRange();
   let lo = 0;
-  let hi = total;
+  let hi = collapsed.nodes.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     const midNode = collapsed.nodes[mid]!;
     probe.setStart(midNode, Math.min(collapsed.offsets[mid]!, midNode.data.length));
+    // Without this the probe keeps an earlier step's end, and compares as a span.
+    probe.collapse(true);
     if (probe.comparePoint(node, offset) <= 0) hi = mid;
     else lo = mid + 1;
   }

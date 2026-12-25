@@ -190,10 +190,6 @@ extension WorkSessionDestinationContent {
         syncService.restoreSendingThreadComments(token)
       }
     }
-    // The staged-steer chip needs some words even when the user typed none.
-    let pendingSteerText = text.isEmpty
-      ? (includeThreadComments ? workThreadCommentCountLabel(sendingThreadComments.count) : "Your comments")
-      : text
     // Before the first await: the echo rides this turn's overlays, so the
     // bubble is in the frame that follows the tap.
     syncThreadOverlays()
@@ -246,11 +242,9 @@ extension WorkSessionDestinationContent {
     // chip fetched the copy we just uploaded.
     WorkPendingUploadPreviewStore.shared.promote(pendingUploadRefs, to: attachmentRefs)
 
-    // Ensure every pending comment create, edit, toggle, or delete reaches the
-    // host before sending so slow/weak links never silently drop or send stale comments.
-    if !workChatIsManualCompactCommand(text),
-       syncService.supportsThreadComments(sessionId: sessionId),
-       syncService.hasPendingThreadCommentSync(sessionId: sessionId) {
+    // The comments this send carries must be on the host first, as shown here.
+    // A send without comments carries none, so nothing pending holds it back.
+    if includeThreadComments {
       do {
         try await syncService.flushThreadCommentsForSend(
           sessionId: sessionId,
@@ -393,7 +387,7 @@ extension WorkSessionDestinationContent {
               updateLocalEchoDeliveryState(echoId: echoId, deliveryState: "queued")
               upsertOptimisticPendingSteer(
                 id: steerId,
-                text: pendingSteerText,
+                text: echoText,
                 timestamp: echo.timestamp,
                 attachments: attachmentRefs.isEmpty ? nil : attachmentRefs
               )
@@ -418,7 +412,7 @@ extension WorkSessionDestinationContent {
             updateLocalEchoDeliveryState(echoId: echoId, deliveryState: "queued")
             upsertOptimisticPendingSteer(
               id: steerId,
-              text: pendingSteerText,
+              text: echoText,
               timestamp: echo.timestamp,
               attachments: attachmentRefs.isEmpty ? nil : attachmentRefs
             )
@@ -439,7 +433,7 @@ extension WorkSessionDestinationContent {
         if let steerId {
           upsertOptimisticPendingSteer(
             id: steerId,
-            text: pendingSteerText,
+            text: echoText,
             timestamp: echo.timestamp,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs
           )

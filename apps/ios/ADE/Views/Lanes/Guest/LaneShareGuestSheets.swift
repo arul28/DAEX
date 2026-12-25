@@ -42,17 +42,20 @@ struct LaneShareGuestCommentsSheet: View {
                 }
               }
               .swipeActions {
-                Button(role: .destructive) {
-                  Task { await delete(comment) }
-                } label: {
-                  Label("Delete", systemImage: "trash")
-                }
-                Button {
-                  editing = comment
-                  note = comment.body
-                  noteFocused = true
-                } label: {
-                  Label("Edit", systemImage: "pencil")
+                // The host has no such comment until its create answers.
+                if !comment.isLocalPending {
+                  Button(role: .destructive) {
+                    Task { await delete(comment) }
+                  } label: {
+                    Label("Delete", systemImage: "trash")
+                  }
+                  Button {
+                    editing = comment
+                    note = comment.body
+                    noteFocused = true
+                  } label: {
+                    Label("Edit", systemImage: "pencil")
+                  }
                 }
               }
             }
@@ -122,6 +125,9 @@ struct LaneShareGuestCommentsSheet: View {
       if note.isEmpty {
         note = submittedNote
         editing = targetEditing
+      } else {
+        // Another note is being typed: the failed one goes ahead of it.
+        note = submittedNote + "\n\n" + note
       }
       errorText = laneShareGuestProblemFromError(error).message
     }

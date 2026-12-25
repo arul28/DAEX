@@ -1,13 +1,57 @@
 import Foundation
+import os
 
 // Thread comments: the user's pending notes on parts of an agent reply.
 //
-// The host owns canonical storage, while this extension maintains an optimistic
-// overlay + durable outbox so creating, editing, toggling, and deleting
-// comments all land at 0ms on screen, never snap back on out-of-order
-// `session_meta_updated` events, auto-retry with backoff on weak cellular
-// connections, survive app backgrounding/restarts (`UserDefaults`), and flush
-// cleanly before Send so comments are never silently dropped.
+// The host owns the list. This extension shows the user's own changes on top
+// of it at once, keeps them in an outbox (`UserDefaults`) until the host
+// answers, and retries them while the chat's own computer has a link. A retry
+// never wakes a computer: only a Send does.
+
+private let threadCommentLog = Logger(subsystem: "com.ade.sync", category: "thread-comments")
+
+/// How one comment's own change is doing, for the comments sheet and the chip.
+enum ThreadCommentSaveState: Equatable, Sendable {
+  /// Waiting for the chat's computer to answer, after a try that got none.
+  case syncing
+  /// The computer refused the new comment. It stays here for Retry or Discard.
+  case failed(String)
+  /// The computer refused an edit or a delete: the comment is back as it was.
+  case changeRefused(String)
+
+  var isFailedCreate: Bool {
+    if case .failed = self { return true }
+    return false
+  }
+}
+
+/// Where a chat's comments go: its computer and the project there. A pending
+/// change is sent only while the phone routes the chat to the same place.
+struct ThreadCommentRoute: Codable, Equatable, Sendable {
+  var machineKey: String
+  /// Empty for a chat with no project.
+  var projectId: String
+
+  init(_ key: ChatThreadKey) {
+    machineKey = key.machineKey
+    switch key.scope {
+    case .personal: projectId = ""
+    case .project(let id): projectId = id
+    case .crossProject(let id, _): projectId = id
+    }
+  }
+}
+
+/// A comment made on this phone that the host has not confirmed.
+struct LocalThreadComment: Codable, Equatable, Sendable {
+  var comment: ChatThreadComment
+  /// Changed here after it was made: the host's copy takes these fields.
+  var bodyEdited = false
+  var includeEdited = false
+  /// Its create was sent at least once, so the host may have a copy.
+  var attempted = false
+  var failure: String? = nil
+}
 
 struct PendingHostThreadCommentChange: Codable, Equatable, Sendable {
   var commentId: String
@@ -15,18 +59,6 @@ struct PendingHostThreadCommentChange: Codable, Equatable, Sendable {
   var includeInNextSend: Bool? = nil
   var deleted: Bool = false
   var version: Int = 1
-  var retrying: Bool = false
-}
-
-struct PendingLocalThreadCommentDirtyFields: Equatable, Sendable {
-  var body: String? = nil
-  var includeInNextSend: Bool? = nil
-}
-
-struct SendingHiddenThreadCommentsEntry: Equatable, Sendable {
-  var token: UUID
-  var ids: Set<String>
-  var clientIds: Set<String>
 }
 
 struct SendingThreadCommentsToken: Equatable, Sendable {
@@ -34,10 +66,50 @@ struct SendingThreadCommentsToken: Equatable, Sendable {
   let token: UUID
 }
 
+/// Everything the phone knows about one chat's comments beside what it shows.
+struct ThreadCommentOutboxSession {
+  struct SendHide {
+    var token: UUID
+    var ids: Set<String>
+    var clientIds: Set<String>
+  }
+
+  var route: ThreadCommentRoute?
+  var host: [ChatThreadComment] = []
+  var locals: [LocalThreadComment] = []
+  /// Edits, ticks and deletes of the host's comments, by host id.
+  var changes: [String: PendingHostThreadCommentChange] = [:]
+  /// Client ids of comments deleted here whose copy the host may still have.
+  var deletedClientIds: Set<String> = []
+  /// Ids of comments whose last try got no answer.
+  var retrying: Set<String> = []
+  /// Why the host refused a change to one of its comments.
+  var refusals: [String: String] = [:]
+  var hides: [SendHide] = []
+  /// Comment ids (local and host) with a call out now.
+  var working: Set<String> = []
+  var sweeping = false
+  var tasks: [UUID: Task<Void, Never>] = [:]
+  var retryTask: Task<Void, Never>?
+  var retryAttempt = 0
+
+  var hasUnsyncedWork: Bool {
+    !changes.isEmpty || !deletedClientIds.isEmpty || locals.contains { $0.failure == nil }
+  }
+}
+
+struct ThreadCommentOutboxState {
+  var sessions: [String: ThreadCommentOutboxSession] = [:]
+  /// `local:<clientId>` to the host id it was saved as, oldest first.
+  var settledIds: [String: String] = [:]
+  var settledOrder: [String] = []
+}
+
 private struct PersistedThreadCommentOutboxSession: Codable {
-  var creates: [ChatThreadComment]? = nil
-  var changes: [PendingHostThreadCommentChange]? = nil
-  var deleteClientIds: [String]? = nil
+  var route: ThreadCommentRoute?
+  var creates: [LocalThreadComment]
+  var changes: [PendingHostThreadCommentChange]
+  var deleteClientIds: [String]
 }
 
 private let threadCommentOutboxStorageKey = "ade.threadComments.pendingSync.v1"
@@ -50,24 +122,15 @@ private let threadCommentTransientCodes: Set<String> = [
   "disconnected",
   "host_unavailable",
   "timeout",
+  "command_timeout",
   "connection_lost_outcome_unknown",
   "restoration_missing",
 ]
 
-private let threadCommentPermanentCodes: Set<String> = [
-  "unsupported_action",
-  "unknown_action",
-  "command_rejected",
-]
-
-private let threadCommentISOFormatter: ISO8601DateFormatter = {
+private func threadCommentNowISO() -> String {
   let formatter = ISO8601DateFormatter()
   formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private func threadCommentNowISO() -> String {
-  threadCommentISOFormatter.string(from: Date())
+  return formatter.string(from: Date())
 }
 
 private func threadCommentErrorIsGone(_ error: Error) -> Bool {
@@ -75,36 +138,30 @@ private func threadCommentErrorIsGone(_ error: Error) -> Bool {
   return message.contains(threadCommentGoneMessage) || message.contains(threadCommentMissingMessage)
 }
 
+/// A failure of the link, not an answer: the change stays and is tried again.
+/// Typed checks first; the words only for errors that carry no code.
 private func threadCommentIsTransientSyncError(_ error: Error) -> Bool {
-  if error is CancellationError { return false }
-  if error is QueuedRemoteCommandError { return true }
+  if error is CancellationError || error is QueuedRemoteCommandError { return true }
   if threadCommentErrorIsGone(error) { return false }
+  if isSyncRequestTimeoutError(error) || isSyncWriteStillRunningError(error)
+    || isSyncConnectionRetiredError(error) || isSyncHostUnavailableError(error) {
+    return true
+  }
   let nsError = error as NSError
   if nsError.domain == NSURLErrorDomain { return true }
   if let code = nsError.userInfo["ADEErrorCode"] as? String {
-    if threadCommentTransientCodes.contains(code) { return true }
-    if threadCommentPermanentCodes.contains(code) { return false }
+    return threadCommentTransientCodes.contains(code)
   }
   let lower = error.localizedDescription.lowercased()
-  if lower.isEmpty { return true }
-  let transientMarkers = [
-    "timed out",
-    "timeout",
-    "not connected",
-    "disconnected",
-    "connection",
-    "offline",
-    "can't reach",
-    "can’t reach",
-    "unreachable",
-    "socket",
-    "relay",
-    "network",
-    "didn't hear back",
-    "didn’t hear back",
-    "fell behind",
-  ]
-  return transientMarkers.contains { lower.contains($0) }
+  return [
+    "timed out", "timeout", "not connected", "disconnected", "connection", "offline",
+    "can't reach", "can’t reach", "unreachable", "socket", "relay", "network",
+    "didn't hear back", "didn’t hear back", "fell behind",
+  ].contains { lower.contains($0) }
+}
+
+private func threadCommentUserError(_ code: Int, _ message: String) -> NSError {
+  NSError(domain: "ADE", code: code, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
 extension SyncService {
@@ -125,157 +182,145 @@ extension SyncService {
       && supportsChatRemoteAction("chat.createThreadComment", sessionId: sessionId)
   }
 
-  // MARK: - Outbox persistence & projection
+  // MARK: - Outbox
 
-  func ensureThreadCommentsOutboxHydrated() {
-    guard !threadCommentsOutboxHydrated else { return }
-    threadCommentsOutboxHydrated = true
-    guard let data = UserDefaults.standard.data(forKey: threadCommentOutboxStorageKey),
-          let decoded = try? JSONDecoder().decode([String: PersistedThreadCommentOutboxSession].self, from: data)
-    else { return }
-    for (sessionId, entry) in decoded {
-      if let creates = entry.creates, !creates.isEmpty {
-        var existing = localThreadCommentsBySession[sessionId] ?? []
-        let seen = Set(existing.map(\.id))
-        for comment in creates where !seen.contains(comment.id) {
-          existing.append(comment)
-          retryingLocalThreadCommentIds.insert(comment.id)
-          if let clientId = comment.clientId {
-            attemptedLocalThreadCommentClientIds.insert(clientId)
-          }
-        }
-        localThreadCommentsBySession[sessionId] = existing
+  private func threadCommentSession(_ sessionId: String) -> ThreadCommentOutboxSession {
+    threadCommentOutbox.sessions[sessionId] ?? ThreadCommentOutboxSession()
+  }
+
+  private func mutateThreadCommentSession<Result>(
+    _ sessionId: String,
+    _ change: (inout ThreadCommentOutboxSession) -> Result
+  ) -> Result {
+    change(&threadCommentOutbox.sessions[sessionId, default: ThreadCommentOutboxSession()])
+  }
+
+  /// Changes the host's list as the phone knows it. Bumps the version, so a
+  /// list request that started earlier cannot put older data back.
+  private func mutateHostThreadComments(_ sessionId: String, _ change: (inout [ChatThreadComment]) -> Void) {
+    mutateThreadCommentSession(sessionId) { change(&$0.host) }
+    threadCommentsWriteVersion[sessionId, default: 0] += 1
+  }
+
+  /// Reads what the last run left unsent. Called once, when the service starts.
+  func loadThreadCommentsOutbox() {
+    guard let data = UserDefaults.standard.data(forKey: threadCommentOutboxStorageKey) else { return }
+    do {
+      let stored = try JSONDecoder().decode([String: PersistedThreadCommentOutboxSession].self, from: data)
+      for (sessionId, entry) in stored {
+        var session = ThreadCommentOutboxSession()
+        session.route = entry.route
+        session.locals = entry.creates
+        session.changes = Dictionary(entry.changes.map { ($0.commentId, $0) }, uniquingKeysWith: { _, last in last })
+        session.deletedClientIds = Set(entry.deleteClientIds)
+        session.retrying = Set(entry.creates.map(\.comment.id)).union(session.changes.keys)
+        threadCommentOutbox.sessions[sessionId] = session
+        publishThreadComments(sessionId: sessionId)
       }
-      if let changes = entry.changes, !changes.isEmpty {
-        var map = pendingHostThreadCommentChangesBySession[sessionId] ?? [:]
-        for var change in changes where map[change.commentId] == nil {
-          change.retrying = true
-          map[change.commentId] = change
-        }
-        pendingHostThreadCommentChangesBySession[sessionId] = map
-      }
-      if let deletes = entry.deleteClientIds, !deletes.isEmpty {
-        var set = pendingDeleteThreadCommentClientIdsBySession[sessionId] ?? []
-        set.formUnion(deletes)
-        pendingDeleteThreadCommentClientIdsBySession[sessionId] = set
-      }
-      rebuildThreadComments(sessionId: sessionId)
+    } catch {
+      threadCommentLog.error("outbox read failed: \(error.localizedDescription, privacy: .public)")
+      CrashReporting.capture(error, context: ["area": "thread-comments.outbox-read"])
+      UserDefaults.standard.removeObject(forKey: threadCommentOutboxStorageKey)
     }
   }
 
   private func persistThreadCommentsOutbox() {
-    let sessions = Set(localThreadCommentsBySession.keys)
-      .union(pendingHostThreadCommentChangesBySession.keys)
-      .union(pendingDeleteThreadCommentClientIdsBySession.keys)
     var out: [String: PersistedThreadCommentOutboxSession] = [:]
-    for sessionId in sessions {
-      let creates = (localThreadCommentsBySession[sessionId] ?? []).filter {
-        failedLocalThreadCommentErrors[$0.id] == nil
-      }
-      let changes = Array((pendingHostThreadCommentChangesBySession[sessionId] ?? [:]).values)
-      let deletes = Array(pendingDeleteThreadCommentClientIdsBySession[sessionId] ?? [])
-      guard !creates.isEmpty || !changes.isEmpty || !deletes.isEmpty else { continue }
+    for (sessionId, session) in threadCommentOutbox.sessions where !session.locals.isEmpty || session.hasUnsyncedWork {
       out[sessionId] = PersistedThreadCommentOutboxSession(
-        creates: creates.isEmpty ? nil : creates,
-        changes: changes.isEmpty ? nil : changes,
-        deleteClientIds: deletes.isEmpty ? nil : deletes
+        route: session.route,
+        creates: session.locals,
+        changes: Array(session.changes.values),
+        deleteClientIds: Array(session.deletedClientIds)
       )
     }
-    if out.isEmpty {
+    guard !out.isEmpty else {
       UserDefaults.standard.removeObject(forKey: threadCommentOutboxStorageKey)
-    } else if let data = try? JSONEncoder().encode(out) {
-      UserDefaults.standard.set(data, forKey: threadCommentOutboxStorageKey)
+      return
+    }
+    do {
+      UserDefaults.standard.set(try JSONEncoder().encode(out), forKey: threadCommentOutboxStorageKey)
+    } catch {
+      threadCommentLog.error("outbox write failed: \(error.localizedDescription, privacy: .public)")
     }
   }
 
+  /// Forgets comments kept for chats of `machineKeys`, or for every chat when
+  /// nil: a signed-out or unpaired computer's notes must not stay here.
+  func forgetThreadComments(machineKeys: Set<String>? = nil) {
+    for (sessionId, session) in threadCommentOutbox.sessions {
+      if let machineKeys {
+        guard let route = session.route, machineKeys.contains(route.machineKey) else { continue }
+      }
+      session.retryTask?.cancel()
+      session.tasks.values.forEach { $0.cancel() }
+      threadCommentOutbox.sessions.removeValue(forKey: sessionId)
+      threadCommentsBySession.removeValue(forKey: sessionId)
+      threadCommentSaveStatesBySession.removeValue(forKey: sessionId)
+      threadCommentsWriteVersion[sessionId, default: 0] += 1
+    }
+    persistThreadCommentsOutbox()
+  }
+
+  /// The host's list with the user's own changes on it, sending ones included.
   private func effectiveThreadComments(sessionId: String) -> [ChatThreadComment] {
-    ensureThreadCommentsOutboxHydrated()
-    let locals = localThreadCommentsBySession[sessionId] ?? []
-    let pendingChanges = pendingHostThreadCommentChangesBySession[sessionId] ?? [:]
-    let pendingDeletes = pendingDeleteThreadCommentClientIdsBySession[sessionId] ?? []
-
-    var shadowedClientIds = pendingDeletes
-    for local in locals {
-      if let cid = local.clientId,
-         retryingLocalThreadCommentIds.contains(local.id) || activeLocalThreadCommentWorkerIds.contains(local.id) {
-        shadowedClientIds.insert(cid)
-      }
+    guard let session = threadCommentOutbox.sessions[sessionId] else { return [] }
+    let host = session.host.compactMap { comment -> ChatThreadComment? in
+      if let clientId = comment.clientId, session.deletedClientIds.contains(clientId) { return nil }
+      guard let change = session.changes[comment.id] else { return comment }
+      if change.deleted { return nil }
+      var shown = comment
+      if let body = change.body { shown.body = body }
+      if let include = change.includeInNextSend { shown.includeInNextSend = include }
+      return shown
     }
-
-    var host = hostThreadCommentsBySession[sessionId] ?? []
-    if !shadowedClientIds.isEmpty {
-      host = host.filter { comment in
-        guard let cid = comment.clientId else { return true }
-        return !shadowedClientIds.contains(cid)
-      }
-    }
-    if !pendingChanges.isEmpty {
-      var overlaid: [ChatThreadComment] = []
-      overlaid.reserveCapacity(host.count)
-      for var comment in host {
-        if let change = pendingChanges[comment.id] {
-          if change.deleted { continue }
-          if let body = change.body { comment.body = body }
-          if let include = change.includeInNextSend { comment.includeInNextSend = include }
-        }
-        overlaid.append(comment)
-      }
-      host = overlaid
-    }
-    return locals.isEmpty ? host : (host + locals)
+    return host + session.locals.map(\.comment)
   }
 
-  func rebuildThreadComments(sessionId: String) {
-    let effective = effectiveThreadComments(sessionId: sessionId)
-    let visible: [ChatThreadComment]
-    if let hides = sendingHiddenThreadCommentsBySession[sessionId], !hides.isEmpty {
-      visible = effective.filter { comment in
-        for entry in hides {
-          if entry.ids.contains(comment.id) { return false }
-          if let cid = comment.clientId, entry.clientIds.contains(cid) { return false }
-        }
-        return true
+  private func publishThreadComments(sessionId: String) {
+    let session = threadCommentSession(sessionId)
+    let visible = effectiveThreadComments(sessionId: sessionId).filter { comment in
+      !session.hides.contains { hide in
+        hide.ids.contains(comment.id) || (comment.clientId.map { hide.clientIds.contains($0) } ?? false)
       }
-    } else {
-      visible = effective
     }
-    if visible.isEmpty {
-      if threadCommentsBySession[sessionId] != nil {
-        threadCommentsBySession.removeValue(forKey: sessionId)
-      }
-    } else if threadCommentsBySession[sessionId] != visible {
-      threadCommentsBySession[sessionId] = visible
+    var states: [String: ThreadCommentSaveState] = session.refusals.mapValues { .changeRefused($0) }
+    for id in session.retrying { states[id] = .syncing }
+    for local in session.locals {
+      if let failure = local.failure { states[local.comment.id] = .failed(failure) }
     }
-    threadCommentsWriteVersion[sessionId, default: 0] += 1
+    publishIfChanged(\.threadCommentsBySession[sessionId], visible.isEmpty ? nil : visible)
+    publishIfChanged(\.threadCommentSaveStatesBySession[sessionId], states.isEmpty ? nil : states)
+  }
+
+  private func saveAndPublishThreadComments(sessionId: String) {
+    persistThreadCommentsOutbox()
+    publishThreadComments(sessionId: sessionId)
+  }
+
+  // MARK: - Reads
+
+  func threadComments(sessionId: String) -> [ChatThreadComment] {
+    threadCommentsBySession[sessionId] ?? []
+  }
+
+  func threadCommentSaveStates(sessionId: String) -> [String: ThreadCommentSaveState] {
+    threadCommentSaveStatesBySession[sessionId] ?? [:]
   }
 
   func resolveSettledThreadCommentId(_ commentId: String) -> String {
-    settledLocalThreadCommentIds[commentId] ?? commentId
+    threadCommentOutbox.settledIds[commentId] ?? commentId
   }
 
-  func threadCommentIsSyncing(sessionId: String, commentId: String) -> Bool {
-    if retryingLocalThreadCommentIds.contains(commentId) { return true }
-    return pendingHostThreadCommentChangesBySession[sessionId]?[commentId]?.retrying == true
-  }
-
-  func threadCommentSaveError(commentId: String) -> String? {
-    failedLocalThreadCommentErrors[commentId]
-  }
-
-  func threadComments(sessionId: String) -> [ChatThreadComment] {
-    ensureThreadCommentsOutboxHydrated()
-    return threadCommentsBySession[sessionId] ?? []
-  }
-
-  /// Comments intended for the next send (host + in-flight/retrying local creates,
-  /// excluding permanently rejected local comments).
+  /// What the user sees as going with the next send. One the host refused never does.
   func threadCommentsIntendedForSend(sessionId: String) -> [ChatThreadComment] {
-    threadComments(sessionId: sessionId).filter { comment in
-      comment.includeInNextSend && failedLocalThreadCommentErrors[comment.id] == nil
-    }
+    workSendableThreadComments(
+      threadComments(sessionId: sessionId),
+      states: threadCommentSaveStates(sessionId: sessionId)
+    )
   }
 
-  /// Guest comments ticked by the owner, paired with their seen revision.
+  /// Guest comments the owner ticked, each with the revision shown here.
   func guestCommentsForNextSend(sessionId: String) -> [ChatThreadCommentSelection] {
     effectiveThreadComments(sessionId: sessionId).compactMap { comment in
       guard comment.includeInNextSend, comment.author?.kind == "guest" else { return nil }
@@ -283,86 +328,103 @@ extension SyncService {
     }
   }
 
-  /// Client ids of unsynced, permanently failed, or locally deleted comments that
-  /// must never ride a send on the host.
+  /// Client ids of comments the host must leave out of a send: not saved yet,
+  /// refused, or deleted here.
   func threadCommentClientIdsToExclude(sessionId: String) -> [String] {
-    ensureThreadCommentsOutboxHydrated()
-    var ids = pendingDeleteThreadCommentClientIdsBySession[sessionId] ?? []
-    for local in localThreadCommentsBySession[sessionId] ?? [] {
-      if let cid = local.clientId { ids.insert(cid) }
-    }
+    let session = threadCommentSession(sessionId)
+    var ids = session.deletedClientIds
+    ids.formUnion(session.locals.compactMap(\.comment.clientId))
+    ids.formUnion(session.host.compactMap { session.changes[$0.id]?.deleted == true ? $0.clientId : nil })
     return Array(ids)
   }
 
   func hasPendingThreadCommentSync(sessionId: String) -> Bool {
-    ensureThreadCommentsOutboxHydrated()
-    if !(threadCommentMutationTasksBySession[sessionId]?.isEmpty ?? true) { return true }
-    if !(pendingHostThreadCommentChangesBySession[sessionId]?.isEmpty ?? true) { return true }
-    if !(pendingDeleteThreadCommentClientIdsBySession[sessionId]?.isEmpty ?? true) { return true }
-    if (localThreadCommentsBySession[sessionId] ?? []).contains(where: { failedLocalThreadCommentErrors[$0.id] == nil }) {
-      return true
-    }
-    return false
+    let session = threadCommentSession(sessionId)
+    return !session.tasks.isEmpty || session.hasUnsyncedWork
   }
 
-  func hasUnsyncedThreadCommentsForSend(sessionId: String, intended: [ChatThreadComment]) -> Bool {
-    if !(pendingHostThreadCommentChangesBySession[sessionId]?.isEmpty ?? true) { return true }
-    if !(pendingDeleteThreadCommentClientIdsBySession[sessionId]?.isEmpty ?? true) { return true }
-    let remainingLocalIds = Set((localThreadCommentsBySession[sessionId] ?? []).map(\.id))
-    return intended.contains { remainingLocalIds.contains($0.id) }
-  }
+  // MARK: - Send
 
-  // MARK: - Optimistic send hiding
-
+  /// Takes `comments` off the composer and the sheet while a send carries them.
   func beginSendingThreadComments(sessionId: String, comments: [ChatThreadComment]) -> SendingThreadCommentsToken {
     let token = UUID()
-    var ids = Set<String>()
-    var clientIds = Set<String>()
-    for comment in comments {
-      ids.insert(comment.id)
-      let settled = resolveSettledThreadCommentId(comment.id)
-      if settled != comment.id { ids.insert(settled) }
-      if let cid = comment.clientId { clientIds.insert(cid) }
+    let ids = Set(comments.map(\.id)).union(comments.map { resolveSettledThreadCommentId($0.id) })
+    mutateThreadCommentSession(sessionId) {
+      $0.hides.append(.init(token: token, ids: ids, clientIds: Set(comments.compactMap(\.clientId))))
     }
-    if !ids.isEmpty || !clientIds.isEmpty {
-      var list = sendingHiddenThreadCommentsBySession[sessionId] ?? []
-      list.append(SendingHiddenThreadCommentsEntry(token: token, ids: ids, clientIds: clientIds))
-      sendingHiddenThreadCommentsBySession[sessionId] = list
-      rebuildThreadComments(sessionId: sessionId)
-    }
+    publishThreadComments(sessionId: sessionId)
     return SendingThreadCommentsToken(sessionId: sessionId, token: token)
   }
 
+  /// The host has the message: its comments are gone from the list.
   func commitSendingThreadComments(_ handle: SendingThreadCommentsToken) {
-    let sessionId = handle.sessionId
-    guard var list = sendingHiddenThreadCommentsBySession[sessionId],
-          let idx = list.firstIndex(where: { $0.token == handle.token })
-    else { return }
-    let entry = list.remove(at: idx)
-    if list.isEmpty { sendingHiddenThreadCommentsBySession.removeValue(forKey: sessionId) }
-    else { sendingHiddenThreadCommentsBySession[sessionId] = list }
-    if var host = hostThreadCommentsBySession[sessionId] {
+    guard let hide = removeSendHide(handle) else { return }
+    mutateHostThreadComments(handle.sessionId) { host in
       host.removeAll { comment in
-        entry.ids.contains(comment.id)
-          || (comment.clientId.map { entry.clientIds.contains($0) } ?? false)
+        hide.ids.contains(comment.id) || (comment.clientId.map { hide.clientIds.contains($0) } ?? false)
       }
-      hostThreadCommentsBySession[sessionId] = host
     }
-    rebuildThreadComments(sessionId: sessionId)
+    publishThreadComments(sessionId: handle.sessionId)
   }
 
+  /// The send did not take them: they come back.
   func restoreSendingThreadComments(_ handle: SendingThreadCommentsToken) {
-    let sessionId = handle.sessionId
-    guard var list = sendingHiddenThreadCommentsBySession[sessionId],
-          let idx = list.firstIndex(where: { $0.token == handle.token })
-    else { return }
-    list.remove(at: idx)
-    if list.isEmpty { sendingHiddenThreadCommentsBySession.removeValue(forKey: sessionId) }
-    else { sendingHiddenThreadCommentsBySession[sessionId] = list }
-    rebuildThreadComments(sessionId: sessionId)
+    guard removeSendHide(handle) != nil else { return }
+    publishThreadComments(sessionId: handle.sessionId)
   }
 
-  // MARK: - Host snapshot ingest
+  private func removeSendHide(_ handle: SendingThreadCommentsToken) -> ThreadCommentOutboxSession.SendHide? {
+    mutateThreadCommentSession(handle.sessionId) { session in
+      guard let index = session.hides.firstIndex(where: { $0.token == handle.token }) else { return nil }
+      return session.hides.remove(at: index)
+    }
+  }
+
+  /// Gets every pending change to the chat's computer before a send that
+  /// carries comments, waking a resting DAEX Cloud computer as that send would.
+  /// Throws when some could not get there: a send never drops a comment, or
+  /// takes an old text, in silence.
+  func flushThreadCommentsForSend(
+    sessionId: String,
+    intended: [ChatThreadComment],
+    timeoutSeconds: TimeInterval = 12.0
+  ) async throws {
+    guard hasPendingThreadCommentSync(sessionId: sessionId) else { return }
+    if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
+      // A deleted computer took its comments with it; its chat still queues the text.
+      if cloudServerInstance(fleetKey: key.machineKey)?.isGone == true { return }
+      await wakeSavedCloudChatComputer(key, reason: .userMessage)
+      if savedCloudChatAccountKey(forThreadKey: key) != nil, let failure = cloudWakeFailure(fleetKey: key.machineKey) {
+        throw threadCommentUserError(47, failure)
+      }
+    }
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    // Two passes: a try from before the link came back may still have to fail.
+    for _ in 0..<2 {
+      flushPendingThreadCommentSync(sessionId: sessionId, forSend: true)
+      while true {
+        let running = Array(threadCommentSession(sessionId).tasks.values)
+        let remaining = deadline.timeIntervalSinceNow
+        guard !running.isEmpty, remaining > 0 else { break }
+        _ = await workAwaitWithDeadline(timeoutNanoseconds: UInt64(remaining * 1_000_000_000)) {
+          for task in running { await task.value }
+        }
+      }
+      guard threadCommentSession(sessionId).hasUnsyncedWork, deadline.timeIntervalSinceNow > 0 else { break }
+    }
+    // A delete that is still out needs no wait: the send names it as left out.
+    let session = threadCommentSession(sessionId)
+    let intendedIds = Set(intended.map(\.id))
+    guard session.locals.contains(where: { intendedIds.contains($0.comment.id) })
+      || session.changes.values.contains(where: { !$0.deleted })
+    else { return }
+    throw threadCommentUserError(
+      17,
+      "Your comments couldn’t finish syncing to the chat’s computer yet, so nothing was sent. Try Send again in a moment."
+    )
+  }
+
+  // MARK: - The host's list
 
   /// Lossy list decode: a comment with an anchor kind this build does not know
   /// is skipped instead of failing the whole list.
@@ -371,106 +433,92 @@ extension SyncService {
     return items.compactMap { try? decode($0, as: ChatThreadComment.self) }
   }
 
-  func setThreadComments(_ comments: [ChatThreadComment], sessionId: String) {
-    applyHostThreadComments(comments, sessionId: sessionId)
+  /// A chat snapshot arrived: take its comment list (absent on an older host)
+  /// and send what is still waiting, now that the chat's computer answers.
+  func ingestThreadCommentSnapshot(_ comments: [ChatThreadComment]?, sessionId: String) {
+    if let comments { applyHostThreadComments(comments, sessionId: sessionId) }
+    flushPendingThreadCommentSync(sessionId: sessionId)
   }
 
-  /// Replaces the host baseline while preserving any in-flight or retrying local
-  /// creates/edits/toggles/deletes so out-of-order events never snap UI back.
+  /// Replaces the host's list. The user's own changes stay on top of it.
   func applyHostThreadComments(_ comments: [ChatThreadComment], sessionId: String) {
-    ensureThreadCommentsOutboxHydrated()
-    hostThreadCommentsBySession[sessionId] = comments
-
-    // Prune settled pending host changes when no worker is running for them.
-    if var changes = pendingHostThreadCommentChangesBySession[sessionId], !changes.isEmpty {
-      let hostById = Dictionary(uniqueKeysWithValues: comments.map { ($0.id, $0) })
-      var pruned = false
-      for (commentId, change) in changes {
-        let workerKey = "\(sessionId)\0\(commentId)"
-        guard !activeHostThreadCommentWorkerKeys.contains(workerKey) else { continue }
-        guard let hostComment = hostById[commentId] else {
-          changes.removeValue(forKey: commentId)
-          pruned = true
-          continue
+    // The chat's computer answered on this route, so its changes go there.
+    if let key = chatThreadKey(for: sessionId) {
+      mutateThreadCommentSession(sessionId) { $0.route = ThreadCommentRoute(key) }
+    }
+    mutateHostThreadComments(sessionId) { $0 = comments }
+    let hostById = Dictionary(comments.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let hostByClientId = Dictionary(
+      comments.compactMap { comment in comment.clientId.map { ($0, comment) } },
+      uniquingKeysWith: { first, _ in first }
+    )
+    mutateThreadCommentSession(sessionId) { session in
+      for (commentId, change) in session.changes where !session.working.contains(commentId) {
+        if let host = hostById[commentId] {
+          guard !change.deleted,
+                change.body == nil || change.body == host.body,
+                change.includeInNextSend == nil || change.includeInNextSend == host.includeInNextSend
+          else { continue }
         }
-        if !change.deleted,
-           (change.body == nil || change.body == hostComment.body),
-           (change.includeInNextSend == nil || change.includeInNextSend == hostComment.includeInNextSend) {
-          changes.removeValue(forKey: commentId)
-          pruned = true
-        }
+        // Applied already, or sent or deleted elsewhere.
+        session.changes.removeValue(forKey: commentId)
+        session.retrying.remove(commentId)
       }
-      if changes.isEmpty { pendingHostThreadCommentChangesBySession.removeValue(forKey: sessionId) }
-      else { pendingHostThreadCommentChangesBySession[sessionId] = changes }
-      if pruned { persistThreadCommentsOutbox() }
+      session.refusals = session.refusals.filter { hostById[$0.key] != nil }
     }
-
-    // Drop local comments that have already landed on the host (matched by clientId).
-    if var locals = localThreadCommentsBySession[sessionId], !locals.isEmpty {
-      let hostByClientId: [String: ChatThreadComment] = Dictionary(
-        comments.compactMap { comment in
-          comment.clientId.map { ($0, comment) }
-        },
-        uniquingKeysWith: { first, _ in first }
-      )
-      var droppedAny = false
-      locals.removeAll { local in
-        guard let cid = local.clientId, let copy = hostByClientId[cid] else { return false }
-        recordSettledLocalId(local.id, hostId: copy.id)
-        carryOverDirtyLocalFields(sessionId: sessionId, local: local, hostCopy: copy)
-        retryingLocalThreadCommentIds.remove(local.id)
-        failedLocalThreadCommentErrors.removeValue(forKey: local.id)
-        dirtyLocalThreadCommentFields.removeValue(forKey: local.id)
-        droppedAny = true
-        return true
-      }
-      if droppedAny {
-        if locals.isEmpty { localThreadCommentsBySession.removeValue(forKey: sessionId) }
-        else { localThreadCommentsBySession[sessionId] = locals }
-        persistThreadCommentsOutbox()
-      }
+    for local in threadCommentSession(sessionId).locals {
+      guard let clientId = local.comment.clientId, let copy = hostByClientId[clientId] else { continue }
+      settleLocalThreadComment(sessionId: sessionId, localId: local.comment.id, as: copy)
     }
-
-    // Sweep any host copy belonging to a locally deleted comment.
-    if let deletes = pendingDeleteThreadCommentClientIdsBySession[sessionId], !deletes.isEmpty,
-       comments.contains(where: { $0.clientId.map { deletes.contains($0) } ?? false }) {
-      spawnTrackedThreadCommentTask(sessionId: sessionId) { [weak self] in
-        await self?.sweepPendingDeletedClientIds(sessionId: sessionId)
-      }
+    let deleted = threadCommentSession(sessionId).deletedClientIds
+    if deleted.contains(where: { hostByClientId[$0] != nil }) {
+      startDeletedThreadCommentSweep(sessionId: sessionId)
     }
-
-    rebuildThreadComments(sessionId: sessionId)
+    saveAndPublishThreadComments(sessionId: sessionId)
   }
 
-  private func recordSettledLocalId(_ localId: String, hostId: String) {
-    settledLocalThreadCommentIds[localId] = hostId
-    if settledLocalThreadCommentIds.count > 500, let firstKey = settledLocalThreadCommentIds.keys.first {
-      settledLocalThreadCommentIds.removeValue(forKey: firstKey)
+  /// The host has this comment as `copy`: it takes the local one's place, with
+  /// what the user changed since.
+  private func settleLocalThreadComment(sessionId: String, localId: String, as copy: ChatThreadComment) {
+    guard let local = dropLocalThreadComment(sessionId: sessionId, localId: localId) else { return }
+    threadCommentOutbox.settledIds[localId] = copy.id
+    threadCommentOutbox.settledOrder.append(localId)
+    if threadCommentOutbox.settledOrder.count > 500 {
+      threadCommentOutbox.settledIds.removeValue(forKey: threadCommentOutbox.settledOrder.removeFirst())
+    }
+    if !threadCommentSession(sessionId).host.contains(where: { $0.id == copy.id }) {
+      mutateHostThreadComments(sessionId) { $0.append(copy) }
+    }
+    let body = local.bodyEdited && local.comment.body != copy.body ? local.comment.body : nil
+    let include = local.includeEdited && local.comment.includeInNextSend != copy.includeInNextSend
+      ? local.comment.includeInNextSend : nil
+    guard body != nil || include != nil else { return }
+    mutateThreadCommentSession(sessionId) {
+      $0.changes[copy.id] = PendingHostThreadCommentChange(commentId: copy.id, body: body, includeInNextSend: include)
+    }
+    startThreadCommentChange(sessionId: sessionId, commentId: copy.id)
+  }
+
+  @discardableResult
+  private func dropLocalThreadComment(sessionId: String, localId: String) -> LocalThreadComment? {
+    mutateThreadCommentSession(sessionId) { session in
+      session.retrying.remove(localId)
+      guard let index = session.locals.firstIndex(where: { $0.comment.id == localId }) else { return nil }
+      return session.locals.remove(at: index)
     }
   }
 
-  private func carryOverDirtyLocalFields(sessionId: String, local: ChatThreadComment, hostCopy: ChatThreadComment) {
-    guard let dirty = dirtyLocalThreadCommentFields[local.id] else { return }
-    let bodyDiffers = dirty.body != nil && local.body != hostCopy.body
-    let includeDiffers = dirty.includeInNextSend != nil && local.includeInNextSend != hostCopy.includeInNextSend
-    guard bodyDiffers || includeDiffers else { return }
-    var map = pendingHostThreadCommentChangesBySession[sessionId] ?? [:]
-    var change = map[hostCopy.id] ?? PendingHostThreadCommentChange(commentId: hostCopy.id)
-    if bodyDiffers { change.body = local.body }
-    if includeDiffers { change.includeInNextSend = local.includeInNextSend }
-    change.deleted = false
-    change.version += 1
-    change.retrying = false
-    map[hostCopy.id] = change
-    pendingHostThreadCommentChangesBySession[sessionId] = map
-    persistThreadCommentsOutbox()
-    startHostCommentMutationWorker(sessionId: sessionId, commentId: hostCopy.id)
+  private func dropThreadCommentChange(sessionId: String, commentId: String) {
+    mutateThreadCommentSession(sessionId) {
+      $0.changes.removeValue(forKey: commentId)
+      $0.retrying.remove(commentId)
+    }
   }
 
-  // MARK: - Instant optimistic create / update / delete
+  // MARK: - The user's changes
 
-  /// Pins a new comment to a quote in an agent reply immediately (0ms optimistic)
-  /// and syncs to the host in the background with automatic retry on weak links.
+  /// Pins a new comment to a quote in an agent reply. It shows at once and is
+  /// saved to the chat's computer in the background.
   func createThreadComment(
     sessionId: String,
     messageKey: String,
@@ -482,45 +530,33 @@ extension SyncService {
     clientId: String
   ) async throws {
     guard supportsCreatingThreadComments(sessionId: sessionId) else {
-      throw NSError(
-        domain: "ADE",
-        code: 15,
-        userInfo: [NSLocalizedDescriptionKey: "This computer’s \(Brand.name) cannot take comments from the phone. Update it to comment here."]
-      )
+      throw threadCommentUserError(15, "This computer’s \(Brand.name) cannot take comments from the phone. Update it to comment here.")
     }
-    let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmedBody.isEmpty else {
-      throw NSError(domain: "ADE", code: 16, userInfo: [NSLocalizedDescriptionKey: "Write a comment first."])
-    }
-    ensureThreadCommentsOutboxHydrated()
+    let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { throw threadCommentUserError(16, "Write a comment first.") }
     let now = threadCommentNowISO()
     let localId = "local:\(clientId)"
-    let optimistic = ChatThreadComment(
-      id: localId,
-      sessionId: sessionId,
-      messageKey: messageKey,
-      messageExcerpt: messageExcerpt,
-      anchor: .text(quote: quote, prefix: prefix, suffix: suffix),
-      body: trimmedBody,
-      includeInNextSend: true,
-      createdAt: now,
-      updatedAt: now,
-      clientId: clientId
-    )
-    var locals = localThreadCommentsBySession[sessionId] ?? []
-    if !locals.contains(where: { $0.id == localId }) {
-      locals.append(optimistic)
-      localThreadCommentsBySession[sessionId] = locals
+    noteThreadCommentRoute(sessionId: sessionId)
+    mutateThreadCommentSession(sessionId) { session in
+      guard !session.locals.contains(where: { $0.comment.id == localId }) else { return }
+      session.locals.append(LocalThreadComment(comment: ChatThreadComment(
+        id: localId,
+        sessionId: sessionId,
+        messageKey: messageKey,
+        messageExcerpt: messageExcerpt,
+        anchor: .text(quote: quote, prefix: prefix, suffix: suffix),
+        body: text,
+        includeInNextSend: true,
+        createdAt: now,
+        updatedAt: now,
+        clientId: clientId
+      )))
     }
-    failedLocalThreadCommentErrors.removeValue(forKey: localId)
-    persistThreadCommentsOutbox()
-    rebuildThreadComments(sessionId: sessionId)
-    startLocalCreateWorker(sessionId: sessionId, localId: localId)
+    saveAndPublishThreadComments(sessionId: sessionId)
+    startThreadCommentCreate(sessionId: sessionId, localId: localId)
   }
 
-  /// Edits a comment's note and/or its send-with-next-message flag at 0ms.
-  /// Works on BOTH still-saving `local:<clientId>` comments and confirmed host
-  /// comments, coalesces rapid taps, and auto-retries on transient link drops.
+  /// Edits a comment's note, its send-with-next-message flag, or both.
   func updateThreadComment(
     sessionId: String,
     commentId rawCommentId: String,
@@ -528,522 +564,354 @@ extension SyncService {
     includeInNextSend: Bool? = nil
   ) async throws {
     guard supportsThreadComments(sessionId: sessionId) else {
-      throw NSError(
-        domain: "ADE",
-        code: 15,
-        userInfo: [NSLocalizedDescriptionKey: "This computer’s \(Brand.name) cannot edit comments. Update it to edit them here."]
-      )
+      throw threadCommentUserError(15, "This computer’s \(Brand.name) cannot edit comments. Update it to edit them here.")
     }
-    let cleanBody: String?
-    if let body {
-      let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else {
-        throw NSError(domain: "ADE", code: 16, userInfo: [NSLocalizedDescriptionKey: "A comment cannot be empty. Delete it instead."])
-      }
-      cleanBody = trimmed
-    } else {
-      cleanBody = nil
+    let text = body?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let text, text.isEmpty {
+      throw threadCommentUserError(16, "A comment cannot be empty. Delete it instead.")
     }
-    ensureThreadCommentsOutboxHydrated()
     let commentId = resolveSettledThreadCommentId(rawCommentId)
-
+    noteThreadCommentRoute(sessionId: sessionId)
     if commentId.hasPrefix("local:") {
-      guard var locals = localThreadCommentsBySession[sessionId],
-            let index = locals.firstIndex(where: { $0.id == commentId })
-      else { return }
-      if let cleanBody { locals[index].body = cleanBody }
-      if let includeInNextSend { locals[index].includeInNextSend = includeInNextSend }
-      locals[index].updatedAt = threadCommentNowISO()
-      localThreadCommentsBySession[sessionId] = locals
-      var dirty = dirtyLocalThreadCommentFields[commentId] ?? PendingLocalThreadCommentDirtyFields()
-      if let cleanBody { dirty.body = cleanBody }
-      if let includeInNextSend { dirty.includeInNextSend = includeInNextSend }
-      dirtyLocalThreadCommentFields[commentId] = dirty
-      persistThreadCommentsOutbox()
-      rebuildThreadComments(sessionId: sessionId)
-      if failedLocalThreadCommentErrors[commentId] == nil {
-        startLocalCreateWorker(sessionId: sessionId, localId: commentId)
+      mutateThreadCommentSession(sessionId) { session in
+        guard let index = session.locals.firstIndex(where: { $0.comment.id == commentId }) else { return }
+        if let text {
+          session.locals[index].comment.body = text
+          session.locals[index].bodyEdited = true
+        }
+        if let includeInNextSend {
+          session.locals[index].comment.includeInNextSend = includeInNextSend
+          session.locals[index].includeEdited = true
+        }
+        session.locals[index].comment.updatedAt = threadCommentNowISO()
       }
+      saveAndPublishThreadComments(sessionId: sessionId)
+      startThreadCommentCreate(sessionId: sessionId, localId: commentId)
       return
     }
-
-    let hostComment = (hostThreadCommentsBySession[sessionId] ?? []).first { $0.id == commentId }
-    var map = pendingHostThreadCommentChangesBySession[sessionId] ?? [:]
-    var change = map[commentId] ?? PendingHostThreadCommentChange(commentId: commentId)
-    let prevBody = change.body ?? hostComment?.body ?? ""
-    let guestTextChanged = hostComment?.author?.kind == "guest" && cleanBody != nil && cleanBody != prevBody
-    if let cleanBody { change.body = cleanBody }
-    if let includeInNextSend {
-      change.includeInNextSend = includeInNextSend
-    } else if guestTextChanged {
-      change.includeInNextSend = false
+    mutateThreadCommentSession(sessionId) { session in
+      guard let host = session.host.first(where: { $0.id == commentId }) else { return }
+      var change = session.changes[commentId] ?? PendingHostThreadCommentChange(commentId: commentId, version: 0)
+      // As the host does: a guest's comment with new text waits for a new tick.
+      let guestTextChanged = host.author?.kind == "guest" && text != nil && text != (change.body ?? host.body)
+      if let text { change.body = text }
+      if let include = includeInNextSend ?? (guestTextChanged ? false : nil) { change.includeInNextSend = include }
+      change.deleted = false
+      change.version += 1
+      session.changes[commentId] = change
+      session.refusals.removeValue(forKey: commentId)
     }
-    change.deleted = false
-    change.retrying = false
-    change.version += 1
-    map[commentId] = change
-    pendingHostThreadCommentChangesBySession[sessionId] = map
-    persistThreadCommentsOutbox()
-    rebuildThreadComments(sessionId: sessionId)
-    startHostCommentMutationWorker(sessionId: sessionId, commentId: commentId)
+    saveAndPublishThreadComments(sessionId: sessionId)
+    startThreadCommentChange(sessionId: sessionId, commentId: commentId)
   }
 
-  /// Removes ANY comment (both still-saving `local:<clientId>` and host) at 0ms,
-  /// excludes any already-landed copy from Send, and auto-retries on weak links.
+  /// Removes a comment, also one that is still saving or that the host refused.
   func deleteThreadComment(sessionId: String, commentId rawCommentId: String) async throws {
     guard supportsThreadComments(sessionId: sessionId) else {
-      throw NSError(
-        domain: "ADE",
-        code: 15,
-        userInfo: [NSLocalizedDescriptionKey: "This computer’s \(Brand.name) cannot delete comments. Update it to delete them here."]
-      )
+      throw threadCommentUserError(15, "This computer’s \(Brand.name) cannot delete comments. Update it to delete them here.")
     }
-    ensureThreadCommentsOutboxHydrated()
     let commentId = resolveSettledThreadCommentId(rawCommentId)
-
+    noteThreadCommentRoute(sessionId: sessionId)
     if commentId.hasPrefix("local:") {
-      guard var locals = localThreadCommentsBySession[sessionId],
-            let idx = locals.firstIndex(where: { $0.id == commentId })
-      else { return }
-      let removed = locals.remove(at: idx)
-      if locals.isEmpty { localThreadCommentsBySession.removeValue(forKey: sessionId) }
-      else { localThreadCommentsBySession[sessionId] = locals }
-      retryingLocalThreadCommentIds.remove(commentId)
-      failedLocalThreadCommentErrors.removeValue(forKey: commentId)
-      dirtyLocalThreadCommentFields.removeValue(forKey: commentId)
-      if let cid = removed.clientId, attemptedLocalThreadCommentClientIds.contains(cid) {
-        var deletes = pendingDeleteThreadCommentClientIdsBySession[sessionId] ?? []
-        deletes.insert(cid)
-        pendingDeleteThreadCommentClientIdsBySession[sessionId] = deletes
-        persistThreadCommentsOutbox()
-        rebuildThreadComments(sessionId: sessionId)
-        spawnTrackedThreadCommentTask(sessionId: sessionId) { [weak self] in
-          await self?.sweepPendingDeletedClientIds(sessionId: sessionId)
-        }
-        return
+      let local = dropLocalThreadComment(sessionId: sessionId, localId: commentId)
+      if let local, local.attempted, let clientId = local.comment.clientId {
+        mutateThreadCommentSession(sessionId) { _ = $0.deletedClientIds.insert(clientId) }
+        startDeletedThreadCommentSweep(sessionId: sessionId)
       }
-      persistThreadCommentsOutbox()
-      rebuildThreadComments(sessionId: sessionId)
+      saveAndPublishThreadComments(sessionId: sessionId)
       return
     }
-
-    var map = pendingHostThreadCommentChangesBySession[sessionId] ?? [:]
-    var change = map[commentId] ?? PendingHostThreadCommentChange(commentId: commentId)
-    change.deleted = true
-    change.retrying = false
-    change.version += 1
-    map[commentId] = change
-    pendingHostThreadCommentChangesBySession[sessionId] = map
-    persistThreadCommentsOutbox()
-    rebuildThreadComments(sessionId: sessionId)
-    startHostCommentMutationWorker(sessionId: sessionId, commentId: commentId)
+    mutateThreadCommentSession(sessionId) { session in
+      let version = (session.changes[commentId]?.version ?? 0) + 1
+      session.changes[commentId] = PendingHostThreadCommentChange(commentId: commentId, deleted: true, version: version)
+      session.refusals.removeValue(forKey: commentId)
+    }
+    saveAndPublishThreadComments(sessionId: sessionId)
+    startThreadCommentChange(sessionId: sessionId, commentId: commentId)
   }
 
-  /// Retries a permanently failed local comment create.
+  /// Saves a comment the host refused again.
   func retryFailedThreadComment(sessionId: String, commentId: String) {
-    guard failedLocalThreadCommentErrors[commentId] != nil else { return }
-    failedLocalThreadCommentErrors.removeValue(forKey: commentId)
-    retryingLocalThreadCommentIds.insert(commentId)
-    persistThreadCommentsOutbox()
-    rebuildThreadComments(sessionId: sessionId)
-    startLocalCreateWorker(sessionId: sessionId, localId: commentId)
+    noteThreadCommentRoute(sessionId: sessionId)
+    mutateThreadCommentSession(sessionId) { session in
+      guard let index = session.locals.firstIndex(where: { $0.comment.id == commentId }) else { return }
+      session.locals[index].failure = nil
+      session.retrying.insert(commentId)
+    }
+    saveAndPublishThreadComments(sessionId: sessionId)
+    startThreadCommentCreate(sessionId: sessionId, localId: commentId)
   }
 
-  /// Discards a permanently failed local comment (and cleans up any host copy if one landed).
-  func discardFailedThreadComment(sessionId: String, commentId: String) {
-    Task { @MainActor [weak self] in
-      try? await self?.deleteThreadComment(sessionId: sessionId, commentId: commentId)
+  // MARK: - Talking to the host
+
+  /// The user changed a comment in the open chat: its changes go where it goes.
+  private func noteThreadCommentRoute(sessionId: String) {
+    guard let key = chatThreadKey(for: sessionId) else { return }
+    mutateThreadCommentSession(sessionId) { $0.route = ThreadCommentRoute(key) }
+  }
+
+  /// Whether a change may go out now: the chat still leads to the computer it
+  /// was made for, and that computer has a link. Never wakes one.
+  private func canSendThreadCommentChanges(sessionId: String, forSend: Bool = false) -> Bool {
+    guard let route = threadCommentSession(sessionId).route,
+          let key = chatThreadKey(for: sessionId), ThreadCommentRoute(key) == route,
+          supportsThreadComments(sessionId: sessionId)
+    else { return false }
+    return forSend ? chatHostShowsLive(sessionId: sessionId) : chatHostHasLink(sessionId: sessionId)
+  }
+
+  private func sendThreadCommentCommand(_ name: String, sessionId: String, args: [String: Any]) async throws -> Any {
+    let scope = chatCommandScope(for: sessionId)
+    let action = chatActionName("chat.\(name)", sessionId: sessionId)
+    var payload = args
+    payload["sessionId"] = sessionId
+    let response = try await sendCommand(
+      action: action,
+      args: payload,
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      queueWhenOffline: false
+    )
+    if let queued = response as? [String: Any], queued["queued"] as? Bool == true {
+      throw QueuedRemoteCommandError(action: action)
+    }
+    return response
+  }
+
+  /// Runs `operation` for `commentId`, at most one at a time for each comment.
+  /// With no link the change waits: the next snapshot or Send picks it up.
+  private func runThreadCommentTask(
+    sessionId: String,
+    commentId: String,
+    forSend: Bool,
+    operation: @escaping @MainActor (SyncService) async -> Void
+  ) {
+    guard !threadCommentSession(sessionId).working.contains(commentId) else { return }
+    guard canSendThreadCommentChanges(sessionId: sessionId, forSend: forSend) else {
+      mutateThreadCommentSession(sessionId) { _ = $0.retrying.insert(commentId) }
+      publishThreadComments(sessionId: sessionId)
+      return
+    }
+    mutateThreadCommentSession(sessionId) { _ = $0.working.insert(commentId) }
+    trackThreadCommentTask(sessionId: sessionId) { service in
+      await operation(service)
+      service.mutateThreadCommentSession(sessionId) { _ = $0.working.remove(commentId) }
     }
   }
 
-  // MARK: - Background sync workers, backoff retry & pre-send flush
-
-  @discardableResult
-  private func spawnTrackedThreadCommentTask(
+  private func trackThreadCommentTask(
     sessionId: String,
-    operation: @escaping @MainActor () async -> Void
-  ) -> Task<Void, Never> {
+    operation: @escaping @MainActor (SyncService) async -> Void
+  ) {
     let taskId = UUID()
     let task = Task { @MainActor [weak self] in
-      await operation()
       guard let self else { return }
-      self.threadCommentMutationTasksBySession[sessionId]?.removeValue(forKey: taskId)
-      if self.threadCommentMutationTasksBySession[sessionId]?.isEmpty == true {
-        self.threadCommentMutationTasksBySession.removeValue(forKey: sessionId)
+      await operation(self)
+      // The chat was forgotten meanwhile (sign-out): nothing to clear.
+      if self.threadCommentOutbox.sessions[sessionId] != nil {
+        self.mutateThreadCommentSession(sessionId) { _ = $0.tasks.removeValue(forKey: taskId) }
       }
     }
-    var map = threadCommentMutationTasksBySession[sessionId] ?? [:]
-    map[taskId] = task
-    threadCommentMutationTasksBySession[sessionId] = map
-    return task
+    mutateThreadCommentSession(sessionId) { $0.tasks[taskId] = task }
+  }
+
+  private func startThreadCommentCreate(sessionId: String, localId: String, forSend: Bool = false) {
+    guard let pending = threadCommentSession(sessionId).locals.first(where: { $0.comment.id == localId }),
+          pending.failure == nil
+    else { return }
+    runThreadCommentTask(sessionId: sessionId, commentId: localId, forSend: forSend) { service in
+      guard let local = service.threadCommentSession(sessionId).locals.first(where: { $0.comment.id == localId })?.comment,
+            let clientId = local.clientId,
+            case .text(let quote, let prefix, let suffix) = local.anchor
+      else { return }
+      service.mutateThreadCommentSession(sessionId) { session in
+        guard let index = session.locals.firstIndex(where: { $0.comment.id == localId }) else { return }
+        session.locals[index].attempted = true
+      }
+      service.persistThreadCommentsOutbox()
+      do {
+        // The client id makes a repeat safe: the host answers with the copy it has.
+        let response = try await service.sendThreadCommentCommand("createThreadComment", sessionId: sessionId, args: [
+          "messageKey": local.messageKey,
+          "messageExcerpt": local.messageExcerpt,
+          "anchor": ["kind": "text", "quote": quote, "prefix": prefix, "suffix": suffix],
+          "body": local.body,
+          "clientId": clientId,
+        ])
+        guard !Task.isCancelled else { return }
+        let created = try service.decode(response, as: ChatThreadComment.self)
+        ProductAnalytics.shared.captureFeature(.threadComment, outcome: .completed)
+        service.mutateThreadCommentSession(sessionId) { $0.retryAttempt = 0 }
+        // Absent when the host's own update brought it first, or when it was
+        // deleted here; only a delete leaves its id behind, for the sweep.
+        service.settleLocalThreadComment(sessionId: sessionId, localId: localId, as: created)
+        service.saveAndPublishThreadComments(sessionId: sessionId)
+        if service.threadCommentSession(sessionId).deletedClientIds.contains(clientId) {
+          service.startDeletedThreadCommentSweep(sessionId: sessionId)
+        }
+      } catch {
+        guard !Task.isCancelled else { return }
+        service.threadCommentCreateFailed(error, sessionId: sessionId, localId: localId)
+      }
+    }
+  }
+
+  private func threadCommentCreateFailed(_ error: Error, sessionId: String, localId: String) {
+    if threadCommentIsTransientSyncError(error) {
+      mutateThreadCommentSession(sessionId) { session in
+        if session.locals.contains(where: { $0.comment.id == localId }) { session.retrying.insert(localId) }
+      }
+      saveAndPublishThreadComments(sessionId: sessionId)
+      scheduleThreadCommentRetry(sessionId: sessionId)
+      return
+    }
+    if threadCommentErrorIsGone(error) {
+      // An earlier try landed, and a send or a delete took it since.
+      dropLocalThreadComment(sessionId: sessionId, localId: localId)
+      saveAndPublishThreadComments(sessionId: sessionId)
+      return
+    }
+    logThreadCommentRefusal(error, action: "create", sessionId: sessionId)
+    mutateThreadCommentSession(sessionId) { session in
+      session.retrying.remove(localId)
+      guard let index = session.locals.firstIndex(where: { $0.comment.id == localId }) else { return }
+      session.locals[index].failure = error.localizedDescription
+    }
+    saveAndPublishThreadComments(sessionId: sessionId)
+  }
+
+  /// Sends one comment's latest edit, tick or delete until the host has it.
+  private func startThreadCommentChange(sessionId: String, commentId: String, forSend: Bool = false) {
+    runThreadCommentTask(sessionId: sessionId, commentId: commentId, forSend: forSend) { service in
+      while let change = service.threadCommentSession(sessionId).changes[commentId] {
+        do {
+          if change.deleted {
+            _ = try await service.sendThreadCommentCommand(
+              "deleteThreadComment", sessionId: sessionId, args: ["commentId": commentId]
+            )
+            guard !Task.isCancelled else { return }
+            service.mutateHostThreadComments(sessionId) { $0.removeAll { $0.id == commentId } }
+          } else {
+            var args: [String: Any] = ["commentId": commentId]
+            if let body = change.body { args["body"] = body }
+            if let include = change.includeInNextSend { args["includeInNextSend"] = include }
+            let response = try await service.sendThreadCommentCommand("updateThreadComment", sessionId: sessionId, args: args)
+            guard !Task.isCancelled else { return }
+            let updated = try service.decode(response, as: ChatThreadComment.self)
+            service.mutateHostThreadComments(sessionId) { host in
+              if let index = host.firstIndex(where: { $0.id == updated.id }) { host[index] = updated }
+            }
+          }
+          service.mutateThreadCommentSession(sessionId) { $0.retryAttempt = 0 }
+        } catch {
+          guard !Task.isCancelled else { return }
+          if threadCommentIsTransientSyncError(error) {
+            service.mutateThreadCommentSession(sessionId) { _ = $0.retrying.insert(commentId) }
+            service.saveAndPublishThreadComments(sessionId: sessionId)
+            service.scheduleThreadCommentRetry(sessionId: sessionId)
+            return
+          }
+          if threadCommentErrorIsGone(error) {
+            service.mutateHostThreadComments(sessionId) { $0.removeAll { $0.id == commentId } }
+            service.dropThreadCommentChange(sessionId: sessionId, commentId: commentId)
+          } else if service.threadCommentSession(sessionId).changes[commentId]?.version == change.version {
+            service.logThreadCommentRefusal(error, action: change.deleted ? "delete" : "update", sessionId: sessionId)
+            service.mutateThreadCommentSession(sessionId) { $0.refusals[commentId] = error.localizedDescription }
+          }
+        }
+        // Changed again while the call was out: the newer change goes next.
+        if service.threadCommentSession(sessionId).changes[commentId]?.version == change.version {
+          service.dropThreadCommentChange(sessionId: sessionId, commentId: commentId)
+        }
+        service.saveAndPublishThreadComments(sessionId: sessionId)
+      }
+    }
+  }
+
+  /// Deletes the host's copies of comments deleted here before they were saved.
+  private func startDeletedThreadCommentSweep(sessionId: String, forSend: Bool = false) {
+    let session = threadCommentSession(sessionId)
+    guard !session.sweeping, !session.deletedClientIds.isEmpty,
+          canSendThreadCommentChanges(sessionId: sessionId, forSend: forSend)
+    else { return }
+    mutateThreadCommentSession(sessionId) { $0.sweeping = true }
+    trackThreadCommentTask(sessionId: sessionId) { service in
+      let targets = service.threadCommentSession(sessionId).deletedClientIds
+      var settled: Set<String> = []
+      do {
+        let response = try await service.sendThreadCommentCommand("listThreadComments", sessionId: sessionId, args: [:])
+        let copies = service.decodeThreadComments(response).filter { $0.clientId.map(targets.contains) ?? false }
+        for copy in copies {
+          do {
+            _ = try await service.sendThreadCommentCommand(
+              "deleteThreadComment", sessionId: sessionId, args: ["commentId": copy.id]
+            )
+          } catch where threadCommentErrorIsGone(error) {}
+          if let clientId = copy.clientId { settled.insert(clientId) }
+          service.mutateHostThreadComments(sessionId) { $0.removeAll { $0.id == copy.id } }
+        }
+        // Not listed: never landed, unless its create is still out.
+        settled.formUnion(targets.filter { !service.threadCommentSession(sessionId).working.contains("local:\($0)") })
+      } catch where threadCommentIsTransientSyncError(error) {
+        if !Task.isCancelled { service.scheduleThreadCommentRetry(sessionId: sessionId) }
+      } catch {
+        // Refused: give up, and the copy shows again if the host lists it.
+        service.logThreadCommentRefusal(error, action: "sweep", sessionId: sessionId)
+        settled = targets
+      }
+      guard !Task.isCancelled else { return }
+      service.mutateThreadCommentSession(sessionId) {
+        $0.deletedClientIds.subtract(settled)
+        $0.sweeping = false
+      }
+      service.saveAndPublishThreadComments(sessionId: sessionId)
+    }
+  }
+
+  private func logThreadCommentRefusal(_ error: Error, action: String, sessionId: String) {
+    let code = (error as NSError).userInfo["ADEErrorCode"] as? String ?? "\((error as NSError).code)"
+    threadCommentLog.error("\(action, privacy: .public) refused session=\(sessionId, privacy: .public) code=\(code, privacy: .public)")
   }
 
   private func scheduleThreadCommentRetry(sessionId: String) {
-    guard threadCommentRetryTasksBySession[sessionId] == nil else { return }
-    let attempt = threadCommentRetryAttemptsBySession[sessionId, default: 0]
-    threadCommentRetryAttemptsBySession[sessionId] = attempt + 1
-    let delay = threadCommentRetryBackoffSeconds[min(attempt, threadCommentRetryBackoffSeconds.count - 1)]
+    let session = threadCommentSession(sessionId)
+    guard session.retryTask == nil else { return }
+    let delay = threadCommentRetryBackoffSeconds[min(session.retryAttempt, threadCommentRetryBackoffSeconds.count - 1)]
     let task = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
       guard let self, !Task.isCancelled else { return }
-      self.threadCommentRetryTasksBySession.removeValue(forKey: sessionId)
-      guard self.hasPendingThreadCommentSync(sessionId: sessionId) else { return }
-      await self.flushPendingThreadCommentSync(sessionId: sessionId)
+      self.mutateThreadCommentSession(sessionId) { $0.retryTask = nil }
+      self.startPendingThreadCommentWork(sessionId: sessionId, forSend: false)
     }
-    threadCommentRetryTasksBySession[sessionId] = task
+    mutateThreadCommentSession(sessionId) {
+      $0.retryAttempt += 1
+      $0.retryTask = task
+    }
   }
 
-  private func startLocalCreateWorker(sessionId: String, localId: String) {
-    guard !activeLocalThreadCommentWorkerIds.contains(localId) else { return }
-    guard (localThreadCommentsBySession[sessionId] ?? []).contains(where: { $0.id == localId }),
-          failedLocalThreadCommentErrors[localId] == nil
+  /// Sends everything that waits in this chat now: the link is back, or the
+  /// user pressed Send. The backoff starts over.
+  func flushPendingThreadCommentSync(sessionId: String, forSend: Bool = false) {
+    guard threadCommentSession(sessionId).hasUnsyncedWork,
+          canSendThreadCommentChanges(sessionId: sessionId, forSend: forSend)
     else { return }
-    activeLocalThreadCommentWorkerIds.insert(localId)
-    spawnTrackedThreadCommentTask(sessionId: sessionId) { [weak self] in
-      guard let self else { return }
-      defer { self.activeLocalThreadCommentWorkerIds.remove(localId) }
-      guard let local = (self.localThreadCommentsBySession[sessionId] ?? []).first(where: { $0.id == localId }) else {
-        return
-      }
-      guard case .text(let quote, let prefix, let suffix) = local.anchor else { return }
-      let clientId = local.clientId ?? workThreadCommentClientId()
-      self.attemptedLocalThreadCommentClientIds.insert(clientId)
-      self.persistThreadCommentsOutbox()
-
-      let action = self.chatActionName("chat.createThreadComment", sessionId: sessionId)
-      let scope = self.chatCommandScope(for: sessionId)
-      do {
-        let created = try await self.sendDecodableCommand(
-          action: action,
-          args: [
-            "sessionId": sessionId,
-            "messageKey": local.messageKey,
-            "messageExcerpt": local.messageExcerpt,
-            "anchor": ["kind": "text", "quote": quote, "prefix": prefix, "suffix": suffix],
-            "body": local.body,
-            "clientId": clientId,
-          ],
-          targetProjectId: scope.projectId,
-          targetProjectRootPath: scope.rootPath,
-          commandId: "tc-create-\(clientId)",
-          queueWhenOffline: false,
-          as: ChatThreadComment.self
-        )
-        self.threadCommentRetryAttemptsBySession.removeValue(forKey: sessionId)
-        ProductAnalytics.shared.captureFeature(.threadComment, outcome: .completed)
-        self.recordSettledLocalId(localId, hostId: created.id)
-
-        guard let stillLocal = (self.localThreadCommentsBySession[sessionId] ?? []).first(where: { $0.id == localId }) else {
-          // User deleted the optimistic comment while `create` was in flight: delete the host copy.
-          await self.deleteHostCommentCopy(sessionId: sessionId, hostCommentId: created.id, clientId: clientId)
-          return
-        }
-
-        // Preserve any edit/toggle made while `create` was in flight.
-        if stillLocal.body != created.body || stillLocal.includeInNextSend != created.includeInNextSend {
-          self.dirtyLocalThreadCommentFields[localId] = PendingLocalThreadCommentDirtyFields(
-            body: stillLocal.body != created.body ? stillLocal.body : nil,
-            includeInNextSend: stillLocal.includeInNextSend != created.includeInNextSend ? stillLocal.includeInNextSend : nil
-          )
-          self.carryOverDirtyLocalFields(sessionId: sessionId, local: stillLocal, hostCopy: created)
-        }
-
-        if var locals = self.localThreadCommentsBySession[sessionId] {
-          locals.removeAll { $0.id == localId }
-          if locals.isEmpty { self.localThreadCommentsBySession.removeValue(forKey: sessionId) }
-          else { self.localThreadCommentsBySession[sessionId] = locals }
-        }
-        self.retryingLocalThreadCommentIds.remove(localId)
-        self.failedLocalThreadCommentErrors.removeValue(forKey: localId)
-        self.dirtyLocalThreadCommentFields.removeValue(forKey: localId)
-        var host = self.hostThreadCommentsBySession[sessionId] ?? []
-        if !host.contains(where: { $0.id == created.id }) {
-          host.append(created)
-          self.hostThreadCommentsBySession[sessionId] = host
-        }
-        self.persistThreadCommentsOutbox()
-        self.rebuildThreadComments(sessionId: sessionId)
-      } catch {
-        guard (self.localThreadCommentsBySession[sessionId] ?? []).contains(where: { $0.id == localId }) else {
-          return
-        }
-        if threadCommentErrorIsGone(error) {
-          if var locals = self.localThreadCommentsBySession[sessionId] {
-            locals.removeAll { $0.id == localId }
-            if locals.isEmpty { self.localThreadCommentsBySession.removeValue(forKey: sessionId) }
-            else { self.localThreadCommentsBySession[sessionId] = locals }
-          }
-          self.retryingLocalThreadCommentIds.remove(localId)
-          self.failedLocalThreadCommentErrors.removeValue(forKey: localId)
-          self.dirtyLocalThreadCommentFields.removeValue(forKey: localId)
-          self.pendingDeleteThreadCommentClientIdsBySession[sessionId]?.remove(clientId)
-          self.persistThreadCommentsOutbox()
-          self.rebuildThreadComments(sessionId: sessionId)
-          try? await self.refreshThreadComments(sessionId: sessionId)
-          return
-        }
-        if threadCommentIsTransientSyncError(error) {
-          self.retryingLocalThreadCommentIds.insert(localId)
-          self.persistThreadCommentsOutbox()
-          self.rebuildThreadComments(sessionId: sessionId)
-          self.scheduleThreadCommentRetry(sessionId: sessionId)
-        } else {
-          self.retryingLocalThreadCommentIds.remove(localId)
-          self.failedLocalThreadCommentErrors[localId] = error.localizedDescription
-          self.persistThreadCommentsOutbox()
-          self.rebuildThreadComments(sessionId: sessionId)
-        }
-      }
+    mutateThreadCommentSession(sessionId) {
+      $0.retryTask?.cancel()
+      $0.retryTask = nil
+      $0.retryAttempt = 0
     }
+    startPendingThreadCommentWork(sessionId: sessionId, forSend: forSend)
   }
 
-  private func startHostCommentMutationWorker(sessionId: String, commentId: String) {
-    let workerKey = "\(sessionId)\0\(commentId)"
-    guard !activeHostThreadCommentWorkerKeys.contains(workerKey) else { return }
-    activeHostThreadCommentWorkerKeys.insert(workerKey)
-    spawnTrackedThreadCommentTask(sessionId: sessionId) { [weak self] in
-      guard let self else { return }
-      defer { self.activeHostThreadCommentWorkerKeys.remove(workerKey) }
-      while let current = self.pendingHostThreadCommentChangesBySession[sessionId]?[commentId] {
-        let sentVersion = current.version
-        let scope = self.chatCommandScope(for: sessionId)
-        do {
-          if current.deleted {
-            let action = self.chatActionName("chat.deleteThreadComment", sessionId: sessionId)
-            let response = try await self.sendCommand(
-              action: action,
-              args: ["sessionId": sessionId, "commentId": commentId],
-              targetProjectId: scope.projectId,
-              targetProjectRootPath: scope.rootPath,
-              queueWhenOffline: false
-            )
-            if let payload = response as? [String: Any], payload["queued"] as? Bool == true {
-              throw QueuedRemoteCommandError(action: action)
-            }
-            self.threadCommentRetryAttemptsBySession.removeValue(forKey: sessionId)
-            let latest = self.pendingHostThreadCommentChangesBySession[sessionId]?[commentId]
-            if latest == nil || latest?.version == sentVersion {
-              self.pendingHostThreadCommentChangesBySession[sessionId]?.removeValue(forKey: commentId)
-              if self.pendingHostThreadCommentChangesBySession[sessionId]?.isEmpty == true {
-                self.pendingHostThreadCommentChangesBySession.removeValue(forKey: sessionId)
-              }
-              self.hostThreadCommentsBySession[sessionId]?.removeAll { $0.id == commentId }
-              self.persistThreadCommentsOutbox()
-              self.rebuildThreadComments(sessionId: sessionId)
-              break
-            }
-          } else {
-            let action = self.chatActionName("chat.updateThreadComment", sessionId: sessionId)
-            var args: [String: Any] = ["sessionId": sessionId, "commentId": commentId]
-            if let body = current.body { args["body"] = body }
-            if let include = current.includeInNextSend { args["includeInNextSend"] = include }
-            let updated = try await self.sendDecodableCommand(
-              action: action,
-              args: args,
-              targetProjectId: scope.projectId,
-              targetProjectRootPath: scope.rootPath,
-              queueWhenOffline: false,
-              as: ChatThreadComment.self
-            )
-            self.threadCommentRetryAttemptsBySession.removeValue(forKey: sessionId)
-            if var host = self.hostThreadCommentsBySession[sessionId],
-               let idx = host.firstIndex(where: { $0.id == updated.id }) {
-              host[idx] = updated
-              self.hostThreadCommentsBySession[sessionId] = host
-            }
-            let latest = self.pendingHostThreadCommentChangesBySession[sessionId]?[commentId]
-            if latest == nil || latest?.version == sentVersion {
-              self.pendingHostThreadCommentChangesBySession[sessionId]?.removeValue(forKey: commentId)
-              if self.pendingHostThreadCommentChangesBySession[sessionId]?.isEmpty == true {
-                self.pendingHostThreadCommentChangesBySession.removeValue(forKey: sessionId)
-              }
-              self.persistThreadCommentsOutbox()
-              self.rebuildThreadComments(sessionId: sessionId)
-              break
-            }
-          }
-        } catch {
-          if threadCommentErrorIsGone(error) {
-            self.pendingHostThreadCommentChangesBySession[sessionId]?.removeValue(forKey: commentId)
-            if self.pendingHostThreadCommentChangesBySession[sessionId]?.isEmpty == true {
-              self.pendingHostThreadCommentChangesBySession.removeValue(forKey: sessionId)
-            }
-            self.hostThreadCommentsBySession[sessionId]?.removeAll { $0.id == commentId }
-            self.persistThreadCommentsOutbox()
-            self.rebuildThreadComments(sessionId: sessionId)
-            break
-          }
-          if threadCommentIsTransientSyncError(error) {
-            if var latest = self.pendingHostThreadCommentChangesBySession[sessionId]?[commentId] {
-              latest.retrying = true
-              self.pendingHostThreadCommentChangesBySession[sessionId]?[commentId] = latest
-              self.persistThreadCommentsOutbox()
-              self.rebuildThreadComments(sessionId: sessionId)
-              self.scheduleThreadCommentRetry(sessionId: sessionId)
-            }
-            break
-          }
-          let latest = self.pendingHostThreadCommentChangesBySession[sessionId]?[commentId]
-          if latest == nil || latest?.version == sentVersion {
-            self.pendingHostThreadCommentChangesBySession[sessionId]?.removeValue(forKey: commentId)
-            if self.pendingHostThreadCommentChangesBySession[sessionId]?.isEmpty == true {
-              self.pendingHostThreadCommentChangesBySession.removeValue(forKey: sessionId)
-            }
-            self.persistThreadCommentsOutbox()
-            self.rebuildThreadComments(sessionId: sessionId)
-            try? await self.refreshThreadComments(sessionId: sessionId)
-            break
-          }
-        }
-      }
+  private func startPendingThreadCommentWork(sessionId: String, forSend: Bool) {
+    let session = threadCommentSession(sessionId)
+    for local in session.locals {
+      startThreadCommentCreate(sessionId: sessionId, localId: local.comment.id, forSend: forSend)
     }
-  }
-
-  private func deleteHostCommentCopy(sessionId: String, hostCommentId: String, clientId: String) async {
-    let scope = chatCommandScope(for: sessionId)
-    let action = chatActionName("chat.deleteThreadComment", sessionId: sessionId)
-    do {
-      _ = try await sendCommand(
-        action: action,
-        args: ["sessionId": sessionId, "commentId": hostCommentId],
-        targetProjectId: scope.projectId,
-        targetProjectRootPath: scope.rootPath,
-        queueWhenOffline: false
-      )
-      pendingDeleteThreadCommentClientIdsBySession[sessionId]?.remove(clientId)
-      if pendingDeleteThreadCommentClientIdsBySession[sessionId]?.isEmpty == true {
-        pendingDeleteThreadCommentClientIdsBySession.removeValue(forKey: sessionId)
-      }
-      hostThreadCommentsBySession[sessionId]?.removeAll { $0.id == hostCommentId }
-      persistThreadCommentsOutbox()
-      rebuildThreadComments(sessionId: sessionId)
-    } catch {
-      if threadCommentErrorIsGone(error) {
-        pendingDeleteThreadCommentClientIdsBySession[sessionId]?.remove(clientId)
-        if pendingDeleteThreadCommentClientIdsBySession[sessionId]?.isEmpty == true {
-          pendingDeleteThreadCommentClientIdsBySession.removeValue(forKey: sessionId)
-        }
-        persistThreadCommentsOutbox()
-      } else if threadCommentIsTransientSyncError(error) {
-        scheduleThreadCommentRetry(sessionId: sessionId)
-      }
+    for commentId in session.changes.keys {
+      startThreadCommentChange(sessionId: sessionId, commentId: commentId, forSend: forSend)
     }
-  }
-
-  private func sweepPendingDeletedClientIds(sessionId: String) async {
-    guard let pending = pendingDeleteThreadCommentClientIdsBySession[sessionId], !pending.isEmpty else { return }
-    let scope = chatCommandScope(for: sessionId)
-    do {
-      let response = try await sendCommand(
-        action: chatActionName("chat.listThreadComments", sessionId: sessionId),
-        args: ["sessionId": sessionId],
-        targetProjectId: scope.projectId,
-        targetProjectRootPath: scope.rootPath,
-        queueWhenOffline: false
-      )
-      let list = decodeThreadComments(response)
-      let matches = list.filter { comment in
-        guard let cid = comment.clientId else { return false }
-        return pending.contains(cid)
-      }
-      for copy in matches {
-        do {
-          _ = try await sendCommand(
-            action: chatActionName("chat.deleteThreadComment", sessionId: sessionId),
-            args: ["sessionId": sessionId, "commentId": copy.id],
-            targetProjectId: scope.projectId,
-            targetProjectRootPath: scope.rootPath,
-            queueWhenOffline: false
-          )
-          if let cid = copy.clientId {
-            pendingDeleteThreadCommentClientIdsBySession[sessionId]?.remove(cid)
-          }
-        } catch {
-          if threadCommentErrorIsGone(error), let cid = copy.clientId {
-            pendingDeleteThreadCommentClientIdsBySession[sessionId]?.remove(cid)
-          } else {
-            throw error
-          }
-        }
-      }
-      let matchedIds = Set(matches.compactMap(\.clientId))
-      for cid in pending where !matchedIds.contains(cid) {
-        pendingDeleteThreadCommentClientIdsBySession[sessionId]?.remove(cid)
-      }
-      if pendingDeleteThreadCommentClientIdsBySession[sessionId]?.isEmpty == true {
-        pendingDeleteThreadCommentClientIdsBySession.removeValue(forKey: sessionId)
-      }
-      persistThreadCommentsOutbox()
-      let deletedHostIds = Set(matches.map(\.id))
-      applyHostThreadComments(list.filter { !deletedHostIds.contains($0.id) }, sessionId: sessionId)
-    } catch {
-      if threadCommentIsTransientSyncError(error) {
-        scheduleThreadCommentRetry(sessionId: sessionId)
-      }
-    }
-  }
-
-  /// Immediately kicks off retries for every pending/retrying comment mutation in this session.
-  func flushPendingThreadCommentSync(sessionId: String) async {
-    ensureThreadCommentsOutboxHydrated()
-    guard chatHostHasLink(sessionId: sessionId), supportsThreadComments(sessionId: sessionId) else { return }
-    threadCommentRetryTasksBySession.removeValue(forKey: sessionId)?.cancel()
-    threadCommentRetryAttemptsBySession.removeValue(forKey: sessionId)
-
-    for local in localThreadCommentsBySession[sessionId] ?? [] where failedLocalThreadCommentErrors[local.id] == nil {
-      startLocalCreateWorker(sessionId: sessionId, localId: local.id)
-    }
-    for commentId in Array((pendingHostThreadCommentChangesBySession[sessionId] ?? [:]).keys) {
-      startHostCommentMutationWorker(sessionId: sessionId, commentId: commentId)
-    }
-    if !(pendingDeleteThreadCommentClientIdsBySession[sessionId]?.isEmpty ?? true) {
-      spawnTrackedThreadCommentTask(sessionId: sessionId) { [weak self] in
-        await self?.sweepPendingDeletedClientIds(sessionId: sessionId)
-      }
-    }
-  }
-
-  /// Flushes all pending comment mutations before a send and waits up to
-  /// `timeoutSeconds`. Throws when intended comments or edits/deletes could not
-  /// reach the host, so a send never silently drops comments on a dead link.
-  func flushThreadCommentsForSend(
-    sessionId: String,
-    intended: [ChatThreadComment],
-    timeoutSeconds: TimeInterval = 12.0
-  ) async throws {
-    guard hasPendingThreadCommentSync(sessionId: sessionId) else { return }
-    let deadline = Date().addingTimeInterval(timeoutSeconds)
-    // Up to two passes: if an older in-flight attempt from before reconnect
-    // fails transiently while waiting, fire one fresh flush pass before failing Send.
-    for _ in 0..<2 {
-      await flushPendingThreadCommentSync(sessionId: sessionId)
-      while let tasks = threadCommentMutationTasksBySession[sessionId], !tasks.isEmpty {
-        let remaining = deadline.timeIntervalSinceNow
-        if remaining <= 0 { break }
-        let snapshotTasks = Array(tasks.values)
-        await withTaskGroup(of: Void.self) { group in
-          group.addTask {
-            for task in snapshotTasks { await task.value }
-          }
-          group.addTask {
-            try? await Task.sleep(nanoseconds: UInt64(max(0.05, remaining) * 1_000_000_000))
-          }
-          _ = await group.next()
-          group.cancelAll()
-        }
-      }
-      if !hasPendingThreadCommentSync(sessionId: sessionId) { break }
-      if deadline.timeIntervalSinceNow <= 0 { break }
-    }
-    if hasUnsyncedThreadCommentsForSend(sessionId: sessionId, intended: intended) {
-      throw NSError(
-        domain: "ADE",
-        code: 17,
-        userInfo: [
-          NSLocalizedDescriptionKey: "Your comments couldn’t finish syncing to the chat’s computer yet, so nothing was sent. Try Send again in a moment.",
-        ]
-      )
-    }
+    startDeletedThreadCommentSweep(sessionId: sessionId, forSend: forSend)
   }
 
   /// The live list update can precede the subscription after a wake. Read
@@ -1069,21 +937,10 @@ extension SyncService {
   }
 
   func refreshThreadComments(sessionId: String, retryOnChange: Bool = false) async throws {
-    let action = chatActionName("chat.listThreadComments", sessionId: sessionId)
     guard supportsThreadComments(sessionId: sessionId) else { return }
-    let scope = chatCommandScope(for: sessionId)
     let thread = chatThreadKey(for: sessionId)
     let startedAt = threadCommentsWriteVersion[sessionId, default: 0]
-    let response = try await sendCommand(
-      action: action,
-      args: ["sessionId": sessionId],
-      targetProjectId: scope.projectId,
-      targetProjectRootPath: scope.rootPath,
-      queueWhenOffline: false
-    )
-    if let payload = response as? [String: Any], payload["queued"] as? Bool == true {
-      throw QueuedRemoteCommandError(action: action)
-    }
+    let response = try await sendThreadCommentCommand("listThreadComments", sessionId: sessionId, args: [:])
     guard chatThreadKey(for: sessionId) == thread, response is [Any] else { return }
     // A live update or local save won the race. A save may have appended
     // to the pre-send list, so check once more without dropping the save.

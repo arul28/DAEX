@@ -1452,6 +1452,8 @@ struct WorkChatSessionView: View, Equatable {
   var adeCloudSignInReadHosts: [ProviderAccountsHost] = []
   /// The chat's pending thread comments. Empty on a host that predates them.
   var threadComments: [ChatThreadComment] = []
+  /// Which of them still save, or were refused.
+  var threadCommentSaveStates: [String: ThreadCommentSaveState] = [:]
   /// The wide display's tools column. When set, a lane tool chip opens the
   /// chip's tool as a pane tab instead of a full-screen cover, and the chip's
   /// own poll is the pane's only state source. Nil on every pushed chat.
@@ -1968,7 +1970,8 @@ struct WorkChatSessionView: View, Equatable {
           lhs.cardExpansionSnapshot == rhs.cardExpansionSnapshot,
           lhs.artifacts == rhs.artifacts,
           lhs.citedProofArtifacts == rhs.citedProofArtifacts,
-          lhs.threadComments == rhs.threadComments
+          lhs.threadComments == rhs.threadComments,
+          lhs.threadCommentSaveStates == rhs.threadCommentSaveStates
     else { return false }
     #if DEBUG
     if (lhs.previewLaneTools == nil) != (rhs.previewLaneTools == nil) {
@@ -2697,7 +2700,7 @@ struct WorkChatSessionView: View, Equatable {
 
   /// True when a send would carry comments, so an empty field may still send.
   var hasSendableThreadComments: Bool {
-    showsComposerThreadCommentsChip && workThreadCommentsHaveSendable(threadComments)
+    showsComposerThreadCommentsChip && !workSendableThreadComments(threadComments, states: threadCommentSaveStates).isEmpty
   }
 
   /// Whether the pill row holds a pill. The row itself is always there, at the
@@ -2756,7 +2759,7 @@ struct WorkChatSessionView: View, Equatable {
           WorkSideChatChip(onOpen: onOpenSideChat)
         }
         if showsComposerThreadCommentsChip {
-          WorkThreadCommentsChip(comments: threadComments) {
+          WorkThreadCommentsChip(comments: threadComments, saveStates: threadCommentSaveStates) {
             ADEHaptics.light()
             threadCommentsSheetPresented = true
           }
@@ -4801,11 +4804,9 @@ struct WorkChatSessionView: View, Equatable {
             comments: threadComments,
             onUpdate: onUpdateThreadComment,
             onDelete: onDeleteThreadComment,
-            isSyncing: { id in service?.threadCommentIsSyncing(sessionId: commentSessionId, commentId: id) ?? false },
-            saveError: { id in service?.threadCommentSaveError(commentId: id) },
+            saveStates: threadCommentSaveStates,
             resolveSettledId: { id in service?.resolveSettledThreadCommentId(id) ?? id },
-            onRetrySave: { id in service?.retryFailedThreadComment(sessionId: commentSessionId, commentId: id) },
-            onDiscardFailed: { id in service?.discardFailedThreadComment(sessionId: commentSessionId, commentId: id) }
+            onRetrySave: { id in service?.retryFailedThreadComment(sessionId: commentSessionId, commentId: id) }
           )
         }
         .sheet(isPresented: $accountSignInSheetPresented) {

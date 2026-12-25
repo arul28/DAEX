@@ -28,6 +28,16 @@ import { userMessageVisibleText } from "./chatRuntimeState";
 
 type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
 
+/** The comments a message carries, as the block its chat gets, and the words typed beside them. */
+export type OutgoingReview = { block: string; typed: string };
+
+/** A bubble's words as its chat writes them: the comments ahead of what was typed (`takeThreadReviewForSend`). */
+export function outgoingBubbleText(text: string, review: OutgoingReview | null | undefined): { text: string; displayText?: string } {
+  if (!review) return { text };
+  const typed = review.typed.trim();
+  return { text: prependThreadReview(typed, review.block), ...(typed ? { displayText: typed } : {}) };
+}
+
 export type OutgoingMessage = {
   clientSendId: string;
   sessionId: string;
@@ -41,10 +51,8 @@ export type OutgoingMessage = {
   place: "conversation" | "queue";
   /** The words the person sees on it (used for matching & queued-strip previews). */
   text: string;
-  /** Formatted `<ade-review>` block when this outgoing send carries thread comments. */
-  reviewBlock?: string | null;
-  /** What the person typed beside the comments (empty for comments-only sends). */
-  typedDisplayText?: string;
+  /** Set when it carries thread comments. */
+  review?: OutgoingReview | null;
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];
   /** The turn that ran at Enter. */
@@ -288,16 +296,12 @@ export function splitOutgoingBubbles(events: AgentChatEventEnvelope[]): {
 export function outgoingMessageEnvelope(message: OutgoingMessage): AgentChatEventEnvelope {
   // Offered to a running turn, not a turn of its own.
   const joinsTurn = message.turnId != null || message.steerId != null;
-  const hasReview = Boolean(message.reviewBlock);
-  const typed = (message.typedDisplayText ?? (hasReview ? "" : message.text)).trim();
-  const envelopeText = hasReview ? prependThreadReview(typed, message.reviewBlock!) : message.text;
   const envelope: AgentChatEventEnvelope = {
     sessionId: message.sessionId,
     timestamp: message.timestamp,
     event: {
       type: "user_message",
-      text: envelopeText,
-      ...(hasReview && typed ? { displayText: typed } : {}),
+      ...outgoingBubbleText(message.text, message.review),
       ...(message.attachments.length ? { attachments: message.attachments } : {}),
       ...(message.contextAttachments.length ? { contextAttachments: message.contextAttachments } : {}),
       ...(message.turnId ? { turnId: message.turnId } : {}),

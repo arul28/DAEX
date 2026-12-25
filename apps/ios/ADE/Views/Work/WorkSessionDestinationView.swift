@@ -315,6 +315,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
   var remoteRosterMeta: WorkDestinationRemoteRosterMeta?
   var reportingParentTitle: String?
   var threadComments: [ChatThreadComment]
+  var threadCommentSaveStates: [String: ThreadCommentSaveState] = [:]
   var sideChatSessionId: String?
   var sideChatAnswering: Bool
   var sideChatTurnsBehind: Int
@@ -549,6 +550,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       remoteRosterMeta: remoteRosterMeta,
       reportingParentTitle: reportingParentTitle,
       threadComments: threadComments,
+      threadCommentSaveStates: supportsComments ? syncService.threadCommentSaveStates(sessionId: sessionId) : [:],
       sideChatSessionId: sideChatSessionId,
       sideChatAnswering: sideChatStatus.answering,
       sideChatTurnsBehind: sideChatStatus.turnsBehind,
@@ -3694,7 +3696,7 @@ struct WorkSessionDestinationContent: View {
         guard column.wrappedValue.isLiveAndReachable,
               column.wrappedValue.syncService.supportsThreadComments(sessionId: column.wrappedValue.sessionId)
         else { return }
-        await column.wrappedValue.syncService.flushPendingThreadCommentSync(sessionId: column.wrappedValue.sessionId)
+        column.wrappedValue.syncService.flushPendingThreadCommentSync(sessionId: column.wrappedValue.sessionId)
         try? await column.wrappedValue.syncService.refreshThreadComments(sessionId: column.wrappedValue.sessionId)
       },
       onCursorCloudMirrorWatch: { await column.wrappedValue.watchCursorCloudMirror() },
@@ -4733,6 +4735,7 @@ struct WorkSessionDestinationContent: View {
       providerSignInIsAdeCloud: providerSignInIsAdeCloud,
       adeCloudSignInReadHosts: adeCloudSignInReadHosts,
       threadComments: threadCommentsForView,
+      threadCommentSaveStates: syncService.threadCommentSaveStates(sessionId: session.id),
       duoPane: duoPane,
       duoPaneOpen: duoPaneOpen,
       toolsRelay: toolsRelay

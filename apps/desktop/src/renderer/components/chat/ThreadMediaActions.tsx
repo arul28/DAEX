@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChatTeardropText, Check, Paperclip } from "@phosphor-icons/react";
 import type { AgentChatFileRef } from "../../../shared/types";
 import { cssZoomOf } from "../../lib/webZoom";
@@ -59,8 +59,12 @@ export function ThreadMediaActions({
   disabled?: boolean;
 }) {
   const [hovered, setHovered] = useState<Hovered | null>(null);
+  // The latest hover, for listeners that run between two renders.
   const hoveredRef = useRef<Hovered | null>(null);
-  hoveredRef.current = hovered;
+  const show = useCallback((next: Hovered | null) => {
+    hoveredRef.current = next;
+    setHovered(next);
+  }, []);
   const [attachedElement, setAttachedElement] = useState<HTMLElement | null>(null);
   const attachedTimerRef = useRef<number | null>(null);
   const enabled = Boolean(onComment || onAttach);
@@ -75,10 +79,7 @@ export function ThreadMediaActions({
       const box = element ? threadMediaBox(element) : null;
       // Only the picture or player itself, not the caption under it.
       if (!element || !box || !box.contains(target)) {
-        if (hoveredRef.current) {
-          hoveredRef.current = null;
-          setHovered(null);
-        }
+        show(null);
         return;
       }
       // Avoid forcing a synchronous layout read on every pointermove pixel while
@@ -86,24 +87,13 @@ export function ThreadMediaActions({
       // re-measure if a placeholder swaps in or resizes.
       const current = hoveredRef.current;
       if (current && current.element === element && current.box === box) return;
-      const next: Hovered = { element, box, rect: box.getBoundingClientRect() };
-      hoveredRef.current = next;
-      setHovered(next);
+      show({ element, box, rect: box.getBoundingClientRect() });
     };
     // The buttons are portaled to <body>, so moving onto them leaves the root.
     const onLeave = (event: PointerEvent) => {
-      if (isOnActions(event.relatedTarget)) return;
-      if (hoveredRef.current) {
-        hoveredRef.current = null;
-        setHovered(null);
-      }
+      if (!isOnActions(event.relatedTarget)) show(null);
     };
-    const onScroll = () => {
-      if (hoveredRef.current) {
-        hoveredRef.current = null;
-        setHovered(null);
-      }
-    };
+    const onScroll = () => show(null);
     root.addEventListener("pointermove", onMove);
     root.addEventListener("pointerleave", onLeave);
     const scroll = scrollRef.current;
@@ -113,7 +103,7 @@ export function ThreadMediaActions({
       root.removeEventListener("pointerleave", onLeave);
       scroll?.removeEventListener("scroll", onScroll);
     };
-  }, [enabled, rootRef, scrollRef]);
+  }, [enabled, rootRef, scrollRef, show]);
 
   // Track late image loads or box resizes while hovered without polling layout in pointermove.
   const hoveredElement = hovered?.element ?? null;
@@ -122,26 +112,18 @@ export function ThreadMediaActions({
     if (!hoveredElement || !hoveredBox) return undefined;
     const remeasure = () => {
       if (!hoveredElement.isConnected) {
-        hoveredRef.current = null;
-        setHovered(null);
+        show(null);
         return;
       }
-      const nextBox = threadMediaBox(hoveredElement);
-      const rect = nextBox.getBoundingClientRect();
-      setHovered((current) => {
-        if (
-          current?.element === hoveredElement
-          && current.box === nextBox
-          && current.rect.top === rect.top
-          && current.rect.right === rect.right
-          && current.rect.bottom === rect.bottom
-        ) {
-          return current;
-        }
-        const next: Hovered = { element: hoveredElement, box: nextBox, rect };
-        hoveredRef.current = next;
-        return next;
-      });
+      const current = hoveredRef.current;
+      if (current?.element !== hoveredElement) return;
+      const box = threadMediaBox(hoveredElement);
+      const rect = box.getBoundingClientRect();
+      const same = current.box === box
+        && current.rect.top === rect.top
+        && current.rect.right === rect.right
+        && current.rect.bottom === rect.bottom;
+      if (!same) show({ element: hoveredElement, box, rect });
     };
     hoveredElement.addEventListener("load", remeasure, true);
     const resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(remeasure) : null;
@@ -151,7 +133,7 @@ export function ThreadMediaActions({
       hoveredElement.removeEventListener("load", remeasure, true);
       resize?.disconnect();
     };
-  }, [hoveredBox, hoveredElement]);
+  }, [hoveredBox, hoveredElement, show]);
 
   useEffect(() => () => {
     if (attachedTimerRef.current != null) window.clearTimeout(attachedTimerRef.current);
@@ -198,7 +180,7 @@ export function ThreadMediaActions({
         onPointerLeave={(event) => {
           const next = event.relatedTarget as Element | null;
           const element = next?.closest?.(THREAD_MEDIA_SELECTOR);
-          if (element !== hovered.element) setHovered(null);
+          if (element !== hovered.element) show(null);
         }}
         onMouseDown={(event) => event.preventDefault()}
       >
@@ -228,7 +210,7 @@ export function ThreadMediaActions({
             onClick={() => {
               if (!canComment) return;
               const element = hovered.element;
-              setHovered(null);
+              show(null);
               onComment(element);
             }}
           >

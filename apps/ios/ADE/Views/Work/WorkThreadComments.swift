@@ -38,14 +38,18 @@ func workUnwrapCtoMidTaskText(_ text: String) -> String {
   return text
 }
 
-func workThreadCommentsHaveSendable(_ comments: [ChatThreadComment]) -> Bool {
-  comments.contains { $0.includeInNextSend }
+/// A comment the host refused stays in the list but never goes.
+func workSendableThreadComments(
+  _ comments: [ChatThreadComment],
+  states: [String: ThreadCommentSaveState]
+) -> [ChatThreadComment] {
+  comments.filter { $0.includeInNextSend && states[$0.id]?.isFailedCreate != true }
 }
 
 /// "3 comments · 2 go with your next message".
-func workThreadCommentsHeaderText(_ comments: [ChatThreadComment]) -> String {
+func workThreadCommentsHeaderText(_ comments: [ChatThreadComment], states: [String: ThreadCommentSaveState]) -> String {
   let total = comments.count
-  let included = comments.filter(\.includeInNextSend).count
+  let included = workSendableThreadComments(comments, states: states).count
   let countText = workThreadCommentCountLabel(total)
   if included == 0 { return "\(countText) · none go with your next message" }
   if included == total {
@@ -96,10 +100,7 @@ private let workThreadReviewTagRegex = try! NSRegularExpression(
   options: [.caseInsensitive]
 )
 
-private let workThreadReviewMentionChipRegex = try! NSRegularExpression(
-  pattern: "@(chat|lane|pr|issue|file|folder):",
-  options: [.caseInsensitive]
-)
+private let workThreadReviewMentionChipRegex = try! NSRegularExpression(pattern: "@(?=[\\p{L}\\p{N}_-]+:)")
 
 private func workNeutralizeThreadReviewTags(_ value: String) -> String {
   let range = NSRange(value.startIndex..., in: value)
@@ -110,13 +111,11 @@ private func workNeutralizeThreadReviewTags(_ value: String) -> String {
   )
 }
 
-private func workNeutralizeMentionChips(_ value: String) -> String {
+/// Twin of `neutralizeMentionChips` in `shared/threadComments.ts`.
+private func workNeutralizeMentionChips(_ raw: String) -> String {
+  let value = raw.precomposedStringWithCompatibilityMapping
   let range = NSRange(value.startIndex..., in: value)
-  return workThreadReviewMentionChipRegex.stringByReplacingMatches(
-    in: value,
-    range: range,
-    withTemplate: "@\u{200B}$1:"
-  )
+  return workThreadReviewMentionChipRegex.stringByReplacingMatches(in: value, range: range, withTemplate: "@\u{200B}")
 }
 
 private func workCollapseWhitespace(_ value: String) -> String {
@@ -126,11 +125,7 @@ private func workCollapseWhitespace(_ value: String) -> String {
 }
 
 private func workEscapeReviewAttr(_ value: String) -> String {
-  workCollapseWhitespace(value)
-    .replacingOccurrences(of: "&", with: "&amp;")
-    .replacingOccurrences(of: "\"", with: "&quot;")
-    .replacingOccurrences(of: "<", with: "&lt;")
-    .replacingOccurrences(of: ">", with: "&gt;")
+  workCollapseWhitespace(workNeutralizeThreadReviewTags(value).replacingOccurrences(of: "\"", with: "”"))
 }
 
 private func workThreadCommentSourceLabel(_ comment: ChatThreadComment) -> String {
@@ -195,6 +190,11 @@ func workSentThreadReviewSignature(_ text: String) -> String? {
   return review.comments
     .map { "\(workCollapseWhitespace($0.quote))\u{1f}\(workCollapseWhitespace($0.note))" }
     .joined(separator: "\u{1e}")
+}
+
+func workThreadCommentGuestName(_ author: ChatThreadCommentAuthor) -> String {
+  let name = author.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  return name.isEmpty ? "From a guest" : "From \(name), a guest"
 }
 
 /// "1 comment", "3 comments" — the same label the desktop uses.
@@ -352,9 +352,10 @@ func workUserMessageParts(_ text: String) -> [WorkUserMessagePart]? {
 /// with the next send; when every comment is held it shows the total, muted.
 struct WorkThreadCommentsChip: View {
   let comments: [ChatThreadComment]
+  var saveStates: [String: ThreadCommentSaveState] = [:]
   let onOpen: () -> Void
 
-  private var includedCount: Int { comments.filter(\.includeInNextSend).count }
+  private var includedCount: Int { workSendableThreadComments(comments, states: saveStates).count }
   private var allHeld: Bool { includedCount == 0 }
 
   private var accessibilityText: String {
@@ -394,11 +395,9 @@ struct WorkThreadCommentsSheet: View {
   let comments: [ChatThreadComment]
   let onUpdate: (@MainActor (String, String?, Bool?) async throws -> Void)?
   let onDelete: (@MainActor (String) async throws -> Void)?
-  var isSyncing: ((String) -> Bool)? = nil
-  var saveError: ((String) -> String?)? = nil
+  var saveStates: [String: ThreadCommentSaveState] = [:]
   var resolveSettledId: ((String) -> String)? = nil
   var onRetrySave: ((String) -> Void)? = nil
-  var onDiscardFailed: ((String) -> Void)? = nil
 
   @Environment(\.dismiss) private var dismiss
   @State private var editingId: String?
@@ -428,7 +427,7 @@ struct WorkThreadCommentsSheet: View {
                   }
               }
             } header: {
-              Text(workThreadCommentsHeaderText(comments))
+              Text(workThreadCommentsHeaderText(comments, states: saveStates))
             }
           }
         }
@@ -467,8 +466,8 @@ struct WorkThreadCommentsSheet: View {
 
   @ViewBuilder
   private func row(_ comment: ChatThreadComment) -> some View {
-    let commentSaveError = saveError?(comment.id)
-    let commentSyncing = commentSaveError == nil && (isSyncing?(comment.id) ?? false)
+    let saveState = saveStates[comment.id]
+    let saveFailed = saveState?.isFailedCreate == true
     let quote = comment.anchor.quoteText.trimmingCharacters(in: .whitespacesAndNewlines)
     VStack(alignment: .leading, spacing: 10) {
       if !quote.isEmpty {
@@ -485,13 +484,30 @@ struct WorkThreadCommentsSheet: View {
         .fixedSize(horizontal: false, vertical: true)
       }
 
-      if commentSyncing {
+      if let author = comment.author, author.kind == "guest" {
+        Label(workThreadCommentGuestName(author), systemImage: "person.crop.circle")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+
+      switch saveState {
+      case .syncing:
         Text("Syncing when connected…")
           .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
+      case .changeRefused(let reason):
+        Label("Couldn’t save your change. \(reason)", systemImage: "exclamationmark.circle.fill")
+          .font(.caption)
+          .foregroundStyle(ADEColor.warningText)
+      case .failed(let reason):
+        Label("Couldn’t save. \(reason)", systemImage: "exclamationmark.circle.fill")
+          .font(.caption)
+          .foregroundStyle(ADEColor.warningText)
+      case nil:
+        EmptyView()
       }
 
-      if editingId == comment.id, commentSaveError == nil {
+      if editingId == comment.id, !saveFailed {
         TextEditor(text: $editDraft)
           .font(.body)
           .frame(minHeight: 88)
@@ -520,22 +536,16 @@ struct WorkThreadCommentsSheet: View {
           .foregroundStyle(note.isEmpty ? ADEColor.textMuted : ADEColor.textPrimary)
       }
 
-      if let commentSaveError {
-        HStack(spacing: 12) {
-          Label("Couldn’t save", systemImage: "exclamationmark.circle.fill")
-            .font(.caption)
-            .foregroundStyle(ADEColor.warningText)
-            .help(commentSaveError)
-          Spacer()
+      if saveFailed {
+        HStack {
           if let onRetrySave {
             Button("Retry") { onRetrySave(comment.id) }
-              .font(.caption.weight(.semibold))
+              .fontWeight(.semibold)
           }
-          if let onDiscardFailed {
-            Button("Discard", role: .destructive) { onDiscardFailed(comment.id) }
-              .font(.caption)
-          }
+          Spacer()
+          Button("Discard", role: .destructive) { Task { await delete(comment) } }
         }
+        .font(.subheadline)
         .buttonStyle(.borderless)
       } else {
         Toggle(
