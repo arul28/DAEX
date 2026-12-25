@@ -1,5 +1,6 @@
 import {
   type AgentChatEventEnvelope,
+  type ChatScheduledWorkRecord,
   createScheduledWorkDb,
   createService,
   mockState,
@@ -28,7 +29,7 @@ describe("scheduled wakes on a DAEX Free Model", () => {
   const setUp = async () => {
     vi.useFakeTimers();
     vi.setSystemTime(SCHEDULE_TEST_START);
-    const scheduledWork = createScheduledWorkDb();
+    let scheduledWork = createScheduledWorkDb();
     const events: AgentChatEventEnvelope[] = [];
     const start = () => createService({
       db: scheduledWork.db,
@@ -41,18 +42,26 @@ describe("scheduled wakes on a DAEX Free Model", () => {
     return {
       service,
       sessionId: session.id,
-      restart: start,
+      restart: (stored: Partial<ChatScheduledWorkRecord>) => {
+        const state = scheduledWork.readState()!;
+        scheduledWork = createScheduledWorkDb({ ...state, schedules: state.schedules.map((row) => ({ ...row, ...stored })) });
+        return start();
+      },
       cron: () => scheduledWork.readState()!.schedules.find((row) => row.id === item.id)!,
       pausedNotices: () => events.filter(({ event }) => event.type === "system_notice" && /wake-ups are paused/.test(event.message)),
       failedTurns: () => events.filter(({ event }) => event.type === "status" && event.turnStatus === "failed"),
     };
   };
 
-  it("stops a recurring wake an older build left armed there, after one notice and no failed turn", async () => {
+  it.each([
+    ["wake", {}],
+    // Its check wakes only on news, so most of its runs start no turn.
+    ["wake with a check", { check: "echo same" }],
+  ])("stops a recurring %s an older build left armed there, after one notice and no failed turn", async (_label, stored) => {
     const chat = await setUp();
     chat.service.forceDisposeAll();
     writePersistedChatState(chat.sessionId, { ...readPersistedChatState(chat.sessionId), modelId: FREE_MODEL_ID });
-    const service = chat.restart();
+    const service = chat.restart(stored);
 
     await vi.advanceTimersByTimeAsync(3 * HOUR_MS);
 

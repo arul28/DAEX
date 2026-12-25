@@ -550,20 +550,15 @@ export function createClaudeSubprocessReaper(args: {
       // spawned process that reused this PID is never terminated.
       void classifyWindowsPidForRecordAsync(record)
         .then((verdict) => {
-          if (live.has(record.pid)) {
-            removeMatchingRegistryRecord(record);
-            return;
-          }
-          if (verdict === "not_running" || !isPidAlive(record.pid)) {
-            removeMatchingRegistryRecord(record);
-            return;
-          }
-          if (verdict === "reused") {
-            logger.warn("agent_chat.claude_subprocess_pid_reused", {
-              pid: record.pid,
-              sessionId: record.sessionId,
-              reason,
-            });
+          const gone = verdict === "not_running" || verdict === "reused";
+          if (gone || live.has(record.pid) || !isPidAlive(record.pid)) {
+            if (verdict === "reused") {
+              logger.warn("agent_chat.claude_subprocess_pid_reused", {
+                pid: record.pid,
+                sessionId: record.sessionId,
+                reason,
+              });
+            }
             removeMatchingRegistryRecord(record);
             reapWindowsOrphans([record], reason);
             return;
@@ -661,7 +656,8 @@ export function createClaudeSubprocessReaper(args: {
         survivors.push(record);
         continue;
       }
-      if (isWindows && !isPidAlive(record.pid)) goneLeaders.push(record);
+      // Our own pid is a reused one too: the Claude that had it is gone.
+      if (isWindows && (record.pid === process.pid || !isPidAlive(record.pid))) goneLeaders.push(record);
       terminatePid(record, reason);
     }
     writeRegistry(survivors.filter((record) => !live.has(record.pid)));
