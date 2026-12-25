@@ -163,6 +163,10 @@ function laneLink(laneId: string): string {
   return buildDeeplink({ kind: "lane", laneId });
 }
 
+/** Whether a saved copy with this key is of `box`: its own key, or one it had before a size change. */
+const hasMachineKey = (box: Pick<CloudLaneMachine, "machineKey" | "formerMachineKeys">, machineKey: string): boolean =>
+  [box.machineKey, ...(box.formerMachineKeys ?? [])].some((key) => sameMachineKey(key, machineKey));
+
 export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
   const { logger } = deps;
 
@@ -463,10 +467,10 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     wholeComputer?: boolean;
   }): Promise<string | null> => {
     try {
-      const boxes = (await deps.readMachines()).machines.filter((box) => box.status !== "deleted" && box.state !== "deleting");
+      const boxes = ((await deps.readMachines()).machines as CloudLaneMachine[]).filter((box) => box.status !== "deleted" && box.state !== "deleting");
       const runners = boxes.filter((box) => box.runnerChatId);
       if (!runners.length) return null;
-      const on = new Set([...computerIds, ...(computerKey ? boxes.filter((box) => sameMachineKey(box.machineKey, computerKey)).map((box) => box.instanceId) : [])]);
+      const on = new Set([...computerIds, ...(computerKey ? boxes.filter((box) => hasMachineKey(box, computerKey)).map((box) => box.instanceId) : [])]);
       const rows: Array<{ sessionId: string; laneId: string | null; machineKey: string; parentChatId?: string | null; spawnKind?: string | null }> = [];
       try {
         for (const row of await chats?.() ?? []) rows.push({ ...row, sessionId: row.chatId });
@@ -524,7 +528,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     try {
       const { machines } = await deps.readMachines();
       return !(machines as CloudLaneMachine[]).some((box) =>
-        (box.instanceId === row.instanceId || [box.machineKey, ...(box.formerMachineKeys ?? [])].some((key) => sameMachineKey(key, row.machineKey)))
+        (box.instanceId === row.instanceId || hasMachineKey(box, row.machineKey))
         && box.status !== "deleted" && box.state !== "deleting");
     } catch (error) {
       logger.warn?.("cloud.session_computer_read_failed", { error: getErrorMessage(error) });
