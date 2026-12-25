@@ -948,6 +948,12 @@ export type ExternalParentRouter = {
    */
   cancelProvisioningForDeletedParents?(parentSessionIds: readonly string[]): void;
   /**
+   * These parent chats were deleted with `keepSubagents: true` (non-cascade):
+   * prunes only their host-level mirrored card state without touching remote
+   * child records or cancelling Cloud provisioning.
+   */
+  pruneMirroredCardsForDeletedParents?(parentSessionIds: readonly string[]): void;
+  /**
    * The chat on this machine that started `foreignSessionId`, a chat on
    * another machine as it is named here (`remote:<device>:<chat>`), and a
    * lookup of the chats above that one, whichever open scope holds each. Null

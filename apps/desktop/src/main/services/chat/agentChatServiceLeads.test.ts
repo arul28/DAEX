@@ -1424,6 +1424,23 @@ describe("DAEX Leads runtime contracts", () => {
             botId: coldScoutBotId, needsYou: false, lastReplySeq: 11, lastReplyAt: persistedReplyAt, working: false, activity: null,
           }));
         }
+
+        // Card discovered only via read-only summary (`remember: false`, no prior push) must still clear "Needs you" on resolve without a synthetic close envelope.
+        const unshownItemId = `ext-summary-only-${targetParent}`;
+        const unshownReq = { ...extReq, requestId: unshownItemId, itemId: unshownItemId };
+        externalLiveCards = [{ parentSessionId: targetParent, childSessionId: "remote-child-2", childProjectRoot: "", childItemId: unshownItemId, request: unshownReq }];
+        if (targetParent === coldExtLeadId) {
+          expect((await coldSvc.getSessionSummary(targetParent))?.pendingInputItemId).toBe(unshownItemId);
+        }
+        externalLiveCards = [];
+        coldNotified.length = 0;
+        const resolvedCountBefore = eventsOf(coldEvents, targetParent, "pending_input_resolved").length;
+        expect(coldSvc.receiveExternalChildPendingInput({ kind: "resolved", parentSessionId: targetParent, childSessionId: "remote-child-2", childItemId: unshownItemId, resolution: "accepted" })).toBe(false);
+        expect(eventsOf(coldEvents, targetParent, "pending_input_resolved")).toHaveLength(resolvedCountBefore);
+        expect(coldNotified).toContain(targetParent);
+        if (targetParent === coldExtLeadId) {
+          expect((await coldSvc.getSessionSummary(targetParent))?.pendingInputItemId).toBeUndefined();
+        }
       }
     } finally {
       unsubBotStatus();

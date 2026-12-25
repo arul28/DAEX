@@ -1619,6 +1619,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return "refused";
     }
     const located = await locateChatBootingIfFound(answer.childSessionId);
+    if (located === undefined) return "failed";
     if (!located?.runtime.agentChatService) return "parent_gone";
     const key = `${answer.childSessionId}\0${answer.childItemId}`;
     let responding = cardAnswersRunning.get(key);
@@ -2334,11 +2335,15 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const parentSetOf = (parentSessionIds: readonly string[]): Set<string> =>
     new Set(parentSessionIds.map((id) => id.trim()).filter(Boolean));
 
-  const prunePartsForParents = (parents: ReadonlySet<string>): void => {
-    deps.onDeleteParents?.([...parents]);
+  const pruneActiveMirroredCards = (parents: ReadonlySet<string>): void => {
     for (const [key, card] of [...activeMirroredCards]) {
       if (parents.has(card.parentSessionId)) deleteMirroredCard(key);
     }
+  };
+
+  const prunePartsForParents = (parents: ReadonlySet<string>): void => {
+    deps.onDeleteParents?.([...parents]);
+    pruneActiveMirroredCards(parents);
     // Another brain on this home may have recorded a child since this one read the file.
     mergeChildrenFromDisk();
   };
@@ -2379,6 +2384,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       for (const child of provisioning) {
         void cancelProvisioningOrDeleteStarted(child, child.machineKey).catch(warn);
       }
+    },
+    pruneMirroredCardsForDeletedParents(parentSessionIds) {
+      const parents = parentSetOf(parentSessionIds);
+      if (!parents.size) return;
+      pruneActiveMirroredCards(parents);
     },
     async localLineageOfRemoteChild(foreignSessionId) {
       const childSessionId = parseForeignCallerSessionId(foreignSessionId)?.chatSessionId;
@@ -2520,6 +2530,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       }
       const rootHint = args.childProjectRoot.trim() ? registeredScopeOfProjectRoot(args.childProjectRoot) : null;
       const located = await locateChatBootingIfFound(args.childSessionId, rootHint);
+      if (located === undefined) {
+        throw new Error(`${BRAND.NAME} couldn't reach that chat's project right now. Try again, or open the chat to answer there.`);
+      }
       const dropLocalMirroredCards = (): ActiveMirroredCard[] => {
         const dropped: ActiveMirroredCard[] = [];
         for (const [key, entry] of [...activeMirroredCards]) {
