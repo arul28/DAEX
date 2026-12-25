@@ -361,7 +361,8 @@ struct AccountSessionEdits: Codable, Equatable {
 
   private var edits: [String: [Field: Edit]] = [:]
   /// What the account's list said of each chat when this phone last had a live
-  /// link to its computer, so when the phone's own copy was up to date.
+  /// link to its computer, so when the phone's own copy was up to date. A field
+  /// that says the same as that copy again is taken over from the newer list.
   private var heard: [String: [Field: String]] = [:]
 
   var isEmpty: Bool { edits.isEmpty }
@@ -434,6 +435,8 @@ struct AccountSessionEdits: Codable, Equatable {
           edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
         } else {
           drop(field, for: row.chatId)
+          // The next list is compared with this one, so the same change made again shows again.
+          heard[row.chatId]?[field] = says[field]
         }
       }
     }
