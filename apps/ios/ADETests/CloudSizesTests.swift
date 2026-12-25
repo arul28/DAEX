@@ -161,10 +161,10 @@ final class CloudSizesTests: XCTestCase {
       cloudSizeDiskRefusal(size, change: change, diskGb: diskGb, from: from)
     }
     XCTAssertNotNil(refusal(small, .restart, diskGb: 20, from: cloudShape(ofId: "c-4x8")))
-    XCTAssertNil(refusal(medium, .move, diskGb: 40, from: cloudShape(ofId: "vm-4x8")))
+    XCTAssertNil(refusal(small, .move, diskGb: 40, from: cloudShape(ofId: "vm-4x8")))
     // The computer's row said no kind: the change was told by the request's size.
     let unsaid = CloudComputerShape(type: nil, cpu: 4, memoryGb: 8)
-    XCTAssertNil(refusal(medium, .move, diskGb: 40, from: unsaid))
+    XCTAssertNil(refusal(small, .move, diskGb: 40, from: unsaid))
     XCTAssertNil(refusal(medium, .restart, diskGb: 40, from: unsaid), "same kind, no less memory: its disk stays")
     XCTAssertNotNil(refusal(small, .restart, diskGb: 40, from: unsaid))
   }
