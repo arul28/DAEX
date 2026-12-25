@@ -816,8 +816,6 @@ export function createBotTexting(deps: BotTextingDeps) {
   const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
-    // The end of a retry that no message started.
-    goOnWithout();
     for (const handed of state.handed) {
       // Until the turn is settled: below, or after a failure's wait.
       if (!handed.left && state.owed) handed.counted = true;
@@ -876,6 +874,10 @@ export function createBotTexting(deps: BotTextingDeps) {
       case "user_message":
         noteUserMessage(botId, event);
         return;
+      case "status":
+        // A retry can start with no message of its own.
+        if (event.turnStatus === "started") goOnWithout();
+        return;
       case "command_lifecycle": {
         const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
         if (!handed) return;
@@ -885,6 +887,8 @@ export function createBotTexting(deps: BotTextingDeps) {
         save();
         if (event.status !== "started" || !handed.left) return;
         endSnagWait();
+        // Claude outlived the failed turn, and so did the rest of its queue.
+        if (handed.passed) for (const other of state.handed) delete other.passed;
         if (handed.counted) startTyping(botId);
         else noteRead(botId);
         return;
