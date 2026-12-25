@@ -249,7 +249,11 @@ describe("unattended scheduled-work runaway cap", () => {
   it("keeps what the other of two brains paused, resumed, cancelled or added when it saves its own copy", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(START);
-    let state: ChatScheduledWorkState | null = storedState([wakeup()]);
+    let state: ChatScheduledWorkState | null = storedState([
+      wakeup(),
+      wakeup({ id: "unseen", sessionId: "session-3", fireAt: START + 30_000 }),
+      wakeup({ id: "listed", sessionId: "session-3", fireAt: START + 60 * 60_000 }),
+    ]);
     const brain = async () => {
       const fire = createFireMock();
       const scheduler = createChatScheduledWorkScheduler({
@@ -272,6 +276,17 @@ describe("unattended scheduled-work runaway cap", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       await second.scheduler.upsert(wakeup({ id: `other-${saves += 1}`, sessionId: "session-2", fireAt: START + 60 * 60_000 }));
     };
+
+    // Cancelled before it was due, with no save of the second brain between, and one its provider lists again.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await first.scheduler.cancel("unseen");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(second.fire).not.toHaveBeenCalled();
+    expect(stored("unseen")).toMatchObject({ status: "cancelled" });
+    await first.scheduler.cancel("listed");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await second.scheduler.upsert(wakeup({ id: "listed", sessionId: "session-3", fireAt: START + 60 * 60_000 }), { fromSnapshot: true });
+    expect(stored("listed")).toMatchObject({ status: "cancelled" });
 
     await first.scheduler.setSessionPaused("session-1", true);
     await first.scheduler.upsert(wakeup({ id: "wake-new", fireAt: START + 60 * 60_000 }));

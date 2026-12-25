@@ -758,7 +758,6 @@ export function createChatScheduledWorkScheduler(
   const cancelledElsewhere = (schedule: ChatScheduledWorkRecord, shared: ChatScheduledWorkRecord): boolean =>
     shared.status === "cancelled"
     && !isTerminal(schedule)
-    && !inFlight.has(schedule.id)
     && (shared.terminalAt ?? 0) > (schedule.armedAt ?? schedule.createdAt);
 
   /** Takes over what another brain paused, resumed or cancelled since this one last looked. */
@@ -1245,13 +1244,14 @@ export function createChatScheduledWorkScheduler(
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
         };
       }
-      // In multi-brain setups, sync the shared unattended ledger before the
-      // final rapid-cap check so a surviving brain taking over a chat sees
-      // fires another brain already delivered.
-      if (options.claimFire && countsTowardUnattendedCap(schedule)) {
+      // In multi-brain setups, another brain can have paused or cancelled this
+      // row since this one last looked. The shared unattended ledger is synced
+      // too, before the final rapid-cap check, so a surviving brain taking over
+      // a chat sees fires another brain already delivered.
+      if (options.claimFire) {
         try {
           const shared = normalizeState(await options.loadState());
-          adoptSharedUnattendedLedger(schedule.sessionId, shared);
+          if (countsTowardUnattendedCap(schedule)) adoptSharedUnattendedLedger(schedule.sessionId, shared);
           adoptSharedChanges(shared);
         } catch {
           // Best-effort refresh; fall back to local ledger if shared state cannot be read.
@@ -1323,7 +1323,8 @@ export function createChatScheduledWorkScheduler(
         armBusyDeferRetry(schedule);
         throw error;
       }
-      await emitTransition(schedule, "fired");
+      // A cancel of another brain is taken over by that save: this row then did not fire.
+      if ((schedule.status as ChatScheduledWorkStatus) === "fired") await emitTransition(schedule, "fired");
 
       // A cancel (a user message, a superseding schedule) can land inside those
       // awaits. The row is the durable record of intent; once it is cancelled,
@@ -1720,7 +1721,8 @@ export function createChatScheduledWorkScheduler(
         status: input.status ?? existing?.status ?? "scheduled",
         pausedFlag: input.pausedFlag ?? existing?.pausedFlag ?? false,
         lateFlag: input.lateFlag ?? existing?.lateFlag ?? false,
-        armedAt: now(),
+        // A provider's list only names the row again: that sets nothing, and undoes no cancel.
+        armedAt: upsertOptions?.fromSnapshot && existing && !isTerminal(existing) ? existing.armedAt : now(),
       };
       delete schedule.madeElsewhere;
       if (!isTerminal(schedule) && !(upsertOptions?.fromSnapshot && waitingIds.has(schedule.id))) startHere(schedule);
