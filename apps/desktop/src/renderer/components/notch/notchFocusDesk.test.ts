@@ -298,7 +298,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     const m1Nesting = buildWorkNesting([m1Running], { nowMs: NOW_MS, parentSessions });
     const m2Nesting = buildWorkNesting([m2Done], { nowMs: NOW_MS, parentSessions });
 
-    const crossGroupFolds = collectWorkGroupFocus({
+    const crossGroupFocus = collectWorkGroupFocus({
       rosters: [
         { sessions: [m1Running], filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
         { sessions: [m2Done], filingBuckets: m2Buckets, isLanePinned: () => false, nesting: m2Nesting },
@@ -307,7 +307,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       seenAtBySessionId: {},
       busySubagentParentIds,
       nowMs: NOW_MS,
-    }).foldsByGroupKey;
+    });
 
     // Running member on M1 folds M2's same-named group, suppressing premature Done while keeping atRest.
     const m2Folded = focusDesk({
@@ -318,13 +318,13 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       nowMs: NOW_MS,
       parentSessions,
       busySubagentParentIds,
-      groupFolds: crossGroupFolds,
+      groupFocus: crossGroupFocus,
     });
     expect(m2Folded.desk.has("m2-done")).toBe(false);
     expect(m2Folded.atRest.has("m2-done")).toBe(true);
 
     // Pinning M2's lane holds the cross-machine group unfolded across the union.
-    const pinnedGroupFolds = collectWorkGroupFocus({
+    const pinnedGroupFocus = collectWorkGroupFocus({
       rosters: [
         { sessions: [m1Running], filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
         { sessions: [m2Done], filingBuckets: m2Buckets, isLanePinned: (laneId) => laneId === "lane-m2", nesting: m2Nesting },
@@ -333,7 +333,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       seenAtBySessionId: {},
       busySubagentParentIds,
       nowMs: NOW_MS,
-    }).foldsByGroupKey;
+    });
     const m2Pinned = focusDesk({
       sessions: [m2Done],
       isPinned: (laneId) => laneId === "lane-m2",
@@ -342,7 +342,7 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
       nowMs: NOW_MS,
       parentSessions,
       busySubagentParentIds,
-      groupFolds: pinnedGroupFolds,
+      groupFocus: pinnedGroupFocus,
     });
     expect(m2Pinned.desk.has("m2-done")).toBe(true);
   });
@@ -525,5 +525,120 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     });
     expect(area.desk.has("child-g1")).toBe(true);
     expect(area.atRest.has("child-g1")).toBe(true);
+  });
+
+  it("excludes remote work-copy shells of a non-Lead Workstream Group from their lane and follows the remote group's fold state", () => {
+    const group = { id: "grp_remote_work", name: "Remote Work" };
+    const m1GroupChat = makeSession({
+      id: "chat-A",
+      laneId: "lane-m1",
+      runtimeState: "idle",
+      workGroup: group,
+    });
+    const m2RemoteShellRunning = makeSession({
+      id: "s2-remote-cli",
+      laneId: "lane-m2",
+      toolType: "claude",
+      chatSessionId: "remote:mac-1:chat-A",
+      runtimeState: "running",
+    });
+    const m2UngroupedDone = makeSession({
+      id: "m2-ungrouped-done",
+      laneId: "lane-m2",
+      runtimeState: "idle",
+    });
+    const m2LocalGroupChat = makeSession({
+      id: "local-grp-chat",
+      laneId: "lane-m2",
+      runtimeState: "idle",
+      workGroup: { id: "grp_local", name: "Local Group" },
+    });
+    const m2LocalAttachedCli = makeSession({
+      id: "local-attached-cli",
+      laneId: "lane-m2",
+      toolType: "claude",
+      chatSessionId: "local-grp-chat",
+      runtimeState: "running",
+    });
+
+    // Pass a remote-only `parentSessions` map (omitting M2's local sessions):
+    // both `s2-remote-cli` (parent on M1) and `local-attached-cli` (parent on M2)
+    // must enter `ownedOutsideLaneIds` so neither folds `lane-m2` or swallows
+    // `m2-ungrouped-done`.
+    const remoteOnlyParents = new Map<string, TerminalSessionSummary>([["chat-A", m1GroupChat]]);
+    const m2SwallowCheck = focusDesk({
+      sessions: [m2RemoteShellRunning, m2LocalGroupChat, m2LocalAttachedCli, m2UngroupedDone],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions: remoteOnlyParents,
+    });
+    expect(m2SwallowCheck.desk.has("m2-ungrouped-done")).toBe(true);
+    expect(m2SwallowCheck.desk.has("s2-remote-cli")).toBe(false);
+
+    // Asking remote shell on an unpinned lane holding unrelated running + Done
+    // work: `s2-remote-cli` stays out of `lane-m2`'s focus roster (so `lane-m2`
+    // stays folded and emits no spurious Done for `m2-ungrouped-done`), while
+    // cross-machine `groupFocus` rescues `s2-remote-cli` when Group G is unfolded
+    // and suppresses it off `desk` (preserving `atRest`) when Group G is folded.
+    const m2RemoteShellAsking = makeSession({
+      ...m2RemoteShellRunning,
+      pendingInputItemId: "ask-s2",
+      attentionRequestedAt: "2026-12-25T11:59:45.000Z",
+    });
+    const m2UnrelatedRunning = makeSession({
+      id: "m2-unrelated-run",
+      laneId: "lane-m2",
+      runtimeState: "running",
+    });
+    const m2Sessions = [m2RemoteShellAsking, m2UnrelatedRunning, m2UngroupedDone];
+    const evaluateWithM1 = (m1Sessions: readonly TerminalSessionSummary[]) => {
+      const union = [...m1Sessions, ...m2Sessions];
+      const parentSessions = new Map(union.map((session) => [session.id, session]));
+      const busySubagentParentIds = parentsWithAnyBusySubagents(union, NOW_MS);
+      const m1Buckets = effectiveSessionFilingBuckets(m1Sessions, NOW_MS);
+      const m2Buckets = effectiveSessionFilingBuckets(m2Sessions, NOW_MS);
+      const m1Nesting = buildWorkNesting(m1Sessions, { nowMs: NOW_MS, parentSessions });
+      const m2Nesting = buildWorkNesting(m2Sessions, { nowMs: NOW_MS, parentSessions });
+      const groupFocus = collectWorkGroupFocus({
+        rosters: [
+          { sessions: m1Sessions, filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
+          { sessions: m2Sessions, filingBuckets: m2Buckets, isLanePinned: () => false, nesting: m2Nesting },
+        ],
+        activeLeadIds: new Set(),
+        seenAtBySessionId: {},
+        busySubagentParentIds,
+        nowMs: NOW_MS,
+      });
+      return focusDesk({
+        sessions: m2Sessions,
+        isPinned: () => false,
+        seenAtBySessionId: {},
+        launching: new Map(),
+        nowMs: NOW_MS,
+        parentSessions,
+        busySubagentParentIds,
+        groupFocus,
+        filingBuckets: m2Buckets,
+        nesting: m2Nesting,
+        activeLeadIds: new Set(),
+      });
+    };
+
+    const unfoldedArea = evaluateWithM1([m1GroupChat]);
+    expect(unfoldedArea.desk.has("s2-remote-cli")).toBe(true);
+    expect(unfoldedArea.desk.has("m2-ungrouped-done")).toBe(false);
+
+    const m1SiblingRunning = makeSession({
+      id: "chat-B",
+      laneId: "lane-m1",
+      runtimeState: "running",
+      workGroup: group,
+    });
+    const foldedArea = evaluateWithM1([m1GroupChat, m1SiblingRunning]);
+    expect(foldedArea.desk.has("s2-remote-cli")).toBe(false);
+    expect(foldedArea.atRest.has("s2-remote-cli")).toBe(true);
+    expect(foldedArea.desk.has("m2-ungrouped-done")).toBe(false);
   });
 });
