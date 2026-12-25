@@ -1127,10 +1127,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     inFlight = false;
     const next = queuedContext;
     queuedContext = null;
-    if (!next) return;
-    // The read that just failed took none of this one's tries.
-    forgetFailedReads();
-    void refreshCloudSavedChats(next);
+    if (next) {
+      // The read that just failed took none of this one's tries.
+      forgetFailedReads();
+      void refreshCloudSavedChats(next);
+    }
   }
 }
 
