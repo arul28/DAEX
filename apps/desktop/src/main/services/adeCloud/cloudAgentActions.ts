@@ -348,27 +348,29 @@ function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"])
   };
 }
 
+// Serializes planWorkGroup -> host.start -> setParentWorkGroup per account+chat
+// across rebuilt action bundles so parallel cloud launches from an ungrouped
+// parent never split into two groups.
+const workGroupLaunchQueues = new Map<string, Promise<void>>();
+async function serializeWorkGroupLaunch<T>(queueKey: string, fn: () => Promise<T>): Promise<T> {
+  const previous = workGroupLaunchQueues.get(queueKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate, () => gate);
+  workGroupLaunchQueues.set(queueKey, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workGroupLaunchQueues.get(queueKey) === tail) {
+      workGroupLaunchQueues.delete(queueKey);
+    }
+  }
+}
+
 export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   const logger = deps.logger ?? {};
-  // Serializes planWorkGroup -> host.start -> setParentWorkGroup per calling chat
-  // so parallel cloud launches from an ungrouped parent never split into two groups.
-  const workGroupLaunchQueues = new Map<string, Promise<void>>();
-  const serializeWorkGroupLaunch = async <T>(chatSessionId: string, fn: () => Promise<T>): Promise<T> => {
-    const previous = workGroupLaunchQueues.get(chatSessionId) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const tail = previous.then(() => gate, () => gate);
-    workGroupLaunchQueues.set(chatSessionId, tail);
-    await previous.catch(() => undefined);
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (workGroupLaunchQueues.get(chatSessionId) === tail) {
-        workGroupLaunchQueues.delete(chatSessionId);
-      }
-    }
-  };
 
   const readMachines = async (): Promise<CloudMachinesResult> => {
     const result = await deps.machines.list();
@@ -1366,8 +1368,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           }
           return started;
         };
+        const workGroupQueueKey = `${deps.accountScope?.() ?? ""}\0${chatSessionId ?? ""}`;
         const started = canInheritWorkGroup && chatSessionId
-          ? await serializeWorkGroupLaunch(chatSessionId, runStart)
+          ? await serializeWorkGroupLaunch(workGroupQueueKey, runStart)
           : await runStart();
         if (externalStarter) {
           rememberExternalLaunchStarter(launchId, externalStarter);

@@ -1419,8 +1419,8 @@ function rowSignature(source: ChatLaunchRowSource): string {
     source.pendingWorkGroup ? "pending-wg" : "",
     s.startedAt,
     // What decides whether the roster lists a stand-in row (`shouldListChatLaunchRow`,
-    // `chatLaunchAwaitsHostRow`).
-    s.phase === "cancelled" ? "cancelled" : "live",
+    // `chatLaunchAwaitsHostRow`) and its failed vs running status.
+    s.phase === "cancelled" ? "cancelled" : s.phase === "failed" ? "failed" : "live",
     s.sessionCreated ? "created" : "reserved",
     isChatLaunchPending(s) ? "pending" : "started",
     isChatLaunchSucceeded(s) ? "succeeded" : "unsucceeded",

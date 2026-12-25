@@ -99,6 +99,7 @@ export function buildChatLaunchSessionRow(
   const toolType = chatToolTypeForProvider(launchProvider(snapshot));
   const title = snapshot.title?.trim() || snapshot.prompt.displayText?.trim() || snapshot.prompt.text.trim() || "New chat";
   const effectiveWorkGroup = pendingWorkGroup ? pendingWorkGroup.workGroup : snapshot.workGroup;
+  const failed = snapshot.phase === "failed";
   return {
     id: snapshot.sessionId ?? snapshot.launchId,
     laneId: snapshot.laneId,
@@ -110,7 +111,7 @@ export function buildChatLaunchSessionRow(
     goal: snapshot.prompt.text || null,
     toolType,
     title,
-    status: "running",
+    status: failed ? "failed" : "running",
     startedAt: snapshot.startedAt,
     endedAt: null,
     archivedAt: null,
@@ -121,7 +122,7 @@ export function buildChatLaunchSessionRow(
     lastOutputPreview: null,
     lastActivityAt: snapshot.updatedAt,
     summary: null,
-    runtimeState: "running",
+    runtimeState: failed ? "exited" : "running",
     resumeCommand: null,
     resumeMetadata: null,
     chatSessionId: null,

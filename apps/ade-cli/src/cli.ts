@@ -14445,10 +14445,11 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
       continue;
     }
     if (key === "workGroup") {
-      const chatCreate = (launchArgs.chat as JsonObject).create as JsonObject;
-      const inputChatCreate = isRecord(input.chat) && isRecord(input.chat.create) ? input.chat.create : null;
-      if (!inputChatCreate || !("workGroup" in inputChatCreate)) {
-        chatCreate.workGroup = value;
+      if (isRecord(launchArgs.chat) && isRecord(launchArgs.chat.create)) {
+        const inputChatCreate = isRecord(input.chat) && isRecord(input.chat.create) ? input.chat.create : null;
+        if (!inputChatCreate || !("workGroup" in inputChatCreate)) {
+          launchArgs.chat.create.workGroup = value;
+        }
       }
       continue;
     }

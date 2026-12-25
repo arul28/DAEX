@@ -2308,6 +2308,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       if (!sessionId) continue;
       let realRow: TerminalSessionSummary | null = null;
       let targetBinding: OpenProjectBinding | null = null;
+      let fromLookup = false;
       const localRow = hostSessions.find((row) => row.id === sessionId) ?? null;
       if (localRow) {
         realRow = localRow;
@@ -2325,6 +2326,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         if (!realRow && source.hostRow) {
           realRow = source.hostRow;
           targetBinding = source.binding;
+          fromLookup = true;
         }
       }
       if (!realRow) continue;
@@ -2334,18 +2336,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         flushingLaunchWorkGroupsRef.current.delete(launchId);
         continue;
       }
-      const desiredKey = JSON.stringify(desired ?? null);
-      if (flushingLaunchWorkGroupsRef.current.get(launchId) === desiredKey) continue;
-      flushingLaunchWorkGroupsRef.current.set(launchId, desiredKey);
+      const desiredJson = JSON.stringify(desired ?? null);
+      const flushKey = `${fromLookup ? "lookup" : "listed"}:${desiredJson}`;
+      if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) continue;
+      flushingLaunchWorkGroupsRef.current.set(launchId, flushKey);
       void writeWorkGroupAssignments(
         [{ sessionId, binding: targetBinding, currentGroup: realRow.workGroup ?? null }],
         desired,
       ).finally(() => {
+        // When found only via a single off-page lookup (`hostRow`), keep the
+        // pending overlay and lookup dedupe key until the real row is listed so
+        // the stale `hostRow` does not briefly jump back to the old group.
+        if (fromLookup) return;
         const currentPending = getChatLaunchPendingWorkGroup(launchId);
-        if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredKey) {
+        if (currentPending && JSON.stringify(currentPending.workGroup ?? null) === desiredJson) {
           clearChatLaunchPendingWorkGroup(launchId);
         }
-        if (flushingLaunchWorkGroupsRef.current.get(launchId) === desiredKey) {
+        if (flushingLaunchWorkGroupsRef.current.get(launchId) === flushKey) {
           flushingLaunchWorkGroupsRef.current.delete(launchId);
         }
       });

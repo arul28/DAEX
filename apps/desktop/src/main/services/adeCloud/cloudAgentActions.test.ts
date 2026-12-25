@@ -402,9 +402,11 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(malformed.workGroupPlanCalls).toEqual([]);
     });
 
-    it("serializes parallel cloud launches from an ungrouped parent so both share one minted Workstream Group", async () => {
+    it("serializes parallel cloud launches from an ungrouped parent across rebuilt action bundles so both share one minted Workstream Group", async () => {
       let parentGroup: SessionWorkGroup | null = null;
       let parentTitle = "Initial title";
+      let firstStartEntered!: () => void;
+      const firstStarted = new Promise<void>((resolve) => { firstStartEntered = resolve; });
       let releaseFirstStart!: () => void;
       const firstStartWaiting = new Promise<void>((resolve) => { releaseFirstStart = resolve; });
       const starts: Array<{ launchId: string; workGroup: unknown }> = [];
@@ -412,6 +414,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       let startCalls = 0;
       const deps: CloudAgentActionDeps = {
         ...base.deps,
+        accountScope: () => "acct_parallel_wg",
         laneLaunch: () => ({
           status: async () => null,
           cancel: async () => null,
@@ -425,6 +428,7 @@ describe("ADE Cloud agent actions: approvals", () => {
             if (currentCall === 1) {
               // Parent gets retitled while the first start is still in flight.
               parentTitle = "Better AI title";
+              firstStartEntered();
               await firstStartWaiting;
             }
             return {
@@ -445,16 +449,19 @@ describe("ADE Cloud agent actions: approvals", () => {
           },
         },
       };
-      const { actions } = buildCloudAgentActionsBundle(deps);
-      const first = actions.lane_launch!({
+      // Each RPC call builds a fresh bundle; serialization must hold across bundles.
+      const bundleA = buildCloudAgentActionsBundle(deps);
+      const bundleB = buildCloudAgentActionsBundle(deps);
+      const first = bundleA.actions.lane_launch!({
         ...chatLaunchWith({}, { launchId: "11111111-1111-4111-8111-111111111111" }),
         approval: agent,
       } as never);
-      const second = actions.lane_launch!({
+      await firstStarted;
+      const second = bundleB.actions.lane_launch!({
         ...chatLaunchWith({}, { launchId: "22222222-2222-4222-8222-222222222222" }),
         approval: agent,
       } as never);
-      // Let both calls finish approval and enter the start queue before releasing the first start.
+      // Let the second launch reach the queue before releasing the first start.
       await Promise.resolve();
       await Promise.resolve();
       releaseFirstStart();
