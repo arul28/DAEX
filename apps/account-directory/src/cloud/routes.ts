@@ -178,6 +178,9 @@ import { routeUpstream } from "./upstream";
 import {
   accountComputerCount,
   accountComputerCountSql,
+  accountDiskGb,
+  accountDiskLimitOf,
+  accountDiskSql,
   boughtPlanIdOf,
   cloudOffers,
   computerLimitOf,
@@ -541,6 +544,28 @@ function growRefusal(size: CloudSize, diskGb: number): Refused | null {
 function holdRefusal(source: Pick<ComputerRow, "type" | "cpu" | "memory_gb">, size: CloudSize, diskGb: number): Refused | null {
   if (diskGb <= size.diskMaxGb || keepsItsDisk(source, size)) return null;
   return diskRefusal("disk_limit", `This computer's disk is ${diskGb} GB, more than a ${size.label} computer holds (${size.diskMaxGb} GB). Pick a bigger size.`, "tier_limit", "tier_limit");
+}
+
+/**
+ * Past the disk the Free plan has for all of an account's computers together
+ * (`accountDiskLimitOf`). `diskGb` is what a new computer would hold, or what
+ * `computerId` would after its grow. A move is never asked: it replaces its
+ * computer's disk. Nor is a Mac: its drive is outside the plan's disk.
+ */
+async function planDiskRefusal(env: CloudEnv, account: AccountRow, diskGb: number, computerId = ""): Promise<Refused | null> {
+  const limitGb = accountDiskLimitOf(account);
+  if (limitGb == null) return null;
+  const totalGb = await accountDiskGb(env, account.user_id, computerId) + diskGb;
+  if (totalGb <= limitGb) return null;
+  logCloud("cloud.plan_disk_reached", { userId: account.user_id, limitGb, totalGb });
+  return diskRefusal("disk_limit", `The Free plan has ${limitGb} GB of disk for all your cloud computers together, and this would take ${totalGb} GB. Free up a computer from another lane, delete a lane, or move to a paid plan.`, "plan_disk", "plan_disk");
+}
+
+/** `planDiskRefusal`'s rule inside the write that takes the disk, so two requests at once can't both take the last of it. */
+function planDiskGuard(account: AccountRow, diskGb: number, computerId = ""): { sql: string; binds: unknown[] } {
+  const limitGb = accountDiskLimitOf(account);
+  return limitGb == null ? { sql: "", binds: [] }
+    : { sql: `and ${accountDiskSql("?", { except: true })} + ? <= ?`, binds: [account.user_id, computerId, diskGb, limitGb] };
 }
 
 /** A shape kept only for the computers that run at it (`isLegacySize`): this one doesn't, so it can't change to it. */
@@ -1065,6 +1090,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       binds: [args.moveFromInstanceId, deleteClaimCutoff(args.now)],
     }
     : { sql: "", binds: [] };
+  const addsDisk = args.moveFromInstanceId == null && args.size.type !== "mac";
+  const diskGuard = addsDisk ? planDiskGuard(account, args.diskGb) : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
     insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, name, status, status_changed_at, last_awake_at, created_at, moving_from, channel,
       lane_id, lane_name, lane_project_origin, lane_branch, ad_full_milli, ad_first_proof)
@@ -1078,6 +1105,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       ${botGuard.sql}
       ${runnerGuard.sql}
       ${proofGuard.sql}
+      ${diskGuard.sql}
   `).bind(
     pendingId, account.user_id, args.requestId, args.size.type, args.size.cpu, args.size.memoryGb, args.diskGb, rate,
     args.templateVersion, args.name, args.now, args.now, args.now, args.moveFromInstanceId, args.channel,
@@ -1092,6 +1120,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     ...botGuard.binds,
     ...runnerGuard.binds,
     ...proofGuard.binds,
+    ...diskGuard.binds,
   );
   // Its bot and runner links, in the same batch (`cloud_computers` is at D1's column cap).
   const batchStatements: D1PreparedStatement[] = [insert];
@@ -1149,6 +1178,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (await accountComputerCount(env, account.user_id, args.now, args.moveFromInstanceId, hideMacs) >= computerLimitOf(account)) {
     return { ok: false, ...await computerLimitRefusal(env, account, args.now) };
   }
+  const overDisk = addsDisk ? await planDiskRefusal(env, account, args.diskGb) : null;
+  if (overDisk) return { ok: false, ...overDisk };
   // What's left: the computer to move started a resize, an update, a delete or another move meanwhile.
   const source = args.moveFromInstanceId ? await ownedComputer(env, account.user_id, args.moveFromInstanceId) : null;
   const response = (source?.idle_deleting_at ?? 0) >= deleteClaimCutoff(args.now) ? computerDeleting(source!) : source?.update_state === "updating" ? fail("update_in_progress", new CloudUpdateInProgressError().message, 409)
@@ -1887,7 +1918,8 @@ async function planFork(
   if (requestedDisk < computer.disk_gb) return no(badRequest("A copy's disk can't be smaller than the original's."));
   if (requestedDisk !== computer.disk_gb && requestedDisk % DISK_STEP_GB !== 0) return no(badDiskStep());
   // A copy holds the whole disk of its original, one over today's cap too; it never starts any bigger than that.
-  const tooBig = requestedDisk === computer.disk_gb ? holdRefusal(computer, size, requestedDisk) : growRefusal(size, requestedDisk);
+  const tooBig = (requestedDisk === computer.disk_gb ? holdRefusal(computer, size, requestedDisk) : growRefusal(size, requestedDisk))
+    ?? await planDiskRefusal(env, account, requestedDisk);
   if (tooBig) return no(refuse(tooBig));
   return { ok: true, plan: { account, size, soft, diskGb: requestedDisk, track, refuse } };
 }
@@ -2103,7 +2135,6 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     if (isMeteredStatus(computer.status) && body.computerIdle !== true) {
       return fail("computer_busy", "A disk can only grow while the computer is idle.", 409);
     }
-    // There is no account-wide disk (Pricing v2): only this size's own maximum, checked above.
     // Already this size on the row: a retry, whose room is already held.
     if (nextDisk !== computer.disk_gb && await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantGrowDisk(), refusal: "owner_limit" });
   } else {
@@ -2116,14 +2147,21 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   // answer was lost, or another resize on its way), so of two that read the same row the second is refused here.
   const before = { diskGb: computer.disk_gb, reservedAt: computer.disk_reserved_at ?? null, confirmedGb: computer.disk_confirmed_gb ?? null };
   const claimedDisk = nextDisk === currentDisk ? before.diskGb : nextDisk;
+  // Not a retry of a grow already on the row: its room is held.
+  const addsDisk = nextDisk !== currentDisk && nextDisk > before.diskGb;
+  const diskGuard = addsDisk ? planDiskGuard(account, nextDisk, computer.instance_id) : { sql: "", binds: [] };
   const claimed = await env.DB.prepare(`
     update cloud_computers set disk_gb = ?, disk_reserved_at = ?, disk_confirmed_gb = coalesce(disk_confirmed_gb, disk_gb)
     where instance_id = ? and deleted_at is null and disk_gb = ? and disk_reserved_at is ? and ${freeOfJobs}
-  `).bind(claimedDisk, now, computer.instance_id, before.diskGb, before.reservedAt).run();
+      ${diskGuard.sql}
+  `).bind(claimedDisk, now, computer.instance_id, before.diskGb, before.reservedAt, ...diskGuard.binds).run();
   if (claimed.meta.changes !== 1) {
     const since = await ownedComputer(env, computer.user_id, computer.instance_id);
     if (!since) return notFound();
-    return await inJob() ?? (since.disk_reserved_at != null && since.disk_reserved_at !== before.reservedAt ? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409) : diskChanged());
+    const busy = await inJob() ?? (since.disk_reserved_at != null && since.disk_reserved_at !== before.reservedAt ? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409) : null);
+    if (busy) return busy;
+    const overDisk = addsDisk ? await planDiskRefusal(env, account, nextDisk, computer.instance_id) : null;
+    return overDisk ? refuse(overDisk) : diskChanged();
   }
 
   const resize: { cpu: number; memory: number; disk?: number } = { cpu: size.cpu, memory: size.memoryGb };

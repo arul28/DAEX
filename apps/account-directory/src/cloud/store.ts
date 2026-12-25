@@ -7,6 +7,7 @@ import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
   FREE_INCLUDED_MILLI,
+  FREE_PLAN_DISK_GB,
   PAID_PLAN_RANK,
   computeCostMicrosFor,
   isPaidPlanId,
@@ -2178,6 +2179,14 @@ export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_pla
 }
 
 /**
+ * The most disk the account's computers may hold together
+ * (`accountDiskSql`), or null for no limit: only the Free plan has one. It
+ * follows the plan the computer limit does, so a `past_due` account has none.
+ */
+export const accountDiskLimitOf = (account: Parameters<typeof computerLimitPlanOf>[0]): number | null =>
+  computerLimitPlanOf(account) === "free" ? FREE_PLAN_DISK_GB : null;
+
+/**
  * SQL for how many computers count toward the computer limit, as a scalar
  * subquery for the account named by `userIdSql` (a `?` or a column), and the
  * `binds` for its other `?`s, in order after `userIdSql`'s own. `moveFrom` is
@@ -2298,8 +2307,8 @@ export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_statu
  * Run once the provider has made every change that adds disk (a reservation
  * alone counts nothing), after every plan change, and when a move runs past
  * `MOVE_GRACE_MS`; the daily run writes each day's starting row. The rows
- * feed the owner's cost report only: there is no account-wide disk and no
- * extra disk since Pricing v2, so `plan_gb` and `billable` are always 0 (the
+ * feed the owner's cost report only: no plan's disk is billed and no extra
+ * disk is sold since Pricing v2, so `plan_gb` and `billable` are always 0 (the
  * columns stay for the days billed before). A day counts as free use (`free`)
  * only if the account was on free rules at every write, so a paid account
  * that drops to free mid-day doesn't charge its paid peak to free use.

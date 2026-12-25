@@ -862,11 +862,12 @@ export function cloudDiskGrowRefusedWayOut(
   reason: string | null | undefined,
   exactReason?: string | null,
 ): string | null {
-  // There is no plan or account disk: a size's own disk maximum
-  // (`tier_limit`) stops a grow, or ADE Cloud can't grow disks right now.
+  // A size's own disk maximum (`tier_limit`) stops a grow, the Free plan's for
+  // all its computers together (`plan_disk`), or ADE Cloud can't grow disks right now.
   const value = exactReason || reason;
   if (!value) return null;
   if (value === "tier_limit") return "This size can't have a bigger disk. Move it to a bigger size.";
+  if (value === "plan_disk") return "Your cloud computers are at the Free plan's disk limit. Free up space on this one, delete a lane you don't use, or move to a paid plan.";
   if (value === "unavailable") return `${BRAND.CLOUD_NAME} can't grow it right now.`;
   return "Free up space on it, or move it to a bigger size.";
 }

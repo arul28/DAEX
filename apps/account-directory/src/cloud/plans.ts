@@ -264,8 +264,8 @@ export const SNAPSHOT_MIN_HEADROOM_GB = 2;
 /**
  * Pure: the disk a new computer starts at. 4 GB, or the disk this
  * repository's setup grew to before (`rememberedGb`, `cloud_repo_disks`),
- * in whole steps, inside the size's limit (there is no account-wide disk
- * since Pricing v2). What doesn't fit starts at the most that does.
+ * in whole steps, inside the size's limit. What doesn't fit starts at the
+ * most that does.
  */
 export function setupStartDiskGb(size: Pick<CloudSize, "diskMaxGb">, rememberedGb: number | null | undefined): number {
   if (typeof rememberedGb !== "number" || !Number.isFinite(rememberedGb)) return DISK_ON_CREATE_GB;
@@ -305,8 +305,9 @@ export function snapshotStartDiskGb(
  * how many cloud computers the account may have, asleep or not; hours
  * (credits: Medium-hours) are a month's, and the ADE Cloud iPhone draws from
  * them at one credit a minute (`credits.ts`).
- * Small computers never use hours. There is no account-wide disk: each size
- * has its own maximum, and the idle cleanup deletes unused computers. A
+ * Small computers never use hours. Each size has its own disk maximum, Free
+ * has one for the whole account too (`FREE_PLAN_DISK_GB`), and the idle
+ * cleanup deletes unused computers. A
  * hidden safety cap still holds how many are awake at once
  * (`AWAKE_COMPUTER_CAP`). `extraHourCents` is what a credit past the plan
  * costs; null on the free plan, where
@@ -319,6 +320,14 @@ export const CLOUD_PLANS: Readonly<Record<CloudPlanId, CloudPlanTerms>> = {
   pro: { label: "Pro", includedMilli: 600_000, computerLimit: 10, priceUsd: 20, extraHourCents: 4, outsideAgents: true },
   max: { label: "Max", includedMilli: 2_000_000, computerLimit: 20, priceUsd: 50, extraHourCents: 4, outsideAgents: true },
 };
+
+/**
+ * The most disk a Free account's cloud computers hold together
+ * (`accountDiskLimitOf`): disk bills while they sleep, too. Only new disk is
+ * held to it (a new computer, a copy, a disk grow), so an account already
+ * over it keeps what it has. Paid and gifted plans have no such limit.
+ */
+export const FREE_PLAN_DISK_GB = 60;
 
 /** A plan as `CLOUD_PLANS` holds it, with its name on this server's own pages; the catalog adds what older builds read (`diskGb`). */
 export type CloudPlanTerms = Required<Omit<CloudPlanFacts, "diskGb">> & { label: string };

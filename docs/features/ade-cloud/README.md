@@ -723,7 +723,13 @@ Medium-hour; the person sees credits.
   - To list the four new sizes: set `offered: true` on their rows in `plans.ts`.
     `cloudTiers.test.ts` and the website's `pricingView.test.ts` already run with all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
-  `tier_limit`); no extra disk is sold. A computer whose disk is over its
+  `tier_limit`); no extra disk is sold. **On Free**, all of the account's
+  computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
+  create, a copy or a disk grow past it is refused (`disk_limit`, `plan_disk`),
+  inside the same write that takes the disk. Computers from before the limit, or
+  from a paid plan, stay as they are; a move goes, as it replaces its computer's
+  disk; Macs don't count. Paid and gifted plans, `past_due` included, have no
+  such limit. The owner's daily report lists Free accounts over it. A computer whose disk is over its
   size's maximum (from before the maximum came down) keeps it: it can't grow
   further, a copy of it holds the same disk, and it can change to any size of
   its own kind with no less memory, or from `vm-4x32` down to X-Large

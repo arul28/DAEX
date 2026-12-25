@@ -751,8 +751,13 @@ account bearer. The plan rules, hours, disk and cleanups are in
 - A create ignores the client's template and uses the channel's image in
   `cloud_settings` (an exact `ade@N`). Sizes are those in
   `src/cloud/plans.ts` (`askedSize`; a `legacy` one is refused, except for a lane kept without the computer that had it); disk is 4 GB on create (or the repository's
-  remembered setup disk), and grows to the size's `diskMaxGb`: there is no
-  account-wide disk and no extra disk (Pricing v2). Each plan allows a
+  remembered setup disk), and grows to the size's `diskMaxGb`; no extra disk
+  is sold (Pricing v2). A Free account's computers hold 60 GB together, asleep
+  or not (`FREE_PLAN_DISK_GB`): a create, a copy or a grow past it is 403
+  `disk_limit` with the reason `plan_disk`, checked in the same write that takes
+  the disk. What the account has already stays, and a move goes (it replaces its
+  computer's disk). Paid and gifted plans, `past_due` included, have no such
+  limit. Each plan allows a
   number of computers (`computerLimit`: Free 2, Plus 3, Pro 10, Max 20);
   asleep ones count. `reserveComputer` counts them in its one conditional
   insert (pending reservations until they time out; a move's pair once), so

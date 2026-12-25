@@ -11,14 +11,14 @@ import { handleCloudRequest, linuxTimedWakeCheck } from "../src/cloud/routes";
 import { loadAccount, statusChangeStatements, type ComputerRow } from "../src/cloud/store";
 import { runCloudWakes } from "../src/cloudWake";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
-import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OTHER, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 /**
  * What keeps the free tier from costing DAEX without end, through the real
  * routes and migrations: the caps on DAEX's own model key, the no-ads pause,
- * the network rules, and the idle clock a schedule can't move. Only the
- * network is faked.
+ * the network rules, the disk its computers hold together, and the idle clock a
+ * schedule can't move. Only the network is faked.
  */
 
 let clock = NOW;
@@ -152,6 +152,102 @@ describe("free computers", () => {
       }), { DB: harness.DB, CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${secret.toString("base64")}`, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as never);
     }
     expect(harness.rows("select user_id from cloud_signup_ips")).toEqual([{ user_id: "user_by_email" }]);
+  });
+});
+
+describe("the Free plan's 60 GB of disk", () => {
+  const PLUS: Row = { plan: "paid", paid_plan: "plus", stripe_customer_id: "cus_1", stripe_subscription_id: "sub_1", stripe_status: "active" };
+  const XLARGE = { cpu: 4, memory: 16 };
+  const held = () => harness.rows("select instance_id, disk_gb from cloud_computers where user_id = ? and deleted_at is null order by instance_id", OWNER);
+
+  /** The account, past the GitHub rule, with one asleep X-Large per disk; the first is `INSTANCE`. */
+  function seedDisks(plan: Row, disks: number[]): void {
+    Object.assign(harness.env, { CLOUD_LAUNCH_JOIN_KEY: "join-key-test", WEB_CLIENT_ORIGIN: "https://app.ade.test" });
+    harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+    harness.insert("cloud_free_github_claims", { github_user_id: 77, user_id: OWNER, claimed_at: NOW - DAY });
+    seedAccount(harness, OWNER, plan);
+    disks.forEach((disk, index) => {
+      const id = index ? `other${index}` : INSTANCE;
+      seedComputer(harness, { instance_id: id, type: "vm", cpu: 4, memory_gb: 16, disk_gb: disk, status: "stopped", awake_since: null });
+      Object.assign(provide(harness, id, "stopped"), { type: "vm", resources: { ...XLARGE, disk } });
+    });
+  }
+
+  const post = (url: string, body: Row) => harness.send(OWNER, "POST", url, body);
+  const resize = (body: Row) => post(`/cloud/instances/${INSTANCE}/resize`, { ...XLARGE, ...body });
+  /** A Small starts at 4 GB; a grow asks for one step, 4 GB more. */
+  const asks = {
+    create: () => post("/cloud/instances", { type: "default", resources: { cpu: 2, memory: 4 } }),
+    launch: () => post("/cloud/launches", {
+      launchId: "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a11", kind: "chat", sizeId: "small", project: { origin: "https://github.com/acme/widgets" },
+      lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" }, chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Go on." },
+    }),
+    copy: () => post(`/cloud/instances/${INSTANCE}/fork`, {}),
+    grow: () => resize({ disk: Number(computer(harness).disk_gb) + 4 }),
+    // The grow is on the row already, and its answer was lost: the provider still has the smaller disk.
+    "grow again": () => {
+      const disk = Number(computer(harness).disk_gb);
+      harness.exec("update cloud_computers set disk_reserved_at = ?, disk_confirmed_gb = ? where instance_id = ?", NOW - MINUTE, disk - 4, INSTANCE);
+      harness.net.instances.get(INSTANCE)!.resources = { ...XLARGE, disk: disk - 4 };
+      return resize({ disk });
+    },
+    "size change": () => resize({ cpu: 4, memory: 8 }),
+    move: () => post("/cloud/instances", { type: "vm", resources: XLARGE, moveFromInstanceId: INSTANCE }),
+  };
+
+  it.each<[string, Row, number[], keyof typeof asks, number, number?]>([
+    ["a new computer that just fits", {}, [56], "create", 201],
+    ["a new computer past it", {}, [60], "create", 403, 64],
+    ["a new lane past it", {}, [60], "launch", 403, 64],
+    ["a copy past it", {}, [32], "copy", 403, 64],
+    ["a disk grow that just fits", {}, [40, 16], "grow", 200],
+    ["a disk grow past it", {}, [44, 16], "grow", 403, 64],
+    // What an account from before the limit has goes on working.
+    ["a size change of an account already over it", {}, [48, 16], "size change", 200],
+    ["a move by an account already over it", {}, [48, 16], "move", 201],
+    ["a retried grow by an account already over it", {}, [48, 16], "grow again", 200],
+    ["a new computer on Plus", PLUS, [60], "create", 201],
+    ["a new lane on Plus", PLUS, [60], "launch", 201],
+    ["a disk grow on Plus", PLUS, [44, 16], "grow", 200],
+    ["a disk grow on Plus with a failed payment", { ...PLUS, stripe_status: "past_due" }, [44, 16], "grow", 200],
+    ["a disk grow on a gifted plan", { comp_plan: "pro" }, [44, 16], "grow", 200],
+  ])("%s", async (_label, plan, disks, ask, status, wouldBe) => {
+    seedDisks(plan, disks);
+    const before = held();
+
+    const response = await asks[ask]();
+
+    expect(response.status).toBe(status);
+    const changes = providerCalls(harness, /POST .*\/(instances|fork|resize)$/);
+    expect(changes).toHaveLength(status === 403 ? 0 : 1);
+    if (status !== 403) return;
+    const { error } = (await response.json()) as { error: Row };
+    expect(error).toMatchObject({ code: "disk_limit", reason: "plan_disk" });
+    expect(error.message).toMatch(new RegExp(`\\b60 GB\\b.*\\b${wouldBe} GB\\b`));
+    expect([held(), harness.rows("select launch_id from cloud_launches")]).toEqual([before, []]);
+  });
+
+  it("a grow and a new computer asked for at once can't both take the last of it", async () => {
+    seedDisks({}, [56]);
+
+    const answers = await Promise.all([asks.grow(), asks.create()]);
+
+    expect(answers.filter((answer) => answer.status === 403)).toHaveLength(1);
+    expect(held().reduce((sum, row) => sum + Number(row.disk_gb), 0)).toBe(60);
+  });
+
+  it("the owner's daily report lists a Free account over it, not one at it nor a paid one", async () => {
+    Object.assign(harness.env, { RESEND_API_KEY: "resend-key", CLOUD_ALERT_EMAIL: "owner@example.test" });
+    seedDisks({}, [44, 16]);
+    for (const [userId, plan] of [[OTHER, {}], ["user_plus", PLUS]] as const) {
+      seedAccount(harness, userId, plan);
+      for (const disk of [48, 16]) seedComputer(harness, { user_id: userId, instance_id: `${userId}-${disk}`, disk_gb: disk, status: "stopped", awake_since: null });
+    }
+
+    await runDailyCostReport(harness.env, new Date(NOW - DAY).toISOString().slice(0, 10));
+
+    const report = String(providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).at(-1)?.body?.text ?? "");
+    expect(report.match(/Free account \S+ holds \d+ GB of disk/g)).toEqual([`Free account ${OTHER} holds 64 GB of disk`]);
   });
 });
 
