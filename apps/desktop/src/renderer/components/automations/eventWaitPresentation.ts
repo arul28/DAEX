@@ -19,6 +19,7 @@ export function eventWaitConditions(event: string): {
   /** The PRs or issues to wait for. A PR or issue that isn't open yet has no number to name. */
   numbers: "PR" | "issue" | null;
   targetBranch: boolean;
+  workflowRun: boolean;
   issue: boolean;
   state: boolean;
 } {
@@ -27,6 +28,7 @@ export function eventWaitConditions(event: string): {
   return {
     numbers: opens ? null : pr ? "PR" : event.startsWith("github.issue_") ? "issue" : null,
     targetBranch: pr && event !== "github.pr_commented",
+    workflowRun: event === "github.workflow_run_completed",
     issue: event === "linear.comment_created" || (event.startsWith("linear.issue_") && event !== "linear.issue_created"),
     state: event === "linear.issue_status_changed",
   };
@@ -69,12 +71,30 @@ function joinRefs(numbers: readonly number[], word: "and" | "or"): string {
   return refs.length === 1 ? refs[0]! : `${refs.slice(0, -1).join(", ")} ${word} ${refs[refs.length - 1]}`;
 }
 
-type WaitCondition = Pick<CreateEventWaitArgs, "event" | "numbers" | "match" | "targetBranch" | "issue" | "state">;
+type WaitCondition = Pick<
+  CreateEventWaitArgs,
+  "event" | "numbers" | "match" | "targetBranch" | "runId" | "workflow" | "branch" | "sha" | "issue" | "state"
+>;
 
 /** "When PRs #12 and #14 are all merged". Sentence case, no trailing punctuation. */
 export function eventWaitSentence(wait: WaitCondition): string {
   const clause = CLAUSES[wait.event];
   if (clause) return `When ${clause}`;
+  if (wait.event === "github.workflow_run_completed") {
+    const subject = wait.runId && wait.workflow
+      ? `workflow ${wait.workflow} (run #${wait.runId})`
+      : wait.runId
+        ? `workflow run #${wait.runId}`
+        : wait.workflow
+          ? `workflow ${wait.workflow}`
+          : "a workflow run";
+    const parts = [
+      subject,
+      wait.branch ? `on ${wait.branch}` : null,
+      wait.sha ? `at ${wait.sha.slice(0, 7)}` : null,
+    ].filter(Boolean);
+    return `When ${parts.join(" ")} completes`;
+  }
   const predicate = PREDICATES[wait.event];
   // An event a newer computer knows and this one does not.
   if (!predicate) return `On ${eventLabel(wait.event)}`;

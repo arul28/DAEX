@@ -5622,7 +5622,7 @@ export type CloudEventWakesRequest = {
   waitFilters?: Record<string, RoutineEventFilter[]>;
 };
 /** Topics actually installed, with explicit support for wait restrictions and expiry. */
-export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1; workflowRunWaits?: true };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is

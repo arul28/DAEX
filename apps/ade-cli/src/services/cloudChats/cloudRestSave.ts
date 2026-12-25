@@ -1053,20 +1053,45 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     if (!confirmed && !(part && state.wholeListOf.events === instanceId) && forgetInstalled()) {
       // One attempt per natural rest save. Failure never starts a timer,
       // keeps the computer awake, or falls back to an unfiltered topic.
+      const needsWaitSupport = Object.values(filters).some(list => list.some(filter => filter.waitUntil));
+      const needsWorkflowRunWaitSupport = Object.values(filters).some(list =>
+        list.some(filter => filter.waitUntil && filter.type === "github.workflow_run_completed"));
       try {
         const response = await api.putEventWakes(instanceId, topics, filters);
         const installed = Array.isArray(response?.topics) ? response.topics : null;
-        const needsWaitSupport = Object.values(filters).some(list => list.some(filter => filter.waitUntil));
         confirmed = installed !== null && installed.length === topics.length && topics.every(topic => installed.includes(topic))
-          && (!needsWaitSupport || response?.waitFilterVersion === 1);
+          && (!needsWaitSupport || response?.waitFilterVersion === 1)
+          && (!needsWorkflowRunWaitSupport || response?.workflowRunWaits === true);
         if (confirmed) {
           state.eventWakes = topics;
           state.eventWakesDigest = digest;
         } else {
           logger.warn("cloud.rest_save_event_wakes_unconfirmed", { requested: topics.length, accepted: installed?.length ?? 0 });
         }
-      } catch {
+      } catch (error) {
         failed = true;
+        // During a rolling deploy, an older directory rejects `github.workflow_run_completed`
+        // with 400. Register all other topics/waits cleanly and leave coverage unconfirmed.
+        const status = typeof error === "object" && error !== null && "status" in error
+          ? (error as { status?: unknown }).status
+          : undefined;
+        if (needsWorkflowRunWaitSupport && status === 400) {
+          const fallbackFilters: Record<string, RoutineEventFilter[]> = {};
+          const fallbackTopics: string[] = [];
+          for (const topic of topics) {
+            const kept = (filters[topic] ?? []).filter(filter =>
+              !(filter.waitUntil && filter.type === "github.workflow_run_completed"));
+            if (kept.length > 0 || !filters[topic]) {
+              fallbackTopics.push(topic);
+              if (kept.length > 0) fallbackFilters[topic] = kept;
+            }
+          }
+          try {
+            await api.putEventWakes(instanceId, fallbackTopics, fallbackFilters);
+          } catch {
+            // Keep the original failure state below; coverage stays unconfirmed.
+          }
+        }
         logger.warn("cloud.rest_save_event_wakes_failed");
       }
     }

@@ -12,6 +12,7 @@ import {
   clipRoutineEventFacts,
   normalizeRoutineEventFilters,
   routineEventFiltersMatch,
+  routineEventMatches,
   routineEventType,
   type RoutineEventFacts,
   type RoutineEventFilter,
@@ -291,7 +292,12 @@ export async function routeEventWakeSubscription(request: Request, env: RelayEnv
   // Not a success, so the computer doesn't record the list as sent and sends it again at its next rest.
   if (!workspace.settled) return fail("linear_workspace_unchecked", "DAEX couldn't match a Linear workspace to this lane's Linear connection yet. It checks again next time.", 409);
   if (!repos.settled) return fail("github_repo_unchecked", "DAEX couldn't check this repository with your GitHub sign-in yet. It checks again next time.", 409);
-  return json({ topics, ...(waits.size ? { waitFilterVersion: 1 as const } : {}) } satisfies CloudEventWakesResult);
+  const hasWorkflowRunWaits = [...waits.values()].some((entries) => entries.some((filter) => filter.type === "github.workflow_run_completed"));
+  return json({
+    topics,
+    ...(waits.size ? { waitFilterVersion: 1 as const } : {}),
+    ...(hasWorkflowRunWaits ? { workflowRunWaits: true as const } : {}),
+  } satisfies CloudEventWakesResult);
 }
 
 /**
@@ -331,7 +337,7 @@ function factsOf(raw: unknown): RoutineEventFacts | null {
   const source = raw as Record<string, unknown>;
   if (typeof source.type !== "string" || !source.type) return null;
   const facts: RoutineEventFacts = { type: source.type };
-  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "branch", "targetBranch", "author", "title", "body", "summary", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "runId", "workflowName", "workflowPath", "sha", "conclusion", "headRepo", "branch", "targetBranch", "author", "title", "body", "summary", "project", "team", "assignee", "stateTransition"] as const) {
     const value = factText(source[key]);
     if (value !== undefined && (value !== null || !key.startsWith("linear"))) {
       Object.assign(facts, { [key]: value });
@@ -343,6 +349,8 @@ function factsOf(raw: unknown): RoutineEventFacts | null {
   }
   const number = factPositiveInt(source.number);
   if (number !== undefined) facts.number = number;
+  const runAttempt = factPositiveInt(source.runAttempt);
+  if (runAttempt !== undefined) facts.runAttempt = runAttempt;
   if (source.linearAudience === "rule" || source.linearAudience === "wait") facts.linearAudience = source.linearAudience;
   if (source.bodyClipped === true) facts.bodyClipped = true;
   if (typeof source.clippedHookId === "string") facts.clippedHookId = source.clippedHookId;
@@ -597,12 +605,23 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
   // event types can't match, so it costs no check: a busy repository's pushes
   // and check runs must not use up the day of a chat waiting for a merge.
   const factTypes = new Set((facts ?? []).map((entry) => routineEventType(entry.type)));
+  const workflowFacts = (facts ?? []).filter((entry) => routineEventType(entry.type) === "github.workflow_run_completed");
+  const filterRelevantToFacts = (filter: RoutineEventFilter): boolean => {
+    const type = routineEventType(filter.type);
+    if (!type || !factTypes.has(type)) return false;
+    // Busy repos complete hundreds of workflow runs a day; check cheap exact
+    // run/SHA/workflow selectors before charging the account's daily check budget.
+    if (type === "github.workflow_run_completed" && workflowFacts.length > 0) {
+      return workflowFacts.some((entry) => routineEventMatches(filter, entry));
+    }
+    return true;
+  };
   const filtersOf = new Map<string, RoutineEventFilter[] | null>();
   const checksPerAccount = new Map<string, number>();
   for (const computer of resting) {
     const filters = facts ? storedFiltersOf(computer.wake_filter_json) : null;
     filtersOf.set(computer.instance_id, filters);
-    if (filters?.some((filter) => factTypes.has(routineEventType(filter.type)))) checksPerAccount.set(computer.user_id, (checksPerAccount.get(computer.user_id) ?? 0) + 1);
+    if (filters?.some(filterRelevantToFacts)) checksPerAccount.set(computer.user_id, (checksPerAccount.get(computer.user_id) ?? 0) + 1);
   }
   const unfilteredAccounts = new Set<string>();
   for (const [userId, checks] of checksPerAccount) {
