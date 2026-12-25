@@ -186,7 +186,8 @@ export const repoRead = (repo: string): Read<UpstreamRepoFacts> => ({
 
 /** The project's rules on its default branch, or what is wrong with the file. No file is `gone`. */
 export const rulesRead = (repo: string): Read<UpstreamRulesAnswer> => ({
-  key: `rules:${repo.toLowerCase()}`,
+  // Versioned so rows cached before strict file/encoding validation are re-fetched instead of renewed via 304.
+  key: `rules:v2:${repo.toLowerCase()}`,
   path: `/repos/${repo}/contents/${UPSTREAM_RULES_PATH}`,
   freshMs: 5 * MINUTE,
   compact: (body) => {
