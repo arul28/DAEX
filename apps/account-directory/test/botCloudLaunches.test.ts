@@ -144,7 +144,9 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
     seedComputer(harness, { status: "deleted", awake_since: null, deleted_at: NOW - HOUR, machine_key: "key-scout", bot_id: BOT });
     seedComputer(harness, { instance_id: MIDDLE, status: "deleted", awake_since: null, deleted_at: NOW - MINUTE, machine_key: "key-middle" });
     seedComputer(harness, { instance_id: MADE, machine_key: "key-new" });
-    harness.exec("update cloud_bot_computers set launched = 1");
+    // The first one stayed for a while after its move, as a computer without a scout.
+    harness.exec("update cloud_bot_computers set launched = 1, unlinked_at = ?", NOW - DAY);
+    harness.insert("cloud_lane_backups", { user_id: OWNER, machine_key: "key-scout", lane_id: "lane-1", updated_at: NOW - 2 * HOUR });
     for (const [from, to] of [[INSTANCE, MIDDLE], [MIDDLE, MADE]]) harness.insert("cloud_computer_moves", { source_instance_id: from, target_instance_id: to, user_id: OWNER, created_at: NOW });
     harness.insert("cloud_chat_messages", { user_id: OWNER, machine_key: "key-scout", chat_id: "guest-chat", message_id: "m-1", instance_id: MADE, via_launch: 0, seq: 1, body_sealed: "sealed", state: "queued", created_at: NOW, updated_at: NOW });
     const kept = async () => {
@@ -156,6 +158,9 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
 
     cloudHomes = [];
     harness.exec("update cloud_computers set deleted_at = ? where instance_id = ?", clock, MADE);
+    // A lane backed up there after the move is the person's own work: nothing of that computer goes with the scout.
+    expect(await kept()).toBe(1);
+    harness.exec("update cloud_lane_backups set updated_at = ?", NOW - 2 * DAY);
     expect(await kept()).toBe(0);
   });
 

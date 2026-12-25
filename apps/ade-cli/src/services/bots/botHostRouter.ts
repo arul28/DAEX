@@ -1662,8 +1662,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * computer, sync the account registry on a short bounded cadence (2s, up to
    * 3 min for asks, or up to 15 min while a person's start is held and its
    * launch is still alive) instead of waiting up to 30s for background sync.
-   * After that a person's message whose scout has its chat is tried once a
-   * minute: nothing else may happen there, and newer messages wait behind it.
+   * After that a message or ask whose scout has its chat is tried once a
+   * minute: nothing else may happen there (its computer moved, or its server
+   * was busy for a moment), and newer messages wait behind a person's.
    */
   const DEFERRED_FAST_SYNC_MS = 2_000;
   const DEFERRED_FAST_SYNC_MAX_MS = 3 * 60_000;
@@ -1779,7 +1780,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     const elapsed = now() - deferredSyncStartedAt;
     if (elapsed <= DEFERRED_FAST_SYNC_MAX_MS
       || (elapsed <= DEFERRED_START_FAST_SYNC_MAX_MS && await hasLiveStartLaunch(entries))) return DEFERRED_FAST_SYNC_MS;
-    return entries.some((entry) => entry.personStart) ? DEFERRED_SLOW_RETRY_MS : null;
+    return entries.some((entry) => entry.personStart || canTakeStart(entry.ask.botId)) ? DEFERRED_SLOW_RETRY_MS : null;
   };
 
   const ensureDeferredFastSync = (refreshWindow = false): void => {
@@ -1797,7 +1798,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       deferredSyncRunning = true;
       try {
         // While no scout can take its message yet, a slow look only ends those that waited a day.
-        if (!deferredSyncSlow || kept.some((entry) => entry.personStart && canTakeStart(entry.ask.botId))) {
+        if (!deferredSyncSlow || kept.some((entry) => canTakeStart(entry.ask.botId))) {
           if (typeof registry.synced === "function") await registry.synced().catch(() => false);
           await deferred.flush().catch(() => undefined);
         }
@@ -2806,13 +2807,16 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       if (!files) throw new BotCallError(`This computer has no ${BRAND.BOTS_NAME} host.`, "unavailable");
       return { ...files, host: "bots" };
     }
+    const memoryDir = path.join(resolveAdeLayout(project.rootPath).adeDir, "cto");
+    // Looked at first: opening the project makes the folder.
+    const arrived = fs.existsSync(memoryDir);
     const host = await localHost(botId, { kind: "local", host: "project", projectId: project.projectId, bot: registry.get(botId) });
     return {
       host: "project",
       runtime: host.runtime,
       chat: host.chat,
-      memoryDir: path.join(resolveAdeLayout(host.runtime.projectRoot).adeDir, "cto"),
-      accountCopy: host.set.accountCopy,
+      memoryDir: arrived ? memoryDir : null,
+      accountCopy: arrived ? host.set.accountCopy : null,
       close: async () => {},
     };
   };

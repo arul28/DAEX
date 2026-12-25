@@ -203,6 +203,9 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
     c.account.confirms = false;
     expect(await c.handoff().adopt(ASK)).toMatchObject({ ok: false, retry: true });
     expect(c.setRunOn).not.toHaveBeenCalled();
+    // The move may still be undone: this computer isn't that Scout's own yet.
+    const own = () => ownCloudScoutId({ stateDir: c.stateDir, cloudInstanceId: "inst-new", logger, env: {} });
+    expect(own()).toBeNull();
 
     Object.assign(c.account, { online: true, confirms: true });
     c.arrive();
@@ -210,8 +213,11 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
     // The brain restarted in between: only what is on the disk and on the account is left of the first run.
     expect(await c.handoff().adopt(ASK)).toEqual({ ok: true, scouts: [OWN], warnings: [] });
 
-    expect(c.log).toEqual(["wakes", "arrived", "wakes"]);
+    // Hosted by this run: the first one ended before that.
+    expect(c.log).toEqual(["wakes", "hosted", "arrived", "wakes"]);
+    expect(c.hostMovedScout.mock.calls).toEqual([[OWN, null]]);
     expect(c.home(OWN)).toMatchObject(HERE);
+    expect(own()).toBe(OWN);
     // Nothing on the account names the old computer any more, yet its automations are found.
     expect(c.setRunOn.mock.calls).toEqual([[{ id: "rule-old" }]]);
   });
@@ -260,6 +266,16 @@ describe("a DAEX Cloud computer taking over the Scouts of the one that moved to 
 
     expect(c.home(OWN)).toEqual(onMac);
     expect(c.log).not.toContain(`home:${OWN}`);
+  });
+
+  it("a Scout that came to the old computer while the others were looked at isn't left behind", async () => {
+    const c = computer({ [OWN]: onOld, [GUEST]: onMac });
+    c.openProjects.mockImplementationOnce(async () => { c.setHome(GUEST, onOld); return []; });
+
+    expect(await c.handoff().adopt(ASK)).toMatchObject({ ok: false, retry: true });
+    expect([c.home(OWN), c.home(GUEST)]).toEqual([onOld, onOld]);
+
+    expect(await c.handoff().adopt(ASK)).toEqual({ ok: true, scouts: [OWN, GUEST], warnings: [] });
   });
 
   it("a Scout whose account copy has more than what arrived goes on from that copy", async () => {

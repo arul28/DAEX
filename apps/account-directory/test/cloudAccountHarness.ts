@@ -237,7 +237,7 @@ export function provide(data: Harness, id = INSTANCE, status = "running", metada
 /** A computer's row with its bot link (`cloud_bot_computers`), as `withBotLinks` reads it: one query would pass D1's 100 columns. */
 export const computer = (data: Harness, id = INSTANCE): Row => {
   const row = data.row("select * from cloud_computers where instance_id = ?", id);
-  const link = data.rows("select bot_id, bot_project_origin from cloud_bot_computers where instance_id = ?", id)[0];
+  const link = data.rows("select bot_id, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id = ?", id)[0];
   return row && { ...row, bot_id: link?.bot_id ?? null, bot_project_origin: link?.bot_project_origin ?? null };
 };
 

@@ -564,7 +564,7 @@ async function movedChatTarget(env: CloudEnv, userId: string, machineKey: string
 async function scoutChatTarget(env: CloudEnv, userId: string, machineKey: string, chatId: string): Promise<QueueTarget | null> {
   const computer = await env.DB.prepare(`
     select c.machine_key, c.instance_id from cloud_computers c
-      join cloud_bot_computers b on b.instance_id = c.instance_id and b.user_id = c.user_id and b.launched = 1
+      join cloud_bot_computers b on b.instance_id = c.instance_id and b.user_id = c.user_id and b.launched = 1 and b.unlinked_at is null
     where c.user_id = ? and lower(c.machine_key) = lower(?) and c.deleted_at is null and c.mac_delete_after_save_at is null
       and not exists (select 1 from cloud_session_copies s where s.user_id = ? and s.session_id = ?)
     order by c.created_at desc limit 1
@@ -596,7 +596,7 @@ async function deletedScoutComputerFor(
   const row = await env.DB.prepare(`
     select 1 as gone from cloud_bot_computers b
     join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
-    where b.user_id = ? and b.launched = 1
+    where b.user_id = ? and b.launched = 1 and b.unlinked_at is null
       and (c.deleted_at is not null or c.mac_delete_after_save_at is not null)
       and (lower(c.machine_key) = lower(?) or (? is not null and c.instance_id = ?))
       and not exists (
@@ -641,7 +641,7 @@ const MOVE_HOPS = 4;
 /**
  * The live computer a message to this chat goes to, and whether a move of
  * it holds the message (`moveMessageRouteOf`): held from the move's making
- * until the new computer has the lane, then (and after the move, also when
+ * until the new computer has the lane (or an undo knows who has it), then (and after the move, also when
  * the old computer is gone) on to the new computer. Null with no computer:
  * the chat's computer is gone.
  */
@@ -687,7 +687,7 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, no
   const found = await env.DB.prepare(`
     select c.* from cloud_computers c
     where c.user_id = ? and c.lane_id = ? and c.deleted_at is null and c.mac_delete_after_save_at is null
-      and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.launched = 1)
+      and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.launched = 1 and b.unlinked_at is null)
       and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state = 'failed' and m.user_id = c.user_id and m.chat_id = ?)
       and (
         exists (select 1 from account_lane_index i where i.user_id = c.user_id and i.machine_key = c.machine_key and i.lane_id = c.lane_id)
@@ -1034,6 +1034,8 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // A bot ask goes only to that bot's own computer, never through a launch (the app starts the bot's computer
     // with `kind: "bot"`, then asks again). Nothing is stored on a refusal.
     const target = botTarget = await queueComputerOf(env, userId, chat);
+    // Never "gone" while a move holds it: the asker would clear its home and start another computer.
+    if (target.held && !target.computer) return fail("computer_busy", `This ${BRAND.BOT_NOUN}'s computer is moving to a new one. Ask again in a minute.`, 409);
     await withBotLink(env, target.computer);
     const lives = target.computer ? await scoutLivesOn(env, userId, target.computer, botAsk.botId, target.held) : false;
     if (lives === "unknown") return fail("unavailable", `DAEX couldn't check where this ${BRAND.BOT_NOUN} lives right now. Ask again in a minute.`, 503);

@@ -2905,24 +2905,35 @@ no answer starts no move.
   A project that doesn't open there doesn't hold back the wakes of the others. A
   part of a scout's memory that its account copy has and the new computer lacks
   comes from that copy. A scout the person deleted or
-  moved elsewhere meanwhile stays as they put it. Held messages are handed over
+  moved elsewhere meanwhile stays as they put it, and one they moved onto the old
+  computer during the check makes it run again. A run that stopped after it wrote
+  the homes left a note of those scouts (`cloud-moved-from.json`), so the next one
+  hosts them. Held messages are handed over
   after it, and `delete_source` runs only when the account names no live scout on
   the old computer. When the account can't be read for 15 minutes, both computers
   stay and the move says so.
+- **A scout moved onto a lane's old computer once its copy began** never ran
+  there. `delete_source` looks for one last time, and the new computer takes it
+  over from its account copy. If the new one can't, the old one stays and the
+  move says so.
 - **Undo.** Files that aren't whole, or a handoff that doesn't end, undo the
   move: homes never change before the check, and ones that did are taken back by
   the old computer, which still has every file, before the new one is deleted.
-  The new one's DAEX is stopped first, with any handoff still running there, so
-  no home is written after the account was read. An undo that can't take them
-  back keeps both computers and says so.
+  The new one's DAEX is stopped first, with any handoff still running or asked
+  for there, so no home is written after the account was read. An undo that can't
+  take them back keeps both computers and says so. Until the undo knows which
+  computer has the scouts (`scoutsOn`), or while the old computer is gone and the
+  new one isn't ready, their messages wait (`undoHolds`); an undo of a plain lane
+  move holds none, as the old computer works on.
 - **The old computer is gone** mid-copy: the new one takes the scouts over with
   what arrived whole, and the rest from each scout's account copy
   (`--source-gone`), its projects first. The ask also stays on its disk
   (`$ADE_HOME/cloud/scouts-to-take.json`): when the server stops asking after an
   hour, its DAEX goes on by itself, also after a restart, until the scouts live
   there, after 1, 5 and then every 15 minutes. **It can't be deleted:** it is no
-  longer the scout's computer, so nothing starts it as one, and its DAEX refuses to host a scout
-  whose home is elsewhere.
+  longer the scout's computer (`cloud_bot_computers.unlinked_at`; the row stays, or
+  the provider's metadata would link it again), so nothing starts it as one, and its
+  DAEX refuses to host a scout whose home is elsewhere.
 - **After a server rollback** an older server doesn't know the steps of such a
   move (their names start with `scouts_`) and undoes it.
 

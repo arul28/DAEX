@@ -1173,6 +1173,9 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     }
   };
 
+  /** The id the page knows this send by, so a Cancel there finds it. */
+  const sendIdOf = (args: Record<string, unknown>): string => (typeof args.clientSendId === "string" && args.clientSendId.trim()) || newClientSendId();
+
   /**
    * A message for a scout with no computer (a new one, or one whose computer
    * was deleted): it is kept, a computer starts, and it goes once when that
@@ -1193,9 +1196,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     // launch start, and nothing runs here meanwhile.
     const wasQueued = isBotSendQueued(botId);
     noteBotSendQueued(botId);
-    const clientSendId = typeof args.clientSendId === "string" && args.clientSendId.trim()
-      ? args.clientSendId.trim()
-      : newClientSendId();
+    const clientSendId = sendIdOf(args);
     // The words as they are kept (`chat.startScout`: trimmed, capped), so the
     // saved line that later carries them replaces this bubble; what the
     // person saw goes beside them.
@@ -1304,6 +1305,15 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     noteQueuedByAccount(sentSessionId);
   };
 
+  /**
+   * Its computer was deleted: a new one starts for this message. On the
+   * desktop this computer's brain writes the home; the web has no brain.
+   */
+  const sendToNewComputer = async (args: Record<string, unknown>): Promise<void> => {
+    if (isWebClientMode()) await clearDeadCloudHome(botId);
+    await sendFirst(args);
+  };
+
   const send = async (args: Record<string, unknown>): Promise<void> => {
     const sentSessionId = typeof args.sessionId === "string" ? args.sessionId : "";
     const text = typeof args.text === "string" ? args.text : "";
@@ -1326,12 +1336,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       if (isBotQueuedSend(result)) {
         noteQueued(result, home.machineKey, home.sessionId, sentSessionId, text);
       } else if (isBotComputerGoneSend(result)) {
-        // Its computer was deleted: a new one starts for this message. On the
-        // desktop this computer's brain writes the home; the web has no brain.
-        if (isWebClientMode()) {
-          await clearDeadCloudHome(botId);
-        }
-        await sendFirst(args);
+        await sendToNewComputer(args);
       } else {
         // Its computer woke meanwhile and took it itself, or its full queue did not.
         assertSendTaken(result);
@@ -1341,6 +1346,10 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     }
     await home.opening?.();
     const result = await call<unknown>("send", args);
+    if (isBotComputerGoneSend(result)) {
+      await sendToNewComputer(args);
+      return;
+    }
     assertSendTaken(result);
     // Its computer is awake, yet a move to a new one holds it: the queue took the words.
     if (isBotQueuedSend(result) && home.machineKey) noteQueued(result, home.machineKey, sentSessionId, sentSessionId, text);
@@ -1389,7 +1398,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
           if (parseCodedErrorMessage(error).code !== CLOUD_COMPUTER_MOVING_CODE || sendCarriesFiles(args)) throw error;
         }
       }
-      const clientSendId = newClientSendId();
+      const clientSendId = sendIdOf(args);
       await send({ sessionId: args.sessionId, text: args.text, displayText: args.displayText, clientSendId });
       return { steerId: clientSendId, queued: true };
     }),

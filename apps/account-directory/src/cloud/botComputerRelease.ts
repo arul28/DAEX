@@ -62,7 +62,7 @@ const CANDIDATES_SQL = `
   select b.instance_id, b.user_id, b.bot_id, c.machine_key, m.device_id from cloud_bot_computers b
   join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
   left join machines m on m.user_id = c.user_id and m.machine_key = c.machine_key
-  where b.launched = 1 and (b.release_checked_at is null or b.release_checked_at < ?)
+  where b.launched = 1 and b.unlinked_at is null and (b.release_checked_at is null or b.release_checked_at < ?)
     and c.deleted_at is null and c.instance_id not like 'pending:%' and c.mac_delete_after_save_at is null
     and (
       (c.status in ('sleeping', 'stopped') and c.backup_rest_at is not null and c.backup_report_state = 'current')
@@ -80,7 +80,9 @@ const CANDIDATES_SQL = `
  * `CHECK_EVERY_MS`. Not while the computer that took its place in a move
  * (`cloud_computer_moves`, however many moves on) is still there: the other
  * scouts that went along live on that one, and their saved chats and waiting
- * messages keep the old computer's key. Once purged, none of the `exists` checks match so it is
+ * messages keep the old computer's key. One that a move left behind
+ * (`unlinked_at`) was a computer like any other after it: with a lane backed up
+ * there since, it has work of its own, and keeps all of it. Once purged, none of the `exists` checks match so it is
  * never read again. Binds: the check cutoff, the limit.
  */
 const KEPT_DATA_CANDIDATES_SQL = `
@@ -88,6 +90,9 @@ const KEPT_DATA_CANDIDATES_SQL = `
   join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
   where b.launched = 1 and (b.release_checked_at is null or b.release_checked_at < ?)
     and c.deleted_at is not null and c.machine_key is not null
+    and (b.unlinked_at is null or not exists (
+      select 1 from cloud_lane_backups x where x.user_id = c.user_id and x.machine_key = c.machine_key and x.updated_at > b.unlinked_at
+    ))
     and not exists (
       select 1 from cloud_computers o
       where o.user_id = c.user_id and o.machine_key = c.machine_key
