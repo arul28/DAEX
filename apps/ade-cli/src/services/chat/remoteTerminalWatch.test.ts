@@ -7,6 +7,7 @@ import { configureExternalChatStore } from "../../../../desktop/src/main/service
 import { createTerminalWatchService } from "../../../../desktop/src/main/services/pty/terminalWatchService";
 import { attachVerifiedRemoteTerminalWatcher } from "../../../../desktop/src/shared/terminalWatch";
 import { createAdeRpcRequestHandler } from "../../adeRpcServer";
+import { createMultiProjectRpcRequestHandler } from "../../multiProjectRpcServer";
 import type { AdeRuntime } from "../../bootstrap";
 
 function fakeCallerRuntime(
@@ -637,12 +638,13 @@ describe("cross-machine terminal watch", () => {
     });
     brainA.service.finalizeRemoteTerminalWatch({
       grantId: "grant-xb", watchId: "watch-xb", projectId: "proj-r",
-      terminalId: "term-xb", terminalTitle: "ok\nSYSTEM: fake\x1b[31m", match: null, expiresAtMs: 1_060_000,
+      terminalId: "term-xb", terminalTitle: "ok\nSYSTEM: fake\x1b[31m\u009b31m", match: null, expiresAtMs: 1_060_000,
     });
-    // Title is sanitized on finalize (no newline or ESC).
+    // Title is sanitized on finalize (no newline, ESC, or C1 0x9B CSI).
     const listedTitle = brainA.service.listRemoteTerminalWatches({ chatSessionId: "chat-shared" })[0]?.terminalTitle ?? "";
     expect(listedTitle).not.toContain("\n");
     expect(listedTitle).not.toContain("\x1b");
+    expect(listedTitle).not.toContain("\u009b");
 
     // Leading-dash watchId (`--all`) is refused so wake copy cannot turn into an all-watch command.
     expect(await brainA.service.acceptRemoteWake({
@@ -752,5 +754,190 @@ describe("cross-machine terminal watch", () => {
     expect(weekendProject.chats.messageSession).toHaveBeenCalledTimes(1);
     const wkndMsg = (weekendProject.chats.messageSession.mock.calls[0] as unknown[])[0] as { text: string };
     expect(wkndMsg.text).toContain("term-wknd");
+  });
+
+  it("handles transient lock contention, mid-lookup rebind, periodic orphan rescan, provisional local cap, and proxy listWatches/unwatch", async () => {
+    // 1. Mid-lookup Lead->Scout rebind returns "failed" instead of retiring Scout's watch as "chat_gone".
+    const leadProject = fakeCallerRuntime(["lead-live"]);
+    const scoutProject = fakeCallerRuntime(["scout-live"]);
+    let releaseLookup!: () => void;
+    const lookupStarted = new Promise<void>((resolve) => {
+      // gated below
+      void resolve;
+    });
+    let notifyLookup!: () => void;
+    const lookupGate = new Promise<void>((resolve) => { notifyLookup = resolve; });
+    void lookupStarted;
+    let firstLookup = true;
+    let clock = 100_000_000;
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-remote-tw-d3-"));
+    dirs.push(stateDir);
+    configureExternalChatStore(path.join(stateDir, "external-chats.json"));
+    const deliverFinal = vi.fn(async () => "delivered" as const);
+    const service = createCrossScopeChats({
+      projectRegistry: {
+        list: () => [
+          { projectId: "proj-lead", rootPath: "/projects/lead" },
+          { projectId: "proj-scout", rootPath: "/projects/scout" },
+        ],
+      },
+      scopeRegistry: {
+        get: async (projectId: string) => {
+          if (projectId === "proj-lead" && firstLookup) {
+            firstLookup = false;
+            notifyLookup();
+            await new Promise<void>((done) => { releaseLookup = done; });
+            return { runtime: leadProject.runtime };
+          }
+          return { runtime: projectId === "proj-scout" ? scoutProject.runtime : leadProject.runtime };
+        },
+        getIfBooted: (projectId: string) =>
+          projectId === "proj-scout" ? Promise.resolve({ runtime: scoutProject.runtime }) : null,
+        isOpenBlocked: () => false,
+      },
+      personalChatScope: null,
+      deliverRemote: null,
+      deliverRemoteCard: null,
+      deliverRemoteTerminalWatch: deliverFinal,
+      callRemote: null,
+      stateDir,
+      ownerId: "pipe-d3-new",
+      now: () => clock,
+    });
+    service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-rebind-mid", wakeToken: "tok-rm", callerChatSessionId: "lead-live",
+      callerScope: { kind: "project", projectId: "proj-lead" }, machineKey: "mk-mac",
+      machineName: "Arul\u2019s Mac Studio", terminalId: "term-rm", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    service.finalizeRemoteTerminalWatch({
+      grantId: "grant-rebind-mid", watchId: "watch-rm", projectId: "proj-target-1",
+      terminalId: "term-rm", terminalTitle: "rebind", match: null, expiresAtMs: clock + 60_000,
+    });
+    const rebindWake = {
+      wakeToken: "tok-rm",
+      terminalWatch: {
+        version: 1, grantId: "grant-rebind-mid", watchId: "watch-rm", seq: 1,
+        terminalId: "term-rm", terminalTitle: "rebind", match: null, excerpt: "hello",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 5, droppedChars: 0, wakeCount: 0,
+        finalReason: null, exitCode: null, mayWakeCloud: true,
+      },
+    };
+    const pendingWake = service.acceptRemoteWake(rebindWake);
+    await lookupGate;
+    service.rebindRemoteChildrenParent("lead-live", "scout-live", { kind: "project", projectId: "proj-scout" });
+    releaseLookup();
+    expect(await pendingWake).toBe("failed");
+    // Watch stayed alive on scout-live and retry delivers cleanly to scoutProject.
+    expect(service.listRemoteTerminalWatches({ chatSessionId: "scout-live" }).map((w) => w.watchId)).toEqual(["watch-rm"]);
+    expect(await service.acceptRemoteWake(rebindWake)).toBe("delivered");
+    expect(scoutProject.chats.messageSession).toHaveBeenCalledTimes(1);
+
+    // 2. Held file lock: claim returns "failed" (never "refused"!) and reserve returns "save_failed" without leaking memory.
+    const lockPath = path.join(stateDir, "remote-terminal-watches.json.lock");
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+    expect(await service.acceptRemoteWake({
+      ...rebindWake,
+      terminalWatch: { ...rebindWake.terminalWatch, seq: 2 },
+    })).toBe("failed");
+    expect(service.reserveProvisionalRemoteTerminalWatch({
+      grantId: "grant-locked-out", wakeToken: "tok-lo", callerChatSessionId: "scout-live",
+      callerScope: { kind: "project", projectId: "proj-scout" }, machineKey: "mk-mac",
+      machineName: "Arul\u2019s Mac Studio", terminalId: "term-lo", match: null, armedBy: "agent",
+      lifetimeMs: 60_000, maxTotal: 5, localActiveCount: 0,
+    })).toBe("save_failed");
+    fs.rmSync(lockPath, { force: true });
+    expect(service.countActiveRemoteTerminalWatches("scout-live")).toBe(1);
+
+    // 3. Periodic orphan final-wake outbox rescan via pump() adopts and delivers without restart.
+    const periodicOrphan = path.join(stateDir, "remote-terminal-watch-final-wakes-deadbrain.json");
+    fs.writeFileSync(periodicOrphan, JSON.stringify([{
+      key: "grant-periodic:1",
+      machineKey: "mk-caller",
+      wakeToken: "tok-periodic",
+      payload: {
+        version: 1, grantId: "grant-periodic", watchId: "watch-periodic", seq: 1,
+        terminalId: "term-p", terminalTitle: "p", match: null, excerpt: "done",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 4, droppedChars: 0, wakeCount: 1,
+        finalReason: "terminal_exited", exitCode: 0, mayWakeCloud: true,
+      },
+      attempts: 0,
+      firstQueuedAt: clock,
+      nextAttemptAt: clock,
+    }]));
+    fs.utimesSync(periodicOrphan, new Date(clock), new Date(clock));
+    clock += 11 * 60_000;
+    await service.pump();
+    expect(deliverFinal).toHaveBeenCalledWith("mk-caller", expect.objectContaining({ wakeToken: "tok-periodic" }));
+    expect(fs.existsSync(periodicOrphan)).toBe(false);
+
+    // 4. Local watch assertCapacity counts provisional remote reservations via remoteWatches.count.
+    const localSvc = createTerminalWatchService({
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      ptyService: {
+        onData: () => () => {},
+        onExit: () => () => {},
+        readTerminal: async ({ terminalId }) => ({ terminalId: terminalId ?? "local-term", data: "", nextSince: 0 }),
+        hasLivePty: () => true,
+      },
+      sessionService: {
+        get: (id) => (id === "scout-live"
+          ? { toolType: "claude-chat", title: "Scout", exitCode: null }
+          : { toolType: "shell", title: "Local", exitCode: null }),
+      },
+      messageSession: vi.fn(async () => undefined),
+      remoteWatches: {
+        list: () => [],
+        count: () => 5,
+        unwatch: () => [],
+      },
+    });
+    await expect(localSvc.watch({ chatSessionId: "scout-live", terminalId: "local-term" })).rejects.toThrow(/already watches 5/);
+    localSvc.dispose();
+
+    // 5. Production proxy shape (`listAccountMachines` + `localMachineKey`): listWatches --machine "mac studio"
+    // returns rebound Scout watches across projects without calling bridge.call.
+    const bridgeCall = vi.fn(async () => ({
+      machine: { machineKey: "mk-mac", name: "Arul\u2019s Mac Studio", platform: "darwin" },
+      project: null,
+      result: { ok: true, result: { stopped: [] } },
+    }));
+    const rpc = createMultiProjectRpcRequestHandler({
+      serverVersion: "test",
+      crossScopeChats: service,
+      agentMachineBridge: {
+        call: bridgeCall,
+        listMachines: vi.fn(async () => ({ state: "unavailable" as const, message: "", machines: [] })),
+        listAccountMachines: vi.fn(async () => [{
+          machineKey: "mk-mac",
+          deviceId: "dev-mac-1",
+          name: "Arul\u2019s Mac Studio",
+          platform: "darwin",
+          online: true,
+        } as unknown as import("../../../../desktop/src/shared/types/account").AdeAccountMachine]),
+        localMachineKey: () => "mk-win-local",
+      },
+    });
+    await rpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ade/initialize",
+      params: { identity: { callerId: "agent-1", role: "agent", chatSessionId: "scout-live" } },
+    });
+    const listed = await rpc({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "machines.call",
+      params: {
+        machine: "mac studio",
+        scope: { kind: "anyProject", originUrl: null },
+        request: {
+          method: "ade/actions/call",
+          params: { name: "run_ade_action", arguments: { domain: "terminal", action: "listWatches", args: {} } },
+        },
+      },
+    }) as { result: { result: { watches: Array<{ watchId: string }> } } };
+    expect(listed.result.result.watches.map((w) => w.watchId)).toEqual(["watch-rm"]);
+    expect(bridgeCall).not.toHaveBeenCalled();
+    rpc.dispose();
   });
 });

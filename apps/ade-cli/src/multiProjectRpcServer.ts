@@ -457,7 +457,9 @@ export type MultiProjectRpcHandlerOptions = {
    * account's other machines. Absent on embedded and test runtimes, which then
    * refuse both methods.
    */
-  agentMachineBridge?: (Pick<AgentMachineBridge, "call" | "listMachines"> & Partial<Pick<AgentMachineBridge, "listAccountMachines">>) | null;
+  agentMachineBridge?: (Pick<AgentMachineBridge, "call" | "listMachines"> & Partial<Pick<AgentMachineBridge, "listAccountMachines">> & {
+    localMachineKey?: () => string | null | Promise<string | null>;
+  }) | null;
   /**
    * The account signed in on this machine, for the repository proof of a call
    * that names `EXPECTED_REPOSITORY_PARAM`. Defaults to the machine's shared
@@ -487,6 +489,7 @@ export type MultiProjectRpcHandlerOptions = {
     | "retireMatchingRemoteTerminalWatches"
     | "findRemoteTerminalWatchGrant"
     | "listActiveRemoteTerminalWatchGrants"
+    | "listRemoteTerminalWatches"
     | "countActiveRemoteTerminalWatches"
   >> | null;
   projectRegistry?: ProjectRegistry;
@@ -2381,6 +2384,17 @@ export function createMultiProjectRpcRequestHandler(
   setNotifier: (notify: JsonRpcNotifier | null) => void;
 } {
   const projectRegistry = options.projectRegistry ?? new ProjectRegistry();
+  const remoteWatchArmLocks = new Map<string, Promise<unknown>>();
+  const withRemoteWatchArmLock = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = remoteWatchArmLocks.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(fn);
+    remoteWatchArmLocks.set(key, next);
+    const cleanup = () => {
+      if (remoteWatchArmLocks.get(key) === next) remoteWatchArmLocks.delete(key);
+    };
+    void next.then(cleanup, cleanup);
+    return next;
+  };
   const projectRecords = options.projectRecords ?? null;
   const cloneIntoFolder = machineCloneIntoFolder(options.holdCloudWork ?? null);
   const copyAnalytics = options.productAnalyticsService?.captureInternal
@@ -5743,19 +5757,73 @@ export function createMultiProjectRpcRequestHandler(
       let remoteUnwatchGrant: ReturnType<NonNullable<NonNullable<typeof options.crossScopeChats>["findRemoteTerminalWatchGrant"]>> = null;
       let remoteUnwatchHasSelector = false;
       let remoteUnwatchAllGroups: Array<{ projectId: string | null; callerChatSessionId: string }> = [];
-      let resolvedRemoteMachine: { machineKey: string; name: string } | null = null;
+      let resolvedRemoteMachine: { machineKey: string; name: string; platform: string | null } | null = null;
       let provisionalWatchRegistered = false;
-      if ((isRemoteTerminalWatch || forwardedTerminalAction === "unwatch") && typeof bridge.listAccountMachines === "function") {
+      if (
+        (isRemoteTerminalWatch || forwardedTerminalAction === "unwatch" || forwardedTerminalAction === "listWatches")
+        && typeof bridge.listAccountMachines === "function"
+      ) {
         try {
           const machines = await bridge.listAccountMachines();
           const picked = selectAccountMachine(machines, machine);
           if (picked) {
-            resolvedRemoteMachine = { machineKey: picked.machineKey, name: accountMachineDisplayName(picked) ?? machine };
+            resolvedRemoteMachine = {
+              machineKey: picked.machineKey,
+              name: accountMachineDisplayName(picked) ?? machine,
+              platform: picked.platform ?? null,
+            };
           }
         } catch {
           // Ambiguous or unavailable directory: fall through to bridge.call / selector match.
         }
       }
+      // Serve `terminal watches --machine <name>` from the caller's own active grants
+      // so watches across multiple projects, `--no-code` shells, and Lead->Scout rebinds
+      // are all shown without waking a sleeping target computer.
+      const localMachineKey = resolvedRemoteMachine && bridge.localMachineKey
+        ? await bridge.localMachineKey()
+        : null;
+      if (
+        forwardedTerminalAction === "listWatches"
+        && callerChat
+        && resolvedRemoteMachine
+        && resolvedRemoteMachine.machineKey !== localMachineKey
+        && options.crossScopeChats?.listRemoteTerminalWatches
+      ) {
+        const terminalFilter = typeof forwardedTerminalArgs.terminalId === "string" && forwardedTerminalArgs.terminalId.trim()
+          ? forwardedTerminalArgs.terminalId.trim()
+          : undefined;
+        const explicitProject = scope.kind === "project" ? scope.selector.trim() : null;
+        let allowedGrantWatchIds: Set<string> | null = null;
+        if (explicitProject && options.crossScopeChats.listActiveRemoteTerminalWatchGrants) {
+          allowedGrantWatchIds = new Set(
+            options.crossScopeChats
+              .listActiveRemoteTerminalWatchGrants({ callerChatSessionId: callerChat, machineKey: resolvedRemoteMachine.machineKey })
+              .filter((g) => g.projectId === explicitProject)
+              .map((g) => g.watchId ?? g.grantId),
+          );
+        }
+        const watches = options.crossScopeChats
+          .listRemoteTerminalWatches({ chatSessionId: callerChat, ...(terminalFilter ? { terminalId: terminalFilter } : {}) })
+          .filter((watch) =>
+            watch.machineKey === resolvedRemoteMachine.machineKey
+            && (!allowedGrantWatchIds || allowedGrantWatchIds.has(watch.watchId)));
+        return {
+          machine: {
+            machineKey: resolvedRemoteMachine.machineKey,
+            name: resolvedRemoteMachine.name,
+            platform: resolvedRemoteMachine.platform,
+          },
+          project: null,
+          result: {
+            ok: true,
+            domain: "terminal",
+            action: "listWatches",
+            result: { watches },
+          },
+        };
+      }
+      const canSubstituteProjectScope = effectiveScope.kind === "anyProject";
       if (isRemoteTerminalWatch) {
         if (!callerChat) {
           throw new JsonRpcError(
@@ -5782,9 +5850,6 @@ export function createMultiProjectRpcRequestHandler(
         }
         const matcher = compileTerminalWatchMatch(forwardedTerminalArgs.match);
         const lifetimeMs = parseTerminalWatchLifetimeMs(forwardedTerminalArgs.lifetime);
-        const localCount = located?.runtime.terminalWatchService
-          ?.listWatches({ chatSessionId: callerChat })
-          .filter((watch) => watch.status === "active" && !watch.machineKey).length ?? 0;
         remoteWatchGrantId = randomUUID();
         remoteWatchWakeToken = randomBytes(24).toString("base64url");
         remoteWatchMeta = {
@@ -5795,44 +5860,6 @@ export function createMultiProjectRpcRequestHandler(
           lifetimeMs,
           callerStartedAtMs: Date.now(),
         };
-        if (options.crossScopeChats?.reserveProvisionalRemoteTerminalWatch) {
-          const reserved = options.crossScopeChats.reserveProvisionalRemoteTerminalWatch({
-            grantId: remoteWatchGrantId,
-            wakeToken: remoteWatchWakeToken,
-            callerChatSessionId: callerChat,
-            callerScope: located?.scope ?? null,
-            machineKey: resolvedRemoteMachine?.machineKey ?? `pending:${remoteWatchGrantId}`,
-            machineName: resolvedRemoteMachine?.name ?? machine,
-            terminalId: remoteWatchMeta.terminalId,
-            armedByPtyId: remoteWatchMeta.armedByPtyId,
-            match: remoteWatchMeta.match,
-            armedBy: remoteWatchMeta.armedBy,
-            lifetimeMs: remoteWatchMeta.lifetimeMs,
-            maxTotal: 5,
-            localActiveCount: localCount,
-            excludeMachineKey: resolvedRemoteMachine?.machineKey ?? null,
-            excludeMachine: machine,
-          });
-          if (reserved === "limit") {
-            throw new JsonRpcError(
-              JsonRpcErrorCode.invalidParams,
-              "This chat already watches 5 terminals, the most it can. Stop one first (`daex terminal unwatch <watch id>`).",
-            );
-          }
-          provisionalWatchRegistered = reserved === "ok";
-        } else {
-          const remoteCount = options.crossScopeChats?.countActiveRemoteTerminalWatches?.(callerChat, {
-            machineKey: resolvedRemoteMachine?.machineKey ?? null,
-            machine,
-            terminalId: rawTerminalId || null,
-          }) ?? 0;
-          if (localCount + remoteCount >= 5) {
-            throw new JsonRpcError(
-              JsonRpcErrorCode.invalidParams,
-              `This chat already watches ${localCount + remoteCount} terminals, the most it can. Stop one first (\`daex terminal unwatch <watch id>\`).`,
-            );
-          }
-        }
       }
       if (forwardedTerminalAction === "unwatch" && callerChat) {
         const unwatchWatchId = typeof forwardedTerminalArgs.watchId === "string" && forwardedTerminalArgs.watchId.trim() ? forwardedTerminalArgs.watchId.trim() : null;
@@ -5849,7 +5876,7 @@ export function createMultiProjectRpcRequestHandler(
             terminalId: unwatchTerminalId,
           }) ?? null;
           if (remoteUnwatchGrant) {
-            if (remoteUnwatchGrant.projectId && effectiveScope.kind === "anyProject") {
+            if (remoteUnwatchGrant.projectId && canSubstituteProjectScope) {
               effectiveScope = { kind: "project", selector: remoteUnwatchGrant.projectId };
             }
             if (forwardedAction && !unwatchGrantId) {
@@ -5877,7 +5904,7 @@ export function createMultiProjectRpcRequestHandler(
             seenGroups.add(key);
             remoteUnwatchAllGroups.push({ projectId: proj, callerChatSessionId: owner });
           }
-          if (remoteUnwatchAllGroups.length > 0 && remoteUnwatchAllGroups[0].projectId && effectiveScope.kind === "anyProject") {
+          if (remoteUnwatchAllGroups.length > 0 && remoteUnwatchAllGroups[0].projectId && canSubstituteProjectScope) {
             effectiveScope = { kind: "project", selector: remoteUnwatchAllGroups[0].projectId };
           }
         }
@@ -5977,7 +6004,57 @@ export function createMultiProjectRpcRequestHandler(
       const effectiveCallerChat = remoteUnwatchHasSelector
         ? (remoteUnwatchGrant?.armedCallerChatSessionId ?? callerChat)
         : (remoteUnwatchAllGroups[0]?.callerChatSessionId ?? callerChat);
-      try {
+      const runBridgeCall = async () => {
+        if (isRemoteTerminalWatch && callerChat && remoteWatchGrantId && remoteWatchWakeToken && remoteWatchMeta) {
+          const localCount = located?.runtime.terminalWatchService
+            ?.listWatches({ chatSessionId: callerChat })
+            .filter((watch) => watch.status === "active" && !watch.machineKey).length ?? 0;
+          if (options.crossScopeChats?.reserveProvisionalRemoteTerminalWatch) {
+            const reserved = options.crossScopeChats.reserveProvisionalRemoteTerminalWatch({
+              grantId: remoteWatchGrantId,
+              wakeToken: remoteWatchWakeToken,
+              callerChatSessionId: callerChat,
+              callerScope: located?.scope ?? null,
+              machineKey: resolvedRemoteMachine?.machineKey ?? `pending:${remoteWatchGrantId}`,
+              machineName: resolvedRemoteMachine?.name ?? machine,
+              terminalId: remoteWatchMeta.terminalId,
+              armedByPtyId: remoteWatchMeta.armedByPtyId,
+              match: remoteWatchMeta.match,
+              armedBy: remoteWatchMeta.armedBy,
+              lifetimeMs: remoteWatchMeta.lifetimeMs,
+              maxTotal: 5,
+              localActiveCount: localCount,
+              excludeMachineKey: resolvedRemoteMachine?.machineKey ?? null,
+              excludeMachine: machine,
+            });
+            if (reserved === "limit") {
+              throw new JsonRpcError(
+                JsonRpcErrorCode.invalidParams,
+                "This chat already watches 5 terminals, the most it can. Stop one first (`daex terminal unwatch <watch id>`).",
+              );
+            }
+            if (reserved === "save_failed") {
+              throw new JsonRpcError(
+                JsonRpcErrorCode.internalError,
+                "Could not persist the remote terminal watch grant; please try again.",
+              );
+            }
+            provisionalWatchRegistered = true;
+          } else {
+            const remoteCount = options.crossScopeChats?.countActiveRemoteTerminalWatches?.(callerChat, {
+              machineKey: resolvedRemoteMachine?.machineKey ?? null,
+              machine,
+              terminalId: remoteWatchMeta.armedByPtyId ? null : remoteWatchMeta.terminalId,
+            }) ?? 0;
+            if (localCount + remoteCount >= 5) {
+              throw new JsonRpcError(
+                JsonRpcErrorCode.invalidParams,
+                `This chat already watches ${localCount + remoteCount} terminals, the most it can. Stop one first (\`daex terminal unwatch <watch id>\`).`,
+              );
+            }
+          }
+        }
+        try {
         const answer = await bridge.call({
           machine,
           scope: effectiveScope,
@@ -6247,8 +6324,12 @@ export function createMultiProjectRpcRequestHandler(
         if (forwardedTerminalAction === "unwatch" && callerChat) {
           const unwatchResult = remoteActionResult(answer.result);
           const stoppedRows = Array.isArray(unwatchResult?.stopped) ? [...unwatchResult.stopped] : [];
+          const succeededGroups: Array<{ projectId: string | null; callerChatSessionId: string }> =
+            remoteUnwatchAllGroups.length > 0 ? [remoteUnwatchAllGroups[0]] : [];
+          let failedExtraGroup = false;
           // For selector-less unwatch across mixed Lead->Scout owners or multiple projects,
-          // also send best-effort unwatch for each additional (projectId, armedCallerChatSessionId) group.
+          // also send unwatch for each additional (projectId, armedCallerChatSessionId) group,
+          // and only retire grants whose group actually succeeded on the target.
           if (!remoteUnwatchHasSelector && remoteUnwatchAllGroups.length > 1) {
             for (const extraGroup of remoteUnwatchAllGroups.slice(1)) {
               try {
@@ -6267,8 +6348,9 @@ export function createMultiProjectRpcRequestHandler(
                 if (Array.isArray(extraResult?.stopped)) {
                   stoppedRows.push(...extraResult.stopped);
                 }
+                succeededGroups.push(extraGroup);
               } catch {
-                // Best-effort fan-out across additional owners/projects.
+                failedExtraGroup = true;
               }
             }
             if (isRecord(unwatchResult)) {
@@ -6279,11 +6361,13 @@ export function createMultiProjectRpcRequestHandler(
             .map((row) => (isRecord(row) && typeof row.watchId === "string" ? row.watchId.trim() : ""))
             .filter(Boolean);
           if (!remoteUnwatchHasSelector) {
-            // Selector-less "unwatch all" retires every local grant for this chat on this machine,
-            // even if the target restarted and answered `stopped: []`.
+            // Selector-less "unwatch all" retires all grants whose target group succeeded
+            // (even if the target restarted and answered `stopped: []`), while retaining any
+            // group whose remote cancellation failed so it isn't silently orphaned.
             options.crossScopeChats?.retireMatchingRemoteTerminalWatches?.({
               machineKey: answer.machine.machineKey,
               callerChatSessionId: callerChat,
+              ...(failedExtraGroup ? { groups: succeededGroups } : {}),
             });
           } else {
             options.crossScopeChats?.retireMatchingRemoteTerminalWatches?.({
@@ -6344,6 +6428,12 @@ export function createMultiProjectRpcRequestHandler(
           code ? { code } : undefined,
         );
       }
+      };
+      if (isRemoteTerminalWatch && callerChat && remoteWatchMeta) {
+        const armLockKey = `${callerChat}\0${resolvedRemoteMachine?.machineKey ?? machine.trim().toLowerCase()}\0${remoteWatchMeta.terminalId}`;
+        return await withRemoteWatchArmLock(armLockKey, runBridgeCall);
+      }
+      return await runBridgeCall();
     }
 
     if (method === "runtime.activitySummary") {

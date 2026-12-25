@@ -387,7 +387,7 @@ function stripControlChars(text: string): string {
   let out = "";
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) out += text[i];
+    if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) out += text[i];
     else out += " ";
   }
   return out.replace(/\s+/g, " ").trim();

@@ -819,6 +819,7 @@ function isTerminalByIdCall(method: string, params: JsonObject | undefined): boo
   if (call?.name !== "run_ade_action" || call.action === "create") return false;
   const { ptyId, terminalId, sessionId, watchId } = call.args ?? {};
   if (call.domain === "session") return call.action === "get" && Boolean(asString(sessionId));
+  if (call.domain === "terminal" && (call.action === "unwatch" || call.action === "listWatches")) return true;
   return (call.domain === "pty" || call.domain === "terminal")
     && [ptyId, terminalId, sessionId, watchId].some((id) => Boolean(asString(id)));
 }

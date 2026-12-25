@@ -984,6 +984,8 @@ export type ExternalParentRouter = {
   }): void;
   /** Active caller-side remote terminal watch grants for unified `listWatches` and capacity checks. */
   listRemoteTerminalWatches?(args: TerminalListWatchesArgs): TerminalWatchSummary[];
+  /** Reservation-aware count of active remote watches (including in-flight provisional arms) for capacity enforcement. */
+  countActiveRemoteTerminalWatches?(chatSessionId: string): number;
   /** Retire matching caller-side remote terminal watch grants and send best-effort remote `terminal.unwatch`. */
   unwatchRemoteTerminalWatches?(args: TerminalUnwatchArgs): TerminalWatchSummary[];
   /** Retire all caller-side remote terminal watches belonging to an archived or deleted chat. */

@@ -5709,6 +5709,7 @@ export async function createAdeRuntime(args: {
         },
         remoteWatches: {
           list: (args) => getExternalParentRouter()?.listRemoteTerminalWatches?.(args) ?? [],
+          count: (chatSessionId) => getExternalParentRouter()?.countActiveRemoteTerminalWatches?.(chatSessionId) ?? 0,
           unwatch: (args) => getExternalParentRouter()?.unwatchRemoteTerminalWatches?.(args) ?? [],
         },
       })

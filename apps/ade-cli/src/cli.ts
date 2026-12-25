@@ -39421,6 +39421,8 @@ async function runServe(
     : {
       call: async (input) => (await getAgentMachineBridge()).call(input),
       listMachines: async (input) => (await getAgentMachineBridge()).listMachines(input),
+      listAccountMachines: async () => (await getAgentMachineBridge()).listAccountMachines(),
+      localMachineKey: async () => (await getAgentMachineBridge()).localMachineKey(),
     };
 
   // Account-wide usage: this brain pulls each online machine's usage rollup

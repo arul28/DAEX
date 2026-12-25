@@ -97,6 +97,7 @@ export type TerminalWatchServiceDeps = {
   /** Caller-side remote watch grants so `listWatches`, `unwatch`, and capacity checks span local + remote watches. */
   remoteWatches?: {
     list: (args: TerminalListWatchesArgs) => TerminalWatchSummary[];
+    count?: (chatSessionId: string) => number;
     unwatch: (args: TerminalUnwatchArgs) => TerminalWatchSummary[];
   };
   /** The chat service's own view of a turn; a session row cannot tell an idle chat from a busy one. */
@@ -809,7 +810,9 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
     const others = [...watches.values()].filter((watch) => watch.terminalId !== terminalId || watch.chatSessionId !== chatSessionId);
     const remoteForChat = isRemoteTarget
       ? 0
-      : (deps.remoteWatches?.list({ chatSessionId }).filter((w) => w.status === "active").length ?? 0);
+      : (deps.remoteWatches?.count
+        ? deps.remoteWatches.count(chatSessionId)
+        : (deps.remoteWatches?.list({ chatSessionId }).filter((w) => w.status === "active").length ?? 0));
     const forChat = others.filter((watch) => watch.chatSessionId === chatSessionId).length + remoteForChat;
     if (forChat >= MAX_WATCHES_PER_CHAT) {
       throw new Error(`This chat already watches ${forChat} terminals, the most it can. Stop one first (\`daex terminal unwatch <watch id>\`).`);
