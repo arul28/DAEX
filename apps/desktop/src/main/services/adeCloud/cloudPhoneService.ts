@@ -335,15 +335,18 @@ function exactWaitStep(step: string): { label: string; seconds: number } | null 
 const EXACT_WAIT_POLL_MS = 700;
 
 
-/** The line a build that moved to another phone for its Metal shaders starts with. */
 /** What a command answers that found its own build or test run already under way (`joinSameWork`). */
 const JOINED_WORK = "The same build was already running, so this command waited for it and started nothing new.";
 /**
  * Controls that need a phone already up: a new one has none of the person's
- * apps to open, end or remove, and a save there would keep an empty app over
- * a good saved state.
+ * apps to open, end, remove or act on, a save there would replace a good
+ * saved state with an empty one, and a look at the saved states is no reason
+ * to pay for one.
  */
-const RUNNING_PHONE_CONTROLS: ReadonlySet<string> = new Set(["launch", "terminate", "uninstall", "save_state"]);
+const RUNNING_PHONE_CONTROLS: ReadonlySet<string> = new Set([
+  "launch", "terminate", "uninstall", "push", "shake", "pinch", "save_state", "list_states", "delete_state",
+]);
+/** The line a build that moved to another phone for its Metal shaders starts with. */
 const METAL_MOVED = "Moved to another cloud iPhone: the first one's Xcode has no Metal Toolchain, which this project's Metal shaders need.";
 
 /** A build that failed for want of the Metal Toolchain (its own words, from either provider). */
@@ -394,7 +397,7 @@ const EARLY_STOP_WAIT_MS = 30_000;
  * plan allows it; the server's own refusal says when it doesn't.
  */
 const lacksSentence = (ability: CloudPhoneAbility): string =>
-  `This cloud iPhone can't ${CLOUD_PHONE_ABILITY_WORDS[ability]}. To get one that can, if this plan has one: ${BRAND.CLI} apple stop, then ${BRAND.CLI} apple launch --machine cloud --needs ${ability} (${BRAND.CLI} apple status lists what a new phone on this plan can do).`;
+  `This cloud iPhone can't ${CLOUD_PHONE_ABILITY_WORDS[ability]}. To get one that can, if this plan has one: ${BRAND.CLI} apple stop, then ${BRAND.CLI} apple ${ability === "foldBook" ? "start --device iphone-duo" : "launch"} --machine cloud --needs ${ability} (${BRAND.CLI} apple status lists what a new phone on this plan can do).`;
 
 /** A cloud iPhone's status without who runs it: agents and people see abilities, never a provider. */
 const withoutProvider = (phone: CloudPhoneSummary | null): CloudPhoneStatusView["phone"] => {
@@ -855,8 +858,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   };
   /** `<phone id>:start` and `<phone id>:end`: each is told once. */
   const announced = new Set<string>();
-  /** One start at a time per slot: a second caller of the same account and slot waits for the same phone. */
-  const startingBySlot = new Map<string, { account: string | null; device?: CloudPhoneDevice; phone: Promise<Held> }>();
+  /** One start at a time per slot: a second caller of the same account and slot waits for the same phone. `attach`: it only takes a phone already up. */
+  const startingBySlot = new Map<string, { account: string | null; device?: CloudPhoneDevice; attach?: boolean; phone: Promise<Held> }>();
   /** Automatic session extension throttle & exhaustion sets (bounded by RECENT_PHONES_LIMIT). */
   const lastExtendAttemptAt = new Map<string, number>();
   const extendExhausted = new Set<string>();
@@ -1356,14 +1359,23 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const run = liveRunFor(slot);
       if (read?.state === "ended" && run?.phoneId === phone.phoneId) announceEnd(run, read.end);
     }
-    // A start already running for another account on this slot is not this caller's phone: wait for it to end, then start our own.
-    while (startingBySlot.get(slot) && startingBySlot.get(slot)!.account !== account) await startingBySlot.get(slot)!.phone.catch(() => undefined);
-    // A start that names build tools asks the server itself (it may swap the phone): it waits out another one first.
-    while (builds.length && startingBySlot.get(slot)) await startingBySlot.get(slot)!.phone.catch(() => undefined);
-    // The server knows one that another machine started; `phoneStart` then answers that one.
+    /** Waits until this caller can use the slot's start under way, or none is. */
+    const waitOutOthers = async (): Promise<void> => {
+      for (let other = startingBySlot.get(slot); other; other = startingBySlot.get(slot)) {
+        // Another account's start is not this caller's phone. One that names build tools asks the server itself (it may
+        // swap the phone). And an attach fails when the phone just ended, where this caller may start one.
+        if (other.account === account && !builds.length && (onlyRunning || !other.attach)) return;
+        await other.phone.catch(() => undefined);
+      }
+    };
+    await waitOutOthers();
+    const isOff = (): CloudPhoneError => new CloudPhoneError(phoneIsOff(slot, needs), "phone_not_running");
+    // Read first, so that nobody is asked to approve a start that never comes. The server knows a phone that another machine started.
     if (onlyRunning && !startingBySlot.get(slot)) {
       const live = (await (await provider()).phoneState!(slotOpt(slot))).phone;
-      if ((!live || live.state === "ended") && !startingBySlot.get(slot)) throw new CloudPhoneError(phoneIsOff(slot, needs), "phone_not_running");
+      const heldSince = heldFor(slot);
+      if ((!live || live.state === "ended") && !startingBySlot.get(slot)
+        && !(heldSince && Date.now() - heldSince.checkedAt < READY_TRUST_MS)) throw isOff();
     }
     if (!startingBySlot.get(slot)) {
       const gate = startApprovalContext.getStore() ?? null;
@@ -1372,6 +1384,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         approvalSlot = await gate({ device: device ?? null, slot });
       }
       try {
+        await waitOutOthers();
         // Another caller (or a sibling we waited on inside `gate`) may now hold
         // a ready phone for this account, or have started one already.
         const freshHeld = heldFor(slot);
@@ -1396,6 +1409,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 for (;;) {
                   try {
                     return await client.phoneStart!({
+                      // The phone may have ended since the read above: the server then refuses, and starts none.
+                      ...(onlyRunning ? { attach: true } : {}),
                       ...(device ? { device } : {}),
                       ...(needs.length ? { needs } : {}),
                       ...(builds.length ? { builds } : {}),
@@ -1464,13 +1479,17 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               approval?.release();
             }
           })().finally(() => { if (startingBySlot.get(slot)?.phone === starter) startingBySlot.delete(slot); });
-          startingBySlot.set(slot, { account, ...(device ? { device } : {}), phone: starter });
+          startingBySlot.set(slot, { account, ...(device ? { device } : {}), ...(onlyRunning ? { attach: true } : {}), phone: starter });
         }
       } finally {
         approvalSlot?.release();
       }
     }
-    const phone = await startingBySlot.get(slot)!.phone;
+    const starting = startingBySlot.get(slot)!;
+    const phone = await starting.phone.catch((error: unknown) => {
+      const code = error instanceof CloudProviderError || error instanceof CloudPhoneError ? error.code : null;
+      throw starting.attach && (code === "phone_not_running" || code === "phone_ended") ? isOff() : error;
+    });
     // Signed out or switched while it started: never hand this phone to another account.
     if (phone.account !== (await currentAccount())) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone started. Try again.`, "no_account");
     if (began !== undefined && phone.account !== began) throw switched();
@@ -1965,7 +1984,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * after a stop of the phone.
    */
   async function joinSameWork<T extends CloudPhoneToolAnswer>(slot: string, chatSessionId: string | null, what: readonly unknown[], run: () => Promise<T>): Promise<T> {
-    const key = JSON.stringify([slot, slotStopGen.get(slot) ?? 0, await currentAccount(), chatSessionId, ...what]);
+    const account = await currentAccount();
+    const key = JSON.stringify([slot, slotStopGen.get(slot) ?? 0, account, chatSessionId, ...what]);
     const underWay = workUnderWay.get(key) as Promise<T> | undefined;
     if (underWay) {
       deps.logger?.info?.("cloud_phone.same_work_joined", { slot });
@@ -3310,7 +3330,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         if (read?.state === "ended" && run?.phoneId === phone.phoneId) announceEnd(run, read.end);
       }
       const starting = startingBySlot.get(slot);
-      if (starting && starting.account === account && (!device || !starting.device || starting.device === device)) return true;
+      if (starting && !starting.attach && starting.account === account && (!device || !starting.device || starting.device === device)) return true;
       const client = await deps.provider().catch((error: unknown) => {
         deps.logger?.warn?.("cloud_phone.active_check_failed", { stage: "provider", error: error instanceof Error ? error.message : String(error) });
         return null;

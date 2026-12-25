@@ -776,7 +776,7 @@ export function cloudPhoneAbilityLines(value: { abilities?: unknown; lacks?: unk
   const subject = running ? "This cloud iPhone" : "A new cloud iPhone";
   return [
     can.length ? `${subject} can also: ${words(can)}\n` : "",
-    onRequest.length ? `When a command needs it, a new cloud iPhone can: ${words(onRequest)} (it starts on a phone that can; that phone can't do some of the above, and one already running is never swapped: daex apple stop first)\n` : "",
+    onRequest.length ? `Started with --needs <name>, a new cloud iPhone can: ${words(onRequest)} (it goes to a phone that can; that phone can't do some of the above, and one already running is never swapped: daex apple stop first)\n` : "",
     paidOnly.length ? `Only a paid plan's cloud iPhone can: ${words(paidOnly)} (on Free a command that needs it is refused with what to try instead)\n` : "",
     cannot.length ? `${subject} can't: ${words(cannot)}\n` : "",
   ].join("");
@@ -1005,7 +1005,7 @@ function textOf(call: Call, value: unknown): string {
     return `${BRAND.CLOUD_NAME} iPhone ${asString(phone?.state) ?? "ready"} (${asString(phone?.device) ?? "iphone"})${minutes}\n`
       + duo
       + cloudPhoneAbilityLines({ abilities: value.abilities }, true)
-      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${cloudPhoneIdleMinutesOf(phone as { idleSeconds?: number } | null)} minutes with no command or input (those minutes count too), or at its session time limit (up to ${CLOUD_PHONE_MAX_MINUTES / 60} hours). The next command starts a new one.\n`;
+      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${cloudPhoneIdleMinutesOf(phone as { idleSeconds?: number } | null)} minutes with no command or input (those minutes count too), or at its session time limit (up to ${CLOUD_PHONE_MAX_MINUTES / 60} hours). After that, daex apple launch or start gets a new one.\n`;
   }
   if (action === "stop") return `${value.stopped ? `Stopped the ${BRAND.CLOUD_NAME} iPhone.` : `The ${BRAND.CLOUD_NAME} iPhone was not running.`}\n${chatUseLine(value.chatUse)}`;
   // A recording saved on the brain's machine (Revyl's has no download link): say where.

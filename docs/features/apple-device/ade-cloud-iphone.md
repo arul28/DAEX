@@ -37,8 +37,10 @@ access, credits and limits; clients only show the answer.
   phone. A command that brings something (`start`, `launch`, `install`, `test`,
   Expo, a tunnel, `open-url`, a restored state, a setting, `record start`) starts one. A command
   that only reads or drives one (`snapshot`, `act`, `screenshot`, `logs`, `perf`, `network`,
-  `relaunch`, …; `onlyRunning` in `ensure`) answers `phone_not_running` with none up, and
-  starts nothing: a new phone has no app of the person's. Idle minutes count, and a phone stops after 2 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`; Revyl's minimum is 5) or 2 hours
+  `relaunch`, `state list`, …; `onlyRunning` in `ensure`) answers `phone_not_running` with none up, and
+  starts nothing: a new phone has no app of the person's. It asks the server with `attach`,
+  which never starts a phone, so one that ends at that moment is not replaced either.
+  Idle minutes count, and a phone stops after 2 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`; Revyl's minimum is 5) or 2 hours
   (`CLOUD_PHONE_MAX_MINUTES`). Batch work.
 - **Not on a DAEX Cloud Mac.** That Mac runs its own simulator, so on it
   `daex devices use ios@cloud` and `daex apple --machine cloud` refuse
@@ -181,11 +183,11 @@ credits when that switch is on. Out of credits with extra off, a start answers
   try instead (a Mac's simulator, a preview, launch arguments; `INSTEAD`), and
   that Free's iPhone does the rest. Needs no one phone does together answer 409
   `phone_lacks` and say to split them. A tester's pick never moves (409 when
-  it can't). A running phone is never swapped for a need: 409 `phone_lacks`
-  says to stop it and run the command again (on Free, the paid-plan answer
-  instead). The brain asks with the command's need (`withPhone`), so
-  `control orientation` or `shake` on no running phone
-  starts one that can. `perf` or a `pinch` step only uses a phone already up: its
+  it can't). A running phone is never swapped for a need: 409 `phone_lacks`,
+  and the brain's sentence names the stop and the `launch --needs` that gets one that can
+  (on Free, the paid-plan answer instead). The brain asks with the command's need (`withPhone`), so
+  `control orientation` or `locale` on no running phone
+  starts one that can. `perf`, `shake` or a `pinch` step only uses a phone already up: its
   refusal names the `launch --needs` that gets one. `GET /cloud/phone` with no phone running adds
   `onRequest` (what a start that needs it gets on this plan) and `paidOnly`. A free plan's
   refused start answers 503 `phone_busy`. A lost answer (5xx, timeout) is never

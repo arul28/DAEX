@@ -108,7 +108,8 @@ Expo Go. See **daex-expo** for setup and cleanup.
 
 - With no phone running, `start`, `launch`, `install`, `test`, `open-url`,
   `state restore`, a setting or a tunnel starts one. Reads and input
-  (`snapshot`, `act`, `screenshot`, `logs`, `perf`, `network`, `relaunch`, …)
+  (`snapshot`, `act`, `screenshot`, `logs`, `perf`, `network`, `relaunch`,
+  `state list`, …)
   start nothing: they say that the phone is off. With no need, Kind A starts
   (Kind B only when Kind A is busy, on a paid plan).
 - For a phone with an ability (the table above): Kind A when it can, else
@@ -122,10 +123,10 @@ Expo Go. See **daex-expo** for setup and cleanup.
 - **Paid plans:** Kind B is there within a monthly allowance; past it a Kind
   B start answers "busy for this account right now".
 - **A running phone never changes.** A command it can't do is refused with
-  "This cloud iPhone can't …": `daex apple stop`, then run the command again
-  to get one that can. The stop ends its apps and their data: reinstall after.
-- `status` with no phone running lists "A new cloud iPhone can also", "When a
-  command needs it, a new cloud iPhone can" and "Only a paid plan's cloud
+  "This cloud iPhone can't …": `daex apple stop`, then `daex apple launch
+  --needs <name>` to get one that can. The stop ends its apps and their data: reinstall after.
+- `status` with no phone running lists "A new cloud iPhone can also", "Started
+  with --needs <name>, a new cloud iPhone can" and "Only a paid plan's cloud
   iPhone can". With a phone running it lists what that phone does.
 
 ## When something isn't there
@@ -202,7 +203,7 @@ and `daex apple status --text`).
    run before the phone starts, use `daex apple build` to fix compile errors
    at zero phone minutes; `launch` installs the unchanged build without
    rebuilding. Start a build once: the same `launch` or `test` again waits for
-   the one that runs, and changed source cancels it. A failed build prints first errors; `daex apple build-log <id>
+   the one that runs. With changed source, a new one on the same phone cancels it. A failed build prints first errors; `daex apple build-log <id>
    --out <file>` (or `--grep <pattern>`) reads the full log with no phone.
 3. **One visit for every look.** Drive every state in one session via launch
    arguments (`daex apple relaunch --bundle-id <id> -- -Flag YES`), deep links
