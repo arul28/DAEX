@@ -74,6 +74,19 @@ function rawInputHasShellKey(rawInput: Record<string, unknown> | null): boolean 
   return Object.keys(rawInput).some((key) => ACP_SHELL_INPUT_KEYS.has(key.trim().toLowerCase()));
 }
 
+type AcpToolNames = { name?: unknown; _meta?: unknown };
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** Every name that an ACP agent gives the tool of a call, apart from the title: the model writes that. */
+export function acpExplicitToolNames(toolCall: AcpToolNames): string[] {
+  const meta = recordOf(toolCall._meta);
+  return [toolCall.name, meta?.toolName, recordOf(meta?.["x.ai/tool"])?.name, meta?.["cognition.ai/inferenceToolName"]]
+    .flatMap((name) => typeof name === "string" && name.trim() ? [name.trim()] : []);
+}
+
 /**
  * Matches an ACP permission request's `toolCall` against DAEX's own `daex-cto`
  * and `daex-apps` MCP servers across all ACP dialects (Antigravity, Qwen, Kimi,
@@ -86,8 +99,8 @@ function rawInputHasShellKey(rawInput: Record<string, unknown> | null): boolean 
  *   `kind: "execute"`, `title: "MCP Tool ..."`, `rawInput: { ServerName, ToolName }`),
  *   ONLY matches when `rawInput.ServerName` is `daex-cto` or `daex-apps`,
  *   `rawInput` carries no shell command key (`command`/`cmd`/`CommandLine`/`script`,
- *   case-insensitively), and if ANY explicit tool name (`name`, `_meta.toolName`,
- *   `_meta["x.ai/tool"].name`) is present it MUST be `"call_mcp_tool"` — a
+ *   case-insensitively), and if ANY explicit tool name (`acpExplicitToolNames`)
+ *   is present it MUST be `"call_mcp_tool"` — a
  *   model-controlled `title` can NEVER override an explicit non-wrapper tool name.
  * - For all other calls, requires `!kind || kind === "other"` so an `execute`,
  *   `edit`, `delete`, `move`, or `switch_mode` call can never match by title,
@@ -104,21 +117,8 @@ export function matchAcpDaexOwnMcpTool(toolCall: {
 }, options: { orReads?: boolean } = {}): { server: DaexOwnMcpServerName; tool: string } | null {
   if (!options.orReads && Array.isArray(toolCall.locations) && toolCall.locations.length > 0) return null;
 
-  const meta = toolCall._meta && typeof toolCall._meta === "object" && !Array.isArray(toolCall._meta)
-    ? (toolCall._meta as Record<string, unknown>)
-    : null;
-  const xaiMeta = meta?.["x.ai/tool"] && typeof meta["x.ai/tool"] === "object" && !Array.isArray(meta["x.ai/tool"])
-    ? (meta["x.ai/tool"] as Record<string, unknown>)
-    : null;
-  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === "object" && !Array.isArray(toolCall.rawInput)
-    ? (toolCall.rawInput as Record<string, unknown>)
-    : null;
-
-  const explicitNames = [
-    typeof toolCall.name === "string" ? toolCall.name.trim() : "",
-    typeof meta?.toolName === "string" ? meta.toolName.trim() : "",
-    typeof xaiMeta?.name === "string" ? xaiMeta.name.trim() : "",
-  ].filter(Boolean);
+  const rawInput = recordOf(toolCall.rawInput);
+  const explicitNames = acpExplicitToolNames(toolCall);
   const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
 
   // Antigravity `call_mcp_tool` wrapper: arrives as `kind: "execute"` with
@@ -147,9 +147,7 @@ export function matchAcpDaexOwnMcpTool(toolCall: {
   if (kind && kind !== "other" && !(options.orReads && /^(?:read|search|fetch)$/.test(kind))) return null;
 
   const candidates = explicitNames.length > 0 ? explicitNames : (title ? [title] : []);
-  for (const candidate of candidates) {
-    const parsed = parseDaexOwnMcpToolName(candidate);
-    if (parsed) return parsed;
-  }
-  return null;
+  // Each name: one that says `bash` is not overruled by another.
+  const parsed = candidates.map(parseDaexOwnMcpToolName);
+  return parsed.every(Boolean) ? parsed[0] ?? null : null;
 }

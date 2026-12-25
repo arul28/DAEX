@@ -10,8 +10,10 @@ import { CLOUD_LAUNCH_METADATA, type CloudCopyList, type CloudCopyRecord, type C
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson, shortString } from "./http";
 import {
   COMPUTER_RESIZING_MESSAGE,
-  NO_RESIZE_SQL,
   JOB_RECORD_TTL_MS,
+  deleteClaimCutoff,
+  jobMayStartSql,
+  jobStartRefusal,
   nudgeJob,
   readJob,
   registerJobKind,
@@ -562,23 +564,29 @@ export async function handleCopyStart(request: Request, env: CloudEnv, source: C
     madeByChat,
     madeByAgent,
   };
+  /** The same id got in first: its record. */
+  const winnerRecord = async (): Promise<Response | null> => {
+    const winner = await readJob(env, copyId);
+    return winner && winner.user_id === source.user_id ? json(copyRecordOf(winner), 200) : null;
+  };
   try {
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      select ?, ?, ?, ?, ?, ?, ?, ?, 'copying', 'hold', ?, '{}', ?, ?, ?, ? where ${NO_RESIZE_SQL}
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'copying', 'hold', ?, '{}', ?, ?, ?, ? where ${jobMayStartSql()}
     `).bind(
       copyId, COPY_JOB_KIND, source.user_id, source.instance_id, sourceName, source.machine_key, crypto.randomUUID(),
-      JSON.stringify(params), `Copying ${sourceName} on DAEX Cloud…`, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id,
+      JSON.stringify(params), `Copying ${sourceName} on DAEX Cloud…`, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id, deleteClaimCutoff(now),
     ).run();
-    if (started.meta.changes !== 1) return fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
-  } catch (error) {
-    // The same id got in first, or another job holds this computer (one live job per computer).
-    const winner = await readJob(env, copyId);
-    if (winner && winner.user_id === source.user_id) return json(copyRecordOf(winner), 200);
-    if (/UNIQUE/i.test(error instanceof Error ? error.message : "")) {
-      return fail("computer_busy", "Something else is changing this computer. Wait for it to finish, then try again.", 409);
+    if (started.meta.changes !== 1) {
+      const winner = await winnerRecord();
+      if (winner) return winner;
+      const why = await jobStartRefusal(env, source.instance_id, now);
+      return fail(why?.code ?? "computer_busy", why?.message ?? COMPUTER_RESIZING_MESSAGE, 409);
     }
+  } catch (error) {
+    const winner = await winnerRecord();
+    if (winner) return winner;
     throw error;
   }
   logCloud("cloud.copy_started", { userId: source.user_id, jobId: copyId, sourceId: source.instance_id, origin });

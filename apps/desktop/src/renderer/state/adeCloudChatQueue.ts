@@ -36,7 +36,7 @@ import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { CLOUD_CHAT_MESSAGE_MAX_CHARS, CLOUD_LAUNCH_JOIN_TTL_MS, type CloudChatQueuedMessage, type CloudWakeOutcome } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_QUEUE_MESSAGE_ID_PATTERN, newClientSendId, queuedMessageOpen } from "../../shared/adeCloud/chatQueue";
 import type { CloudChatSendAnswer } from "../../shared/adeCloudMachine";
-import type { CloudTierId } from "../../shared/cloudTiers";
+import type { CloudSizeId } from "../../shared/cloudTiers";
 import type { AgentChatSendArgs } from "../../shared/types/chat";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import { noteQueuedChatPicksSent, pickedChatProvider, queuedSendSettings, savedChatLocation, savedChatLocationForSession, subscribeSavedChatLocations, type SavedChatQueueTarget } from "./cloudSavedChats";
@@ -337,10 +337,10 @@ export function adeCloudFailedMessageDismissed(messageId: string): boolean {
  * computer), until a send carries it. No pick: ADE's size (Small, or bigger
  * if the project needed it before).
  */
-const pickedNewComputerSizes = new Map<string, CloudTierId>();
+const pickedNewComputerSizes = new Map<string, CloudSizeId>();
 
 /** Picks (or, with null, unpicks) the size of the computer that replaces this deleted one. */
-export function pickNewComputerSize(machineKey: string, sizeId: CloudTierId | null): void {
+export function pickNewComputerSize(machineKey: string, sizeId: CloudSizeId | null): void {
   const key = machineKey.toLowerCase();
   if (sizeId) pickedNewComputerSizes.set(key, sizeId);
   else pickedNewComputerSizes.delete(key);
@@ -348,12 +348,12 @@ export function pickNewComputerSize(machineKey: string, sizeId: CloudTierId | nu
 }
 
 /** The size picked for the computer that replaces this deleted one, or null. */
-export function peekNewComputerSize(machineKey: string): CloudTierId | null {
+export function peekNewComputerSize(machineKey: string): CloudSizeId | null {
   return pickedNewComputerSizes.get(machineKey.toLowerCase()) ?? null;
 }
 
 /** `peekNewComputerSize`, re-rendering on a pick. */
-export function useNewComputerSize(machineKey: string | null | undefined): CloudTierId | null {
+export function useNewComputerSize(machineKey: string | null | undefined): CloudSizeId | null {
   return useSyncExternalStore(subscribeAdeCloudChatQueue, () => (machineKey ? peekNewComputerSize(machineKey) : null), () => null);
 }
 

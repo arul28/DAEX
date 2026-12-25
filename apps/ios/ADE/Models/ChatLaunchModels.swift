@@ -342,8 +342,16 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
   var instanceId: String?
   /// A cancel deletes that work too.
   var computerInUse: Bool?
+  /// The computer's size: its tier, and its own id when it has none (`sizeId` is then only the nearest tier).
+  var sizeId: String?
+  var shapeId: String?
+  /// Why the computer is bigger than the size asked for, ready to show.
+  var sizeNote: String?
 
-  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse }
+  /// The key of that size (`cloudSizeKey`).
+  var sizeKey: String? { cloudSizeKey(shapeId: shapeId, sizeId: sizeId) }
+
+  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote }
 
   init(instanceId: String? = nil, computerInUse: Bool? = nil) {
     self.instanceId = instanceId
@@ -354,6 +362,9 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     instanceId = (try? c.decodeIfPresent(String.self, forKey: .instanceId)).flatMap { $0?.isEmpty == false ? $0 : nil }
     computerInUse = try? c.decodeIfPresent(Bool.self, forKey: .computerInUse)
+    sizeId = try? c.decodeIfPresent(String.self, forKey: .sizeId)
+    shapeId = try? c.decodeIfPresent(String.self, forKey: .shapeId)
+    sizeNote = try? c.decodeIfPresent(String.self, forKey: .sizeNote)
   }
 }
 
@@ -397,6 +408,9 @@ struct ChatLaunchSnapshot: Codable, Equatable, Identifiable {
   /// A launch on a DAEX Cloud computer (`ChatLaunchCloudState`); nil on the
   /// person's own computer and from an older brain.
   var cloud: ChatLaunchCloudFacts? = nil
+  /// The Workstream Group the chat joins, so its row is in the group from the
+  /// start; nil outside a group and from an older brain.
+  var workGroup: SessionWorkGroup? = nil
   /// This phone runs the start itself, step by step (`WorkPhoneLaunch.swift`):
   /// no host knows the launch id, so no host command ever names it. Local
   /// only; never encoded or decoded.
@@ -467,12 +481,13 @@ struct ChatLaunchSnapshot: Codable, Equatable, Identifiable {
     case launchId, kind, mode, sessionId, laneId, laneName, laneNaming, branchRef, baseRef
     case worktreePath, templateName, title, prompt, modelId, phase, stages, error
     case laneCreated, sessionCreated, agentStarted, queuedMessages, originClientId
-    case startedAt, endedAt, updatedAt, sequence, cloud
+    case startedAt, endedAt, updatedAt, sequence, cloud, workGroup
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     cloud = try? c.decodeIfPresent(ChatLaunchCloudFacts.self, forKey: .cloud)
+    workGroup = try? c.decodeIfPresent(SessionWorkGroup.self, forKey: .workGroup)
     launchId = try c.decode(String.self, forKey: .launchId)
     kind = (try? c.decodeIfPresent(ChatLaunchKind.self, forKey: .kind)) ?? .chat
     mode = (try? c.decodeIfPresent(ChatLaunchMode.self, forKey: .mode)) ?? .foreground

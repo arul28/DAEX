@@ -35,6 +35,7 @@ for (const [file, description] of required) await assertions.assertPathExists(fi
 await assertions.assertPathMissing(path.join(resources, "runtime"), "runtime sidecar directory in Linux deb package");
 await assertions.assertBundledAgentSkills(path.join(resources, "agent-skills"));
 await assertions.assertAsarEmbedsNoRuntimeFetchedToolPayload(path.join(resources, "app.asar"));
+await assertions.assertAsarHasNoDevHarnessCode([path.join(resources, "app.asar")]);
 const pty = path.join(runtime, "node_modules/node-pty");
 if (!await findNodePtyAddon(pty, { prebuildDirNames: [`linux-${arch}`] })) throw new Error("[validate-linux-artifacts] Missing node-pty native addon");
 // Linux uses forkpty, but ship an executable helper for node-pty payload parity.

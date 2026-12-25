@@ -26,6 +26,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { CLOUD_BOT_HOME_ENV } from "../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { cloudSizeFieldsOf } from "../../../../desktop/src/shared/cloudTiers";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
@@ -322,7 +323,7 @@ export function startCloudBotHome(deps: {
             deviceId,
             machineKey,
             name: BRAND.CLOUD_NAME,
-            ...(currentBot.home?.kind === "cloud" && currentBot.home.sizeId ? { sizeId: currentBot.home.sizeId } : {}),
+            ...(currentBot.home?.kind === "cloud" ? cloudSizeFieldsOf(currentBot.home) : {}),
             chosenAt: (deps.now?.() ?? new Date()).toISOString(),
           };
       const adoptArgs = {

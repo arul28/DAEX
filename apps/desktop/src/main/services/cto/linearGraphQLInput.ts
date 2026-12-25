@@ -1,3 +1,5 @@
+import { isRecord } from "../../../shared/guards";
+
 export const LINEAR_GRAPHQL_MAX_RETRIES = 10;
 
 export type LinearGraphQLInput = {
@@ -6,10 +8,6 @@ export type LinearGraphQLInput = {
   operationName?: string;
   maxRetries?: number;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;

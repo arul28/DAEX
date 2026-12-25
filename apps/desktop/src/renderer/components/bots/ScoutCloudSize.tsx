@@ -12,7 +12,7 @@ import {
   cloudTierRatePair,
 } from "../../../shared/cloudAdPriceWords";
 import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
-import { cloudTierOfMachine, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudOfferedSize, cloudSizeFields, cloudSizeOfFields, cloudSizeShortLabel, cloudTierOfMachine, cloudTiers, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import type { BotHome, BotSummary } from "../../../shared/types/bots";
@@ -32,15 +32,21 @@ import { ModernRow, ModernRows } from "../settings/primitives";
  */
 
 /** A scout's computer starts Small unless the person picks another size: the big work goes to lanes. */
-export const SCOUT_CLOUD_SIZE_DEFAULT: CloudTierId = "small";
+export const SCOUT_CLOUD_SIZE_DEFAULT: CloudSizeId = "small";
 
 /** The size a scout's next computer starts at. */
-export function scoutCloudSizeOf(home: BotHome | null): CloudTierId {
-  return (home?.kind === "cloud" ? home.sizeId : null) ?? SCOUT_CLOUD_SIZE_DEFAULT;
+export function scoutCloudSizeOf(home: BotHome | null): CloudSizeId {
+  return (home?.kind === "cloud" ? cloudSizeOfFields(home) : null) ?? SCOUT_CLOUD_SIZE_DEFAULT;
+}
+
+/** A pick, on the home it is for: the size's fields replace the last pick's. */
+export function withScoutCloudSize<T extends Extract<BotHome, { kind: "cloud" }>>(home: T, sizeId: CloudSizeId): T {
+  const { sizeId: _tier, shapeId: _own, ...rest } = home;
+  return { ...rest, ...cloudSizeFields(sizeId) } as T;
 }
 
 /** Why a computer of this size can't start now, in a few words; null when it can. */
-export function scoutCloudSizeBlock(account: CloudAccountState | null, sizeId: CloudTierId): string | null {
+export function scoutCloudSizeBlock(account: CloudAccountState | null, sizeId: CloudSizeId): string | null {
   return cloudLaneStartBlock(account, { newLane: false, sizeId, personMessage: true })?.short ?? null;
 }
 
@@ -77,7 +83,8 @@ async function scoutComputerStarting(botId: string): Promise<boolean> {
 }
 
 function useSizeFacts(account: CloudAccountState | null) {
-  const tiers = useMemo(() => cloudTiers(cloudCatalogOf(account)), [account]);
+  const catalog = useMemo(() => cloudCatalogOf(account), [account]);
+  const tiers = useMemo(() => cloudTiers(catalog), [catalog]);
   const words = useMemo(() => cloudUnitWords(account), [account]);
   const priced = useMemo(() => (cloudPricingOf(account) ? { view: cloudAdsViewOf(account) } : null), [account]);
   const price = (tier: CloudTier) => cloudRateText(cloudTierRatePair(tier), priced?.view ?? null, words);
@@ -89,21 +96,21 @@ function useSizeFacts(account: CloudAccountState | null) {
     const reason = cloudFullPriceReasonLine(listed, view);
     return { text: reason ? cloudPriceNowRate(listed, words) : cloudPriceNowText(listed, view, words), reason };
   };
-  return { tiers, words, priced, price, priceOf };
+  return { catalog, tiers, words, priced, price, priceOf };
 }
 
 /** The size of a scout's computer that isn't made yet: what it is, what it costs, and the lanes' size menu. */
 export function ScoutCloudSizePick({ account, sizeId, onChoose, disabled = false, testId }: {
   account: CloudAccountState | null;
-  sizeId: CloudTierId;
-  onChoose: (sizeId: CloudTierId) => void;
+  sizeId: CloudSizeId;
+  onChoose: (sizeId: CloudSizeId) => void;
   disabled?: boolean;
   testId?: string;
 }) {
-  const { tiers, words, priced, price } = useSizeFacts(account);
-  const tier = tiers.find((entry) => entry.id === sizeId) ?? null;
+  const { catalog, tiers, words, priced, price } = useSizeFacts(account);
+  const tier = cloudOfferedSize(catalog, sizeId);
   if (!tier) return null;
-  const block = scoutCloudSizeBlock(account, sizeId);
+  const block = scoutCloudSizeBlock(account, tier.id);
   return (
     <div className="ade-scout-size" data-testid={testId}>
       <MachinePlatformLogo platform="linux" size={18} />
@@ -118,7 +125,7 @@ export function ScoutCloudSizePick({ account, sizeId, onChoose, disabled = false
       <span className="ade-scout-size-button">
         <CloudSizeButton
           tiers={tiers}
-          tierId={sizeId}
+          tierId={tier.id}
           onChoose={onChoose}
           disabled={disabled}
           hoursLeftMilli={account ? cloudHoursLeftMilli(account) : null}
@@ -132,14 +139,14 @@ export function ScoutCloudSizePick({ account, sizeId, onChoose, disabled = false
 
 /** The scout's kept computer in the Move sheet: it goes back to that one, so there is no size to pick. */
 export function ScoutCloudSizeKept({ account, machine }: { account: CloudAccountState | null; machine: CloudMachine }) {
-  const { tiers, priceOf } = useSizeFacts(account);
-  const tier = cloudTierOfMachine(machine, tiers);
+  const { catalog, priceOf } = useSizeFacts(account);
+  const tier = cloudTierOfMachine(machine, cloudAllSizes(catalog));
   const cost = tier ? priceOf(machine, tier) : null;
   return (
     <div className="ade-scout-size" data-testid="bot-move-cloud-kept">
       <MachinePlatformLogo platform="linux" size={18} />
       <div className="min-w-0 flex-1">
-        <div className="text-[12.5px] font-medium text-fg">{tier ? `${tier.label} · ${tier.cpu} CPU · ${tier.memoryGb} GB` : "Its cloud computer"}</div>
+        <div className="text-[12.5px] font-medium text-fg">{tier ? `${cloudSizeShortLabel(tier)} · ${tier.cpu} CPU · ${tier.memoryGb} GB` : "Its cloud computer"}</div>
         <div className="text-[11px] text-[var(--kit-text-3)]">
           {["Goes back to its computer", cost?.text].filter(Boolean).join(". ")}
         </div>
@@ -154,7 +161,7 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
   const home = bot.home?.kind === "cloud" ? bot.home : null;
   const account = useCloudAccount(home != null);
   const { machine, list } = useScoutCloudComputer(bot, home != null);
-  const { tiers, words, priced, priceOf } = useSizeFacts(account);
+  const { catalog, tiers, words, priced, priceOf } = useSizeFacts(account);
   const [error, setError] = useState<string | null>(null);
   const [changing, setChanging] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -163,8 +170,8 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
   // A list that failed can hide the scout's computer, so no size is offered then either.
   const made = machine != null || !isUnmadeCloudHome(home) || list === "failed";
   const tier = made
-    ? machine ? cloudTierOfMachine(machine, tiers) : null
-    : tiers.find((entry) => entry.id === scoutCloudSizeOf(home)) ?? null;
+    ? machine ? cloudTierOfMachine(machine, cloudAllSizes(catalog)) : null
+    : cloudOfferedSize(catalog, scoutCloudSizeOf(home));
   const cost = tier ? priceOf(machine, tier) : null;
   const specs = tier && cost
     ? [`Linux · ${tier.cpu} CPU · ${tier.memoryGb} GB · ${cost.text}`, cost.reason].filter(Boolean).join(". ")
@@ -173,7 +180,7 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
     ? <span style={{ color: "var(--kit-crit)" }}>{error}</span>
     : specs ?? (made && !machine && list !== "reading" ? `Couldn't read its size from ${BRAND.CLOUD_NAME}.` : "Reading its size…");
 
-  const pick = async (sizeId: CloudTierId) => {
+  const pick = async (sizeId: CloudSizeId) => {
     setError(null);
     setSaving(true);
     try {
@@ -185,7 +192,7 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
       }
       const latest = botsSnapshot().byId.get(bot.id)?.home ?? null;
       if (latest?.kind !== "cloud" || !isUnmadeCloudHome(latest)) return;
-      await writeBotPart({ part: "home", botId: bot.id, value: { ...latest, sizeId } });
+      await writeBotPart({ part: "home", botId: bot.id, value: withScoutCloudSize(latest, sizeId) });
     } catch (err) {
       setError(ipcErrorMessage(err) || "Couldn't save.");
     } finally {
@@ -198,7 +205,7 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
       <ModernRows>
         <ModernRow
           leading={<MachinePlatformLogo platform="linux" size={20} />}
-          title={tier ? `${tier.label} computer` : "Size"}
+          title={tier ? `${cloudSizeShortLabel(tier)} computer` : "Size"}
           hint={hint}
           control={made ? (
             <button
@@ -215,7 +222,7 @@ export function ScoutCloudSizeRow({ bot, starting }: { bot: BotSummary; starting
             <span className="ade-scout-size-button">
               <CloudSizeButton
                 tiers={tiers}
-                tierId={scoutCloudSizeOf(home)}
+                tierId={tier?.id ?? scoutCloudSizeOf(home)}
                 onChoose={(sizeId) => void pick(sizeId)}
                 disabled={starting || saving || list === "reading"}
                 hoursLeftMilli={account ? cloudHoursLeftMilli(account) : null}

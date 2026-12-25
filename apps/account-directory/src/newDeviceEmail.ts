@@ -26,7 +26,7 @@
  * Log lines never carry the address, the recipient or the device.
  */
 
-import { FROM_ADDRESS, isExampleAddress, readResendRefusal, REQUEST_TIMEOUT_MS, RESEND_URL } from "./cloud/email";
+import { FROM_ADDRESS, isExampleAddress, postToResend } from "./cloud/email";
 import { logCloud, reportCloudFailure } from "./cloud/store";
 import { escapeHtml, paragraph, renderEmailPage, rows } from "./emailFrame";
 
@@ -242,15 +242,13 @@ export async function handleClerkEmailCreated(env: NewDeviceEmailEnv, email: Cle
   }
   const notice = renderNotice(email, vars, eventAt);
   try {
-    const response = await fetch(RESEND_URL, {
-      method: "POST",
-      headers: { authorization: `Bearer ${resendKey}`, "content-type": "application/json", "idempotency-key": `clerk-email/${emailId}` },
-      body: JSON.stringify({ from: FROM_ADDRESS, to: [to], subject: notice.subject, text: notice.text, html: notice.html }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      const refusal = await readResendRefusal(response);
-      reportCloudFailure("cloud.new_device_email_refused", { status: response.status, reason: refusal.resendError ?? undefined }, "cloud", refusal);
+    const answer = await postToResend(env, resendKey, { from: FROM_ADDRESS, to: [to], subject: notice.subject, text: notice.text, html: notice.html }, `clerk-email/${emailId}`);
+    if (!answer.ok) {
+      const { refusal } = answer;
+      const meta = { status: answer.status, reason: refusal.resendError ?? undefined };
+      // A used-up quota has its own report, once a day (`cloud/resendBudget.ts`). Clerk delivers this email again either way.
+      if (answer.quotaSpent) logCloud("cloud.new_device_email_refused", { ...meta, ...refusal });
+      else reportCloudFailure("cloud.new_device_email_refused", meta, "cloud", refusal);
       return json(502, { error: "send_failed" });
     }
   } catch {

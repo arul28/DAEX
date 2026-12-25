@@ -4328,6 +4328,8 @@ export type SyncCommandAckPayload = {
   accepted: boolean;
   status: "accepted" | "rejected";
   message: string | null;
+  /** Why it was rejected, when the project could not be opened (`storage_io_failed`). Absent from every other rejection and from older brains. */
+  code?: string;
 };
 
 export type SyncCommandResultPayload = {

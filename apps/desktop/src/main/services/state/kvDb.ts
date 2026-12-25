@@ -9,7 +9,7 @@ import { carryExpected, expectedErrorKind, markExpected } from "../../../shared/
 import { StorageNotAnsweringError } from "./unansweringRoots";
 import type { Logger } from "../logging/logger";
 import { captureError, captureProblem } from "../../../shared/sentry/capture";
-import { isSqliteBusyOrLockedError, isSqliteIoError, sqliteErrorClass } from "./sqliteErrors";
+import { isSqliteBusyOrLockedError, isSqliteIoError, isSqliteDamagedDataError, sqliteErrorClass, sqliteIoErrorNotFromDrive } from "./sqliteErrors";
 import { safeJsonParse } from "../shared/utils";
 import { isNoSpaceError, readVolumeSpace } from "../storage/volume";
 import { clearProvenDatabaseCopies, snapshotDatabaseBeforeVersionChange, writeDbCompatRecord } from "./dbCompatRecord";
@@ -242,7 +242,7 @@ export function classifySqliteOpenError(
   if (isSqliteIoError(error)) return "storage_io_failed";
   // Another ADE process held the project's database past every retry.
   if (isSqliteBusyOrLockedError(error)) return "db_busy";
-  if (/malformed|not a database|integrity/i.test(message)) return "db_integrity";
+  if (isSqliteDamagedDataError(error) || /malformed|not a database|integrity/i.test(message)) return "db_integrity";
   return "unknown";
 }
 
@@ -808,6 +808,11 @@ function preparedStatement(db: DatabaseSyncType, sql: string): StatementSync {
  * and an answer, not an issue); a platform code is left behind with the
  * original error.
  *
+ * Damaged data and an unplugged drive are both "disk I/O error", and the
+ * number that tells them apart does not cross to a window or a phone, so the
+ * message names the damage. No DAEX code is added: `db_busy` would make every
+ * lock met mid-session an expected outcome, and hide the ones that are bugs.
+ *
  * A drive that is not answering keeps its own error, unwrapped. A timer that
  * reads the database has no catch, and the brain's uncaught handler lets only
  * that class pass; a plain wrapper made the brain exit and take every chat
@@ -817,7 +822,8 @@ function statementError(error: unknown, sql: string): Error {
   if (error instanceof StorageNotAnsweringError) return error;
   const statement = sql.replace(/\s+/g, " ").trim();
   const message = error instanceof Error ? error.message : String(error);
-  const wrapped = new Error(`${message} [sql=${statement}]`);
+  const ioClass = sqliteIoErrorNotFromDrive(error);
+  const wrapped = new Error(`${message}${ioClass ? ` (${ioClass})` : ""} [sql=${statement}]`);
   const code = (error as { code?: unknown } | null)?.code;
   if (typeof code === "string" && code.trim() && !isErrnoLikeCode(code)) Object.assign(wrapped, { code });
   // SQLite's own result code, so busy and I/O failures are classified by it

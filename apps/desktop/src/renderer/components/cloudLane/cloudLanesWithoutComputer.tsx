@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import { savedChatsMachineKey, type CloudChatComputer } from "../../../shared/cloudSavedChats";
 import { CLOUD_KEPT_LANE_FATE, cloudComputerFateSentence, type CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
-import { cloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeNameOf, cloudSizeOfFields, isCloudTierId, type CloudSizeId, type CloudTierId } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { sameRepository } from "../../../shared/repositoryAliases";
@@ -22,7 +22,7 @@ import { showToast } from "../app/toast/toastStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
-import { borrowedRunnersWarningForLanes } from "./cloudRunnerDeleteNotice";
+import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
 import { borrowedLead } from "./borrowedLead";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
@@ -235,9 +235,24 @@ export function cloudLaneWithoutComputerBranch(kept: CloudLaneWithoutComputer | 
  */
 export const CLOUD_QUEUE_SIZE_ID: CloudTierId = "small";
 
-/** A tier's name as the account's catalog gives it ("Small"). */
-export function cloudTierLabel(account: CloudAccountState | null | undefined, id: CloudTierId): string {
-  return cloudTier(cloudCatalogOf(account), id)?.label ?? `${id.slice(0, 1).toUpperCase()}${id.slice(1)}`;
+/**
+ * The size a kept lane's last computer had, which the message that continues
+ * one of its chats makes again; null for a Mac's lane, or when an older server
+ * doesn't say.
+ */
+export function cloudKeptLaneSize(kept: CloudLaneWithoutComputer | null): CloudSizeId | null {
+  return cloudSizeOfFields(kept);
+}
+
+/** That size when the message must name it to get it again: one with no tier. The server makes a tier again by itself. */
+export function cloudKeptLaneSizeToAsk(kept: CloudLaneWithoutComputer | null): CloudSizeId | null {
+  const size = cloudKeptLaneSize(kept);
+  return isCloudTierId(size) ? null : size;
+}
+
+/** A size's name as the account's catalog gives it ("Small", "Standard 16 GB"). */
+export function cloudTierLabel(account: CloudAccountState | null | undefined, id: CloudSizeId): string {
+  return cloudSizeNameOf(cloudCatalogOf(account), id);
 }
 
 /**
@@ -454,14 +469,19 @@ export function onlyChatsLeftSentence(count: number): string {
   return count === 1 ? "Only its saved chat is left." : `Only its ${count} saved chats are left.`;
 }
 
+/** The lanes whose delete question is on its way: a second click asks nothing. */
+const askingAbout = new Set<string>();
+
 /**
  * Delete a lane whose computer is gone: the kept lane's record and every saved
  * chat, after one question. Account level (no pin). A failure shows a toast.
  */
 export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<void> {
+  if (askingAbout.has(row.laneId)) return;
+  askingAbout.add(row.laneId);
+  const runnerWarning = await readWarningForLaneWithoutComputer(row.laneId, row.sessions).finally(() => askingAbout.delete(row.laneId));
   const count = row.sessions.length;
   const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
-  const runnerWarning = borrowedRunnersWarningForLanes([], "lane", row.sessions, [row.laneId]);
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
     message: borrowedLead(
@@ -510,5 +530,6 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
   } finally {
     // The list says what is left now, not after its 30 s wait.
     requestCloudSavedChatsRead();
+    readBorrowedComputersAgain();
   }
 }

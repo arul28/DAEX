@@ -116,6 +116,14 @@ export const CLOUD_SETTINGS = {
   mac_computers: ["off", "testers", "all"],
   /** Minutes with no work before a Mac stops (it keeps only its drive). */
   mac_idle_stop_minutes: ["5", "3", "10", "15"],
+  /**
+   * The welcome and lifecycle emails wait for the next UTC day once Resend
+   * sent this many emails today, every kind together (`resendBudget.ts`), so
+   * the rest of its free plan's 100 stay for security, credits, billing and
+   * deletion emails. The first value is the start (50). It holds nothing on a
+   * paid Resend plan.
+   */
+  resend_daily_soft_cap: ["50", "off", "10", "20", "30", "40", "60", "70", "80", "90"],
   /** DAEX Upstream (`upstream.ts`): nobody, the owner's testers by email (`cloud_upstream_testers`), or everyone. */
   upstream: ["off", "testers", "all"],
 } as const satisfies Record<string, readonly [string, ...string[]]>;

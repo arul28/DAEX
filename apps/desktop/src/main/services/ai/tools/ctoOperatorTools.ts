@@ -41,7 +41,6 @@ import {
   showFileAsCtoProof,
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
-import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
 import { createEventWaitSchema } from "../../chat/eventWaitInput";
 import { CHAT_WAIT_EVENTS, type EventWaitApi } from "../../../../shared/chatEventWait";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
@@ -550,10 +549,16 @@ const laneMachineArgSchema = machineArgSchema.describe(
   + "The person approves it in this chat, with the size and its credits rate.",
 );
 
+/** A tier, a size's own id, or its kind and memory (`cloudSizeOfWord`): the brain that starts the lane reads it against the account's sizes. */
 const cloudSizeArgSchema = z
-  .enum(CLOUD_TIER_IDS as unknown as [CloudTierId, ...CloudTierId[]])
+  .string()
+  .regex(/^(?:small|medium|large|xlarge|(?:c|vm)-\d{1,3}x\d{1,4}|(?:standard|full)(?:-\d{1,4}gb)?|\d{1,4}gb)$/)
   .optional()
-  .describe("machine \"cloud\" only: the computer's size. Omit for the person's saved size. Large or X-Large only for Android or Docker.");
+  .describe(
+    "machine \"cloud\" only: the computer's size. Omit for the person's saved size. small, medium, large or xlarge; "
+    + "or a kind with its memory (\"standard-16gb\", \"full-32gb\"), when DAEX Cloud offers it (a refusal lists the sizes). "
+    + "A full computer (Large, X-Large) only for Android, Docker or a Windows VM.",
+  );
 
 /** The home machine's own clamp on one action call: the approval card can outlast it, and the launch goes on. */
 const CLOUD_LANE_START_TIMEOUT_MS = 180_000;
@@ -1355,7 +1360,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
    * the approval card (or a saved always-allow rule) decides. Returns as
    * soon as the launch starts; the computer, the clone and the chat follow.
    */
-  const startCloudLane = async (launch: Record<string, unknown>, size: CloudTierId | undefined, project?: string | null) => {
+  const startCloudLane = async (launch: Record<string, unknown>, size: string | undefined, project?: string | null) => {
     const cross = deps.crossMachine;
     if (!cross) {
       throw new Error("A lane on DAEX Cloud starts where DAEX runs in the background. Ask the person to start it in the DAEX app (Run on: DAEX Cloud).");

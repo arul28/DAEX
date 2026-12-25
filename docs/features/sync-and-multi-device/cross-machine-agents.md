@@ -64,7 +64,11 @@ daex usage limits --all-machines --text
   be there is read in place of a deleted or `driveMissing` one. A clone here whose
   disk does not answer, and a `driveMissing` folder the command is for (by id, by
   path, or the one the shell stands in), are a row that says so, and the clones
-  that can be read are listed beside it. The CLI looks at neither folder itself.
+  that can be read are listed beside it. The CLI looks at neither folder itself,
+  nor at the shell's own folder when the command names another project: a blocked
+  read there also keeps the process from ending. An id is never read as a folder;
+  an `owner/name` is only inside a project here whose disk answers, by the brain's
+  word (`selectorFolder`).
 - `--all-machines` with `--project-root <project id|owner/name>` (or
   `--machine-project`) reads that project's folders here too, never the current
   folder's (`localSide`). With no folder of it here, only the other machines are

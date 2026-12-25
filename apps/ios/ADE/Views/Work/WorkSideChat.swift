@@ -458,6 +458,8 @@ struct WorkSideChatPanel: View {
   let isLive: Bool
   /// The cloud computers the side chat borrowed: ending it deletes them too.
   let borrowedComputers: @MainActor () -> [CloudServerInstance]
+  /// The cloud computer both chats run on; nil on a person's own machine.
+  var cloudMachineKey: String?
   /// Ends the side chat on its machine. Throws the brain's error.
   let onEnd: @MainActor () async throws -> Void
   /// Answers the continue-or-fresh choice. Throws the brain's error.
@@ -574,7 +576,8 @@ struct WorkSideChatPanel: View {
         Text("This side chat is \(workSideChatBehindLabel(turnsBehind) ?? "behind") the main chat.")
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-        Text("Start fresh to give it the latest turns. That ends the old side chat.")
+        Text(["Start fresh to give it the latest turns. That ends the old side chat.", cloudBorrowedDeleteSentence(borrowedComputers(), subject: .sideChat)]
+          .compactMap { $0 }.joined(separator: " "))
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
       }
@@ -682,6 +685,9 @@ struct WorkSideChatPanel: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .accessibilityElement(children: .combine)
       .accessibilityAddTraits(.isHeader)
+      if case .open(let sideSessionId, _) = state {
+        CloudLaneHeaderStateButton(fleetKey: cloudMachineKey, chatId: sideSessionId, borrowedOnly: true)
+      }
       if ending {
         ProgressView()
           .frame(width: 44, height: 44)
@@ -919,6 +925,7 @@ extension WorkSessionDestinationContent {
       borrowedComputers: {
         syncService.cloudBorrowedInstances(deletingChats: Set([shownSideSessionId].compactMap { $0 }))
       },
+      cloudMachineKey: sessionCloudMachineKey,
       onEnd: {
         let shownSideSessionId = shownSideSessionId
         try await syncService.endSideChat(mainSessionId: sessionId, expectedSideSessionId: shownSideSessionId)

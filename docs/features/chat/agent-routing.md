@@ -495,10 +495,14 @@ With `mcp` on, the worker adds `createMcpExtension()`,
   `popd`, the link must lead to the lane's own folder, or the `cd` must have
   `-P`. A command that a shell can read as text (`shellTextMarks.ts`: quotes,
   `${…}`, comments, here-documents) gets no exception, and neither does one that
-  can name the link again (`$_`, or `$PWD` after a `cd` without `-P`).
+  can name the link again (`$_`, or `$PWD` after a `cd` without `-P`). The guard
+  judges each command twice, as written and as the programs get it (joined lines,
+  no quotes, no escapes): a path must pass in both.
 - A worker answers calls by the access it starts with. When the chat's access or
   model changes while a worker starts, `ensureCursorSdkRuntime` releases it and
-  starts again; a chat that left Cursor opens none.
+  starts again; a chat that left Cursor opens none. A chat has one start at a
+  time, which all callers join. A Stop ends that start only: a Stop of an idle
+  chat does not end its next message.
 - Hook timeout: the gate entry states `timeout: 86400`, the script denies 15 s
   earlier; an abandoned hook retires the card
   (`agent_chat.cursor_permission_hook_abandoned`).

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyRemoteUpdateTransportFailure } from "./fetchTransportFailure";
+import { classifyRemoteUpdateTransportFailure, isTransientNetworkError } from "./fetchTransportFailure";
 
 describe("classifyRemoteUpdateTransportFailure", () => {
   it("classifies remote network resets and timeouts as transient_network", () => {
@@ -84,5 +84,45 @@ describe("classifyRemoteUpdateTransportFailure", () => {
       { code: "ERR_UPDATER_INVALID_UPDATE_INFO" },
     );
     expect(classifyRemoteUpdateTransportFailure(malformedFeed, "https://github.com/releases/latest")).toBeNull();
+  });
+});
+
+describe("isTransientNetworkError", () => {
+  it("recognizes browser/WebKit fetch drops and aborts while rejecting errnos, HTTP errors, loopback, and bugs", () => {
+    expect(isTransientNetworkError(new TypeError("Failed to fetch"))).toBe(true);
+    expect(isTransientNetworkError(new TypeError("Failed to fetch (api.ade-app.dev)"))).toBe(true);
+    expect(isTransientNetworkError(new TypeError("Load failed"))).toBe(true);
+    expect(isTransientNetworkError(new TypeError("Load failed (api.ade-app.dev)"))).toBe(true);
+    expect(isTransientNetworkError(new TypeError("NetworkError when attempting to fetch resource. (api.ade-app.dev)"))).toBe(true);
+    expect(isTransientNetworkError(new Error("The network connection was lost."))).toBe(true);
+    expect(isTransientNetworkError(new Error("Could not connect to the server."))).toBe(true);
+    expect(isTransientNetworkError(new Error("A server with the specified hostname could not be found."))).toBe(true);
+    expect(isTransientNetworkError(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }))).toBe(true);
+    expect(isTransientNetworkError(new Error("wrapped", { cause: new TypeError("Failed to fetch") }))).toBe(true);
+
+    // Non-network errnos, TLS verification errors, loopback, unanchored text, HTTP errors, and JS bugs must stay reportable.
+    expect(isTransientNetworkError(Object.assign(new Error("missing file"), { code: "ENOENT" }))).toBe(false);
+    expect(isTransientNetworkError(Object.assign(new Error("invalid arg"), { code: "ERR_INVALID_ARG_TYPE" }))).toBe(false);
+    expect(isTransientNetworkError(Object.assign(new Error("bad cert"), { code: "ERR_TLS_CERT_ALTNAME_INVALID" }))).toBe(false);
+    expect(isTransientNetworkError(new Error("connect ECONNREFUSED 127.0.0.1:8787"))).toBe(false);
+    expect(isTransientNetworkError(new TypeError("Failed to fetch (127.0.0.1)"))).toBe(false);
+    expect(isTransientNetworkError(new Error("Texture load failed: bad format"))).toBe(false);
+    expect(isTransientNetworkError(new Error("Failed to fetch", { cause: { status: 500 } }))).toBe(false);
+    expect(isTransientNetworkError(Object.assign(new Error("HTTP 500 Internal Server Error"), { status: 500 }))).toBe(false);
+    expect(isTransientNetworkError(new TypeError("Cannot read properties of undefined (reading 'id')"))).toBe(false);
+    expect(isTransientNetworkError(new SyntaxError('Unexpected token "ECONNRESET" in JSON'))).toBe(false);
+
+    // Even when the browser reports offline, HTTP 5xx, non-network errnos, and programming TypeErrors must not be suppressed.
+    const originalNavigator = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: false } });
+    try {
+      expect(isTransientNetworkError(Object.assign(new Error("HTTP 500"), { status: 500 }))).toBe(false);
+      expect(isTransientNetworkError(Object.assign(new Error("missing file"), { code: "ENOENT" }))).toBe(false);
+      expect(isTransientNetworkError(new TypeError("Cannot read properties of undefined"))).toBe(false);
+      expect(isTransientNetworkError(new TypeError("Failed to fetch (api.ade-app.dev)"))).toBe(true);
+      expect(isTransientNetworkError(new Error("generic network request failed while offline"))).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: originalNavigator });
+    }
   });
 });

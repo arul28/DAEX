@@ -20,7 +20,7 @@ import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGro
 import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { planMachineResetFromDesktop, startMachineResetFromDesktop } from "../runtime/machineResetLauncher";
 import type { IpcMainInvokeEvent } from "electron";
-import { isUnsupportedAdeActionError, stripElectronErrorWrapper } from "../../../shared/codedError";
+import { isUnsupportedAdeActionError, stripErrorTransportWrapper } from "../../../shared/codedError";
 import { AdeExpectedError, carryExpected, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isExpectedFailure, isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import { withoutCrossMachineCallerFields } from "../../../shared/crossMachineHandoff";
@@ -53,7 +53,6 @@ import {
   SYSTEM_SETTINGS_PANE_URLS,
   type AppOpenSystemSettingsPaneResult,
 } from "../../../shared/types/systemSettings";
-import { folderPresenceOf } from "../../../shared/projectFolderState";
 import { createBuiltInBrowserIpcArgParsers } from "./builtInBrowserIpcArgs";
 import { createDaexVoiceMainService } from "../voice/daexVoiceMainService";
 import type {
@@ -135,7 +134,8 @@ import { reportsAsPackagedRelease } from "../../sentry/releaseBuild";
 import {
   findProjectCopyOnMachineForRepo,
   findRecentProjectForRepo,
-  type RepoProjectCopyOnMachine,
+  localRecentsThatAnswer,
+  projectCopiesOnMachines,
 } from "../projects/repoProjectResolver";
 import { isAgentChatTurnRecoveryAction, normalizeChatReactionEmoji, normalizeChatReactionPart } from "../../../shared/types/chat";
 import { isAgentChatStopMode } from "../../../shared/chatStopModes";
@@ -4943,9 +4943,8 @@ export function registerIpc({
   /** Marks a repository's main folder and its CTO's folder, so a caller with two folders of one repository picks as the brain does. */
   const withFolderMarks = (rows: RecentProjectSummary[]): RecentProjectSummary[] => {
     const registry = new ProjectRegistry();
-    const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
-    // A refused project's folder is not read on this thread, as in the list below.
-    registry.setFolderReadSkip((_projectId, rootPath) => refusalPool?.isKnownRefused(rootPath) === true);
+    // The saved ids are enough here: on this thread, a look at each registered folder would wait on a dead mount.
+    registry.setFolderReadSkip(() => true);
     const records = registry.findAtRootPaths(rows.filter((row) => row.kind !== "remote").map((row) => row.rootPath));
     const marked = new Map(withMainFolders(
       [...records].flatMap(([rootPath, record]) => (record ? [{ rootPath, projectId: record.projectId, holdsCto: record.holdsCto }] : [])),
@@ -5204,44 +5203,21 @@ export function registerIpc({
       // from .git/config (no git subprocess), cached by config mtime. An SSH
       // origin on a host that is not GitHub or a known forge runs `ssh -G`,
       // once for each host; the cache answers after that.
-      const local = await findRecentProjectForRepo(listLocalRecentProjectSummaries(), { repoOwner, repoName });
+      const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
+      const entries = readGlobalState(globalStatePath).recentProjects ?? [];
+      const answering = await localRecentsThatAnswer(
+        entries,
+        (rootPath) => refusalPool?.isKnownRefused(rootPath) === true,
+        (asked) => new ProjectRegistry().readFolderMarks(asked),
+      );
+      const local = await findRecentProjectForRepo(withFolderMarks(answering), { repoOwner, repoName });
       if (local) return local;
       // A project is the repository: with no copy here, a copy on another
-      // machine of the account opens there. Connected machines' project lists
-      // first (their brains read the origin), then the recents this app kept.
-      const copies: RepoProjectCopyOnMachine[] = [];
-      // Where a connected machine says each of its folders stands. The recents do not know.
-      const folderOf = new Map<string, Pick<RepoProjectCopyOnMachine, "exists" | "folderState" | "worktreeOf">>();
-      const copyKey = (targetId: string, projectId: string) => JSON.stringify([targetId, projectId]);
-      for (const connection of runtimeBridge.snapshot().connections) {
-        if (connection.state !== "connected") continue;
-        for (const project of connection.projects ?? []) {
-          const folder = { ...folderPresenceOf(project), worktreeOf: project.worktreeOf };
-          folderOf.set(copyKey(connection.target.id, project.projectId), folder);
-          copies.push({
-            targetId: connection.target.id,
-            machineName: connection.target.name,
-            projectId: project.projectId,
-            rootPath: project.rootPath,
-            displayName: project.displayName || path.basename(project.rootPath),
-            gitOriginUrl: project.gitOriginUrl,
-            ...(project.isMain ? { isMain: true } : {}),
-            ...folder,
-          });
-        }
-      }
-      for (const recent of listRecentProjectSummaries()) {
-        if (recent.kind !== "remote" || !recent.remote) continue;
-        copies.push({
-          targetId: recent.remote.targetId,
-          machineName: recent.remote.runtimeName,
-          projectId: recent.remote.projectId,
-          rootPath: recent.rootPath,
-          displayName: recent.displayName,
-          gitOriginUrl: recent.remote.gitOriginUrl ?? recent.gitOriginUrl,
-          ...folderOf.get(copyKey(recent.remote.targetId, recent.remote.projectId)),
-        });
-      }
+      // machine of the account opens there.
+      const copies = projectCopiesOnMachines(
+        runtimeBridge.snapshot().connections,
+        entries.filter((entry) => entry.remote).map(toShallowRecentProjectSummary),
+      );
       return await findProjectCopyOnMachineForRepo(copies, { repoOwner, repoName });
     },
   );
@@ -14019,7 +13995,7 @@ export function registerIpc({
       return response?.result;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
-      throw carryExpected(error, new Error(stripElectronErrorWrapper(error.message)));
+      throw carryExpected(error, new Error(stripErrorTransportWrapper(error.message)));
     }
   };
   // "Sign out" of a Codex account with no project open runs here: the brain knows
@@ -14200,7 +14176,7 @@ export function registerIpc({
         // computer first…"), not the RPC client's "Remote ADE service method …
         // failed" around it, and an expected failure stays expected.
         if (!(error instanceof Error)) throw error;
-        throw carryExpected(error, new Error(stripElectronErrorWrapper(error.message)));
+        throw carryExpected(error, new Error(stripErrorTransportWrapper(error.message)));
       }
     },
     listAccountMachines: () => accountBridge.listMachines(),

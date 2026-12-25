@@ -1,7 +1,7 @@
 import { useMemo, useState, type CSSProperties } from "react";
 import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
-import { cloudTiers, isCloudTierId, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, type CloudSizeId } from "../../../shared/cloudTiers";
 import { pickNewComputerSize } from "../../state/adeCloudChatQueue";
 import { useRootAppStore } from "../../state/appStore";
 import type { OpenProjectBinding } from "../../../shared/types/core";
@@ -20,6 +20,7 @@ import {
   CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL,
   CLOUD_QUEUE_SIZE_ID,
   canDeleteCloudLaneWithoutComputer,
+  cloudKeptLaneSize,
   cloudLaneWithoutComputerBranch,
   cloudLaneWithoutComputerFate,
   cloudLaneWithoutComputerRowNow,
@@ -67,7 +68,7 @@ export type CloudLaneComputerDeleted = {
   /** The lane's last computer was a Mac: the chip offers Linux | Mac, and Mac is its own (no pick). */
   macLane: boolean;
   /** The size the chip shows: the person's pick, else the lane's last size; null is ADE's size. */
-  chipTier: CloudTierId | null;
+  chipTier: CloudSizeId | null;
   /** Why no new computer can start now, and the fixes that reason implies. */
   blocked: { message: string; actions: AdeCloudTrayAction[] } | null;
   kept: CloudLaneWithoutComputer | null;
@@ -89,10 +90,10 @@ export function cloudLaneComputerDeletedFacts(input: {
   account: CloudAccountState | null;
   /** Why ADE Cloud can't start or wake anything now (`adeCloudDoBlock`: blocked, signed out), or null. */
   doBlock: string | null;
-  defaultTier: CloudTierId;
+  defaultTier: CloudSizeId;
   viaQueue: boolean;
   /** The size picked in the banner's chip for the new computer (`useNewComputerSize`), queue only. */
-  picked?: CloudTierId | null;
+  picked?: CloudSizeId | null;
   binding: OpenProjectBinding | null;
   originUrl: string | null;
 }): CloudLaneComputerDeleted {
@@ -106,7 +107,7 @@ export function cloudLaneComputerDeletedFacts(input: {
   // A kept Mac lane continues on a Mac: its own start and a send through the queue both make one.
   const macLane = kept != null && (last !== undefined ? last === "mac" && cloudMacOfferOf(account) != null : cloudLaneRestartOs(kept, account) === "mac");
   const mac = macLane && !picked;
-  const chipTier = picked ?? (last && isCloudTierId(last) ? last : null);
+  const chipTier = picked ?? (input.viaQueue ? cloudKeptLaneSize(kept) : null);
   // The size the send makes is the size the refusal is for: credits and the computer limit, as a new start of it.
   const shownSize = chipTier && !mac ? { sizeId: chipTier, personMessage: true } : {};
   const accountBlock = adeCloudAccountBlock(account, { newLane: true, os: mac ? "mac" : null, ...shownSize });
@@ -205,7 +206,9 @@ function useDeleteAction(facts: CloudLaneComputerDeleted, row: CloudLaneWithoutC
  */
 function NewComputerSizeChip({ machineKey, account, facts }: { machineKey: string; account: CloudAccountState | null; facts: CloudLaneComputerDeleted }) {
   const defaultTier = useRootAppStore((state) => state.cloudDefaultTier);
-  const tiers = useMemo(() => cloudTiers(cloudCatalogOf(account)), [account]);
+  // The lane's own last size stays pickable though no longer offered: the server makes it again for this lane alone.
+  const lastSize = cloudKeptLaneSize(facts.kept);
+  const tiers = useMemo(() => cloudAllSizes(cloudCatalogOf(account)).filter((tier) => tier.offered || tier.id === lastSize), [account, lastSize]);
   const macOffer = facts.macLane ? cloudMacOfferOf(account) : null;
   return (
     <CloudSizeButton
@@ -327,7 +330,7 @@ export function CloudLaneWithoutComputerDetail({
   row: CloudLaneWithoutComputerRow;
   binding: OpenProjectBinding | null;
   originUrl: string | null;
-  defaultTier: CloudTierId;
+  defaultTier: CloudSizeId;
   onOpenChat: ((sessionId: string) => void) | null;
   onOpenSettings: (action: AdeCloudTrayAction) => void;
 }) {

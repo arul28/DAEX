@@ -71,6 +71,44 @@ for (const stream of [process.stdout, process.stderr]) {
   });
 }
 
+/**
+ * Whether this build can run as a test harness (`npm run dev:desktop --
+ * --harness`): only the one the dev launcher makes. Every other build sets it
+ * false, and the bundler drops the harness code.
+ *
+ * Each use writes out `typeof __ADE_DEV_HARNESS__ === "boolean" &&
+ * __ADE_DEV_HARNESS__`: see `__ADE_IN_PROCESS_PROJECT_RUNTIME__` below for why
+ * a const built from it would keep the code. Undefined (tests, unbundled runs)
+ * counts as off. `check-repo-invariants.mjs` checks the form and
+ * `validate-packaged-tree.mjs` the packaged bundles.
+ */
+declare const __ADE_DEV_HARNESS__: boolean | undefined;
+/** This launch runs as a harness, on scratch folders `assertHarnessIsolationPaths` passed. */
+let devHarnessActive = false;
+/** Every harness branch in this file reports here, so one that reaches a packaged bundle brings the marker with it. */
+function logDevHarness(event: string, fields: Record<string, unknown> = {}): void {
+  logMachineEvent("info", `desktop.dev_harness.${event}`, { ...fields, marker: DEV_HARNESS_ARGV });
+}
+if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1") {
+  // Read once: nothing this app starts, a brain above all, may inherit it.
+  delete process.env.ADE_DEV_HARNESS;
+  // Before this file writes, claims or moves anything, its first log line included.
+  // The boot shim asks the same before it writes; this covers a main started without it.
+  try {
+    const folders = assertHarnessIsolationPaths({
+      env: process.env,
+      appDataPath: app.getPath("appData"),
+      checkoutRoot: path.resolve(__dirname, "..", "..", "..", ".."),
+    });
+    devHarnessActive = true;
+    logDevHarness("active", folders);
+  } catch (error) {
+    fs.writeSync(2, `[ade] ${error instanceof Error ? error.message : String(error)}\n`);
+    app.exit(1);
+    throw error;
+  }
+}
+
 // The first durable line of the launch, and the earliest statement in this file
 // that can write one: everything below — the `ade://` claim, the single-instance
 // lock, the whole of `whenReady` — used to happen before any structured logger
@@ -98,7 +136,9 @@ import path from "node:path";
 import type * as NodePty from "node-pty";
 type NodePtyType = typeof NodePty;
 import { isAdeRuntimeNamedPipePath } from "../shared/adeRuntimeIpc";
+import { assertHarnessIsolationPaths } from "./harnessIsolation";
 import {
+  DEV_HARNESS_ARGV,
   LAUNCH_GATE_RESOLVED_ARGV,
   PACKAGE_CHANNEL_ARGV_PREFIX,
   appPackageChannelDisplayName,
@@ -1168,10 +1208,11 @@ function getRendererUrl(): string {
  * that read holds the main process until the person answers. These stores are
  * made before the first window, so a read here kept the window from opening.
  */
-function createDesktopCredentialStore(secretsDir: string): SyncCredentialStore {
-  const legacyStore = new EncryptedFileCredentialStore({ secretsDir });
+/** Pass `projectRoot` for a store in a project's `.ade/secrets`, so that DAEX never makes a missing project folder again. */
+function createDesktopCredentialStore(secretsDir: string, projectRoot: string | null = null): SyncCredentialStore {
+  const legacyStore = new EncryptedFileCredentialStore({ secretsDir, projectRoot });
   let primary: SyncCredentialStore | null = null;
-  const buildPrimary = (): SyncCredentialStore => (primary ??= buildDesktopPrimaryCredentialStore(secretsDir, legacyStore));
+  const buildPrimary = (): SyncCredentialStore => (primary ??= buildDesktopPrimaryCredentialStore(secretsDir, projectRoot, legacyStore));
   // The adoption that repairs file-backed keys an older build left in
   // `credentials.safe.enc` runs while that store is built. A read of a
   // file-backed key goes straight to the shared file and never builds it, so
@@ -1198,6 +1239,7 @@ let keychainPendingReadLogged = false;
 
 function buildDesktopPrimaryCredentialStore(
   secretsDir: string,
+  projectRoot: string | null,
   legacyStore: EncryptedFileCredentialStore,
 ): SyncCredentialStore {
   if (isSecureStorageCheckPending()) {
@@ -1231,6 +1273,7 @@ function buildDesktopPrimaryCredentialStore(
     if (isSecureStorageAvailable(safeStorage)) {
       const primary = new ElectronSafeStorageCredentialStore({
         secretsDir,
+        projectRoot,
         safeStorage,
         legacyStore,
         // A dev build or a custom userData folder has its own safeStorage key,
@@ -1346,6 +1389,7 @@ function adeWindowWebPreferences(): WebPreferences {
       // The boot splash plays its full reveal once per version, decided at first paint.
       `${APP_VERSION_ARGV_PREFIX}${effectiveAppVersion(app.getVersion())}`,
       ...(desktopLaunchGateResolved ? [LAUNCH_GATE_RESOLVED_ARGV] : []),
+      ...(typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive ? [DEV_HARNESS_ARGV] : []),
       ...(originMigrationPending ? [ORIGIN_MIGRATION_PENDING_ARGV] : []),
       ...(isMainSentryStarted() ? [SENTRY_ENABLED_ARGV] : []),
     ],
@@ -7223,7 +7267,7 @@ app.whenReady().then(async () => {
     });
     githubRelaySecretService = automationSecretService;
 
-    const linearCredentialStore = createDesktopCredentialStore(path.join(adePaths.adeDir, "secrets"));
+    const linearCredentialStore = createDesktopCredentialStore(path.join(adePaths.adeDir, "secrets"), projectRoot);
     const linearCredentialService = createLinearCredentialService({
       adeDir: adePaths.adeDir,
       logger,
@@ -12155,6 +12199,10 @@ app.whenReady().then(async () => {
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {
     const runningDeletes = await getRunningLaneDeleteLabels();
     if (runningDeletes.length === 0) return true;
+    if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive) {
+      logDevHarness("quit_kept_open", { lanesBeingDeleted: runningDeletes.length });
+      return false;
+    }
     const detail =
       runningDeletes.length === 1
         ? `${runningDeletes[0]} is deleting a lane. Wait for deletion to finish before quitting ${BRAND.NAME}.`
@@ -12221,6 +12269,13 @@ app.whenReady().then(async () => {
     plannedInstall: InstallOnQuitDecision | null = null,
   ): Promise<boolean> => {
     if (shutdownRequested || quitWarningAcknowledged) return true;
+    if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive) {
+      const unsavedEditors = getTotalDirtyBufferCount();
+      logDevHarness(unsavedEditors > 0 ? "quit_kept_open" : "quit_not_asked", { unsavedEditors });
+      if (unsavedEditors > 0) return false;
+      quitWarningAcknowledged = true;
+      return true;
+    }
     const updateOnQuit = plannedInstall
       ? {
           version: plannedInstall.version,
@@ -12235,6 +12290,11 @@ app.whenReady().then(async () => {
 
   const confirmCloseWindowWarning = (ownerWindow: BrowserWindow): boolean => {
     if (shutdownRequested) return true;
+    if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive) {
+      // Unsaved edits in this window still stop the close, in `will-prevent-unload`.
+      logDevHarness("window_close_not_asked");
+      return true;
+    }
     const response = dialog.showMessageBoxSync(ownerWindow, {
       type: "question",
       buttons: ["Keep window open", "Close window"],
@@ -12575,6 +12635,10 @@ app.whenReady().then(async () => {
     win.webContents.on("will-prevent-unload", (event) => {
       if (shutdownRequested || quitWarningAcknowledged || autoUpdateService.isInstallQuitArmed() || win.isDestroyed()) {
         event.preventDefault();
+        return;
+      }
+      if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive) {
+        logDevHarness("unload_kept_open");
         return;
       }
       const choice = dialog.showMessageBoxSync(win, {
@@ -14184,6 +14248,12 @@ app.whenReady().then(async () => {
   } catch {
     desktopLaunchGateResolved = false;
   }
+  if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && devHarnessActive) {
+    // Opens the app without the sign-in screen. The account stays signed out,
+    // so everything that needs one still refuses.
+    desktopLaunchGateResolved = true;
+    logDevHarness("launch_gate_skipped");
+  }
 
   markMainBoot("registerIpcStartMs");
   ipcBridge = registerIpc({
@@ -14234,7 +14304,7 @@ app.whenReady().then(async () => {
         try {
           createLinearCredentialService({
             adeDir,
-            credentialStore: createDesktopCredentialStore(path.join(adeDir, "secrets")),
+            credentialStore: createDesktopCredentialStore(path.join(adeDir, "secrets"), normalizedRoot),
           }).purgeAccountCredentials();
         } catch (error) {
           getActiveContext().logger.warn("account.closed_project_linear_purge_failed", {

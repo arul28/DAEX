@@ -110,7 +110,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   in the Work sidebar's top **Leads** shelf (`WorkLeadsShelf`) as unboxed floating
   `open-bot-avatar` characters (default `"fluffy"` finish, pointer-following when visible,
   calm orbital ribbon glide while generating, reactive `blocked` / `working` / `waiting` /
-  happy-`idle` states; native SwiftUI `Canvas` + `SvgPathParser` on iOS). The new-chat
+  happy-`idle` states; native SwiftUI `Canvas` + `SvgPathParser` on iOS). A ring turns round an
+  avatar only while it is generated; a tile's corner mark uses the Work status icons, with the
+  active crew count inside the working one. The new-chat
   start switch offers **Chat · CLI · Lead** (`StartModeSwitch`), adapting the Lead pill's
   avatar live via `matchLeadPresetLocally` + Jev (`lead_avatar`) across 45 validated presets
   (`LEAD_AVATAR_CATALOG`). Cross-lane managed subagents (`spawnKind: "subagent"`) fold out
@@ -122,10 +124,13 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   notices, inline subagent spawn cards, and silent `done.quiet` / `leadInternal` wakes while
   keeping user messages, clean Lead answers, questions, errors, and proof visible. The header
   shows only avatar + title; active Lead or crew work displays a compact animated working
-  footer above the composer (`LeadWorkingFooter`).
+  footer above the composer (`LeadWorkingFooter`): one short phrase from the Lead's concrete
+  step, its `statusNote`, its only thread's note, or "Working on N threads", never a list of
+  titles. A Lead gets an automatic status line after its opening turn too.
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
-  switch the Lead's avatar to `blocked`.
+  switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
+  (DAEX's pose on both platforms, not the engine's `!`).
 - **Reporting, anti-splice queuing & silent wakes:** With `childReportMode: "on_milestone"`
   (default), intermediate child turns with an active continuation (PR watch, scheduled
   wake, or running background tasks) stay quiet unless the child runs
@@ -145,6 +150,15 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   catalog, and a spacious custom prompt / "Match from chat" generator; **Delete Lead**
   presents local/remote lane and DAEX Cloud computer cleanup controls; **Save as Scout**
   graduates a Lead via `adoptChatAsBot` while re-parenting live children.
+- **At rest on DAEX Cloud:** The saved row of a cloud chat carries the role
+  (`CloudChatRowInput.lead`, sealed; `redactedSessionLead` takes secrets out and leaves out
+  "drawing"). So a Lead keeps its place, its avatar and its threads while its computer sleeps
+  (`savedChatSession`), and stays a Lead when its chat is restored on a new computer. The
+  computer saves a promotion, a new look or a demotion at once (`noteFiling`) and checks again
+  before it rests. A row from an older computer names no role, and the server then keeps the
+  one it has. The menu entries, the header's look picker and the promotion card wait for a wake.
+  The row says in the same way which chat it reports to (null: to none now), so a restored lane
+  brings its parents back before their threads (`parentsFirst`).
 - **Person-only creation:** Only person-initiated starts may create a Lead; local paths
   reject/strip `lead` for any `runtimeActor` caller (`createSession`, `parseAgentChatCreateFields`
   in `chatLaunchArgs.ts`), while DAEX Cloud launch paths (`cloudAgentActions.ts`,
@@ -2157,7 +2171,7 @@ the person picks one there. **Cancel** keeps the draft.
 
 <a id="ade-cloud-lanes"></a>
 
-A launch with `cloud: { sizeId }` (`shared/cloudTiers.ts`) gets one new DAEX
+A launch with `cloud: { sizeId, shapeId? }` (`shared/cloudTiers.ts`) gets one new DAEX
 Cloud computer for its one lane, made by the account server's launcher
 (`/cloud/launches`; see [DAEX Cloud](../ade-cloud/README.md)). The owner (desktop
 main `cloudLaneLaunchService.ts`, or a brain for the CLI) sends the launch
@@ -2610,9 +2624,14 @@ written after, since the notice is the dedupe anchor.
   another machine when it is awake. Non-cascade deletes with `keepSubagents: true`
   (excluding moved-away copies) still prune the deleted parent's host-level mirrored
   cards (`pruneMirroredCardsForDeletedParents`) and tombstone the deleted parent
-  in `deletedParents` against stale remote heartbeats or local card re-opens
-  (clearing automatically when the parent is live in a booted scope or receives a
-  completion delivery), without touching its
+  in `deletedParents` (persisted to `<stateDir>/deleted-parents.json`, bounded to
+  1,024 entries / 30 days via `lockedSave` with last-writer-wins `clearedAt`
+  markers so tombstones and heals converge across sibling brains and survive
+  restarts) against stale remote heartbeats or local card re-opens (clearing in
+  memory and on disk via `clearDeletedParent` when reopened under its own id,
+  confirmed live in a booted scope, or accepting a completion delivery without a
+  newer delete, while returning `"pending"` if an unbooted scope still holds its
+  transcript on disk), without touching its
   subagents or Cloud provisioning. Undo and Recently
   deleted bring back one chat, not its subagents.
 - **Parent gone:** a subagent that outlived its parent (its delete failed, or
@@ -2635,13 +2654,16 @@ written after, since the notice is the dedupe anchor.
   (`askAboutHandedOffWakes`; the same message id queues nothing new), for up to
   7 days from first queue, while the account still keeps the row; one that
   never arrived is noted on the child and the forwarding copy.
-- **Shared records:** `remote-children.json`, `moved-parent-grants.json` and
+- **Shared records:** `remote-children.json`, `moved-parent-grants.json`,
+  `deleted-parents.json` and
   `external-chats.json` are shared by every brain on the home. Each write
   merges the file first under a `<file>.lock` (`withSyncFileLock`, strict: a
   lock it can't take, or a file it can't read, leaves the file as it is and the
   save reports failure). One that reads but does not parse is kept as
   `<file>.corrupt-<ms>` and this brain's records are written fresh. A wake no record here accepts reads the first two
-  again; an `external-chats.json` lookup that misses reads it again at most
+  again; `deleted-parents.json` loads at startup (retrying on read failure), reloads
+  when its file stamp changes, and retries dirty saves on the pump interval and at
+  shutdown; an `external-chats.json` lookup that misses reads it again at most
   every 5 s, and a deleted copy's route whenever the file changed.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
   --parent <chat> [--no-report]`, `--no-parent`), refusing self-parents and

@@ -153,6 +153,7 @@ const REMOTE_TRANSIENT_NETWORK_CODES = new Set<string>(REMOTE_TRANSIENT_NETWORK_
 
 const REMOTE_TRANSIENT_NETWORK_MESSAGE = new RegExp(
   `\\b(?:${[...REMOTE_TRANSIENT_NETWORK_CODE_LIST, ...REMOTE_TRANSIENT_NETWORK_MESSAGE_ONLY_CODES].join("|")})\\b`,
+  "i",
 );
 
 /** OpenSSL handshake/transport failure text when the connection drops or speaks non-TLS mid-handshake. */
@@ -186,6 +187,13 @@ function isTransientTransportText(text: string): boolean {
     || REMOTE_TRANSIENT_NETWORK_MESSAGE.test(text)
     || REMOTE_SSL_HANDSHAKE_MESSAGE.test(text)
     || REMOTE_REQUEST_TIMEOUT_MESSAGE.test(text);
+}
+
+function isHttpErrorRecord(record: { name?: unknown; status?: unknown; statusCode?: unknown }, message: string): boolean {
+  return record.name === "HttpError"
+    || (typeof record.status === "number" && record.status >= 400)
+    || (typeof record.statusCode === "number" && record.statusCode >= 400)
+    || (Boolean(message) && HTTP_ERROR_STATUS_IN_MESSAGE.test(message));
 }
 
 /**
@@ -240,12 +248,7 @@ export function classifyRemoteUpdateTransportFailure(
 
     // Never classify HTTP 4xx/5xx responses as transient transport failures even
     // if the error text mentions "Request timed out" (e.g. HTTP 504 Gateway Timeout).
-    if (
-      name === "HttpError"
-      || (typeof record.status === "number" && record.status >= 400)
-      || (typeof record.statusCode === "number" && record.statusCode >= 400)
-      || (message && HTTP_ERROR_STATUS_IN_MESSAGE.test(message))
-    ) {
+    if (isHttpErrorRecord(record, message)) {
       return null;
     }
 
@@ -285,4 +288,93 @@ export function classifyRemoteUpdateTransportFailure(
 
   if (matchedTlsVerification) return "tls_verification";
   return matchedTransientNetwork ? "transient_network" : null;
+}
+
+/**
+ * Anchored browser / WebKit / Node `fetch()` transport failure phrasings across
+ * Chromium, Safari, Firefox, and undici, allowing Sentry's
+ * `enhanceFetchErrorMessages` host suffix (e.g. `Failed to fetch (api.ade-app.dev)`).
+ * Anchored so unrelated errors such as `"Texture load failed: bad format"` are
+ * never misclassified.
+ */
+const BROWSER_TRANSIENT_NETWORK_MESSAGE =
+  /^(?:failed to fetch|load failed|fetch failed|cancelled|networkerror(?: when attempting to fetch resource\.?)?|network request failed|the internet connection appears to be offline\.?|the network connection was lost\.?|could not connect to the server\.?|a server with the specified hostname could not be found\.?)(?:\s+\([^\s()]+\))?$/i;
+
+/**
+ * True when an error from a browser or Node `fetch()` / network call is a
+ * transient connectivity failure (offline browser, aborted/timed-out request,
+ * or browser/undici transport drop) rather than an HTTP 4xx/5xx, TLS cert
+ * verification failure, loopback error, non-network errno, or programming bug.
+ */
+export function isTransientNetworkError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  let matchedTransient = false;
+  let sawProgrammingError = false;
+
+  while (pending.length > 0 && seen.size < MAX_CAUSE_DEPTH) {
+    const next = pending.shift();
+    if (next == null || seen.has(next)) continue;
+    if (typeof next === "string") {
+      seen.add(next);
+      const trimmed = next.trim();
+      if (HTTP_ERROR_STATUS_IN_MESSAGE.test(trimmed) || LOOPBACK_IN_MESSAGE.test(trimmed) || REMOTE_TLS_VERIFICATION_MESSAGE.test(trimmed)) {
+        return false;
+      }
+      if (BROWSER_TRANSIENT_NETWORK_MESSAGE.test(trimmed) || isTransientTransportText(trimmed)) {
+        matchedTransient = true;
+      }
+      continue;
+    }
+    if (typeof next !== "object") continue;
+    seen.add(next);
+    const record = next as {
+      name?: unknown;
+      message?: unknown;
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    const name = typeof record.name === "string" ? record.name : "";
+    const message = typeof record.message === "string" ? record.message.trim() : "";
+    const rawCode = typeof record.code === "string" ? record.code.trim() : "";
+
+    // Disqualifying signals anywhere in the chain always win: HTTP 4xx/5xx,
+    // loopback failures, TLS cert verification errors, non-network POSIX/Node
+    // error codes (e.g. ENOENT, ERR_INVALID_ARG_TYPE), and JS syntax/reference bugs.
+    if (
+      isHttpErrorRecord(record, message)
+      || (message && LOOPBACK_IN_MESSAGE.test(message))
+      || (rawCode && REMOTE_TLS_VERIFICATION_CODES.has(rawCode))
+      || (message && REMOTE_TLS_VERIFICATION_MESSAGE.test(message))
+      || (rawCode && isErrnoLikeCode(rawCode) && !REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode))
+      || name === "ReferenceError"
+      || name === "SyntaxError"
+      || name === "RangeError"
+      || name === "EvalError"
+    ) {
+      return false;
+    }
+    if (next instanceof TypeError && !BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message)) {
+      sawProgrammingError = true;
+    }
+
+    if (
+      name === "AbortError"
+      || name === "TimeoutError"
+      || (rawCode && REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode))
+      || (message && (BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message) || isTransientTransportText(message)))
+    ) {
+      matchedTransient = true;
+    }
+
+    if (record.cause !== undefined) pending.push(record.cause);
+    if (Array.isArray(record.errors)) pending.push(...record.errors.slice(0, MAX_CAUSE_DEPTH));
+  }
+
+  if (matchedTransient) return true;
+  if (sawProgrammingError) return false;
+  return typeof navigator !== "undefined" && navigator.onLine === false && error != null;
 }

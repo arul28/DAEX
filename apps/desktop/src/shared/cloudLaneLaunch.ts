@@ -20,7 +20,7 @@ import {
   type CloudAgentMaker,
   type CloudMachine,
 } from "./adeCloud";
-import { cloudTier, cloudTierUsesHours } from "./cloudTiers";
+import { cloudKnownSize, cloudTierUsesHours } from "./cloudTiers";
 import { cloudAdsViewOf, cloudPricingOf } from "./cloudAdPriceWords";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot } from "./types/chatLaunch";
@@ -349,6 +349,7 @@ export function cloudLaneStartBlock(
   account: CloudAccountState | null | undefined,
   options: {
     newLane: boolean;
+    /** The size it starts at: a tier or a size's own id. */
     sizeId?: string | null;
     /**
      * Pricing v3: the start carries a person's first chat message, which the
@@ -368,7 +369,7 @@ export function cloudLaneStartBlock(
   const { extraHours } = account as Partial<CloudAccountState>;
   const catalog = cloudCatalogOf(account);
   // Only a size the catalog rates above 0 uses hours (or, with a person's message, its price with ads).
-  const size = options.sizeId ? cloudTier(catalog, options.sizeId) : null;
+  const size = options.sizeId ? cloudKnownSize(catalog, options.sizeId) : null;
   // A DAEX Cloud Mac always uses credits, by the minute (no size of it is free with ads).
   const usesHours = options.os === "mac" || (size != null && cloudTierUsesHours(size) && !(options.personMessage && freeWithAdsNow(account, size)));
   // A held free plan (GitHub rules, refused) stops every size, Small too.

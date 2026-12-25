@@ -2,14 +2,13 @@ import React, {
   useCallback,
   useEffect,
   useId,
-  useLayoutEffect,
   useRef,
   useState,
   type FocusEvent as ReactFocusEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
-import { computeTooltipPosition, type TooltipPlacement, type TooltipSide } from "./tooltipPosition";
+import type { TooltipSide } from "./tooltipPosition";
+import { useTooltipPlacement } from "./useTooltipPlacement";
 
 /**
  * The one tooltip the Work tools pane uses.
@@ -85,9 +84,9 @@ export function PaneTooltip({
 }) {
   const tooltipId = useId();
   const [visible, setVisible] = useState(false);
-  const [placement, setPlacement] = useState<TooltipPlacement | null>(null);
   const wrapperRef = useRef<HTMLSpanElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const placement = useTooltipPlacement({ open: visible, triggerRef: wrapperRef, tooltipRef, side });
   const timerRef = useRef<number | null>(null);
 
   const clearTimer = useCallback(() => {
@@ -100,7 +99,6 @@ export function PaneTooltip({
   const hide = useCallback(() => {
     clearTimer();
     setVisible(false);
-    setPlacement(null);
   }, [clearTimer]);
 
   // Read at show time, not at hover time: the trigger may have been re-laid out
@@ -169,37 +167,6 @@ export function PaneTooltip({
       window.removeEventListener("blur", dismiss);
     };
   }, [hide, visible]);
-
-  useLayoutEffect(() => {
-    if (!visible) return;
-    const wrapper = wrapperRef.current;
-    const tooltip = tooltipRef.current;
-    if (!wrapper || !tooltip) return;
-    // Measured rects are screen px; the tooltip is written as `left`/`top` in the
-    // viewport frame, so the trigger, tooltip and window are converted into it first.
-    const frame = fixedFrameOf(tooltip.parentElement);
-    const triggerBox = fixedRect(frame, wrapper.getBoundingClientRect());
-    const tooltipBox = fixedRect(frame, tooltip.getBoundingClientRect());
-    const viewport = fixedViewport(frame);
-    const next = computeTooltipPosition({
-      preferredSide: side,
-      trigger: {
-        top: triggerBox.top,
-        left: triggerBox.left,
-        right: triggerBox.right,
-        bottom: triggerBox.bottom,
-        width: triggerBox.width,
-        height: triggerBox.height,
-      },
-      tooltip: { width: tooltipBox.width, height: tooltipBox.height },
-      viewport: { width: viewport.width, height: viewport.height },
-    });
-    setPlacement((previous) => (
-      previous && previous.x === next.x && previous.y === next.y && previous.side === next.side
-        ? previous
-        : next
-    ));
-  }, [side, visible]);
 
   /**
    * `aria-describedby` belongs on the FOCUSABLE node, not on the wrapper.

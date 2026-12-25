@@ -277,6 +277,7 @@ import {
 import { isSyncServiceUnavailableError } from "../shared/runtimeErrors";
 import { deleteLaneAndFollow } from "../shared/laneDeleteFollow";
 import {
+  DEV_HARNESS_ARGV,
   LAUNCH_GATE_RESOLVED_ARGV,
   resolvePackageChannelFromProcess,
 } from "../shared/packageChannel";
@@ -3191,6 +3192,22 @@ async function callProjectRuntimeActionStrictOr<T>(
 }
 
 declare const __ADE_RELEASE_BUILD__: boolean | undefined;
+/** See `main.ts`: written out at each use, or the bundler keeps the code. */
+declare const __ADE_DEV_HARNESS__: boolean | undefined;
+
+if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && process.argv.includes(DEV_HARNESS_ARGV)) {
+  // The launcher can write main's saved state but not Chromium's storage, so
+  // the tour and its hints are marked skipped here, before the page reads them.
+  // A time this old is one the account never takes, so a sign-in here shares none of it.
+  // Twin: ONBOARDING_PROGRESS_STORAGE_KEY in renderer/onboarding/onboardingProgress.ts.
+  try {
+    if (!window.localStorage.getItem("ade.onboarding.v1")) {
+      window.localStorage.setItem("ade.onboarding.v1", JSON.stringify({ startedAt: 1, skippedAt: 1, tour: {}, hints: {} }));
+    }
+  } catch {
+    // A page with no storage has no tour either.
+  }
+}
 
 /** The tripwire below runs in development builds only (`tsup.config.ts`). */
 const DEFAULT_MACHINE_ROUTE_TRIPWIRE = !(typeof __ADE_RELEASE_BUILD__ === "boolean" && __ADE_RELEASE_BUILD__);
@@ -6842,6 +6859,9 @@ const adeBridge = {
     resolveOnboardingFolder: async (folder: string): Promise<OnboardingProjectCandidate | null> =>
       ipcRenderer.invoke(IPC.appResolveOnboardingFolder, { folder }),
     initialLaunchGateResolved: process.argv.includes(LAUNCH_GATE_RESOLVED_ARGV),
+    ...(typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && process.argv.includes(DEV_HARNESS_ARGV)
+      ? { devHarness: true }
+      : {}),
     originMigrationPending: process.argv.includes(ORIGIN_MIGRATION_PENDING_ARGV),
     notifyRendererReady: (): void => {
       ipcRenderer.send(IPC.appRendererReady);

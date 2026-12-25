@@ -1,4 +1,4 @@
-import { UNKNOWN_SYSTEM_ERRNO_PATTERN } from "../../../shared/codedError";
+import { STORAGE_FAULT_ERRNO_CODES, UNKNOWN_SYSTEM_ERRNO_PATTERN } from "../../../shared/codedError";
 import {
   detectCloudStorageProvider,
   storageUnreadableMessage,
@@ -21,28 +21,6 @@ import { BRAND } from "../../../shared/brand";
  * callers with no database in hand get the same judgement, plus the path and
  * the provider so they can say WHICH file and WHERE it lives.
  */
-
-/**
- * Errnos that mean the filesystem refused to hand over the bytes.
- *
- * macOS returns EDEADLK for a File-Provider read it cannot satisfy — the
- * original incident. EIO, ENXIO, ENODEV and EREMOTEIO are the failing-device
- * and dead-mount shapes, ESTALE and EHOSTDOWN the dropped-network-mount ones.
- * All of them appear on Windows too, because libuv maps the Win32 equivalents
- * (ERROR_DEV_NOT_EXIST, ERROR_NOT_READY, …) onto the same POSIX names.
- *
- * None of them counts on its own: the socket layer raises several of the same
- * names. See `hasFilesystemEvidence`.
- */
-export const STORAGE_FAULT_ERRNO_CODES: ReadonlySet<string> = new Set([
-  "EDEADLK",
-  "EIO",
-  "ENXIO",
-  "ENODEV",
-  "ESTALE",
-  "EHOSTDOWN",
-  "EREMOTEIO",
-]);
 
 /**
  * Windows on-demand files have no POSIX name at all. A OneDrive placeholder

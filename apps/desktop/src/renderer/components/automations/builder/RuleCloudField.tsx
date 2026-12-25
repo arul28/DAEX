@@ -1,5 +1,5 @@
 import type { AutomationCloudTarget } from "../../../../shared/types";
-import { cloudTierRateLabel } from "../../../../shared/cloudTiers";
+import { cloudSizeFields, cloudSizeKinds, cloudSizeOfFields, cloudSizeShortLabel, cloudTierRateLabel } from "../../../../shared/cloudTiers";
 import { cn } from "../../ui/cn";
 import { SettingsToggle } from "../../settings/settingsSectionUi";
 import { CloudMark, CloudSizeIcon } from "../../remoteTargets/cloudBrand";
@@ -37,7 +37,7 @@ export function RuleCloudField({
   const machineBlocked = cloudLanesBlockedReason(useAutomationFeatureGate());
   const cloud = useAdeCloudDraft({ enabled: cloudEnabled && on, originUrl: null });
   if (!cloudEnabled && !on) return null;
-  const pickedSize = value?.sizeId ?? null;
+  const pickedSize = cloudSizeOfFields(value);
   const defaultTier = cloud.tiers.find((tier) => tier.id === cloud.defaultTier) ?? null;
   const shownTier = pickedSize ?? defaultTier?.id ?? cloud.defaultTier;
   // Pricing v3: a run uses the full price; said while ads would make a chat cheaper.
@@ -83,14 +83,18 @@ export function RuleCloudField({
                 aria-label={`Size of each run's ${BRAND.CLOUD_NAME} computer`}
                 onChange={(event) => {
                   const next = cloud.tiers.find((tier) => tier.id === event.target.value)?.id ?? null;
-                  onChange(next ? { sizeId: next } : {});
+                  onChange(next ? cloudSizeFields(next) : {});
                 }}
               >
-                <option value="">Your default{defaultTier ? ` (${defaultTier.label})` : ""}</option>
-                {cloud.tiers.map((tier) => (
-                  <option key={tier.id} value={tier.id}>
-                    {tier.label}: {tier.cpu} CPU, {tier.memoryGb} GB, {cloudTierRateLabel(tier, cloud.words)}
-                  </option>
+                <option value="">Your default{defaultTier ? ` (${cloudSizeShortLabel(defaultTier)})` : ""}</option>
+                {cloudSizeKinds(cloud.tiers).map((kind) => (
+                  <optgroup key={kind.type} label={kind.label}>
+                    {kind.sizes.map((tier) => (
+                      <option key={tier.id} value={tier.id}>
+                        {cloudSizeShortLabel(tier)}: {tier.cpu} CPU, {tier.memoryGb} GB, {cloudTierRateLabel(tier, cloud.words)}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             </span>

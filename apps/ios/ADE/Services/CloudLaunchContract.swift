@@ -166,14 +166,18 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// The size its computer is now (`small`, `medium`, ...): a Medium once the
   /// server started a default Small bigger (`autoSize`). Nil from an older server.
   let sizeId: String?
+  /// The size's own id when it has no tier (`c-4x16`); `sizeId` is then only the nearest tier.
+  let shapeId: String?
   /// Why the computer is bigger than the size the start asked for; nil when it isn't.
   let autoSize: CloudLaunchAutoSize?
+  /// The same for a computer moved up to a size with no tier; `autoSize` is then nil.
+  let autoSizeShape: CloudLaunchAutoSizeShape?
   /// Per-repo warm snapshot status from the account server (warm hit vs cold eligible first launch).
   let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
     case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
-    case os, mac, sizeId, autoSize, snapshot
+    case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot
   }
   private struct BotRef: Decodable { let botId: String? }
   private struct Approval: Decodable { let url: String? }
@@ -219,9 +223,16 @@ struct CloudLaunchRecord: Decodable, Equatable {
     os = c.lenient(String.self, forKey: .os)
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
+    shapeId = c.lenient(String.self, forKey: .shapeId).flatMap { nonEmptyTrimmed($0) }
     autoSize = c.lenient(CloudLaunchAutoSize.self, forKey: .autoSize)
+    autoSizeShape = c.lenient(CloudLaunchAutoSizeShape.self, forKey: .autoSizeShape)
     snapshot = c.lenient(CloudLaunchSnapshotInfo.self, forKey: .snapshot)
   }
+
+  /// The key of the size its computer is (`cloudSizeKey`).
+  var sizeKey: String? { cloudSizeKey(shapeId: shapeId ?? autoSizeShape?.shapeId, sizeId: sizeId) }
+  /// Why the computer is bigger than the size asked for, in the server's words; nil when it isn't.
+  var autoSizeNote: String? { autoSizeShape.flatMap { nonEmptyTrimmed($0.note) } ?? autoSize?.sentence }
 
   /// Still on its way to a running chat.
   var inProgress: Bool {
@@ -278,7 +289,15 @@ struct CloudLaunchAutoSize: Decodable, Equatable {
   var sentence: String { cloudAutoSizeSentence(why) }
 }
 
-/// `CLOUD_AUTO_SIZE`: the one step a default-size launch takes on its own.
+/// Why a launch's computer is a size with no tier (`autoSizeShape`): setup
+/// needed more than 8 GB, so the server started or moved it at 16 GB.
+struct CloudLaunchAutoSizeShape: Decodable, Equatable {
+  let shapeId: String
+  /// The server's sentence, ready to show.
+  let note: String
+}
+
+/// `CLOUD_AUTO_SIZE`: the first step a default-size launch takes on its own.
 private let cloudAutoSizeFromMemoryGb = 4
 private let cloudAutoSizeToLabel = "Medium"
 

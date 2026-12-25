@@ -14,7 +14,7 @@ import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
 import { borrowedComputerName, borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
 import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
-import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances, readBorrowedComputersAgain } from "./cloudRunnerDeleteNotice";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -305,6 +305,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     });
     // Its chats went, or move to the lanes without a computer: the list says so now, not after its 30 s wait.
     requestCloudSavedChatsRead();
+    readBorrowedComputersAgain();
     input.onDeleted?.();
     return true;
   } catch (error) {

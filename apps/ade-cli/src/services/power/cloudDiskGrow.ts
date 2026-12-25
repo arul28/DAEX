@@ -131,6 +131,13 @@ function pressureOf(space: DiskSpace): DiskPressureState {
   );
 }
 
+/** A 5xx that is a clear no: the server changed nothing and let its claim go (`providerMadeNothing` there, and its own `unavailable`). */
+const CLEAR_NO_CODES: ReadonlySet<string> = new Set(["unavailable", "no_capacity", "capacity_unavailable"]);
+
+/** A failed resize that may still have happened: no answer, or one that came after the provider was asked. Its restart may be coming. */
+export const resizeAnswerLost = (error: CloudProviderError): boolean =>
+  error.status === 0 || (error.status >= 500 && !CLEAR_NO_CODES.has(error.code));
+
 export function createCloudDiskGrower(deps: {
   instanceId: string;
   client: () => Promise<CloudProvider | null>;
@@ -347,11 +354,8 @@ export function createCloudDiskGrower(deps: {
       // restart may be coming. Held as started, so nothing asks again for it inside the cooldown;
       // the state stays "growing" with the size it came from. That includes a 503 with no
       // code of ours (Cloudflare's transient answer when D1 fails after the provider resized).
-      // A deliberate no (code `unavailable`: no provider key, can't record) is a refusal below.
-      const lost = !(error instanceof CloudProviderError)
-        || error.status === 0
-        || (error.status >= 500 && error.code !== "unavailable");
-      if (lost) {
+      // A deliberate no (`CLEAR_NO_CODES`) is a refusal below.
+      if (!(error instanceof CloudProviderError) || resizeAnswerLost(error)) {
         grewAt = now();
         deps.logger?.warn("cloud.disk_grow_answer_lost", { toGb, error: error instanceof Error ? error.message : String(error) });
         return { state: "growing", toGb };

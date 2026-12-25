@@ -1,0 +1,131 @@
+// `npm run dev:desktop -- --harness`: the dev app on scratch folders, for a
+// test that drives it. It opens past the sign-in screen, signed out, and asks
+// nothing before it quits, so it must never open on a person's own state.
+//
+// This half picks and seeds the folders. `apps/desktop/src/main/harnessIsolation.ts`
+// owns the rule for what counts as scratch; the app checks it again itself.
+
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { assertHarnessIsolationPaths, HARNESS_MARKER } from "../apps/desktop/src/main/harnessIsolation.ts";
+import { isPathInside } from "../apps/desktop/src/main/services/shared/pathCompare.ts";
+import { ADE_WELCOME_VIDEO_ID, ADE_WELCOME_VIDEO_VERSION } from "../apps/desktop/src/shared/welcomeVideo.ts";
+import { canConnectToSocket, repoRoot, resolveDevSocketPath } from "./dev-shared.mjs";
+import { userDataInUse } from "./dev-user-data.mjs";
+
+/** What a harness launch keeps of the shell's `ADE_*` names: how the app is built, watched and drawn, never whose state it opens. */
+const KEPT_ADE_ENV = /^ADE_(?:APP_CONTROL_\w+|ELECTRON_REMOTE_DEBUGGING_PORT|DEV_NO_WATCH|DEV_FAKE_MEDIA|DEV_RUNTIME_IDLE_EXIT_MS|DISABLE_HARDWARE_ACCEL|VITE_\w+|CLI_VERSION|LOG_LEVEL)$/;
+
+/**
+ * Takes the launching shell's DAEX state out of `env`: a chat's or another
+ * app's home, sockets, project, account token and sync choices. `DAEX_*` names
+ * go too, because the app and the brain read them over the `ADE_*` ones.
+ */
+function clearInheritedDaexEnv(env) {
+  for (const key of Object.keys(env)) {
+    if (/^(?:ADE|DAEX)_/i.test(key) && !KEPT_ADE_ENV.test(key)) delete env[key];
+  }
+}
+
+function prepareHarnessRoot(requested) {
+  if (requested == null) {
+    // macOS's own temp folder is too long for the sockets a home holds.
+    const parent = process.platform === "darwin" ? "/tmp" : os.tmpdir();
+    return { root: fs.realpathSync.native(fs.mkdtempSync(path.join(parent, "daex-harness-"))), fresh: true };
+  }
+  if (!requested.trim()) throw new Error("--harness-root requires a path.");
+  const root = path.resolve(requested);
+  if (fs.existsSync(root) && !fs.existsSync(path.join(root, HARNESS_MARKER)) && fs.readdirSync(root).length > 0) {
+    throw new Error(`--harness-root ${root} already holds files no harness put there. Pass an empty or new folder.`);
+  }
+  return { root, fresh: false };
+}
+
+function seedDesktopState(userData) {
+  const file = path.join(userData, "ade-state.json");
+  let state = {};
+  try {
+    state = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    // First use of this folder.
+  }
+  const welcomeVideo = {
+    videoId: ADE_WELCOME_VIDEO_ID,
+    version: ADE_WELCOME_VIDEO_VERSION,
+    completedAt: null,
+    dismissedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(file, `${JSON.stringify({ ...state, welcomeVideo, askBeforeQuit: false }, null, 2)}\n`);
+}
+
+/**
+ * Sets this process up for a harness launch and returns what to open. After
+ * it, `env` names scratch folders only, so every child started from it does.
+ *
+ * `finish(ok)` removes a folder this launch made once the app closed cleanly;
+ * after a failure it stays, for its logs.
+ */
+export async function prepareHarness({ harnessRoot = null, projectRoot = null, socketPath = null, env = process.env } = {}) {
+  clearInheritedDaexEnv(env);
+  if (projectRoot != null && !projectRoot.trim()) throw new Error("--project-root requires a path.");
+  const { root, fresh } = prepareHarnessRoot(harnessRoot);
+  const finish = (ok) => {
+    if (!fresh) return;
+    if (!ok) {
+      process.stdout.write(`[ade] harness kept its folder: ${root}\n`);
+      return;
+    }
+    try {
+      // Windows holds a just-exited process's files for a moment.
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (error) {
+      process.stderr.write(`[ade] harness could not remove ${root}: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  };
+  try {
+    env.ADE_HOME = path.join(root, "home");
+    env.ADE_DESKTOP_USER_DATA_PATH = path.join(root, "desktop-app");
+    // Neither follows ADE_HOME: agent tools download beside the real home, and Node's compiled code goes in the user's cache folder.
+    env.ADE_TOOLS_ROOT = path.join(root, "tools");
+    env.ADE_COMPILE_CACHE_DIR = path.join(root, "compile-cache");
+    env.ADE_DEV_ALLOW_ALT_HOME = "1";
+    const project = projectRoot ? path.resolve(projectRoot) : path.join(root, "project");
+    // One pipe or socket per folder, so two harnesses never meet on one.
+    const folderHash = createHash("sha256").update(root).digest("hex").slice(0, 12);
+    const typedSocket = socketPath?.trim() || `/tmp/ade-runtime-harness-${folderHash}.sock`;
+    const socket = resolveDevSocketPath(typedSocket);
+    const { userDataPath } = assertHarnessIsolationPaths({
+      env: {
+        ...env,
+        ...(projectRoot ? { ADE_PROJECT_ROOT: project } : {}),
+        // Both: Windows turns a file path into a pipe named after it, and repairs a pipe Git Bash made a file path.
+        ADE_DEV_RUNTIME_SOCKET_PATH: typedSocket,
+        ADE_RUNTIME_SOCKET_PATH: socket,
+      },
+      checkoutRoot: repoRoot,
+    });
+
+    // Asked again when the brain starts (`ensureRuntime`'s `exclusive`), after the CLI build; here it saves that wait.
+    if (await canConnectToSocket(socket)) {
+      throw new Error(`--harness needs a brain of its own, and one is already listening at ${socket}.`);
+    }
+    if (userDataInUse(userDataPath)) {
+      throw new Error(`A harness app is still open on ${userDataPath}. Quit it first.`);
+    }
+
+    for (const folder of [env.ADE_HOME, userDataPath, ...(isPathInside(project, root) ? [project] : [])]) {
+      fs.mkdirSync(folder, { recursive: true });
+    }
+    fs.writeFileSync(path.join(root, HARNESS_MARKER), `${JSON.stringify({ lastUsedAt: new Date().toISOString() })}\n`);
+    seedDesktopState(userDataPath);
+    process.stdout.write(`[ade] harness   : ${root} (signed out, no sync${fresh ? "; removed when the app closes" : ""})\n`);
+    // Home unless a project was named: the brain still gets the empty scratch
+    // one, or it would look for a project above its working folder.
+    return { projectRoot: project, socketPath: socket, home: !projectRoot, interrupted: false, finish };
+  } catch (error) {
+    finish(true);
+    throw error;
+  }
+}

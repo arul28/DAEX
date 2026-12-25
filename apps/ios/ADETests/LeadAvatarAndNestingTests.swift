@@ -1203,6 +1203,117 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     }.joined(separator: "\n")
   }
 
+  func testNestedLeadFlatteningBoundariesAndAttachedCliPullUp() {
+    let leadConfig = SessionLeadConfig(promotedAt: "2026-12-24T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
+    let now = Date(timeIntervalSince1970: 1_798_106_400) // 2026-12-24T10:00:00Z
+    let outer = makeSession(id: "outer", laneId: "lane-1", status: "running", runtimeState: "running")
+
+    // 1. Active promoted subagent Lead stays top-level instead of tucking under its spawner.
+    let activeLead = makeSession(
+      id: "lead-active",
+      laneId: "lane-1",
+      status: "ready",
+      runtimeState: "idle",
+      spawnKind: .subagent,
+      parentId: "outer",
+      lead: leadConfig
+    )
+    let pinnedSettledLead = makeSession(
+      id: "lead-pinned-settled",
+      laneId: "lane-1",
+      pinned: true,
+      status: "ended",
+      runtimeState: "ended",
+      settledAt: "2026-12-24T09:30:00Z",
+      spawnKind: .subagent,
+      parentId: "outer",
+      lead: leadConfig
+    )
+    let childOfActiveLead = makeSession(
+      id: "child-active-lead",
+      laneId: "lane-2",
+      status: "running",
+      runtimeState: "running",
+      spawnKind: .subagent,
+      parentId: "lead-active"
+    )
+    let activeSessions = [outer, activeLead, pinnedSettledLead, childOfActiveLead]
+    let activeIndex = workIndexNestedSubagents(
+      sessions: activeSessions,
+      chatSummaries: [:],
+      now: now,
+      visibleParentIds: Set(activeSessions.map(\.id))
+    )
+    XCTAssertFalse(activeIndex.nestedChildIds.contains("lead-active"))
+    XCTAssertFalse(activeIndex.nestedChildIds.contains("lead-pinned-settled"))
+    XCTAssertEqual(activeIndex.nestedChildToRootParentId["child-active-lead"], "lead-active")
+
+    // 2. Settled unpinned nested Lead tucks under `outer`, yet stops flattening
+    //    for its own managed subtree and preserves asking-CLI pull-up.
+    let settledLead = makeSession(
+      id: "lead-settled",
+      laneId: "lane-1",
+      status: "ended",
+      runtimeState: "ended",
+      settledAt: "2026-12-24T09:30:00Z",
+      spawnKind: .subagent,
+      parentId: "outer",
+      lead: leadConfig
+    )
+    let doneChildOfSettledLead = makeSession(
+      id: "done-sub-of-lead",
+      laneId: "lane-2",
+      status: "ended",
+      runtimeState: "ended",
+      settledAt: "2026-12-24T09:20:00Z",
+      spawnKind: .subagent,
+      parentId: "lead-settled"
+    )
+    let askingCliOnSettledLead = makeSession(
+      id: "cli-asking",
+      laneId: "lane-2",
+      toolType: "claude",
+      status: "running",
+      runtimeState: "waiting_input",
+      chatSessionId: "lead-settled",
+      pendingInputItemId: "ask-1"
+    )
+    let idleShellOnSettledLead = makeSession(
+      id: "shell-idle",
+      laneId: "lane-2",
+      toolType: "shell",
+      status: "running",
+      runtimeState: "running",
+      chatSessionId: "lead-settled"
+    )
+    let settledSessions = [outer, settledLead, doneChildOfSettledLead, askingCliOnSettledLead, idleShellOnSettledLead]
+    let settledIndex = workIndexNestedSubagents(
+      sessions: settledSessions,
+      chatSummaries: [:],
+      now: now,
+      visibleParentIds: Set(settledSessions.map(\.id))
+    )
+    XCTAssertEqual(settledIndex.nestedChildToRootParentId["lead-settled"], "outer")
+    XCTAssertEqual(settledIndex.nestedChildToRootParentId["done-sub-of-lead"], "lead-settled")
+    let shellFiling = workAttachedShellGroupsByParentId(
+      sessions: settledSessions,
+      nestedChildToRootParentId: settledIndex.nestedChildToRootParentId,
+      chatSummaries: [:],
+      now: now
+    )
+    // Asking CLI on settled nested Lead pulls up (not filed under busy `outer`).
+    XCTAssertFalse(shellFiling.filedShellIds.contains("cli-asking"))
+    // Non-asking shell stays bound to `lead-settled`, never hopping to `outer`.
+    XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["shell-idle"])
+    XCTAssertNil(shellFiling.groupsByParentId["outer"])
+
+    // 3. Cycle detection still walks past a Lead stop so corrupted cycles refuse to nest.
+    let cycA = makeSession(id: "cyc-a", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-b", lead: leadConfig)
+    let cycB = makeSession(id: "cyc-b", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-a")
+    let cycIndex = workIndexNestedSubagents(sessions: [cycA, cycB], chatSummaries: [:], now: now, visibleParentIds: ["cyc-a", "cyc-b"])
+    XCTAssertTrue(cycIndex.nestedChildIds.isEmpty)
+  }
+
   // MARK: - Helper
 
   private func makeSession(
@@ -1210,6 +1321,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     laneId: String,
     toolType: String = "claude-chat",
     title: String = "Chat",
+    pinned: Bool = false,
     status: String = "running",
     runtimeState: String = "running",
     settledAt: String? = nil,
@@ -1225,7 +1337,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       laneName: laneId,
       ptyId: nil,
       tracked: false,
-      pinned: false,
+      pinned: pinned,
       manuallyNamed: false,
       goal: nil,
       toolType: toolType,
