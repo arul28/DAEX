@@ -51,7 +51,7 @@ export type ConfirmDialogOptions = {
   cancelLabel?: string;
   /** Icon tile + confirm button tone. Defaults to `error` when destructive, else `accent`. */
   tone?: NoticeTone;
-  /** Deletes, discards and resets: red confirm button. */
+  /** Deletes, discards and resets: red confirm button, and the dialog opens on Cancel, so a second Return never runs it. */
   destructive?: boolean;
   /**
    * The icon tile: `true` for the tone's glyph, a node for the feature's own
@@ -70,6 +70,7 @@ export type ConfirmDialogOptions = {
   /**
    * Say that Return confirms, left of the buttons. For a confirm someone may
    * have to answer without the mouse (an update that fixes broken clicks).
+   * Not for a `destructive` one, where Return goes back.
    */
   returnKeyHint?: boolean;
 };
@@ -418,11 +419,11 @@ function ConfirmDialogView({
       hideClose
       {...(options.returnKeyHint && !awaitingRequired ? { footerStart: <ReturnKeyHint label={options.confirmLabel ?? "OK"} /> } : {})}
       actions={[
-        { label: options.cancelLabel ?? "Cancel", variant: "secondary", onClick: () => settle(false) },
+        { label: options.cancelLabel ?? "Cancel", variant: "secondary", autoFocus: options.destructive === true, onClick: () => settle(false) },
         {
           label: options.confirmLabel ?? "OK",
           variant: "solid",
-          autoFocus: true,
+          autoFocus: options.destructive !== true,
           disabled: awaitingRequired,
           onClick: () => settle(true),
         },

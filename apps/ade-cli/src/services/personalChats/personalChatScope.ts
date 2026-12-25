@@ -30,6 +30,7 @@ import type { AccountSettingsStore } from "../account/accountSettingsStore";
 import type { BufferedEvent, EventBufferDrainResult } from "../../eventBuffer";
 import { resolveMachineAdeLayout, resolvePersonalChatsStateRoot } from "../projects/machineLayout";
 import { asObject, requiredString, type ObjectArgs } from "./rpcArgs";
+import { answerCloudTierRequestIn } from "../cloudTierRequestAnswer";
 import { credentialStoreProviderForHarness } from "../../../../desktop/src/shared/harnessCredentialProviders";
 import { decodeRoutePresetId, isRoutePresetId } from "../../../../desktop/src/shared/harnessRoutes";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
@@ -1033,6 +1034,17 @@ export class PersonalChatScope {
     if (!service) return false;
     const summary = await this.resolvePersonalSession(service, sessionId);
     return summary?.status === "active";
+  }
+
+  /** No project holds a personal chat, so its own runtime marks the card and tells the agent. */
+  async answerCloudTierRequest(argsValue: unknown): Promise<unknown> {
+    const args = asObject(argsValue);
+    const sessionId = requiredString(args.chatSessionId, "chatSessionId");
+    const runtime = await this.getRuntime();
+    const service = runtime.agentChatService;
+    if (!service) throw new Error("Personal chat service is not available.");
+    await this.requirePersonalSession(service, sessionId);
+    return await answerCloudTierRequestIn(runtime, args);
   }
 
   async dispose(): Promise<void> {

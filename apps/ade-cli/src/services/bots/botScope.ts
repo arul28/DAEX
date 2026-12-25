@@ -52,6 +52,7 @@ import { resolveBotsStateRoot, resolveBotsWorkspacesRoot, resolveMachineAdeLayou
 import type { BotsScopeHandle, ScoutsLink } from "./botHostRouter";
 import type { BotRegistryStore } from "./botRegistryStore";
 import type { BotSeatOwners } from "./botsScopeRouting";
+import { answerCloudTierRequestIn } from "../cloudTierRequestAnswer";
 import type { BotScreenSyncHost, BotToolsSyncHost } from "../sync/botRemoteCommands";
 import type { ChatToolCommands } from "../sync/syncRemoteCommandService";
 import {
@@ -855,10 +856,7 @@ export class BotsScope implements BotsScopeHandle {
       chatSessionId,
       run: async (action, payload, context) => {
         if (action !== "cloud.answerTierRequest") return await commands.run(action, payload, context);
-        const { getAdeActionDomainServices } = await import("../../../../desktop/src/main/services/adeActions/registry");
-        const cloud = getAdeActionDomainServices(runtime).cloud as Record<string, unknown> | null | undefined;
-        if (typeof cloud?.tier_request_answer !== "function") throw new Error(`${BRAND.CLOUD_NAME} isn't available on this computer.`);
-        return await cloud.tier_request_answer({ ...payload, approval: { by: "person" } });
+        return await answerCloudTierRequestIn(runtime, payload);
       },
     };
   }

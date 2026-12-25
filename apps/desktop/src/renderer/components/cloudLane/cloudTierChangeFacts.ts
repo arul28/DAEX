@@ -105,15 +105,21 @@ const MOVE_LEAVES_SENTENCE: Readonly<Record<CloudTier["type"], string>> = {
   default: "Docker images, containers and volumes, and files outside its home folder, aren't copied.",
 };
 
+/** What the lane could run and can't after a move to this kind; null when it loses nothing (`cloudKindRuns`). */
+export function tierChangeCantRun(to: Pick<CloudTier, "type">): string | null {
+  return to.type === "default" ? `Docker, Android and Windows VMs don't run on a ${CLOUD_KIND_LABELS.default} computer.` : null;
+}
+
 /** What a move does that nothing undoes, for the card and the question before it starts. */
 export function tierChangeMoveLoses(to: Pick<CloudTier, "type">): string {
   return `This computer is deleted once its files are on the new one. Running chats and terminals stop. ${MOVE_LEAVES_SENTENCE[to.type]}`;
 }
 
-/** How long a change takes and what it keeps, as the person reads it. A move makes a new computer and copies this one's files: a lane, or a Scout. */
-export function tierChangeWaitText(input: { to: Pick<CloudTier, "type">; move: boolean }): string {
-  if (!input.move) return "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
-  return `About 5 to 10 minutes. ${tierChangeMoveLoses(input.to)} The files in its home folder and your saved chats come along.`;
+/** What a change keeps and how long it takes, as the person reads it. A move makes a new computer and copies this one's files: a lane, or a Scout. */
+export function tierChangeWaitText(move: boolean): string {
+  return move
+    ? "The files in its home folder and your saved chats come along. It takes about 5 to 10 minutes."
+    : "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
 }
 
 /**

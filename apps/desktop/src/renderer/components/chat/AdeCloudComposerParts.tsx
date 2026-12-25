@@ -14,6 +14,7 @@ import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
 import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
+import { CloudSizePreviewActions } from "../cloudLane/CloudSizePreviewActions";
 import { useCloudSizePreview } from "../cloudLane/useCloudSizePreview";
 import { CloudTierChangeDialog } from "../cloudLane/CloudTierChangeDialog";
 import { cloudLaneChangesAvailable, cloudLaneLifeAvailable, cloudLaneMovesAvailable } from "../cloudLane/cloudLaneActions";
@@ -49,9 +50,9 @@ import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacRateText, cloudMacShapeText
  * picker: the size icon (the cloud mark filled a quarter to full) and its
  * name, in the same chip as the machine picker. It opens the size picker
  * (`CloudSizeStepper`): Standard or Full (or a Mac, where one is offered),
- * then ◀ ▶ through that kind's sizes. A step only shows a size; closing the
- * picker (Enter, a click outside) picks the one it shows, and Escape goes back
- * to the one before. Outside batch work a pick is also the saved size
+ * then ◀ ▶ through that kind's sizes. A step only shows a size: "Use …" (or
+ * Enter) picks it, and "Keep …", Escape or a click outside keeps the one
+ * before. Outside batch work a pick is also the saved size
  * (`useAdeCloudDraft`), so the next new lane starts on it.
  *
  * The trigger keeps one element across sizes, so the fill moves in place.
@@ -103,9 +104,14 @@ export function CloudSizeButton({
   const label = current ? cloudSizeShortLabel(current) : "Small";
   const currentFacts = current ? cloudTierFacts(current, words) : null;
   const openChange = (next: boolean) => {
-    if (!next) preview.commit();
+    if (!next) preview.discard();
     setOpen(next);
   };
+  const pickShown = () => {
+    preview.commit();
+    setOpen(false);
+  };
+  const kept = tiers.find((tier) => tier.id === tierId) ?? null;
   return (
     <Popover.Root open={open} onOpenChange={openChange}>
       <SmartTooltip
@@ -152,13 +158,11 @@ export function CloudSizeButton({
           align="start"
           sideOffset={4}
           collisionPadding={8}
-          // Before the close it causes: the size picked before stays.
-          onEscapeKeyDown={preview.discard}
           onKeyDown={(event) => {
             if (event.key !== "Enter") return;
             // Never the prompt box's send; on the size itself, Enter picks it and closes.
             event.stopPropagation();
-            if ((event.target as HTMLElement).getAttribute("role") === "spinbutton") openChange(false);
+            if ((event.target as HTMLElement).getAttribute("role") === "spinbutton") pickShown();
           }}
         >
           <CloudSizeStepper
@@ -181,11 +185,17 @@ export function CloudSizeButton({
               fullPrice,
             }) : null}
           />
-          {mac ? null : (
-            <p className="m-0 mt-1.5 border-t border-fg/[0.06] px-1 pt-1.5 text-center text-[10.5px] leading-snug text-muted-fg">
-              {words.Noun} count only while the computer is awake.
-            </p>
-          )}
+          {/* One height with the buttons and without: over a prompt box at the foot of the window the picker grows upwards, and its arrows must not move. */}
+          <div className="mt-1.5 flex min-h-[37px] items-center justify-center border-t border-fg/[0.06] pt-1.5 text-center text-[10.5px] leading-snug text-muted-fg">
+            {preview.changed ? (
+              <CloudSizePreviewActions
+                use={mac ? "the Mac" : label}
+                keep={onMac ? "the Mac" : kept ? cloudSizeShortLabel(kept) : "Small"}
+                onUse={pickShown}
+                onKeep={() => openChange(false)}
+              />
+            ) : `${words.Noun} count only while the computer is awake.`}
+          </div>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

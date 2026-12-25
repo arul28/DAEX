@@ -794,7 +794,7 @@ type SyncRemoteCommandServiceArgs = {
   /** The lane sharing of the brain's other open projects (`SyncServiceArgs.otherLaneShareServices`). */
   otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
   cloudAgentsService?: CloudAgentsService | null;
-  personalChatScope?: Pick<PersonalChatScopeContract, "call" | "streamEvents">;
+  personalChatScope?: Pick<PersonalChatScopeContract, "call" | "streamEvents" | "answerCloudTierRequest">;
   ctoStateService?: ReturnType<typeof createCtoStateService> | null;
   ctoMemoryService?: CtoMemoryService | null;
   /** The CTO's account copy, read when a phone asks (the brain builds it after this service). */
@@ -10223,8 +10223,15 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     const answer = await cloudCall(payload, CLOUD_REMOTE_READS);
     return asTrimmedString(payload.action) === "limits" && isRecord(answer) ? { ...OLD_PHONE_LIMITS_FIELDS, ...answer } : answer;
   }, "runtime");
-  register("cloud.write", { viewerAllowed: false, controllerAllowed: true }, async (payload) =>
-    await cloudCall(payload, CLOUD_REMOTE_WRITES), "runtime");
+  register("cloud.write", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
+    // A size request in a personal chat: this project doesn't hold its card, the chat's own runtime does.
+    const answer = asTrimmedString(payload.action) === "tier_request_answer" && isRecord(payload.args) ? payload.args : null;
+    const chatSessionId = asTrimmedString(answer?.chatSessionId);
+    if (chatSessionId && args.personalChatScope && args.agentChatService && !(await args.agentChatService.getSessionSummary(chatSessionId))) {
+      return await args.personalChatScope.answerCloudTierRequest(answer);
+    }
+    return await cloudCall(payload, CLOUD_REMOTE_WRITES);
+  }, "runtime");
   register("cloud.respondExternalApproval", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const id = asTrimmedString(payload.id);
     const decision = payload.decision;

@@ -11,6 +11,7 @@ import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudMacRateText, cloudMacShapeText, type CloudComputerOs, type CloudMacOffer } from "../../../shared/cloudMac";
 import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
 import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
+import { CloudSizePreviewActions } from "../cloudLane/CloudSizePreviewActions";
 import { useCloudSizePreview } from "../cloudLane/useCloudSizePreview";
 import { ADE_CLOUD_NAME, CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
@@ -47,7 +48,6 @@ export function ComposerPopover({
   children,
   fit,
   restoreFocus = false,
-  onEscapeKeyDown,
   contentRef,
 }: ComposerPopoverState & {
   trigger: React.ReactNode;
@@ -56,8 +56,6 @@ export function ComposerPopover({
   fit?: "content";
   /** Return keyboard focus to the trigger after choosing or dismissing. */
   restoreFocus?: boolean;
-  /** Escape was pressed, before the close it causes: a popover that keeps its pick until it closes drops it. */
-  onEscapeKeyDown?: () => void;
   contentRef?: React.Ref<HTMLDivElement>;
 }) {
   // Inside the dialog, portal into it: a modal dialog blocks pointer events
@@ -81,7 +79,6 @@ export function ComposerPopover({
           data-mode={mode}
           style={{ zIndex: Z_LAYERS.dialogPopover }}
           onCloseAutoFocus={(event) => { if (!restoreFocus) event.preventDefault(); }}
-          onEscapeKeyDown={onEscapeKeyDown}
           // React events bubble through the portal: keep a popover's Enter from
           // reaching the composer's ⌘/Ctrl+Enter create shortcut.
           onKeyDown={(event) => {
@@ -387,9 +384,9 @@ function cloudTierDetail(tier: CloudTier, words?: CloudUnitWords): string {
 /**
  * The size of a lane's new DAEX Cloud computer, in the dialog's own field
  * look: the cloud mark filled to the size, its name, and its shape and rate.
- * It opens the size picker (`CloudSizeStepper`): closing it picks the size it
- * shows, and Escape keeps the one before. Outside batch work a pick is also
- * the saved size (`useAdeCloudDraft`).
+ * It opens the size picker (`CloudSizeStepper`): "Use …" (or Enter) picks the
+ * size it shows, and any other close keeps the one before. Outside batch work
+ * a pick is also the saved size (`useAdeCloudDraft`).
  */
 export function LaneCloudSizeChip({
   popover,
@@ -422,15 +419,16 @@ export function LaneCloudSizeChip({
   const current = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
   const mac = preview.shown.mac ? macOffer : null;
   const macDetail = macOffer ? `${cloudMacShapeText(macOffer)} · ${cloudMacRateText(macOffer, words)}` : "";
-  const linuxLabel = `${macShown ? "Linux · " : ""}${current ? cloudSizeShortLabel(current) : "Small"}`;
+  const shownLabel = current ? cloudSizeShortLabel(current) : "Small";
+  const linuxLabel = `${macShown ? "Linux · " : ""}${shownLabel}`;
+  const kept = tiers.find((tier) => tier.id === tierId) ?? null;
+  const pickShown = () => {
+    preview.commit();
+    popover.onOpenChange(false);
+  };
   return (
     <ComposerPopover
       {...popover}
-      onOpenChange={(open) => {
-        if (!open) preview.commit();
-        popover.onOpenChange(open);
-      }}
-      onEscapeKeyDown={preview.discard}
       contentRef={preview.popoverRef}
       trigger={(
         <button type="button" className="cl-field" data-mac={mac ? "" : undefined} aria-label={mac ? "Computer, Mac" : `Computer, ${linuxLabel}`}>
@@ -441,7 +439,14 @@ export function LaneCloudSizeChip({
         </button>
       )}
     >
-      <div role="group" aria-label="Computer" className="cl-pop-size">
+      <div
+        role="group"
+        aria-label="Computer"
+        className="cl-pop-size"
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.target as HTMLElement).getAttribute("role") === "spinbutton") pickShown();
+        }}
+      >
         <CloudSizeStepper
           tiers={tiers}
           value={preview.shown.sizeId}
@@ -458,6 +463,17 @@ export function LaneCloudSizeChip({
             view: null,
           }) : null}
         />
+        {preview.changed ? (
+          <CloudSizePreviewActions
+            use={mac ? "the Mac" : shownLabel}
+            keep={onMac ? "the Mac" : kept ? cloudSizeShortLabel(kept) : "Small"}
+            onUse={pickShown}
+            onKeep={() => {
+              preview.discard();
+              popover.onOpenChange(false);
+            }}
+          />
+        ) : null}
       </div>
     </ComposerPopover>
   );

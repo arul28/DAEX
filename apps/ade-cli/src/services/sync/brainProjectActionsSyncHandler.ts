@@ -113,6 +113,7 @@ import {
 } from "./brainChatSubscriptions";
 import {
   createBrainRoutedCommandHandler,
+  namesProject,
   type BrainProjectCommandRouter,
 } from "./brainRoutedCommands";
 import {
@@ -165,6 +166,12 @@ import {
 } from "./machineUpdateRemoteCommands";
 import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 
+/** The project host's own gate for `cloud.write` (`syncRemoteCommandService.ts`). */
+const CLOUD_WRITE_DESCRIPTOR: SyncRemoteCommandDescriptor = {
+  action: "cloud.write",
+  scope: "runtime",
+  policy: { viewerAllowed: false, controllerAllowed: true },
+};
 const CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION = "cloud.respondExternalApproval" as const;
 const CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR: SyncRemoteCommandDescriptor = {
   action: CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION,
@@ -1810,11 +1817,17 @@ export function createBrainProjectActionsSyncHandler(
           ));
           break;
         }
+        const envelopeProjectId = optionalString(envelope.projectId);
+        // The answer to a size request in a personal chat (`cloud.write`), which has no project to name:
+        // no project here holds its card, so its own runtime takes the answer.
+        const personalTierAnswer = action === "cloud.write"
+          && (commandArgs as Record<string, unknown> | null)?.action === "tier_request_answer"
+          && !namesProject(payload, envelopeProjectId);
         const descriptor = action.startsWith("personalChats.")
           ? personalChatCommandDescriptors(args.personalChatScope).find((entry) => entry.action === action)
-          : undefined;
+          : personalTierAnswer ? CLOUD_WRITE_DESCRIPTOR : undefined;
         const personalChatScope = args.personalChatScope;
-        if (action.startsWith("personalChats.") && personalChatScope && descriptor) {
+        if (personalChatScope && descriptor) {
           const pairedPeer = { pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null };
           const rejection = evaluateRemoteCommandPolicy({
             action,
@@ -1844,7 +1857,9 @@ export function createBrainProjectActionsSyncHandler(
             break;
           }
           const personalController = isInteractiveControllerPeer(pairedPeer);
-          await runAcceptedCommand(async () => action === "personalChats.streamEvents"
+          await runAcceptedCommand(async () => personalTierAnswer
+            ? await personalChatScope.answerCloudTierRequest((commandArgs as Record<string, unknown>).args)
+            : action === "personalChats.streamEvents"
             ? await personalChatScope.streamEvents(commandArgs)
             : (await personalChatScope.call(
                 action.slice("personalChats.".length),
@@ -1853,7 +1868,6 @@ export function createBrainProjectActionsSyncHandler(
               )).result);
           break;
         }
-        const envelopeProjectId = optionalString(envelope.projectId);
         if (routedCommands.wantsCommand(payload, envelopeProjectId)) {
           // Noted before the project's own door (`syncRemoteCommandService.ts`), as on the project host.
           args.onRemoteUse?.({ action, args: isLiveSessionCommand(action) ? {} : commandArgs });

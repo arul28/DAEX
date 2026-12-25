@@ -73,6 +73,7 @@ function createService(options?: {
   personalChatScope?: {
     call: ReturnType<typeof vi.fn>;
     streamEvents?: ReturnType<typeof vi.fn>;
+    answerCloudTierRequest?: ReturnType<typeof vi.fn>;
   };
   remoteCommandResultMaxBytes?: number;
   workToolsStateService?: Record<string, unknown>;
@@ -394,6 +395,22 @@ describe("createSyncRemoteCommandService", () => {
       sessionId: "chat-1",
       signal: controller.signal,
     }));
+  });
+
+  it("takes the answer to a personal chat's size request in the chat's own runtime, never in the open project", async () => {
+    const answerCloudTierRequest = vi.fn(async () => ({ answered: true, toldAgent: true }));
+    const { service } = createService({
+      agentChatService: { getSessionSummary: async (sessionId: string) => (sessionId === "project-chat" ? { sessionId } : null) },
+      personalChatScope: { call: vi.fn(), answerCloudTierRequest },
+    });
+    const answer = (chatSessionId: string) => service.execute(makePayload("cloud.write", {
+      action: "tier_request_answer",
+      args: { chatSessionId, requestId: "req-1", answer: "now", outcome: "online" },
+    }));
+    await expect(answer("personal-chat")).resolves.toEqual({ answered: true, toldAgent: true });
+    // The project's own chat stays with its project (which has no DAEX Cloud here).
+    await expect(answer("project-chat")).rejects.toThrow(/tier_request_answer/);
+    expect(answerCloudTierRequest).toHaveBeenCalledTimes(1);
   });
 
   it("lets a paired phone set the folder for new lanes, answered by the publishing brain only", async () => {

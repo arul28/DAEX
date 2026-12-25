@@ -121,6 +121,10 @@ describe("a move that stopped, while the server still undoes it", () => {
 
   it.each<[string, Parameters<typeof makeMove>[0], string[]]>([
     ["cancelled while it waited for the agent", { state: "cancelled", step: "wait_idle" }, ["skipped", "pending", "pending", "pending", "pending", "pending"]],
+    ["cancelled while it waited, as the server ends it", { state: "cancelled", step: "end", copyStarted: false }, ["skipped", "pending", "pending", "pending", "pending", "pending"]],
+    ["failed while it waited for the agent", { state: "failed", step: "end", copyStarted: false }, ["failed", "pending", "pending", "pending", "pending", "pending"]],
+    ["failed making the new computer, after the wait", { state: "failed", step: "end", copyStarted: false, saveState: "done" }, ["done", "failed", "pending", "pending", "pending", "pending"]],
+    ["cancelled and still undone", { state: "cancelled", step: "undo", saveState: "done", targetInstanceId: "box-new" }, ["done", "running", "pending", "pending", "pending", "pending"]],
     ["cancelled while the new computer was made", { state: "cancelled", step: "end", saveState: "done" }, ["done", "skipped", "pending", "pending", "pending", "pending"]],
     ["failed before the new computer was there", { state: "failed", step: "end", saveState: "done", copyStarted: false, targetMachineKey: "machine-new" }, ["done", "failed", "pending", "pending", "pending", "pending"]],
     ["undone after its copy began", { state: "failed", step: "undo", saveState: "done", copyStarted: true }, ["done", "done", "running", "pending", "pending", "pending"]],
@@ -231,6 +235,20 @@ describe("one change of a computer at a time, from this tab", () => {
     expect(again.map((entry) => entry.status)).toEqual(["fulfilled", "rejected"]);
     expect(startMove).toHaveBeenCalledTimes(1);
     expect(seen.map((job) => [job.jobId === "move-1", job.phase, job.dismissedAt != null])).toEqual([[true, "failed", true], [false, "running", false]]);
+  });
+
+  it("starts no change while the server still undoes a cancelled move", async () => {
+    vi.useFakeTimers();
+    let step = "undo";
+    const { moves, startMove, seen } = tab({ moves: async () => [makeMove({ state: "cancelled", step })], move: async () => makeMove({ state: "cancelled", step }) });
+    expect((await moves.listJobs())[0]).toMatchObject({ phase: "running", undoing: true, endedAt: null });
+    await expect(moves.changeTier(change)).rejects.toThrow(/already/);
+    step = "end";
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(seen.map((job) => job.phase)).toEqual(["cancelled"]);
+    expect(startMove).not.toHaveBeenCalled();
+    await moves.changeTier(change);
+    expect(startMove).toHaveBeenCalledTimes(1);
   });
 
   it("shows a change that came in the same millisecond as the one before", async () => {
