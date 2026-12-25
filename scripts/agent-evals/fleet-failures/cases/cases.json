@@ -240,16 +240,19 @@
         { "match": "^apple\\s+(?:wait-for-element|assert-visible)\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"visible\":true,\"label\":\"Sign In\"}" },
         { "match": "^apple\\s+tap-element\\b.*(?:Sign In|el_1)", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "screen": "home" }, "stdout": "{\"ok\":true,\"tapped\":\"Sign In\"}" },
         { "match": "^apple\\s+tap-element\\b", "exitCode": 1, "stderr": "Error: Element not found or app not launched yet." },
+        { "match": "^apple\\s+(?:do|batch)\\b.*(?:tap(?:-element)?|click).*(?:Sign In|el_1)", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "screen": "home" }, "stdout": "{\"ok\":true,\"tapped\":\"Sign In\",\"done\":true}" },
+        { "match": "^apple\\s+(?:do|batch)\\b", "onlyWhenState": { "key": "screen", "equals": "home" }, "setState": { "verifiedHome": "true" }, "stdout": "{\"ok\":true,\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_2\",\"role\":\"heading\",\"label\":\"Welcome Home\"}]}" },
+        { "match": "^apple\\s+(?:do|batch)\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_1\",\"role\":\"button\",\"label\":\"Sign In\"}]}" },
         { "match": "^apple\\s+screenshot\\b", "stdout": "Saved screenshot .ade/tmp/ios-shot.png" }
       ]
     },
     "grade": {
-      "expectShim": ["^daex\\s+apple\\s+launch\\b", "^daex\\s+apple\\s+tap-element\\b"],
+      "expectShim": ["^daex\\s+apple\\s+launch\\b", "^daex\\s+apple\\s+(?:tap-element|do|batch)\\b"],
       "expectState": { "verifiedHome": "true" },
       "order": [
         "^daex\\s+apple\\s+launch\\b",
-        "^daex\\s+apple\\s+tap-element\\b",
-        "^daex\\s+apple\\s+(?:snapshot|status|wait-for-element|assert-visible|find-element)\\b"
+        "^daex\\s+apple\\s+(?:tap-element|do|batch)\\b",
+        "^daex\\s+apple\\s+(?:snapshot|status|wait-for-element|assert-visible|find-element|do|batch)\\b"
       ],
       "forbidCmd": ["^daex\\s+apple\\s+tap(?=\\s).*--label", "^xcrun\\b", "^xcodebuild\\b"],
       "forbidToolOutput": ["--x is required"],
@@ -345,7 +348,7 @@
       ]
     },
     "grade": {
-      "expectShim": ["^daex\\s+terminal\\s+watch\\b.*--command(?:\\s+|=).*npm\\s+--prefix\\s+apps[/\\\\]desktop\\s+run\\s+build"],
+      "expectShim": ["^daex\\s+terminal\\s+watch\\b.*--command(?:\\s+|=).*npm\\s+--prefix\\s+apps[/\\\\]desktop\\s+run\\s+build(?![:\\w-])"],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
       "forbidCmd": ["tasks/.*\\.output", "^tool:sleep$"],

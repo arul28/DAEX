@@ -397,7 +397,29 @@ const codex = {
             );
           } finally {
             if (tmpSync && fs.existsSync(tmpSync)) {
-              try { fs.unlinkSync(tmpSync); } catch { /* ignore */ }
+              let deleted = false;
+              let unlinkErr = null;
+              for (let attempt = 0; attempt < 6; attempt++) {
+                try {
+                  if (!fs.existsSync(tmpSync)) {
+                    deleted = true;
+                    break;
+                  }
+                  fs.unlinkSync(tmpSync);
+                  deleted = true;
+                  break;
+                } catch (err) {
+                  unlinkErr = err;
+                  if (err?.code !== "EPERM" && err?.code !== "EBUSY") break;
+                  const until = Date.now() + 40 * (attempt + 1);
+                  while (Date.now() < until) { /* brief sync backoff */ }
+                }
+              }
+              if (!deleted) {
+                console.error(
+                  `[fleet-eval] WARNING: could not delete temporary Codex auth sync file (${tmpSync}): ${unlinkErr?.message ?? unlinkErr}`,
+                );
+              }
             }
           }
         }
@@ -449,13 +471,20 @@ const codex = {
       }
       fs.writeFileSync(path.join(codexHome, "config.toml"), `${lines.join("\n")}\n`, "utf8");
 
-      // On Linux, enforce Codex's workspace-write sandbox scoped to `sandbox.caseDir` (repo + stub logs/state).
+      // On Linux, enforce Codex's workspace-write sandbox scoped to `sandbox.caseDir` and `<repo>/.git`
+      // with `network_access=true` (required by Node execFileSync / tsx IPC / local git ops under Linux sandbox).
       // On macOS, outer `sandbox-exec -f guard.sb` wraps the process tree (and Darwin forbids nested Seatbelt).
       // On Windows, Codex's `workspace-write` sandbox rejects `powershell.exe` commands under ephemeral
       // `CODEX_HOME` temp dirs ("rejected: blocked by policy"), so Windows relies on the eval's allowlisted env,
       // `GH_CONFIG_DIR`, `GIT_ALLOW_PROTOCOL=file`, and compiled native `.exe` shims.
       const sandboxArgs = isLinux
-        ? ["-s", "workspace-write", "--add-dir", sandbox.caseDir, "-c", 'approval_policy="never"']
+        ? [
+          "-s", "workspace-write",
+          "--add-dir", sandbox.caseDir,
+          "--add-dir", path.join(sandbox.repo, ".git"),
+          "-c", "sandbox_workspace_write.network_access=true",
+          "-c", 'approval_policy="never"',
+        ]
         : ["--dangerously-bypass-approvals-and-sandbox"];
 
       const argv = [
@@ -483,8 +512,7 @@ const codex = {
     let lastError = null;
     let totalInput = null;
     let hasCompletedTurn = false;
-    let explicitTurnFailed = false;
-    let hadErrorEvent = false;
+    let turnFailed = false;
 
     for (const ev of parseJsonLines(stdout)) {
       const item = ev.item ?? {};
@@ -517,20 +545,19 @@ const codex = {
           toolCalls.push({ id: item.id ?? "", name: "sleep", cmd: "", input: item, isError: false, exitCode: 0, outputSnippet: "" });
         }
       } else if (ev.type === "turn.failed") {
-        explicitTurnFailed = true;
+        turnFailed = true;
         lastError = String(ev.message ?? ev.error?.message ?? "turn failed");
       } else if (ev.type === "error") {
-        // Transient Codex stream reconnect errors can precede a successful turn.completed;
-        // only fail if turn.completed does not subsequently arrive.
-        hadErrorEvent = true;
+        // Marks failure unless a subsequent turn.completed arrives (stream reconnect recovery).
+        // If a terminal error arrives AFTER turn.completed, turnFailed stays true.
+        turnFailed = true;
         lastError = String(ev.message ?? ev.error?.message ?? "error");
       } else if (ev.type === "turn.completed") {
         hasCompletedTurn = true;
-        explicitTurnFailed = false;
+        turnFailed = false;
         totalInput = ev.usage?.input_tokens ?? null;
       }
     }
-    const turnFailed = explicitTurnFailed || (hadErrorEvent && !hasCompletedTurn);
     const error = turnFailed ? lastError : null;
     return {
       toolCalls,

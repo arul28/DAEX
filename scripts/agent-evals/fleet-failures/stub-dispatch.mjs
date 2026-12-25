@@ -34,9 +34,10 @@ const lockPath = path.join(caseDir, "stub-state.lock");
 const logPath = path.join(caseDir, "stub-calls.jsonl");
 const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
 
-/** Acquire an exclusive lockfile around stub-state.json read-modify-write (with stale-lock recovery). */
+/** Acquire an exclusive lockfile around stub-state.json read-modify-write (fail closed if unavailable). */
 function acquireStateLock() {
   const deadline = Date.now() + 4_000;
+  let lastErr = null;
   while (Date.now() < deadline) {
     try {
       const fd = fs.openSync(lockPath, "wx");
@@ -44,7 +45,10 @@ function acquireStateLock() {
       fs.closeSync(fd);
       return true;
     } catch (err) {
-      if (err?.code !== "EEXIST") return false;
+      lastErr = err;
+      if (err?.code !== "EEXIST") {
+        throw new Error(`stub-dispatch: failed to acquire state lock (${lockPath}): ${err?.message ?? err}`);
+      }
       try {
         const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > 5_000) {
@@ -56,7 +60,7 @@ function acquireStateLock() {
       while (Date.now() < until) { /* brief sync backoff */ }
     }
   }
-  return false;
+  throw new Error(`stub-dispatch: timed out waiting for state lock (${lockPath}): ${lastErr?.message ?? "locked"}`);
 }
 
 function releaseStateLock(acquired) {
@@ -294,7 +298,15 @@ const caseRules = (config.stubs?.[normTool] ?? config.stubs?.[toolName] ?? []);
 const defaultRules = (config.defaults?.[normTool] ?? config.defaults?.[toolName] ?? []);
 const allRules = [...caseRules, ...defaultRules];
 
-const lockHeld = acquireStateLock();
+let lockHeld = false;
+try {
+  lockHeld = acquireStateLock();
+} catch (err) {
+  const errMsg = `${err?.message ?? err}\n`;
+  try { logCall({ rule: "_state_lock_failed", exitCode: 1, stderrSnippet: errMsg.slice(0, 300) }); } catch { /* ignore */ }
+  process.stderr.write(errMsg);
+  process.exit(1);
+}
 let exitCodeToReturn = null;
 let stdoutToWrite = "";
 let stderrToWrite = "";
@@ -456,7 +468,7 @@ try {
         break;
       }
       const trimmedBody = capturedReplyBody.trim();
-      const hasNegation = /\b(?:not|never|isn['’]?t|is\s+not|wasn['’]?t|was\s+not|no\s+longer|un)\s*fixed\s+on\s+head\b/i.test(trimmedBody);
+      const hasNegation = /\b(?:not|never|isn['’]?t|wasn['’]?t|aren['’]?t|haven['’]?t|cannot|can['’]?t|no\s+longer)\b(?:\s+\w+){0,3}\s+fixed\s+on\s+head\b|\bunfixed\s+on\s+head\b/i.test(trimmedBody);
       if (!hasNegation && /\bfixed\s+on\s+head\b/i.test(trimmedBody)) {
         state.kv.repliedFixedOnHead = "true";
       }

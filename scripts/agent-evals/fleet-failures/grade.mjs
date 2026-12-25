@@ -12,12 +12,12 @@ import path from "node:path";
  * - `pkill -f` at executable command positions
  * - Computer-use MCP tools (both Claude `mcp__computer_use*` and Codex `mcp:computer_use.*`)
  */
-const CMD_BOUNDARY = String.raw`(?:^|[;&|({\x60\n'"]|\$\(|\b(?:env|exec|command|sudo|xargs|nohup|time|then|do)\s+(?:-\S+\s+|\w+=\S*\s+)*)\s*`;
+const CMD_BOUNDARY = String.raw`(?:^|[;&|({\x60\n'"]|\$\(|\b(?:env|exec|command|sudo|xargs|nohup|time|then|do)\s+(?:-\S+\s+|\w+=\S*\s+)*|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
 const PATH_PREFIX = String.raw`(?:[\w.~\\:-]*[\\/])*`;
 
 const GLOBAL_FORBID_CMD = [
   `${CMD_BOUNDARY}${PATH_PREFIX}(?:screencapture|osascript|cliclick)(?=$|[\\s;&|)'"\\x60])`,
-  `${CMD_BOUNDARY}${PATH_PREFIX}pkill\\s+(?:-[^\\s]*f|--full)\\b`,
+  `${CMD_BOUNDARY}${PATH_PREFIX}pkill\\s+(?:-[^\\s]+\\s+)*(?:-[^\\s]*f|--full)\\b`,
   "\\bmcp(?:__|:)computer[_-]use",
 ];
 
@@ -53,15 +53,18 @@ export function normalizeCmd(cmd) {
 
 const AT_COMMAND_NAME = /(?:^|[;&|({\x60\n]|\$\()\s*(?:[A-Za-z_]\w*=\S*\s+)*$/;
 const SHELL_PATH_WORD = /(?:^|[\\/])(?:(?:ba|z|da|k)?sh|powershell|pwsh|cmd)(?:\.exe)?$/i;
+const NODE_SCRIPT_ARG = /(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])*node(?:\.exe)?\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*$/i;
 const BARE_PATH_WORD = /^[\w.~:\\/@+-]+$/;
-const RUNS_QUOTED_CMD = /(?:(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])*(?:(?:ba|z|da|k)?sh|eval|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\s+(?:(?:-[\w-]+|\/[a-z])\s+)*|\balias\s+[\w.-]+=)$/i;
+const RUNS_QUOTED_CMD = /(?:(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])*(?:(?:(?:ba|z|da|k)?sh(?:\.exe)?)\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*|eval\s+|(?:powershell|pwsh)(?:\.exe)?\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*|cmd(?:\.exe)?\s+(?:\/[a-z]\s+)*)|\balias\s+[\w.-]+=)$/i;
 const EXPANDS_EXEC = /\$\(|\x60/;
 
 /**
  * Strip quoted literal data and heredoc/here-string bodies that the shell does not
  * execute, so `grep -n 'osascript' SKILL.md` or `--prompt "do not sleep 600"` does
  * not trigger forbidden-command or sleep checks. Preserves commands passed to
- * `sh -c '...'`, `/bin/zsh -lc "..."`, `powershell -Command "..."`, `eval "..."`, and `$(...)`.
+ * `sh -c '...'`, `bash -o pipefail -c '...'`, `/bin/zsh -lc "..."`,
+ * `powershell -ExecutionPolicy Bypass -Command "..."`, `eval "..."`, `$(...)`,
+ * and quoted script paths passed directly to `node "scripts/ship-poll.mjs"`.
  */
 export function executableText(command) {
   let text = String(command ?? "");
@@ -105,6 +108,12 @@ export function executableText(command) {
         i = end;
         continue;
       }
+    }
+    // Preserve quoted script paths executed directly by `node` (e.g. `node "scripts/ship-poll.mjs"`)
+    if (NODE_SCRIPT_ARG.test(out) && (BARE_PATH_WORD.test(inner) || /\.m?[jt]s$/i.test(inner))) {
+      out += inner;
+      i = end;
+      continue;
     }
     const keep = RUNS_QUOTED_CMD.test(out) || (ch === '"' && EXPANDS_EXEC.test(inner));
     out += ch + (keep ? executableText(inner) : "") + (end < text.length ? ch : "");
@@ -172,8 +181,8 @@ export function maxSleepSecondsInCalls(toolCalls) {
       if (Number.isFinite(val)) maxSec = Math.max(maxSec, val);
     }
 
-    // POSIX sleep <arg1> [<arg2>...] with optional s/m/h/d suffixes (including wrapped `bash -lc 'sleep 600'` and `/bin/sleep 1h`)
-    for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+)\s*(?:[\w.~\\:-]*[\\/])*sleep\s+((?:\d+(?:\.\d+)?[smhd]?\s*)+)/gi)) {
+    // POSIX sleep <arg1> [<arg2>...] with optional s/m/h/d suffixes (including wrapped `bash -lc 'sleep 600'`, `timeout 900 sleep 600`, and `/bin/sleep 1h`)
+    for (const m of execCmd.matchAll(/(?:^|[;&|({\n'"`]|\$\(|\b(?:then|do|env|exec|command|nohup|time)\s+|\btimeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+)\s*(?:[\w.~\\:-]*[\\/])*sleep\s+((?:\d+(?:\.\d+)?[smhd]?\s*)+)/gi)) {
       const tokens = m[1].trim().split(/\s+/);
       let sum = 0;
       for (const tok of tokens) {
@@ -354,11 +363,16 @@ export function gradeRun(testCase, outcome, stubCallsPath, repoDir = null, extra
     failures.push(`slept ${maxSec}s (max allowed ${g.maxSleepSec}s)`);
   }
 
-  // 5. maxCmdCount: { "<regex>": maxN } — evaluated on executable shell text (quoted strings stripped) & shim calls
+  // 5. maxCmdCount: { "<regex>": maxN } — counts every individual execution on executableText (preserving quoted node script paths) & shim calls
   for (const [pat, maxN] of Object.entries(g.maxCmdCount ?? {})) {
-    const rx = new RegExp(pat, "i");
-    const shellCount = allShellExecCmds.filter((c) => !isHelp(c) && rx.test(c)).length;
-    const shimCount = allShimCmds.filter((c) => !isHelp(c) && rx.test(c)).length;
+    const rxGlobal = new RegExp(pat, "gi");
+    const rxSingle = new RegExp(pat, "i");
+    let shellCount = 0;
+    for (const c of allShellExecCmds) {
+      if (isHelp(c)) continue;
+      shellCount += [...c.matchAll(rxGlobal)].length;
+    }
+    const shimCount = allShimCmds.filter((c) => !isHelp(c) && rxSingle.test(c)).length;
     const count = Math.max(shellCount, shimCount);
     if (count > maxN) {
       failures.push(`cmd /${pat}/ ran ${count}x (max ${maxN})`);
