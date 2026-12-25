@@ -14375,6 +14375,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   if (pollIntervalMs <= 0) throw new CliUsageError("chat launch --poll-interval-ms must be greater than zero.");
   // Text after `--` is the prompt, never flags: split it off before reading selectors.
   const promptTail = takeArgsAfterTerminator(args);
+  const noParent = readFlag(args, ["--no-parent"]);
   const providerRaw = readValue(args, ["--provider"]);
   const selected = readLaunchIdentitySelectors(args, {
     provider: providerRaw,
@@ -14411,6 +14412,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   maybePut(create, "credentialId", credentialId);
   if (fastMode !== undefined) create.fastMode = fastMode;
   if (readFastTierFlag(args)) create.fastTier = "ultrafast";
+  if (noParent) create.noParent = true;
   const launchArgs: JsonObject = {
     kind: "chat",
     // Nothing on this side opens the chat; "foreground" is for a client that does.
@@ -14440,6 +14442,15 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
       const chat = launchArgs.chat as JsonObject;
       if (isRecord(value.create)) Object.assign(chat.create as JsonObject, value.create);
       if (isRecord(value.message)) Object.assign(chat.message as JsonObject, value.message);
+      continue;
+    }
+    if (key === "workGroup") {
+      if (isRecord(launchArgs.chat) && isRecord(launchArgs.chat.create)) {
+        const inputChatCreate = isRecord(input.chat) && isRecord(input.chat.create) ? input.chat.create : null;
+        if (!inputChatCreate || !("workGroup" in inputChatCreate)) {
+          launchArgs.chat.create.workGroup = value;
+        }
+      }
       continue;
     }
     launchArgs[key] = value;
@@ -39179,6 +39190,7 @@ async function runServe(
       const { deviceWorkFor } = await import("../../desktop/src/main/services/adeActions/registry");
       return {
         chat,
+        sessions: located.runtime.sessionService ?? null,
         devicePicks: () => deviceWorkFor(located.runtime).picks,
         projectRoot: located.runtime.projectRoot ?? null,
         projectScoutId: located.runtime.projectScoutId ?? null,
