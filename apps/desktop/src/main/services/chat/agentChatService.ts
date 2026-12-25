@@ -739,6 +739,7 @@ import {
   ADE_FREE_MODELS_REPORTING_CREATE_MESSAGE,
   ADE_FREE_OPENCODE_PROVIDER_ID,
   adeFreeModelsConsentPresentation,
+  adeFreeModelsHeldPresentation,
   adeFreeModelsRefusalOfError,
   chatReportsToParent,
   isAdeFreeModelId,
@@ -42604,7 +42605,7 @@ export function createAgentChatService(args: {
       // A consent refusal names the setting that ends it, not "Retry" (the iPhone's card reads this).
       const presentation = freeModelsRefusal.code === "free_models_consent"
         ? adeFreeModelsConsentPresentation(freeModelsRefusal.message)
-        : null;
+        : adeFreeModelsHeldPresentation(freeModelsRefusal);
       const freeModelsCategory: "rate_limit" | "network" | "unknown" =
         freeModelsRefusal.code === "free_models_limit"
           ? "rate_limit"

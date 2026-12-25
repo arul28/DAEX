@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { eraseAccountData, recordAccountErasure, runAccountErasureRepeats } from "../src/accountErasure";
 import { githubAppRuntime, saveGrant } from "../src/githubApp/grants";
 import { afterEach, expect, it, vi } from "vitest";
@@ -14,10 +14,14 @@ import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
 import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
-import { evaluateUnverifiedSpendBackstop, spendStatements, tightenedBar, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { noteFreeNetwork } from "../src/cloud/freeNetworks";
+import type { GravityEnv } from "../src/cloud/gravity";
+import { blockAccount } from "../src/cloud/safety";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { d1Over, migratedDb, migrationFiles } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 const user = "user_sync";
@@ -305,11 +309,67 @@ it("closes the gate across midnight, meters only unverified spend and groups an 
   ]);
   await evaluateUnverifiedSpendBackstop(env, now + 120_000);
   expect((await readCloudSettings(env)).free_github_gate).toBe("on");
-  expect(await tightenedBar(env, user, now + 120_000)).toBe(true);
+  expect(await tightUnverifiedCreates(env, user, now + 120_000)).toBe(true);
   exec("insert into cloud_free_github_claims values (123,?,?)", user, now);
   await env.DB.batch(spendStatements(env, user, "artifacts", 500, now + 120_000));
   expect((await unverifiedSummary(env, now + 120_000)).totalMicros).toBe(50_000_000);
-  expect(await tightenedBar(env, user, now + 120_000)).toBe(false);
+  expect(await tightUnverifiedCreates(env, user, now + 120_000)).toBe(false);
+});
+
+it("more than three Free accounts on one network in a week share the small bar, with GitHub too, and an owner's block covers that network; a paid or exempt account is never counted or held", async () => {
+  const { env, exec, rows } = await setup();
+  const now = Date.now();
+  const from = (ip: string) => new Request(site, { headers: { "cf-connecting-ip": ip } });
+  const seen = async (id: string, ip = "203.0.113.50", at = now) => {
+    const account = await loadAccount(env, id, now);
+    await noteFreeNetwork(env as GravityEnv, from(ip), account, at);
+  };
+  const tight = async (id: string) => (await freeAccountLimits(env, id, now)).tight;
+  await loadAccount(env, "paid_1", now);
+  exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = 'paid_1'");
+  await seen("paid_1");
+  for (let index = 1; index <= 3; index += 1) {
+    await seen(`free_${index}`);
+    exec("insert into cloud_free_github_claims values (?, ?, ?)", 900 + index, `free_${index}`, now);
+  }
+  expect([await tight("free_1"), await tight("paid_1")]).toEqual([false, false]);
+  await seen("free_4");
+  await seen("elsewhere", "198.51.100.77");
+  exec("update cloud_accounts set free_github_exempt = 1 where user_id = 'free_4'");
+  expect(await Promise.all(["free_1", "free_3", "free_4", "elsewhere", "paid_1"].map(tight))).toEqual([true, true, false, false, false]);
+  // New computers keep their usual rules for an account with GitHub.
+  expect(await tightUnverifiedCreates(env, "free_1", now)).toBe(false);
+  // Away for ten minutes and back: the block is for the network it is on, not the one it left.
+  await seen("free_1", "192.0.2.10", now + 600_000);
+  await seen("free_1", "203.0.113.50", now + 1_200_000);
+  await blockAccount(env, null, "free_1", "test", now + 1_200_000, undefined, { blockIp: true });
+  expect(rows("select ip_prefix_hash from cloud_blocks where ip_prefix_hash is not null")).toEqual([{ ip_prefix_hash: await clientPrefixHash(env, from("203.0.113.50")) }]);
+
+  // An account last seen before the upgrade keeps its network, unless it had a cloud computer by then: that address may be DAEX Cloud's own.
+  const files = migrationFiles(join(__dirname, "../migrations"));
+  const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0156"))());
+  for (const [id, at] of [["home", now], ["cloud", now - 60_000]] as const) {
+    older.exec("insert into cloud_unverified_ip_accounts values (?, ?, ?)", `net_${id}`, id, now);
+    older.insert("cloud_computers", { instance_id: `i_${id}`, user_id: id, type: "default", cpu: 1, memory_gb: 2, disk_gb: 8, multiplier_milli: 1000, status: "sleeping", status_changed_at: at, created_at: at });
+  }
+  const shared = ["old_1", "old_2", "old_3", "old_4"];
+  for (const id of shared) older.exec("insert into cloud_unverified_ip_accounts values (?, ?, ?)", (await clientPrefixHash(env, from("203.0.113.50")))!, id, now);
+  for (const file of files.filter((name) => basename(name) >= "0156")) older.native.exec(readFileSync(file, "utf8"));
+  const upgraded = { ...env, DB: older.DB };
+  for (const id of ["home", "cloud"]) await blockAccount(upgraded, null, id, "test", now, undefined, { blockIp: true });
+  // Those rows may be of requests that named no address, all under one hash: they crowd nobody until a device is seen there.
+  const held = async () => {
+    const limits = [];
+    for (const [index, id] of shared.entries()) {
+      const account = await loadAccount(upgraded, id, now);
+      older.exec("insert or ignore into cloud_free_github_claims values (?, ?, ?)", 950 + index, id, now);
+      limits.push((await freeAccountLimits(upgraded, id, now)).tight);
+      await noteFreeNetwork(upgraded as GravityEnv, from("203.0.113.50"), account, now);
+    }
+    return limits;
+  };
+  expect([await held(), await held()]).toEqual([[false, false, false, false], [true, true, true, true]]);
+  expect(older.rows("select user_id, ip_prefix_hash from cloud_blocks order by user_id")).toEqual([{ user_id: "cloud", ip_prefix_hash: null }, { user_id: "home", ip_prefix_hash: "net_home" }]);
 });
 
 it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {

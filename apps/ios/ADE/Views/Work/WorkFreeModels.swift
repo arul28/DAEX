@@ -211,6 +211,37 @@ func workAdeFreeDayIsUsed(_ message: String) -> Bool {
   message.range(of: "used today's (ADE|DAEX) Free Models", options: [.regularExpression, .caseInsensitive]) != nil
 }
 
+/// A refusal of one DAEX Free Model while others run (`adeFreeModelsRefusal.ts`),
+/// by the server's code: no ad could be served on this connection, an account
+/// without GitHub used its smaller day, or the model's day is over.
+enum WorkAdeFreeHeldRefusal: String {
+  case noAds = "free_models_no_ads"
+  case connectGitHub = "free_models_connect_github"
+  case modelDayOver = "free_models_limit"
+
+  /// The card's title; the first two are the host's too (`adeFreeModelsHeldPresentation`).
+  var title: String {
+    switch self {
+    case .noAds: return "This model needs ads"
+    case .connectGitHub: return "Connect GitHub to keep going"
+    case .modelDayOver: return "Today's free use is over"
+    }
+  }
+}
+
+/// The code comes in the failure's detail. The minute's limits carry the day's
+/// code too, so only the server's sentence tells a day that is over
+/// (`FLEET_DAY_USED_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`).
+func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeldRefusal? {
+  func carries(_ refusal: WorkAdeFreeHeldRefusal) -> Bool {
+    message.contains(refusal.rawValue) || detail?.contains(refusal.rawValue) == true
+  }
+  if carries(.noAds) { return .noAds }
+  if carries(.connectGitHub) { return .connectGitHub }
+  let dayOver = message.range(of: "(comes back|resets) at midnight UTC", options: [.regularExpression, .caseInsensitive]) != nil
+  return carries(.modelDayOver) && dayOver ? .modelDayOver : nil
+}
+
 func workIsAdeFreeModel(_ modelId: String?) -> Bool {
   workAdeFreeModel(modelId: modelId) != nil
 }

@@ -18,7 +18,9 @@ import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from ".
  * same. The line is for a person to look at; nothing acts on it.
  *
  * Sign-up bursts. Clerk's `user.created` webhook carries the sign-up's
- * client IP (`event_attributes.http_request.client_ip`). Only an HMAC of it
+ * client IP (`event_attributes.http_request.client_ip`), unless a DAEX Worker
+ * made the account: then the sign-in route records the person's own
+ * (`githubApp/accountAuthRoutes.ts`). Only an HMAC of it
  * under a key derived from `CLOUD_CHAT_MASTER_KEY` is stored (the way
  * `freePlan.ts` keys a computer id), one row per account, and rows go after
  * {@link SIGNUP_IP_KEEP_DAYS} days. The report counts sign-ups per hashed

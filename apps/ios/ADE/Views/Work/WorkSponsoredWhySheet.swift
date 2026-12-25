@@ -162,6 +162,9 @@ struct WorkSponsoredWhySheet: View {
           VStack(alignment: .leading, spacing: 11) {
             row("sparkles", title: "Why this card is here", detail: scenarioLine)
             row("tag", title: "What it pays for", detail: valueLine)
+            if case .freeModels = context {
+              row("wifi.slash", title: "If no ad can be shown", detail: "Some of these models pause on that connection until one can.")
+            }
             row("slider.horizontal.3", title: "How to turn ads off", detail: optOutLine)
             row("hand.raised", title: "Privacy", detail: privacyLine, fine: true)
           }
