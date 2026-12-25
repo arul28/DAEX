@@ -110791,7 +110791,7 @@ ${schedule.prompt}`
           error: reason,
         });
         if (error instanceof ScheduledWakeRetryableRefusalError) return { retry: true };
-        return { complete: true, outcomeSummary: `Not delivered: ${reason}` };
+        return { complete: true, refused: true, outcomeSummary: `Not delivered: ${reason}` };
       }
     },
     onTransition: async (schedule, status) => {

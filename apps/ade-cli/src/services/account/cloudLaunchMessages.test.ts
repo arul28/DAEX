@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
+import { CLOUD_COMPUTER_SLEEPING_SENTENCE } from "../power/cloudDeleteFreeze";
 import {
   CHAT_QUEUE_JOURNAL_KEY,
   deliverInOrder,
@@ -105,10 +106,13 @@ describe("deliverInOrder", () => {
     expect(reports).toEqual([]);
   });
 
-  it("does not count a send the chat refused for a running turn as an attempt", async () => {
+  it.each([
+    ["for a running turn", Object.assign(new Error("turn running"), { code: "turn_in_flight" })],
+    ["because the computer goes to sleep", new Error(CLOUD_COMPUTER_SLEEPING_SENTENCE)],
+  ])("does not count a send the chat refused %s as an attempt", async (_why, refusal) => {
     let busy = true;
     const send = async () => {
-      if (busy) throw Object.assign(new Error("turn running"), { code: "turn_in_flight" });
+      if (busy) throw refusal;
     };
     expect(await run([queued("a", 1)], { send })).toBe(false);
     expect(reports).toEqual([]);

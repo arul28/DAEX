@@ -2835,23 +2835,16 @@ describe("prWatchRestWakeAfterMs", () => {
   });
 });
 
-describe("macOS PTY foreground detection (parseDarwinPsOutput / readDarwinPtyForeground)", () => {
-  it("detects an idle macOS shell at prompt vs a foreground running command so Cloud Macs can sleep", () => {
-    const idleSnap = parseDarwinPsOutput([
-      "  100     1   100   100 Ss   -zsh",
-      "  101   100   101   100 Z    (sleep)",
-    ].join("\n"));
-    expect(readDarwinPtyForeground(100, idleSnap)).toEqual({ atPrompt: true, name: null, args: null });
-
-    const busySnap = parseDarwinPsOutput([
-      "  200     1   200   205 Ss   /bin/zsh",
-      "  205   200   205   205 S+   /usr/bin/env xcodebuild test",
-    ].join("\n"));
-    expect(readDarwinPtyForeground(200, busySnap)).toEqual({
-      atPrompt: false,
-      name: "env",
-      args: ["/usr/bin/env", "xcodebuild", "test"],
-    });
+describe("what a terminal runs (macOS `ps`), for the sleep of a cloud computer", () => {
+  it.each([
+    ["a shell at its prompt", ["100 1 100 100 Ss -zsh", "101 100 101 100 Z (sleep)"], { atPrompt: true, name: null, args: null }],
+    ["a typed command", ["100 1 100 105 Ss /bin/zsh", "105 100 105 105 S+ /usr/bin/env xcodebuild test"], { atPrompt: false, name: "env", args: ["/usr/bin/env", "xcodebuild", "test"] }],
+    // `daex shell start --machine cloud -- npm test`: the terminal's own process, in the foreground like a prompt.
+    ["one command, for a chat on another computer", ["100 1 100 100 Ss+ /bin/bash --noprofile --norc -c npm test", "105 100 100 100 S+ npm test"], { atPrompt: false, name: "npm", args: ["npm", "test"] }],
+    ["a script", ["100 1 100 100 Ss+ bash build.sh", "105 100 100 100 S+ make"], { atPrompt: false, name: "make", args: ["make"] }],
+    ["one command its shell gave way to", ["100 1 100 100 Ss+ node build.js"], { atPrompt: false, name: "node", args: ["node", "build.js"] }],
+  ])("%s", (_label, ps, answer) => {
+    expect(readDarwinPtyForeground(100, parseDarwinPsOutput(ps.join("\n")))).toEqual(answer);
   });
 });
 

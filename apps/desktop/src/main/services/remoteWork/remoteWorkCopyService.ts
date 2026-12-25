@@ -139,6 +139,9 @@ export class RemoteWorkError extends Error {
   }
 }
 
+/** How the caller sees and ends the command that keeps a copy busy; a borrowed cloud computer answers only to `--machine cloud`. */
+const SEE_AND_STOP_COMMAND = `\`${BRAND.CLI} terminal list\` shows it and \`${BRAND.CLI} terminal stop <id>\` ends it, each with the --machine of this command`;
+
 /** Why a copy that could not go stays, for the codes a cleanup skips instead of failing. */
 const COPY_KEPT_REASONS: Readonly<Record<string, string>> = {
   copy_busy: "a command still runs in it",
@@ -906,8 +909,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
 
   const busyError = (): RemoteWorkError => new RemoteWorkError(
     "copy_busy",
-    "A command still runs in your code there. Wait for it to end, or stop it "
-    + `(\`${BRAND.CLI} terminal list --machine <this machine>\` shows it).`,
+    `A command still runs in your code there. Wait for it to end, or stop it: ${SEE_AND_STOP_COMMAND}.`,
   );
 
   /**
@@ -1161,8 +1163,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
       }
       const syncBusyError = (): RemoteWorkError => new RemoteWorkError(
         "copy_busy",
-        "A command still runs in your code there, so it was not synced. Wait for it to end, or stop it "
-        + `(\`${BRAND.CLI} terminal list --machine <this machine>\` shows it). `
+        `A command still runs in your code there, so it was not synced. Wait for it to end, or stop it: ${SEE_AND_STOP_COMMAND}. `
         + "To use the copy as it is, pass --code as-is; for a repo-independent check, pass --no-code (omit --clone).",
       );
       const appShells = prepareOptions.replacingApp ? copyAppShells(owner) : new Set<string>();

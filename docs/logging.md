@@ -209,8 +209,11 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
 - A DAEX Cloud computer that one busy reason kept awake for 3 hours
   (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
   and one with `ended: true` when the reason stops, with `reason`, `since`,
-  `minutes` and `otherReasons`. Only DAEX's own reason names: never a command,
-  a path or an id, and a name it does not know is written as `other`. A sleep
+  `minutes` and `otherReasons`. For `in_use` it adds `uses`: the three calls
+  that came most and how often (`chat.sendMessage 40`; `hold.<reason>` is DAEX's
+  own work there, such as a clone). Only DAEX's own names:
+  never a command, a path, an id or a call's arguments, and a reason it does
+  not know is written as `other`. A sleep
   or a restart of the brain starts the count again; a restart writes no end
   line.
 - Expected outcomes of an IPC call or brain action (`EXPECTED_OUTCOME_PATTERNS`,

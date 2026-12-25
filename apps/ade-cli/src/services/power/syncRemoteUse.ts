@@ -28,7 +28,7 @@ export function createSyncRemoteUse(deps: {
     onRemoteUse(use: { action: string; args: unknown } | "terminal_input"): void {
       if (use === "terminal_input") {
         noteInteraction();
-        void keepAwake?.noteUse();
+        void keepAwake?.noteUse(use);
         return;
       }
       const dot = use.action.indexOf(".");
@@ -37,7 +37,7 @@ export function createSyncRemoteUse(deps: {
       const kind = rules.cloudRemoteUseKind(domain, action, use.args);
       if (kind === "work") {
         noteInteraction();
-        void keepAwake?.noteUse();
+        void keepAwake?.noteUse(use.action);
         if (rules.isStillWatchingCall(domain, action)) void rest?.noteRemoteWork();
       } else if (kind === "typing") {
         noteInteraction();
@@ -47,8 +47,17 @@ export function createSyncRemoteUse(deps: {
     /** A person saved, made, renamed or deleted a file here, by the file channel or by a command (`files.writeTextAtomic`). */
     onRemoteFileWrite(): void {
       noteInteraction();
-      void keepAwake?.noteUse();
+      void keepAwake?.noteUse("file_write");
       void rest?.noteRemoteWork();
     },
   };
+}
+
+/** The name an RPC call from another machine has in the keep-awake's long-hold line (`noteUse`): never its arguments. */
+export function rpcUseName(method: string | undefined, params: unknown): string {
+  const call = (params ?? {}) as { name?: unknown; action?: unknown; arguments?: { domain?: unknown; action?: unknown } };
+  if (method === "ade/actions/call") {
+    return call.name === "run_ade_action" ? `${String(call.arguments?.domain)}.${String(call.arguments?.action)}` : String(call.name);
+  }
+  return method === "personalChats.call" ? `personalChats.${String(call.action)}` : method ?? "";
 }
