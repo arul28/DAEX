@@ -845,17 +845,11 @@ export type BrowserTabState = {
    */
   lastPanelRect: Electron.Rectangle | null;
   /**
-   * When this became its agent's current tab: opened, or named by an agent's
-   * `switch` that left the person's page in front. A command that names no tab
-   * goes to the owner's newest.
+   * A command that names no tab goes to the owner's tab with the highest
+   * number: the last one opened, loaded, switched to or handed over, in front
+   * or not. 0 for a `--background` open, which never takes over from another.
    */
-  agentCurrentAtMs: number;
-  /**
-   * The tab that stayed in front when its agent moved on to this one. While
-   * that tab is in front, this is the one the agent's commands go to, even
-   * when the front one is attached to its chat too.
-   */
-  agentChosenOverTabId: string | null;
+  currentOrder: number;
 };
 
 /**
@@ -3165,8 +3159,17 @@ function createBuiltInBrowserWindowService(args: {
   /** An AI app outside this one: an agent with no chat or lane to own a tab. */
   const isOutsideAppCall = (input: BrowserCaller): boolean => !isAgentCall(input) && input.agentCaller === true;
   const isPersonCall = (input: BrowserCaller): boolean => !isAgentCall(input) && !isOutsideAppCall(input);
-  /** What outside apps opened, until the person uses it. Their commands go here, not to the person's page. */
   const outsideAppTabs = new WeakSet<BrowserTabState>();
+  /** An outside app opened it, and neither the person nor a chat has taken it since. */
+  const isOutsideAppTab = (tab: BrowserTabState): boolean =>
+    outsideAppTabs.has(tab) && !tab.keptByPerson && !tab.ownerChatSessionId && !tab.ownerLaneId;
+  /** The tab an outside app last opened, loaded or switched to; it stays set when that tab closes. */
+  let outsideAppCurrentTab: BrowserTabState | null = null;
+  let lastCurrentOrder = 0;
+  const makeCurrentTab = (tab: BrowserTabState, input: BrowserCaller = {}): void => {
+    tab.currentOrder = ++lastCurrentOrder;
+    if (isOutsideAppCall(input)) outsideAppCurrentTab = tab;
+  };
   const noteHumanChromeAction = (input?: BrowserCaller | null): void => {
     if (visible && isPersonCall(input ?? {})) lastBrowserInput = Date.now();
   };
@@ -3179,12 +3182,15 @@ function createBuiltInBrowserWindowService(args: {
    * front tab is one value for the whole project, so any other answer takes
    * away the person's page, or the page another lane's chat shows them. A call
    * with `--panel` is no exception here: its `open-request` names the chat, and
-   * the pane brings the tab forward when that chat is the one on screen.
+   * the pane brings the tab forward when that chat is the one on screen. An
+   * outside app has no chat to wait for, so its `--panel` shows at once.
    */
-  const agentMayTakeFront = (input: { chatSessionId?: string | null; laneId?: string | null }): boolean => {
+  const agentMayTakeFront = (input: BrowserCaller & { openPanel?: boolean }): boolean => {
     const front = activeTab();
     if (!front) return true;
-    return isAgentWorkTab(front) && tabMatchesOwnerInput(front, input)
+    const outside = isOutsideAppCall(input);
+    if (outside && input.openPanel === true) return true;
+    return (outside ? isOutsideAppTab(front) : isAgentWorkTab(front) && tabMatchesOwnerInput(front, input))
       && !inspecting && !(visible && Date.now() - lastBrowserInput <= 5_000);
   };
   /** Whether the tab this call opens or loads becomes the one in front. */
@@ -3193,7 +3199,7 @@ function createBuiltInBrowserWindowService(args: {
   ): boolean => {
     if (!activeTabId) return true;
     if (input.background === true) return false;
-    if (isAgentCall(input) && (visible || input.openPanel === true || input.activate === false)) {
+    if (!isPersonCall(input) && (visible || input.openPanel === true || input.activate === false)) {
       return agentMayTakeFront(input);
     }
     return input.openPanel === true || input.activate !== false;
@@ -3541,9 +3547,10 @@ function createBuiltInBrowserWindowService(args: {
     // An agent with no tab of its own names one. Falling back to the tab in
     // front put its clicks and reads in whatever page that was (the user's
     // mail, a form with unsaved work, another agent's idle tab) and claimed it.
-    if (stringOrNull(input.chatSessionId) || stringOrNull(input.laneId)) {
+    // An outside app whose tab is gone does not move on to the person's either.
+    if (isAgentCall(input) || (isOutsideAppCall(input) && outsideAppCurrentTab)) {
       throw new BuiltInBrowserNoTabError(
-        `This chat has no browser tab here. Open your own with \`${BRAND.CLI} browser open <url>\`, or name a tab with --tab <id> (\`${BRAND.CLI} browser status\` lists them; ask the user before using one of theirs)`,
+        `This ${isAgentCall(input) ? "chat" : "app"} has no browser tab here. Open your own with \`${BRAND.CLI} browser open <url>\`, or name a tab with --tab <id> (\`${BRAND.CLI} browser status\` lists them; ask the user before using one of theirs)`,
       );
     }
     const tab = activeTab();
@@ -3747,7 +3754,10 @@ function createBuiltInBrowserWindowService(args: {
     to.openedByChatSessionId = from.openedByChatSessionId;
     to.openedByLaneId = from.openedByLaneId;
     to.keptByPerson = from.keptByPerson;
-    if (outsideAppTabs.has(from)) outsideAppTabs.add(to);
+    if (isOutsideAppTab(from)) {
+      outsideAppTabs.add(to);
+      if (outsideAppCurrentTab === from) outsideAppCurrentTab = to;
+    }
   };
 
   /**
@@ -3802,7 +3812,6 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
-    outsideAppTabs.delete(tab);
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
     tab.ownerLaneId = null;
@@ -4087,29 +4096,15 @@ function createBuiltInBrowserWindowService(args: {
     accept: (tab: BrowserTabState) => boolean = () => true,
   ): BrowserTabState | null => {
     pruneDestroyedTabs();
+    const outside = isOutsideAppCall(input);
+    const named = outside && outsideAppCurrentTab && tabs.includes(outsideAppCurrentTab) ? outsideAppCurrentTab : null;
+    if (named && !named.ownerChatSessionId && !named.ownerLaneId && accept(named)) return named;
     const matches = (entry: BrowserTabState): boolean => accept(entry)
-      && (isOutsideAppCall(input) ? outsideAppTabs.has(entry) : tabMatchesOwnerInput(entry, input));
-    // The tab the agent moved on to behind the one in front. Otherwise prefer
-    // the tab the user most recently activated for this lane, then the
-    // caller's current one, so a lane with several owned tabs doesn't keep
-    // driving the oldest.
-    const chosen = tabs.find((entry) => entry.agentChosenOverTabId != null && entry.agentChosenOverTabId === activeTabId && matches(entry));
-    if (chosen) return chosen;
-    const current = activeTab();
-    if (current && matches(current)) return current;
+      && (outside ? isOutsideAppTab(entry) : tabMatchesOwnerInput(entry, input));
     return tabs.filter(matches).reduce<BrowserTabState | null>(
-      (best, tab) => (best && best.agentCurrentAtMs > tab.agentCurrentAtMs ? best : tab),
+      (best, tab) => (best && best.currentOrder > tab.currentOrder ? best : tab),
       null,
     );
-  };
-
-  /** The agent works in this tab from now on; `frontTabId` is the tab left in front of it, if any. */
-  const setAgentCurrentTab = (tab: BrowserTabState, input: BuiltInBrowserClaimArgs, frontTabId: string | null): void => {
-    for (const entry of tabs) {
-      if (tabMatchesOwnerInput(entry, input)) entry.agentChosenOverTabId = null;
-    }
-    tab.agentChosenOverTabId = frontTabId;
-    tab.agentCurrentAtMs = Date.now();
   };
 
   const clearSelectionInternal = (): void => {
@@ -5348,8 +5343,7 @@ function createBuiltInBrowserWindowService(args: {
       if (tab.lastAgentInputAtMs != null && Date.now() - tab.lastAgentInputAtMs < AGENT_INPUT_QUIET_MS) return;
       lastBrowserInput = Date.now();
       if (!win || win.isDestroyed() || !win.isFocused()) return;
-      outsideAppTabs.delete(tab);
-      if (tab.openedBy === "chat") keepTabForPerson(tab, "input");
+      if (tab.openedBy === "chat" || outsideAppTabs.has(tab)) keepTabForPerson(tab, "input");
     };
     wc.on("before-input-event", (_event, input) => {
       if (input.type === "keyDown") noteHumanInput();
@@ -5647,9 +5641,9 @@ function createBuiltInBrowserWindowService(args: {
       findRequestId: null,
       findWaiters: new Set(),
       lastPanelRect: null,
-      agentCurrentAtMs: Date.now(),
-      agentChosenOverTabId: null,
+      currentOrder: 0,
     };
+    makeCurrentTab(tab);
     tabsByWebContentsId.set(wc.id, tab);
     return tab;
   };
@@ -7770,11 +7764,10 @@ function createBuiltInBrowserWindowService(args: {
     // The answer covers the caller, not a tab, so asking needs no tab. A named
     // tab or session is still resolved (and must exist) so it can be claimed.
     const targetsTab = Boolean(stringOrNull(input.tabId) || stringOrNull(input.sessionId));
-    const isAgent = Boolean(stringOrNull(input.chatSessionId) || stringOrNull(input.laneId));
     // An agent asking with no tab named claims its own tab, never the one in front.
     const tab = targetsTab
       ? targetTabFromInput(input, "No active browser tab.")
-      : isAgent
+      : !isPersonCall(input)
         ? reusableOwnedTabForInput(input)
         : tabs.length > 0 ? targetTabFromInput(input, "No active browser tab.") : null;
     if (tab) {
@@ -7802,7 +7795,10 @@ function createBuiltInBrowserWindowService(args: {
     const tab = tabId ? tabById(tabId) : activeTab();
     if (tabId && !tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
     if (tab) assertHandoffAllowsAgentAction(tab, input);
-    if (tab) prepareAgentReadTab(tab, input);
+    if (tab) {
+      prepareAgentReadTab(tab, input);
+      makeCurrentTab(tab, input);
+    }
     emitStatus();
     return scopeStatusForInput(getStatus(), input);
   }
@@ -8298,8 +8294,9 @@ function createBuiltInBrowserWindowService(args: {
     const isBackground = input.background === true;
     // A background open never lands in a tab the person opened or took over,
     // even one attached to this chat: they may be reading or typing in it.
+    // An outside app only ever loads over what it opened.
     const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab)
-      && (!isBackground || isAgentWorkTab(tab) || outsideAppTabs.has(tab));
+      && (isOutsideAppCall(input) ? isOutsideAppTab(tab) : !isBackground || isAgentWorkTab(tab));
     const reusableOwnedTab = reuseOwnedTab ? reusableOwnedTabForInput(input, mayReuse) : null;
     // With no tab named, the page in front is loaded over. That is right for
     // the person's address bar. An agent may only do it to a tab of its own,
@@ -8381,7 +8378,8 @@ function createBuiltInBrowserWindowService(args: {
     claimTabOwnerFromInput(tab, input);
     assignTabGroupLane(tab, input);
     armAgentNavigationGuard(tab, input);
-    if (createNewTab && !shouldActivate && !isBackground && isAgentCall(input)) setAgentCurrentTab(tab, input, activeTabId);
+    if (!isBackground) makeCurrentTab(tab, input);
+    else if (createNewTab) tab.currentOrder = 0;
     const wc = tab.webContents;
     // Clear sleep state BEFORE attaching the view so `attachViewsToCurrentWindow`
     // never fires a racing `wakeTab(oldUrl)` right ahead of `loadUrlSafely(targetUrl)`.
@@ -8450,7 +8448,8 @@ function createBuiltInBrowserWindowService(args: {
     armAgentNavigationGuard(tab, input);
     tabs = [...tabs, tab];
     if (willActivate && mayComeToFront(input)) activeTabId = tab.id;
-    else if (input.background !== true && isAgentCall(input)) setAgentCurrentTab(tab, input, activeTabId);
+    if (input.background === true) tab.currentOrder = 0;
+    else makeCurrentTab(tab, input);
     attachViewsToCurrentWindow();
     if (normalizedUrl) {
       focusPageForPerson(tab, input);
@@ -8489,6 +8488,7 @@ function createBuiltInBrowserWindowService(args: {
       : null;
     tab.agentNavigationGuard = null;
     assignTabGroupLane(tab, { laneId });
+    makeCurrentTab(tab);
     emitStatus();
     return scopeStatusForInput(getStatus(), input);
   }
@@ -8500,24 +8500,21 @@ function createBuiltInBrowserWindowService(args: {
     if (!tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
     await prepareAgentReadTabAsync(tab, input, "The agent requested access to switch to this browser tab.");
     noteHumanChromeAction(input);
+    makeCurrentTab(tab, input);
     const wasDifferentTab = tab.id !== activeTabId;
-    if (wasDifferentTab && isAgentCall(input) && !agentMayTakeFront(input)) {
+    if (wasDifferentTab && !isPersonCall(input) && !agentMayTakeFront(input)) {
       // The agent's own current tab moves; the person's page stays in front.
-      setAgentCurrentTab(tab, input, activeTabId);
       if (input.openPanel) {
         requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
       }
       emitStatus();
       return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
     }
-    if (isAgentCall(input)) setAgentCurrentTab(tab, input, null);
     if (!wasDifferentTab && !input.openPanel && !tab.sleeping) {
       return scopeStatusForInput(getStatus(), input);
     }
     if (wasDifferentTab) {
       await stopInspectQuietly("built_in_browser.switch_tab_stop_inspect_failed");
-      // Opening a tab afresh makes it its agent's current one again.
-      for (const entry of tabs) if (entry.agentChosenOverTabId === tab.id) entry.agentChosenOverTabId = null;
     }
     activeTabId = tab.id;
     if (wasDifferentTab) {
@@ -11334,7 +11331,9 @@ function createBuiltInBrowserWindowService(args: {
       return tab;
     });
     tabs = restoredTabs;
-    activeTabId = restoredTabs[resolvedActiveIndex]?.id ?? restoredTabs[0]?.id ?? null;
+    const front = restoredTabs[resolvedActiveIndex] ?? restoredTabs[0] ?? null;
+    if (front) makeCurrentTab(front);
+    activeTabId = front?.id ?? null;
     // From here a status names every saved tab, also one whose page has not
     // loaded (`pendingRestoreUrl`), so a tab opened now is saved with them.
     restoringTabs = false;

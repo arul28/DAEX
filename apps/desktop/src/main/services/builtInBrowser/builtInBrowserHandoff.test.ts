@@ -347,20 +347,26 @@ describe("built-in browser — agents beside the person", () => {
     }
   });
 
-  it("loads an outside AI app's pages in a tab of its own, until the person uses that tab", async () => {
+  it("keeps an outside AI app in a tab of its own, behind the person's page", async () => {
     const { service } = attachedService();
     try {
       const user = await service.createTab({ url: "https://draft.test" });
       await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
       const app = { agentCaller: true };
       const first = await service.navigate({ ...app, url: "https://app.test/1" });
-      await service.switchTab({ tabId: user.targetTabId! });
       expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      // A tab the person used, or gave to a chat, is no longer the app's to load over.
       await service.navigate({ tabId: first.targetTabId, url: "https://mine.test" });
-      const next = await service.navigate({ ...app, url: "https://app.test/3" });
-      expect(next.targetTabId).not.toBe(first.targetTabId);
+      const second = await service.navigate({ ...app, url: "https://app.test/3" });
+      service.handTabToChat({ tabId: second.targetTabId!, laneId: "lane-9", chatSessionId: "chat-9" });
+      const third = await service.navigate({ ...app, url: "https://app.test/4" });
       expect(service.getStatus().tabs.map((tab) => tab.url))
-        .toEqual(["https://draft.test/", "https://mine.test/", "https://app.test/3"]);
+        .toEqual(["https://draft.test/", "https://mine.test/", "https://app.test/3", "https://app.test/4"]);
+      // With its tab gone, its next command is refused, not sent to the person's page.
+      expect((await service.reload(app)).targetTabId).toBe(third.targetTabId);
+      await service.closeTab({ tabId: third.targetTabId! });
+      await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
     } finally {
       service.dispose();
     }

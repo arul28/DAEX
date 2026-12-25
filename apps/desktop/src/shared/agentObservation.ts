@@ -1757,7 +1757,7 @@ function(inputArg) {
   if (
     target
     && typeof target.scrollIntoView === "function"
-    && (!intersectsViewport(target, targetContext) || ((shouldFocus || input.pointer === true) && !centerReachable(target, targetContext)))
+    && (!isInShownFrame(targetContext) || !intersectsViewport(target, targetContext) || ((shouldFocus || input.pointer === true) && !centerReachable(target, targetContext)))
   ) {
     target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     scrolledIntoView = true;
@@ -1768,6 +1768,7 @@ function(inputArg) {
       if (!frameRect) continue;
       ctx.offsetX = frameRect.x;
       ctx.offsetY = frameRect.y;
+      ctx.host.inView = isInShownFrame(ctx.host.ctx) && rectInView(frameRect);
     }
   }
   let postScrollHiddenReason = null;

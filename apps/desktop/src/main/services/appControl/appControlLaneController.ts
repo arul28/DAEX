@@ -2400,6 +2400,7 @@ export function createAppControlLaneController(context: AppControlLaneController
       return updated;
     } catch (error) {
       stopCdpPoller();
+      if (disposed) throw error;
       return updateSession({
         status: "failed",
         lastError: error instanceof Error ? error.message : String(error),

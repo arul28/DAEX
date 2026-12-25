@@ -49,7 +49,7 @@ describe("an App Control app that is being stopped", () => {
         logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
         ptyService: pty.service,
       },
-      recording: { isRecording: () => false },
+      recording: { isRecording: () => false, stopForAppClosed: async () => null },
       sourceFileCache: new Map(),
     } as unknown as AppControlLaneControllerContext, "lane-1");
     return { pty, controller };
@@ -103,8 +103,9 @@ describe("an App Control app that is being stopped", () => {
     for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
     controller.dispose();
     open();
-    await expect(settle(launch)).rejects.toThrow();
+    await expect(settle(launch)).rejects.toThrow(/closed before the app started/);
     expect(pty.signals).toEqual(["terminal-1 SIGKILL"]);
+    expect(controller.getSession()?.status).not.toBe("failed");
   });
 
   it("does not end the app that took its place when its own slower stop finishes", async () => {

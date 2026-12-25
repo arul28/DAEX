@@ -788,8 +788,11 @@ export function createRemoteBrowserForwarder(args: {
     // (or one from a desktop too old to take commands) uses the request
     // path, which brings the Browser pane up. A request to show something
     // may land on any connected desktop when that one does not answer.
-    // The request path only navigates; a new tab is its `newTab` flag.
-    const requestInput = method === "createTab" && isRecord(input) ? { ...input, newTab: true } : input;
+    // The request path only navigates; a new tab is its `newTab` flag. It
+    // cannot say "background" either, so that open asks for a new tab too:
+    // reusing one could load over a tab the person took.
+    const wantsNewTab = method === "createTab" || (record.background === true && !stringOrNull(record.tabId));
+    const requestInput = wantsNewTab && isRecord(input) ? { ...input, newTab: true } : input;
     let forwarded: BuiltInBrowserForwardedToDesktop | null = null;
     let isolatedStaysHere = false;
     if (ctx.toUserDesktop && remoteTargetId) {
@@ -845,10 +848,9 @@ export function createRemoteBrowserForwarder(args: {
       }
       let notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
       // A quiet open has only asked the user's own desktop. Another one that is
-      // open beats no tab at all. The request cannot say "background", so it
-      // asks for a new tab: reusing one could load over a tab the person took.
+      // open beats no tab at all.
       if (forwarded && record.background === true && !showToUser && !noDesktopConnected()) {
-        notTaken = await forward(isRecord(requestInput) ? { ...requestInput, newTab: true } : requestInput, null);
+        notTaken = await forward(requestInput, null);
       }
       if (notTaken.acknowledged) return notTaken;
       // Asked to stay out of sight: a window on the lane's screen is not that,
