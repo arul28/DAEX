@@ -59,7 +59,7 @@ import { CloudProviderError } from "../../../../desktop/src/main/services/adeClo
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { cloudCatalogOf } from "../../../../desktop/src/shared/adeCloud";
 import { prepareCloudComputerToStop } from "./cloudPrepareStop";
-import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_MOVE_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
+import { CLOUD_COMPUTER_REMOVING_SENTENCE, CLOUD_COMPUTER_SLEEPING_SENTENCE, CLOUD_DELETE_FREEZE_MS, CLOUD_MOVE_DELETE_FREEZE_MS, CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudDeleteFreezeRefusal, cloudFreezeHolds, cloudFreezeRefusal, freezeCloudComputerForSleep, liftCloudDeleteFreeze } from "./cloudDeleteFreeze";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/contract";
 import { cloudChatStoppedForRest } from "../cloudChats/cloudChatUploader";
 import { pushCloudComputerWork, readComputerWorkForDelete } from "./cloudPushWork";
@@ -1547,11 +1547,7 @@ describe("cloud idle sleep freeze", () => {
       }
     };
     return {
-      keepAwake,
-      events,
-      holds,
-      reachIdleStep,
-      passAwake,
+      keepAwake, events, holds, reachIdleStep, passAwake,
       sleepFor: (ms: number) => { clock += ms; },
       pauseFor: (ms: number) => { clock += ms; monotonicGap += ms; },
       now: () => clock,
@@ -1668,16 +1664,20 @@ describe("cloud idle sleep freeze", () => {
     }
   });
 
-  it.each(["", "ask", "look", "slept"])("lifts the freeze at once when the server refuses the ask or slept the computer after it, opens the relay link and counts a wake, but not for the person's Sleep that came meanwhile (%s)", async (sleepAt) => {
-    const computer: ReturnType<typeof idleComputer> = idleComputer({ busyAtLastLook: sleepAt === "look", duringLastLook: (keepAwake) => { if (sleepAt === "look") keepAwake.watchPersonSleep(); },
+  it.each(["", "ask", "look", "slept", "save prepares", "look prepares", "ask prepares"])("lifts the freeze at once when the server refuses the ask or slept the computer after it, opens the relay link and counts a wake, but not for the person's Sleep that came meanwhile (%s)", async (sleepAt) => {
+    // The person's Sleep still saves the chats: only its own freeze is there.
+    const prepareAt = (step: string): void => { if (sleepAt === `${step} prepares`) freezeCloudComputerForSleep(computer.now()); };
+    const computer: ReturnType<typeof idleComputer> = idleComputer({ busyAtLastLook: sleepAt === "look", duringSave: () => prepareAt("save"), duringLastLook: (keepAwake) => { prepareAt("look"); if (sleepAt === "look") keepAwake.watchPersonSleep(); },
       ask: async () => {
         if (sleepAt === "slept") return await new Promise(() => [0, 1].forEach((ms) => { computer.keepAwake.noteSlept(computer.now() + ms); computer.events.push(`slept ${computer.holds()}`); }));
-        if (sleepAt) computer.keepAwake.watchPersonSleep();
+        prepareAt("ask");
+        if (sleepAt === "ask") computer.keepAwake.watchPersonSleep();
         throw Object.assign(new Error("This computer just got work, so it stays awake for now."), { code: "computer_busy" });
       },
     });
     try {
       await computer.reachIdleStep();
+      if (sleepAt.endsWith("prepares")) return expect([await computer.keepAwake.tick(), cloudFreezeHolds("sleep", computer.now()), computer.holds(), computer.steps().filter((step) => /^(ask|woke)/.test(step))]).toEqual([undefined, true, false, sleepAt === "ask prepares" ? ["ask frozen=true"] : []]);
       expect(computer.holds()).toBe(/ask|look/.test(sleepAt));
       if (sleepAt) return expect(computer.steps().filter((step) => /^(slept|woke|relay resume)/.test(step))).toEqual(sleepAt === "slept" ? ["slept true", "relay resume woke", "woke frozen=false", "slept false"] : []);
       expect(computer.steps().slice(-3)).toEqual(["ask frozen=true", "relay resume refused", "woke frozen=false"]);

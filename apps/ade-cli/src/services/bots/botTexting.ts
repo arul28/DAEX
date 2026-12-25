@@ -167,6 +167,8 @@ const CONNECT_RETRY_MS = [3_000, 30_000, 60_000, 5 * 60_000, 15 * 60_000] as con
 const SEND_RETRY_MS = [2_000, 8_000, 30_000] as const;
 const HANDLE_TRIES = 3;
 const HANDLE_RETRY_MS = 15_000;
+/** The waits for a scout's chat that doesn't open, while texts wait for it. The last one repeats. */
+const HOST_RETRY_MS = [HANDLE_RETRY_MS, 60_000, 5 * 60_000, 15 * 60_000] as const;
 const QUESTION_CHARS = 1_200;
 const MISSED = "I missed your last text. Can you send it again?";
 /** How often an open setup card asks the account server whether the first text is in. */
@@ -247,6 +249,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   let typing: { timer: ReturnType<typeof setInterval>; until: number } | null = null;
   let outbox: Promise<unknown> = Promise.resolve();
   const tries = new Map<string, number>();
+  /** How often in a row the scout's chat didn't open for the texts that wait. */
+  let hostTries = 0;
   /** The assistant message being written now (`worked`: the scout went on to do something), and whether the running turn is a report coming back (a child, a scout). */
   let message: Written = NOTHING_WRITTEN;
   let reaction: string | null = null;
@@ -438,7 +442,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (disposed || !currentKey || !byText()) return;
     const host = await deps.host(botId);
     const request = openRequest(host);
-    if (!request) return;
+    // The newest text closes this one: nobody has to answer it.
+    if (!request || pendingInputItemId(request) === state.closes) return;
     const asked = state.asked;
     if (pendingInputItemId(request) !== asked?.itemId) await ask(botId, request, 0, []);
     // Cut off by a restart: the same step again, under the same key, so it can't arrive twice.
@@ -573,11 +578,20 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /**
    * Sends the scout what waited behind a question, once none is open but the one the newest text `closes`. A text the
-   * chat doesn't take is tried again, as often as one that never waited.
+   * chat doesn't take is tried again, as often as one that never waited. A chat that doesn't open is no try of a text.
    */
   const sendHeld = async (botId: BotId): Promise<void> => {
+    stopHeldTimer();
+    let host: BotTextingHost;
     try {
-      const host = await deps.host(botId);
+      host = await deps.host(botId);
+      hostTries = 0;
+    } catch (error) {
+      logger.warn("bots.text_not_taken", { botId, held: true, tried: 0, error: errorText(error) });
+      if (state.botId === botId) releaseHeldSoon(HOST_RETRY_MS[Math.min(hostTries++, HOST_RETRY_MS.length - 1)]);
+      return;
+    }
+    try {
       const blocked = (): boolean => {
         const request = blockingRequest(host);
         return request !== null && pendingInputItemId(request) !== state.closes;
@@ -612,13 +626,17 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
   };
 
-  const releaseHeldSoon = (): void => {
+  const stopHeldTimer = (): void => {
+    if (retryHeldTimer) clearTimeout(retryHeldTimer);
+    retryHeldTimer = null;
+  };
+  const releaseHeldSoon = (after: number = HANDLE_RETRY_MS): void => {
     if (disposed) return;
     retryHeldTimer ??= setTimeout(() => {
       retryHeldTimer = null;
       // Texting went off or moved meanwhile: they wait for the line (`connect`).
       if (currentKey && state.botId) void releaseHeld(state.botId);
-    }, HANDLE_RETRY_MS);
+    }, after);
     retryHeldTimer.unref?.();
   };
 
@@ -667,7 +685,8 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
     }
     // A try that waits for its time stays there: quick texts must not use up the tries of the one before them.
-    if (!retryHeldTimer) await releaseHeld(botId);
+    // One that waited for the chat to open goes now: it did.
+    if (!retryHeldTimer || hostTries) await releaseHeld(botId);
     // An older text made the scout ask meanwhile: this one waits behind that question too.
     // (A card a restart left open is still there, and this message closes it.)
     const asked = blockingRequest(host);
@@ -692,6 +711,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   /** The chat didn't take this text in any of its tries. */
   const giveUpOn = async (botId: BotId, id: string): Promise<void> => {
     tries.delete(id);
+    // No text is left that closes a card, so the next question is asked again.
+    if (!state.held.length) state.closes = null;
     markSeen(id);
     stopTyping();
     await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${id}`);
@@ -1101,6 +1122,9 @@ export function createBotTexting(deps: BotTextingDeps) {
       reaction = null;
       turnReports = false;
       startedWork.clear();
+      tries.clear();
+      hostTries = 0;
+      stopHeldTimer();
       if (snagTimer) clearTimeout(snagTimer);
       snagTimer = null;
     }

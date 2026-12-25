@@ -6434,7 +6434,7 @@ describe("ADE Cloud without a computer", () => {
     // The same id again is the same message, with no second wake.
     expect((await harness.send(OWNER, "POST", messages, { messageId: "m1", text: "Fix the footer." })).status).toBe(200);
     expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
-    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => call.body?.command)).toEqual(["ade cloud messages drain --json"]);
+    expect(providerCalls(harness, /POST .*\/exec$/).map((call) => call.body?.command)).toEqual([expect.stringMatching(/^ade cloud messages drain --json --slept-at=\d{13}$/)]);
     // The text is sealed at rest; another account sees no such chat or computer.
     expect(JSON.stringify(harness.rows("select * from cloud_chat_messages"))).not.toContain("footer");
     expect(JSON.stringify(harness.rows("select * from cloud_chat_messages"))).not.toContain("xhigh");

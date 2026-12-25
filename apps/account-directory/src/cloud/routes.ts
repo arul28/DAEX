@@ -2176,6 +2176,14 @@ async function handleSleepLike(env: CloudEnv, computer: ComputerRow, provider: C
   }
 }
 
+/**
+ * The drain right after a wake. A pause of a few seconds looks like none to the brain, whose freeze would hold the
+ * message to its limit. `sleptAt`, a time the computer was asleep, ends that sleep's freeze only: a Sleep or a delete
+ * that starts after this wake keeps its own.
+ */
+const drainAfterWake = (provider: CloudProvider, instanceId: string, sleptAt: number) =>
+  provider.exec(instanceId, `${CLOUD_COMPUTER_COMMANDS.drainMessages} --slept-at=${sleptAt}`, DRAIN_EXEC_TIMEOUT_MS);
+
 /** How often, and how many times, an idle sleep's rewake reads whether the provider has the computer asleep yet. */
 const REWAKE_STATE_WAIT_MS = 2_000;
 const REWAKE_STATE_TRIES = 8;
@@ -2212,8 +2220,11 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   if (!mac) {
     for (let tries = 1; ; tries += 1) {
       const seen = await provider.getInstance(current.instance_id).then((instance) => instance.status, () => null);
-      // Someone else wakes it already: one start is enough.
-      if (seen === "starting" || seen === "waking") return;
+      // Someone else wakes it already: one start is enough. That wake may not say that the computer slept.
+      if (seen === "starting" || seen === "waking") {
+        await drainAfterWake(provider, current.instance_id, Date.now()).catch(() => undefined);
+        return;
+      }
       if (seen !== "running") break;
       if (tries >= REWAKE_STATE_TRIES) {
         // It never went down: it did not sleep, and its brain drains the queue when its freeze lifts.
@@ -2228,9 +2239,7 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   // The brain drains at the wake too; this covers an image whose brain doesn't.
   // When an image update started on wake, the freshly booted brain drains on start.
   if (mac || woken.updated) return;
-  // A pause of a few seconds looks like none to its brain, whose freeze would hold the message to its limit. The time
-  // ends that freeze only: a Sleep or a delete that starts after this wake keeps its own.
-  await provider.exec(current.instance_id, `${CLOUD_COMPUTER_COMMANDS.drainMessages} --slept-at=${sleptAt}`, DRAIN_EXEC_TIMEOUT_MS);
+  await drainAfterWake(provider, current.instance_id, sleptAt);
 }
 
 /** Puts a computer to rest (`handleSleepLike`), then `rewakeForQueuedMessage`: only when this call is what put it to rest. */
@@ -3582,6 +3591,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         return;
       }
       const wasAwake = isMeteredStatus(computer.status) && computer.idle_claimed_at == null;
+      // Not for one that still runs with a cleanup's claim on it: it did not sleep.
+      const sleptAt = isRestingStatus(computer.status) && !isMacRow(computer) ? Date.now() : null;
       let updated = false;
       if (!wasAwake) {
         ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message"));
@@ -3592,7 +3603,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // (including one that was idle-claimed and kept its brain across `startInstance`)
       // and a Linux computer resumed without an image update gets exec.
       if (!updated && (!isMacRow(computer) || isMeteredStatus(computer.status))) {
-        await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+        if (sleptAt != null) await drainAfterWake(provider, computer.instance_id, sleptAt);
+        else await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
       }
     },
     // A person's message to a resting chat: its proof for the new computer (`startServerLaunch`).
