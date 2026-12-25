@@ -1534,7 +1534,7 @@ function SessionContextMenuPanel({
           type="button"
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-promote-lead"
-          title="Let this chat run other threads for you. They move under it, and you get one answer."
+          title="Group spawned threads cleanly under this chat and track multi-agent work from one place."
           onClick={() => {
             onPromoteToLead(session, binding);
             onClose();

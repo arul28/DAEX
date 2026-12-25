@@ -1,0 +1,105 @@
+/*
+ * The offer to make a chat a Lead (`LeadPromotionCard.tsx`): the DAEX sky of
+ * `.ade-pc[data-scene]` (promptCard.css), dark in either theme. No
+ * `backdrop-filter`: the chat scrolls behind it.
+ */
+.ade-lead-promo {
+  --color-fg: #fff; /* The avatar's ring mixes in the text color. */
+  position: relative;
+  isolation: isolate;
+  container-type: inline-size;
+  overflow: hidden;
+  margin: 0 12px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  background: #17123f;
+  box-shadow: 0 10px 26px -14px rgba(10, 8, 30, 0.55);
+  color: #fff;
+  color-scheme: dark;
+}
+.ade-lead-promo-sky { position: absolute; inset: 0; z-index: -1; }
+.ade-lead-promo-sky > img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 82%; }
+/* Dark where the words are. */
+.ade-lead-promo-sky::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, rgba(19, 14, 54, 0.84) 0%, rgba(19, 14, 54, 0.62) 55%, rgba(19, 14, 54, 0.42) 100%);
+}
+
+.ade-lead-promo-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 14px;
+  padding: 12px 44px 12px 14px;
+}
+.ade-lead-promo-blob { position: relative; display: grid; place-items: center; }
+/* A painted shadow: a `drop-shadow` filter would run again on every frame of the avatar. */
+.ade-lead-promo-blob::before {
+  content: "";
+  position: absolute;
+  inset: auto 2px -5px;
+  height: 14px;
+  background: radial-gradient(closest-side, rgba(6, 3, 26, 0.6), transparent);
+}
+
+.ade-lead-promo-words { min-width: 0; }
+.ade-lead-promo-title { margin: 0; font-size: 13.5px; font-weight: 650; line-height: 1.35; text-wrap: pretty; }
+.ade-lead-promo-detail { margin: 1px 0 0; color: rgba(255, 255, 255, 0.84); font-size: 12px; line-height: 1.4; text-wrap: pretty; }
+.ade-lead-promo-perks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+  margin: 7px 0 0;
+  padding: 0;
+  list-style: none;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.ade-lead-promo-perks > li { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.ade-lead-promo-perks svg { flex: none; color: #ffd0a1; }
+
+.ade-lead-promo-cta {
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: #fff;
+  color: #1d1830;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.ade-lead-promo-cta:hover:not(:disabled) { background: #e9e5ff; }
+.ade-lead-promo-cta:active:not(:disabled) { background: #dad3ff; }
+.ade-lead-promo-cta:disabled { background: rgba(255, 255, 255, 0.82); cursor: default; }
+
+.ade-lead-promo-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  cursor: pointer;
+}
+.ade-lead-promo-close:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+:is(.ade-lead-promo-cta, .ade-lead-promo-close):focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* A split pane: the button takes its own line under the words. */
+@container (max-width: 560px) {
+  .ade-lead-promo-row { grid-template-columns: auto minmax(0, 1fr); align-items: start; padding-right: 36px; }
+  .ade-lead-promo-cta { grid-column: 2; justify-self: start; margin-top: 10px; }
+}
