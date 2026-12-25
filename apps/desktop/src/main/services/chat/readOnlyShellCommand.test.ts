@@ -492,6 +492,8 @@ describe("folders on disk", () => {
     ["cd '~/project/nested'; ls", false],
     ["ls && cd nested; cd deep; ls", false],
     ["ls || cd nested; cd deep; ls", false],
+    ["ls || cd nested && cd deep; ls", false],
+    ["cd nested && cd deep || ls; cd .. && ls", true],
     ["cd nested | cat; cd deep; ls", false],
     ["chdir nested; cd deep; ls", false],
     ["git diff HEAD^ -- src", true],
@@ -544,16 +546,22 @@ describe("folders on disk", () => {
   });
 
   // With the setting `blame.ignoreRevsFile`, `git blame` opens this file from the top of the checkout and prints its first line.
-  it.each([".git-blame-ignore-revs", "tools/skipped"])("refuses `git blame` when a linked %s leads into DAEX's data", (name) => {
+  it.each([
+    [".git-blame-ignore-revs", []],
+    ["tools/tracked", [["-c", "core.symlinks=true", "add", "tools/tracked"]]],
+    ["tools/set", [["config", "blame.ignoreRevsFile", "tools/set"]]],
+    ["tools/included", [["config", "include.path", "more"], ["config", "-f", ".git/more", "blame.ignoreRevsFile", "tools/included"]]],
+  ])("refuses `git blame` when a linked %s leads into DAEX's data", (name, steps) => {
     const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
     for (const folder of ["src", "tools"]) fs.mkdirSync(path.join(checkout, folder));
     execFileSync("git", ["init", "-q", checkout]);
-    execFileSync("git", ["-C", checkout, "config", "blame.ignoreRevsFile", name]);
     const blame = (): boolean => shellCommandIsReadOnly("git blame a.ts", "bash", { cwd: path.join(checkout, "src"), root: checkout });
     expect(blame()).toBe(true);
     fs.symlinkSync(path.join(cwd, ".ade", "secrets", "key"), path.join(checkout, name));
-    if (name.includes("/")) execFileSync("git", ["-C", checkout, "-c", "core.symlinks=true", "add", name]);
+    for (const step of steps) execFileSync("git", ["-C", checkout, ...step]);
     expect(blame()).toBe(false);
+    fs.rmSync(path.join(checkout, name));
+    expect(blame()).toBe(true);
   });
 
   // Windows looks for a program in the folder of a call before `PATH`.

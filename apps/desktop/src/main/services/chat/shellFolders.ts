@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readIgnoredRevisionFiles } from "../git/gitBlameSettings";
 import { readGitIndexLinks } from "../git/gitIndexLinks";
 
 /** Far more than a person's or an agent's read needs, and little enough that a look at each one takes no time. */
@@ -45,6 +46,7 @@ export class ShellFolders {
   private readonly repositories = new Map<string, Repository>();
   private readonly ignoreLinks = new Map<string, string[]>();
   private readonly trackedLinks = new Map<string, string[] | null>();
+  private readonly revisionFiles = new Map<string, string[] | null>();
 
   private look<T>(find: () => T): T {
     this.looks += 1;
@@ -154,14 +156,19 @@ export class ShellFolders {
   }
 
   /**
-   * The links that `git blame` can open for the setting `blame.ignoreRevsFile`,
-   * which names a file from the top of the checkout: any that git tracks, and
-   * the name that most projects give it. Git prints the first line of the file
-   * that names no revision. Null when the index cannot be read.
+   * The files that `git blame` can open for the setting `blame.ignoreRevsFile`:
+   * the ones that it names in the config files, and, because an agent's shell can
+   * have other settings, the usual name and every link that git tracks. Git
+   * prints the first line of the file that names no revision. Null when the index
+   * cannot be read.
    */
-  linkedRevisionFiles(top: string): string[] | null {
+  revisionFilesOf(top: string): string[] | null {
+    const known = this.revisionFiles.get(top);
+    if (known !== undefined) return known;
     const tracked = this.linksTrackedIn(top);
-    return tracked && [path.join(top, ".git-blame-ignore-revs"), ...tracked];
+    const files = tracked && [path.join(top, ".git-blame-ignore-revs"), ...this.look(() => readIgnoredRevisionFiles(top)), ...tracked];
+    this.revisionFiles.set(top, files);
+    return files;
   }
 
   /** Every link that git tracks in a checkout and in its submodules, or null when an index cannot be read. */

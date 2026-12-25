@@ -700,38 +700,41 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
   const outsideData = !namesData(start);
   if (refused(start)) return true;
   let folders = [start];
-  // Where the shell is when no `cd` fails, and where it is when a list of `&&` and `||` stopped early.
-  let current = [start];
-  let stopped: string[] = [];
+  // Where the shell can be when the commands so far end with one that worked, and with one that failed.
+  let worked = [start];
+  let failed: string[] = [];
+  const union = (...lists: string[][]): string[] => [...new Set(lists.flat())];
   for (const [index, words] of segments.entries()) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
     const places = placesIn(args);
-    if (words.joined) stopped = [...stopped, ...current];
-    if (words.joined !== "&&" && !words.piped) current = [...new Set([...current, ...stopped])];
-    if (!words.joined && !words.piped) stopped = [];
     // Only a shell knows `~+`, `~-` and `~name`.
     if (places.some((place) => /^~[^\\/]/.test(place))) return true;
     // zsh can put a matching name in the place of `HEAD^` or `a#b`.
     if (words.some(({ globStart }) => globStart !== undefined && folders.some((folder) => disk.hasName(folder, globStart)))) return true;
     const movesShell = FOLDER_PROGRAMS.has(program);
     // A POSIX shell looks for a folder that is not here in other places (`CDPATH`, zsh's `CDABLE_VARS`).
+    let current = words.joined === "&&" ? worked : words.joined === "||" && failed.length > 0 ? failed : union(worked, failed);
+    let surelyMoves = false;
     if (movesShell && dialect === "bash") {
       if (args[0] !== undefined && !current.every((folder) => disk.isFolder(folder, args[0]!))) return true;
       // Bash runs each part of a pipe in a shell of its own, and macOS has a program `CD` that moves no shell.
-      const surelyMoves = args[0] !== undefined && words[0]!.text === "cd" && !words.piped && !segments[index + 1]?.piped;
+      surelyMoves = args[0] !== undefined && words[0]!.text === "cd" && !words.piped && !segments[index + 1]?.piped;
       const next = surelyMoves ? disk.from(current, args[0]!) : disk.afterCd(current, args[0]);
       if (!next) return true;
       current = next.filter((folder) => disk.isFolder(folder, "."));
     }
+    // A command after `||` does not run when the one before it worked, and one after `&&` when it failed.
+    worked = words.joined === "||" ? union(worked, current) : current;
+    failed = union(words.joined === "&&" ? failed : [], surelyMoves ? [] : current);
     const entered = movesShell ? disk.afterCd(folders, args[0]) : program === "git" ? foldersOfGit(folders, args, disk) : folders;
     if (!entered || entered.some(refused)) return true;
     // Git reads the files that its options name from the folder of its last `-C`, and `git blame` from the top of the checkout.
     const tops = program === "git" ? entered.flatMap((folder) => disk.repository(folder).top ?? []) : [];
     if ([...new Set([...folders, ...entered, ...tops])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
     if (gitSubcommand(args).rest[0] === "blame") {
-      const opensData = (link: string): boolean => leadsIntoData(link, "") && !disk.isFolder(link, ".");
-      if (tops.some((top) => disk.linkedRevisionFiles(top)?.some(opensData) ?? true)) return true;
+      const opensData = (file: string): boolean => leadsIntoData(file, "") && !disk.isFolder(file, ".");
+      if (tops.some((top) => disk.revisionFilesOf(top)?.some(opensData) ?? true)) return true;
     }
     if (program === "rg") {
       const searched = new Set(folders.flatMap((folder) => ["", ...places].flatMap((place) => disk.realPlaces(folder, place))));
