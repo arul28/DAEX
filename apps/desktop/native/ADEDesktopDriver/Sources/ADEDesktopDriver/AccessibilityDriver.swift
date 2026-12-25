@@ -1295,8 +1295,8 @@ final class AccessibilityDriver {
             return Self.isInside(focused, element)
                 || page != nil && Self.webPage(of: focused) == page && Self.isFocused(element)
         }
-        let isKey = isInKeyWindow(element, pid: pid)
-        if !isKey || !holds() {
+        if !holds() {
+            let isKey = isInKeyWindow(element, pid: pid)
             // An app in the background can have no key window at all. It still
             // names one, but no focused element: a Save panel took no focus then.
             if let makeKeyWindow, !isKey || Self.focusedElement(pid: pid) == nil {
@@ -1306,7 +1306,7 @@ final class AccessibilityDriver {
                 return false
             }
             let before = isInKeyWindow(element, pid: pid) ? Self.focusedElement(pid: pid) : nil
-            let wasInFront = isReachable(element, record: record, pointerWindow: pointerWindow)
+            let wasInFront = before != nil && isReachable(element, record: record, pointerWindow: pointerWindow)
             let focus = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             guard AXCallResult.wasDelivered(rawError: focus.rawValue) else { return false }
             guard Self.settles(within: 0.25, holds) else {
@@ -1315,8 +1315,9 @@ final class AccessibilityDriver {
                 // the picker. A dialog that covers the field moves the focus
                 // too. After a refusal, the old field or what is around this one
                 // has the focus.
-                guard wasInFront, let before, let after = Self.focusedElement(pid: pid) else { return false }
-                return after != before && !Self.isInside(element, after) && !isBelowDialog(element, pid: pid)
+                guard wasInFront, isInKeyWindow(element, pid: pid),
+                      let after = Self.focusedElement(pid: pid) else { return false }
+                return after != before && !Self.isInside(element, after)
             }
         }
         if record.actions.contains(kAXPressAction), Self.isTrue(element, kAXEnabledAttribute) {
@@ -1382,7 +1383,7 @@ final class AccessibilityDriver {
     /// Whether a sheet covers the element. Its top level is asked, not its
     /// window: a native field in a sheet names the window below as its own.
     private static func hasSheet(over element: AXUIElement) -> Bool {
-        guard let top = elementAttribute(element, kAXTopLevelUIElementAttribute) else { return false }
+        guard let top = topLevel(of: element) else { return false }
         AXUIElementSetMessagingTimeout(top, AXTimeouts.walkRead)
         // The reader stops at the first read that an app does not answer.
         var reader = AXWalkReader(deadline: Date().addingTimeInterval(AXTimeouts.dialogButtonSearch))

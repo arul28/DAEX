@@ -272,6 +272,9 @@ final class AccessibilityDriverTests: XCTestCase {
         panel.field.showsFocus = { isKey }
         try panel.click { isKey = true }
         XCTAssertTrue(panel.field.isAccessibilityFocused())
+        // The panel can ask "Replace?" in a sheet of its own.
+        panel.showSheet()
+        assertKeyboardRefused { try panel.click {} }
 
         // A field that lists a press answers it with success, also when it is
         // disabled or gives the focus back. The press comes after the keyboard.
