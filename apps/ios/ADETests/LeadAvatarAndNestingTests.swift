@@ -381,6 +381,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "lead-1",
       sessions: [lead, managedChild, sameLaneChild],
       chatSummaries: [:],
+      focusedMachineKey: nil,
       now: now
     )
 
