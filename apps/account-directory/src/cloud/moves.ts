@@ -50,8 +50,8 @@ import {
   JOB_RECORD_TTL_MS,
   MOVE_WAIT_STEP,
   deleteClaimCutoff,
-  notDeletingSql,
-  notInJobSql,
+  jobMayStartSql,
+  notUpdatingSql,
   nudgeJob,
   readJob,
   registerJobKind,
@@ -1169,7 +1169,9 @@ const nothingArrived = async (job: JobRow, ctx: JobContext): Promise<boolean> =>
 
 /** The failure's end when the old computer isn't as it was: it was deleted beside the move. */
 async function saySourceGone(job: JobRow, ctx: JobContext, left: string, patch: Parameters<JobContext["save"]>[0] = {}): Promise<void> {
-  const sentence = (job.error ?? "").replace(asWasSentence(job), `${sourceNameOf(job)} was deleted meanwhile${left}`);
+  const gone = `${sourceNameOf(job)} was deleted meanwhile${left}`;
+  if (job.state === "cancelled") return await ctx.save({ ...patch, message: `The move was cancelled. ${gone}` });
+  const sentence = (job.error ?? "").replace(asWasSentence(job), gone);
   if (sentence || Object.keys(patch).length) await ctx.save({ ...patch, ...(sentence ? { message: sentence, error: sentence } : {}) });
 }
 
@@ -1450,9 +1452,7 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
     const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ?
-      where exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.disk_reserved_at is null and coalesce(c.update_state, '') <> 'updating'
-        and ${notDeletingSql("c")} and ${notInJobSql("c")})
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'making', ?, ?, '{}', ?, ?, ?, ? where ${jobMayStartSql(notUpdatingSql)}
         and ${noBotLaunch}
     `).bind(
       moveId, MOVE_JOB_KIND, source.user_id, source.instance_id, source.name ?? source.instance_id, source.machine_key, crypto.randomUUID(),

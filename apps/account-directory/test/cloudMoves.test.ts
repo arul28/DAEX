@@ -9,8 +9,10 @@ import {
   moveFitReadCommand, moveFitStartCommand, pauseAndServeHomeCommand, receiveHomeOnceCommand, scoutAdoptionOf, stopTakingScoutsCommand,
 } from "../src/cloud/computerCommands";
 import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, type CloudMoveRecord } from "../src/cloud/contract";
+import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { runCloudMoves } from "../src/cloud/moves";
+import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { createCloudProvider } from "../src/cloud/provider";
 import { createComputer } from "../src/cloud/routes";
 import { buildCloudHarness, computer, DAY, HOUR, INSTANCE, MINUTE, NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
@@ -363,17 +365,25 @@ describe("a computer gone in the middle of a move", () => {
     expect(failed.error).not.toContain("as it was");
   });
 
-  it("the old one before any file arrived: the empty new one goes too, and nothing is charged for it", async () => {
-    await copying();
+  it.each([["copying", "failed"], ["joining", "cancelled"]])("the old one before any file arrived, while %s: the empty new one goes too, and nothing is charged for it", async (during, state) => {
+    if (during === "copying") await copying();
+    else {
+      seedLarge(10);
+      expect((await start()).status).toBe(201);
+      await drive("join");
+    }
     closeRow(INSTANCE);
     harness.net.instances.delete(INSTANCE);
     Object.assign(shell, { copy: "2", received: "0\n" });
+    if (state === "cancelled") expect((await harness.send(OWNER, "DELETE", `/cloud/moves/${MOVE}`)).status).toBe(200);
     await drive("end");
 
     expect(harness.net.instances.has(TARGET)).toBe(false);
     expect(computer(harness, TARGET).deleted_at).not.toBeNull();
-    expect(harness.row("select sum(metered_ms) as ms from cloud_computer_days where instance_id = ?", TARGET).ms).toBe(0);
-    expect((await record()).error).not.toContain("as it was");
+    expect(harness.row("select coalesce(sum(metered_ms), 0) as ms from cloud_computer_days where instance_id = ?", TARGET).ms).toBe(0);
+    const ended = await record();
+    expect([ended.state, ended.error == null]).toEqual([state, state === "cancelled"]);
+    expect(ended.message).not.toContain("as it was");
   });
 
   it("the old one, by a delete on its way as the move fails: the undo waits for its end before it touches the new one", async () => {
@@ -460,6 +470,7 @@ describe("one thing at a time on a computer", () => {
     ["a size change of the new computer of an app's own move", () => { other(); movedFrom("other12345"); }, SIXTEEN],
     ["a size change while a server move waits for its agents", () => live("move", { ...SOURCE, step: "wait_idle" }), SIXTEEN],
     ["a disk grow while a copy of it is made", () => live("copy", SOURCE), GROW],
+    ["a disk grow while a failed move is still undone", () => live("move", { ...SOURCE, state: "failed", step: "undo" }), GROW],
     ["an update while a server move copies from it", () => live("move", SOURCE), {}, "update"],
     ["an update of the new computer of an app's own move", () => { other(); movedFrom("other12345"); }, {}, "update"],
     ["a delete of a server move's old computer", () => live("move", SOURCE), {}, "delete"],
@@ -467,6 +478,7 @@ describe("one thing at a time on a computer", () => {
     ["a delete of a computer a copy is made of", () => live("copy", SOURCE), {}, "delete"],
     ["a person's Sleep of a server move's old computer", () => live("move", SOURCE), {}, "sleep"],
     ["a person's Stop of a server move's new computer", () => live("move", NEW_ONE), {}, "stop"],
+    ["its own idle sleep while a copy of it is made", () => live("copy", SOURCE), {}, "idle"],
   ])("refuses %s", async (_label, seed, body, action = "resize") => {
     seedMedium();
     seed();
@@ -687,11 +699,12 @@ describe("one thing at a time on a computer", () => {
     expect(computer(harness)).toMatchObject({ disk_gb: 16, disk_reserved_at: null });
   });
 
-  it.each<[string, () => Response | null, number]>([
+  it.each<[string, () => Response | null, number, boolean?]>([
     ["landed", () => null, 201],
     ["was refused", () => harness.net.reply({ error: { code: "invalid_request" } }, 400), 201],
     ["never answered, until the provider's list settles it", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409],
-  ])("a move waits for a size change on its way: one that %s", async (_label, answer, after) => {
+    ["never answered, until the provider's list shows it done", () => harness.net.reply({ error: { code: "upstream_timeout" } }, 504), 409, true],
+  ])("a move waits for a size change on its way: one that %s", async (_label, answer, after, done = false) => {
     seedLarge(10);
     const planned = answer();
     if (planned) harness.net.once.push({ match: /POST .*\/resize$/, reply: planned });
@@ -703,73 +716,70 @@ describe("one thing at a time on a computer", () => {
     expect([during!.status, (await refusal(during!)).code]).toEqual([409, "computer_busy"]);
     expect((await start()).status).toBe(after);
     if (after === 201) return;
+    if (done) harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: 16, disk: 48 };
     clock += MINUTE;
     await harness.tick();
-    expect((await start()).status).toBe(409);
+    expect((await start()).status).toBe(done ? 201 : 409);
+    if (done) return;
     clock += 10 * MINUTE;
     await harness.tick();
     expect((await start()).status).toBe(201);
   });
 
-  it.each<[string, Row, Row, boolean]>([
-    ["a refused size change, beside a disk grow", GROW, SIXTEEN, false],
-    ["a size change that lands, beside a disk grow", GROW, SIXTEEN, true],
-    ["a refused disk grow, beside a size change", SIXTEEN, GROW, false],
-    ["the same disk grow again, refused", GROW, GROW, false],
-  ])("a second resize leaves the computer held for the one already on its way: %s", async (_label, first, second, lands) => {
+  it.each<[string, Row, Row]>([
+    ["a size change beside a disk grow", GROW, SIXTEEN],
+    ["a disk grow beside a size change", SIXTEEN, GROW],
+  ])("one resize runs at a time: %s is refused, and the first one lands", async (_label, first, second) => {
     seedMedium();
-    const held = () => { const { disk_gb, disk_reserved_at, disk_confirmed_gb } = computer(harness); return { disk_gb, disk_reserved_at, disk_confirmed_gb }; };
-    const during: unknown[] = [];
-    harness.net.after.push({
-      match: /POST .*\/resize$/,
-      run: async () => {
-        during.push(held());
-        clock += 1_000;
-        if (!lands) harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code: "invalid_request" } }, 400) });
-        during.push((await ask("resize", second)).ok, held());
-      },
-    });
+    let during: Response | null = null;
+    harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { clock += 1_000; during = await ask("resize", second); } });
 
     expect((await ask("resize", first)).status).toBe(200);
 
-    expect(during).toEqual([during[0], lands, during[0]]);
-    expect(during[0]).toMatchObject({ disk_reserved_at: NOW });
-    expect(held()).toEqual({ disk_gb: first === GROW ? 20 : 16, disk_reserved_at: null, disk_confirmed_gb: null });
+    expect([during!.status, (await refusal(during!)).code]).toEqual([409, "computer_busy"]);
+    expect(providerCalls(harness, /POST .*\/resize$/)).toHaveLength(1);
+    expect(computer(harness)).toMatchObject({ ...(first === GROW ? { disk_gb: 20, memory_gb: 8 } : { disk_gb: 16, memory_gb: 16 }), disk_reserved_at: null, disk_confirmed_gb: null });
   });
 
-  it.each<[string, Row, Row, boolean, boolean?]>([
-    ["a refused size change, after a disk grow", GROW, SIXTEEN, false],
-    ["a size change that lands, after a disk grow", GROW, SIXTEEN, true],
-    ["a refused disk grow, after a size change", SIXTEEN, GROW, false],
-    ["a refused size change, after a refused disk grow", GROW, SIXTEEN, false, true],
-    ["a size change that lands, after a refused disk grow", GROW, SIXTEEN, true, true],
-    ["a refused disk grow, after a refused size change", SIXTEEN, GROW, false, true],
-  ])("a resize never brings back the claim of one that finished meanwhile: %s", async (_label, first, second, lands, firstRefused = false) => {
+  // The first one may still happen: whatever the second does, its claim stays until the provider's list settles it.
+  it.each<[string, Row, Row, boolean, Row]>([
+    ["a size change after a disk grow", GROW, SIXTEEN, true, { memory_gb: 16, disk_gb: 20, disk_confirmed_gb: 16, disk_reserved_at: NOW }],
+    ["a refused size change after a disk grow", GROW, SIXTEEN, false, { memory_gb: 8, disk_gb: 20, disk_confirmed_gb: 16, disk_reserved_at: NOW }],
+    ["a refused disk grow after a size change", SIXTEEN, GROW, false, { memory_gb: 8, disk_gb: 16, disk_confirmed_gb: 16, disk_reserved_at: NOW }],
+    ["a disk grow after a size change", SIXTEEN, GROW, true, { memory_gb: 8, disk_gb: 20, disk_confirmed_gb: null, disk_reserved_at: null }],
+  ])("a resize whose answer was lost is followed at once: %s", async (_label, first, second, lands, left) => {
     seedMedium();
-    const refuseNext = () => harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code: "invalid_request" } }, 400) });
-    if (firstRefused) refuseNext();
-    let finished: Promise<Response> | null = null;
-    let followed: Promise<Response> | null = null;
-    await new Promise<void>((bothDone) => {
-      harness.net.after.push({
-        match: /POST .*\/resize$/,
-        run: () => new Promise<void>((letFirstFinish) => {
-          clock += 1_000;
-          if (!lands) refuseNext();
-          harness.net.after.push({ match: /POST .*\/resize$/, run: async () => { letFirstFinish(); await finished; } });
-          followed = ask("resize", second);
-          void followed.then(() => bothDone());
-        }),
-      });
-      finished = ask("resize", first);
-    });
+    const answer = (code: string, status: number) => harness.net.once.push({ match: /POST .*\/resize$/, reply: harness.net.reply({ error: { code } }, status) });
+    answer("upstream_timeout", 504);
+    expect((await ask("resize", first)).status).toBe(504);
+    clock += 1_000;
+    if (!lands) answer("invalid_request", 400);
 
-    expect([(await finished!).ok, (await followed!).ok]).toEqual([!firstRefused, lands]);
-    const sixteen = (second === SIXTEEN && lands) || (first === SIXTEEN && !firstRefused);
-    expect(computer(harness)).toMatchObject({ disk_gb: first === GROW && !firstRefused ? 20 : 16, memory_gb: sixteen ? 16 : 8, disk_reserved_at: null, disk_confirmed_gb: null });
+    expect((await ask("resize", second)).ok).toBe(lands);
+
+    expect(computer(harness)).toMatchObject(left);
   });
 
   const updating = (): void => harness.exec("update cloud_computers set update_state = 'updating', update_started_at = ? where instance_id = ?", NOW, INSTANCE);
+  const rollingBack = (): void => harness.exec("update cloud_computers set update_state = 'failed', update_reason = 'rollback', update_started_at = ? where instance_id = ?", NOW, INSTANCE);
+  /** Runs `other` just before the first write that starts with `write`; the answer says whether it did. */
+  const race = (write: string, other: () => void): (() => boolean) => {
+    const prepare = harness.env.DB.prepare.bind(harness.env.DB);
+    let raced = false;
+    vi.spyOn(harness.env.DB, "prepare").mockImplementation((sql: string) => {
+      if (!raced && sql.trim().startsWith(write)) {
+        raced = true;
+        other();
+      }
+      return prepare(sql);
+    });
+    return () => raced;
+  };
+  /** A copy or a free of the computer's lane. */
+  const laneJob = (action: "copy" | "free") => {
+    harness.exec("update cloud_computers set lane_id = 'lane-1', lane_name = 'Widgets', lane_project_origin = 'github.com/acme/widgets', lane_branch = 'widgets' where instance_id = ?", INSTANCE);
+    return ask(action, { [`${action}Id`]: MOVE.replace(/^./, "7") });
+  };
 
   /** The delete of a lane's move from its saved copy: only while the computer rests with every lane saved. */
   const deleteSaved = () => {
@@ -781,38 +791,60 @@ describe("one thing at a time on a computer", () => {
 
   it.each<[string, string, () => void, () => Promise<Response>, string?]>([
     ["a size change that read the computer before a move began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => live("move", SOURCE),
-      () => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { sizeId: "xlarge" })],
+      () => ask("resize", { sizeId: "xlarge" })],
+    ["a size change that read the computer before a delete began", "update cloud_computers set disk_gb = ?, disk_reserved_at", () => deleting(), () => ask("resize", { sizeId: "xlarge" }), "computer_deleting"],
     ["a server move that read the computer before a size change began", "insert into cloud_jobs", () => claim(), () => start()],
     ["a server move that read the computer before an app's own move began", "insert into cloud_jobs", () => other({ moving_from: INSTANCE }), () => start()],
     ["an app's own move that read the computer before a size change began", "insert into cloud_computers (", () => claim(), () => appMove()],
     ["an app's own move that read the computer before a server move began", "insert into cloud_computers (", () => live("move", SOURCE), () => appMove()],
     ["an app's own move that read the computer before an update began", "insert into cloud_computers (", () => updating(), () => appMove(), "update_in_progress"],
+    ["an app's own move that read the computer before a rollback began", "insert into cloud_computers (", () => rollingBack(), () => appMove(), "update_in_progress"],
+    ["a server move that read the computer before a rollback began", "insert into cloud_jobs", () => rollingBack(), () => start(), "update_in_progress"],
+    ["a free that read the computer before a rollback began", "insert into cloud_jobs", () => rollingBack(), () => laneJob("free"), "update_in_progress"],
+    ["a free that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => laneJob("free"), "computer_deleting"],
+    ["a copy that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => laneJob("copy"), "computer_deleting"],
+    ["a copy that read a failed move's new computer before its undo was over", "insert into cloud_jobs", () => live("move", { ...NEW_ONE, state: "failed", step: "undo" }), () => laneJob("copy")],
     ["a server move that read the computer before a delete began", "insert into cloud_jobs", () => deleting(), () => start(), "computer_deleting"],
     ["an app's own move that read the computer before a delete began", "insert into cloud_computers (", () => deleting(), () => appMove(), "computer_deleting"],
     ["a delete that read the computer before a move began", "update cloud_computers set idle_deleting_at", () => live("move", SOURCE), () => ask("delete", {})],
     ["a delete that read the computer before a failed move's undo was over", "update cloud_computers set idle_deleting_at", () => live("move", { ...SOURCE, state: "failed", step: "undo" }), () => ask("delete", {})],
-    ["a delete that read the computer before the idle cleanup's own began", "update cloud_computers set idle_deleting_at", () => harness.exec("update cloud_computers set idle_deleting_at = ?", NOW - 1), () => ask("delete", {}), "computer_deleting"],
+    ["a delete that read the computer before another one began, in the same millisecond", "update cloud_computers set idle_deleting_at", () => deleting(), () => ask("delete", {}), "computer_deleting"],
     ["a delete from the saved copy that read the computer before a move began", "update cloud_computers set idle_deleting_at", () => live("move", SOURCE), () => deleteSaved()],
     ["an update that read the computer before a move began", "update cloud_computers set previous_template", () => live("move", SOURCE), () => ask("update", {})],
   ])("refuses %s, at its own write", async (_label, write, other, send, code = "computer_busy") => {
     seedLarge(10);
     harness.exec("update cloud_computers set disk_gb = 20");
     harness.net.instances.get(INSTANCE)!.resources = { cpu: 4, memory: 8, disk: 20 };
-    const prepare = harness.env.DB.prepare.bind(harness.env.DB);
-    let raced = false;
-    vi.spyOn(harness.env.DB, "prepare").mockImplementation((sql: string) => {
-      if (!raced && sql.trim().startsWith(write)) {
-        raced = true;
-        other();
-      }
-      return prepare(sql);
-    });
+    const raced = race(write, other);
 
     const response = await send();
 
-    expect(raced).toBe(true);
+    expect(raced()).toBe(true);
     expect([response.status, (await refusal(response)).code]).toEqual([409, code]);
     expect(providerCalls(harness, /(POST .*\/(resize|update|instances)|DELETE .*)$/)).toEqual([]);
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ["the idle cleanup", () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock)],
+    ["a cheaper plan's pick", () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock)],
+  ])("%s deletes no computer that a copy began on since it looked", async (_label, clean) => {
+    harness.exec("update cloud_accounts set plan = 'free', paid_plan = 'plus', plan_cleanup_choice_json = ? where user_id = ?", JSON.stringify({ planId: "free", push: true, instanceIds: [INSTANCE], at: NOW - HOUR }), OWNER);
+    seedMedium({
+      status: "sleeping", awake_since: null, last_awake_at: NOW - 4 * DAY, created_at: NOW - 40 * DAY, lane_id: "lane-1", backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: NOW - 4 * DAY,
+      idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR,
+    });
+    harness.net.instances.get(INSTANCE)!.status = "sleeping";
+    const raced = race("update cloud_computers set idle_deleting_at", () => live("copy", SOURCE));
+    const deletes = () => providerCalls(harness, /DELETE .*\/instances\//).length;
+
+    await clean();
+    expect([raced(), deletes(), computer(harness).idle_deleting_at]).toEqual([true, 0, null]);
+
+    // It was due: once the copy is over, the next run deletes it.
+    harness.exec("update cloud_jobs set state = 'done', step = 'end'");
+    clock += HOUR;
+    await clean();
+    expect(deletes()).toBe(1);
   });
 
   it.each<[string, number, string]>([

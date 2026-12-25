@@ -105,6 +105,7 @@ import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudT
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { isAdeCloudMac } from "./cloudComputerRules";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
 import { CLOUD_AUTO_SIZE_STEPS } from "../../../../../account-directory/src/cloud/contract";
@@ -1308,12 +1309,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // Already approved when it started.
         if (!replaces) return (await host.start(startArgs)).status;
       }
-      // A retry is checked as the launch it starts again: its saved size and
-      // kind, its saved first message. Its failed computer is deleted before
+      // A retry is checked as the launch it starts again: the size first asked
+      // for (the server moves it up again only with the credits for it), its
+      // saved kind and first message. Its failed computer is deleted before
       // the replacement is made, so the server checks the disk after that;
       // the hours are checked here.
       const saved = replaces ? existing!.launch : null;
-      const savedSize = saved?.cloud?.sizeId;
+      const savedSize = (saved?.cloud?.askedSize ?? saved?.cloud)?.sizeId;
       const startSize = isCloudTierId(savedSize) ? savedSize : sizeId;
       const startChoice = saved ? saved.cloud?.sizeChoice ?? "picked" : launch.cloud!.sizeChoice!;
       const startsLaneOnly = saved ? saved.kind === "lane" : laneOnly;
@@ -1549,6 +1551,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const machine = text(args, "machine") ?? self;
       if (!self) throw new AdeExpectedError(`Clear caches runs only on a ${BRAND.CLOUD_NAME} computer. Open it from the lane's row in Settings › ${BRAND.CLOUD_NAME}.`, "user");
       if (machine !== self) throw new Error("That request reached another computer. Nothing was cleared.");
+      if (isAdeCloudMac()) throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} clears its own caches when its drive runs low. Nothing was cleared.`, "user");
       try {
         await approve(readApproval(args), {
           action: "person_only",

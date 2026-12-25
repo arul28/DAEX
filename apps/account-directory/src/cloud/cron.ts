@@ -33,7 +33,7 @@ import { runPlanLimitChecks } from "./planCleanup";
 import { idleSleepBusy } from "./idleSleep";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
-import { computersInJobs } from "./jobs";
+import { computersInJobs, liveJobSql } from "./jobs";
 import { KEEP_AWAKE_STATE_COMMAND, onlyTimerKeepsAwake } from "./computerCommands";
 import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
 import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
@@ -320,6 +320,13 @@ function shapeFromProviderStatements(env: CloudEnv, computer: TickComputer, inst
   computer.memory_gb = size.memoryGb;
   computer.multiplier_milli = size.multiplierMilli;
   computer.ad_full_milli = null;
+  // The size change this claim was for is done. A grow's stays until the disk shows it (`disk_confirmed_gb`).
+  if (computer.disk_reserved_at != null && computer.disk_confirmed_gb === computer.disk_gb) {
+    statements.push(env.DB.prepare("update cloud_computers set disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_reserved_at = ?")
+      .bind(computer.instance_id, computer.disk_reserved_at));
+    computer.disk_reserved_at = null;
+    computer.disk_confirmed_gb = null;
+  }
   return statements;
 }
 
@@ -814,8 +821,8 @@ async function endMoves(env: CloudEnv, now: number): Promise<void> {
     from cloud_computers m
     left join cloud_computers s on s.instance_id = m.moving_from and s.deleted_at is null
     where m.moving_from is not null and (m.deleted_at is not null or s.instance_id is null or (m.created_at <= ?
-      -- A server move still running holds its grace until it ends (it is bounded by its own limits).
-      and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "m")} and j.state not in ('done', 'failed', 'cancelled'))))
+      -- A server move still running, or being undone, holds its grace until it ends (it is bounded by its own limits).
+      and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "m")} and ${liveJobSql("j")})))
   `).bind(now - MOVE_GRACE_MS).all<{ instance_id: string; user_id: string; moving_from: string; source_left: number; failed: number }>();
   const ended = rows.results ?? [];
   if (ended.length === 0) return;

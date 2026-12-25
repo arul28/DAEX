@@ -372,7 +372,8 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   anything was sent says nothing ran.
 - **Not on a Mac.** Resize, disk grow, copy, move, update, backups, public
   ports, signed URLs, auto-sleep settings: `409 mac_unsupported` with the
-  sentence in `CLOUD_MAC_UNSUPPORTED_SENTENCES`.
+  sentence in `CLOUD_MAC_UNSUPPORTED_SENTENCES`. Nor the Linux disk measure and
+  Clear caches: a Mac's drive has its own care (`cloudMacDriveCare.ts`).
 - **Its screen, from outside the VM.** `POST /cloud/instances/:id/mac-view`
   (`viewMac`, `CloudMacViewRequest` / `CloudMacViewLink`) answers NoMac's own
   viewer page for a running Mac, ready to embed (`embed=1`), watch only unless
@@ -2986,20 +2987,23 @@ never a pin.
     the copy. A grow and a size change both claim the computer
     (`disk_reserved_at`) in one write under the same rule (`notInJobSql`), and a
     move is recorded only while no such claim is there, so whichever comes first
-    wins. A resize that is refused gives the computer back as it found it, still
-    held by another resize on its way unless that one is done by then: landed, or
-    refused too (`resize_refused` in `cloud_power_log`). A claim
-    whose answer was lost ends within 10 minutes (`cron.ts`). A move in turn
-    doesn't start on a computer in a job, being updated, resized or held by a
-    delete (`moveCollision`, and again in the write that starts it); a copy or
-    Free up space doesn't start on one being resized (`NO_RESIZE_SQL`).
+    wins. One resize runs at a time: a second one, or one on a computer a delete
+    holds, answers 409. One that ended with no answer from the provider
+    (`resize_unanswered` in `cloud_power_log`) can be tried again at once; its
+    claim ends once the provider's list shows it done, or after 10 minutes
+    (`cron.ts`). A move in turn doesn't start on a computer in a job, being
+    updated or rolled back, resized or held by a delete (`moveCollision`, and
+    again in the write that starts it, `jobMayStartSql`); nor does Free computer,
+    and a copy only waits out an update. A failed update rolls back only once no
+    job works on the computer.
   - A move that waits for the agents (`wait_idle`, up to a day) still lets the
     computer grow its disk, and makes nothing until that grow is over. A wake
     during any move or job never updates the computer first (`startCloudUpdate`).
   - From then on, a person's Delete of either end of a server's move or copy, and
     a Sleep or Stop of either end of its move, answer the same 409
     (`serverJobHolds`), also while a failed move's undo still runs: the files may
-    be half on each. A delete claims the
+    be half on each. The computer's own idle sleep, the idle cleanup and a
+    cheaper plan's pick wait for the job too. Every delete claims the
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
     and a delete never run on one computer at once, nor two deletes (409

@@ -162,6 +162,8 @@ export type ChatLaunchCloudState = {
   sizeId: string;
   /** The computer's size by its own id when it has no tier (setup needed 16 GB); `sizeId` is then the tier nearest to it. */
   shapeId?: string;
+  /** The size first asked for, once the server gave the launch a bigger one (`takeCloudLaunchSize`): a Retry with no credits or room for that one starts here again. */
+  askedSize?: { sizeId: string; shapeId?: string };
   /** How the size was chosen (`CloudLaunchSizeChoice`); absent is `picked`. */
   sizeChoice?: "default" | "picked";
   /** A DAEX Cloud Mac (`CloudServerLaunchRequest.os`); absent is Linux. */

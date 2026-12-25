@@ -46,6 +46,10 @@ describe("ADE Cloud agent actions: approvals", () => {
     launchPhase?: "failed" | "running";
     /** The size that launch was started with. */
     savedSize?: string;
+    /** The size first asked for it, when the server moved it up since. */
+    askedSize?: string;
+    /** The account has no credits left. */
+    noCredits?: boolean;
     /** How that size was chosen. */
     savedChoice?: "default" | "picked";
     /** The catalog offers the DAEX Cloud Mac (`catalog.mac`). */
@@ -89,7 +93,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     };
     const accountState = options.macOffered
       ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
-      : { hours: { state: "none" } };
+      : { hours: { state: options.noCredits ? "zero" : "none" } };
     const externalApprovals = options.withExternalApprovals ? createCloudExternalApprovalBroker() : null;
     const externalPushes: string[] = [];
     if (externalApprovals) {
@@ -125,7 +129,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       } satisfies CloudAgentActionDeps["alwaysAllow"],
       laneLaunch: () => ({
         status: async (launchId: string) => (options.launchPhase
-          ? { launch: { launchId, kind: "chat", phase: options.launchPhase, cloud: { handedOff: false, sizeId: options.savedSize ?? "small", sizeChoice: options.savedChoice, ...(options.savedOs ? { os: options.savedOs } : {}) } }, madeByChat: "chat_1" }
+          ? { launch: { launchId, kind: "chat", phase: options.launchPhase, cloud: { handedOff: false, sizeId: options.savedSize ?? "small", sizeChoice: options.savedChoice, ...(options.askedSize ? { askedSize: { sizeId: options.askedSize } } : {}), ...(options.savedOs ? { os: options.savedOs } : {}) } }, madeByChat: "chat_1" }
           : null),
         start: async (input: { args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } }; requestedAt?: number }) => {
           starts.push(input);
@@ -278,6 +282,21 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(cards).toHaveLength(expectedCards);
     // A lane's work check runs only for the card a person reads: never for a caller ADE refuses or answers alone.
     expect(checks).toHaveLength(verb === "lane_delete" ? expectedCards : 0);
+  });
+
+  // The server starts such a Retry at the size first asked for when there are no credits for the bigger one.
+  it.each([
+    ["a Small that setup had moved up to Medium starts again with no credits", "default", "small", true],
+    ["a Medium somebody picked doesn't", "picked", undefined, false],
+  ] as const)("a Retry of a failed launch: %s", async (_label, savedChoice, askedSize, starts) => {
+    const { actions, ran, cardBodies } = setup({ level: "full-auto", answer: "yes", noCredits: true, launchPhase: "failed", savedSize: "medium", savedChoice, askedSize });
+
+    const call = actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
+
+    if (starts) await expect(call).resolves.toBeTruthy();
+    else await expect(call).rejects.toThrow();
+    expect(ran).toEqual(starts ? ["lane_launch"] : []);
+    if (starts) expect(cardBodies[0]).toContain("new Small computer");
   });
 
   // Only the start that names a Mac makes one: a launch without `os` goes to Linux, whatever the person saved.

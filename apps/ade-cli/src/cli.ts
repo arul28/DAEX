@@ -36969,6 +36969,8 @@ async function runServe(
         projectRoots: () => projectRegistry.list().map((project) => project.rootPath).filter((root) => !refusedRoot(root)),
         readWork: cloudComputerReports.readWork,
         readIgnored: cloudComputerReports.readIgnored,
+        // The measure is Linux only; a Mac's drive has its own care (`cloudMacDriveCare`).
+        ...(isAdeCloudMac() ? { measure: async () => null } : {}),
         send: cloudComputerReports.send,
         logger: headlessProjectLogger,
       })
