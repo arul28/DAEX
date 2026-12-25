@@ -927,7 +927,8 @@ describe("ProjectRegistry", () => {
 
     it("keeps the stored aliases, and files no issue, while another program holds their file", () => {
       const [other, heldId] = ["project_00000000000000000000cccc", "project_00000000000000000000dddd"];
-      const { layout, project, aliasesPath, captureException } = makeChangedId(heldId);
+      const { layout, project, makeProject, aliasesPath, captureException } = makeChangedId(heldId);
+      const moved = makeProject("moved");
       fs.writeFileSync(aliasesPath, JSON.stringify({ [other]: "project_00000000000000000000eeee" }));
       const readFileSync = fs.readFileSync;
       const held = vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: never) => {
@@ -936,6 +937,9 @@ describe("ProjectRegistry", () => {
       }) as typeof fs.readFileSync);
       try {
         new ProjectRegistry(layout).list();
+        // A move that can't store the old id leaves the list as it was, to be tried again.
+        expect(() => new ProjectRegistry(layout).relocate([project], moved)).toThrow("EBUSY");
+        expect(new ProjectRegistry(layout).list().map((record) => record.rootPath)).toEqual([project]);
       } finally {
         held.mockRestore();
       }

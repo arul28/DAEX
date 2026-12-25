@@ -113,8 +113,8 @@ const DRIVE_ERRNOS = [...STORAGE_FAULT_ERRNO_CODES].join("|");
 const DRIVE_ERRNO = new RegExp(
   String.raw`\b(?:${DRIVE_ERRNOS}): |"errorCode":"(?:${DRIVE_ERRNOS})","syscall":"(?!connect|bind|listen|accept|getaddrinfo|send|recv|shutdown)`,
 );
-/** How Node words a socket's failure: `connect EHOSTDOWN 10.0.0.2:22`. */
-const SOCKET_FAILURE = /^[a-z]+ E[A-Z]+\b/;
+/** How Node words a socket's failure, behind any wrapper: `connect EHOSTDOWN 10.0.0.2:22`. A file's says `EIO: …, read`. */
+const SOCKET_FAILURE = new RegExp(String.raw`\b[a-z]+ (?:${DRIVE_ERRNOS})\b(?!:)`);
 /** `StorageNotAnsweringError` and `projectDataMissingMessage`, from a brain whose code did not cross. */
 const STORAGE_SENTENCE = /\bcan't read .+ right now: it is not answering\.|\bThe project folder .+ isn't there\. Plug its drive in\b|\bdata for this project is missing from\b/;
 

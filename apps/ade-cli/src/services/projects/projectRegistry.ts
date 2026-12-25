@@ -1072,8 +1072,12 @@ export class ProjectRegistry {
    * record is re-keyed; the old id is kept as an alias (in its own file, for
    * the same reason as the identity files) so links made before the move
    * still find the project. The database identity moves with it.
+   *
+   * The alias is stored first: when it can't be, the list keeps the old folder
+   * and the caller can try again. A caller that never does passes
+   * `listAnyway`: the list is changed all the same, then the error is thrown.
    */
-  relocate(oldRoots: string[], newRoot: string): ProjectRecord {
+  relocate(oldRoots: string[], newRoot: string, options: { listAnyway?: boolean } = {}): ProjectRecord {
     // The old folder is gone by now, so it can't be resolved to its real
     // path: match every spelling the caller knew (`/tmp` and `/private/tmp`).
     const oldCandidates = oldRoots.map((root) => path.resolve(root));
@@ -1085,6 +1089,7 @@ export class ProjectRegistry {
     // Outside the lock: it can start git, which can take seconds. The new
     // folder's origin first, as in `add`.
     const knownOrigin = currentOriginForSave(newNormalized, this.read().projects.find(isOld)?.gitOriginUrl ?? null);
+    let aliasError: unknown = null;
     const { next, oldId } = this.mutate("relocate", { projectId: newId, rootPath: newNormalized }, (file) => {
       const index = file.projects.findIndex(isOld);
       const existing = index >= 0 ? file.projects[index]! : null;
@@ -1108,10 +1113,21 @@ export class ProjectRegistry {
         (record, i) => i !== index && record.projectId !== newId,
       );
       projects.splice(index >= 0 ? Math.min(index, projects.length) : projects.length, 0, relocated);
-      return {
-        file: { ...file, projects },
-        result: { next: relocated, oldId: existing?.projectId ?? oldCandidateIds[0]! },
-      };
+      const oldId = existing?.projectId ?? oldCandidateIds[0]!;
+      try {
+        this.updateAliases((aliases) => {
+          for (const [from, to] of Object.entries(aliases)) {
+            if (to === oldId) aliases[from] = newId;
+          }
+          aliases[oldId] = newId;
+          delete aliases[newId];
+          return true;
+        });
+      } catch (error) {
+        if (!options.listAnyway) throw error;
+        aliasError = error;
+      }
+      return { file: { ...file, projects }, result: { next: relocated, oldId } };
     });
     this.forgetDatabaseIdentity(oldId);
     this.recordDatabaseIfPresent(newId, newNormalized);
@@ -1121,14 +1137,7 @@ export class ProjectRegistry {
       // The key in the project brings a copy of its settings at the next open.
       forwardLogToSentry("warn", "project_home.relocate_failed", { code: (error as NodeJS.ErrnoException).code ?? null, error });
     }
-    this.updateAliases((aliases) => {
-      for (const [from, to] of Object.entries(aliases)) {
-        if (to === oldId) aliases[from] = newId;
-      }
-      aliases[oldId] = newId;
-      delete aliases[newId];
-      return true;
-    });
+    if (aliasError) throw aliasError;
     return withCanonicalOrigin(next);
   }
 

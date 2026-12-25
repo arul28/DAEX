@@ -140,13 +140,14 @@ describe("firstLoadRetry", () => {
     ["damaged data a query met", "disk I/O error (sqlite_ioerr_short_read) [sql=select 1]", 1_000],
     ["damaged data an older brain could not open", "db_open_failed: DAEX could not open the project data store (sqlite_ioerr).", 1_000],
     ["a socket that failed with a drive's errno", 'Internal error. Details: {"errorCode":"EHOSTDOWN","syscall":"connect"}', 1_000],
+    ["a socket's errno kept as the code", overWeb("EHOSTDOWN", "Sync failed: connect EHOSTDOWN 10.0.0.2:8787"), 1_000],
     // The other KQ event: a window whose project was still opening.
     ["a project that never opens", "Local runtime project is not available for this window.", 60_000],
-  ])("still files an issue for %s", async (_name, message, reportedWithinMs) => {
+  ])("still files an issue for %s", async (_name, failure, reportedWithinMs) => {
     const stop = runFirstLoadWithRetry({
       surface: "sessions",
       targetId: null,
-      load: async () => { throw new Error(message); },
+      load: async () => { throw failure instanceof Error ? failure : new Error(failure); },
     });
     try {
       await vi.advanceTimersByTimeAsync(reportedWithinMs / 10);
