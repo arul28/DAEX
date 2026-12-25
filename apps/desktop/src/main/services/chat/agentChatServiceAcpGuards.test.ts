@@ -359,8 +359,10 @@ describe("Antigravity chats", () => {
     expect(ofType("system_notice").at(-1)?.message).toContain(offline.providerModelId);
     // A full id moves the chat to the provider that owns it, but a saved key brings its model and moves nothing.
     expect((await create("openai/gpt-5.5")).provider).toBe("codex");
-    const onKeyByFullId = await service.createSession({ laneId: "lane-1", provider: "qwen", model: "openai/gpt-5.5", credentialId: "key-1" });
-    expect([onKeyByFullId.provider, onKeyByFullId.model]).toEqual(["qwen", "openai/gpt-5.5"]);
+    for (const name of [{ model: "openai/gpt-5.5" }, { model: "", modelId: "openai/gpt-5.5" }]) {
+      const onKeyByFullId = await service.createSession({ laneId: "lane-1", provider: "qwen", ...name, credentialId: "key-1" });
+      expect([onKeyByFullId.provider, onKeyByFullId.model]).toEqual(["qwen", "openai/gpt-5.5"]);
+    }
 
     // The list could not be read now: the agent's own list decides before the first turn.
     readList.mockResolvedValue(false);

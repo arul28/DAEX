@@ -68998,7 +68998,8 @@ export function createAgentChatService(args: {
     }
 
     let effectiveProvider: AgentChatProvider = provider;
-    let normalizedModel = normalizedInputModel;
+    // The model of a saved key keeps the full name that was asked for, not the short one in another provider's list.
+    let normalizedModel = resolvedModelId ? normalizedInputModel : rawModel.trim() || rawModelId || normalizedInputModel;
     // A custom provider names its harness. A model id that ADE's registry
     // files under another provider (GPT served by OpenCode Go, run in Claude
     // Code) must not re-route the chat to that provider's harness.

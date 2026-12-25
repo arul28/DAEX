@@ -695,26 +695,25 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
   const leadsIntoData = (folder: string, place: string): boolean =>
     disk.realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
   const namesData = (folder: string): boolean => [folder, ...disk.realPlaces(folder, "")].some((place) => ADE_DIR_ARGUMENT.test(place));
-  const embedded = (folder: string): boolean => disk.insideEmbeddedRepository(folder);
+  // Many programs read the folder they run in when no argument names one.
+  const refused = (folder: string): boolean => leadsIntoData(folder, "") || disk.insideEmbeddedRepository(folder);
   const outsideData = !namesData(start);
-  if (embedded(start)) return true;
+  if (refused(start)) return true;
   let folders = [start];
   for (const words of segments) {
     const program = programName(words[0]) ?? "";
     const args = words.slice(1).map((word) => word.text);
     // Only a shell knows `~+`, `~-` and `~name`.
     if (args.some((word) => /^~[^\\/]/.test(word))) return true;
+    const movesShell = FOLDER_PROGRAMS.has(program);
+    const entered = movesShell ? disk.afterCd(folders, args[0]) : program === "git" ? foldersOfGit(folders, args, disk) : folders;
+    if (!entered || entered.some(refused)) return true;
+    // Git reads the files that its options name from the folder of its last `-C`.
     const places = placesIn(args);
-    if (folders.some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
-    let entered: string[] | null = [];
-    if (FOLDER_PROGRAMS.has(program)) {
-      entered = disk.afterCd(folders, args[0]);
-      if (outsideData && entered?.some(namesData)) return true;
-      folders = entered ?? folders;
-    } else if (program === "git") {
-      entered = foldersOfGit(folders, args, disk);
-    }
-    if (!entered || entered.some(embedded)) return true;
+    if ([...new Set([...folders, ...entered])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    if (!movesShell) continue;
+    if (outsideData && entered.some(namesData)) return true;
+    folders = entered;
   }
   return false;
 }

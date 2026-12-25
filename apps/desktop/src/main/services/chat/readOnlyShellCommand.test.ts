@@ -433,8 +433,8 @@ describe("folders on disk", () => {
 
   // A project can hold a folder that git takes for a repository, with a `config` that names a program to run.
   const project = path.join(cwd, "project");
-  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
-  for (const file of [".git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
+  for (const folder of ["src", ".git", "bare/objects", "bare/refs", "bare/src", "worktree", "nested/.git"]) fs.mkdirSync(path.join(project, folder), { recursive: true });
+  for (const file of [".git/HEAD", "nested/.git/HEAD", "bare/HEAD", "worktree/HEAD", "worktree/commondir"]) fs.writeFileSync(path.join(project, file), "ref: refs/heads/main\n");
   fs.symlinkSync(path.join(project, "bare", "src"), path.join(project, "link"), "junction");
   // A link of the project can also lead into DAEX's data.
   for (const folder of [".ade/secrets", ".ade/worktrees/other"]) {
@@ -442,6 +442,7 @@ describe("folders on disk", () => {
     fs.writeFileSync(path.join(cwd, folder, "key"), "x");
     fs.symlinkSync(path.join(cwd, folder), path.join(project, path.basename(folder)), "junction");
   }
+  fs.symlinkSync(path.join(cwd, ".ade/secrets"), path.join(project, "nested", "notes"), "junction");
 
   it.each([
     ["git status", true],
@@ -470,6 +471,11 @@ describe("folders on disk", () => {
     ["grep -nfsecrets/key src/a.ts", false],
     ["git blame -wSsecrets/key src/a.ts", false],
     ["rg -fsrc/words src", true],
+    // Git reads this file from the folder of its last `-C`.
+    ["git -C nested blame --contents=notes/key README", false],
+    ["git -C src -C ../nested blame --contents notes/key README", false],
+    ["git -C nested blame --contents=../other/key README", true],
+    ["git -C nested/notes log", false],
     // Only the shell knows these folders.
     ["cat ~+/secrets/key", false],
     ["cat ~-/key", false],
@@ -509,6 +515,10 @@ describe("folders on disk", () => {
     // `gh` runs git too.
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "bare"), root: project })).toBe(false);
     expect(shellCommandIsReadOnly("gh pr view 1", "bash", { cwd: path.join(project, "src"), root: project })).toBe(true);
+    // `rg` reads the folder it starts in, also when a link leads there.
+    for (const [folder, readOnly] of [["src", true], ["other", true], ["secrets", false], ["nested/notes", false]] as const) {
+      expect(shellCommandIsReadOnly("rg token", "bash", { cwd: path.join(project, folder), root: project }), folder).toBe(readOnly);
+    }
   });
 });
 
