@@ -8,8 +8,8 @@ import { Dialog, confirmDialog } from "../../ui/dialog";
 import { cleanupOrder, lastRunText, type DashLane } from "./cloudDashboardModel";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane } from "../../cloudLane/cloudLaneActions";
 import { CLOUD_LANE_JOB_RESULT_MS } from "../../cloudLane/deleteCloudLane";
-import { BORROWED_COMPUTER_GOES, borrowedLead } from "../../cloudLane/borrowedLead";
-import { borrowedRunnersWarningForCloudInstances, readBorrowersOnComputers } from "../../cloudLane/cloudRunnerDeleteNotice";
+import { BORROWED_COMPUTERS_GO, BORROWED_COMPUTER_GOES, borrowedLead } from "../../cloudLane/borrowedLead";
+import { borrowedRunnersWarningForCloudInstances } from "../../cloudLane/cloudRunnerDeleteNotice";
 import { refreshCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { BRAND } from "../../../../shared/brand";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
@@ -54,7 +54,9 @@ export function CloudFreeUpSpace({
     setBusy(true);
     // Each lane to delete is checked on its computer first: a delete warns only when work isn't on GitHub.
     const deletes = picked.filter((lane) => choices[lane.key] === "delete" && lane.instanceId);
-    const checks = await Promise.all(deletes.map(async (lane) => {
+    // One a chat borrowed holds no lane to check: the question says that what is only on it goes.
+    const borrowed = deletes.filter((lane) => lane.machine?.runnerChatId);
+    const checks = await Promise.all(deletes.filter((lane) => !borrowed.includes(lane)).map(async (lane) => {
       // Unknown warns like unpushed: a delete never assumes the work is safe.
       const state = await cloudLaneWorkState(lane.instanceId!).catch((error: unknown) => {
         console.warn("[cloud] lane work check failed", error instanceof Error ? error.message : String(error));
@@ -63,31 +65,38 @@ export function CloudFreeUpSpace({
       return { lane, unpushed: state?.unpushed ?? null };
     }));
     const risky = checks.filter((check) => check.unpushed !== false).map((check) => check.lane);
-    if (deletes.length) await readBorrowersOnComputers(deletes.map((lane) => lane.instanceId));
     const runnerWarning = borrowedRunnersWarningForCloudInstances(deletes.map((lane) => lane.instanceId));
     // A computer with no lane has no lane to delete or to keep.
     const noun = deletes.some((lane) => lane.noLane) ? "computer" : "lane";
     const keepsWork = risky.some((lane) => !lane.noLane)
       ? ` To keep the work, pick "Keep the lane, free its computer" instead: ${BRAND.NAME} pushes it first and keeps its chats.`
       : "";
+    const borrowedToo = borrowed.length ? ` Anything saved only on ${borrowed.map(laneDisplayName).join(", ")} is gone too.` : "";
     if (risky.length) {
       setBusy(false);
       const ok = await confirmDialog({
         title: risky.length === 1 ? `${laneDisplayName(risky[0]!)} has work that isn't on GitHub` : `${risky.length} ${noun}s have work that isn't on GitHub`,
         message: borrowedLead(
           runnerWarning,
-          `${risky.map(laneDisplayName).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it.${keepsWork}`,
+          `${risky.map(laneDisplayName).join(", ")}: ${BRAND.NAME} found unpushed work, or couldn't check. Deleting loses it.${keepsWork}${borrowedToo}`,
         ),
         confirmLabel: "Delete anyway",
         destructive: true,
       });
       if (!ok) return;
       setBusy(true);
-    } else if (runnerWarning) {
+    } else if (runnerWarning || borrowed.length) {
       setBusy(false);
+      // What a chat borrowed has no lane or chats of its own to go.
+      const own = deletes.filter((lane) => !borrowed.includes(lane));
+      const [its, computers] = own.length === 1 ? ["its", "computer"] : ["their", "computers"];
+      const goes = own.some((lane) => lane.noLane)
+        ? `The ${computers}${own.some((lane) => !lane.noLane) ? ", their lanes" : ""} and ${its} chats go.`
+        : `The ${own.length === 1 ? "lane" : "lanes"}, ${its} ${computers} and ${its} chats go.`;
+      const question = own.length ? borrowedLead(runnerWarning, `${goes}${borrowedToo}`) : borrowed.length === 1 ? BORROWED_COMPUTER_GOES : BORROWED_COMPUTERS_GO;
       const ok = await confirmDialog({
         title: deletes.length === 1 ? `Delete ${laneDisplayName(deletes[0]!)}?` : `Delete ${deletes.length} ${noun}s?`,
-        message: runnerWarning,
+        message: question,
         confirmLabel: deletes.length === 1 ? `Delete ${noun}` : `Delete ${deletes.length} ${noun}s`,
         destructive: true,
       });
@@ -103,7 +112,7 @@ export function CloudFreeUpSpace({
           ? await deleteCloudLane(lane.instanceId, { skipCheck: true })
           : await freeCloudLane(lane.instanceId);
         if (!done.ok) failed.push(`${laneDisplayName(lane)}: ${done.message}`);
-        else if ("chatsKept" in done && done.chatsKept) chatsLeft.push(laneDisplayName(lane));
+        else if ("chatsKept" in done && done.chatsKept && !borrowed.includes(lane)) chatsLeft.push(laneDisplayName(lane));
       } catch (error) {
         failed.push(`${laneDisplayName(lane)}: ${ipcErrorMessage(error) || "no answer"}`);
       }
@@ -152,16 +161,19 @@ export function CloudFreeUpSpace({
                 {lane.old ? <span className="kit-tag" data-tone="warn">Not used for a long time</span> : null}
               </div>
               <div className="adecd-fl-meta">{lastRunText(lane, now)}</div>
-              <div className="adecd-fl-safe">
-                {lane.work ? (
-                  <>
-                    <Mark state={lane.work.prState === "merged"} yes="Pull request merged" no={lane.work.prState ? `Pull request ${lane.work.prState}` : "No pull request"} />
-                    <Mark state={!lane.work.unpushed} yes="Nothing unpushed" no="Has unpushed work" />
-                  </>
-                ) : (
-                  <Mark state={null} yes="" no="" />
-                )}
-              </div>
+              {/* One a chat borrowed holds no lane: there is no work to say anything about. */}
+              {lane.machine?.runnerChatId ? null : (
+                <div className="adecd-fl-safe">
+                  {lane.work ? (
+                    <>
+                      <Mark state={lane.work.prState === "merged"} yes="Pull request merged" no={lane.work.prState ? `Pull request ${lane.work.prState}` : "No pull request"} />
+                      <Mark state={!lane.work.unpushed} yes="Nothing unpushed" no="Has unpushed work" />
+                    </>
+                  ) : (
+                    <Mark state={null} yes="" no="" />
+                  )}
+                </div>
+              )}
               <div className="adecd-fl-choices" role="radiogroup" aria-label={`What to do with ${laneDisplayName(lane)}`}>
                 <ChoiceButton on={choice === "keep"} onPick={() => set("keep")} title="Keep it" hint="Nothing changes." />
                 {lane.noLane ? null : (

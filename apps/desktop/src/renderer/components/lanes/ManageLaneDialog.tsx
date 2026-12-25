@@ -995,7 +995,7 @@ export function ManageLaneDialog({
               />
               {onlyCloud ? (
                 <>
-                  <CloudLaneDeleteNote count={cloudLanes.length} />
+                  <CloudLaneDeleteNote count={cloudLanes.length} keepChats={keepCloudChats} />
                   <KeepCloudChats laneIds={cloudLanes.map((lane) => lane.id)} binding={runtimePin} checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
                 </>
               ) : (
@@ -1009,7 +1009,7 @@ export function ManageLaneDialog({
               {cloudLanes.length ? (
                 <>
                   <p className="mt-2 text-xs text-muted-fg/80">
-                    {cloudLanes.map((lane) => lane.name).join(", ")} {cloudLanes.length === 1 ? `is a ${BRAND.CLOUD_NAME} lane. It goes` : `are ${BRAND.CLOUD_NAME} lanes. They go`} with {cloudLanes.length === 1 ? "its" : "their"} computer and chats; the choices below do not apply. If work there isn&apos;t on GitHub, {BRAND.NAME} shows it first.
+                    {cloudLanes.map((lane) => lane.name).join(", ")} {cloudLanes.length === 1 ? `is a ${BRAND.CLOUD_NAME} lane. It goes` : `are ${BRAND.CLOUD_NAME} lanes. They go`} with {cloudLanes.length === 1 ? "its" : "their"} {keepCloudChats ? (cloudLanes.length === 1 ? "computer; its chats stay in Work." : "computers; their chats stay in Work.") : (cloudLanes.length === 1 ? "computer and chats." : "computers and chats.")} The choices below do not apply. If work there isn&apos;t on GitHub, {BRAND.NAME} shows it first.
                   </p>
                   <KeepCloudChats laneIds={cloudLanes.map((lane) => lane.id)} binding={runtimePin} checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
                 </>
@@ -1125,12 +1125,18 @@ function DeletedLanesLink({ onBeforeNavigate }: { onBeforeNavigate: () => void }
  * (the computer goes), no Force delete. The delete itself warns once, only
  * when work on the computer isn't on GitHub.
  */
-function CloudLaneDeleteNote({ count }: { count: number }) {
+function CloudLaneDeleteNote({ count, keepChats }: { count: number; keepChats: boolean }) {
   const one = count === 1;
+  const goes = one ? "Deletes the lane" : `Deletes the ${count} lanes`;
+  const computers = one ? `its ${BRAND.CLOUD_NAME} computer` : `their ${BRAND.CLOUD_NAME} computers`;
+  const chats = one ? "its chats" : "their chats";
+  const there = one ? "that computer" : "those computers";
   return (
     <div className="space-y-1.5 text-xs leading-relaxed">
       <p className="text-red-200/80">
-        {one ? `Deletes the lane, its ${BRAND.CLOUD_NAME} computer and its chats.` : `Deletes the ${count} lanes, their ${BRAND.CLOUD_NAME} computers and their chats.`} Everything on {one ? "that computer" : "those computers"} goes for good.
+        {keepChats
+          ? `${goes} and ${computers}. ${one ? "Its" : "Their"} chats stay in Work. Everything else on ${there} goes for good.`
+          : `${goes}, ${computers} and ${chats}. Everything on ${there} goes for good.`}
       </p>
       <p className="text-muted-fg/80">
         If work there isn&apos;t on GitHub, {BRAND.NAME} shows it first and offers to push it.

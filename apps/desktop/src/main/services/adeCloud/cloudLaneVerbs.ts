@@ -445,7 +445,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
    * What a delete card says first: the computers these chats and CLI sessions borrowed, which go with them. Null when
    * none were, or when the account's computers can't be read (the card then asks without it).
    */
-  const borrowedLead = async (subject: "chat" | "session" | "lane", { chats, goes, sessionsOf, subagents = false }: {
+  const borrowedLead = async (subject: "chat" | "session" | "lane", { chats, goes, sessionsOf, subagents = false, computerId }: {
     chats: () => Promise<readonly CloudSavedChatRow[]>;
     /** The rows this delete names. */
     goes: (row: { sessionId: string; laneId: string | null; machineKey: string }) => boolean;
@@ -453,6 +453,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     sessionsOf: ReadonlyArray<{ laneId: string } | { machineKey: string }>;
     /** True: their subagents go too, wherever those work. */
     subagents?: boolean;
+    /** The computer that goes with everything on it. A chat that the server says lives on another one keeps what it borrowed. */
+    computerId?: string;
   }): Promise<string | null> => {
     try {
       const runners = (await deps.readMachines()).machines.filter((box) => box.runnerChatId && box.status !== "deleted" && box.state !== "deleting");
@@ -471,7 +473,10 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
           grew = true;
         }
       }
-      return cloudRunnerDeleteSentence(runners.filter((box) => going.has(box.runnerChatId!)), subject);
+      return cloudRunnerDeleteSentence(runners.filter((box) => {
+        const livesOn = computerId ? box.runnerChatInstanceIds ?? [] : [];
+        return livesOn.length ? livesOn.every((id) => id === computerId) : going.has(box.runnerChatId!);
+      }), subject);
     } catch (error) {
       logger.warn?.("cloud.delete_card_borrowed_read_failed", { error: getErrorMessage(error) });
       return null;
@@ -480,12 +485,13 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
 
   /** The same for a cloud computer deleted with everything on it: its lane's chats, and any other it saved. */
   const borrowedLeadOfComputer = (
-    computer: { machineKey: string | null; laneId: string | null },
+    computer: { instanceId?: string; machineKey: string | null; laneId: string | null },
     chats: () => Promise<readonly CloudSavedChatRow[]> = async () => (await readChats()).chats,
   ): Promise<string | null> => borrowedLead("lane", {
     chats,
     goes: (row) => (computer.laneId != null && row.laneId === computer.laneId) || sameMachineKey(row.machineKey, computer.machineKey),
     sessionsOf: [...(computer.laneId ? [{ laneId: computer.laneId }] : []), ...(computer.machineKey ? [{ machineKey: computer.machineKey }] : [])],
+    computerId: computer.instanceId,
   });
 
   /** A CLI or shell copy's row, among one computer's copies or the account's newest (`savedSessionRows`). */
@@ -671,7 +677,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         question: `Delete ${lane.name}?`,
         // The work check. What goes is on the answer.
         body: async () => {
-          const lead = borrowedLeadOfComputer({ machineKey: lane.computer?.machineKey ?? null, laneId: lane.laneId }, async () => chatRows);
+          const lead = borrowedLeadOfComputer({ instanceId, machineKey: lane.computer?.machineKey ?? null, laneId: lane.laneId }, async () => chatRows);
           work = await account.workState({ instanceId, instance });
           // Work not checked (a stopped Mac, a check that failed): what the account saved of the lane, which goes with it.
           const saved = work.unpushed === null && lane.backup
