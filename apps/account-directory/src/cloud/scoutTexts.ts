@@ -780,8 +780,8 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
   }
   const key = keyOf(body.key);
   if (!key) return fail("bad_request", "That text has no key.", 400);
-  // Once per setup: a question still open is asked on the next phone too, under the same key.
-  const photonKey = await keyedHash(env, "scout-texts.send", `${userId}:${row.turned_on_at}:${key}`) ?? key;
+  // Once per setup: a question still open is asked again on the next phone, or once texting is back from another scout, under the same key.
+  const photonKey = await keyedHash(env, "scout-texts.send", `${userId}:${row.set_up_at ?? row.turned_on_at}:${key}`) ?? key;
   const text = typeof body.text === "string" ? body.text.trim() : "";
   const contents: PhotonContent[] = [];
   let bytes: Uint8Array | null = null;

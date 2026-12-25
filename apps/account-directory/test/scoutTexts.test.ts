@@ -320,6 +320,11 @@ describe("texting a scout", () => {
     // Moving to another scout is a setup too.
     await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: OTHER_BOT, name: "Ada" }, NOW + 4 * MINUTE);
     expect((await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: OTHER_BOT })).body).toMatchObject({ at: w.settings.at(-1).value.at });
+    // And so is moving back: what this one still asks goes out again.
+    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: BOT, name: "Rex" }, NOW + 5 * MINUTE);
+    const back = await connect();
+    for (let tries = 0; tries < 2; tries += 1) expect(await send("answer-one", back.at)).toBe(200);
+    expect(w.said().filter((line) => line === "answer-one")).toHaveLength(5);
 
     // A setup cut off once the account was told leaves the last code working, under the new time.
     const cut = world();
