@@ -182,7 +182,8 @@ final class BotCloudStartController: ObservableObject {
     )
     // A connected brain still keeps an earlier message for the computer that
     // starts now: this one goes behind it there, never before it from here.
-    let followsOnBrain = hasActiveLaunch && phoneHeldIds.isEmpty && sync.hasLiveStartingBrain(bot)
+    let keepsEarlier = sync.startingBrainKeepsEarlier(bot)
+    let followsOnBrain = hasActiveLaunch && phoneHeldIds.isEmpty && keepsEarlier != nil
       && existingPending.contains { $0.failureMessage == nil }
 
     if view.kind == .cloud, view.fleetKey != nil, !view.live, !followsOnBrain {
@@ -249,9 +250,15 @@ final class BotCloudStartController: ObservableObject {
     let effectiveLaunchId = (hasActiveLaunch ? existingLaunchId : nil) ?? launchId
     // It keeps no message this phone holds, and none whose start failed: with a
     // new start each of those goes too, in the order on screen (the brain takes
-    // one id once).
-    var outgoing = (hasActiveLaunch ? [] : existingPending)
-      .filter { $0.id == sendId || $0.failureMessage != nil || phoneHeldIds.contains($0.id) }
+    // one id once). The earlier ones go again too when the brain that keeps them
+    // is away: the account's queue takes one id once, from whichever brain.
+    let resendsEarlier = followsOnBrain && keepsEarlier == false
+    var outgoing = existingPending
+      .filter {
+        $0.id == sendId || (hasActiveLaunch
+          ? resendsEarlier && $0.failureMessage == nil
+          : $0.failureMessage != nil || phoneHeldIds.contains($0.id))
+      }
       .map { (id: $0.id, text: $0.id == sendId ? text : $0.text) }
     if !outgoing.contains(where: { $0.id == sendId }) { outgoing.append((id: sendId, text: text)) }
     guard store.noteFirstMessageSent(text, for: bot.id, launchId: effectiveLaunchId, clientSendId: sendId) else {

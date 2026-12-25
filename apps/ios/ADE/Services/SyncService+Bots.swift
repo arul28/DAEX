@@ -1353,13 +1353,14 @@ extension SyncService {
     set { UserDefaults.standard.set(newValue, forKey: "ade.bots.startMachineKeys") }
   }
 
-  /// Whether the brain that keeps this new cloud scout's first messages is
-  /// connected; when that one is not known, whether any other than the scout's
-  /// own computer is.
-  func hasLiveStartingBrain(_ bot: BotSummary) -> Bool {
+  /// Whether the brain that takes this new cloud scout's next first message
+  /// keeps the earlier ones: false when that one is away or not known. Nil when
+  /// no brain but the scout's own computer is connected.
+  func startingBrainKeepsEarlier(_ bot: BotSummary) -> Bool? {
     let ownKey = botHomeView(bot).fleetKey
     let brains = liveBotsBrains().filter { $0 != ownKey }
-    return botStartMachineKeys[bot.id].map(brains.contains) ?? !brains.isEmpty
+    guard !brains.isEmpty else { return nil }
+    return botStartMachineKeys[bot.id].map(brains.contains) ?? false
   }
 
   /// One call to the brain that keeps a new cloud scout's first messages, never
