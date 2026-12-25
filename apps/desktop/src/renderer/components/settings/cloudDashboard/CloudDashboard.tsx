@@ -82,7 +82,6 @@ import {
 } from "./cloudDashboardModel";
 import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffered, cloudLaneLifeAvailable } from "../../cloudLane/cloudLaneActions";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm, useCloudLaneDeletes, type CloudLaneDeletePhase } from "../../cloudLane/deleteCloudLane";
-import { useKnownCloudChatIds } from "../../../state/knownCloudChat";
 import { cloudLaneJobFor, cloudLaneJobVisible, refreshCloudLanesWithoutComputer, useCloudLaneJobs, useCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { CloudLaneJobCard } from "../../cloudLane/CloudLaneJobCard";
 import { cloudLaneJobPresentation } from "../../cloudLane/cloudLaneJobPresentation";
@@ -190,18 +189,17 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   const jobs = useCloudLaneJobs(cloudLaneLifeAvailable());
   const deletes = useCloudLaneDeletes();
 
-  const cloudChatIds = useKnownCloudChatIds(list.flatMap((machine) => machine.runnerChatId ?? []));
   // A lane whose delete went through leaves at once, before the next read of the list.
   const lanes = useMemo(() => {
-    const cloudChatRunnerIds = new Set(list.flatMap((machine) => (machine.runnerChatId && cloudChatIds.has(machine.runnerChatId) ? [machine.instanceId] : [])));
-    return dashLanes({ machines: list, account, without, now, cloudChatRunnerIds }).filter((lane) => !lane.instanceId || deletes.get(lane.instanceId) !== "deleted");
-  }, [list, account, without, now, deletes, cloudChatIds]);
+    return dashLanes({ machines: list, account, without, now }).filter((lane) => !lane.instanceId || deletes.get(lane.instanceId) !== "deleted");
+  }, [list, account, without, now, deletes]);
   // A Stop now or Start asked for here or in a lane's header reads from the click.
   const pendingVersion = useCloudLanePendingVersion();
   /** A lane's row says where its size change, its delete, or a stop or start just asked for is, in place. */
   const rowStatus = useCallback((lane: DashLane): RowStatus | null => {
     const deleting = lane.instanceId ? deletes.get(lane.instanceId) : undefined;
-    if (deleting) return deleteRowStatus(deleting);
+    // Nothing is checked on a borrowed computer: its question is open.
+    if (deleting && !(deleting === "checking" && lane.machine?.runnerChatId)) return deleteRowStatus(deleting);
     if (!lane.instanceId) return null;
     const job = cloudLaneJobFor(jobs, { instanceId: lane.instanceId, laneId: lane.machine?.lane?.laneId ?? null });
     if (job) return jobRowStatus(job, account);

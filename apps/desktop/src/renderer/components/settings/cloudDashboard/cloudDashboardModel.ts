@@ -150,8 +150,6 @@ export function dashLanes(input: {
   account: CloudAccountState | null;
   without: readonly CloudLaneWithoutComputer[];
   now: number;
-  /** Runner instance ids whose owning chat runs on another DAEX Cloud computer. */
-  cloudChatRunnerIds?: ReadonlySet<string> | null;
 }): DashLane[] {
   const tiers = cloudTiers(cloudCatalogOf(input.account));
   const words = cloudUnitWords(input.account);
@@ -164,7 +162,7 @@ export function dashLanes(input: {
   const priceOf = (machine: CloudLaneMachine, tier: CloudTier | null, mac: boolean): DashLane["price"] => {
     if (!priced) return null;
     const listed = cloudComputerPriceOf(input.account, machine.instanceId);
-    const reasonOpts = input.cloudChatRunnerIds?.has(machine.instanceId) ? { cloudChatRunner: true } : undefined;
+    const reasonOpts = machine.runnerChatInstanceIds?.length ? { cloudChatRunner: true } : undefined;
     if (listed && mac) {
       const now = cloudMacPricePerMinute(listed);
       return { text: cloudPriceNowText(now, view, words, "minute"), reason: cloudFullPriceReasonLine(now, view, reasonOpts), full: now.now === "full" };

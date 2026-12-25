@@ -14,7 +14,7 @@ import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
 import { borrowedComputerName, borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
 import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
-import { borrowedRunnersWarningForCloudInstances, readBorrowersOnComputers } from "./cloudRunnerDeleteNotice";
+import { borrowedRunnersWarningForCloudInstances } from "./cloudRunnerDeleteNotice";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -78,6 +78,8 @@ export const CLOUD_LANE_JOB_RESULT_MS = 0;
  * that isn't on GitHub (or ADE couldn't check), it warns first, with "Push all
  * work to GitHub" and "Delete anyway". `keepChats` keeps the saved chats on
  * ADE Cloud to read later; the confirm that `askFirst` shows offers it too.
+ * A computer a chat borrowed holds no lane and no chats: its one question says
+ * what goes, and nothing is checked.
  *
  * One flow with feedback from the click: on an awake computer the work check
  * starts at once, and the question (`askFirst`) shows at the same moment
@@ -148,13 +150,12 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     // saved backups without waking unless the person clicks "Wake & check".
     const laneComputer = adeCloudLaneComputersNow().find((computer) => computer.instanceId === instanceId) ?? null;
     const awake = laneComputer?.state === "running";
-    let checking: Promise<CloudLaneWorkState> | null = awake || !input.askFirst ? readWork() : null;
+    const borrowed = adeCloudRunnersNow().find((computer) => computer.instanceId === instanceId);
+    let checking: Promise<CloudLaneWorkState> | null = !borrowed && (awake || !input.askFirst) ? readWork() : null;
     // The account named the computer with no lane on it: the words and the chats' choice are about the computer alone.
     const noLane = !laneComputer && adeCloudCloudComputersNow().some((computer) => computer.instanceId === instanceId && !computer.hasLane);
     // The chats that moved took what they borrowed with them, and the others stay.
-    if (!input.onlyChats) await readBorrowersOnComputers([instanceId]);
     const runnerWarning = input.onlyChats ? null : borrowedRunnersWarningForCloudInstances([instanceId]);
-    const borrowed = adeCloudRunnersNow().find((computer) => computer.instanceId === instanceId);
     const unnamed = borrowed && laneName === borrowedComputerName(null, borrowed.os);
     if (input.askFirst) {
       const { confirmed, checked } = await checkboxConfirmDialog({
@@ -176,7 +177,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       keepChats = checked.keepChats === true;
     }
 
-    for (;;) {
+    while (!borrowed) {
       progress("Checking for work that isn't on GitHub…");
       checking ??= readWork();
       const work = await checking;
@@ -283,7 +284,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     if (!done.ok) return fail(new Error(done.message));
     deleted = true;
     setDeletePhase(instanceId, "deleted");
-    const { chatsKept } = done;
+    const chatsKept = done.chatsKept && !borrowed;
     showToast({
       id: toastId,
       tone: chatsKept && !keepChats ? "warning" : "success",
