@@ -172,10 +172,17 @@ extension CloudLaneActions {
         toast = ADEToastMessage(text: "Couldn't delete the computer", kind: .failure, detail: "Sign in to \(Brand.name), then try again.")
         return
       }
-      let instance = sync.cloudServerInstances.first { $0.id == lane.instanceId }
-      let machineKey = instance?.machineKey
-      // The server's list names no scout, and the row may be one the phone hasn't read.
-      if !lane.borrowed, let refusal = await cloudScoutDeleteRefusal(instanceId: lane.instanceId, machineKey: machineKey, botId: instance?.botId) {
+      // The computer's own row says whose it is: the refusal's list names no scout, and the phone's may not have it.
+      let instance: CloudServerInstance
+      do {
+        instance = try await client.instance(lane.instanceId)
+      } catch {
+        ADEHaptics.error()
+        toast = ADEToastMessage(text: "Couldn't delete the computer", kind: .failure, detail: cloudServerFailureMessage(error))
+        return
+      }
+      let machineKey = instance.machineKey
+      if !instance.isBorrowed, let refusal = await cloudScoutDeleteRefusal(instanceId: lane.instanceId, machineKey: machineKey, botId: instance.botId) {
         ADEHaptics.error()
         toast = ADEToastMessage(text: "Couldn't delete the computer", kind: .failure, detail: refusal)
         return
@@ -304,6 +311,11 @@ struct CloudComputerLimitSheet: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
       }
       .scrollIndicators(.hidden)
+      // Which rows are a scout's: the phone's lists can be older than the refusal.
+      .task {
+        syncService.refreshCloudServerIfStale(force: true)
+        await BotsStore.shared.loadOnce()
+      }
       // A picked way's step opens below the tiles: bring it up so its button shows.
       .onChange(of: way) { _, picked in
         guard picked != nil else { return }
