@@ -317,7 +317,7 @@ const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "
  * that waits for a sign-in. One that failed before its lane was there still makes it: a Retry goes on with it.
  */
 const setsUpLane = (snapshot: ChatLaunchSnapshot): boolean => {
-  if (snapshot.phase === "failed") return snapshot.stages.some((stage) => stage.id === "checkout" && stage.status !== "done" && stage.status !== "skipped");
+  if (snapshot.phase === "failed") return !snapshot.laneCreated;
   return !TERMINAL.has(snapshot.phase) && !snapshot.agentStarted
     && snapshot.stages.some((stage) => (stage.id === "checkout" || stage.id === "environment") && (stage.status === "pending" || stage.status === "running"));
 };

@@ -1345,26 +1345,50 @@ extension SyncService {
     }
   }
 
+  /// The computer whose brain took a new cloud scout's first message, by scout
+  /// id: it keeps that scout's messages until the scout's own computer is up.
+  /// Stored, so that a later message finds it after a restart of the app.
+  private var botStartMachineKeys: [String: String] {
+    get { UserDefaults.standard.dictionary(forKey: "ade.bots.startMachineKeys") as? [String: String] ?? [:] }
+    set { UserDefaults.standard.set(newValue, forKey: "ade.bots.startMachineKeys") }
+  }
+
+  /// Whether the brain that keeps this new cloud scout's first messages is
+  /// connected; when that one is not known, whether any other than the scout's
+  /// own computer is.
+  func hasLiveStartingBrain(_ bot: BotSummary) -> Bool {
+    let ownKey = botHomeView(bot).fleetKey
+    let brains = liveBotsBrains().filter { $0 != ownKey }
+    return botStartMachineKeys[bot.id].map(brains.contains) ?? !brains.isEmpty
+  }
+
   /// One call to the brain that keeps a new cloud scout's first messages, never
   /// the scout's own computer (`ownKey`), which knows nothing of them. Nil when
-  /// no such brain is connected. This phone forgets which one it was when it
-  /// restarts: a cancel then goes to each connected brain, and does nothing on
-  /// one that keeps no message.
+  /// no such brain is connected. A cancel goes to every connected brain: more
+  /// than one can keep a message (the first was away for a while), and it does
+  /// nothing on one that keeps none.
   private func callStartingBrain(
     _ bot: BotSummary, ownKey: String?, method: String, payload: [String: Any],
     timeoutNanoseconds: UInt64?, disconnectOnTimeout: Bool
   ) async throws -> Any? {
-    var brains = liveBotsBrains().filter { $0 != ownKey }
-    if let known = botStartMachineKeys[bot.id], brains.contains(known) { brains = [known] }
-    guard let first = brains.first else { return nil }
+    let brains = liveBotsBrains().filter { $0 != ownKey }
+    guard let brain = brains.first(where: { $0 == botStartMachineKeys[bot.id] }) ?? brains.first else { return nil }
     if method == "chat.startScout" {
-      botStartMachineKeys[bot.id] = first
-    } else {
-      for other in brains.dropFirst() {
-        _ = try? await sendBotsCall(payload, fleetKey: other, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
+      botStartMachineKeys[bot.id] = brain
+      return try await sendBotsCall(payload, fleetKey: brain, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
+    }
+    var answer: Any?
+    var failure: Error?
+    for key in [brain] + brains.filter({ $0 != brain }) {
+      do {
+        let taken = try await sendBotsCall(payload, fleetKey: key, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
+        answer = answer ?? taken
+      } catch {
+        failure = failure ?? error
       }
     }
-    return try await sendBotsCall(payload, fleetKey: first, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
+    if let failure { throw failure }
+    return answer
   }
 
   /// Decodes a `bots.call` answer.

@@ -174,10 +174,15 @@ final class BotCloudStartController: ObservableObject {
 
     let existingPending = store.pendingFirstMessages(for: bot.id)
     let phoneHeldIds = Set(store.heldFirstMessages(for: bot.id).map(\.id))
+    let existingLaunchId = activeLaunchRecord?.launchId ?? existingPending.compactMap(\.launchId).first
+    let hasActiveLaunch = !retryingFailed && !launchHadFailed && (
+      activeLaunchRecord?.inProgress == true
+        || activeLaunchRecord?.reachedRunning == true
+        || (existingLaunchId != nil && existingPending.contains { $0.failureMessage == nil })
+    )
     // A connected brain still keeps an earlier message for the computer that
     // starts now: this one goes behind it there, never before it from here.
-    let followsOnBrain = sync.hasLiveBotsBrain && !retryingFailed && phoneHeldIds.isEmpty
-      && (activeLaunchRecord?.inProgress == true || activeLaunchRecord?.reachedRunning == true)
+    let followsOnBrain = hasActiveLaunch && phoneHeldIds.isEmpty && sync.hasLiveStartingBrain(bot)
       && existingPending.contains { $0.failureMessage == nil }
 
     if view.kind == .cloud, view.fleetKey != nil, !view.live, !followsOnBrain {
@@ -199,13 +204,6 @@ final class BotCloudStartController: ObservableObject {
       await wakeForHeldMessage(bot: bot, sync: sync, store: store, setPhase: setPhase)
       return
     }
-
-    let existingLaunchId = activeLaunchRecord?.launchId ?? existingPending.compactMap(\.launchId).first
-    let hasActiveLaunch = !retryingFailed && !launchHadFailed && (
-      activeLaunchRecord?.inProgress == true
-        || activeLaunchRecord?.reachedRunning == true
-        || (existingLaunchId != nil && existingPending.contains { $0.failureMessage == nil })
-    )
 
     // While a start runs, a message waits where the earlier ones wait: behind
     // those this phone holds, also when a brain has connected since.
