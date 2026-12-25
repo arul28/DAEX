@@ -347,6 +347,8 @@ struct CloudMachineSizeCard: View {
 /// lane's saved work. Its size and caches are the cards above.
 struct CloudMachineControls: View {
   @ObservedObject var store: CloudPaneStore
+  /// An open delete question names each borrowed computer, and one can arrive after the question.
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   /// The phone's own account read: a connected machine's copy (`store.account`)
   /// carries that machine's country, so ads are never read from it.
   @ObservedObject private var accountStore = AccountCloudStore.shared
