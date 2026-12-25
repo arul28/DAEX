@@ -14,10 +14,14 @@ extension DriverRuntime {
     /// any layer: an Open panel at layer 0 lost Escape to the app's main
     /// window and stayed up, with the app modal behind it.
     static func keyTarget(in laneWindows: [DesktopWindow]) -> DesktopWindow? {
+        laneWindows.last { !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }
+            ?? visibleKeyTarget(in: laneWindows) ?? laneWindows.first
+    }
+
+    /// `keyTarget` with no preference for the system panel, and nil when the lane has no
+    /// visible window: a real key goes to no window that nobody sees.
+    static func visibleKeyTarget(in laneWindows: [DesktopWindow]) -> DesktopWindow? {
         let visible = laneWindows.filter { !$0.minimized }
-        if let openSavePanel = visible.last(where: { WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }) {
-            return openSavePanel
-        }
         // Every app on the display of a Cloud Mac is listed: one that the lane does not
         // hold, or its sheet, gets no key that names no target while the lane holds
         // another one that is visible. An alert is listed only for an app of the lane
@@ -26,7 +30,32 @@ extension DriverRuntime {
         return visible.last { window in
             guard let parent = window.sheetOf else { return window.layer >= WindowLayerPolicy.modalPanel }
             return held.contains { $0.id == parent }
-        } ?? held.first ?? laneWindows.first
+        } ?? held.first ?? visible.first
+    }
+
+    /// The system Open or Save panel that an element is in: its window is one, or shows what
+    /// one draws. Nil for any other window, also while a panel is open beside it.
+    func openSavePanel(around record: ObservedElement, in laneWindows: [DesktopWindow]) -> DesktopWindow? {
+        let panels = laneWindows.filter { !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId) }
+        guard !panels.isEmpty, let window = laneWindows.first(where: { $0.id == record.windowId }) else { return nil }
+        if let own = panels.first(where: { $0.id == window.id }) { return own }
+        let service = windows.panelService(
+            behind: WindowHitCandidate(pid: window.pid, frame: window.frame, minimized: window.minimized, windowId: window.id)
+        )
+        return service.flatMap { service in panels.last { $0.pid == service.pid } }
+    }
+
+    /// An observed element, unless its window left the lane since: a handle outlives a
+    /// release of the window, and a claim of it by another lane.
+    func current(
+        _ target: (element: AXUIElement, record: ObservedElement), laneId: String
+    ) throws -> (element: AXUIElement, record: ObservedElement) {
+        guard let windowId = target.record.windowId, windows.ownership.owner(ofWindow: Int(windowId)) != laneId,
+              windows.listWindows(laneId: laneId, windowIds: [windowId]).isEmpty else { return target }
+        throw DriverError(
+            code: DriverErrorCode.handleExpired,
+            message: "The window of this \(target.record.role) is no longer on the lane. Observe again and use a fresh handle."
+        )
     }
 
     /// The element's window becomes its app's key window, unless another window

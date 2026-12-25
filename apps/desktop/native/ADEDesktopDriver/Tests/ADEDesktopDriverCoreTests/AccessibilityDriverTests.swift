@@ -337,6 +337,36 @@ final class AccessibilityDriverTests: XCTestCase {
         }
     }
 
+    /// The keys of an app go to its key window. A field of another window took the focus of
+    /// its own, and the text went to the window of the user.
+    func testANativeFieldGetsKeysOnlyInTheKeyWindow() throws {
+        let app = NSApplication.shared
+        func type(_ web: WebKitWindow, _ makeKeyWindow: @escaping () -> Void) throws {
+            try web.driver.type(web.element, record: web.record, text: "secret", clear: false, makeKeyWindow: makeKeyWindow)
+        }
+        // The value of a field needs no keyboard.
+        let native = try WebKitWindow(isWebKit: false)
+        native.field.setAccessibilityValue("my ")
+        app.setAccessibilityFocusedWindow(WebKitWindow.Node())
+        try type(native) {}
+        XCTAssertEqual(native.field.accessibilityValue() as? String, "my secret")
+        XCTAssertEqual(native.field.focusWrites, 0)
+        // When nobody loses the keyboard, a Return can follow: it must not replace the text.
+        try type(native) { app.setAccessibilityFocusedWindow(native.window) }
+        XCTAssertEqual(native.field.accessibilityValue() as? String, "my secretsecret")
+        XCTAssertTrue(native.field.focused)
+        XCTAssertEqual(native.field.accessibilitySelectedTextRange(), NSRange(location: 15, length: 0))
+
+        // A field with no value to set, which the app names as focused, as Chromium does.
+        let keys = try WebKitWindow(isWebKit: false)
+        keys.field.takesValue = false
+        app.setAccessibilityApplicationFocusedUIElement(keys.field)
+        app.setAccessibilityFocusedWindow(WebKitWindow.Node())
+        var asked = 0
+        assertKeyboardRefused { try type(keys) { asked += 1 } }
+        XCTAssertEqual([asked, keys.field.focusWrites], [1, 0])
+    }
+
     /// The check before a pointer click made its own list of windows. So the
     /// click pressed a panel that another app had just opened, the window of
     /// another lane counted as a cover, and a popover covered its own field.
@@ -581,6 +611,7 @@ private final class WebKitWindow {
         var showsFocus: () -> Bool = { true }
         var focusWrites = 0
         var takesFocus = true
+        var takesValue = true
         var presses = 0
         var confirms = 0
         /// Counts down on each read, then the element has the focus.
@@ -605,7 +636,11 @@ private final class WebKitWindow {
 
         // AppKit asks both whether the focus is settable.
         override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
-            selector == #selector(setAccessibilityFocused(_:)) ? takesFocus : selector != #selector(setAccessibilitySelectedText(_:))
+            switch selector {
+            case #selector(setAccessibilityFocused(_:)): return takesFocus
+            case #selector(setAccessibilityValue(_:)): return takesValue
+            default: return selector != #selector(setAccessibilitySelectedText(_:))
+            }
         }
 
         override func accessibilityPerformPress() -> Bool {
@@ -626,7 +661,11 @@ private final class WebKitWindow {
 
         @available(macOS, deprecated: 10.10)
         override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
-            attribute == .focused ? takesFocus : super.accessibilityIsAttributeSettable(attribute)
+            switch attribute {
+            case .focused: return takesFocus
+            case .value: return takesValue
+            default: return super.accessibilityIsAttributeSettable(attribute)
+            }
         }
     }
 

@@ -242,7 +242,7 @@ extension WindowControl {
             guard let placement = placement(forLane: record.laneId) else { continue }
             guard let window = live[windowId] else {
                 // The window is gone; so is its ownership.
-                ownership.unpark(windowId: record.windowId)
+                forgetEnded(windowId: windowId, laneId: record.laneId)
                 touchedLanes.insert(record.laneId)
                 continue
             }

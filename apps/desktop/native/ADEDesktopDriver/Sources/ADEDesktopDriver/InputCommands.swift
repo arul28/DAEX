@@ -162,7 +162,7 @@ extension DriverRuntime {
             let (text, target) = TypeCommand.split(payload)
             let (element, record) = TypeCommand.hasTarget(target)
                 ? try resolve(laneId: laneId, payload: target)
-                : try accessibility.focusedElementInNewestObservation(laneId: laneId)
+                : try current(accessibility.focusedElementInNewestObservation(laneId: laneId), laneId: laneId)
             let paceMs = TypeCommand.paceMs(payload)
             // Paced typing pumps the run loop between keys; held like a drag,
             // so no other request moves focus or input in the middle of it.
@@ -215,19 +215,14 @@ extension DriverRuntime {
             }
             let pid: pid_t
             var resolvedIndex: JSONValue = .null
-            if let resolved = try? resolve(laneId: laneId, payload: payload) {
-                let resolvedWindow = allLaneWindows.first { $0.id == resolved.1.windowId }
-                let targetsPanelOrSheet = resolved.1.pid == activeOpenSavePanel?.pid
-                    || WindowLayerPolicy.isOpenSavePanelService(bundleId: resolvedWindow?.bundleId)
-                    || resolvedWindow?.sheetOf != nil
-                    || (resolvedWindow?.layer ?? 0) >= WindowLayerPolicy.modalPanel
-                pid = (targetsPanelOrSheet ? activeOpenSavePanel?.pid : nil) ?? resolved.1.pid
-                resolvedIndex = .int(resolved.1.index)
+            if hasTarget(payload) {
+                // A named target that is gone is an error, as for a scroll: its key
+                // answered the dialog of another window.
+                let (_, record) = try resolve(laneId: laneId, payload: payload)
+                pid = openSavePanel(around: record, in: allLaneWindows)?.pid ?? record.pid
+                resolvedIndex = .int(record.index)
             } else if let first = Self.keyTarget(in: allLaneWindows) {
                 pid = first.pid
-            } else if let payloadPid = payload["pid"]?.intValue, payloadPid > 0,
-                      allLaneWindows.contains(where: { $0.pid == pid_t(payloadPid) }) {
-                pid = pid_t(payloadPid)
             } else {
                 throw DriverError(
                     code: DriverErrorCode.noWindow,
@@ -391,24 +386,43 @@ extension DriverRuntime {
         case "scroll":
             let direction = payload["direction"]?.stringValue ?? "down"
             let amount = payload["amount"]?.intValue ?? 3
+            /// The wheel, at a point that names the window it is for. One posted to the app
+            /// alone goes to the window below the pointer, which can be the user's.
+            func turnWheel(over frame: CGRect) throws -> [String: JSONValue] {
+                let visible = windows.placement(forLane: laneId).map { frame.intersection($0.frame) } ?? .null
+                guard !visible.isEmpty else {
+                    throw DriverError(
+                        code: DriverErrorCode.invalidArgument,
+                        message: "It has no scroll bar, and nothing of it is on this lane's display to scroll."
+                    )
+                }
+                return try backgroundCommand(laneId: laneId, command: "scroll", payload: [
+                    "at": .object(["x": .double(visible.midX), "y": .double(visible.midY)]),
+                    "direction": .string(direction), "amount": .int(amount),
+                ])
+            }
             // A scroll with no target is documented ("scroll the display or a
-            // target"), so it falls back to this lane's frontmost window the
-            // way `press` does. A target that was NAMED and did not resolve
-            // still fails: silently scrolling something else would be worse
-            // than the error.
+            // target"), so it goes to the window that a `press` goes to. A target
+            // that was NAMED and did not resolve still fails: silently scrolling
+            // something else would be worse than the error.
             if hasTarget(payload) {
                 let (element, record) = try resolve(laneId: laneId, payload: payload)
-                try accessibility.scroll(element, record: record, direction: direction, amount: amount)
-                return ["resolvedIndex": .int(record.index)]
+                let index: [String: JSONValue] = ["resolvedIndex": .int(record.index)]
+                if accessibility.scrollToVisible(element, record: record, direction: direction)
+                    || accessibility.moveScrollBar(near: element, direction: direction, amount: amount) { return index }
+                return try turnWheel(over: WindowControl.frame(of: element) ?? record.frame).merging(index) { $1 }
             }
-            guard let first = windows.listWindows(laneId: laneId).first else {
+            guard let target = Self.keyTarget(in: windows.listWindows(laneId: laneId)) else {
                 throw DriverError(
                     code: DriverErrorCode.noWindow,
                     message: "Lane \(laneId) has a display but no window to scroll."
                 )
             }
-            try accessibility.scroll(pid: first.pid, direction: direction, amount: amount)
-            return ["resolvedIndex": .null]
+            if let window = windows.axWindow(for: target),
+               accessibility.moveScrollBar(near: window, direction: direction, amount: amount) {
+                return ["resolvedIndex": .null]
+            }
+            return try turnWheel(over: target.frame)
         case "drag":
             throw DriverError(
                 code: DriverErrorCode.invalidArgument,
@@ -465,29 +479,10 @@ extension DriverRuntime {
                 message: "Lane \(laneId) has no display to post real input on."
             )
         }
-        // The lane's windows, front to back, for routing a KEYSTROKE to the
-        // app that is frontmost on this display. Mouse events no longer need
-        // it — they go through the window server, which does its own hit test.
-        //
-        // Read lazily, and that is the point: `listWindows` is a
-        // `CGWindowListCopyWindowInfo` sweep plus an accessibility read per
-        // app plus an icon encode, and it was running on EVERY real event. A
-        // person driving sends sixty pointer moves a second; paying for a full
-        // window sweep on each one is most of what made a takeover feel slow.
-        var cachedHitCandidates: [WindowHitCandidate]?
-        func hitCandidates() -> [WindowHitCandidate] {
-            if let cachedHitCandidates { return cachedHitCandidates }
-            // A modal panel first, newest first: a keystroke goes where a
-            // person's would, into the panel that blocks its app.
-            let lane = windows.listWindows(laneId: laneId)
-            let ordered = lane.filter { $0.layer >= WindowLayerPolicy.modalPanel }.reversed()
-                + lane.filter { $0.layer < WindowLayerPolicy.modalPanel }
-            let fresh = ordered.map {
-                WindowHitCandidate(pid: $0.pid, frame: $0.frame, minimized: $0.minimized)
-            }
-            cachedHitCandidates = fresh
-            return fresh
-        }
+        // Only a KEYSTROKE reads the lane's windows, for the app it goes to. A mouse
+        // event goes through the window server, which does its own hit test, and
+        // `listWindows` on each of the sixty pointer moves a second of a person who
+        // drives is most of what made a takeover feel slow.
         func point(_ key: String) throws -> CGPoint {
             let (raw, record) = try payloadPoint(laneId: laneId, payload, key: key)
             if let record { resolvedIndex = .int(record.index) }
@@ -593,7 +588,7 @@ extension DriverRuntime {
             let activeOpenSavePanel = allLaneWindows.last {
                 !$0.minimized && WindowLayerPolicy.isOpenSavePanelService(bundleId: $0.bundleId)
             }
-            let targetPid = useSystemFocus ? nil : (activeOpenSavePanel?.pid ?? WindowHitTest.frontmostPid(in: hitCandidates()))
+            let targetPid = activeOpenSavePanel?.pid ?? Self.visibleKeyTarget(in: allLaneWindows)?.pid
             let isOpenSavePanelTarget = activeOpenSavePanel != nil && targetPid == activeOpenSavePanel?.pid
             if !isHumanTakeover && LaneShortcut.hasCommandModifier(modifiers) {
                 guard let pid = targetPid else {
@@ -631,7 +626,8 @@ extension DriverRuntime {
                 return ["resolvedIndex": resolvedIndex, "openSavePanel": .bool(true)]
             }
         case "type":
-            let targetPid = useSystemFocus ? nil : WindowHitTest.frontmostPid(in: hitCandidates())
+            let allLaneWindows = useSystemFocus ? [] : windows.listWindows(laneId: laneId)
+            let targetPid = Self.visibleKeyTarget(in: allLaneWindows)?.pid
             guard useSystemFocus || targetPid != nil else {
                 throw DriverError(
                     code: DriverErrorCode.noWindow,
@@ -639,7 +635,7 @@ extension DriverRuntime {
                 )
             }
             if !isHumanTakeover, let targetPid {
-                let laneWindows = windows.listWindows(laneId: laneId).filter { $0.pid == targetPid }
+                let laneWindows = allLaneWindows.filter { $0.pid == targetPid }
                 let laneWindowIds = Set(laneWindows.map(\.id))
                 let focused = windows.stalls.isStalled(pid: targetPid) ? nil : accessibility.focusedWindow(pid: targetPid)
                 let focusedInLane = focused.map {
@@ -944,14 +940,14 @@ extension DriverRuntime {
 
     private func resolve(laneId: String, payload: [String: JSONValue]) throws -> (AXUIElement, ObservedElement) {
         if let handle = payload["handle"]?.stringValue, !handle.isEmpty {
-            return try accessibility.element(forHandle: handle, laneId: laneId)
+            return try current(accessibility.element(forHandle: handle, laneId: laneId), laneId: laneId)
         }
         // A text miss names the text. Swallowed, it read as "needs a handle or
         // a text match", as if no label had been sent at all. A nested target
         // still gets its turn first.
         if let text = payload["text"]?.stringValue, !text.isEmpty {
             do {
-                return try accessibility.element(matchingText: text, laneId: laneId)
+                return try current(accessibility.element(matchingText: text, laneId: laneId), laneId: laneId)
             } catch {
                 guard payload["target"]?.objectValue != nil else { throw error }
             }

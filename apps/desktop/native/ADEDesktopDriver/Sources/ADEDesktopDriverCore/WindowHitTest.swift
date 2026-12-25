@@ -74,9 +74,4 @@ public enum WindowHitTest {
     ) -> Bool {
         rows.prefix { $0.windowId != window.windowId }.contains { $0.pid == window.pid && $0.frame.contains(point) }
     }
-
-    /// Where keys go: the frontmost window of the lane, or nil for none.
-    public static func frontmostPid(in candidates: [WindowHitCandidate]) -> pid_t? {
-        candidates.first(where: { !$0.minimized })?.pid
-    }
 }

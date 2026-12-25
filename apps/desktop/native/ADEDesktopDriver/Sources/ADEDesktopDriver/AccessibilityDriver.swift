@@ -432,8 +432,8 @@ final class AccessibilityDriver {
     private let log: (String) -> Void
     /// The clock of `windowIds(around:at:rows:)`. The reads of an element use the real one.
     private let now: () -> Date
-    /// What Accessibility finds at a point in an app.
-    private let hitTest: (pid_t, CGPoint) -> AXUIElement?
+    /// What Accessibility finds at a point in an app. Throws when the app does not answer.
+    private let hitTest: (pid_t, CGPoint) throws -> AXUIElement?
     private var elementsByObservation: [String: [AXUIElement]] = [:]
     /// The page field of each app that `type` or a click last gave the
     /// keyboard; see `pageFocus`. When it is not ready, the field did not get
@@ -447,7 +447,7 @@ final class AccessibilityDriver {
         handles: HandleRegistry,
         log: @escaping (String) -> Void,
         now: @escaping () -> Date = Date.init,
-        hitTest: @escaping (pid_t, CGPoint) -> AXUIElement? = AccessibilityDriver.element(pid:at:)
+        hitTest: @escaping (pid_t, CGPoint) throws -> AXUIElement? = AccessibilityDriver.element(pid:at:)
     ) {
         self.handles = handles
         self.log = log
@@ -732,19 +732,27 @@ final class AccessibilityDriver {
     /// a corner free, or hides the whole window. A menu can name only the window that it
     /// belongs to, but the point can be in a round corner, which shows the window below.
     /// So when nothing names the window itself, only what all its free corners agree on
-    /// counts. Empty when the app does not tell in time, and nil when it hangs.
+    /// counts. An element of a window behind it, and of no menu, was found through it and
+    /// tells nothing. Empty when the app does not tell in time, and nil when it hangs.
     func windowIds(
         around window: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
     ) -> [CGWindowID]? {
         // The time of one short timeout is for all points: a slow app is not a hung one.
         let timeout = TimeInterval(AXTimeouts.walkRead), deadline = now().addingTimeInterval(timeout)
+        let behind = Set(rows.drop { $0.windowId != window.windowId }.dropFirst().map(\.windowId))
         func ids(at point: CGPoint) -> WindowIds {
             let asked = now()
             guard asked < deadline else { return .outOfTime }
-            let found = hitTest(window.pid, point), answered = now()
-            if found == nil, answered.timeIntervalSince(asked) >= timeout { return .timedOut }
+            var found: AXUIElement?, waitsFor = timeout
+            // The timer of a call that timed out can end it a little early. An app also
+            // fails such a call at once, and then it does not hang.
+            do { found = try hitTest(window.pid, point) } catch { waitsFor *= 0.8 }
+            let answered = now()
+            if found == nil, answered.timeIntervalSince(asked) >= waitsFor { return .timedOut }
             guard answered < deadline else { return .outOfTime }
-            return found.map { Self.windowIds(from: $0, deadline: deadline) } ?? .ids([])
+            guard let found else { return .ids([]) }
+            if let id = AXWindowBridge.windowId(of: found), behind.contains(id), !Self.isOfMenu(found) { return .ids([]) }
+            return Self.windowIds(from: found, deadline: deadline)
         }
         // Inside the round corners and the arrow of a popover, where its app finds nothing.
         let inner = window.frame.insetBy(dx: min(20, window.frame.width / 4), dy: min(20, window.frame.height / 4))
@@ -762,6 +770,12 @@ final class AccessibilityDriver {
         }
         guard let inside = atCorners.first, atCorners.allSatisfy({ Set($0) == Set(inside) }) else { return [] }
         return inside
+    }
+
+    private static func isOfMenu(_ element: AXUIElement) -> Bool {
+        AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+        let role = WindowControl.stringAttribute(element, kAXRoleAttribute)
+        return [kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole, kAXMenuBarItemRole].contains(role)
     }
 
     /// What an app tells about the windows that an element belongs to. One that had no
@@ -790,6 +804,7 @@ final class AccessibilityDriver {
             var next: [AXUIElement] = []
             for node in step {
                 let parent = reader.element(node, kAXParentAttribute)
+                if let parent { AXUIElementSetMessagingTimeout(parent, AXTimeouts.walkRead) }
                 let isMenuBar = reader.string(node, kAXRoleAttribute) == kAXMenuBarRole
                 for owner in [
                     parent, reader.element(node, kAXWindowAttribute), reader.element(node, kAXTopLevelUIElementAttribute),
@@ -1065,9 +1080,7 @@ final class AccessibilityDriver {
         }
         // In a window that is not key, a pointer click only makes it key. A field
         // outside WebKit that takes a focus has tried this already.
-        // (A WebKit popover names itself as its window, and the app names the one below.)
-        if page != nil || !takesFocus, let makeKeyWindow, !isInKeyWindow(element, pid: record.pid),
-           record.windowId == nil || record.windowId != keyWindowId(pid: record.pid) {
+        if page != nil || !takesFocus, let makeKeyWindow, !hasKeyWindow(element, record: record) {
             makeKeyWindow()
             _ = Self.settles(within: 0.5) { isInKeyWindow(element, pid: record.pid) }
         }
@@ -1094,7 +1107,7 @@ final class AccessibilityDriver {
             guard let frame = WindowControl.frame(of: element) else { return false }
             let center = CGPoint(x: frame.midX, y: frame.midY)
             // An app finds only the panel itself at a point in an Open panel.
-            guard let front = pointerHit(center), let found = hitTest(front.drawnBy, center) else { return false }
+            guard let front = pointerHit(center), let found = try? hitTest(front.drawnBy, center) else { return false }
             // Accessibility looks through the windows of other apps, and through
             // some of the app's own, such as the one of Siri beside a text field.
             // Only the window that the pointer click goes to tells what covers.
@@ -1128,7 +1141,7 @@ final class AccessibilityDriver {
     func hiddenWindowId(
         in panel: WindowHitCandidate, at point: CGPoint, rows: [WindowHitTest.WindowServerRow]
     ) -> CGWindowID? {
-        var current = hitTest(panel.pid, point)
+        var current = try? hitTest(panel.pid, point)
         for _ in 0..<80 {
             guard let node = current else { return nil }
             if let id = AXWindowBridge.windowId(of: node) {
@@ -1144,12 +1157,15 @@ final class AccessibilityDriver {
     }
 
     /// The innermost element of an app at a point, which another window can cover.
-    private static func element(pid: pid_t, at point: CGPoint) -> AXUIElement? {
+    private static func element(pid: pid_t, at point: CGPoint) throws -> AXUIElement? {
         var found: AXUIElement?
-        AXUIElementCopyElementAtPosition(shortReadApp(pid), Float(point.x), Float(point.y), &found)
+        let result = AXUIElementCopyElementAtPosition(shortReadApp(pid), Float(point.x), Float(point.y), &found)
+        guard AXCallResult.classify(rawError: result.rawValue) != .timedOut else { throw NoAnswer() }
         if let found { AXUIElementSetMessagingTimeout(found, AXTimeouts.walkRead) }
         return found
     }
+
+    struct NoAnswer: Error {}
 
     /// The window server's window that draws an element. A native element in a
     /// popover knows it, but names the window below as its window and as its top
@@ -1237,7 +1253,9 @@ final class AccessibilityDriver {
     ///
     /// Setting `AXValue` is instantaneous and invisible to the rest of the
     /// machine. Only when the element has no settable value does this reach for
-    /// process-targeted key events.
+    /// process-targeted key events. They go to the key window of the app, so the
+    /// window of the field must be that one: another lane, or the user, lost the text
+    /// of their window to a field that only had the focus of its own.
     func type(
         _ element: AXUIElement,
         record: ObservedElement,
@@ -1253,7 +1271,15 @@ final class AccessibilityDriver {
                 makeKeyWindow: makeKeyWindow, shouldContinue: shouldContinue
             )
         }
-        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        /// The key that follows, such as Return, goes to the field. A new focus selects all
+        /// that is in it, and a key would replace that.
+        func leaveCaretAtEnd() {
+            guard !(Self.isFocused(element) && hasKeyWindow(element, record: record)),
+                  takeFocus(element, record: record, makeKeyWindow: makeKeyWindow),
+                  Self.settles(within: 0.25, { Self.isFocused(element) }),
+                  let length = Self.stringValue(of: element)?.utf16.count else { return }
+            Self.selectText(of: element, from: length, length: 0)
+        }
         var isSettable: DarwinBoolean = false
         AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &isSettable)
         if isSettable.boolValue {
@@ -1269,7 +1295,7 @@ final class AccessibilityDriver {
                     typed.append(character)
                     RunLoopPump.typingPause(paceMs)
                 }
-                if typed.count == text.count { return }
+                if typed.count == text.count { return leaveCaretAtEnd() }
                 // Posting the whole text now would type the part already in
                 // the field a second time.
                 if !typed.isEmpty {
@@ -1279,13 +1305,15 @@ final class AccessibilityDriver {
                     )
                 }
             } else if setValue(element, to: existing + text) {
-                return
+                return leaveCaretAtEnd()
             }
         }
         // Posting is process-wide. If focus did not move to the requested
-        // field, select-all and text would land in a different responder.
-        guard let focused = Self.focusedElement(pid: record.pid),
-              CFEqual(focused, element), hasEditingFocus(pid: record.pid) else {
+        // field, select-all and text would land in a different responder. Chromium
+        // names the field as focused while another window has the keys.
+        guard takeFocus(element, record: record, makeKeyWindow: makeKeyWindow),
+              Self.settles(within: 0.25, { Self.focusedElement(pid: record.pid) == element }),
+              hasEditingFocus(pid: record.pid), hasKeyWindow(element, record: record) else {
             throw keyboardRefusal(for: element, pid: record.pid)
         }
         if clear {
@@ -1294,6 +1322,18 @@ final class AccessibilityDriver {
             try postKey(pid: record.pid, keyCode: KeyCodes.table["a"]!, modifiers: [.maskCommand])
         }
         try postText(pid: record.pid, text: text, paceMs: paceMs, shouldContinue: shouldContinue)
+    }
+
+    /// Gives a field that WebKit does not draw the focus of its window, once that has the
+    /// keys of its app. False when it does not get them: `makeKeyWindow` does nothing while
+    /// the user or another lane has the keyboard of the app.
+    private func takeFocus(_ element: AXUIElement, record: ObservedElement, makeKeyWindow: () -> Void) -> Bool {
+        if !hasKeyWindow(element, record: record) {
+            makeKeyWindow()
+            guard Self.settles(within: 0.5, { hasKeyWindow(element, record: record) }) else { return false }
+        }
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        return true
     }
 
     // -----------------------------------------------------------------------
@@ -1480,6 +1520,13 @@ final class AccessibilityDriver {
     /// Whether an element's window has its app's keys.
     private func isInKeyWindow(_ element: AXUIElement, pid: pid_t) -> Bool {
         focusedWindow(pid: pid).map { Self.isInWindow($0, element) } ?? false
+    }
+
+    /// `isInKeyWindow`, also for a field in a popover: that can name itself as its window,
+    /// and the app names the one below, where the observation saw the field.
+    private func hasKeyWindow(_ element: AXUIElement, record: ObservedElement) -> Bool {
+        isInKeyWindow(element, pid: record.pid)
+            || record.windowId != nil && record.windowId == keyWindowId(pid: record.pid)
     }
 
     private static func isInWindow(_ window: AXUIElement, _ element: AXUIElement) -> Bool {
@@ -1882,67 +1929,21 @@ final class AccessibilityDriver {
         try postKey(pid: pid, keyCode: keyCode, modifiers: KeyCodes.flags(for: modifiers))
     }
 
-    /// Scroll, accessibility-first.
-    func scroll(
-        _ element: AXUIElement,
-        record: ObservedElement,
-        direction: String,
-        amount: Int
-    ) throws {
-        if record.actions.contains("AXScrollToVisible"),
-           AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success,
-           direction == "visible" {
-            return
-        }
-        try scrollNearest(from: element, pid: record.pid, direction: direction, amount: amount)
+    /// Brings an observed element into view. True when that is all a scroll asked for.
+    func scrollToVisible(_ element: AXUIElement, record: ObservedElement, direction: String) -> Bool {
+        record.actions.contains("AXScrollToVisible")
+            && AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success
+            && direction == "visible"
     }
 
-    /// A scroll with no observed target: "scroll whatever this app is showing".
-    ///
-    /// `ade mac-desktop scroll down` is documented to scroll the display, so a
-    /// caller that never observed still has to get a scroll. The app's focused
-    /// window stands in for the element, and the wheel fallback below is the
-    /// same process-targeted post the element path ends in.
-    func scroll(pid: pid_t, direction: String, amount: Int) throws {
-        let root = focusedWindow(pid: pid) ?? AXUIElementCreateApplication(pid)
-        try scrollNearest(from: root, pid: pid, direction: direction, amount: amount)
-    }
-
-    private func scrollNearest(
-        from element: AXUIElement,
-        pid: pid_t,
-        direction: String,
-        amount: Int
-    ) throws {
-        if let scrollBar = findScrollBar(from: element, direction: direction),
-           let current = Self.stringValue(of: scrollBar).flatMap(Double.init) {
-            let step = 0.1 * Double(max(1, amount))
-            let next = max(0, min(1, direction == "down" || direction == "right" ? current + step : current - step))
-            if AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
-                return
-            }
-        }
-        // Process-targeted scroll wheel. Same rule as the keyboard fallback:
-        // delivered to this pid's event queue, not to the window server.
-        let lines = Int32(max(1, amount))
-        let (deltaY, deltaX): (Int32, Int32)
-        switch direction {
-        case "up": (deltaY, deltaX) = (lines, 0)
-        case "down": (deltaY, deltaX) = (-lines, 0)
-        case "left": (deltaY, deltaX) = (0, lines)
-        default: (deltaY, deltaX) = (0, -lines)
-        }
-        guard let event = CGEvent(
-            scrollWheelEvent2Source: nil,
-            units: .line,
-            wheelCount: 2,
-            wheel1: deltaY,
-            wheel2: deltaX,
-            wheel3: 0
-        ) else {
-            throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a scroll event.")
-        }
-        event.postToPid(pid)
+    /// Moves the nearest scroll bar around an element, or in a window. False when there is
+    /// none that takes a value: the wheel can still scroll there.
+    func moveScrollBar(near element: AXUIElement, direction: String, amount: Int) -> Bool {
+        guard let scrollBar = findScrollBar(from: element, direction: direction),
+              let current = Self.stringValue(of: scrollBar).flatMap(Double.init) else { return false }
+        let step = 0.1 * Double(max(1, amount))
+        let next = max(0, min(1, direction == "down" || direction == "right" ? current + step : current - step))
+        return AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: next)) == .success
     }
 
     private func findScrollBar(from element: AXUIElement, direction: String) -> AXUIElement? {
@@ -1959,12 +1960,7 @@ final class AccessibilityDriver {
                     if wantsVertical == isVertical { return grandchild }
                 }
             }
-            var parent: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parent) == .success else {
-                return nil
-            }
-            // swiftlint:disable:next force_cast
-            current = parent.map { ($0 as! AXUIElement) }
+            current = Self.elementAttribute(node, kAXParentAttribute)
             depth += 1
         }
         return nil
