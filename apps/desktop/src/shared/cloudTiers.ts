@@ -247,14 +247,32 @@ const TIER_RUNS: Record<CloudTierId, string> = {
   xlarge: "Docker, Android and heavy builds",
 };
 
+function cloudTierKindOf(type: string | null | undefined): "default" | "vm" | null {
+  if (type === "vm") return "vm";
+  if (type === "default" || type === "box") return "default";
+  return null;
+}
+
 /**
  * Whether a size can take a computer whose disk is `diskGb`. A disk never
- * shrinks, so a smaller size whose disk cap is below it is refused by the
- * server (`holdRefusal`); the pickers say so before anyone clicks. Unknown
- * on either side counts as fitting: the server still decides.
+ * shrinks, so a smaller size whose cap is below it is refused by the server
+ * (`holdRefusal`); the pickers say so before anyone clicks. A computer from
+ * before a cap came down keeps its disk at a size of its own kind with no less
+ * memory, and the legacy 4 CPU / 32 GB full computer keeps it down to X-Large
+ * (matching the server's `keepsItsDisk`). Unknown on either side counts as
+ * fitting: the server still decides.
  */
-export function cloudTierHoldsDisk(tier: Pick<CloudTier, "diskMaxGb">, diskGb: number | null | undefined): boolean {
-  return diskGb == null || tier.diskMaxGb == null || tier.diskMaxGb >= diskGb;
+export function cloudTierHoldsDisk(
+  tier: Pick<CloudTier, "id" | "type" | "memoryGb" | "diskMaxGb">,
+  diskGb: number | null | undefined,
+  from: CloudTierShape | null = null,
+): boolean {
+  if (diskGb == null || tier.diskMaxGb == null || tier.diskMaxGb >= diskGb) return true;
+  if (!from || from.memoryGb == null) return false;
+  const fromKind = cloudTierKindOf(from.type);
+  if (fromKind !== tier.type) return false;
+  if (tier.memoryGb >= from.memoryGb) return true;
+  return tier.id === "xlarge" && fromKind === "vm" && from.cpu === 4 && from.memoryGb === 32;
 }
 
 export function cloudTierFacts(tier: CloudTier, words: CloudUnitWords = CLOUD_CREDIT_WORDS): CloudTierFacts {

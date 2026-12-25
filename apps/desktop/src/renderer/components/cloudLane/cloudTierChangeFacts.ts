@@ -4,7 +4,7 @@ import {
   type CloudMachine,
 } from "../../../shared/adeCloud";
 import { androidFirstStartNeedMb } from "../../../shared/androidDisk";
-import { cloudTierFacts, cloudTierHoldsDisk, cloudTiers, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudTierFacts, cloudTierHoldsDisk, cloudTiers, type CloudTier, type CloudTierShape } from "../../../shared/cloudTiers";
 
 /**
  * What a size change means for the lane's disk, in plain words, from data
@@ -20,15 +20,22 @@ export type TierChangeComputer = {
   diskGb: number | null;
   /** What uses it, from the computer's own last measure; null before one. */
   usedGb: number | null;
+  /** Its kind and shape now, for keeping a grandfathered disk across caps (`cloudTierHoldsDisk`). */
+  type?: CloudMachine["type"];
+  cpu?: number | null;
+  memoryGb?: number | null;
   /** Asleep or stopped: no turn runs on it, so there is no turn to stop. */
   resting?: boolean;
 };
 
-/** A cloud computer's disk facts for the change card. */
-export function tierChangeComputerOf(machine: Pick<CloudMachine, "resources" | "diskUsage" | "state">): TierChangeComputer {
+/** A cloud computer's disk and shape facts for the change card. */
+export function tierChangeComputerOf(machine: Pick<CloudMachine, "type" | "resources" | "diskUsage" | "state">): TierChangeComputer {
   return {
     diskGb: machine.resources?.diskGb ?? null,
     usedGb: machine.diskUsage?.totalGb ?? null,
+    type: machine.type,
+    cpu: machine.resources?.cpu ?? null,
+    memoryGb: machine.resources?.memoryGb ?? null,
     resting: machine.state === "asleep" || machine.state === "stopped",
   };
 }
@@ -39,11 +46,11 @@ const roundGb = (gb: number) => Math.max(0, Math.floor(gb * 10) / 10);
  * One line on the disk at the new size: a size change keeps the disk as it is
  * ("Disk stays 4 GB; Medium lets it grow to 20 GB."); a move gets a new computer.
  */
-export function tierChangeDiskLine(input: { to: CloudTier; move: boolean; currentGb: number | null }): string | null {
-  const { to, move, currentGb } = input;
+export function tierChangeDiskLine(input: { to: CloudTier; move: boolean; currentGb: number | null; from?: CloudTierShape | null }): string | null {
+  const { to, move, currentGb, from = null } = input;
   const max = to.diskMaxGb;
   // A move keeps the old disk too, so the same rule holds for it.
-  if (!cloudTierHoldsDisk(to, currentGb)) {
+  if (!cloudTierHoldsDisk(to, currentGb, from)) {
     return `${to.label} holds a disk of up to ${max} GB, and this computer's disk is ${currentGb} GB. A disk can't shrink, so pick a size that holds it.`;
   }
   if (move) return max != null ? `The new computer's disk can grow to ${max} GB at ${to.label}.` : null;

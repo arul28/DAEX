@@ -276,13 +276,15 @@ export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed
   const emailed = warned ? computer.idle_emailed_at ?? null : null;
   const lastTry = warned ? computer.idle_email_try ?? null : null;
   const emailRetryAt = lastTry ? lastTry.tried_at + backoffMs(EMAIL_RETRY_MS, EMAIL_RETRY_MAX_MS, lastTry.tries) : 0;
-  const needsWarning = !held && !announced && now >= deletesAt - rule.leadMs;
-  const needsEmail = !held && announced && now >= emailRetryAt
-    && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));
-  const deleteReady = !held && announced && now >= deletesAt && now >= failedUntil && emailed != null
+  const targetDeletesAt = Math.max(deletesAt, held?.retryAt ?? 0);
+  const emailedForDelete = announced && emailed != null
     && emailed >= lastEmailDue - EMAIL_SLACK_MS && now - emailed >= rule.afterLastEmailMs;
-  // A held retry waits for the deadline in force too: an upgrade since the hold moved it later.
-  const saveDue = deleteReady || (held != null && now >= held.retryAt && now >= failedUntil && now >= deletesAt);
+  const needsWarning = !announced && now >= targetDeletesAt - rule.leadMs;
+  const needsEmail = announced && now >= emailRetryAt && (!held || now >= held.retryAt - rule.leadMs)
+    && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));
+  const deleteReady = !held && emailedForDelete && now >= deletesAt && now >= failedUntil;
+  // A held retry waits for the deadline and its delivered warning emails too: an upgrade or email reset since the hold moves them later.
+  const saveDue = deleteReady || (held != null && emailedForDelete && now >= held.retryAt && now >= failedUntil && now >= deletesAt);
   return { since, rule, deletesAt: Math.max(deletesAt, held?.retryAt ?? 0, failedUntil), announced, needsWarning, needsEmail, deleteReady, saveDue, held };
 }
 
@@ -317,7 +319,7 @@ export function idleCleanupEntries(account: AccountRow, computers: ComputerRow[]
         ...(state.rule.bigDiskGb != null ? { bigDiskGb: state.rule.bigDiskGb } : {}),
         ...(state.rule.usualDays != null ? { usualDays: state.rule.usualDays } : {}),
         ignoredFiles: ignoredFilesOf(computer),
-        held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.held.retryAt, kind: idleHeldKindOf(state.held.reason) } : null,
+        held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
       }];
     })
     .sort((a, b) => a.deletesAt - b.deletesAt);
@@ -892,6 +894,7 @@ async function claimDelete(env: CloudEnv, fresh: Fresh, now: number): Promise<bo
       and last_awake_at is ? and idle_kept_at is ?
       and (last_active_at is null or last_active_at <= idle_claimed_at)
       and backup_rest_at is not null and backup_report_state = 'current'
+      and idle_emailed_at is not null
       and not ${bookedWakeOf("cloud_computers", now)}${fresh.state.rule.usualDays != null ? ` and not ${eventWakeSql("cloud_computers.instance_id", now)}` : ""}
       and exists (select 1 from cloud_accounts a where a.user_id = cloud_computers.user_id and a.deleted_at is null and a.hours_restored_at is ? and a.plan = ? and a.comp_plan is ?)
   `).bind(now, computer.instance_id, now, now - CLAIM_STALE_MS, computer.last_awake_at ?? null, computer.idle_kept_at ?? null, account.hours_restored_at ?? null, account.plan, account.comp_plan ?? null).run();
