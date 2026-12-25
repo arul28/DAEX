@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import asar from "@electron/asar";
 
 import { RUNTIME_FETCHED_TOOL_PACKAGES } from "../../ade-cli/scripts/native-deps-entry-filter.mjs";
 import {
@@ -11,6 +13,7 @@ import {
   runtimeFetchedToolPackageGrepPattern,
   runtimeFetchedToolPackageNames,
 } from "./runtime-fetched-tool-packages.mjs";
+import { createPackagedTreeAssertions } from "./validate-packaged-tree.mjs";
 
 const desktopRoot = path.resolve(import.meta.dirname, "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(desktopRoot, "package.json"), "utf8"));
@@ -206,4 +209,66 @@ test("matchesRuntimeFetchedToolPackage does not swallow the JS entry points", ()
     matchesRuntimeFetchedToolPackage("node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/**"),
     true,
   );
+});
+
+// The other thing no package may hold: `dev:desktop --harness`, which opens the app past the sign-in screen.
+const HARNESS_CODE = 'run("--ade-dev-harness=__ADE_DEV_HARNESS_ACTIVE__");';
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-packaged-tree-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeDist(dist, main = "") {
+  for (const [file, code] of [["main/main.cjs", main], ["preload/preload.cjs", ""], ["renderer/assets/index.js", ""]]) {
+    fs.mkdirSync(path.dirname(path.join(dist, file)), { recursive: true });
+    fs.writeFileSync(path.join(dist, file), code);
+  }
+}
+
+test("the harness check reads every archive of a universal app", async (t) => {
+  const dir = tempDir(t);
+  const archive = async (name, main) => {
+    const source = path.join(dir, name);
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source, "index.js"), "");
+    if (main !== undefined) writeDist(path.join(source, "dist"), main);
+    const file = path.join(dir, `${name}.asar`);
+    await asar.createPackage(source, file);
+    return file;
+  };
+  const good = await archive("app-arm64", "start();");
+  const bad = await archive("app-x64", HARNESS_CODE);
+  const loadsRule = await archive("app-shim", 'require("./harnessIsolation.cjs")');
+  // What electron-builder leaves in `app.asar` beside the per-arch ones.
+  const stub = await archive("app");
+
+  const { assertAsarHasNoDevHarnessCode: check } = createPackagedTreeAssertions({
+    fail: (message) => { throw new Error(message); },
+  });
+  await check([good]);
+  await check([stub, good]);
+  for (const archives of [[bad, good], [good, bad]]) {
+    await assert.rejects(check(archives), /app-x64\.asar holds dev harness code .* in main\/main\.cjs/);
+  }
+  await assert.rejects(check([loadsRule]), /app-shim\.asar holds dev harness code/);
+  await assert.rejects(check([]), /No app archive/);
+  await assert.rejects(check([stub]), /No app archive/);
+});
+
+test("run by itself, the harness check runs whichever path leads to it", (t) => {
+  const dir = tempDir(t);
+  const dist = path.join(dir, "dist");
+  writeDist(dist, HARNESS_CODE);
+  const scripts = import.meta.dirname;
+  const linked = path.join(dir, "scripts");
+  // A junction needs no rights on Windows; elsewhere this is a plain symlink.
+  fs.symlinkSync(scripts, linked, "junction");
+  const paths = [scripts, linked, ...(process.platform === "win32" ? [scripts.toUpperCase()] : [])];
+  for (const folder of paths) {
+    const run = spawnSync(process.execPath, [path.join(folder, "validate-packaged-tree.mjs"), dist], { encoding: "utf8" });
+    assert.notEqual(run.status, 0, folder);
+    assert.match(run.stderr, /holds dev harness code/, folder);
+  }
 });

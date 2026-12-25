@@ -318,6 +318,8 @@ export default defineConfig(({ command }) => ({
   define: {
     // Sentry's release name: the desktop version this client was built from.
     __ADE_WEB_VERSION__: JSON.stringify(desktopPackageVersion),
+    // The desktop's `--harness` mode never exists on the web.
+    __ADE_DEV_HARNESS__: "false",
   },
   build: {
     outDir: "../../dist/web-client",
