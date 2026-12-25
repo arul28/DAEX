@@ -48,10 +48,7 @@ create table if not exists cloud_idle_email_tries (
   tries integer not null
 );
 create index if not exists cloud_idle_email_tries_user on cloud_idle_email_tries (user_id);
--- Until now a send that failed kept its time too. Those computers get their email again.
-update cloud_computers set idle_emailed_at = null
-where deleted_at is null and idle_emailed_at is not null and exists (
-  select 1 from cloud_idle_cleanup_log l
-  where l.instance_id = cloud_computers.instance_id and l.step = 'failed' and l.detail in ('email_warning', 'email_follow_up')
-    and l.created_at = cloud_computers.idle_emailed_at
-);
+-- A warning from before this may never have arrived: a refused send kept its time
+-- too, and one whose address couldn't be read left no trace of it. So every open
+-- one goes out again, and its delete waits the full time again.
+update cloud_computers set idle_emailed_at = null where deleted_at is null and idle_emailed_at is not null;
