@@ -6,7 +6,7 @@ import { deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowClea
 import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
-import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNesting";
+import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
@@ -631,6 +631,16 @@ export function createSessionService({
     run(trimmed);
     emitChanged({ sessionId: trimmed, reason: "meta-updated" });
     return true;
+  };
+
+  const writeLeadJson = (id: string, lead: SessionLeadConfig | null): void => {
+    const serialized = serializeSessionLeadConfig(lead);
+    mutateSessionMeta(id, (targetId) => {
+      db.run(
+        "update terminal_sessions set lead_json = ? where id = ?",
+        [serialized, targetId],
+      );
+    });
   };
 
   type ParsedWorkGroupRow = {
@@ -3616,20 +3626,10 @@ export function createSessionService({
       if (lead && !normalized) {
         throw new Error("Invalid lead configuration.");
       }
-      const resolvedRow = db.get<{ id: string }>(
-        "select id from terminal_sessions where id = ? or chat_session_id = ? order by case when id = ? then 0 else 1 end, started_at desc limit 1",
-        [trimmed, trimmed, trimmed],
-      );
-      if (!resolvedRow) return null;
-      const targetId = resolvedRow.id;
-      const serialized = serializeSessionLeadConfig(normalized);
-      mutateSessionMeta(targetId, (id) => {
-        db.run(
-          "update terminal_sessions set lead_json = ? where id = ?",
-          [serialized, id],
-        );
-      });
-      return this.get(targetId);
+      const existing = this.get(trimmed);
+      if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
+      writeLeadJson(existing.id, normalized);
+      return this.get(existing.id);
     },
 
     /**
@@ -3646,7 +3646,9 @@ export function createSessionService({
       for (const row of rows) {
         const lead = parseSessionLeadConfigJson(row.leadJson);
         if (!lead?.avatar.generating || !runsHere(row.id)) continue;
-        this.setLead(row.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
+        const existing = this.get(row.id);
+        if (!existing || !isLiveChatToolType(existing.toolType)) continue;
+        writeLeadJson(existing.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
         cleared += 1;
       }
       return cleared;

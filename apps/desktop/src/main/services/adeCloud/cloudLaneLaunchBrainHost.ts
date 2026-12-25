@@ -340,7 +340,10 @@ export function createCloudLaneLaunchBrainHost(deps: {
         link?.started(launch);
         return { status: statusOf(launch), created: !known };
       } catch (error) {
-        if (!known) callers.delete(launchId);
+        if (!known) {
+          callers.delete(launchId);
+          link?.discard?.();
+        }
         throw error;
       }
     },

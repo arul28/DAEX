@@ -34,6 +34,8 @@ export type CloudLaunchParentLink = {
   grant: CloudLaunchParentGrant;
   /** The launch is on its way: the parent shows its new child. */
   started(launch: ChatLaunchSnapshot): void;
+  /** The launch failed before starting: drop any uncommitted pending link immediately. */
+  discard?(): void;
 };
 
 /** This brain's record of which chat started which launch. Set by `ade serve` beside the transport. */

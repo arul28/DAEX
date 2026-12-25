@@ -1,5 +1,8 @@
 import type { AgentChatSpawnCompletion } from "../../../shared/types";
 
+/** Error message used when a parent session is deleted while child wakes are held or in flight. */
+export const PARENT_SESSION_DELETED_MESSAGE = "Parent session was deleted.";
+
 /** Longest an idle parent waits for sibling subagents before its wake goes anyway. */
 export const PARENT_WAKE_BATCH_HOLD_MS = 15_000;
 /** The same for a DAEX Lead: long enough for a wave of children to land as one wake. */
@@ -191,6 +194,15 @@ export function createParentWakeBatcher(deps: {
         if (batch.timer) clearTimeout(batch.timer);
         pending.delete(parentSessionId);
       }
+    },
+    /** The parent session is gone: cancel its pending timer and reject held wakes immediately. */
+    forgetParent(parentSessionId: string): void {
+      const batch = pending.get(parentSessionId);
+      if (!batch) return;
+      pending.delete(parentSessionId);
+      if (batch.timer) clearTimeout(batch.timer);
+      const error = new Error(PARENT_SESSION_DELETED_MESSAGE);
+      for (const entry of batch.entries) entry.reject(error);
     },
     /** Drop every held batch; each child's delivery fails through its normal path. */
     dispose(): void {

@@ -73,7 +73,7 @@ export function createLeadAvatarLifecycle(deps: {
 
   /** A `generating` flag no drawing here stands behind (a restart, a client's own) is cleared. */
   const clearGenerating = (sessionId: string): void => {
-    if (drawings.has(sessionId)) return;
+    if (deps.isDisposed() || drawings.has(sessionId)) return;
     const lead = leadOf(sessionId);
     if (lead?.avatar.generating) {
       sessionService.setLead(sessionId, { ...lead, avatar: { ...lead.avatar, generating: false } });
@@ -84,11 +84,12 @@ export function createLeadAvatarLifecycle(deps: {
     args: GenerateLeadAvatarArgs,
     options: { automatic?: boolean } = {},
   ): Promise<TerminalSessionSummary | null> => {
+    if (deps.isDisposed()) return null;
     const sessionId = args.sessionId?.trim();
     if (!sessionId) throw new Error("Session id is required.");
     const row = sessionService.get(sessionId);
-    // Not a Lead (any more): a drawing never makes one.
-    if (!row?.lead) return row;
+    // Not a Lead (any more), or archived: a drawing never makes or updates one.
+    if (!row?.lead || row.archivedAt) return row;
     const existing = row.lead;
     const automatic = options.automatic === true;
     const attempt = (upgradeAttempts.get(sessionId) ?? 0) + 1;
@@ -115,8 +116,13 @@ export function createLeadAvatarLifecycle(deps: {
     const drawing = Symbol(sessionId);
     drawings.set(sessionId, drawing);
     try {
-      sessionService.setLead(sessionId, started);
+      if (!sessionService.setLead(sessionId, started)) {
+        if (drawings.get(sessionId) === drawing) drawings.delete(sessionId);
+        return deps.isDisposed() ? null : sessionService.get(sessionId);
+      }
       const helper = await deps.resolveHelper(sessionId);
+      if (deps.isDisposed()) return null;
+      if (drawings.get(sessionId) !== drawing) return sessionService.get(sessionId);
       const generated = await generateLeadAvatarWithHelper({
         seed: row.title || sessionId,
         title: row.title,
@@ -133,6 +139,8 @@ export function createLeadAvatarLifecycle(deps: {
           helperModelId: helper?.modelId ?? null,
         }),
       });
+      if (deps.isDisposed()) return null;
+      if (drawings.get(sessionId) !== drawing) return sessionService.get(sessionId);
       const drawnLook = (current: LeadAvatarConfig): LeadAvatarConfig | null => {
         // The person picked another shape while the model drew: theirs stays.
         if (!sameLeadShape(current, started.avatar)) return null;
@@ -165,20 +173,22 @@ export function createLeadAvatarLifecycle(deps: {
       const latest = leadOf(sessionId);
       const look = latest && drawings.get(sessionId) === drawing ? drawnLook(latest.avatar) : null;
       if (latest && look) {
-        drawings.delete(sessionId);
         sessionService.setLead(sessionId, { ...latest, avatar: look });
+        if (drawings.get(sessionId) === drawing) drawings.delete(sessionId);
       }
     } finally {
-      if (drawings.get(sessionId) === drawing) drawings.delete(sessionId);
-      clearGenerating(sessionId);
+      const ownsDrawing = drawings.get(sessionId) === drawing;
+      if (ownsDrawing) drawings.delete(sessionId);
+      if (ownsDrawing && !deps.isDisposed()) clearGenerating(sessionId);
     }
-    return sessionService.get(sessionId);
+    return deps.isDisposed() ? null : sessionService.get(sessionId);
   };
 
   /** Stage 1: Jev's quick pick of a catalog character and its color for the work so far. True when it changed. */
   const pickStarter = async (sessionId: string): Promise<boolean> => {
+    if (deps.isDisposed()) return false;
     const row = sessionService.get(sessionId);
-    if (!jevDecide || !row?.lead || startersPicked.has(sessionId) || !hasStarterLeadAvatar(row.lead.avatar)) return false;
+    if (!jevDecide || !row?.lead || row.archivedAt || startersPicked.has(sessionId) || !hasStarterLeadAvatar(row.lead.avatar)) return false;
     const text = buildLeadAvatarTopic(row.title, personMessages(sessionId), STARTER_TOPIC_MAX_CHARS);
     if (!text) return false;
     setBounded(startersPicked, sessionId, true, MAX_REMEMBERED_LEADS);
@@ -193,6 +203,7 @@ export function createLeadAvatarLifecycle(deps: {
         detail,
       }),
     });
+    if (deps.isDisposed()) return false;
     const latest = leadOf(sessionId);
     if (!picked || !latest || !hasStarterLeadAvatar(latest.avatar) || !sameLeadLook(latest.avatar, before)) return false;
     const { eyeColor: _eyeColor, ...avatar } = latest.avatar;
@@ -221,7 +232,9 @@ export function createLeadAvatarLifecycle(deps: {
     drawOnFirstMessage.delete(sessionId);
     const typedPrompt = options.typedPrompt?.trim() || null;
     void (async () => {
+      if (deps.isDisposed()) return;
       const picked = !typedPrompt && await pickStarter(sessionId);
+      if (deps.isDisposed()) return;
       const lead = leadOf(sessionId);
       if (options.drawing && lead) {
         const messages = personMessages(sessionId);
@@ -238,7 +251,9 @@ export function createLeadAvatarLifecycle(deps: {
       }
       clearGenerating(sessionId);
     })().catch((error) => {
-      logger.warn("agent_chat.lead_avatar_generate_failed", { sessionId, error: getErrorMessage(error) });
+      if (!deps.isDisposed()) {
+        logger.warn("agent_chat.lead_avatar_generate_failed", { sessionId, error: getErrorMessage(error) });
+      }
     });
   };
 
@@ -249,11 +264,21 @@ export function createLeadAvatarLifecycle(deps: {
 
     /**
      * What an edit of a Lead's settings saves. A new shape or color is the
-     * person's own choice, which no automatic upgrade may replace. The
-     * client's copy may be older than the drawing's end, so its `generating`
-     * is not taken over.
+     * person's own choice, which no automatic upgrade may replace. Picking a
+     * shape (or explicitly keeping the current look) cancels any in-flight
+     * drawing immediately so `generating` is never stamped back over the pick.
+     * The client's copy may be older than the drawing's end, so its
+     * `generating` is not taken over.
      */
     editedLead(sessionId: string, previous: SessionLeadConfig, next: SessionLeadConfig): SessionLeadConfig {
+      const shapeChanged = !sameLeadShape(previous.avatar, next.avatar);
+      const keptCurrentLook = sameLeadLook(previous.avatar, next.avatar)
+        && next.avatar.material === previous.avatar.material
+        && next.avatar.manuallyCustomized === true
+        && !previous.avatar.manuallyCustomized;
+      if (shapeChanged || keptCurrentLook) {
+        drawings.delete(sessionId);
+      }
       return {
         ...next,
         avatar: {
@@ -287,8 +312,17 @@ export function createLeadAvatarLifecycle(deps: {
       drawOnFirstMessage.delete(sessionId);
     },
 
+    /** Session deleted: drop all per-session state and abandon any in-flight draw. */
+    forget(sessionId: string): void {
+      drawings.delete(sessionId);
+      upgradeAttempts.delete(sessionId);
+      startersPicked.delete(sessionId);
+      drawOnFirstMessage.delete(sessionId);
+    },
+
     /** A new Lead is made before its first message; that message is the first thing to pick a character by. */
     personWrote(sessionId: string): void {
+      if (deps.isDisposed()) return;
       const drawing = drawOnFirstMessage.has(sessionId);
       if ((!drawing && (!jevDecide || startersPicked.has(sessionId))) || !leadOf(sessionId)) return;
       // After the message is in the history the pick reads.
@@ -303,12 +337,15 @@ export function createLeadAvatarLifecycle(deps: {
      * drawing on a later turn, and never draws over a look the person chose.
      */
     maybeUpgrade(sessionId: string): void {
+      if (deps.isDisposed()) return;
       const avatar = leadOf(sessionId)?.avatar;
       if (!avatar || avatar.manuallyCustomized || avatar.autoUpgradedAt || drawings.has(sessionId)) return;
       if ((upgradeAttempts.get(sessionId) ?? 0) >= MAX_AUTO_UPGRADE_ATTEMPTS) return;
       if (!leadHasAvatarContext(personMessages(sessionId))) return;
       void draw({ sessionId, prompt: null }, { automatic: true }).catch((error) => {
-        logger.warn("agent_chat.lead_avatar_upgrade_failed", { sessionId, error: getErrorMessage(error) });
+        if (!deps.isDisposed()) {
+          logger.warn("agent_chat.lead_avatar_upgrade_failed", { sessionId, error: getErrorMessage(error) });
+        }
       });
     },
   };
