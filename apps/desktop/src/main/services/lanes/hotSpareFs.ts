@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
@@ -7,7 +7,7 @@ import { runGit } from "../git/git";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { normalizeDepRootRelPath } from "./depTreeManifest";
-import type { SpareSlotMeta } from "./hotSparePool";
+import type { SpareSlotMeta, SpareVerifiedInstall } from "./hotSparePool";
 import { removeLaneTrashInBackground } from "./laneFolderRemoval";
 
 /**
@@ -17,6 +17,7 @@ import { removeLaneTrashInBackground } from "./laneFolderRemoval";
 
 export const HOT_SPARE_POOL_DIR_NAME = ".spare-pool";
 export const STALE_CLAIM_LOCK_MS = 5 * 60 * 1000;
+const LOCK_RENEW_MS = STALE_CLAIM_LOCK_MS / 5;
 const WINDOWS_RENAME_INITIAL_DELAY_MS = 25;
 const WINDOWS_RENAME_MAX_DELAY_MS = 500;
 const WINDOWS_RENAME_MAX_TOTAL_MS = 2_000;
@@ -168,22 +169,38 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-export function acquireExclusiveLockFile(
+/** A lock file this worker made. */
+export type HeldLock = {
+  /** Whether the file on disk is still the one this worker made. False too when that can't be read. */
+  isOurs(): boolean;
+  /** Stop renewing, and remove the file if it is still ours. */
+  release(): void;
+};
+
+/**
+ * Make the lock file, or return null when another worker has it. A lock too old
+ * is taken for one a crash left and removed, so this one is kept fresh until it
+ * is released, however long the work takes. Another worker can still take it
+ * over, for example after the computer slept: the token in the file shows that,
+ * `onLost` hears it, and the file is then neither renewed nor removed.
+ */
+export function holdLockFile(
   lockPath: string,
-  payload: Record<string, unknown>,
+  payload: { laneId?: string; targetWorktreePath?: string },
   platform: NodeJS.Platform = process.platform,
-): boolean {
+  onLost?: () => void,
+): HeldLock | null {
+  const token = randomUUID();
   let fd: number | null = null;
   try {
     fd = fs.openSync(lockPath, "wx");
-    fs.writeSync(fd, JSON.stringify(payload));
-    return true;
+    fs.writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token, ...payload }));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     // On Windows, a concurrent `open(lockPath, "wx")` against a delete-pending
     // lock name can report EBUSY/EPERM/EACCES instead of EEXIST.
     if (code === "EEXIST" || (platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "EACCES"))) {
-      return false;
+      return null;
     }
     throw error;
   } finally {
@@ -195,6 +212,46 @@ export function acquireExclusiveLockFile(
       }
     }
   }
+
+  const holder = (): "us" | "another" | "unknown" => {
+    try {
+      const held = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { token?: unknown } | null;
+      return held?.token === token ? "us" : "another";
+    } catch (error) {
+      // Not readable for a moment, or another worker is still writing it.
+      return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "another" : "unknown";
+    }
+  };
+  const renewal = setInterval(() => {
+    const now = holder();
+    if (now === "another") {
+      clearInterval(renewal);
+      onLost?.();
+      return;
+    }
+    if (now === "unknown") return;
+    try {
+      const at = new Date();
+      fs.utimesSync(lockPath, at, at);
+    } catch {
+      // The next turn tries again.
+    }
+  }, LOCK_RENEW_MS);
+  renewal.unref?.();
+
+  return {
+    isOurs: () => holder() === "us",
+    release: () => {
+      clearInterval(renewal);
+      if (holder() !== "us") return;
+      try {
+        // Node only retries a removal that is `recursive`.
+        fs.rmSync(lockPath, { force: true, recursive: true, maxRetries: 5, retryDelay: 20 });
+      } catch {
+        // No longer renewed, so it is soon taken for one left behind.
+      }
+    },
+  };
 }
 
 export function isLockFileStale(lockPath: string, maxAgeMs: number): boolean {
@@ -280,7 +337,20 @@ export function readSpareSlotMeta(slotsDir: string, slotId: string): SpareSlotMe
   if (!meta.depRoots.every((root) => typeof root === "string" && normalizeDepRootRelPath(root) === root)) return null;
   if (!meta.lockfileHashes || typeof meta.lockfileHashes !== "object") return null;
   if (meta.depManifestFile !== undefined && meta.depManifestFile !== `${slotId}.dep-manifest.json`) return null;
-  return meta as SpareSlotMeta;
+  return { ...(meta as SpareSlotMeta), verifiedInstalls: readVerifiedInstalls(meta.verifiedInstalls, meta.depRoots) };
+}
+
+/**
+ * The entries of `value` that say a copy in `depRoots` is a proven install.
+ * Anything else is left out: then the lane runs its install.
+ */
+export function readVerifiedInstalls(value: unknown, depRoots: readonly string[]): SpareVerifiedInstall[] {
+  if (!Array.isArray(value)) return [];
+  return (value as Array<Partial<SpareVerifiedInstall> | null>).flatMap((entry) => (
+    entry?.manager === "npm" && typeof entry.ignoreScripts === "boolean" && depRoots.includes(entry.path!)
+      ? [{ path: entry.path!, manager: "npm" as const, ignoreScripts: entry.ignoreScripts }]
+      : []
+  ));
 }
 
 /**
@@ -330,12 +400,17 @@ export function lockfilesDifferOnlyInLineEndings(
   a: { root: string; relPaths: string[] },
   b: { root: string; relPaths: string[] },
 ): boolean {
-  if (a.relPaths.join("\0") !== b.relPaths.join("\0")) return false;
+  if (a.relPaths.length === 0 || a.relPaths.join("\0") !== b.relPaths.join("\0")) return false;
   const content = (root: string, relPath: string): string => {
     const raw = fs.readFileSync(path.join(root, ...relPath.split("/")), "latin1");
     return relPath.endsWith(".lockb") ? raw : raw.replace(/\r\n/g, "\n");
   };
-  return a.relPaths.every((relPath) => content(a.root, relPath) === content(b.root, relPath));
+  try {
+    return a.relPaths.every((relPath) => content(a.root, relPath) === content(b.root, relPath));
+  } catch {
+    // Gone or held since it was hashed: not known to be the same.
+    return false;
+  }
 }
 
 /**
@@ -347,6 +422,8 @@ const CLONE_CONCURRENCY = 8;
 /** Tracked files are small and mostly cloned, not copied (never used on Windows). */
 const TRACKED_CLONE_CONCURRENCY = 32;
 const CLONE_RETRY_DELAYS_MS = [25, 100, 400];
+/** What a disk that can't share blocks between files answers to a copy-on-write request. */
+const NO_CLONE_SUPPORT_CODES: ReadonlySet<string | undefined> = new Set(["EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
 
 /**
  * Run `work` on every item of `seed` and on every item it returns, at most
@@ -396,20 +473,24 @@ async function drainBounded<T>(
  * program holds for a moment (a virus scan, on Windows) is tried again.
  */
 async function cloneFile(srcFile: string, dstFile: string, mode: number): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
+  let flags: number = fs.constants.COPYFILE_FICLONE;
+  let retries = 0;
+  for (;;) {
     try {
-      await nonAsarFs.promises.copyFile(srcFile, dstFile, fs.constants.COPYFILE_FICLONE);
+      await nonAsarFs.promises.copyFile(srcFile, dstFile, flags);
       break;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EINVAL") {
-        await nonAsarFs.promises.copyFile(srcFile, dstFile);
-        break;
+      if (flags !== 0 && NO_CLONE_SUPPORT_CODES.has(code)) {
+        flags = 0;
+        continue;
       }
-      const passing = code === "EMFILE" || code === "ENFILE"
-        || (process.platform === "win32" && isRetryableWindowsRenameError(error));
-      const delayMs = CLONE_RETRY_DELAYS_MS[attempt];
-      if (!passing || delayMs === undefined) throw error;
+      const heldOnWindows = process.platform === "win32" && isRetryableWindowsRenameError(error);
+      const delayMs = CLONE_RETRY_DELAYS_MS[retries];
+      retries += 1;
+      if (!(heldOnWindows || code === "EMFILE" || code === "ENFILE") || delayMs === undefined) throw error;
+      // A try that got as far as the read-only mark of its source would refuse the next one.
+      if (heldOnWindows) await nonAsarFs.promises.chmod(dstFile, 0o600).catch(() => {});
       await defaultSleep(delayMs);
     }
   }
@@ -423,7 +504,8 @@ async function cloneFile(srcFile: string, dstFile: string, mode: number): Promis
  * file or for a folder, and Node guesses which from the target, which may not
  * be copied yet: the source link knows. A folder link with an absolute target
  * becomes a junction, the kind npm and pnpm make and the only one that needs no
- * special right.
+ * special right. A Windows link that leads nowhere doesn't tell its kind, and
+ * Node can't read it from the link: it is refused rather than guessed.
  */
 async function cloneSymlink(srcLink: string, dstLink: string): Promise<void> {
   const target = await nonAsarFs.promises.readlink(srcLink);
@@ -432,10 +514,9 @@ async function cloneSymlink(srcLink: string, dstLink: string): Promise<void> {
     return;
   }
   const leadsTo = await nonAsarFs.promises.stat(srcLink).catch(() => null);
+  if (!leadsTo) throw new Error(`A link that leads nowhere can't be copied: ${srcLink}`);
   const canBeJunction = path.isAbsolute(target) && !target.startsWith("\\\\");
-  const type = canBeJunction && (!leadsTo || leadsTo.isDirectory())
-    ? "junction"
-    : leadsTo?.isDirectory() ? "dir" : "file";
+  const type = !leadsTo.isDirectory() ? "file" : canBeJunction ? "junction" : "dir";
   await nonAsarFs.promises.symlink(target, dstLink, type);
 }
 
@@ -448,9 +529,14 @@ export async function cloneEntryPreservingSymlinks(
   dstPath: string,
   options: { signal?: AbortSignal; concurrency?: number; leaveOut?: ReadonlySet<string> } = {},
 ): Promise<void> {
+  const { concurrency = CLONE_CONCURRENCY } = options;
+  // With none, nothing would be copied and the copy would still look finished.
+  if (!Number.isSafeInteger(concurrency) || concurrency <= 0) {
+    throw new RangeError(`concurrency must be a whole number above 0, not ${concurrency}`);
+  }
   await drainBounded(
     [{ src: srcPath, dst: dstPath }],
-    options.concurrency ?? CLONE_CONCURRENCY,
+    concurrency,
     async ({ src, dst }) => {
       const stat = await nonAsarFs.promises.lstat(src);
       if (stat.isSymbolicLink()) {
@@ -564,15 +650,18 @@ export function installedDepRoot(cwd: string | undefined): string | null {
   return normalizeDepRootRelPath(path.posix.join(dir, "node_modules"));
 }
 
-const INSTALL_LIFECYCLE_SCRIPT_KEYS = ["preinstall", "install", "postinstall", "prepare"] as const;
+/** Every script of a project's own that npm runs on an install, and those pnpm, Yarn and Bun run. */
+const INSTALL_LIFECYCLE_SCRIPT_KEYS = [
+  "preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare",
+  "predependencies", "dependencies", "postdependencies",
+] as const;
 
-function packageJsonHasInstallLifecycleScripts(pkgJsonPath: string): boolean {
-  let parsed: { scripts?: Record<string, unknown>; workspaces?: unknown };
+function packageHasInstallLifecycleScripts(pkgDir: string): boolean {
+  // Without an install script of its own, npm builds a package that has this file.
+  if (fs.existsSync(path.join(pkgDir, "binding.gyp"))) return true;
+  let parsed: { scripts?: Record<string, unknown> } | null;
   try {
-    parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
-      scripts?: Record<string, unknown>;
-      workspaces?: unknown;
-    };
+    parsed = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")) as { scripts?: Record<string, unknown> } | null;
   } catch {
     // Fail closed: if package.json is missing or unreadable, keep install running.
     return true;
@@ -589,13 +678,13 @@ function packageJsonHasInstallLifecycleScripts(pkgJsonPath: string): boolean {
 
 /**
  * True if `pkgDir/package.json` (or any workspace package it declares) has
- * `preinstall` / `install` / `postinstall` / `prepare` lifecycle scripts that
- * may generate files outside `node_modules`. Fails closed on unreadable JSON
- * or complex workspace globs so required install-script outputs are never skipped.
+ * scripts an install runs, or a native addon it builds, that may generate files
+ * outside `node_modules`. Fails closed on unreadable JSON, linked workspace
+ * folders, or complex workspace globs so required install-script outputs are
+ * never skipped.
  */
 export function hasInstallLifecycleScripts(pkgDir: string): boolean {
-  const rootPkgPath = path.join(pkgDir, "package.json");
-  if (packageJsonHasInstallLifecycleScripts(rootPkgPath)) return true;
+  if (packageHasInstallLifecycleScripts(pkgDir)) return true;
 
   // pnpm workspaces are declared in pnpm-workspace.yaml rather than
   // package.json; fail closed so workspace postinstall scripts still run.
@@ -608,7 +697,7 @@ export function hasInstallLifecycleScripts(pkgDir: string): boolean {
 
   let parsed: { workspaces?: unknown };
   try {
-    parsed = JSON.parse(fs.readFileSync(rootPkgPath, "utf8")) as { workspaces?: unknown };
+    parsed = (JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")) ?? {}) as { workspaces?: unknown };
   } catch {
     return true;
   }
@@ -625,9 +714,8 @@ export function hasInstallLifecycleScripts(pkgDir: string): boolean {
     if (typeof pattern !== "string") return true;
     const trimmed = pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
     if (!trimmed || trimmed.startsWith("!")) continue;
-    if (trimmed.includes("**") || trimmed.includes("?") || trimmed.includes("[")) {
-      return true;
-    }
+    if (/\*\*|[?[\]{}()]/.test(trimmed) || trimmed.split("/").includes("..")) return true;
+    if (path.posix.isAbsolute(trimmed) || path.win32.isAbsolute(trimmed)) return true;
     if (trimmed.endsWith("/*")) {
       const parentRel = trimmed.slice(0, -2);
       if (parentRel.includes("*")) return true;
@@ -639,18 +727,39 @@ export function hasInstallLifecycleScripts(pkgDir: string): boolean {
         return true;
       }
       for (const entry of entries) {
+        // npm follows it, to a package this doesn't read.
+        if (entry.isSymbolicLink()) return true;
         if (!entry.isDirectory()) continue;
-        const wsPkg = path.join(parentDir, entry.name, "package.json");
-        if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
+        const wsDir = path.join(parentDir, entry.name);
+        if (fs.existsSync(path.join(wsDir, "package.json")) && packageHasInstallLifecycleScripts(wsDir)) return true;
       }
     } else if (trimmed.includes("*")) {
       return true;
     } else {
-      const wsPkg = path.join(pkgDir, ...trimmed.split("/"), "package.json");
-      if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
+      const wsDir = path.join(pkgDir, ...trimmed.split("/"));
+      if (fs.existsSync(path.join(wsDir, "package.json")) && packageHasInstallLifecycleScripts(wsDir)) return true;
     }
   }
   return false;
+}
+
+/** Settings that change which packages npm installs, or how it lays them out. */
+const NPM_TREE_SETTINGS: ReadonlySet<string> = new Set([
+  "omit", "include", "only", "also", "production", "dev", "optional", "os", "cpu", "libc",
+  "prefix", "global", "global-style", "legacy-bundling", "install-strategy", "install-links", "bin-links", "ignore-scripts",
+  "legacy-peer-deps", "strict-peer-deps", "force", "dry-run", "package-lock", "package-lock-only",
+  "workspace", "workspaces", "include-workspace-root",
+]);
+
+/** Whether `env` makes `npm ci` install something else than the lockfile alone says. */
+export function envChangesNpmInstall(env: NodeJS.ProcessEnv): boolean {
+  return Object.entries(env).some(([key, value]) => {
+    if (!value) return false;
+    // As npm reads it: any case, and `_` for `-`.
+    const name = key.toLowerCase();
+    if (name === "node_env") return value === "production";
+    return name.startsWith("npm_config_") && NPM_TREE_SETTINGS.has(name.slice("npm_config_".length).replace(/_/g, "-"));
+  });
 }
 
 type NpmLockPackage = {
@@ -659,12 +768,21 @@ type NpmLockPackage = {
   integrity?: unknown;
   link?: unknown;
   optional?: unknown;
+  optionalDependencies?: unknown;
+  hasInstallScript?: unknown;
+  bin?: unknown;
+  os?: unknown;
+  cpu?: unknown;
+  libc?: unknown;
 };
+
+const isJsonObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The packages a lockfile of npm 7 or later names, by folder; null for any other file. */
 function readNpmLockPackages(lockPath: string): Record<string, NpmLockPackage> | null {
   const packages = readJsonFileSafe<{ packages?: unknown }>(lockPath)?.packages;
-  return packages && typeof packages === "object" && !Array.isArray(packages)
+  return isJsonObject(packages) && Object.values(packages).every(isJsonObject)
     ? packages as Record<string, NpmLockPackage>
     : null;
 }
@@ -680,22 +798,91 @@ const npmInstallRecordPath = (dir: string): string => path.join(dir, "node_modul
 /** Caches tools keep in `node_modules`. npm never makes them, and they can be larger than the packages. */
 export const NODE_MODULES_CACHE_NAMES: ReadonlySet<string> = new Set([".cache", ".vite", ".vite-temp", ".vitest"]);
 
-type NpmInstallCheck = { installed: string[]; leftOutOptional: boolean };
+/** Whether `value` meets a package's `os`, `cpu` or `libc` list, read as npm reads it. */
+function fitsPlatformList(list: unknown, value: string): boolean {
+  const names = typeof list === "string" ? [list] : list;
+  if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) return true;
+  if (names.length === 1 && names[0] === "any") return true;
+  const refused = names.filter((name) => name.startsWith("!"));
+  if (refused.includes(`!${value}`)) return false;
+  return refused.length === names.length || names.includes(value);
+}
 
-function checkNpmInstall(dir: string): NpmInstallCheck | null {
+let hostLibcKnown: "glibc" | "musl" | null | undefined;
+
+/** The C library of this Linux; null when it can't be told. */
+function hostLibc(): "glibc" | "musl" | null {
+  if (hostLibcKnown !== undefined) return hostLibcKnown;
+  hostLibcKnown = null;
+  try {
+    const ldd = fs.readFileSync("/usr/bin/ldd", "utf8");
+    hostLibcKnown = ldd.includes("musl") ? "musl" : ldd.includes("GNU C Library") ? "glibc" : null;
+  } catch {
+    // Not there on every Linux.
+  }
+  return hostLibcKnown;
+}
+
+/** Whether a package says it is not for this computer, so npm leaves it out if it is optional. */
+function isForAnotherPlatform(pkg: NpmLockPackage): boolean {
+  if (!fitsPlatformList(pkg.os, process.platform) || !fitsPlatformList(pkg.cpu, process.arch)) return true;
+  if (pkg.libc === undefined) return false;
+  if (process.platform !== "linux") return true;
+  const libc = hostLibc();
+  return libc !== null && !fitsPlatformList(pkg.libc, libc);
+}
+
+/**
+ * Whether the install scripts of an installed package may have made something
+ * the package needs. A lockfile only says that a package has some, and npm
+ * doesn't record whether they ran, so a checkout installed with
+ * `--ignore-scripts` looks the same as one with its native addons built.
+ */
+function needsItsInstallScript(pkgDir: string, pkg: NpmLockPackage): boolean {
+  if (!pkg.hasInstallScript) return false;
+  const manifest = readJsonFileSafe<{ scripts?: Record<string, unknown> }>(path.join(pkgDir, "package.json"));
+  if (!manifest) return true;
+  // The mark can be left from how it was published: fsevents ships its addon and has nothing to run.
+  const runs = ["preinstall", "install", "postinstall"].some((key) => manifest.scripts?.[key]);
+  if (!runs && !fs.existsSync(path.join(pkgDir, "binding.gyp"))) return false;
+  const name = /^https:\/\/registry\.npmjs\.org\/([^/]+)\/-\//.exec(String(pkg.resolved))?.[1];
+  // core-js prints a message. esbuild puts the program from its platform package
+  // in the place of a launcher that starts that same program.
+  if (name === "core-js") return false;
+  const platformPackage = `@esbuild/${process.platform}-${process.arch}`;
+  return !(name === "esbuild" && isJsonObject(pkg.optionalDependencies) && platformPackage in pkg.optionalDependencies);
+}
+
+/** What makes two package.json files ask npm for the same packages. */
+const NPM_MANIFEST_FIELDS = [
+  "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta",
+  "workspaces", "bundleDependencies", "bundledDependencies",
+] as const;
+
+/** The packages npm installed in `dir`, by folder, when they are what the lockfile asks for here; or null. */
+function checkNpmInstall(dir: string, ignoreScripts: boolean): Record<string, NpmLockPackage> | null {
   const wanted = readNpmLockPackages(npmLockfilePath(dir));
   const installed = readNpmLockPackages(npmInstallRecordPath(dir));
-  const manifest = readJsonFileSafe<Record<string, unknown>>(path.join(dir, "package.json"));
-  if (!wanted || !installed || !manifest) return null;
+  const manifest = readJsonFileSafe<unknown>(path.join(dir, "package.json"));
+  const root = wanted?.[""] as Record<string, unknown> | undefined;
+  if (!wanted || !installed || !root || !isJsonObject(manifest)) return null;
 
   // A package.json that asks for more than the lockfile has: npm would stop or add it.
-  const asked = (from: unknown, field: string): string =>
-    JSON.stringify(Object.entries((from as Record<string, object> | undefined)?.[field] ?? {}).sort());
-  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
-    if (asked(manifest, field) !== asked(wanted[""], field)) return null;
-  }
+  const asked = (from: Record<string, unknown>, field: string): string => {
+    const value = from[field];
+    return JSON.stringify(isJsonObject(value) ? Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)) : value ?? []);
+  };
+  if (NPM_MANIFEST_FIELDS.some((field) => asked(manifest, field) !== asked(root, field))) return null;
+  // The lockfile doesn't keep these, so a change to them can't be seen.
+  if (manifest.overrides !== undefined) return null;
 
-  let leftOutOptional = false;
+  /** npm leaves out an optional package for another platform, and with it what is nested inside. */
+  const isLeftOutHere = (folder: string): boolean => {
+    const want = wanted[folder];
+    if (!want?.optional || installed[folder]) return false;
+    const nestedAt = folder.lastIndexOf("/node_modules/");
+    return isForAnotherPlatform(want) || (nestedAt > 0 && isLeftOutHere(folder.slice(0, nestedAt)));
+  };
   for (const [folder, want] of Object.entries(wanted)) {
     if (folder === "") continue;
     // A workspace or a linked or local folder: its content is not in the lockfile.
@@ -703,24 +890,26 @@ function checkNpmInstall(dir: string): NpmInstallCheck | null {
     if (typeof want.resolved === "string" && want.resolved.startsWith("file:") && !want.integrity) return null;
     const have = installed[folder];
     if (!have) {
-      if (!want.optional) return null;
-      leftOutOptional = true;
+      if (!isLeftOutHere(folder)) return null;
       continue;
     }
     if (have.version !== want.version || have.resolved !== want.resolved || have.integrity !== want.integrity) return null;
+    // Installed for another computer, as with `--os` or `--cpu`.
+    if (isForAnotherPlatform(want)) return null;
+    if (!ignoreScripts && needsItsInstallScript(path.join(dir, ...folder.split("/")), have)) return null;
   }
-  const folders = Object.keys(installed);
-  return folders.every((folder) => folder in wanted) ? { installed: folders, leftOutOptional } : null;
+  return Object.keys(installed).every((folder) => Object.hasOwn(wanted, folder)) ? installed : null;
 }
 
 /**
- * Whether `dir/node_modules` holds what the npm lockfile in `dir` asks for, by
- * the record npm keeps of its last install (`node_modules/.package-lock.json`).
- * Matching lockfiles alone don't show that: after a pull the lockfile is new and
- * the packages are not.
+ * Whether `dir/node_modules` holds what the npm lockfile in `dir` asks for on
+ * this computer, by the record npm keeps of its last install
+ * (`node_modules/.package-lock.json`). Matching lockfiles alone don't show that:
+ * after a pull the lockfile is new and the packages are not. Unless the install
+ * is one with `ignoreScripts`, no package may need its install script.
  */
-export function npmInstallMatchesLockfile(dir: string): boolean {
-  return checkNpmInstall(dir) !== null;
+export function npmInstallMatchesLockfile(dir: string, options: { ignoreScripts: boolean }): boolean {
+  return checkNpmInstall(dir, options.ignoreScripts) !== null;
 }
 
 /**
@@ -729,37 +918,47 @@ export function npmInstallMatchesLockfile(dir: string): boolean {
  * its record last: a newer package file was edited, rebuilt or is being
  * replaced. The same answer before and after a copy means nothing changed under it.
  */
-export async function npmInstallTime(dir: string): Promise<number | null> {
-  const check = checkNpmInstall(dir);
-  if (!check) return null;
+export async function npmInstallTime(dir: string, options: { ignoreScripts: boolean }): Promise<number | null> {
+  const installed = checkNpmInstall(dir, options.ignoreScripts);
+  if (!installed) return null;
   const { lstat, readdir } = nonAsarFs.promises;
+  /** What a folder holds: packages or scopes of them, the commands of packages, or a package's own files. */
+  type Walk = { folder: string; holds: "packages" | "commands" | "files" };
   try {
     const installedAt = (await lstat(npmInstallRecordPath(dir))).mtimeMs;
-    // npm leaves out optional packages made for other systems. Only a run that
-    // has read this lockfile shows that a missing one is not simply new.
-    if (check.leftOutOptional && (await lstat(npmLockfilePath(dir))).mtimeMs > installedAt) return null;
-
     const present = new Set<string>();
-    await drainBounded([{ folder: "node_modules", holdsPackages: true }], CLONE_CONCURRENCY, async ({ folder, holdsPackages }) => {
-      const found: Array<{ folder: string; holdsPackages: boolean }> = [];
+    await drainBounded<Walk>([{ folder: "node_modules", holds: "packages" }], CLONE_CONCURRENCY, async ({ folder, holds }) => {
+      const found: Walk[] = [];
+      const isScope = path.posix.basename(folder).startsWith("@");
       for (const name of await readdir(path.join(dir, folder))) {
-        if (holdsPackages && name.startsWith(".")) {
-          if (name === ".bin" || name === ".package-lock.json" || NODE_MODULES_CACHE_NAMES.has(name)) continue;
-          // Such as `.prisma`: made from this checkout's own files, which a lane has at another commit.
-          throw new Error(`Not from the lockfile: ${folder}/${name}`);
-        }
         const child = `${folder}/${name}`;
+        let childHolds: Walk["holds"] = "files";
+        if (holds === "packages") {
+          if (folder === "node_modules" && (name === ".package-lock.json" || NODE_MODULES_CACHE_NAMES.has(name))) continue;
+          if (!isScope && name === ".bin") childHolds = "commands";
+          else if (!isScope && name.startsWith("@")) childHolds = "packages";
+          // `npm ci` would delete it: a package added by hand, or one like `.prisma`,
+          // made from this checkout's own files, which a lane has at another commit.
+          else if (!Object.hasOwn(installed, child)) throw new Error(`Not from the lockfile: ${child}`);
+        } else if (name === "node_modules" && Object.hasOwn(installed, folder)) {
+          childHolds = "packages";
+        }
         const stat = await lstat(path.join(dir, child));
         // Folders that only hold packages change when a tool adds its cache.
-        const childHoldsPackages = name === "node_modules" || (holdsPackages && name.startsWith("@"));
-        if (!childHoldsPackages && stat.mtimeMs > installedAt) throw new Error(`Newer than the install: ${child}`);
-        if (!stat.isDirectory()) continue;
-        present.add(child);
-        found.push({ folder: child, holdsPackages: childHoldsPackages });
+        if (childHolds !== "packages" && stat.mtimeMs > installedAt) throw new Error(`Newer than the install: ${child}`);
+        if (holds === "commands" || stat.isDirectory()) present.add(child);
+        else if (holds === "packages") throw new Error(`Not a folder: ${child}`);
+        if (stat.isDirectory()) found.push({ folder: child, holds: childHolds });
       }
       return found;
     });
-    return check.installed.every((folder) => present.has(folder)) ? installedAt : null;
+    const isComplete = Object.entries(installed).every(([folder, pkg]) => {
+      // Without its commands it was installed with `--no-bin-links`.
+      const commands = `${folder.slice(0, folder.lastIndexOf("node_modules/"))}node_modules/.bin`;
+      return present.has(folder)
+        && Object.keys(isJsonObject(pkg.bin) ? pkg.bin : {}).every((name) => present.has(`${commands}/${name}`));
+    });
+    return isComplete ? installedAt : null;
   } catch {
     return null;
   }

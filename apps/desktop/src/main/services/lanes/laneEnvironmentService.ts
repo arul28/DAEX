@@ -108,8 +108,10 @@ import { runWithConcurrency } from "../../../shared/concurrency";
 import { BRAND } from "../../../shared/brand";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
+import { normalizeDepRootRelPath } from "./depTreeManifest";
 import {
   classifyPureLockfileNodeInstallCommand,
+  envChangesNpmInstall,
   hasInstallLifecycleScripts,
   installedDepRoot,
   npmInstallMatchesLockfile,
@@ -830,15 +832,17 @@ export function createLaneEnvironmentService({
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
       const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
-      if (
-        hotSparePool &&
-        installClass.isPure &&
-        (installClass.ignoreScripts || !hasInstallLifecycleScripts(cwd)) &&
-        // Last of these: it reads both lockfiles.
-        (installClass.manager !== "npm" || npmInstallMatchesLockfile(cwd))
-      ) {
-        const nodeModulesRel = installedDepRoot(dep.cwd);
-        if (nodeModulesRel && await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, "install")) {
+      const nodeModulesRel = hotSparePool && installClass.isPure ? installedDepRoot(dep.cwd) : null;
+      if (hotSparePool && nodeModulesRel) {
+        const npmInstall = { ignoreScripts: installClass.ignoreScripts };
+        if (
+          // Only npm leaves a record that shows what it installed.
+          installClass.manager === "npm" &&
+          (npmInstall.ignoreScripts || !hasInstallLifecycleScripts(cwd)) &&
+          !envChangesNpmInstall(await laneSetupProcessEnv()) &&
+          npmInstallMatchesLockfile(cwd, npmInstall) &&
+          (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, { npmInstall }))
+        ) {
           logger.info("lane_env_init.dependency_reused_from_spare", {
             laneId,
             command: commandLabel(dep.command.join(" ")),
@@ -846,6 +850,7 @@ export function createLaneEnvironmentService({
           });
           continue;
         }
+        await hotSparePool.dropUnusedInstallCopy(laneId, worktreePath, nodeModulesRel);
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
         execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine, laneId }));
@@ -914,7 +919,9 @@ export function createLaneEnvironmentService({
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
 
-      if (hotSparePool && (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, dest, "copy-paths"))) {
+      // The spare holds a folder from the same place in the project folder.
+      const fromSamePlace = normalizeDepRootRelPath(cp.source) === normalizeDepRootRelPath(dest);
+      if (hotSparePool && fromSamePlace && (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, dest, "copy-paths"))) {
         logger.info("lane_env_init.copy_path_reused_from_spare", { laneId, source: cp.source, dest });
         continue;
       }

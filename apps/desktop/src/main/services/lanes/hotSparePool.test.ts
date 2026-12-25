@@ -170,6 +170,7 @@ function listTrackedSnapshot(worktreeRoot: string): Map<string, string> {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try {
@@ -1120,9 +1121,11 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
       expect(claimed.hit).toBe(true);
       return { lane: lane as never, web: path.join(lane.worktreePath, "apps", "web") };
     };
-    const setUp = async (lane: never) => {
+    // `npm run test` sets some of these, and with them the install always runs.
+    for (const key of Object.keys(process.env)) if (/^npm_config_/i.test(key)) vi.stubEnv(key, "");
+    const setUp = async (lane: never, installCommand = command) => {
       logger.events.length = 0;
-      const progress = await envService.initLaneEnvironment(lane, { dependencies: [{ command, cwd: "./apps/web/" }] }, {});
+      const progress = await envService.initLaneEnvironment(lane, { dependencies: [{ command: installCommand, cwd: "./apps/web/" }] }, {});
       return { status: progress.overallStatus, reused: logger.events.some((e: { event: string }) => e.event === "lane_env_init.dependency_reused_from_spare") };
     };
 
@@ -1132,11 +1135,28 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     expect(fs.readdirSync(path.join(first.web, "node_modules")).sort()).toEqual([".package-lock.json", "a"]);
     expect(await setUp(first.lane)).toEqual({ status: "completed", reused: true });
 
+    // The deleted lane becomes the next spare, whose packages may still stand in for npm's install, and only for that.
+    const recycle = async ({ id, worktreePath }: { id: string; worktreePath: string }) => {
+      const trashPath = path.join(worktreesDir, `.${id}.ade-deleting-12345678`);
+      fs.renameSync(worktreePath, trashPath);
+      fs.rmSync(path.join(repoRoot, ".git", "worktrees", path.basename(worktreePath)), { recursive: true });
+      return pool.recycleOrRemoveTrash({ laneId: id, trashPath, fallbackRemove: () => {}, racyWaitMs: 0 });
+    };
+    expect(await recycle(first.lane)).toMatchObject({ recycled: true, depRoots: ["apps/web/node_modules"] });
+    const again = await claim(4);
+    expect(await setUp(again.lane)).toEqual({ status: "completed", reused: true });
+    expect(await recycle(again.lane)).toMatchObject({ recycled: true });
+    const other = await claim(5);
+    expect(await setUp(other.lane, ["pnpm", "install", "--frozen-lockfile", "--offline"])).toMatchObject({ reused: false });
+    expect(fs.existsSync(path.join(other.web, "node_modules", "a", "index.js"))).toBe(false);
+
     // package.json asks for a package the lockfile lacks: the install runs, and here fails as npm would.
     expect(await pool.warmSpare()).toMatchObject({ depRoots: ["apps/web/node_modules"] });
     const second = await claim(2);
     fs.writeFileSync(path.join(second.web, "package.json"), JSON.stringify({ name: "web", dependencies: { a: "*", b: "1" } }));
     expect(await setUp(second.lane)).toEqual({ status: "failed", reused: false });
+    // It started without the copy, which `npm install` would have built on.
+    expect(fs.existsSync(path.join(second.web, "node_modules", "a", "index.js"))).toBe(false);
 
     // A new lockfile was pulled and nobody installed: the two lockfiles match, the packages don't.
     const spareFrom = await pool.warmSpare();
