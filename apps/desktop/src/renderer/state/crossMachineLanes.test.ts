@@ -553,7 +553,7 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
       boundProjectId: "proj",
     });
     // One that is not paired here any more has no connection to show them under.
-    const savedCopies = () => useAppStore.getState().crossMachineLanesByMachineId[gone === "removed" ? "cloud-saved:key-cloud" : TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
+    const savedCopies = (removed = gone === "removed") => useAppStore.getState().crossMachineLanesByMachineId[removed ? "cloud-saved:key-cloud" : TARGET]?.sessions.filter((session) => session.cloudSavedCopy).map((session) => session.id);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(machineOnline(TARGET)).toBe(true);
     expect(savedCopies()).toBeUndefined();
@@ -602,6 +602,13 @@ describe("the open tab's own ADE Cloud computer falls asleep", () => {
     expect(machineOnline(TARGET)).toBe(false);
     expect(savedCopies()).toEqual(["chat-1"]);
     expect(commentHeldAtRead).toBe(!unlisted);
+    if (hides) {
+      // Removed while it sleeps: its chats stay listed, whenever the last read was.
+      emit({ connections: [], connectedCount: 0 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(savedCopies()).toBeUndefined();
+      expect(savedCopies(true)).toEqual(["chat-1"]);
+    }
 
     boxState = "running";
     emit(connection("connected", "second"));

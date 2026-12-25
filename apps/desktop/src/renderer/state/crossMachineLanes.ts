@@ -2163,6 +2163,8 @@ type MachineDrop = {
   attemptFailed: boolean;
   /** The open tab's own computer: its saved chats were read for this drop. */
   savedChatsRead?: boolean;
+  /** The open tab's own computer: a snapshot since the drop did not list it. */
+  unlisted?: boolean;
 };
 
 const runtime: SyncRuntime = {
@@ -3830,9 +3832,11 @@ function applyReachability(): void {
   const localSlotIds = new Set(thisMachineOtherCheckouts().map(({ slotId }) => slotId));
   for (const slotId of localSlotIds) reachable.push(slotId);
   const boundTargetId = runtime.scope.boundTargetId;
-  let readBoundSavedChats = false;
+  let readSavedChats = false;
   if (boundTargetId) {
     const bound = connectivity.get(boundTargetId);
+    // Paired here again: that record is about the connection before.
+    if (bound && runtime.dropsByMachineId.get(boundTargetId)?.unlisted) runtime.dropsByMachineId.delete(boundTargetId);
     // Not connected, or a snapshot does not list it any more.
     const boundLost = bound ? bound.state !== "connected" : connectionSnapshotSeen;
     // Its relay can outlast it, and a read made meanwhile leaves its chats to that connection.
@@ -3858,6 +3862,7 @@ function applyReachability(): void {
     // Its saved chats take over when the floor ends, as another machine's rows
     // dim: the account may never call it asleep (deleted, failed, or no answer).
     const drop = runtime.dropsByMachineId.get(boundTargetId);
+    if (drop && !bound && boundLost) drop.unlisted = true;
     if (
       drop && !drop.savedChatsRead
       && boundLost
@@ -3869,7 +3874,7 @@ function applyReachability(): void {
       if (nowMs < readAtMs) noteDeadline(readAtMs);
       else {
         drop.savedChatsRead = true;
-        readBoundSavedChats = true;
+        readSavedChats = true;
       }
     }
   }
@@ -3909,6 +3914,8 @@ function applyReachability(): void {
     }
 
     if (!machine) {
+      // Its saved chats list with no connection from here on, once they are read again.
+      if (entry && (isCloudConnectionTarget(slotMachineId) || isDeletedCloudTarget(slotMachineId))) readSavedChats = true;
       forgotten.push(machineId);
       continue;
     }
@@ -4022,7 +4029,7 @@ function applyReachability(): void {
   // A machine whose rows just dimmed may be an ADE Cloud computer that fell
   // asleep: its saved chats take over its rows now, not at the next snapshot
   // (ADE Web's relay can keep the connection up, so none may come).
-  if ((dimmed || readBoundSavedChats) && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
+  if ((dimmed || readSavedChats) && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
 
   publishCloudConnectionStates();
   if (runtime.graceTimer) {
