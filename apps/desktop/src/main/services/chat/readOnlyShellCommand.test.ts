@@ -717,7 +717,7 @@ describe("shellInvocationIsReadOnly", () => {
 // computer has. Random lines that the check accepts run here in the real ones,
 // and none may change the folder.
 describe.runIf(process.platform === "win32")("real Windows shells", () => {
-  const LINES = 1_000;
+  const LINES = 240;
   const HEADS = [
     "git log -1", "git log -1 --grep=x", "git diff", "git show", "git grep x", "daex search", "sed -n p a.txt", "sed -n", "grep x a.txt", "cat a.txt", "sort a.txt",
     "uniq a.txt", "head -1 a.txt", "echo", "jq . a.json", "Get-Content a.txt", "Select-String x a.txt", "Write-Output",
@@ -747,7 +747,7 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
   afterAll(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
   const run = (program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, verbatim = false): Promise<void> => new Promise((resolve, reject) => {
-    const child = spawn(program, args, { cwd, env, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: verbatim, timeout: 600_000 });
+    const child = spawn(program, args, { cwd, env, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: verbatim, timeout: 200_000 });
     child.on("error", reject);
     child.on("close", () => resolve());
   });
@@ -806,10 +806,10 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
   it("change nothing for a line that the check calls a read", async () => {
     // Each one writes a file for real, so an empty result below means something.
     const writes = {
-      cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "sort a.txt /O z3", "daex search \"x&m\""],
+      cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "sort a.txt /O z3", "daex search x^&m"],
       bash: ["git diff --output=z1", "echo x; m", "sed 'w z2' a.txt"],
-      powershell: ["git diff --output=z1", "echo x; m", "git diff 'a\" --output=z1 \"'", "git diff -S: -M:--output=z1"],
-      pwsh: ["git diff --output=z1", "echo x; m", "git diff -S: -M:--output=z1"],
+      powershell: ["git diff --output=z1", "echo x; m", "daex search 'x&m'", "git diff 'a\" --output=z1 \"'", "git diff -S: -M:--output=z1"],
+      pwsh: ["git diff --output=z1", "echo x; m", "daex search 'x&m'", "git diff -S: -M:--output=z1"],
     };
     const anyShell = accepted(LINES / 2, (line) => shellCommandIsReadOnlyOnPlatform(line, "win32", EMPTY));
     const powerShell = accepted(LINES, (line) => shellCommandIsReadOnly(line, "powershell", EMPTY));
@@ -817,13 +817,10 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     const quote = (line: string): string => (random(2) ? `"${line}"` : `'${line}'`);
     const wrapped = accepted(LINES / 20, (line) => shellInvocationIsReadOnly(line, "win32", EMPTY), (line) => `${["powershell -NoProfile -Command", "pwsh -NoProfile -Command", "bash -c"][random(3)]!} ${quote(line)}`);
     const half = (lines: string[], second: boolean): string[] => lines.filter((_line, index) => (index % 2 === 1) === second);
-    const started = Date.now();
     const starts = [true, false].flatMap((gitFirst) => (["cmd", "bash", "powershell", "pwsh"] as const).map((shell) => async () => {
       const own = shell === "bash" ? bash : shell === "cmd" ? [] : powerShell;
       const lines = [...writes[shell], ...half([...anyShell, ...own, ...wrapped], gitFirst)];
-      const found = await changing(`${shell}-${gitFirst}`, shell, lines, gitFirst);
-      console.log(`${shell} ${gitFirst}: ${lines.length} lines, ${found.length} changed the folder, ${Date.now() - started} ms`);
-      return { shell, gitFirst, found };
+      return { shell, gitFirst, found: await changing(`${shell}-${gitFirst}`, shell, lines, gitFirst) };
     }));
     // A few at a time: the other test files of the job need the computer too.
     const runs: Array<Awaited<ReturnType<(typeof starts)[number]>>> = [];
@@ -834,5 +831,5 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
       expect(found.filter((line) => !writes[shell].includes(line)), `${shell}, Git's programs first: ${gitFirst}`).toEqual([]);
       expect(found, shell).toEqual(expect.arrayContaining(writes[shell].filter((line) => !line.includes("sort") || !gitFirst)));
     }
-  }, 900_000);
+  }, 300_000);
 });

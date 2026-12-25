@@ -810,7 +810,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   // PowerShell takes a path straight after a parameter's colon (`-Path:.ade`).
   // An `--exclude-dir=.ade` keeps a read out of it.
   if (args.some((word) => !(GREP_PROGRAMS.has(program) && word.startsWith(GREP_EXCLUDE_DIR)) && namesAdeData(dialect === "powershell" ? word.replace(/^-[A-Za-z]+:/, "") : word))) return false;
-  // On Windows the CLI is a batch file, and `cmd.exe` reads its arguments again: `daex search "x&calc"` starts `calc`.
+  // On Windows the CLI is a batch file, and `cmd.exe` reads its arguments again: from PowerShell, `daex search "x&calc"` starts `calc`.
   const mayBeBatchFile = (dialect === "powershell" || process.platform === "win32") && (program === "ade" || /\.(cmd|bat)$/i.test(words[0]!.text));
   if (mayBeBatchFile && args.some((word) => /[&|<>^%"()\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;

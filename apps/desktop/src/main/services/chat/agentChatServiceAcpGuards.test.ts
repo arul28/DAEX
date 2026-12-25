@@ -411,25 +411,40 @@ describe("OpenCode chats in plan mode", () => {
 
 describe("Claude chats in plan mode", () => {
   // `canUseTool` is not told where the shell is; the `PreToolUse` hook before it is.
-  it("lets a command read only in the folder where Claude's shell is", async () => {
-    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-plan-folder") as never);
-    const { service } = createService({});
-    await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "full-auto", sessionProfile: "light", surface: "personal" });
-    await vi.waitFor(() => expect(claudeSdkCreateSessionCompat).toHaveBeenCalled());
-    const opts = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
-      cwd: string;
-      canUseTool: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string }>;
-      hooks: { PreToolUse: Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }> };
+  it.each<[string, Record<string, unknown>]>([
+    ["a lane chat", {}],
+    ["an SDK chat with a host policy", { surface: "personal", sessionProfile: "light", permissionPolicy: { allowedTools: ["Bash"], fallback: "ask" } }],
+  ])("lets a command of %s read only in the folder where Claude's shell is", async (_name, settings) => {
+    const answers: Record<string, string> = {};
+    let streams = 0;
+    const stream = async function* () {
+      streams += 1;
+      if (streams === 1) {
+        yield { type: "system", subtype: "init", session_id: "sdk-plan-folder", slash_commands: [] };
+        return;
+      }
+      const { cwd, canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+        cwd: string;
+        canUseTool: (tool: string, input: unknown, options: unknown) => Promise<{ behavior: string }>;
+        hooks: { PreToolUse: Array<{ hooks: Array<(input: unknown) => Promise<unknown>> }> };
+      };
+      const signal = new AbortController().signal;
+      await canUseTool("EnterPlanMode", {}, { signal, toolUseID: "enter" });
+      const input = { command: "cat notes.md" };
+      for (const [id, folder] of [["chat", cwd], ["data", path.join(cwd, ".ade", "secrets")], ["unknown", null]] as const) {
+        for (const hook of folder ? hooks.PreToolUse.flatMap((matcher) => matcher.hooks) : []) {
+          await hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: id, tool_input: input, cwd: folder });
+        }
+        answers[id] = (await canUseTool("Bash", input, { signal, toolUseID: id })).behavior;
+      }
+      yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
     };
-    const tool_input = { command: "cat notes.md" };
-    const ask = async (tool_use_id: string, tool = "Bash") => (await opts.canUseTool(tool, tool_input, { signal: new AbortController().signal, toolUseID: tool_use_id })).behavior;
-    const startIn = (tool_use_id: string, cwd: string) => Promise.all(opts.hooks.PreToolUse.flatMap(({ hooks }) => hooks)
-      .map((hook) => hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id, tool_input, cwd })));
-    expect(await ask("plan", "EnterPlanMode")).toBe("allow");
-    await startIn("in-chat", opts.cwd);
-    await startIn("in-data", path.join(opts.cwd, ".ade", "secrets"));
-    expect(await ask("in-chat")).toBe("allow");
-    expect(await ask("in-data")).toBe("deny");
-    expect(await ask("not-seen")).toBe("deny");
+    vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+      ...claudeSdkSession("sdk-plan-folder"), send: vi.fn().mockResolvedValue(undefined), stream, setPermissionMode: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    const { service } = createService({});
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", permissionMode: "default", ...settings });
+    await service.runSessionTurn({ sessionId: session.id, text: "Read the notes." });
+    expect(answers).toEqual({ chat: "allow", data: "deny", unknown: "deny" });
   });
 });

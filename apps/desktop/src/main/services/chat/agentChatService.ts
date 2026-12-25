@@ -62803,6 +62803,11 @@ export function createAgentChatService(args: {
         // lists do not name — an MCP tool of an admitted server, or a mutating
         // command under `fallback: "ask"` — so it is load-bearing, not a spare.
         opts.canUseTool = buildClaudeCanUseTool(runtime, managed) as ClaudeSDKOptions["canUseTool"];
+        // It judges a shell command in the folder where the shell is; only the hook is told that.
+        opts.hooks = { PreToolUse: [{ hooks: [async (input: HookInput) => {
+          if (input.hook_event_name === "PreToolUse") noteClaudeShellFolder(runtime, input);
+          return { continue: true };
+        }] }] };
       }
     } else if (!lightweight) {
       opts.toolConfig = {
