@@ -39,9 +39,10 @@ const MAX_COMMAND_LENGTH = 20_000;
  * A word that PowerShell does not hand to a program as it reads: Windows
  * PowerShell drops an empty one and leaves a `"` or an ending `\` to break the
  * quotes around it (`'a" --output=x "'` is three arguments), and every version
- * cuts a parameter at some dots and colons (`-M./x`, `a,-M:x`, `-S:-M:x`).
+ * cuts a parameter at some dots and colons (`-M./x`, `a,-M:x`, `-S:-M:x`), one
+ * after a parameter that ends with a colon too (`-S: -M:x`).
  */
-const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|(^|[,:])-[^-.:][^.:]*\.|,-[^:]*:|^-[^:]*:-[^:]*:/s;
+const POWERSHELL_RESPLIT_WORD = /^$|"|\s.*\\$|(^|[,:])-[^-.:][^.:]*\.|,-[^:]*:|^-[^:]*:-[^:]*:|^-.*:$/s;
 
 /**
  * Splits a command into its commands' words, honoring quotes. Returns null

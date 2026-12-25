@@ -499,6 +499,8 @@ describe("shellCommandIsReadOnly (powershell)", () => {
     ["Write-Output @(rm x)", false],
     ["Set-Content x y", false],
     ["git log -3 > NUL", true],
+    // PowerShell takes the word after `-S:` as its value and cuts that one at its colon.
+    ["git diff -S: -M:--output=x", false],
     // A look at another computer's folder sends the person's sign-in there.
     ["Get-Content //host/share/a.md", false],
     ["Get-ChildItem -Path:\\\\host\\share", false],
