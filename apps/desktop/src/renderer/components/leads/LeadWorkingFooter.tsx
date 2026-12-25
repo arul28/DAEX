@@ -1,5 +1,6 @@
 import React from "react";
 import type { SessionLeadConfig } from "../../../shared/lead";
+import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
 import { LeadAvatar } from "./LeadAvatar";
@@ -42,7 +43,7 @@ function liveStep(entries: readonly ChatWorkLogEntry[]): string | null {
   if (known === "Reading a file") {
     const path = entries.findLast((entry) => entry.status === "running" && entry.toolName === "Read")?.args;
     const file = path && typeof path === "object" ? (path as { file_path?: unknown }).file_path : null;
-    const name = typeof file === "string" ? file.split(/[\\/]/).pop() : null;
+    const name = typeof file === "string" ? basenameCrossPlatform(file) : null;
     return name ? `Reading ${name}` : known;
   }
   if (known) return known;

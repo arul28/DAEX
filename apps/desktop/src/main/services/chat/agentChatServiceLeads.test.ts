@@ -547,9 +547,10 @@ describe("DAEX Leads runtime contracts", () => {
     expect(sessionService.get(leadId)!.lead!.avatar.autoUpgradedAt).toBeFalsy();
   });
 
-  it("drops a Lead's old status line when the person opens a new turn, then writes a new one unless the agent cleared it", async () => {
+  it("drops a Lead's old status line when the person opens a new turn, then writes a new one unless a newer message came or the agent cleared it", async () => {
     const events: AgentChatEventEnvelope[] = [];
-    mockClaudeReplies(["Done.", "Done.", "Done.", async function* () { sessionService.setStatusNote(leadId, null); yield "Cleared."; }]);
+    const lateLine = async function* () { written.resolve(); await new Promise(setImmediate); seen.push(sessionService.get(leadId)?.statusNote); yield "Done."; };
+    mockClaudeReplies(["Done.", "Done.", "Done.", lateLine, async function* () { sessionService.setStatusNote(leadId, null); yield "Cleared."; }]);
     const { service, sessionService, aiIntegrationService } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env) });
     const leadId = await createLead(service);
     const child = await createChild(service, leadId, "Map");
@@ -558,12 +559,11 @@ describe("DAEX Leads runtime contracts", () => {
     await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(1), { timeout: 5_000 });
     expect(sessionService.get(leadId)?.statusNote).toBe("architecture map done");
     vi.mocked(detectAllAuth).mockResolvedValue([{ type: "cli-subscription", cli: "claude", path: "/usr/local/bin/claude", authenticated: true, verified: true }] as any);
-    const written = deferred();
+    const [written, seen] = [deferred(), [] as unknown[]];
     const text = JSON.stringify({ chatTitle: "Audit", laneName: "Audit", statusLine: "Auditing the mobile app" });
     aiIntegrationService.summarizeTerminal.mockImplementation((() => written.promise.then(() => ({ text }))) as any);
-    await talkThrough(service, events, leadId, ["Now do the same for the mobile app."]);
-    expect(sessionService.get(leadId)?.statusNote).toBeNull();
-    written.resolve();
+    await talkThrough(service, events, leadId, ["Now do the same for the mobile app.", "And the web client."]);
+    expect(seen).toEqual([null]);
     await vi.waitFor(() => expect(sessionService.get(leadId)?.statusNote).toBe("Auditing the mobile app"));
     await talkThrough(service, events, leadId, ["Drop your status line."]);
     const untitled = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", lead: createDefaultLeadConfig({ seed: "new" }) });

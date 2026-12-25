@@ -129,7 +129,8 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   titles. A Lead gets an automatic status line after its opening turn too.
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
-  switch the Lead's avatar to `blocked`.
+  switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
+  (DAEX's pose on both platforms, not the engine's `!`).
 - **Reporting, anti-splice queuing & silent wakes:** With `childReportMode: "on_milestone"`
   (default), intermediate child turns with an active continuation (PR watch, scheduled
   wake, or running background tasks) stay quiet unless the child runs

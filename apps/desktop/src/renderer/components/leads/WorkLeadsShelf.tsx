@@ -79,19 +79,14 @@ function CrewCountRing({ count }: { count: number }) {
 
 /** What the Lead or its crew does, in the Work rows' own status marks; nothing at rest. */
 function LeadShelfBadge({ item }: { item: WorkLeadShelfItem }) {
-  if (item.needsYou) {
-    return (
-      <span
-        role="img"
-        aria-label="Needs you"
-        className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-amber-400 ring-2 ring-[var(--work-session-sidebar-bg,var(--work-sidebar-bg))]"
-      />
-    );
-  }
   let label: string;
   let tone: string;
   let mark: React.ReactNode;
-  if (item.activeCrewCount > 0) {
+  if (item.needsYou) {
+    label = "Needs you";
+    tone = "text-amber-400";
+    mark = <span className="m-0.5 h-2.5 w-2.5 rounded-full bg-current" />;
+  } else if (item.activeCrewCount > 0) {
     label = `Working, ${item.activeCrewCount} active`;
     tone = "text-sky-400";
     mark = <CrewCountRing count={item.activeCrewCount} />;

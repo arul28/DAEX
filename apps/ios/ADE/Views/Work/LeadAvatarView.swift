@@ -279,7 +279,12 @@ struct LeadAvatarView: View, Equatable {
       }
 
       var bodyContext = context
-      bodyContext.transform = CGAffineTransform(translationX: 0, y: bodyDY).concatenating(unit)
+      // A Lead that waits on the person tilts its head at them, as on desktop.
+      let tilt: CGFloat = shown.state == .blocked ? 6 * .pi / 180 : 0
+      bodyContext.transform = CGAffineTransform(translationX: -50, y: -50)
+        .concatenating(CGAffineTransform(rotationAngle: tilt))
+        .concatenating(CGAffineTransform(translationX: 50, y: 50 + bodyDY))
+        .concatenating(unit)
 
       // 1. Base fill & depth
       switch material {
@@ -448,12 +453,8 @@ struct LeadAvatarView: View, Equatable {
 
     switch appearance.state {
     case .blocked:
-      // One `!` where the eyes were.
-      let width = radius * 0.95
-      let bar = CGRect(x: cx - width / 2, y: cy - radius * 2.1, width: width, height: radius * 2.7)
-      context.fill(Path(roundedRect: bar, cornerRadius: width / 2), with: .color(eyeColor))
-      let dot = CGRect(x: cx - width * 0.6, y: cy + radius * 1.15, width: width * 1.2, height: width * 1.2)
-      context.fill(Path(ellipseIn: dot), with: .color(eyeColor))
+      // Wide eyes on the person; the badge says what is wrong.
+      drawEyes(rx: radius * 1.05, ry: radius * 1.12, glint: true)
 
     case .working:
       drawEyes(rx: radius, ry: radius * 0.86, glint: true)

@@ -48,6 +48,24 @@ const LEAD_WORKING_AVATAR_STATE: AvatarStateDefinition = {
   },
 };
 
+/**
+ * Waits on the person, or failed: head tilted, eyes on them. The engine's own
+ * `blocked` turns the whole body into a `!`, which hides whose Lead it is; the
+ * shelf badge already says what is wrong.
+ */
+const LEAD_BLOCKED_AVATAR_STATE: AvatarStateDefinition = {
+  id: "ade-lead-blocked",
+  pose(ctx) {
+    return { ...ctx.rest(), roll: 6 + 1.8 * ctx.wave(4.2), gazeX: 0, gazeY: -0.1 };
+  },
+};
+
+/** The states DAEX poses itself; the engine draws the others. */
+const LEAD_AVATAR_STATES: Partial<Record<AvatarState, AvatarStateDefinition>> = {
+  working: LEAD_WORKING_AVATAR_STATE,
+  blocked: LEAD_BLOCKED_AVATAR_STATE,
+};
+
 type LeadAvatarStateInput = {
   isLeadRunning: boolean;
   activeCrewCount: number;
@@ -224,7 +242,7 @@ export const LeadAvatar = React.memo(function LeadAvatar({
   const materialKind = normalizeLeadAvatarMaterial(effectiveAvatar?.material);
   const generating = generatingProp ?? effectiveAvatar?.generating === true;
   const isStaticSize = size <= 24;
-  const shownState = generating ? "idle" : state === "working" ? LEAD_WORKING_AVATAR_STATE : state;
+  const shownState = generating ? "idle" : LEAD_AVATAR_STATES[state] ?? state;
   const shownMood = generating ? "neutral" : mood;
 
   const outerRef = useRef<HTMLDivElement | null>(null);

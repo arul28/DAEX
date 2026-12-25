@@ -3620,6 +3620,19 @@ private func workLeadUsableNote(_ raw: String?) -> String? {
   return note
 }
 
+/// The newest running step in plain words, with the file's name when it reads one.
+func workLeadLiveStep(_ members: [WorkToolGroupMember]) -> String? {
+  let words = ctoLatestStepWords(members)
+  guard words == "Reading a file" else { return words }
+  for case .tool(let card) in members.reversed() where card.status == .running && card.toolName == "Read" {
+    guard let path = toolResultJSONObject(card.argsText)?["file_path"] as? String,
+          let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
+    else { break }
+    return "Reading \(name)"
+  }
+  return words
+}
+
 /// What a Lead's footer says, or nil when nothing works: one short phrase. A
 /// thread that waits for the person comes first, then the Lead's own concrete
 /// step, its status line, its only thread's status line, and last how many
@@ -3627,25 +3640,27 @@ private func workLeadUsableNote(_ raw: String?) -> String? {
 /// Mirrors desktop `LeadWorkingFooter.tsx`.
 func workLeadStatusLine(
   isLeadRunning: Bool,
-  waitingThread: String? = nil,
-  step: String? = nil,
-  activity: String? = nil,
-  statusNote: String? = nil,
-  crewNames: [String] = [],
-  onlyThreadNote: String? = nil
+  waitingThread: String?,
+  step: String?,
+  statusNote: String?,
+  crew: [WorkSubagentSnapshot]
 ) -> String? {
   if let waitingThread { return "\(ctoClipWords(waitingThread, max: 42)) needs you" }
-  guard isLeadRunning || !crewNames.isEmpty else { return nil }
+  guard isLeadRunning || !crew.isEmpty else { return nil }
   let step = isLeadRunning ? step : nil
   if let step, !workLeadVagueSteps.contains(step) { return step }
-  if let note = workLeadUsableNote(statusNote) ?? workLeadUsableNote(onlyThreadNote) { return note }
-  if crewNames.count > 1 { return "Working on \(crewNames.count) threads" }
-  if let only = crewNames.first {
-    let name = ctoClipWords(only, max: 42)
+  if let note = workLeadUsableNote(statusNote) { return note }
+  if crew.count > 1 { return "Working on \(crew.count) threads" }
+  if let only = crew.first {
+    if let note = workLeadUsableNote(only.childStatusNote) { return note }
+    let title = workSubagentMeaningfulName(only)
+      .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
+    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
     if name.isEmpty { return "Working on 1 thread" }
-    return name.count <= 30 ? "Working on \(name)" : name
+    // A subagent's name says what it does; a thread's title only names it.
+    return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
   }
-  return step ?? workLeadUsableNote(activity) ?? "Thinking…"
+  return step ?? "Thinking…"
 }
 
 /// A Lead's live status, directly above the composer: its face and one line.
@@ -3654,7 +3669,7 @@ struct WorkLeadWorkingFooter: View {
   let lead: SessionLeadConfig
   let seed: String
   let status: String
-  var appearance: LeadAvatarAppearance = .working
+  let appearance: LeadAvatarAppearance
   var onOpen: (() -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion

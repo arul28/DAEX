@@ -7444,6 +7444,8 @@ type ManagedChatSession = {
   sessionMetadataGenerationVersion: number;
   /** Revision of any persisted title write, including same-text user edits. */
   sessionMetadataTitleRevision: number;
+  /** Counts the person's messages that opened a Lead's turn: a status line written for an earlier one is dropped. */
+  leadAskRevision?: number;
   runtimeTitleAdopted: boolean;
   /** Set on a lane share move's chat until its first send (`withLaneShareMoveFirstSend`). */
   laneShareMoveFirstSend?: LaneShareMoveFirstSend | null;
@@ -33927,6 +33929,7 @@ export function createAgentChatService(args: {
             && isPersonAuthoredUserMessage(decoratedEvent.metadata)
             && getSessionLead(managed.session.id)
           ) {
+            managed.leadAskRevision = (managed.leadAskRevision ?? 0) + 1;
             storageOwed.run(() => {
               if (sessionService.get(managed.session.id)?.statusNote) sessionService.setStatusNote(managed.session.id, null, { recordUpdatedAt: false });
             });

@@ -3493,16 +3493,13 @@ struct WorkChatSessionView: View, Equatable {
   @ViewBuilder
   private var leadWorkingFooter: some View {
     if let leadConfig {
-      let crew = leadActiveCrew
       let waitingThread = leadWaitingThreadName
       if let status = workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
         waitingThread: waitingThread,
-        step: ctoLatestStepWords(turnToolActivity.active?.members ?? []),
-        activity: frame?.activityPresentation?.label,
+        step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
         statusNote: leadStatusNote,
-        crewNames: crew.map(workSubagentMeaningfulName),
-        onlyThreadNote: crew.count == 1 ? crew.first?.childStatusNote : nil
+        crew: leadActiveCrew
       ) {
         WorkLeadWorkingFooter(
           lead: leadConfig,

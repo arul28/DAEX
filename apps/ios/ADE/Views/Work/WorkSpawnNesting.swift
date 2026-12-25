@@ -703,6 +703,17 @@ struct WorkChatChildRoster: Equatable {
   var managedIds: Set<String> = []
 
   static let empty = WorkChatChildRoster(filed: [], childrenById: [:], summaries: [:])
+
+  /// This roster with newer rows laid over it. A row it does not have yet is
+  /// only looked up by id: the transcript names that child.
+  func withLiveRows(_ rows: [String: TerminalSessionSummary]) -> WorkChatChildRoster {
+    guard !rows.isEmpty else { return self }
+    var next = self
+    next.filed = filed.map { rows[$0.id] ?? $0 }
+    next.managed = managed.map { rows[$0.id] ?? $0 }
+    next.childrenById.merge(rows) { _, live in live }
+    return next
+  }
 }
 
 /// Parses a cross-machine parent id (`remote:<deviceId>:<chatId | "terminal">`),
