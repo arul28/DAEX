@@ -1,32 +1,33 @@
-import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../../shared/types";
+import type { TerminalSessionSummary } from "../../../shared/types";
 import { isHiddenFromWork } from "../../../shared/types/sessions";
 import type { NotchEventKind } from "../../../shared/notch";
 import {
   attachedShellNestParentId,
   buildWorkNesting,
-  isChatToolType,
   parentsWithAnyBusySubagents,
-  sessionParentOrLauncherId,
   unwrapParentSessionId,
+  type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
-import { workGroupFolds, workGroupKey, type WorkGroupMemberFocusInput } from "../../../shared/workGroups";
-import { canonicalInputFromSummary, effectiveSessionFilingBuckets, sessionCanonicalUiState } from "../../lib/terminalAttention";
+import { workGroupKey } from "../../../shared/workGroups";
+import {
+  canonicalInputFromSummary,
+  effectiveSessionFilingBuckets,
+  filesAsSettled,
+  sessionCanonicalUiState,
+  sessionFilingBucket,
+  type SessionFilingBucket,
+} from "../../lib/terminalAttention";
 import { resolveEffectiveLead } from "../leads/leadApi";
 import {
   appendFocusQueueSlices,
   collectOwnedOutsideLaneIds,
-  isWorkRowSeen,
+  collectWorkGroupFocus,
   selectFocusQueueSlices,
   summarizeLaneFocus,
   workFocusQueueBuckets,
-  workRowFocus,
 } from "../terminals/workLaneFocus";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
-
-function isAgentSession(session: TerminalSessionSummary): boolean {
-  return isChatToolType(session.toolType) || isTrackedAgentCliToolType(session.toolType);
-}
 
 function collectNestedOwnedByRoots(args: {
   sessions: readonly TerminalSessionSummary[];
@@ -53,8 +54,13 @@ function collectNestedOwnedByRoots(args: {
 /**
  * Focus's top area for one machine, by Focus's own rules (`workLaneFocus`),
  * over the same rows Work lists. `atRest` is the same area with no lane or
- * Workstream Group folded: a chat that rests in a busy lane or group is not on
- * the desk yet, but it has not started anything new either.
+ * Workstream Group folded (and always a superset of `desk`): a chat that rests
+ * in a busy lane or group is not on the desk yet, but it has not started
+ * anything new either.
+ *
+ * The Notch desk always applies Focus folding rules regardless of the sidebar's
+ * `workFoldBusyLanes` toggle so background peeks never fire for work Focus
+ * would keep folded.
  *
  * Mirrors the sidebar's 3-slice Focus queue derivation (`SessionListPane`):
  * 1. Ungrouped non-owned sessions gated by `foldedLaneIds` (computed with
@@ -62,7 +68,8 @@ function collectNestedOwnedByRoots(args: {
  *    do not fold their ungrouped lanes).
  * 2. Unfolded Workstream Group members (plus nested subagents/attached shells)
  *    with lane folding bypassed, while busy Workstream Groups without hold-outs
- *    or pinned lanes fold cleanly via `workGroupFolds`.
+ *    or pinned lanes fold cleanly via `collectWorkGroupFocus` / `workGroupFolds`
+ *    (optionally precomputed across all online machines via `groupFolds`).
  * 3. Active Leads (plus nested subagents/attached shells) with lane folding
  *    bypassed so unrelated busy work in a Lead's origin lane never swallows
  *    the Lead's or its children's notifications.
@@ -74,27 +81,64 @@ export function focusDesk(args: {
   /** Launches with no chat row yet, per lane. */
   launching: ReadonlyMap<string, number>;
   nowMs: number;
+  /**
+   * Cross-machine session map (all online machines' rosters by id), forwarded
+   * to `buildWorkNesting` so `remote:<device>:<chat>` Lead parents resolve
+   * across machines. Defaults to `args.sessions` only.
+   */
+  parentSessions?: ReadonlyMap<string, TerminalSessionSummary>;
+  /**
+   * Cross-machine busy-subagent parent set (`parentsWithAnyBusySubagents` over
+   * all online machines' rosters). Defaults to computing from `args.sessions`.
+   */
+  busySubagentParentIds?: ReadonlySet<string>;
+  /**
+   * Cross-machine Workstream Group fold verdicts (`collectWorkGroupFocus` over
+   * all online machines' rosters). When omitted, group folding is computed
+   * locally from `args.sessions`.
+   */
+  groupFolds?: ReadonlyMap<string, boolean>;
+  /** Optional precomputed per-roster filing buckets (e.g. from `NotchDeskFeed`). */
+  filingBuckets?: ReadonlyMap<string, SessionFilingBucket>;
+  /** Optional precomputed per-roster nesting (e.g. from `NotchDeskFeed`). */
+  nesting?: WorkNesting<TerminalSessionSummary>;
+  /** Optional precomputed cross-machine active Lead ids (e.g. from `NotchDeskFeed`). */
+  activeLeadIds?: ReadonlySet<string>;
 }): { desk: ReadonlySet<string>; atRest: ReadonlySet<string> } {
   const { sessions, seenAtBySessionId, nowMs } = args;
-  const filingBuckets = effectiveSessionFilingBuckets(sessions, nowMs);
-  const nesting = buildWorkNesting(sessions, {
+  const filingBuckets = args.filingBuckets ?? effectiveSessionFilingBuckets(sessions, nowMs);
+  const isLead = (session: TerminalSessionSummary): boolean => Boolean(resolveEffectiveLead(session.id, session.lead));
+  const nesting = args.nesting ?? buildWorkNesting(sessions, {
     nowMs,
-    isLead: (session) => Boolean(resolveEffectiveLead(session.id, session.lead)),
+    parentSessions: args.parentSessions,
+    isLead,
   });
   const nestedSessionIds = nesting.excludedTopLevelIds;
-  const busySubagentParentIds = parentsWithAnyBusySubagents(sessions, nowMs);
+  const busySubagentParentIds = args.busySubagentParentIds ?? parentsWithAnyBusySubagents(sessions, nowMs);
   const byLane = new Map<string, TerminalSessionSummary[]>();
   const sessionById = new Map<string, TerminalSessionSummary>();
-  const activeLeadIds = new Set<string>();
+  const computedActiveLeadIds = args.activeLeadIds ? null : new Set<string>();
   for (const session of sessions) {
     const lane = byLane.get(session.laneId);
     if (lane) lane.push(session);
     else byLane.set(session.laneId, [session]);
     sessionById.set(session.id, session);
+    if (!computedActiveLeadIds) continue;
     const bucket = filingBuckets.get(session.id);
-    if (session.archivedAt || bucket === "snoozed" || bucket === "settled") continue;
-    if (resolveEffectiveLead(session.id, session.lead)) activeLeadIds.add(session.id);
+    if (session.archivedAt || bucket === "snoozed" || filesAsSettled(bucket, session)) continue;
+    if (isLead(session)) computedActiveLeadIds.add(session.id);
   }
+  if (computedActiveLeadIds && args.parentSessions) {
+    for (const rootParentId of nesting.nestedChildToRootParentId.values()) {
+      if (sessionById.has(rootParentId) || computedActiveLeadIds.has(rootParentId)) continue;
+      const remoteParent = args.parentSessions.get(rootParentId);
+      if (!remoteParent || remoteParent.archivedAt || !isLead(remoteParent)) continue;
+      const remoteBucket = sessionFilingBucket(remoteParent, nowMs);
+      if (remoteBucket === "snoozed" || filesAsSettled(remoteBucket, remoteParent)) continue;
+      computedActiveLeadIds.add(remoteParent.id);
+    }
+  }
+  const activeLeadIds: ReadonlySet<string> = args.activeLeadIds ?? computedActiveLeadIds!;
   const ownedOutsideLaneIds = new Set<string>();
   collectOwnedOutsideLaneIds({ sessions, nesting, activeLeadIds, sessionById, into: ownedOutsideLaneIds });
   const shared = { filingBuckets, seenAtBySessionId, nestedSessionIds, busySubagentParentIds, nowMs };
@@ -112,110 +156,39 @@ export function focusDesk(args: {
     }
   }
 
-  // Workstream Group folding per canonical `workGroupKey`, matching the
-  // sidebar's `unfilteredWorkGroupFocus` rule.
-  const nestedChildHoldsOut = (child: TerminalSessionSummary): boolean => {
-    if (child.archivedAt || isHiddenFromWork(child)) return false;
-    const childRow = workRowFocus({
-      session: child,
-      filingBucket: filingBuckets.get(child.id),
-      seen: true,
+  let unfoldedGroupRootIds: ReadonlySet<string>;
+  let allGroupRootIds: ReadonlySet<string>;
+  let hasFoldedWorkGroups = false;
+  if (args.groupFolds) {
+    const unfolded = new Set<string>();
+    const all = new Set<string>();
+    for (const session of sessions) {
+      if (!session.workGroup || session.archivedAt || isHiddenFromWork(session)) continue;
+      const bucket = filingBuckets.get(session.id);
+      if (bucket === "snoozed" || filesAsSettled(bucket, session)) continue;
+      if (nestedSessionIds.has(session.id) || activeLeadIds.has(session.id)) continue;
+      all.add(session.id);
+      if (args.groupFolds.get(workGroupKey(session.workGroup)) === true) {
+        hasFoldedWorkGroups = true;
+      } else {
+        unfolded.add(session.id);
+      }
+    }
+    unfoldedGroupRootIds = unfolded;
+    allGroupRootIds = all;
+  } else {
+    const groupFocus = collectWorkGroupFocus({
+      rosters: [{ sessions, filingBuckets, isLanePinned: args.isPinned, nesting }],
+      activeLeadIds,
+      seenAtBySessionId,
+      busySubagentParentIds,
       nowMs,
     });
-    return Boolean(childRow?.holdsOut && !childRow.failed);
-  };
-
-  type EvaluatedGroupMember = WorkGroupMemberFocusInput & {
-    id: string;
-    launcherId: string | null;
-    sessionHoldsOut: boolean;
-    canLiftAwaitingOwnWork: boolean;
-  };
-
-  const membersByGroupKey = new Map<string, EvaluatedGroupMember[]>();
-  const busyLauncherIds = new Set<string>();
-  const awaitingCandidates: EvaluatedGroupMember[] = [];
-  if (sessions.some((session) => Boolean(session.workGroup))) {
-    for (const session of sessions) {
-      if (session.archivedAt || isHiddenFromWork(session)) continue;
-      const bucket = filingBuckets.get(session.id);
-      if (bucket === "snoozed" || bucket === "settled") continue;
-      const row = workRowFocus({
-        session,
-        filingBucket: bucket,
-        seen: isWorkRowSeen(session, seenAtBySessionId[session.id]),
-        nowMs,
-      });
-      const nestedSubagents = nesting.subagentsByParentId.get(session.id);
-      const nestedShells = nesting.attachedShellsByParentId.get(session.id);
-      const anyNestedHoldsOut =
-        Boolean(nestedSubagents?.some(nestedChildHoldsOut))
-        || Boolean(nestedShells?.some(nestedChildHoldsOut));
-      const sessionHoldsOut = Boolean(row?.holdsOut) || anyNestedHoldsOut;
-      const agent = isAgentSession(session);
-      const isRunning = !sessionHoldsOut && agent && row?.status === "working";
-      const isWaiting =
-        !sessionHoldsOut
-        && !isRunning
-        && agent
-        && (row?.status === "waiting" || (Boolean(row?.resting) && busySubagentParentIds.has(session.id)));
-      const canLiftAwaitingOwnWork =
-        !sessionHoldsOut
-        && !isRunning
-        && !isWaiting
-        && agent
-        && Boolean(row?.resting)
-        && Boolean(session.awaitingOwnWorkAt);
-      const evaluated: EvaluatedGroupMember = {
-        id: session.id,
-        launcherId: sessionParentOrLauncherId(session),
-        isRunning,
-        isWaiting,
-        holdsOut: sessionHoldsOut || args.isPinned(session.laneId),
-        sessionHoldsOut,
-        canLiftAwaitingOwnWork,
-      };
-      if (!evaluated.sessionHoldsOut && (evaluated.isRunning || evaluated.isWaiting)) {
-        if (evaluated.launcherId && evaluated.launcherId !== session.id) {
-          busyLauncherIds.add(evaluated.launcherId);
-        }
-      } else if (evaluated.canLiftAwaitingOwnWork) {
-        awaitingCandidates.push(evaluated);
-      }
-      if (!session.workGroup || nestedSessionIds.has(session.id) || activeLeadIds.has(session.id)) continue;
-      const key = workGroupKey(session.workGroup);
-      const list = membersByGroupKey.get(key);
-      if (list) list.push(evaluated);
-      else membersByGroupKey.set(key, [evaluated]);
-    }
-
-    if (awaitingCandidates.length > 0 && busyLauncherIds.size > 0) {
-      let liftedAny = true;
-      while (liftedAny) {
-        liftedAny = false;
-        for (const candidate of awaitingCandidates) {
-          if (candidate.isWaiting) continue;
-          if (!busyLauncherIds.has(candidate.id)) continue;
-          candidate.isWaiting = true;
-          if (candidate.launcherId && candidate.launcherId !== candidate.id) {
-            busyLauncherIds.add(candidate.launcherId);
-          }
-          liftedAny = true;
-        }
-      }
-    }
-  }
-
-  const unfoldedGroupRootIds = new Set<string>();
-  const allGroupRootIds = new Set<string>();
-  let hasFoldedWorkGroups = false;
-  for (const list of membersByGroupKey.values()) {
-    const folds = workGroupFolds(list);
-    if (folds) hasFoldedWorkGroups = true;
-    for (const member of list) {
-      allGroupRootIds.add(member.id);
-      if (!folds) unfoldedGroupRootIds.add(member.id);
-    }
+    unfoldedGroupRootIds = groupFocus.unfoldedSessionIds;
+    hasFoldedWorkGroups = groupFocus.foldedSessionIds.size > 0;
+    allGroupRootIds = hasFoldedWorkGroups
+      ? new Set([...groupFocus.unfoldedSessionIds, ...groupFocus.foldedSessionIds])
+      : unfoldedGroupRootIds;
   }
 
   const unfoldedGroupOwnedIds = collectNestedOwnedByRoots({
@@ -273,7 +246,7 @@ export function focusDesk(args: {
   const desk = evaluateArea(foldedLaneIds, unfoldedGroupOwnedIds);
   const atRest = foldedLaneIds.size === 0 && !hasFoldedWorkGroups
     ? desk
-    : evaluateArea(EMPTY_ID_SET, allGroupOwnedIds);
+    : new Set([...evaluateArea(EMPTY_ID_SET, allGroupOwnedIds), ...desk]);
   return { desk, atRest };
 }
 

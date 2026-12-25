@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { SessionLeadConfig } from "../../../shared/lead";
+import { buildWorkNesting, parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { TerminalSessionSummary } from "../../../shared/types";
+import { effectiveSessionFilingBuckets } from "../../lib/terminalAttention";
+import { collectWorkGroupFocus } from "../terminals/workLaneFocus";
 import { createDeskMemory, focusDesk } from "./notchFocusDesk";
 
 const NOW_ISO = "2026-12-25T12:00:00.000Z";
@@ -272,5 +275,255 @@ describe("notchFocusDesk 3-slice Focus derivation", () => {
     });
     const afterUnfold = memory.observe("local", [memberA, memberBIdle], doneAgainArea, false);
     expect(afterUnfold.entered.map((entry) => entry.session.id)).toEqual(["gamma-b"]);
+  });
+
+  it("folds same-named Workstream Groups across machines via shared collectWorkGroupFocus", () => {
+    const m1Running = makeSession({
+      id: "m1-run",
+      laneId: "lane-m1",
+      runtimeState: "running",
+      workGroup: { id: "grp_cross_m1", name: "Cross Stream" },
+    });
+    const m2Done = makeSession({
+      id: "m2-done",
+      laneId: "lane-m2",
+      runtimeState: "idle",
+      workGroup: { id: "grp_cross_m2", name: "  cross   stream " },
+    });
+    const union = [m1Running, m2Done];
+    const parentSessions = new Map(union.map((session) => [session.id, session]));
+    const busySubagentParentIds = parentsWithAnyBusySubagents(union, NOW_MS);
+    const m1Buckets = effectiveSessionFilingBuckets([m1Running], NOW_MS);
+    const m2Buckets = effectiveSessionFilingBuckets([m2Done], NOW_MS);
+    const m1Nesting = buildWorkNesting([m1Running], { nowMs: NOW_MS, parentSessions });
+    const m2Nesting = buildWorkNesting([m2Done], { nowMs: NOW_MS, parentSessions });
+
+    const crossGroupFolds = collectWorkGroupFocus({
+      rosters: [
+        { sessions: [m1Running], filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
+        { sessions: [m2Done], filingBuckets: m2Buckets, isLanePinned: () => false, nesting: m2Nesting },
+      ],
+      activeLeadIds: new Set(),
+      seenAtBySessionId: {},
+      busySubagentParentIds,
+      nowMs: NOW_MS,
+    }).foldsByGroupKey;
+
+    // Running member on M1 folds M2's same-named group, suppressing premature Done while keeping atRest.
+    const m2Folded = focusDesk({
+      sessions: [m2Done],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions,
+      busySubagentParentIds,
+      groupFolds: crossGroupFolds,
+    });
+    expect(m2Folded.desk.has("m2-done")).toBe(false);
+    expect(m2Folded.atRest.has("m2-done")).toBe(true);
+
+    // Pinning M2's lane holds the cross-machine group unfolded across the union.
+    const pinnedGroupFolds = collectWorkGroupFocus({
+      rosters: [
+        { sessions: [m1Running], filingBuckets: m1Buckets, isLanePinned: () => false, nesting: m1Nesting },
+        { sessions: [m2Done], filingBuckets: m2Buckets, isLanePinned: (laneId) => laneId === "lane-m2", nesting: m2Nesting },
+      ],
+      activeLeadIds: new Set(),
+      seenAtBySessionId: {},
+      busySubagentParentIds,
+      nowMs: NOW_MS,
+    }).foldsByGroupKey;
+    const m2Pinned = focusDesk({
+      sessions: [m2Done],
+      isPinned: (laneId) => laneId === "lane-m2",
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions,
+      busySubagentParentIds,
+      groupFolds: pinnedGroupFolds,
+    });
+    expect(m2Pinned.desk.has("m2-done")).toBe(true);
+  });
+
+  it("resolves cross-machine remote Lead parents and holds remote parents Waiting while subagents run", () => {
+    const m1Lead = makeSession({
+      id: "lead-m1",
+      laneId: "lane-lead",
+      runtimeState: "idle",
+      lead: TEST_LEAD,
+    });
+    const m2RemoteRunningChild = makeSession({
+      id: "child-m2-run",
+      laneId: "lane-m2",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "remote:mac-1:lead-m1",
+      runtimeState: "running",
+    });
+    const m2UngroupedDone = makeSession({
+      id: "m2-ungrouped-done",
+      laneId: "lane-m2",
+      runtimeState: "idle",
+    });
+
+    const union = [m1Lead, m2RemoteRunningChild, m2UngroupedDone];
+    const parentSessions = new Map(union.map((session) => [session.id, session]));
+    const busySubagentParentIds = parentsWithAnyBusySubagents(union, NOW_MS);
+
+    // M1's Lead stays Waiting while its cross-machine subagent on M2 is running.
+    const m1Area = focusDesk({
+      sessions: [m1Lead],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions,
+      busySubagentParentIds,
+    });
+    expect(m1Area.desk.has("lead-m1")).toBe(false);
+    expect(m1Area.atRest.has("lead-m1")).toBe(false);
+
+    // On M2, the remote Lead's running child tucks under the remote Lead, so it
+    // does NOT fold M2's ungrouped Done chat into Working.
+    const m2Area = focusDesk({
+      sessions: [m2RemoteRunningChild, m2UngroupedDone],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions,
+      busySubagentParentIds,
+    });
+    expect(m2Area.desk.has("m2-ungrouped-done")).toBe(true);
+
+    // If the remote Lead's child raises a hand on M2 while unrelated work folds
+    // M2's lane, the Leads slice rescues the asking child onto M2's desk.
+    const m2RemoteAskingChild = makeSession({
+      ...m2RemoteRunningChild,
+      pendingInputItemId: "ask-remote",
+      attentionRequestedAt: "2026-12-25T11:59:45.000Z",
+    });
+    const m2UnrelatedRunning = makeSession({
+      id: "m2-unrelated-run",
+      laneId: "lane-m2",
+      runtimeState: "running",
+    });
+    const askUnion = [m1Lead, m2RemoteAskingChild, m2UnrelatedRunning];
+    const askParents = new Map(askUnion.map((session) => [session.id, session]));
+    const m2AskArea = focusDesk({
+      sessions: [m2RemoteAskingChild, m2UnrelatedRunning],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+      parentSessions: askParents,
+      busySubagentParentIds: parentsWithAnyBusySubagents(askUnion, NOW_MS),
+    });
+    expect(m2AskArea.desk.has("child-m2-run")).toBe(true);
+    expect(m2AskArea.desk.has("m2-unrelated-run")).toBe(false);
+  });
+
+  it("honors filesAsSettled for pinned+settled Leads and pinned+settled Workstream Group members", () => {
+    const pinnedSettledLead = makeSession({
+      id: "lead-pinned-settled",
+      laneId: "lane-lead",
+      pinned: true,
+      settledAt: "2026-12-25T11:58:00.000Z",
+      runtimeState: "idle",
+      lead: TEST_LEAD,
+    });
+    const leadChildOverdueWake = makeSession({
+      id: "lead-child-overdue",
+      laneId: "lane-worker",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-pinned-settled",
+      runtimeState: "idle",
+      nextWakeAt: "2026-12-25T11:50:00.000Z",
+    });
+    const workerUnrelatedRunning = makeSession({
+      id: "worker-unrelated-running",
+      laneId: "lane-worker",
+      runtimeState: "running",
+    });
+    const workerUngroupedDone = makeSession({
+      id: "worker-ungrouped-done",
+      laneId: "lane-worker",
+      runtimeState: "idle",
+    });
+    // Because the Lead is pinned+settled, `filesAsSettled` keeps it in
+    // `activeLeadIds`: its nested overdue-wake child is owned outside
+    // `lane-worker` (so `lane-worker` folds cleanly on `worker-unrelated-running`
+    // without leaking `worker-ungrouped-done`) while the Leads slice rescues
+    // `lead-child-overdue` onto the desk.
+    const leadArea = focusDesk({
+      sessions: [pinnedSettledLead, leadChildOverdueWake, workerUnrelatedRunning, workerUngroupedDone],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+    });
+    expect(leadArea.desk.has("lead-child-overdue")).toBe(true);
+    expect(leadArea.desk.has("worker-ungrouped-done")).toBe(false);
+
+    // Pinned+settled Workstream Group member in a pinned lane holds its busy
+    // group unfolded instead of being skipped as settled.
+    const group = { id: "grp_pinned_settled", name: "Pinned Settled" };
+    const pinnedSettledMember = makeSession({
+      id: "grp-pinned-settled",
+      laneId: "lane-pinned",
+      pinned: true,
+      settledAt: "2026-12-25T11:58:00.000Z",
+      runtimeState: "idle",
+      workGroup: group,
+    });
+    const siblingRunning = makeSession({
+      id: "grp-sibling-running",
+      laneId: "lane-unpinned",
+      runtimeState: "running",
+      workGroup: group,
+    });
+    const siblingDone = makeSession({
+      id: "grp-sibling-done",
+      laneId: "lane-unpinned",
+      runtimeState: "idle",
+      workGroup: group,
+    });
+    const groupArea = focusDesk({
+      sessions: [pinnedSettledMember, siblingRunning, siblingDone],
+      isPinned: (laneId) => laneId === "lane-pinned",
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+    });
+    expect(groupArea.desk.has("grp-sibling-done")).toBe(true);
+  });
+
+  it("keeps atRest a superset of desk across multi-group launcher edges", () => {
+    // Chat A (Group 1, unfolded) is Done and was launched by Chat B (Group 2, folded, running)
+    // in the same lane. When `desk` evaluates Group 1 alone, A enters `desk`; `atRest` must
+    // still contain A so `createDeskMemory` never drops its active mark.
+    const launcherRunning = makeSession({
+      id: "launcher-g2",
+      laneId: "lane-shared",
+      runtimeState: "running",
+      workGroup: { id: "grp_2", name: "Group 2" },
+    });
+    const launchedDone = makeSession({
+      id: "child-g1",
+      laneId: "lane-shared",
+      runtimeState: "idle",
+      launchedBySessionId: "launcher-g2",
+      workGroup: { id: "grp_1", name: "Group 1" },
+    });
+    const area = focusDesk({
+      sessions: [launcherRunning, launchedDone],
+      isPinned: () => false,
+      seenAtBySessionId: {},
+      launching: new Map(),
+      nowMs: NOW_MS,
+    });
+    expect(area.desk.has("child-g1")).toBe(true);
+    expect(area.atRest.has("child-g1")).toBe(true);
   });
 });
