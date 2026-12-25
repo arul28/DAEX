@@ -85,6 +85,7 @@ export type FeatureAnalyticsAction =
   | "notification_sent"
   | "settled_lane_released"
   | "music_connected"
+  | "music_player_chosen"
   | "server_toggled"
   | "app_connected"
   | "token_created"
@@ -124,7 +125,9 @@ export type FeatureAnalyticsOutcome =
   | "failed"
   | "kept"
   | "re_asked"
-  | "skipped_budget";
+  | "skipped_budget"
+  | "player_apple"
+  | "player_spotify";
 
 /**
  * Convert provider-shaped input to the existing closed provider-family set.

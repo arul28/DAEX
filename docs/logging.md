@@ -381,6 +381,13 @@ prompt, file, project, computer, model, URL, layout or widget setting. A
 per-value 24-hour dedupe holds it to at most 19 events a day per installation,
 under the existing `ade_feature_used` budget.
 
+The desktop main process adds two facts about the Music tab
+(`main/services/music/registerMusicIpc.ts`): `music_connected`, how connecting
+Apple Music ended (`completed`, `cancelled`, `failed`), and
+`music_player_chosen`, which player the person switched to (`player_apple`,
+`player_spotify`). Never a song, a search, a playlist or an account. A one-hour
+dedupe per value bounds both.
+
 **New-chat page.** The Work tab's per-project new-chat page records two
 renderer facts as `ade_feature_used` with `feature: "work"`
 (`renderer/components/projectDashboard/projectDashboardAnalytics.ts`, at the

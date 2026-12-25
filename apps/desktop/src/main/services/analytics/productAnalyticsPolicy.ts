@@ -718,7 +718,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // failed. Never the title, the body, the link, or which phones got it.
   "notification_sent",
   // The dev home. Which machine-level top tab was opened, which widget was
-  // added to the home page, and how connecting Apple Music ended.
+  // added to the home page, how connecting Apple Music ended, and whether the
+  // Music tab was switched to Apple Music or Spotify.
   // Never a URL, a tab, a song, a layout, an account, or a widget's settings.
   "tab_opened",
   "widget_added",
@@ -747,6 +748,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // the action, or which slot.
   "shortcut_changed", "quick_slot_used",
   "music_connected",
+  "music_player_chosen",
   // Find in a chat or a diff (⌘F), and the ⌘K "Find … in this chat" hand-off.
   // Whether an installation opens find, on which surface, and whether the
   // palette's words get used. Never the query, the chat, the diff, or a match.
@@ -1081,7 +1083,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Linear and GitHub issues opened, edited and created in ADE.
     "issues",
     // The dev home: which machine-level tabs (Browser, Music) and home widgets
-    // an installation uses, and whether Apple Music gets connected.
+    // an installation uses, whether Apple Music gets connected, and which
+    // player the Music tab uses.
     "home",
     // Find (⌘F) in a chat or a diff, and the ⌘K hand-off into a chat's find bar.
     "find",
@@ -1273,6 +1276,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "enabled", "disabled", "nothing_to_reset", "no_credit", "already_redeemed",
     // Which machine-level top tab was opened, prefixed like the Work tool ids.
     "tab_browser", "tab_music",
+    // Which player the Music tab was switched to (action "music_player_chosen").
+    "player_apple", "player_spotify",
     // Where a Home prompt went (action "prompt_sent"), prefixed like the others.
     "dest_local", "dest_remote", "dest_cloud", "dest_personal",
     // Which home widget was added, prefixed for the same reason. Closed to the

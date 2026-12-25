@@ -233,6 +233,17 @@ it("the queue is still there after a restart, and Disconnect deletes it from the
   await gone;
   expect(fs.existsSync(file)).toBe(false);
   await second.dispose();
+
+  // A queue file that cannot be deleted does not keep the sign-in on the disk.
+  fs.mkdirSync(path.join(file, "in the way"), { recursive: true });
+  const deleted: string[] = [];
+  const third = service({
+    resume: createMusicResumeFile(file),
+    credentials: { get: async () => "user", set: async () => {}, delete: async (key) => { deleted.push(key); } },
+  });
+  await third.disconnect();
+  expect(deleted).toContain(MUSIC_USER_TOKEN_KEY);
+  await third.dispose();
   fs.rmSync(dir, { recursive: true });
 });
 

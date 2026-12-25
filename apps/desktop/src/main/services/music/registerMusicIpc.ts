@@ -65,6 +65,8 @@ export function registerMusicIpc(args: {
   };
   /** How connecting Apple Music ended, for product analytics (`docs/logging.md`, the dev home). */
   onConnectOutcome?: (outcome: "completed" | "cancelled" | "failed") => void;
+  /** The Music tab was switched to this player, for product analytics. */
+  onPlayerChosen?: (provider: MusicProvider) => void;
 }): MusicRouter {
   const musicDir = path.join(app.getPath("userData"), "music-player");
   const tokens = createDeveloperTokenProvider({
@@ -182,8 +184,12 @@ export function registerMusicIpc(args: {
   handle(MUSIC_IPC.setRating, (input: { id: string; library: boolean; liked: boolean | null }) =>
     apple.setRating({ id: str(input?.id), library: Boolean(input?.library), liked: input?.liked === null ? null : Boolean(input?.liked) }));
 
-  handle(MUSIC_IPC.selectProvider, (provider: MusicProvider) =>
-    service.selectProvider(provider === "spotify" ? "spotify" : "apple"));
+  handle(MUSIC_IPC.selectProvider, async (input: MusicProvider) => {
+    const provider = input === "spotify" ? "spotify" : "apple";
+    const state = await service.selectProvider(provider);
+    args.onPlayerChosen?.(provider);
+    return state;
+  });
   handle(MUSIC_IPC.openSpotify, () => shell.openExternal(SPOTIFY_LINK));
   handle(MUSIC_IPC.allowSpotify, () => spotify.allow());
   handle(MUSIC_IPC.spotifyIcon, () => spotifyIcon());

@@ -14085,6 +14085,13 @@ app.whenReady().then(async () => {
       action: "music_connected",
       outcome,
     }),
+    onPlayerChosen: (provider) => captureFeatureUsedAnalytics({
+      analytics: productAnalyticsService,
+      surface: "desktop",
+      feature: "home",
+      action: "music_player_chosen",
+      outcome: provider === "spotify" ? "player_spotify" : "player_apple",
+    }),
   });
 
   // Keep-awake is machine-level in the brain, so Settings reaches it with no
