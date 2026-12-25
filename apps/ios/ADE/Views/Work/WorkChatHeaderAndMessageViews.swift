@@ -3634,18 +3634,16 @@ func workLeadLiveStep(_ members: [WorkToolGroupMember]) -> String? {
 }
 
 /// What a Lead's footer says, or nil when nothing works: one short phrase. A
-/// thread that waits for the person comes first, then the Lead's own concrete
+/// thread that waits for the person takes its place; else the Lead's own concrete
 /// step, its status line, its only thread's status line, and last how many
 /// threads work. Never a list of titles: a tap opens the sheet that has them.
 /// Mirrors desktop `LeadWorkingFooter.tsx`.
 func workLeadStatusLine(
   isLeadRunning: Bool,
-  waitingThread: String?,
   step: String?,
   statusNote: String?,
   crew: [WorkSubagentSnapshot]
 ) -> String? {
-  if let waitingThread { return "\(ctoClipWords(waitingThread, max: 42)) needs you" }
   guard isLeadRunning || !crew.isEmpty else { return nil }
   let step = isLeadRunning ? step : nil
   if let step, !workLeadVagueSteps.contains(step) { return step }
@@ -3664,29 +3662,50 @@ func workLeadStatusLine(
 }
 
 /// A Lead's live status, directly above the composer: its face and one line.
-/// Tapping it opens the steps, or Chat Info between turns.
+/// Tapping it opens the steps, or Chat Info between turns; for a thread that
+/// waits for the person, that thread.
 struct WorkLeadWorkingFooter: View {
   let lead: SessionLeadConfig
   let seed: String
+  /// What goes on, or the title of the thread that needs the person.
   let status: String
-  let appearance: LeadAvatarAppearance
+  let needsYou: Bool
   var onOpen: (() -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  /// The line on screen. Quick tool calls would swap it several times a
+  /// second, so each one stays at least `holdSeconds`.
+  @State private var held: (line: String, at: Date)?
+
+  private static let holdSeconds: TimeInterval = 1.5
+
+  private var line: String { needsYou ? status : held?.line ?? status }
+  private var spoken: String { needsYou ? "\(status) needs you" : line }
 
   var body: some View {
     Button {
       onOpen?()
     } label: {
       HStack(spacing: 8) {
-        LeadAvatarView(lead: lead, seed: seed, appearance: appearance, size: 30)
-        Text(status)
+        LeadAvatarView(
+          lead: lead,
+          seed: seed,
+          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
+          size: 30
+        )
+        HStack(spacing: 4) {
+          Text(line)
+            .truncationMode(.tail)
+            .contentTransition(.opacity)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
+          if needsYou {
+            // Never clipped: it is what asks the person to act.
+            Text("needs you").fixedSize()
+          }
+        }
           .font(.footnote.weight(.medium))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
-          .truncationMode(.tail)
-          .contentTransition(.opacity)
-          .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: status)
       }
       .padding(.leading, 4)
       .padding(.trailing, 14)
@@ -3697,7 +3716,16 @@ struct WorkLeadWorkingFooter: View {
     .buttonStyle(.plain)
     .allowsHitTesting(onOpen != nil)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityLabel(status)
+    .task(id: needsYou ? nil : status) {
+      guard !needsYou else { held = nil; return }
+      if let held, held.line != status {
+        try? await Task.sleep(for: .seconds(max(0, Self.holdSeconds - Date().timeIntervalSince(held.at))))
+        guard !Task.isCancelled else { return }
+      }
+      if held?.line != status { held = (status, Date()) }
+    }
+    .accessibilityLabel(spoken)
+    .accessibilityHint(needsYou ? "Opens the thread" : "")
     .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

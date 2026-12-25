@@ -8,6 +8,7 @@ import {
   useAppStore,
   useRootAppStore,
 } from "../../state/appStore";
+import { useTurnStallClock } from "../../lib/useTurnStallClock";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import { LeadAvatar, deriveLeadAvatarState, useFreshlyDone } from "./LeadAvatar";
@@ -20,6 +21,8 @@ import {
   useEffectiveSessionLead,
   type LeadCrewSummary,
 } from "./leadApi";
+
+const NO_CLOCK_SESSIONS: readonly TerminalSessionSummary[] = [];
 
 export type LeadHeaderStatus = LeadCrewSummary & {
   lead: SessionLeadConfig | null;
@@ -76,6 +79,12 @@ export function useChatLeadStatus(args: {
   const foreignChildren = useRootAppStore(useShallow((state) =>
     managedChildrenOnOtherMachines(state.crossMachineLanesByMachineId, sessionId)));
 
+  // A wake that comes due or a run that goes stale changes the status with no new data.
+  const clockSessions = useMemo(() => (lead && sessionSummary
+    ? [sessionSummary, ...managedChildrenInSessions(localSessions, sessionId), ...boundForeign, ...foreignChildren]
+    : NO_CLOCK_SESSIONS), [boundForeign, foreignChildren, lead, localSessions, sessionId, sessionSummary]);
+  const nowMs = useTurnStallClock(clockSessions);
+
   return useMemo<LeadHeaderStatus>(() => {
     const local = managedChildrenInSessions(localSessions, sessionId);
     const seenIds = new Set<string>();
@@ -109,7 +118,7 @@ export function useChatLeadStatus(args: {
       if (rawId) seenIds.add(rawId);
       foreign.push(child);
     }
-    const crew = summarizeLeadCrew(sessionSummary, [...local, ...foreign], Date.now(), {
+    const crew = summarizeLeadCrew(sessionSummary, [...local, ...foreign], nowMs, {
       isTurnRunning: isLeadTurnRunning,
       needsInput: leadNeedsInput,
       nativeSubagentCount,
@@ -141,6 +150,7 @@ export function useChatLeadStatus(args: {
     leadNeedsInput,
     localSessions,
     nativeSubagentCount,
+    nowMs,
     sessionId,
     sessionSummary,
     tabBindingInfo.binding,
