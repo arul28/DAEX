@@ -257,6 +257,8 @@ function grepCommandIsReadOnly(args: string[]): boolean {
   if (!flags.includes("r") && !args.some((word) => /^--(recursive|include|exclude)/.test(word))) return true;
   // A walk that prints binary files as text prints `/proc/<process>/environ` too.
   if (/[az]/.test(flags) || args.some((word) => /^--(text|binary-files)/.test(word))) return false;
+  // In `ugrep` a `!` cancels an exclusion before it (`--exclude-dir=!.ade`).
+  if (args.some((word) => /^(--(include|exclude|exclude-dir)=)?!/.test(word))) return false;
   const end = args.indexOf("--");
   const excluded = args
     .filter((word, index) => word.startsWith(GREP_EXCLUDE_DIR) && (end < 0 || index < end) && !GREP_TAKES_NEXT_WORD.test(args[index - 1] ?? ""))
@@ -320,6 +322,17 @@ function namesProcessData(program: string, word: string): boolean {
   if (/(^|\/)(proc\/(self|thread-self|\d+)(\/|$)|environ\/?$)/.test(place)) return true;
   if (FOLDER_PROGRAMS.has(program)) return /(^|\/)proc\/?$|^\/$/.test(place);
   return (program === "rg" || GREP_PROGRAMS.has(program)) && /^\/(proc\/?)?$/.test(place);
+}
+
+/**
+ * Whether a command goes up with `..` and names `proc` or `fd`. `/proc/net` and
+ * `/dev/fd` are links into a process's folder, so `/proc/net/../../<process>`
+ * is another one, and a `cd` can hide the start of the path.
+ */
+function climbsInsideProcessData(segments: Segment[]): boolean {
+  const args = segments.flatMap((words) => words.slice(1).map((word) => word.text));
+  return args.some((word) => /(^|[\\/=])\.\.([\\/]|$)/.test(word))
+    && args.some((word) => /(^|[\\/=])(proc|fd)([\\/]|$)/.test(word));
 }
 
 /** Null-device targets a redirection may name. */
@@ -898,6 +911,7 @@ export function shellCommandIsReadOnly(
   if (!segments || segments.length === 0) return false;
   if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
   if (options.cwd !== undefined && climbsInsideAdeData(options.cwd, segments)) return false;
+  if (climbsInsideProcessData(segments)) return false;
   if (gitDiffWalksFolders(segments, options)) return false;
   return segments.every((words) => segmentIsReadOnly(words, dialect, options));
 }
