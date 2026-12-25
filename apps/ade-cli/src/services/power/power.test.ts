@@ -1669,8 +1669,7 @@ describe("cloud idle sleep freeze", () => {
   });
 
   it.each(["", "ask", "look", "slept"])("lifts the freeze at once when the server refuses the ask or slept the computer after it, opens the relay link and counts a wake, but not for the person's Sleep that came meanwhile (%s)", async (sleepAt) => {
-    const computer: ReturnType<typeof idleComputer> = idleComputer({
-      busyAtLastLook: sleepAt === "look", duringLastLook: (keepAwake) => { if (sleepAt === "look") keepAwake.watchPersonSleep(); },
+    const computer: ReturnType<typeof idleComputer> = idleComputer({ busyAtLastLook: sleepAt === "look", duringLastLook: (keepAwake) => { if (sleepAt === "look") keepAwake.watchPersonSleep(); },
       ask: async () => {
         if (sleepAt === "slept") return await new Promise(() => [0, 1].forEach((ms) => { computer.keepAwake.noteSlept(computer.now() + ms); computer.events.push(`slept ${computer.holds()}`); }));
         if (sleepAt) computer.keepAwake.watchPersonSleep();
