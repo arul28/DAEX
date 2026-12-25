@@ -863,7 +863,6 @@ export async function cloneWorktreeTreeCow(
     const srcFile = path.join(srcRoot, ...segments);
     const dstFile = path.join(dstRoot, ...segments);
     await ensureParentDir(dstFile);
-    assertInPlace();
     const stat = await nonAsarFs.promises.lstat(srcFile);
     if (stat.isSymbolicLink()) {
       await cloneSymlink(srcFile, dstFile);

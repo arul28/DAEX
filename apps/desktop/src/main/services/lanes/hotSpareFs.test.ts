@@ -747,6 +747,47 @@ describe("a lock that another worker takes over", () => {
     await expect(removeWorktreeDirectoryWithRecovery(entry6, { expectedRealPath: expected6 })).resolves.toBeUndefined();
     expect(failedRealpathOnce).toBe(true);
     expect(fs.existsSync(entry6)).toBe(false);
+    vi.restoreAllMocks();
+
+    // 7. Swapping the removal root to a junction DURING a regular read-only file's lstat aborts
+    //    with ECHANGED before chmod can clear the read-only flag on the outside file.
+    const root7 = tempDir();
+    const elsewhere7 = tempDir();
+    const q7 = path.join(root7, "quarantine");
+    const entry7 = path.join(q7, "trash-ro-file");
+    const file7 = path.join(entry7, "readonly.txt");
+    fs.mkdirSync(entry7, { recursive: true });
+    fs.writeFileSync(file7, "pool");
+    fs.chmodSync(file7, 0o444);
+    const expected7 = fs.realpathSync.native(entry7);
+    const outside7 = path.join(elsewhere7, "quarantine", "trash-ro-file");
+    const outsideFile7 = path.join(outside7, "readonly.txt");
+    fs.mkdirSync(outside7, { recursive: true });
+    fs.writeFileSync(outsideFile7, "keep");
+    fs.chmodSync(outsideFile7, 0o444);
+    try {
+      vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess").mockRejectedValueOnce(
+        Object.assign(new Error("permission denied"), { code: "EPERM" }),
+      );
+      let swappedDuringFileLstat = false;
+      vi.spyOn(nonAsarFs.promises, "lstat").mockImplementation(async (...args: Parameters<typeof realLstat>) => {
+        const res = await realLstat(...args);
+        if (!swappedDuringFileLstat && String(args[0]) === file7) {
+          swappedDuringFileLstat = true;
+          fs.renameSync(q7, path.join(root7, "old-quarantine"));
+          createTestDirectoryLink(path.join(elsewhere7, "quarantine"), q7);
+        }
+        return res;
+      });
+      const chmodSpy7 = vi.spyOn(nonAsarFs.promises, "chmod");
+      await expect(removeWorktreeDirectoryWithRecovery(entry7, { expectedRealPath: expected7 })).rejects.toMatchObject({ code: "ECHANGED" });
+      expect(swappedDuringFileLstat).toBe(true);
+      expect(chmodSpy7.mock.calls.some(([p]) => String(p) === file7)).toBe(false);
+      expect(fs.statSync(outsideFile7).mode & 0o200).toBe(0);
+    } finally {
+      try { fs.chmodSync(outsideFile7, 0o666); } catch { /* ignore */ }
+      try { fs.chmodSync(path.join(root7, "old-quarantine", "trash-ro-file", "readonly.txt"), 0o666); } catch { /* ignore */ }
+    }
   });
 
   it("is not renewed by the first worker, which closes its own file", () => {

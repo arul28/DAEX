@@ -805,35 +805,121 @@ describe("the record of a lane whose setup copies packages itself", () => {
     fs.unlinkSync(path.join(pool.poolRoot, "quarantine"));
     fs.renameSync(path.join(pool.poolRoot, "old-quarantine"), path.join(pool.poolRoot, "quarantine"));
 
-    // 8. recordLaneDepManifest does NOT retire the previous manifest if saveLaneProvenance returns false.
+    // 8. recordLaneDepManifest does NOT retire the previous manifest if saveLaneProvenance returns false
+    //    even while lane-manifests stays accessible on disk (proving `isSaved` gates retirement).
     const sub8 = await claimedLane();
-    const elsewhere8 = tempDir();
-    fs.mkdirSync(path.join(elsewhere8, "lane-manifests"), { recursive: true });
-    const prevMetaPath = path.join(sub8.pool.poolRoot, "lane-manifests", `${LANE_ID}.meta.json`);
+    const laneManifests8 = path.join(sub8.pool.poolRoot, "lane-manifests");
+    const prevMetaPath = path.join(laneManifests8, `${LANE_ID}.meta.json`);
     const prevManifestFile = (JSON.parse(fs.readFileSync(prevMetaPath, "utf8")) as { depManifestFile: string }).depManifestFile;
-    const prevManifestPath = path.join(sub8.pool.poolRoot, "lane-manifests", prevManifestFile);
+    const prevManifestPath = path.join(laneManifests8, prevManifestFile);
     expect(fs.existsSync(prevManifestPath)).toBe(true);
     const realRenameSync = fs.renameSync;
-    let swappedBeforeProvenance = false;
+    const realLstatSync = fs.lstatSync;
+    let sawNewManifestWrite = false;
+    let simulatedSaveRefusal = false;
     vi.spyOn(fs, "renameSync").mockImplementation((src, dst) => {
       realRenameSync(src, dst);
-      if (!swappedBeforeProvenance && String(dst).endsWith(".dep-manifest.json")) {
-        swappedBeforeProvenance = true;
-        // Redirect lane-manifests right after the new manifest is written, before saveLaneProvenance runs.
-        realRenameSync(path.join(sub8.pool.poolRoot, "lane-manifests"), path.join(sub8.pool.poolRoot, "old-lane-manifests-8"));
-        createTestDirectoryLink(path.join(elsewhere8, "lane-manifests"), path.join(sub8.pool.poolRoot, "lane-manifests"));
+      if (!sawNewManifestWrite && String(dst).endsWith(".dep-manifest.json")) {
+        sawNewManifestWrite = true;
       }
     });
+    vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+      if (sawNewManifestWrite && !simulatedSaveRefusal && String(p) === laneManifests8) {
+        simulatedSaveRefusal = true;
+        return { isSymbolicLink: () => true, isDirectory: () => false } as fs.Stats;
+      }
+      return (realLstatSync as (...a: unknown[]) => unknown)(p, opts);
+    }) as never);
     fs.cpSync(path.join(sub8.root, "docs", "node_modules"), path.join(sub8.lane, "docs", "node_modules"), { recursive: true });
     await sub8.pool.recordLaneDepManifest(LANE_ID, sub8.lane, [DOCS]);
     vi.restoreAllMocks();
-    expect(swappedBeforeProvenance).toBe(true);
-    expect(fs.readdirSync(path.join(elsewhere8, "lane-manifests"))).toEqual([]);
-    // Restore real lane-manifests and confirm previous manifest & record stayed intact!
-    fs.unlinkSync(path.join(sub8.pool.poolRoot, "lane-manifests"));
-    fs.renameSync(path.join(sub8.pool.poolRoot, "old-lane-manifests-8"), path.join(sub8.pool.poolRoot, "lane-manifests"));
+    expect(simulatedSaveRefusal).toBe(true);
     expect((JSON.parse(fs.readFileSync(prevMetaPath, "utf8")) as { depManifestFile: string }).depManifestFile).toBe(prevManifestFile);
     expect(fs.existsSync(prevManifestPath)).toBe(true);
+
+    // 9. Missing slot dep manifest rolls back cleanly (never returns hit: true without depManifestFile),
+    //    and a refused quarantine rename falls through (`noInPlaceFallback: true`) to sibling trash rename
+    //    so targetWorktreePath is vacated synchronously.
+    const sub9WorktreesDir = path.join(sub8.root, ".ade", "worktrees");
+    const sub9QuarantineDir = path.join(sub8.pool.poolRoot, "quarantine");
+    let refusedQuarantineRename = false;
+    const sub9Pool = createLaneHotSparePool({
+      projectRoot: sub8.root,
+      worktreesDir: sub9WorktreesDir,
+      defaultBaseRef: "main",
+      getConfig: () => ({ targetCount: 2 }),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      getFreeDiskBytesFn: async () => null,
+      renameSyncFn: (src, dst) => {
+        if (!refusedQuarantineRename && dst.startsWith(`${sub9QuarantineDir}${path.sep}`)) {
+          refusedQuarantineRename = true;
+          throw Object.assign(new Error("EPERM quarantine rename refused"), { code: "EPERM" });
+        }
+        fs.renameSync(src, dst);
+      },
+      sleepFn: async () => {},
+      defaultRacyWaitMs: 0,
+    });
+    expect(await sub9Pool.warmSpare({ depRootsToClone: [WEB], racyWaitMs: 0 })).toMatchObject({ warmed: true });
+    const sub9ManifestsDir = path.join(sub8.pool.poolRoot, "manifests");
+    for (const f of fs.readdirSync(sub9ManifestsDir)) {
+      if (f.endsWith(".dep-manifest.json")) fs.rmSync(path.join(sub9ManifestsDir, f), { force: true });
+    }
+    const target9 = path.join(sub9WorktreesDir, "lane-9-missing-manifest");
+    const res9 = await sub9Pool.claimSpare({
+      laneId: "00000009-2222-4222-8222-222222222222",
+      branchRef: "daex/lane-9-missing-manifest",
+      startPoint: "main",
+      targetWorktreePath: target9,
+      branchPreexisted: false,
+    });
+    expect(res9.hit).toBe(false);
+    expect(refusedQuarantineRename).toBe(true);
+    expect(fs.existsSync(target9)).toBe(false);
+
+    // 10. If rollback cannot vacate targetWorktreePath (both renames & quick rm fail), claimSpare throws
+    //     and stops without destroying a second healthy spare.
+    expect(await sub9Pool.warmSpare({ depRootsToClone: [], racyWaitMs: 0 })).toMatchObject({ warmed: true });
+    expect(await sub9Pool.warmSpare({ depRootsToClone: [], racyWaitMs: 0 })).toMatchObject({ warmed: true });
+    const target10 = path.join(sub9WorktreesDir, "lane-10-occupied");
+    const realRmPromises = fs.promises.rm;
+    const sub10Pool = createLaneHotSparePool({
+      projectRoot: sub8.root,
+      worktreesDir: sub9WorktreesDir,
+      defaultBaseRef: "main",
+      getConfig: () => ({ targetCount: 2 }),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      getFreeDiskBytesFn: async () => null,
+      renameSyncFn: (src, dst) => {
+        if (src === target10) {
+          throw Object.assign(new Error("EBUSY held"), { code: "EBUSY" });
+        }
+        fs.renameSync(src, dst);
+      },
+      sleepFn: async () => {},
+      defaultRacyWaitMs: 0,
+    });
+    vi.spyOn(fs.promises, "rm").mockImplementation((async (...args: Parameters<typeof realRmPromises>) => {
+      if (String(args[0]) === target10) {
+        throw Object.assign(new Error("EBUSY rm held"), { code: "EBUSY" });
+      }
+      return realRmPromises(...args);
+    }) as never);
+    await expect(sub10Pool.claimSpare({
+      laneId: "00000010-2222-4222-8222-222222222222",
+      branchRef: "daex/lane-10-occupied",
+      startPoint: "main",
+      targetWorktreePath: target10,
+      branchPreexisted: false,
+      onClaimStep: async (step) => {
+        if (step === "advance_branch") throw new Error("forced claim failure");
+      },
+    })).rejects.toThrow(/EBUSY|vacate/i);
+    vi.restoreAllMocks();
+    // Second healthy spare must still survive untouched!
+    const remainingSlots10 = fs.readdirSync(path.join(sub8.pool.poolRoot, "slots")).filter((n) => n.endsWith(".meta.json"));
+    expect(remainingSlots10).toHaveLength(1);
+    fs.rmSync(target10, { recursive: true, force: true });
   });
 
   it("keeps surviving spare during an in-flight claimSpare and protects active cross-process claim in Step 2b", async () => {

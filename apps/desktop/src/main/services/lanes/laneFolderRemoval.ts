@@ -57,21 +57,6 @@ async function checkExpectedRealPath(
   return "ok";
 }
 
-async function makeFileWritableForRemoval(filePath: string): Promise<void> {
-  let stat: fs.Stats;
-  try {
-    stat = await nonAsarFs.promises.lstat(filePath);
-  } catch {
-    return;
-  }
-  if (stat.isSymbolicLink()) return;
-  try {
-    await nonAsarFs.promises.chmod(filePath, stat.mode | 0o700);
-  } catch {
-    // Best effort. The following rm will surface any remaining failure.
-  }
-}
-
 async function makeTreeWritableForRemoval(
   targetPath: string,
   expectedRealPath?: string,
@@ -122,8 +107,36 @@ async function makeTreeWritableForRemoval(
   }
 
   if (files.length > 0) {
-    if ((await checkExpectedRealPath(targetPath, expectedRealPath)) !== "ok") return;
-    await Promise.all(files.map((entry) => makeFileWritableForRemoval(path.join(targetPath, entry.name))));
+    // Batch-lstat regular files first, skip symlinks and already-writable files, then verify the
+    // directory realpath once immediately before calling `chmod` so a swap during `lstat` cannot
+    // clear read-only flags on an outside target.
+    const fileTargets = (
+      await Promise.all(
+        files.map(async (entry) => {
+          const filePath = path.join(targetPath, entry.name);
+          let fileStat: fs.Stats;
+          try {
+            fileStat = await nonAsarFs.promises.lstat(filePath);
+          } catch {
+            return null;
+          }
+          if (fileStat.isSymbolicLink() || (fileStat.mode & 0o200) !== 0) return null;
+          return { filePath, mode: fileStat.mode };
+        }),
+      )
+    ).filter((item): item is { filePath: string; mode: number } => item !== null);
+    if (fileTargets.length > 0) {
+      if ((await checkExpectedRealPath(targetPath, expectedRealPath)) !== "ok") return;
+      await Promise.all(
+        fileTargets.map(async ({ filePath, mode }) => {
+          try {
+            await nonAsarFs.promises.chmod(filePath, mode | 0o700);
+          } catch {
+            // Best effort. The following rm will surface any remaining failure.
+          }
+        }),
+      );
+    }
   }
 
   await Promise.all(
