@@ -9,6 +9,7 @@ export type RelayEnv = {
   RELAY_ACCESS_TOKEN?: string;
   /** The Email Routing domain whose catch-all sends to this Worker (inbound-email doorbells). Unset: off. */
   INBOUND_EMAIL_DOMAIN?: string;
+  /** Days GitHub events are kept (`eventRetention.ts` has the default, and the other tables' days). */
   EVENT_RETENTION_DAYS?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
@@ -78,7 +79,6 @@ export type AccountMappingRow = {
 
 const DEFAULT_EVENT_LIMIT = 100;
 const MAX_EVENT_LIMIT = 500;
-export const DEFAULT_RETENTION_DAYS = 7;
 
 const lastRunByTask = new WeakMap<object, Map<string, number>>();
 

@@ -7,7 +7,7 @@
 //   * It holds each delivery until the owning ADE account drains it, so a
 //     sleeping laptop loses nothing. ADE acknowledges each one by id once it
 //     has processed it, which deletes it, so the relay keeps only undelivered
-//     requests, for at most HOOK_HOLD_DAYS.
+//     requests, for at most three days (eventRetention.ts).
 //   * A hibernating topic object sends a wake-up hint per delivery; D1 stays
 //     the durable stream.
 
@@ -17,7 +17,6 @@ import { subscribeLinearTopic } from "./linearAgent";
 import { notifyLinearTopic, runAfterResponse } from "./linearAgentCore";
 import {
   base64Encode,
-  claimPeriodicRun,
   contentLengthExceedsLimit,
   isRecord,
   json,
@@ -30,6 +29,7 @@ import {
 } from "./shared";
 import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
+import { pruneEventsAfterDelivery, retentionCutoff } from "./eventRetention";
 import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
 
 export const MAX_CUSTOM_HOOK_BODY_BYTES = 1024 * 1024;
@@ -38,7 +38,6 @@ const MAX_CUSTOM_HOOK_REGISTRATION_BYTES = 8 * 1024;
 export const MAX_HELD_REQUESTS_PER_HOOK = 200;
 /** Hooks one account may register. */
 const MAX_HOOKS_PER_ACCOUNT = 100;
-export const HOOK_HOLD_DAYS = 3;
 const MIN_HOOK_TOKEN_LENGTH = 32;
 const MAX_HOOK_TOKEN_LENGTH = 128;
 const HOOK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{7,63}$/;
@@ -197,7 +196,7 @@ async function forwardHeld(env: RelayEnv, hook: CustomHookRow): Promise<void> {
       select seq as event_seq, event_id, hook_id, method, query, headers_json, body, body_encoding, received_at
         from custom_hook_events where hook_id = ? and received_at >= ? order by seq asc limit ?
     `)
-    .bind(hook.hook_id, hookHoldCutoff(), HOOK_FORWARDS_PER_PASS)
+    .bind(hook.hook_id, retentionCutoff(env, "custom_hook_events"), HOOK_FORWARDS_PER_PASS)
     .all<CustomHookEventRow>()).results ?? [];
   for (const row of rows) {
     const outcome = await forwardOne(env, { hook_id: hook.hook_id, forward_url: hook.forward_url, forward_secret: hook.forward_secret }, row);
@@ -320,17 +319,6 @@ function decodeBody(bytes: Uint8Array): { body: string; encoding: "utf8" | "base
   }
 }
 
-async function pruneExpiredHookEvents(env: RelayEnv): Promise<void> {
-  // At most once per isolate every ten minutes, like the other event sweeps: a
-  // delivery is a public request, and each one must not cost a table sweep.
-  if (!claimPeriodicRun(env.DB, "prune-hook-events", 10 * 60 * 1000)) return;
-  await env.DB.prepare("delete from custom_hook_events where received_at < ?").bind(hookHoldCutoff()).run();
-}
-
-function hookHoldCutoff(): string {
-  return new Date(Date.now() - HOOK_HOLD_DAYS * 24 * 60 * 60 * 1000).toISOString();
-}
-
 async function heldHookRequests(env: RelayEnv, hookId: string): Promise<number> {
   const held = await env.DB
     .prepare("select count(*) as held from custom_hook_events where hook_id = ?")
@@ -402,7 +390,7 @@ async function holdHookDelivery(
     // inbox full of expired requests does not stay full.
     await env.DB
       .prepare("delete from custom_hook_events where hook_id = ? and received_at < ?")
-      .bind(hook.hook_id, hookHoldCutoff())
+      .bind(hook.hook_id, retentionCutoff(env, "custom_hook_events"))
       .run();
     held = await heldHookRequests(env, hook.hook_id);
   }
@@ -429,7 +417,7 @@ async function holdHookDelivery(
       hook.forward_url ? Promise.resolve() : wakeCloudComputersForTopics(env, [
         { topic: hookTopic(hook.account_id), facts: customHookFacts(hook.hook_id, headers, query, body, encoding) },
       ]),
-      pruneExpiredHookEvents(env),
+      pruneEventsAfterDelivery(env, "custom_hook_events"),
     ]);
   });
   return { ok: true, eventId };
