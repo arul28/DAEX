@@ -5,10 +5,18 @@ import type { OpenProjectBinding, TerminalSessionSummary } from "../../shared/ty
 import { WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../shared/wokenMachine";
 import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
-import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, cloudMachineKeyAtRest, sendWithCloudWakeMark } from "./cloudSavedChatsSync";
+import {
+  cloudMachineKeyAtRest,
+  machineOnline,
+  markCloudWakeForSend,
+  noteCloudConnectionStates,
+  noteCloudSavedChatsDeleted,
+  refreshCloudSavedChats,
+  sendWithCloudWakeMark,
+} from "./cloudSavedChatsSync";
 import { PartialSavedChatsSettleError, editRestingWorkGroup, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { buildWorkNesting } from "../../shared/sessionSpawnNesting";
-import { replaceSavedChatLocations, savedChatSession } from "./cloudSavedChats";
+import { replaceCloudConnectionTargets, replaceSavedChatLocations, savedChatSession } from "./cloudSavedChats";
 import { SAVED_TERMINAL_PREFIX, savedTerminalSession } from "./cloudSavedTerminals";
 import { noteCloudLaneMachines } from "./adeCloudLaneIndex";
 import { act, renderHook } from "@testing-library/react";
@@ -57,7 +65,8 @@ function putLiveRow(turnStartedAt: string, lastActivityAt: string): void {
 }
 
 beforeEach(async () => {
-  useAppStore.setState({ crossMachineLanesByMachineId: {}, cloudWakingSinceBySessionId: {} });
+  useAppStore.setState({ projectBinding: null, crossMachineLanesByMachineId: {}, cloudWakingSinceBySessionId: {} });
+  noteCloudConnectionStates([]);
   // A sleeping computer and a connected one keep their connections; the
   // deleted computer has none, so its chats stay as saved copies.
   for (const [binding, online] of [[ASLEEP, false], [CONNECTED, true]] as const) {
@@ -523,6 +532,63 @@ describe("settling a saved cloud chat with no live computer", () => {
       sessions: [{ ...asleepSlice!.sessions[0]!, id: `${SAVED_TERMINAL_PREFIX}key-gone:cli-1`, toolType: "codex" }],
     });
     expect(cloudMachineKeyAtRest(gone)).toBe("key-gone");
+  });
+
+  it("treats the active remote cloud tab as online when connected, and at rest when disconnected, relay-asleep, synthetic, or deleted", async () => {
+    const activePin = bindingOf("target-active-cloud");
+    const edit = vi.fn(async ({ sessionIds }: { sessionIds: string[] }) => ({ ok: true, sessionIds }));
+    window.ade = { cloud: { savedChats: { edit } } } as unknown as typeof window.ade;
+
+    // The active remote tab's own target is excluded from `crossMachineLanesByMachineId`,
+    // yet registered in `cloudConnectionTargets`. Before a snapshot arrives and while
+    // connected, it must stay live so group/lifecycle writes use live RPCs.
+    useAppStore.setState({ projectBinding: activePin });
+    replaceCloudConnectionTargets([["target-active-cloud", "key-active-cloud"]]);
+    expect(useAppStore.getState().crossMachineLanesByMachineId["target-active-cloud"]).toBeUndefined();
+    expect(machineOnline("target-active-cloud")).toBe(true);
+    expect(cloudMachineKeyAtRest(activePin)).toBeNull();
+    expect(await editRestingWorkGroup(activePin, ["chat-1"], null)).toBeNull();
+    expect(edit).not.toHaveBeenCalled();
+
+    // Connected snapshot confirms it stays online.
+    const activeConn = {
+      target: { id: "target-active-cloud", name: "Active Cloud", hostname: null, pairedMachine: { machineKey: "key-active-cloud" } },
+      state: "connected" as const,
+      projects: [{ projectId: "proj", rootPath: "/repo", displayName: "repo" }],
+    };
+    noteCloudConnectionStates([activeConn as never]);
+    expect(machineOnline("target-active-cloud")).toBe(true);
+    expect(cloudMachineKeyAtRest(activePin)).toBeNull();
+
+    // Disconnecting or an account-confirmed sleep on a stale relay immediately routes writes at rest.
+    noteCloudConnectionStates([{ ...activeConn, state: "disconnected" } as never]);
+    expect(machineOnline("target-active-cloud")).toBe(false);
+    expect(cloudMachineKeyAtRest(activePin)).toBe("key-active-cloud");
+    expect(await editRestingWorkGroup(activePin, ["chat-1"], null)).toBe(true);
+    expect(edit).toHaveBeenCalledWith({ machineKey: "key-active-cloud", sessionIds: ["chat-1"], edit: { workGroup: null } });
+
+    noteCloudConnectionStates([activeConn as never], new Set(["target-active-cloud"]));
+    expect(machineOnline("target-active-cloud")).toBe(false);
+    expect(cloudMachineKeyAtRest(activePin)).toBe("key-active-cloud");
+
+    // Reconnecting without an asleep mark returns the active tab to live RPCs.
+    noteCloudConnectionStates([activeConn as never]);
+    expect(machineOnline("target-active-cloud")).toBe(true);
+    expect(cloudMachineKeyAtRest(activePin)).toBeNull();
+
+    // A synthetic `cloud-saved:` active tab and a deleted computer are always at rest.
+    const syntheticActive = bindingOf(`${SAVED_CHATS_MACHINE_PREFIX}key-repoless`);
+    useAppStore.setState({ projectBinding: syntheticActive });
+    expect(machineOnline(syntheticActive.kind === "remote" ? syntheticActive.targetId : "")).toBe(false);
+    expect(cloudMachineKeyAtRest(syntheticActive)).toBe("key-repoless");
+
+    useAppStore.setState({ projectBinding: activePin });
+    replaceSavedChatLocations([{
+      pinKey: activePin.key,
+      location: { machineKey: "key-active-cloud", readMachineKey: "key-active-cloud", chatId: "chat-1", machineId: "target-active-cloud", computerGone: true, row: {} as never },
+    }]);
+    expect(machineOnline("target-active-cloud")).toBe(false);
+    expect(cloudMachineKeyAtRest(activePin)).toBe("key-active-cloud");
   });
 
   it("keeps the ids the account already changed when a later batch fails", async () => {

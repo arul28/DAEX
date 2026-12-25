@@ -1,3 +1,4 @@
+import { useCallback, useSyncExternalStore } from "react";
 import { Package, SignIn, SunHorizon, Trash } from "@phosphor-icons/react";
 import type { CloudComputerRestart } from "../../../shared/cloudComputerChange";
 import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
@@ -6,9 +7,10 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { useCloudMachineWakeInFlight } from "../../lib/cloudMachineWake";
 import { adeCloudLaneMachineKey, wakeAdeCloudLane } from "../../state/adeCloudLaneWake";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { useRootAppStore } from "../../state/appStore";
+import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
-import { cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { subscribeCloudConnectionTargets } from "../../state/cloudSavedChats";
+import { cloudComputerGone, cloudMachineKeyAtRest, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import type { LaneMenuAction } from "../lanes/laneContextMenuItems";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -67,7 +69,21 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
   onClose: () => void;
 }): CloudLaneMenu | null {
   const { computers } = useAdeCloudLaneComputers();
-  const atRest = useRootAppStore(() => cloudMachineKeyAtRest(pin) != null);
+  const subscribeAtRest = useCallback((listener: () => void) => {
+    const stopStore = rootAppStoreApi.subscribe(listener);
+    const stopTargets = subscribeCloudConnectionTargets(listener);
+    const stopOnline = subscribeCloudConnectionOnline(listener);
+    return () => {
+      stopStore();
+      stopTargets();
+      stopOnline();
+    };
+  }, []);
+  const atRest = useSyncExternalStore(
+    subscribeAtRest,
+    () => cloudMachineKeyAtRest(pin) != null,
+    () => false,
+  );
   const gone = useRootAppStore(() => cloudComputerGone(pin));
   const { lanes: keptLanes, known: keptKnown } = useCloudLanesWithoutComputer(gone);
   const found = laneId && !gone ? cloudLaneComputerOfLane(pin, laneId, computers) : null;

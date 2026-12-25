@@ -61,8 +61,50 @@ import { scoutsByChatId } from "./botsStore";
 /** Computers a reach found off the account (contract C2 `not_in_account`): gone, whatever the lists say. */
 const goneMachineKeys = new Set<string>();
 
+/**
+ * Latest live connectivity per connection target id from `remoteRuntime`
+ * snapshots (`crossMachineLanes.ts`) and saved-chats refreshes. Used when a
+ * target has no `crossMachineLanesByMachineId` slice — notably the active
+ * remote tab's own `projectBinding`, which the foreign union excludes.
+ */
+let connectionOnlineByTargetId: ReadonlyMap<string, boolean> = new Map();
+/** Connected cloud targets the account named asleep while their relay still reads connected. */
+let asleepCloudTargetIds: ReadonlySet<string> = new Set();
+const connectionOnlineListeners = new Set<() => void>();
+
+function replaceCloudConnectionOnline(next: ReadonlyMap<string, boolean>): void {
+  if (
+    next.size === connectionOnlineByTargetId.size
+    && [...next].every(([targetId, online]) => connectionOnlineByTargetId.get(targetId) === online)
+  ) return;
+  connectionOnlineByTargetId = next;
+  for (const listener of connectionOnlineListeners) listener();
+}
+
+/** Records live connection states from `remoteRuntime` snapshots for `machineOnline`. */
+export function noteCloudConnectionStates(
+  connections: readonly RemoteRuntimeConnectionStatus[],
+  asleepTargetIds?: ReadonlySet<string>,
+): void {
+  asleepCloudTargetIds = asleepTargetIds ? new Set(asleepTargetIds) : new Set();
+  const next = new Map<string, boolean>();
+  for (const connection of connections) {
+    const targetId = connection.target.id;
+    next.set(targetId, connection.state === "connected" && !asleepCloudTargetIds.has(targetId));
+  }
+  replaceCloudConnectionOnline(next);
+}
+
+/** Calls the listener whenever a connection target's online state changes. */
+export function subscribeCloudConnectionOnline(listener: () => void): () => void {
+  connectionOnlineListeners.add(listener);
+  return () => connectionOnlineListeners.delete(listener);
+}
+
 registerAccountOwnedCache("cloud: saved chats sync state", () => {
   goneMachineKeys.clear();
+  asleepCloudTargetIds = new Set();
+  replaceCloudConnectionOnline(new Map());
   deletedSince.clear();
   hydratedSavedChatRows.clear();
   wakeHolds.clear();
@@ -472,11 +514,14 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     const scoutChats = list.chats.length || hydratedSavedChatRows.size ? await scoutsByChatId() : new Map<string, string>();
     if (!context.isActive()) return;
     const store = rootAppStoreApi.getState();
-    // Live here: connected, and its rows not dimmed. A connection can stay up
-    // after its computer stopped answering (ADE Web's relay holds it), and the
-    // list hides a dimmed live slice: its saved copies show instead.
+    // Live here: connected, not named asleep by the account, and its rows not
+    // dimmed. A connection can stay up after its computer stopped answering
+    // (ADE Web's relay holds it), and the list hides a dimmed live slice: its
+    // saved copies show instead.
     const liveHere = (connection: RemoteRuntimeConnectionStatus | null) =>
-      connection?.state === "connected" && store.crossMachineLanesByMachineId[connection.target.id]?.online !== false;
+      connection?.state === "connected"
+      && !asleepCloudTargetIds.has(connection.target.id)
+      && store.crossMachineLanesByMachineId[connection.target.id]?.online !== false;
     const byMachine = new Map<string, RoutedSavedChatRow[]>();
     // Only this project's chats, as the server filters them: a row that names
     // another project never lists in this tab. A repository renamed on GitHub
@@ -566,6 +611,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       if (connection && !cloudTargets.has(connection.target.id)) cloudTargets.set(connection.target.id, machineKey);
     }
     replaceCloudConnectionTargets(cloudTargets);
+    replaceCloudConnectionOnline(new Map(context.connections.map((connection) => [connection.target.id, liveHere(connection)])));
     // One computer shows each chat. After a move, the new computer saves the
     // same chats (same ids) as the old one. A computer that still exists wins
     // over a deleted one; between two that exist, a connected one, then the
@@ -1082,8 +1128,22 @@ function laneComputerLane(computer: { laneId: string; laneName: string; laneColo
   };
 }
 
-export const machineOnline = (machineId: string): boolean =>
-  rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId]?.online === true;
+export const machineOnline = (machineId: string): boolean => {
+  if (isSavedChatsMachineId(machineId)) return false;
+  const state = rootAppStoreApi.getState();
+  const slice = state.crossMachineLanesByMachineId[machineId];
+  if (slice !== undefined) return slice.online === true;
+  if (goneSavedChatsMachineKey(machineId) != null) return false;
+  const cloudKey = cloudConnectionMachineKey(machineId);
+  if (cloudKey && goneMachineKeys.has(cloudKey.toLowerCase())) return false;
+  const known = connectionOnlineByTargetId.get(machineId);
+  if (known !== undefined) return known;
+  // The active remote tab's own binding is intentionally excluded from
+  // `crossMachineLanesByMachineId` (`crossMachineLanes.ts`); before a
+  // connection snapshot arrives (or without one), treat it as online while
+  // bound, matching `buildAllMachineLanes` in `laneMachineRouting.ts`.
+  return state.projectBinding?.kind === "remote" && state.projectBinding.targetId === machineId;
+};
 
 /** Whether the chat API answers this chat from its saved copy: its computer is not live in this window. */
 export function chatReadsSavedCopy(pin: OpenProjectBinding | null, sessionId: string): boolean {

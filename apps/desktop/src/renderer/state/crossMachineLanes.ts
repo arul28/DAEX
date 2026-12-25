@@ -141,7 +141,7 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { cloudMachineKeyAtRest, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
 import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
@@ -3835,6 +3835,14 @@ function applyReachability(): void {
   }
   const localSlotIds = new Set(thisMachineOtherCheckouts().map(({ slotId }) => slotId));
   for (const slotId of localSlotIds) reachable.push(slotId);
+  const boundTargetId = runtime.scope.boundTargetId;
+  if (boundTargetId) {
+    const bound = connectivity.get(boundTargetId);
+    if (bound?.state === "connected" && bound.reconnectingSinceMs == null && !asleepOnItsConnection(boundTargetId)) {
+      runtime.dropsByMachineId.delete(boundTargetId);
+      restingCloud.machineIds.delete(boundTargetId);
+    }
+  }
   const scopedMachineIds = new Set([
     ...Object.keys(store.crossMachineLanesByMachineId),
     ...(store.crossMachineLaneIntendedMachineIds ?? []),
@@ -3855,6 +3863,18 @@ function applyReachability(): void {
     if (otherSlotIds.has(machineId)) continue;
     const machine = connectivity.get(slotMachineId);
     if (slotMachineId === machineId && machine?.eligible) continue;
+    // The active remote tab's own computer is not a foreign union slice while
+    // awake: drop any resting slice saved-chats placed here while it slept so
+    // live RPCs take over again immediately on wake.
+    if (
+      machineId === runtime.scope.boundTargetId
+      && machine?.state === "connected"
+      && machine.reconnectingSinceMs == null
+      && !asleepOnItsConnection(machineId)
+    ) {
+      forgotten.push(machineId);
+      continue;
+    }
 
     if (!machine) {
       forgotten.push(machineId);
@@ -3972,6 +3992,14 @@ function applyReachability(): void {
   // (ADE Web's relay can keep the connection up, so none may come).
   if (dimmed && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
 
+  const asleepCloudIds = new Set<string>();
+  for (const connection of runtime.connections) {
+    const id = connection.target.id;
+    if (asleepOnItsConnection(id) || (typeof connection.reconnectingSinceMs === "number" && restingCloud.machineIds.has(id))) {
+      asleepCloudIds.add(id);
+    }
+  }
+  noteCloudConnectionStates(runtime.connections, asleepCloudIds);
   if (runtime.graceTimer) {
     clearTimeout(runtime.graceTimer);
     runtime.graceTimer = null;
@@ -4527,6 +4555,7 @@ function resetMachineTracking(options: { preserveSessionHistory?: boolean } = {}
   }
   restingCloud.restWatch = null;
   restingCloud.machineIds.clear();
+  noteCloudConnectionStates(runtime.connections);
   wokenConnectRetries.clear();
   unpairedCloudConnectGen += 1;
   clearUnpairedCloudConnectTimer();
@@ -5079,6 +5108,7 @@ export function resetCrossMachineLaneSyncForTest(): void {
   scopeHolders = [];
   forgetKeptSlices();
   runtime.connections = [];
+  noteCloudConnectionStates([]);
   pendingForeignOptimisticSessionsByBinding.clear();
   hydratedForeignSessionsByBinding.clear();
   inFlightForeignPagingDropsByToken.clear();

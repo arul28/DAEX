@@ -991,6 +991,64 @@ function SessionContextMenuPanel({
     </>
   );
 
+  const workGroupSubmenu = onAssignWorkGroup || onCreateWorkGroupForSession ? (
+    <MenuSubmenu
+      label="Workstream group"
+      hint={session.workGroup?.name}
+      icon={<MenuRowIcon icon={Stack} />}
+      className={MENU_ITEM_CLASS}
+      data-testid="session-menu-work-group"
+    >
+      {workGroups.map((group) => {
+        const inGroup = sameWorkGroup(session.workGroup, group);
+        return (
+          <button
+            key={group.id}
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => {
+              onAssignWorkGroup?.(session, inGroup ? null : group, binding);
+              onClose();
+            }}
+          >
+            <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
+            <span className="min-w-0 flex-1 truncate">{group.name}</span>
+            {inGroup ? <Check size={11} weight="bold" className="ml-auto shrink-0 text-[var(--color-accent)]" /> : null}
+          </button>
+        );
+      })}
+      {workGroups.length > 0 ? <MenuSeparator /> : null}
+      {onCreateWorkGroupForSession ? (
+        <button
+          type="button"
+          className={MENU_ITEM_CLASS}
+          data-testid="session-menu-work-group-new"
+          onClick={() => {
+            onCreateWorkGroupForSession(session, binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={Plus} />
+          New group…
+        </button>
+      ) : null}
+      {session.workGroup && onAssignWorkGroup ? (
+        <button
+          type="button"
+          className={MENU_ITEM_CLASS}
+          data-testid="session-menu-work-group-remove"
+          onClick={() => {
+            onAssignWorkGroup(session, null, binding);
+            onClose();
+          }}
+        >
+          <MenuRowIcon icon={X} />
+          Remove from group
+        </button>
+      ) : null}
+    </MenuSubmenu>
+  ) : null;
+
   if (readOnlyReason) {
     // Pin writes to the owning runtime (`sessions.updateMeta`), so omit it while
     // the computer is asleep/offline/reconnecting; keep only local/read-only actions.
@@ -1081,6 +1139,7 @@ function SessionContextMenuPanel({
         >
           {snoozeItems}
         </MenuSubmenu>
+        {workGroupSubmenu}
         {renaming ? renameInput : canRename ? renameItem : null}
         {pinAndGridItems}
         {muteItem}
@@ -1228,63 +1287,7 @@ function SessionContextMenuPanel({
           {statusMenuContent}
         </MenuSubmenu>
 
-        {onAssignWorkGroup || onCreateWorkGroupForSession ? (
-          <MenuSubmenu
-            label="Workstream group"
-            hint={session.workGroup?.name}
-            icon={<MenuRowIcon icon={Stack} />}
-            className={MENU_ITEM_CLASS}
-            data-testid="session-menu-work-group"
-          >
-            {workGroups.map((group) => {
-              const inGroup = sameWorkGroup(session.workGroup, group);
-              return (
-                <button
-                  key={group.id}
-                  type="button"
-                  className={MENU_ITEM_CLASS}
-                  onClick={() => {
-                    onAssignWorkGroup?.(session, inGroup ? null : group, binding);
-                    onClose();
-                  }}
-                >
-                  <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
-                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                  {inGroup ? <Check size={11} weight="bold" className="ml-auto shrink-0 text-[var(--color-accent)]" /> : null}
-                </button>
-              );
-            })}
-            {workGroups.length > 0 ? <MenuSeparator /> : null}
-            {onCreateWorkGroupForSession ? (
-              <button
-                type="button"
-                className={MENU_ITEM_CLASS}
-                data-testid="session-menu-work-group-new"
-                onClick={() => {
-                  onCreateWorkGroupForSession(session, binding);
-                  onClose();
-                }}
-              >
-                <MenuRowIcon icon={Plus} />
-                New group…
-              </button>
-            ) : null}
-            {session.workGroup && onAssignWorkGroup ? (
-              <button
-                type="button"
-                className={MENU_ITEM_CLASS}
-                data-testid="session-menu-work-group-remove"
-                onClick={() => {
-                  onAssignWorkGroup(session, null, binding);
-                  onClose();
-                }}
-              >
-                <MenuRowIcon icon={X} />
-                Remove from group
-              </button>
-            ) : null}
-          </MenuSubmenu>
-        ) : null}
+        {workGroupSubmenu}
 
         {/* Handoff. One submenu, the same three destinations the Chat actions →
             Handoff tab offers: a fresh chat here, one of your other machines, or
