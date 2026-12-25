@@ -140,7 +140,7 @@ export async function deleteCloudAccount(
     ]),
     // So do the keyed hashes of its networks, or deleting accounts would empty a crowded network and hide a sign-up burst.
     // Each keeps its own time, so it still goes after its week (`pruneUnverifiedSpend`, `pruneSignupIps`). A network the
-    // hash already has (a request that landed after an earlier run) takes the later time.
+    // hash already has (a request that landed after an earlier run) takes the later time. `eraseHosted` moved the unverified ones.
     env.DB.prepare(`
       insert into cloud_free_ip_accounts (ip_prefix_hash, user_id, seen_at, counts)
       select ip_prefix_hash, ?, seen_at, counts from cloud_free_ip_accounts where user_id = ?
@@ -148,12 +148,6 @@ export async function deleteCloudAccount(
         counts = case when excluded.seen_at >= seen_at then excluded.counts else counts end
     `).bind(gone, userId),
     env.DB.prepare("delete from cloud_free_ip_accounts where user_id = ?").bind(userId),
-    env.DB.prepare(`
-      insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)
-      select ip_prefix_hash, ?, created_at from cloud_unverified_ip_accounts where user_id = ?
-      on conflict (ip_prefix_hash, user_id) do update set created_at = max(created_at, excluded.created_at)
-    `).bind(gone, userId),
-    env.DB.prepare("delete from cloud_unverified_ip_accounts where user_id = ?").bind(userId),
     env.DB.prepare("update or replace cloud_signup_ips set user_id = ? where user_id = ?").bind(gone, userId),
     env.DB.prepare("delete from cloud_timer_idle where user_id = ?").bind(userId),
     // The addresses its computers joined from (`newDeviceEmail.ts`).

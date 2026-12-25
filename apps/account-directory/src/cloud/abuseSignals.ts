@@ -1,5 +1,5 @@
 import { deletedAccountKey } from "./accountDeletion";
-import type { CloudSustainedCpuReport } from "./contract";
+import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
 import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
@@ -156,7 +156,7 @@ export async function alertSignupBurst(env: OwnerAlertEnv, userId: string, ipHas
       kind: "signup_burst",
       userId,
       subject: `DAEX: ${accounts.length} sign-ups from one address in an hour`,
-      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Nothing was held. The facts below are about the newest; block any of them with the same command and its id.`,
+      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Nothing was held. The facts below are about the newest; block any of them with the same command and its id.${accounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
       counts: { "Sign-ups in the last hour from this address": accounts.length },
       more: accounts.slice(-20),
       step: "signup_burst",

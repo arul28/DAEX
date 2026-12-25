@@ -1,4 +1,5 @@
 import { reportCloudFailure, type CloudEnv } from "../cloud/store";
+import { deletedAccountKey } from "../cloud/accountDeletion";
 import { artifacts, DeletionRefusedError, deleteRepository, missing, type ArtifactsEnv } from "./binding";
 import { CREATION_GRACE_MS } from "./contract";
 import { inventory, isManifest, uniqueSaves, verifyDestination, type Manifest } from "./manifest";
@@ -119,12 +120,18 @@ export async function eraseHosted(env: ArtifactsEnv & { DB: D1Database }, userId
   const db = env.DB;
   // Purge personal metadata before contacting storage. Keep only the rows
   // needed to retry deletion, even if a later batch times out. The networks
-  // of an unverified account stay under its hash (`cloud/accountDeletion.ts`).
+  // of an unverified account stay for their week, under its hash: here, so that
+  // a provider that fails later (`cloud/accountDeletion.ts`) never keeps its ID.
   await db.batch([
+    db.prepare(`
+      insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)
+      select ip_prefix_hash, ?, created_at from cloud_unverified_ip_accounts where user_id = ?
+      on conflict (ip_prefix_hash, user_id) do update set created_at = max(created_at, excluded.created_at)
+    `).bind(await deletedAccountKey(userId), userId),
     db.prepare("delete from daex_hosted_cleanup where project_id in (select project_id from daex_hosted_repos where user_id = ?)").bind(userId),
     db.prepare("delete from daex_hosted_publish_manifests where move_id in (select move_id from daex_hosted_repo_publish_moves where user_id = ?)").bind(userId),
     ...["daex_git_tokens", "daex_hosted_pushes", "daex_hosted_repo_publish_moves", "daex_hosted_usage_days",
-      "cloud_unverified_account_spend", "cloud_unverified_meters"]
+      "cloud_unverified_ip_accounts", "cloud_unverified_account_spend", "cloud_unverified_meters"]
       .map((table) => db.prepare("delete from " + table + " where user_id = ?").bind(userId)),
     db.prepare("delete from daex_hosted_repos where user_id = ? and state = 'deleted'").bind(userId),
     db.prepare(`update daex_hosted_repos set hard_locked_at = coalesce(hard_locked_at, ?), hard_lock_reason = null,
