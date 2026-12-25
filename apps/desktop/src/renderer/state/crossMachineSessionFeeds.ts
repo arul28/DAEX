@@ -196,13 +196,16 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
   /**
    * Per machine: chats a change event named that its slice did not list (sent
    * to the machine's list), and the ones that list then left out too (a
-   * scout's chat, a side chat, a settled chat past the page's limit), each
-   * with its `settledAt` then. A busy scout's chat changes on every turn: once
-   * its machine's list has left it out, its changes read only the chat, and
-   * the list again only when its settled state moved (a chat unsettled back
-   * into the page). A list that returns it takes it off.
+   * scout's chat, a side chat, a settled nested subagent or settled chat past
+   * the page's limit), keyed by its list-eligibility state (`settledAt|pinned|lead`).
+   * A busy scout's chat changes on every turn: once its machine's list has left
+   * it out, its changes read only the chat, and re-read the list only when its
+   * eligibility moves (e.g., unsettled back into the page, pinned as a settled
+   * nested Lead, or promoted to a pinned Lead). A list that returns it takes it off.
    */
-  const unlistedChatsByMachineId = new Map<string, { asked: Map<string, string | null>; hidden: Map<string, string | null> }>();
+  const unlistedChatEligibilityKey = (chat: TerminalSessionSummary): string =>
+    `${chat.settledAt ?? ""}|${chat.pinned ? 1 : 0}|${chat.lead ? 1 : 0}`;
+  const unlistedChatsByMachineId = new Map<string, { asked: Map<string, string>; hidden: Map<string, string> }>();
   const unlistedChatsOf = (machineId: string) => {
     let entry = unlistedChatsByMachineId.get(machineId);
     if (!entry) {
@@ -230,7 +233,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (!unlisted) return;
     const listed = new Set(next.map((session) => session.id));
     for (const sessionId of unlisted.hidden.keys()) if (listed.has(sessionId)) unlisted.hidden.delete(sessionId);
-    for (const [sessionId, settledAt] of unlisted.asked) if (!listed.has(sessionId)) unlisted.hidden.set(sessionId, settledAt);
+    for (const [sessionId, eligibilityKey] of unlisted.asked) if (!listed.has(sessionId)) unlisted.hidden.set(sessionId, eligibilityKey);
     unlisted.asked.clear();
     if (unlisted.hidden.size > 1_000) unlisted.hidden.clear();
   }
@@ -373,9 +376,9 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (patched.unlistedChats.length > 0) {
       const memory = unlistedChatsOf(machineId);
       for (const chat of patched.unlistedChats) {
-        const settledAt = chat.settledAt ?? null;
-        if (memory.hidden.has(chat.id) && memory.hidden.get(chat.id) === settledAt) continue;
-        memory.asked.set(chat.id, settledAt);
+        const eligibilityKey = unlistedChatEligibilityKey(chat);
+        if (memory.hidden.has(chat.id) && memory.hidden.get(chat.id) === eligibilityKey) continue;
+        memory.asked.set(chat.id, eligibilityKey);
         needsListRead = true;
       }
     }

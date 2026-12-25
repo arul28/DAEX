@@ -109,14 +109,27 @@ describe("isTransientNetworkError", () => {
     expect(isTransientNetworkError(new Error("Texture load failed: bad format"))).toBe(false);
     expect(isTransientNetworkError(new Error("Failed to fetch", { cause: { status: 500 } }))).toBe(false);
     expect(isTransientNetworkError(Object.assign(new Error("HTTP 500 Internal Server Error"), { status: 500 }))).toBe(false);
+    expect(isTransientNetworkError(new Error("DAEX Cloud answered 502."))).toBe(false);
+    expect(isTransientNetworkError(new Error("Error invoking remote method 'composio:catalog': ComposioAccountError: Upstream failure"))).toBe(false);
+    expect(isTransientNetworkError(new Error("Error invoking remote method 'cloud:overview': CloudApiError: Invalid project"))).toBe(false);
+    expect(isTransientNetworkError(new Error("Error invoking remote method 'cloud:overview': CloudApiError: DAEX Cloud did not answer in time. Try again."))).toBe(true);
+    expect(isTransientNetworkError(new Error("Error invoking remote method 'composio:catalog': TypeError: fetch failed"))).toBe(true);
+    expect(isTransientNetworkError(new Error("unavailable: The account directory could not be reached.", { cause: new TypeError("Failed to fetch") }))).toBe(true);
     expect(isTransientNetworkError(new TypeError("Cannot read properties of undefined (reading 'id')"))).toBe(false);
+    expect(isTransientNetworkError(new TypeError("Cannot read properties of undefined", { cause: new TypeError("Failed to fetch") }))).toBe(false);
+    expect(isTransientNetworkError(Object.assign(new Error("Cannot read properties of undefined"), { name: "TypeError", cause: new TypeError("Failed to fetch") }))).toBe(false);
     expect(isTransientNetworkError(new SyntaxError('Unexpected token "ECONNRESET" in JSON'))).toBe(false);
 
-    // Even when the browser reports offline, HTTP 5xx, non-network errnos, and programming TypeErrors must not be suppressed.
+    // Even when the browser reports offline, HTTP 5xx, IPC/coded non-network errors, non-network errnos, and programming TypeErrors must not be suppressed.
     const originalNavigator = globalThis.navigator;
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: false } });
     try {
       expect(isTransientNetworkError(Object.assign(new Error("HTTP 500"), { status: 500 }))).toBe(false);
+      expect(isTransientNetworkError(new Error("Account server answered 503."))).toBe(false);
+      expect(isTransientNetworkError(new Error("Error invoking remote method 'composio:catalog': ComposioAccountError: Bad gateway"))).toBe(false);
+      expect(isTransientNetworkError(new Error("Error invoking remote method 'db:query': SQLITE_CORRUPT"))).toBe(false);
+      expect(isTransientNetworkError(new Error("signed_out: Sign in again."))).toBe(false);
+      expect(isTransientNetworkError(Object.assign(new Error("Sign in again."), { code: "signed_out" }))).toBe(false);
       expect(isTransientNetworkError(Object.assign(new Error("missing file"), { code: "ENOENT" }))).toBe(false);
       expect(isTransientNetworkError(new TypeError("Cannot read properties of undefined"))).toBe(false);
       expect(isTransientNetworkError(new TypeError("Failed to fetch (api.ade-app.dev)"))).toBe(true);

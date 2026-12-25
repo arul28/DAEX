@@ -1745,7 +1745,7 @@ export class BrowserAccountClient {
         }
       } catch (cause) {
         if (parseCodedErrorMessage(cause).code === "signed_out") throw cause;
-        throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."));
+        throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."), { cause });
       }
       const { response, subject, startEpoch, lookup } = attempt;
       if (response.status === 304 && lookup) {

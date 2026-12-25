@@ -1322,6 +1322,39 @@ describe("on-demand saved-chat hydration and replay", () => {
       const m3Slice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-m3-gone`];
       expect(m3Slice?.computerGone).toBe(true);
       expect(m3Slice?.sessions.find((s) => s.id === "chat-m3-gone")?.status).toBe("disposed");
+
+      // 4. Bare/personal DAEX Cloud computer (present in `state.cloudComputers`, not `state.computers`) stays
+      // alive/sleeping across replay even when `watchedCloudMachines()` is unmounted and a newer cloud read runs,
+      // and transitions to `computerGone` once actually deleted from the index.
+      const bareRow = mkRow({
+        machineKey: "key-bare-cloud",
+        instanceId: "inst-bare-cloud",
+        chatId: "chat-bare-cloud",
+        laneId: "lane-bare-cloud",
+        status: "waiting",
+        updatedAt: t0,
+        computer: { state: "exists" as const },
+      });
+      expect(hydrateSavedChatRowInUnion(bareRow)?.status).toBe("completed");
+      nowSpy.mockReturnValue(t0 + 10_000);
+      noteCloudLaneMachines([
+        {
+          instanceId: "inst-bare-cloud",
+          machineKey: "key-bare-cloud",
+          state: "stopped",
+        } as never,
+      ]);
+      await refreshCloudSavedChats({ projectKey: repo, isActive: () => true, connections: [] as never });
+      const bareAliveSlice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-bare-cloud`];
+      expect(bareAliveSlice?.computerGone).not.toBe(true);
+      expect(bareAliveSlice?.sessions.find((s) => s.id === "chat-bare-cloud")?.status).toBe("completed");
+
+      nowSpy.mockReturnValue(t0 + 15_000);
+      noteCloudLaneMachines([]);
+      await refreshCloudSavedChats({ projectKey: repo, isActive: () => true, connections: [] as never });
+      const bareDeletedSlice = useAppStore.getState().crossMachineLanesByMachineId[`${SAVED_CHATS_MACHINE_PREFIX}key-bare-cloud`];
+      expect(bareDeletedSlice?.computerGone).toBe(true);
+      expect(bareDeletedSlice?.sessions.find((s) => s.id === "chat-bare-cloud")?.status).toBe("disposed");
     } finally {
       nowSpy.mockRestore();
       noteCloudLaneMachines([]);

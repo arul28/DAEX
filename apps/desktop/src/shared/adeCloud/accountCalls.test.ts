@@ -102,5 +102,10 @@ describe("accountReader hosted workspace listing", () => {
     expect(captured).toHaveLength(1);
     expect(captured[0]).toBeInstanceOf(Error);
     expect((captured[0] as Error).cause).toBe(rootCause);
+
+    // Clearing the reader (sign-out / account switch) resets the Sentry dedupe set too.
+    serverErrReader.clear();
+    await expect(serverErrReader.answer(scope, { domain: "file", action: "listWorkspaces" })).rejects.toThrow();
+    expect(captured).toHaveLength(2);
   });
 });

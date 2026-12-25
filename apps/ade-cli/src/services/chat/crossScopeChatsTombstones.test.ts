@@ -114,6 +114,7 @@ afterEach(() => {
 function createBrain(options: {
   stateDir?: string;
   projects?: Array<{ projectId: string; rootPath: string }>;
+  personalChatScope?: CrossScopeChatsDeps["personalChatScope"];
   isOpenBlocked?: (projectId: string) => boolean;
   scopeGet?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }>;
   scopeGetIfBooted?: (projectId: string) => Promise<{ runtime: ReturnType<typeof fakeRuntime>["runtime"] }> | null;
@@ -131,7 +132,7 @@ function createBrain(options: {
       getIfBooted: options.scopeGetIfBooted ?? (() => null),
       isOpenBlocked: options.isOpenBlocked ?? (() => false),
     },
-    personalChatScope: null,
+    personalChatScope: options.personalChatScope ?? null,
     botsScope: null,
     deliverRemote: null,
     deliverRemoteCard: null,
@@ -418,6 +419,88 @@ describe("cross-scope deleted-parent tombstones", () => {
     expect(brainA.router.collectExternalChildPendingInputs?.("lead-reopened")).toHaveLength(1);
     brainA.stop();
     brainB.stop();
+  });
+
+  it("treats unbooted personalChatScope transcripts and unhinted open-blocked projects as pending, and detects same-tick same-size sibling writes", async () => {
+    const personalRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-personal-"));
+    const projRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-blocked-"));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tomb-unbooted-"));
+    dirs.push(personalRoot, projRoot, stateDir);
+
+    let blocked = false;
+    const { service } = createBrain({
+      stateDir,
+      projects: [{ projectId: "proj-blocked", rootPath: projRoot }],
+      isOpenBlocked: (id) => blocked && id === "proj-blocked",
+      personalChatScope: {
+        stateRoot: personalRoot,
+        runtimeForDelivery: async () => fakeRuntime([]).runtime,
+        peekRuntime: () => null,
+      },
+    });
+    service.recordRemoteChild({
+      parentChatSessionId: "lead-personal",
+      parentScope: null,
+      childSessionId: "child-p",
+      machineKey: "mk-1",
+      machineName: "M1",
+      wakeToken: "tok-p",
+    });
+    service.router.pruneMirroredCardsForDeletedParents?.(["lead-personal"]);
+
+    // 1. Personal-scope transcript on disk keeps remote card pending before personalChatScope boots.
+    const personalTxDir = resolveAdeLayout(personalRoot).chatTranscriptsDir;
+    fs.mkdirSync(personalTxDir, { recursive: true });
+    fs.writeFileSync(path.join(personalTxDir, "lead-personal.jsonl"), "{}\n");
+    expect(await service.acceptRemoteWake(remoteOpenCard("lead-personal", "child-p", "tok-p"))).toBe("pending");
+    fs.rmSync(path.join(personalTxDir, "lead-personal.jsonl"));
+    expect(await service.acceptRemoteWake(remoteOpenCard("lead-personal", "child-p", "tok-p"))).toBe("parent_gone");
+
+    // 2. Unhinted open-blocked project keeps remote card pending instead of permanently deleting it.
+    blocked = true;
+    expect(await service.acceptRemoteWake(remoteOpenCard("lead-personal", "child-p", "tok-p"))).toBe("pending");
+    blocked = false;
+
+    // 3. Same-tick, same-byte-length, in-place sibling write is still detected by createFileVersionTracker.
+    const tombPath = path.join(stateDir, "deleted-parents.json");
+    const initial = JSON.stringify([{ parentSessionId: "lead-aaaa", deletedAt: 1_000_000 }]);
+    const replacement = JSON.stringify([{ parentSessionId: "lead-bbbb", deletedAt: 1_000_000 }]);
+    expect(Buffer.byteLength(initial)).toBe(Buffer.byteLength(replacement));
+    fs.writeFileSync(tombPath, initial);
+    const statBefore = fs.statSync(tombPath);
+    // Sync initial file into memory.
+    service.router.mirrorChildPendingInput?.(localCard("lead-aaaa", "item-s1"));
+    expect(service.router.collectExternalChildPendingInputs?.("lead-aaaa")).toEqual([]);
+    // Overwrite in-place with equal byte length and restored mtime (simulating Windows NTFS coarse tick + copy fallback).
+    fs.writeFileSync(tombPath, replacement);
+    fs.utimesSync(tombPath, statBefore.atime, statBefore.mtime);
+    service.router.mirrorChildPendingInput?.(localCard("lead-bbbb", "item-s2"));
+    expect(service.router.collectExternalChildPendingInputs?.("lead-bbbb")).toEqual([]);
+
+    // 4. A transient read failure (e.g. Windows EBUSY/EACCES) on a settled (>2s old) sibling file must be retried on the next check.
+    fs.writeFileSync(tombPath, JSON.stringify([{ parentSessionId: "lead-ebusy", deletedAt: 1_000_000 }]));
+    const settledTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(tombPath, settledTime, settledTime);
+    const origReadFileSync = fs.readFileSync;
+    let failOnce = true;
+    const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((filePath: Parameters<typeof fs.readFileSync>[0], options?: Parameters<typeof fs.readFileSync>[1]) => {
+      if (failOnce && filePath === tombPath) {
+        failOnce = false;
+        throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      }
+      return origReadFileSync.call(fs, filePath, options as never);
+    }) as typeof fs.readFileSync);
+    try {
+      // First check hits EBUSY; next check retries the unchanged settled file and picks up lead-ebusy.
+      service.router.mirrorChildPendingInput?.(localCard("lead-ebusy", "item-ebusy-1"));
+      service.router.mirrorChildPendingInput?.(localCard("lead-ebusy", "item-ebusy-2"));
+      expect(service.router.collectExternalChildPendingInputs?.("lead-ebusy")).toEqual([
+        expect.objectContaining({ childItemId: "item-ebusy-1" }),
+      ]);
+    } finally {
+      readSpy.mockRestore();
+    }
+    service.stop();
   });
 });
 
