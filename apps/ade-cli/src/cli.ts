@@ -26142,14 +26142,18 @@ function buildCloudSaveForRestPlan(args: string[]): CliPlan {
   };
 }
 
-/** `ade cloud messages drain --json`: sends the messages queued for this computer's chats (the server runs it after a wake). */
+/**
+ * `ade cloud messages drain --json`: sends the messages queued for this computer's chats (the server runs it after a
+ * wake). `--slept-at <ms>`: when the server read it asleep, so the freeze of that sleep ends first. An older DAEX ignores it.
+ */
 function buildCloudMessagesPlan(args: string[]): CliPlan {
+  const sleptAt = readIntOption(args, ["--slept-at"]);
   const action = args.filter((arg) => !arg.startsWith("-"))[1];
   if (action !== "drain") throw new CliUsageError("daex cloud messages drain --json");
   return {
     kind: "execute",
     label: "cloud messages drain",
-    steps: [{ key: "result", method: "cloud.drainMessages", params: {} }],
+    steps: [{ key: "result", method: "cloud.drainMessages", params: { ...(sleptAt != null ? { sleptAt } : {}) } }],
     machineOnly: true,
     minTimeoutMs: 60_000,
   };
@@ -40315,7 +40319,10 @@ async function runServe(
         ? async ({ capsules }: { capsules: boolean }) => await cloudRest.saveForCleanup(capsules)
         : null,
       drainCloudMessages: cloudKeepAwake && cloudRest
-        ? async () => await cloudRest.drainAnswer()
+        ? async ({ sleptAt }) => {
+            if (sleptAt != null) cloudKeepAwake.noteSlept(sleptAt);
+            return await cloudRest.drainAnswer();
+          }
         : null,
       readCloudBusyState: cloudKeepAwake
         ? () => cloudKeepAwake.readBusyState()
@@ -40339,9 +40346,11 @@ async function runServe(
               ...(forDelete && !keepTurns ? { forDelete: true } : {}),
               ...(forSleep && !keepTurns ? { forSleep: true } : {}),
             });
-            if (forSleep) await Promise.all([prepared, cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS)]);
+            const pingsEnded = forSleep ? cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS) : null;
             const result = await prepared;
+            // Before the wait for the last ping: an idle sleep refused in that time must not open the door.
             if (forSleep && result.frozen) cloudKeepAwake.watchPersonSleep();
+            await pingsEnded;
             return result;
           }
         : null,

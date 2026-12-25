@@ -27,6 +27,8 @@ final class BotCloudStartController: ObservableObject {
   @Published var launchCancelling = false
   @Published var cancellingMessageIds: Set<String> = []
   @Published var launchCancelError: String?
+  /// A Cancel is not done yet. A message sent now would go to the start that ends.
+  var isCancelling: Bool { launchCancelling || !cancellingMessageIds.isEmpty }
   @Published var startPollEpoch = 0
 
   /// A wake for a held first message is running (one at a time).
@@ -159,7 +161,7 @@ final class BotCloudStartController: ObservableObject {
     onUnfocus: @MainActor () -> Void
   ) async {
     let text = (overrideText ?? firstDraft).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, !firstSending else { return }
+    guard !text.isEmpty, !firstSending, !isCancelling else { return }
     let sendId = nonEmptyTrimmed(overrideSendId) ?? firstDraftSendId ?? UUID().uuidString.lowercased()
     if overrideText == nil { firstDraftSendId = sendId }
     withdrawnIds.remove(sendId)
@@ -790,7 +792,7 @@ struct BotFirstMessageView: View {
         attachments: $start.firstAttachments,
         placeholder: "Message \(bot.name)…",
         acceptsPastedImages: false,
-        sendEnabled: !start.firstSending && !start.firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        sendEnabled: !start.firstSending && !start.isCancelling && !start.firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
         sending: start.firstSending,
         sendAccessibilityLabel: "Send to \(bot.name)",
         dictationTargetId: "bot-first-\(bot.id)",
@@ -889,7 +891,7 @@ struct BotFirstMessageView: View {
             .padding(.horizontal, 2)
             .padding(.top, 2)
           HStack(spacing: 4) {
-            inlineActionButton("Try again", color: ADEColor.accent, disabled: start.firstSending) {
+            inlineActionButton("Try again", color: ADEColor.accent, disabled: start.firstSending || start.isCancelling) {
               Task {
                 await start.retryFirstMessage(bot, view: view, pending: pending, sync: syncService, store: store, setPhase: setPhase, onEnsureLive: onEnsureLive)
               }
