@@ -154,6 +154,13 @@ extension DriverRuntime {
                 // No press action at all, as on a custom-drawn view or a web
                 // group: click where it is drawn instead. Its answer, or its
                 // refusal, is the truth about this click from here on.
+                // On a text field it would also take the keyboard that the
+                // click above left to a person in the window of another lane.
+                if ObservedElement.typedRoles.contains(record.role), isAppActive(record.pid),
+                   let key = accessibility.keyWindowId(pid: record.pid),
+                   let owner = windows.ownership.owner(ofWindow: Int(key)), owner != laneId {
+                    throw Self.keyboardRefusal(pid: record.pid)
+                }
                 return try backgroundCommand(laneId: laneId, command: "click", payload: payload)
             }
             return ["resolvedIndex": .int(record.index)]
@@ -878,13 +885,17 @@ extension DriverRuntime {
                rows, pid: hit.pid, keyWindow: accessibility.keyWindowId(pid: hit.pid),
                laneDisplays: Self.adeDisplayFrames(including: placement.frame)
            ) {
-            let appName = NSRunningApplication(processIdentifier: hit.pid)?.localizedName ?? "That app"
-            throw DriverError(
-                code: DriverErrorCode.inputLeaseRequired,
-                message: "\(appName) is the app the user is working in, and acting on its window here would take its keyboard focus from them. Ask for the lease and repeat with --real, or open a separate copy with ade mac-desktop open."
-            )
+            throw Self.keyboardRefusal(pid: hit.pid)
         }
         return BackgroundInput.Target(pid: hit.pid, windowId: hit.windowId, frame: hit.frame)
+    }
+
+    private static func keyboardRefusal(pid: pid_t) -> DriverError {
+        let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "That app"
+        return DriverError(
+            code: DriverErrorCode.inputLeaseRequired,
+            message: "\(appName) is the app the user is working in, and acting on its window here would take its keyboard focus from them. Ask for the lease and repeat with --real, or open a separate copy with ade mac-desktop open."
+        )
     }
 
     /// "Is this point still somewhere this lane is allowed to drag?", re-asked
