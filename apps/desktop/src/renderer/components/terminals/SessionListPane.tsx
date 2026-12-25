@@ -11,7 +11,7 @@ import { isHiddenFromWork } from "../../../shared/types/sessions";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { openLanePr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
 import { LanePrBadge } from "./LanePrBadge";
-import type { SessionContextMenuLaneActions } from "./SessionContextMenu";
+import type { SessionContextMenuExtras, SessionContextMenuLaneActions } from "./SessionContextMenu";
 import { boundMachineLanePrs, laneHasAnyPr, lanePrsForMachine, NO_LANE_PRS, useLanePrsByLaneId } from "./useLanePrs";
 import { useArchivedMissingLaneIds } from "./useArchivedMissingLanes";
 import {
@@ -1373,18 +1373,21 @@ function canOfferLaneMenu(lane: LaneSummary | null | undefined): lane is LaneSum
 }
 
 /** Resolve on demand. A foreign lane must never borrow the tab's binding or pin key. */
-export function resolveLaneActionsForRow(
+export function resolveLaneMenuForRow(
   lane: LaneSummary | null | undefined,
   foreign: { machineId: string; binding?: OpenProjectBinding | null } | undefined,
   pins: Pick<SessionContextMenuLaneActions, "onToggleWorkPin" | "workPinnedLaneIds">,
-): SessionContextMenuLaneActions | null {
-  if (!canOfferLaneMenu(lane) || (foreign && !foreign.binding)) return null;
+): Pick<SessionContextMenuExtras, "laneType" | "laneActions" | "fallbackWorktreePath"> {
+  const routable = !foreign || foreign.binding != null;
   return {
-    lane,
-    binding: foreign?.binding,
-    machineId: foreign?.machineId,
-    workPinLaneId: foreign ? foreignLaneKey(foreign.machineId, lane.id) : lane.id,
-    ...pins,
+    laneType: lane?.laneType,
+    // An archive can still have a usable folder, even without management actions.
+    fallbackWorktreePath: routable && lane?.archivedAt && lane.worktreeAvailable !== false ? lane.worktreePath : null,
+    laneActions: routable && canOfferLaneMenu(lane) ? {
+      lane,
+      workPinLaneId: foreign ? foreignLaneKey(foreign.machineId, lane.id) : lane.id,
+      ...pins,
+    } : null,
   };
 }
 
@@ -1524,20 +1527,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   onContextMenu: (
     session: TerminalSessionSummary,
     e: React.MouseEvent,
-    binding?: OpenProjectBinding | null,
-    machineName?: string | null,
-    laneActions?: SessionContextMenuLaneActions | null,
-    laneType?: LaneSummary["laneType"] | null,
-    /** Why the board files this row under Waiting, foreign machines included. */
-    waitingReason?: WorkBoardWaitingReason | null,
-    /**
-     * When set, live-machine mutations are unavailable (computer asleep,
-     * reconnecting, offline, or lane deleting) so the menu renders only safe
-     * local actions like Copy session ID, Copy deep link, Pin, and Open in web.
-     */
-    readOnlyReason?: string | null,
-    /** Owning foreign machine slot id when right-clicked from another machine's slice. */
-    machineId?: string | null,
+    extras: SessionContextMenuExtras,
   ) => void;
   sessionListOrganization: WorkSessionListOrganization;
   setSessionListOrganization: (v: WorkSessionListOrganization) => void;
@@ -4143,17 +4133,14 @@ export const SessionListPane = React.memo(function SessionListPane({
     const readOnlyReason = atRest
       ? null
       : resolveSessionMenuReadOnlyReason({ disabledReason, reconnectingMachineName, foreignRow });
-    onContextMenu(
-      session,
-      event,
-      owner?.binding,
-      owner?.machineName,
-      resolveLaneActionsForRow(lane, foreignRow, { onToggleWorkPin: toggleWorkLanePinned, workPinnedLaneIds }),
-      lane?.laneType,
-      boardUnion.waitingReasons.get(session.id) ?? workBoardWaitingReasons.get(session.id) ?? null,
+    onContextMenu(session, event, {
+      binding: owner?.binding,
+      machineName: owner?.machineName,
+      machineId: owner?.machineId,
+      ...resolveLaneMenuForRow(lane, foreignRow, { onToggleWorkPin: toggleWorkLanePinned, workPinnedLaneIds }),
+      waitingReason: boardUnion.waitingReasons.get(session.id) ?? workBoardWaitingReasons.get(session.id) ?? null,
       readOnlyReason,
-      owner?.machineId,
-    );
+    });
   });
 
   const renderCardCore = (session: TerminalSessionSummary, options?: RenderCardOptions) => {
@@ -6719,6 +6706,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                         >
                           <div
                             onContextMenu={(event) => {
+                              event.preventDefault();
                               const { session, foreignRow } = cluster.items[0]!;
                               const lane = foreignRow?.lane ?? laneById.get(session.laneId);
                               if (!canOfferLaneMenu(lane)) return;

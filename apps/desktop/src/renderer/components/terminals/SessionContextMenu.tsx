@@ -90,6 +90,9 @@ import {
   MenuSeparator,
   MenuSubmenu,
 } from "../ui/MenuSubmenu";
+import { resolveOpenInTarget } from "../../../shared/editorTargets";
+import { useTabCopyPin } from "../../state/repositoryScope";
+import { OpenInSubmenu } from "../ui/OpenInSubmenu";
 import { LaneActionsSubmenu } from "./LaneActionsSubmenu";
 import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 import { WorkGroupGlyph } from "./WorkGroupUi";
@@ -150,20 +153,18 @@ const SESSION_METADATA_GENERATION_ACTIONS: ReadonlyArray<{
 /** Every resolved session lane shares the divider's menu and action wiring. */
 export type SessionContextMenuLaneActions = {
   lane: LaneSummary;
-  binding?: OpenProjectBinding | null;
-  machineId?: string | null;
   onToggleWorkPin?: (laneId: string) => void;
   workPinnedLaneIds?: string[];
   workPinLaneId?: string;
 };
 
-export type SessionContextMenuState = {
-  session: TerminalSessionSummary;
+export type SessionContextMenuExtras = {
   binding?: OpenProjectBinding | null;
   machineName?: string | null;
   /** Owning foreign machine slot id when opened from another machine's slice. */
   machineId?: string | null;
   laneType?: LaneType | null;
+  fallbackWorktreePath?: string | null;
   /** Why the board files this row under Waiting, when the opening surface knows it. */
   waitingReason?: WorkBoardWaitingReason | null;
   /**
@@ -175,9 +176,13 @@ export type SessionContextMenuState = {
   readOnlyReason?: string | null;
   /** Absent for an archived, missing or unroutable lane. */
   laneActions?: SessionContextMenuLaneActions | null;
+};
+
+export type SessionContextMenuState = (SessionContextMenuExtras & {
+  session: TerminalSessionSummary;
   x: number;
   y: number;
-} | null;
+}) | null;
 
 type SessionContextMenuProps = {
   menu: SessionContextMenuState;
@@ -427,12 +432,20 @@ function SessionContextMenuPanel({
     binding = null,
     laneActions = null,
     laneType = null,
-    readOnlyReason = null,
+    machineId,
     x,
     y,
   } = menu;
   const notificationMute = useSessionNotificationMute(session.id);
   const cloud = useCloudLaneMenu({ laneId: session.laneId, laneName: session.laneName, pin: binding, onClose });
+  // Reconnecting tabs can retain their last rows. The account still handles
+  // resting Cloud lanes, and foreign rows have their own connection status.
+  const tabPin = useTabCopyPin();
+  const readOnlyReason = menu.readOnlyReason ?? (
+    !machineId && binding?.kind === "remote" && !tabPin && !cloud?.rest
+      ? `${binding.runtimeName || "The machine"} is unavailable`
+      : null
+  );
   const { ref: menuRef, position: clampedPosition } = useClampedFixedPosition(
     { x, y },
     `${renaming}:${notificationMute.available}`,
@@ -463,7 +476,7 @@ function SessionContextMenuPanel({
     positioned: Boolean(clampedPosition),
     onClose,
     portal: true,
-    className: "w-max min-w-[180px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto",
+    className: "w-max min-w-[180px] max-w-[calc(100vw_/_var(--ade-web-zoom-factor,1)_-_16px)] max-h-[calc(100vh_/_var(--ade-web-zoom-factor,1)_-_16px)] overflow-y-auto",
   };
   const isRunning = session.status === "running";
   const isChat = isChatToolType(session.toolType);
@@ -926,9 +939,11 @@ function SessionContextMenuPanel({
     </button>
   );
   // Resting Cloud rows already show Go to lane above the submenu.
-  const renderLaneActions = (leadingRows?: ReactNode): ReactNode => laneActions ? (
+  const renderLaneActions = (leadingRows?: ReactNode): ReactNode => laneActions && binding ? (
     <LaneActionsSubmenu
       {...laneActions}
+      binding={binding}
+      machineId={machineId}
       onClose={onClose}
       onManageLane={onManageLane}
       triggerClassName={MENU_ITEM_CLASS}
@@ -1261,7 +1276,10 @@ function SessionContextMenuPanel({
     </MenuSubmenu>
   );
   /** Lane actions are used often: one top-level row, on every kind of session. */
-  const laneItem = laneActions ? renderLaneActions(goToLaneItem) : (
+  const fallbackOpenIn = binding && menu.fallbackWorktreePath
+    ? resolveOpenInTarget({ worktreePath: menu.fallbackWorktreePath, binding })
+    : null;
+  const laneItem = renderLaneActions(goToLaneItem) ?? (
     <MenuSubmenu
       label="Lane"
       icon={<MenuRowIcon icon={GitBranch} />}
@@ -1269,6 +1287,9 @@ function SessionContextMenuPanel({
       data-testid="session-menu-lane"
     >
       {goToLaneItem}
+      {fallbackOpenIn ? (
+        <OpenInSubmenu {...fallbackOpenIn} pin={binding} onClose={onClose} className={MENU_ITEM_CLASS} />
+      ) : null}
     </MenuSubmenu>
   );
   /**

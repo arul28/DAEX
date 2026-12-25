@@ -30,7 +30,7 @@ import { linkOwnershipFor } from "../../lib/linkOwnership";
 import { revealLabel } from "../../lib/platform";
 import { revealLaneWorktree } from "../../lib/revealLaneWorktree";
 import { Z_LAYERS } from "../ui/zLayers";
-import { COLORS, SANS_FONT, fgTint } from "./laneDesignTokens";
+import { COLORS, SANS_FONT } from "./laneDesignTokens";
 import { Banner } from "../ui/notice";
 import { colorsInUse } from "./laneColorPalette";
 import { LaneColorPicker } from "./LaneColorPicker";
@@ -61,13 +61,8 @@ export function LaneMenuGlyph({ icon: Icon }: { icon: Icon }) {
 /**
  * The lane menu's items, as data.
  *
- * There are two surfaces that must offer the *same* lane actions: the lane
- * divider's own right-click menu, and the "Lane ▸" submenu a singleton lane's
- * session menu carries (that row is its lane's only visible surface). They used
- * to stay in sync because the session menu simply re-opened the real lane menu
- * portal; now that it renders the items inline instead, this module is what
- * keeps the two from drifting — both render exactly these groups, so an action
- * added here shows up on both without anyone remembering to.
+ * Both the lane divider and the session's "Lane ▸" submenu render these
+ * groups so that new actions appear in both places.
  */
 
 export type LaneMenuAction = {

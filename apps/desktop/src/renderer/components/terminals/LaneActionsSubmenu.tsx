@@ -1,9 +1,9 @@
 import { useMemo, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { GitBranch } from "@phosphor-icons/react";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
-import { useTabCopyPin } from "../../state/repositoryScope";
 import { LaneMenuGlyph, buildLaneMenuGroups } from "../lanes/laneContextMenuItems";
 import { LaneMenuGroups } from "../lanes/LaneContextMenu";
 import { COLORS } from "../lanes/laneDesignTokens";
@@ -15,12 +15,13 @@ import { historyCommitsPath } from "../history/historyUrlHydration";
 import { useLaneShareMenu } from "../laneShare/useLaneShareMenu";
 import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 import { DELETED_CLOUD_COMPUTER_MACHINE_ID } from "../cloudLane/cloudLanesWithoutComputer";
+import { zoomCompensatedLength } from "../../lib/webZoom";
 import { openLaneOnMachinePath } from "../../lib/laneNavigation";
 
 /** Use the lane divider's item definitions and action wiring on every session. */
 export function LaneActionsSubmenu({
   lane,
-  binding = null,
+  binding,
   machineId = null,
   onClose,
   onManageLane,
@@ -31,7 +32,7 @@ export function LaneActionsSubmenu({
   leadingRows = null,
 }: {
   lane: LaneSummary;
-  binding?: OpenProjectBinding | null;
+  binding: OpenProjectBinding;
   machineId?: string | null;
   /** Closes the parent session menu. */
   onClose: () => void;
@@ -50,53 +51,48 @@ export function LaneActionsSubmenu({
   const navigate = useNavigate();
   const lanes = useAppStore((s) => s.lanes);
   const projectBinding = useAppStore((s) => s.projectBinding);
-  const tabPin = useTabCopyPin();
-  const lanePin = binding ?? tabPin;
-  const { id: laneId, name: laneName } = lane;
+  const laneId = lane.id;
+  const laneName = laneDisplayName(lane);
   const menuLanesById = useMemo(() => {
     const map = new Map(lanes.map((item) => [item.id, item]));
     map.set(lane.id, lane);
     return map;
   }, [lane, lanes]);
   const boundMachineId = machineIdForBinding(projectBinding);
-  const startChatMachineId = machineId
-    ?? (binding?.kind === "remote" ? binding.targetId : null);
-  const isForeignLane = Boolean(
-    startChatMachineId && startChatMachineId !== boundMachineId,
-  );
-  const share = useLaneShareMenu({ laneId, laneName, laneType: lane.laneType, pin: lanePin });
+  const isForeignLane = Boolean(machineId && machineId !== boundMachineId);
+  const share = useLaneShareMenu({ laneId, laneName, laneType: lane.laneType, pin: binding });
   const actions = useLaneMenuActions({
     close: onClose,
     onManageLane: (id) => onManageLane(id, {
       lane,
-      ...(binding ? { binding } : {}),
+      binding,
     }),
   });
 
   // The session menu says the computer rests, and has its Wake, above this submenu.
-  const cloud = useCloudLaneMenu({ laneId, laneName, pin: lanePin, onClose });
+  const cloud = useCloudLaneMenu({ laneId, laneName, pin: binding, onClose });
   const openInLanes = () => void navigate(openLaneOnMachinePath(
     laneId,
     cloud?.rest === "gone" ? DELETED_CLOUD_COMPUTER_MACHINE_ID : machineId ?? boundMachineId,
   ));
 
   // Not memoized: the menu lives for one click and its cloud part follows live stores.
-  const openInTarget = lanePin ? resolveOpenInTarget({ worktreePath: lane.worktreePath, binding: lanePin }) : null;
+  const openInTarget = resolveOpenInTarget({ worktreePath: lane.worktreePath, binding });
   const groups = buildLaneMenuGroups({
     laneId,
     lane,
     lanesById: menuLanesById,
     visibleLaneIds: [laneId],
-    isRemoteProject: lanePin?.kind === "remote",
+    isRemoteProject: binding.kind === "remote",
     onClose,
     ...actions,
-    onStartChatInLane: (id) => actions.onStartChatInLane(id, { machineId: startChatMachineId }),
-    onOpenHistory: (id) => navigate(historyCommitsPath(id, isForeignLane ? startChatMachineId : null)),
+    onStartChatInLane: (id) => actions.onStartChatInLane(id, { machineId }),
+    onOpenHistory: (id) => navigate(historyCommitsPath(id, isForeignLane ? machineId : null)),
     onToggleWorkPin,
     workPinnedLaneIds,
     workPinLaneId,
-    ...(openInTarget ? { openIn: { ...openInTarget, pin: lanePin } } : {}),
-    runtimePin: lanePin,
+    ...(openInTarget ? { openIn: { ...openInTarget, pin: binding } } : {}),
+    runtimePin: binding,
     omitTabActions: isForeignLane,
     share,
     cloud: cloud ? { ...cloud, wake: null } : null,
@@ -111,7 +107,11 @@ export function LaneActionsSubmenu({
       hint={laneName}
       title={`Lane actions for ${laneName}`}
       className={triggerClassName}
-      panelStyle={{ border: `1px solid ${COLORS.outlineBorder}`, padding: "4px 0" }}
+      panelStyle={{
+        border: `1px solid ${COLORS.outlineBorder}`,
+        padding: "4px 0",
+        maxHeight: zoomCompensatedLength("calc(100vh - 16px)"),
+      }}
       panelMinWidth={220}
     >
       {leadingRows ? (

@@ -21,7 +21,7 @@ import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
 import { isActiveBindingPin } from "../../lib/chatMachineRouting";
-import { resolveLaneActionsForRow, SessionListPane } from "./SessionListPane";
+import { resolveLaneMenuForRow, SessionListPane } from "./SessionListPane";
 import { WorkGroupEditDialog } from "./WorkGroupUi";
 import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
 import type { PressUndo } from "../../lib/pressActivation";
@@ -39,7 +39,7 @@ import { WorkToolsFrame, useWorkToolsPane } from "./WorkToolsPane";
 import { FilesPanelBesideChatContext } from "../chat/chatWorkspacePaths";
 import {
   SessionContextMenu,
-  type SessionContextMenuLaneActions,
+  type SessionContextMenuExtras,
   type SessionContextMenuState,
 } from "./SessionContextMenu";
 import { moveSessionOnBoard } from "./sessionBoardMoveUi";
@@ -49,12 +49,10 @@ import type { ContextMenuState } from "../ui/ContextMenu";
 import { SessionInfoPopover, type InfoPopoverState } from "./SessionInfoPopover";
 import type {
   AgentChatSession,
-  LaneSummary,
   OpenProjectBinding,
   PtyResumeSessionResult,
   TerminalResumeLaunchConfig,
   TerminalSessionSummary,
-  WorkBoardWaitingReason,
 } from "../../../shared/types";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { diagnosticKeyMark, useWorkSidebarClickDiagnostics } from "./workSidebarClickDiagnostics";
@@ -650,18 +648,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     (
       session: TerminalSessionSummary,
       point: { x: number; y: number },
-      extras: {
-        binding?: OpenProjectBinding | null;
-        machineName?: string | null;
-        machineId?: string | null;
-        laneActions?: SessionContextMenuLaneActions | null;
-        laneType?: LaneSummary["laneType"] | null;
-        waitingReason?: WorkBoardWaitingReason | null;
-        readOnlyReason?: string | null;
-      } = {},
+      extras: SessionContextMenuExtras = {},
     ) => {
-      const { waitingReason } = extras;
-      let { machineName, machineId, laneActions, laneType, readOnlyReason } = extras;
+      let menuExtras = extras;
       // The row's machine, the tab's own copy included: a row of that copy
       // carries no binding, and the menu's snooze, settle and rule reads go
       // straight to the pin it is given.
@@ -669,37 +658,28 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // Header and shell requests have no list row. Resolve only in the
       // owning checkout: two machines can report the same lane id. Explicit
       // null from the list means it already found no actionable lane.
-      if (laneActions === undefined && binding) {
+      if (extras.laneActions === undefined && binding) {
         const local = isActiveBindingPin(binding, projectBinding);
         const foreign = local ? undefined : crossMachineSlices.find((slice) => isActiveBindingPin(binding, slice.binding));
         const lane = (local ? work.lanes : foreign?.lanes)?.find((item) => item.id === session.laneId);
-        machineId = foreign?.machineId;
-        machineName = foreign?.machineName;
-        laneType = lane?.laneType;
-        laneActions = resolveLaneActionsForRow(lane, foreign, {
-          onToggleWorkPin: work.toggleWorkLanePinned,
-          workPinnedLaneIds: work.workPinnedLaneIds,
-        });
+        menuExtras = {
+          ...extras,
+          machineId: foreign?.machineId,
+          machineName: foreign?.machineName,
+          ...resolveLaneMenuForRow(lane, foreign, {
+            onToggleWorkPin: work.toggleWorkLanePinned,
+            workPinnedLaneIds: work.workPinnedLaneIds,
+          }),
+        };
         const key = local ? session.laneId : foreignLaneKey(unionSlotIdOf(binding), session.laneId);
         const deleting = projectStore.getState().laneDeleteProgressByLaneId[key];
-        if (deleting) readOnlyReason = `${getLaneDeleteStatusLabel(deleting)} lane`;
+        if (deleting) menuExtras.readOnlyReason = `${getLaneDeleteStatusLabel(deleting)} lane`;
         else if (foreign && !foreign.online && !cloudMachineKeyAtRest(binding)) {
-          readOnlyReason = `${foreign.machineName} is unavailable`;
+          menuExtras.readOnlyReason = `${foreign.machineName} is unavailable`;
         }
       }
       setBulkMenu(null);
-      setContextMenu({
-        session,
-        x: point.x,
-        y: point.y,
-        ...(binding ? { binding } : {}),
-        ...(machineName ? { machineName } : {}),
-        ...(machineId ? { machineId } : {}),
-        ...(laneActions ? { laneActions } : {}),
-        ...(laneType ? { laneType } : {}),
-        ...(waitingReason ? { waitingReason } : {}),
-        ...(readOnlyReason ? { readOnlyReason } : {}),
-      });
+      setContextMenu({ ...menuExtras, session, binding, x: point.x, y: point.y });
     },
   );
 
@@ -707,31 +687,17 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     (
       session: TerminalSessionSummary,
       e: React.MouseEvent,
-      binding?: OpenProjectBinding | null,
-      machineName?: string | null,
-      laneActions?: SessionContextMenuLaneActions | null,
-      laneType?: LaneSummary["laneType"] | null,
-      waitingReason?: WorkBoardWaitingReason | null,
-      readOnlyReason?: string | null,
-      machineId?: string | null,
+      extras: SessionContextMenuExtras = {},
     ) => {
       // Right-clicking a row inside a multi-selection acts on the selection, the
       // way Finder does; a row outside it — or a read-only row whose computer
       // cannot accept live bulk actions — opens its own single-row menu.
-      if (!readOnlyReason && selectedSessionIds.size > 1 && selectedSessionIds.has(session.id)) {
+      if (!extras.readOnlyReason && selectedSessionIds.size > 1 && selectedSessionIds.has(session.id)) {
         setContextMenu(null);
         setBulkMenu({ x: e.clientX, y: e.clientY });
         return;
       }
-      openSessionContextMenuAt(session, { x: e.clientX, y: e.clientY }, {
-        ...(binding ? { binding } : {}),
-        ...(machineName ? { machineName } : {}),
-        ...(machineId ? { machineId } : {}),
-        laneActions,
-        ...(laneType ? { laneType } : {}),
-        ...(waitingReason ? { waitingReason } : {}),
-        ...(readOnlyReason ? { readOnlyReason } : {}),
-      });
+      openSessionContextMenuAt(session, { x: e.clientX, y: e.clientY }, extras);
     },
   );
   const handleOpenChatSession = useLatestCallback(
@@ -2022,7 +1988,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       {focus.rosterProps ? (
         <WorkFocusRoster
           {...focus.rosterProps}
-          onChatContextMenu={(session, event) => handleContextMenu(session, event, focus.bindingById.get(session.id) ?? null)}
+          onChatContextMenu={(session, event) => handleContextMenu(session, event, { binding: focus.bindingById.get(session.id) ?? null })}
         />
       ) : null}
     </div>
@@ -2212,7 +2178,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       listShowDraftKind,
       listNewLead,
       work,
-      active,
+      resolveSessionRuntimePin,
+      focusGridMode,
       sortedLanes,
       listSelectSession,
       listSelectForeignRuntimeSession,
