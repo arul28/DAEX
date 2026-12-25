@@ -11,7 +11,6 @@ const FREE_MODELS = [
   { id: "x-openai", name: "GPT-6" },
   { id: "deepseek", name: "DeepSeek" },
   { id: "x-zhipu-color", name: "GLM" },
-  { id: "muse", name: "Muse" },
 ];
 
 /** What costs nothing on any plan, as `/pricing`'s selling section: your own computers, then AI, Free Models and sleep. */
