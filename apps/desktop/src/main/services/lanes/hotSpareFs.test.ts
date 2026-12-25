@@ -598,6 +598,47 @@ describe("a lock that another worker takes over", () => {
     expect(fs.readdirSync(path.dirname(lockPath))).toHaveLength(isTakenOver ? 0 : 2);
   });
 
+  // Whether a deleted file that is still open keeps its name depends on how it was deleted. Node's own way
+  // frees it at once on NTFS. The other way needs the Windows call itself: see `STATUS_DELETE_PENDING`.
+  it.runIf(process.platform === "win32").each<[string, (lockPath: string) => void, boolean]>([
+    ["the next worker removes it", (lockPath) => {
+      fs.utimesSync(lockPath, OLD, OLD);
+      expect(removeStaleLockFile(lockPath)).toBe(true);
+    }, false],
+    ["its name stays taken until it is closed", (lockPath) => {
+      const script = write(tempDir(), "delete.ps1", `Add-Type -Namespace W -Name F -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, int kind, ref int value, int size);
+'@
+$file = [W.F]::CreateFileW($args[0], 0x10000, 7, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+$delete = 1
+if (-not [W.F]::SetFileInformationByHandle($file, 4, [ref]$delete, 1)) { exit 1 }
+$file.Close()
+`);
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, lockPath], { stdio: "pipe" });
+    }, true],
+  ])("is closed at once on Windows, so the next worker gets it, when %s", (_what, remove, keepsName) => {
+    vi.useFakeTimers();
+    const lockPath = path.join(tempDir(), "warm.lock");
+    let next: ReturnType<typeof holdLockFile> = null;
+    const onLost = vi.fn(() => { next = holdLockFile(lockPath, {}); });
+    const lock = holdLockFile(lockPath, {}, "win32", onLost)!;
+    remove(lockPath);
+    if (keepsName) {
+      expect(() => fs.readFileSync(lockPath)).toThrow("EPERM");
+      expect(holdLockFile(lockPath, {})).toBeNull();
+    }
+    vi.advanceTimersByTime(STALE_CLAIM_LOCK_MS / 5);
+    expect(onLost).toHaveBeenCalledTimes(1);
+    expect(next!.isOurs()).toBe(true);
+    // The first worker has nothing left to give back.
+    expect(lock.isOurs()).toBe(false);
+    lock.release();
+    expect(next!.isOurs()).toBe(true);
+    next!.release();
+    expect(fs.readdirSync(path.dirname(lockPath))).toEqual([]);
+  });
+
   it("a lock that could not be written doesn't keep the next worker out", () => {
     const lockPath = path.join(tempDir(), "warm.lock");
     vi.spyOn(fs, "writeSync").mockImplementationOnce(() => { throw Object.assign(new Error("full"), { code: "ENOSPC" }); });

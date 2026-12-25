@@ -89,9 +89,13 @@ function toPosixRelative(relPath: string): string {
   return relPath.split(path.sep).join("/");
 }
 
+/**
+ * `depRoot` as a plain path below a worktree, or null when it isn't one. A colon
+ * makes it a drive or an NTFS stream on Windows, so no path with one is taken.
+ */
 export function normalizeDepRootRelPath(depRoot: string): string | null {
   const trimmed = depRoot.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-  if (!trimmed || trimmed.includes("\0")) return null;
+  if (!trimmed || /[\0:]/.test(trimmed)) return null;
   const parts = trimmed.split("/");
   for (const part of parts) {
     if (!part || part === "." || part === "..") return null;
@@ -471,6 +475,37 @@ async function walkDepRootEntries(
   return entries;
 }
 
+function byEntryPath(a: DepTreeManifestEntry, b: DepTreeManifestEntry): number {
+  return a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0;
+}
+
+/** The lockfiles that say what `depRoot` holds, out of `hashes`: see `computeLockfileHashes`. */
+export function lockfileHashesOf(hashes: Record<string, string>, depRoot: string): Record<string, string> {
+  const dirs = [".", path.posix.dirname(depRoot)];
+  return Object.fromEntries(Object.entries(hashes).filter(([file]) => dirs.includes(path.posix.dirname(file))));
+}
+
+/** What `manifest` says about those of its roots that are in `roots`, and nothing else. */
+export function pickDepTreeRoots(manifest: DepTreeManifest, roots: readonly string[]): DepTreeManifest {
+  const picked = manifest.roots.filter((root) => roots.includes(root));
+  return {
+    version: 1,
+    roots: picked,
+    lockfileHashes: Object.assign({}, ...picked.map((root) => lockfileHashesOf(manifest.lockfileHashes, root))),
+    entries: manifest.entries.filter(([, file]) => picked.some((root) => file === root || file.startsWith(`${root}/`))),
+  };
+}
+
+/** One manifest for the roots of both. No root of one may be in a root of the other. */
+export function mergeDepTreeManifests(a: DepTreeManifest, b: DepTreeManifest): DepTreeManifest {
+  return {
+    version: 1,
+    roots: [...a.roots, ...b.roots].sort(),
+    lockfileHashes: { ...a.lockfileHashes, ...b.lockfileHashes },
+    entries: [...a.entries, ...b.entries].sort(byEntryPath),
+  };
+}
+
 /**
  * Build a complete recursive integrity manifest for `depRoots` inside `worktreeRoot`.
  */
@@ -499,7 +534,7 @@ export async function buildDepTreeManifest(
       allEntries.push(entry);
     }
   }
-  allEntries.sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  allEntries.sort(byEntryPath);
 
   const lockfileHashes = await computeLockfileHashes(worktreeRoot, normalizedRoots);
 
