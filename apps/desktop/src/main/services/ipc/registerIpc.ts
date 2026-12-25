@@ -134,6 +134,7 @@ import { reportsAsPackagedRelease } from "../../sentry/releaseBuild";
 import {
   findProjectCopyOnMachineForRepo,
   findRecentProjectForRepo,
+  localRecentsThatAnswer,
   projectCopiesOnMachines,
 } from "../projects/repoProjectResolver";
 import { isAgentChatTurnRecoveryAction, normalizeChatReactionEmoji, normalizeChatReactionPart } from "../../../shared/types/chat";
@@ -4942,9 +4943,8 @@ export function registerIpc({
   /** Marks a repository's main folder and its CTO's folder, so a caller with two folders of one repository picks as the brain does. */
   const withFolderMarks = (rows: RecentProjectSummary[]): RecentProjectSummary[] => {
     const registry = new ProjectRegistry();
-    const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
-    // A refused project's folder is not read on this thread, as in the list below.
-    registry.setFolderReadSkip((_projectId, rootPath) => refusalPool?.isKnownRefused(rootPath) === true);
+    // The saved ids are enough here: on this thread, a look at each registered folder would wait on a dead mount.
+    registry.setFolderReadSkip(() => true);
     const records = registry.findAtRootPaths(rows.filter((row) => row.kind !== "remote").map((row) => row.rootPath));
     const marked = new Map(withMainFolders(
       [...records].flatMap(([rootPath, record]) => (record ? [{ rootPath, projectId: record.projectId, holdsCto: record.holdsCto }] : [])),
@@ -5204,15 +5204,20 @@ export function registerIpc({
       // origin on a host that is not GitHub or a known forge runs `ssh -G`,
       // once for each host; the cache answers after that.
       const refusalPool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
-      const local = await findRecentProjectForRepo(
-        listLocalRecentProjectSummaries(),
-        { repoOwner, repoName },
+      const entries = readGlobalState(globalStatePath).recentProjects ?? [];
+      const answering = await localRecentsThatAnswer(
+        entries,
         (rootPath) => refusalPool?.isKnownRefused(rootPath) === true,
+        (asked) => new ProjectRegistry().readFolderMarks(asked),
       );
+      const local = await findRecentProjectForRepo(withFolderMarks(answering), { repoOwner, repoName });
       if (local) return local;
       // A project is the repository: with no copy here, a copy on another
       // machine of the account opens there.
-      const copies = projectCopiesOnMachines(runtimeBridge.snapshot().connections, listRecentProjectSummaries());
+      const copies = projectCopiesOnMachines(
+        runtimeBridge.snapshot().connections,
+        entries.filter((entry) => entry.remote).map(toShallowRecentProjectSummary),
+      );
       return await findProjectCopyOnMachineForRepo(copies, { repoOwner, repoName });
     },
   );

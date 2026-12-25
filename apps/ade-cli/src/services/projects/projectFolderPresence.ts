@@ -52,6 +52,11 @@ type PresenceEntry = {
  */
 const folderPresence = new Map<string, PresenceEntry>();
 
+/** A healthy disk answers well within this. Past it, a check that is still out counts as not answering. */
+const FOLDER_ANSWER_MS = 50;
+/** Folders whose last check failed or did not answer in time. One leaves only once a check does. */
+const notAnswering = new Set<string>();
+
 /** Folders whose last answer is kept past its time; the oldest go first. */
 const LAST_ANSWER_LIMIT = 512;
 /**
@@ -160,6 +165,9 @@ function startCheck(rootPath: string): PresenceEntry {
     entry.state = state;
     entry.settledAt = Date.now();
     rememberFolderState(rootPath, state);
+    // "No folder", but only after that wait, is what a dead network share says.
+    if (state === "present" || (state !== "unknown" && !entry.overdue)) notAnswering.delete(rootPath);
+    else notAnswering.add(rootPath);
   });
   return entry;
 }
@@ -199,7 +207,10 @@ export async function readProjectFolderStates(
   await withTimeout(checks, budgetMs);
   for (const { rootPath } of records) {
     const entry = folderPresence.get(rootPath);
-    if (entry && entry.settledAt === null) entry.overdue = true;
+    if (entry && entry.settledAt === null) {
+      entry.overdue = true;
+      notAnswering.add(rootPath);
+    }
   }
   // A copy, so a stat that lands after the deadline can't change an answer
   // that was already sent.
@@ -207,16 +218,19 @@ export async function readProjectFolderStates(
 }
 
 /**
- * True while a check of the folder is still out after its caller stopped
- * waiting, or just failed (or found no folder, but only after that wait: a
- * dead network share): a blocking read there would hold the whole brain.
- * Never a check of its own, so a folder nobody asked about reads as answering.
+ * Whether a blocking read of the folder could hold the whole brain now: its
+ * last check failed or did not answer in time, or one is out for longer than a
+ * healthy disk takes. Never waits. A folder nobody asked about reads as
+ * answering; one that did not answer is asked again here once that is old, so
+ * it is read again soon after its disk comes back.
  */
 export function folderIsNotAnswering(rootPath: string): boolean {
   const entry = folderPresence.get(rootPath);
-  if (!entry) return false;
-  if (entry.settledAt === null) return entry.overdue === true;
-  return (entry.state === "unknown" || (entry.overdue === true && entry.state !== "present")) && entryFresh(entry, Date.now());
+  const now = Date.now();
+  if (entry && entry.settledAt === null && now - entry.startedAt >= FOLDER_ANSWER_MS) return true;
+  if (!notAnswering.has(rootPath)) return false;
+  if (!entry || !entryFresh(entry, now)) startCheck(rootPath);
+  return true;
 }
 
 /**

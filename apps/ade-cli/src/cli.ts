@@ -1145,6 +1145,8 @@ export type GlobalOptions = {
    * once this machine's brain says that its disk answers.
    */
   selectorFolder?: string | null;
+  /** Why the account has no such project, for when `selectorFolder` is no folder here either. */
+  selectorRefusal?: string | null;
   /** `--clone`: set the repository up on that machine when it is missing. */
   machineClone?: boolean;
   cloneDir?: string;
@@ -52568,7 +52570,12 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     // A project id of a machine's own registry: the other machine matches it
     // against its projects; here it is this computer's project with that id.
     const { ProjectRegistry } = await import("./services/projects/projectRegistry");
-    const findRecord = () => new ProjectRegistry(resolveMachineAdeLayout()).getFollowingMoves(typed);
+    const findRecord = () => {
+      const registry = new ProjectRegistry(resolveMachineAdeLayout());
+      // Another project's folder can be on a disk that never answers, and the saved ids are enough here.
+      if (remote) registry.setFolderReadSkip(() => true);
+      return registry.getFollowingMoves(typed);
+    };
     if (remote) {
       // `--all-machines` reads this computer too, where a moved folder has a new id.
       options.machineProject = (options.allMachines ? findRecord()?.projectId : null) ?? typed;
@@ -52612,11 +52619,15 @@ async function applyAccountProjectSelector(options: GlobalOptions): Promise<void
     );
   }
   const resolved = resolveAccountProject(selector, listed ? state.projects : {});
-  if (resolved.kind === "unknown") {
-    throw new CliUsageError(`Your ${BRAND.NAME} account has no project ${typed}. \`daex projects list --account\` lists them.`);
-  }
-  if (resolved.kind === "removed") {
-    throw new CliUsageError(`${resolved.name} was removed from your ${BRAND.NAME} account. Add it again from ${BRAND.NAME} to use it.`);
+  if (resolved.kind === "unknown" || resolved.kind === "removed") {
+    const refusal = resolved.kind === "unknown"
+      ? `Your ${BRAND.NAME} account has no project ${typed}. \`daex projects list --account\` lists them.`
+      : `${resolved.name} was removed from your ${BRAND.NAME} account. Add it again from ${BRAND.NAME} to use it.`;
+    if (!options.selectorFolder) throw new CliUsageError(refusal);
+    options.selectorRefusal = refusal;
+    options.machineProject = typed;
+    options.projectSelector = null;
+    return;
   }
   if (remote) {
     // The other machine matches the final id or the repository address.

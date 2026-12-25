@@ -210,11 +210,18 @@ function namedRoot(options: GlobalOptions): string | null {
   return root ? path.resolve(root) : null;
 }
 
-/** `--project-root owner/name` is the folder of that name when there is one, unless its disk is not answering. */
+/**
+ * `--project-root owner/name` is the folder of that name when a project here
+ * holds it. That project's disk answers, by this machine's brain; no other
+ * folder is looked at, since the shell's own disk may never answer.
+ */
 function withSelectorFolder(options: GlobalOptions, registeredHere: readonly JsonObject[]): GlobalOptions {
   const folder = options.selectorFolder;
-  if (!folder || unreadProjectAt(registeredHere, folder) || !fs.existsSync(folder)) return options;
-  return { ...options, projectRoot: folder, machineProject: null, accountProject: null };
+  if (folder && projectHolding(registeredHere, folder) && !unreadProjectAt(registeredHere, folder) && fs.existsSync(folder)) {
+    return { ...options, projectRoot: folder, machineProject: null, accountProject: null };
+  }
+  if (options.selectorRefusal) throw new CliUsageError(options.selectorRefusal);
+  return options;
 }
 
 /**
@@ -398,7 +405,7 @@ export async function executePlanOnAllMachines(
     process.stderr.write(`daex: ${String(roster.message ?? "Other machines are unavailable.")} Showing this machine only.\n`);
   }
   const registeredHere = Array.isArray(localProjects) ? localProjects.filter(isRecord) : [];
-  const options = withSelectorFolder(typed, registeredHere);
+  const options = kind === "projects" ? typed : withSelectorFolder(typed, registeredHere);
   warnOtherProjectHere(options, registeredHere);
   // Accounts and project lists belong to the machine, whichever project is named.
   const here: LocalSide = perProject

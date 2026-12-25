@@ -316,14 +316,16 @@ it("reads the clone that is here, and every other machine, while the main folder
 // A read there would hold the command open for good: a blocked read also keeps the process from ending.
 it("never reads the shell's folder with --all-machines while its disk does not answer", async () => {
   const { main, second, list, run } = await serveClones({ slow: "second" });
-  const shell = path.join(second, "src");
+  const unlisted = path.join(dir, "unlisted");
+  fs.mkdirSync(process.env.ADE_HOME!, { recursive: true });
+  fs.writeFileSync(path.join(process.env.ADE_HOME!, "projects.json"), JSON.stringify({ version: 2, projects: [{ projectId: secondId, rootPath: second }] }));
   const reads: string[] = [];
   vi.stubEnv("ADE_PROJECT_ROOT", "");
-  vi.spyOn(process, "cwd").mockReturnValue(shell);
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(path.join(second, "src"));
   for (const name of ["existsSync", "statSync", "lstatSync", "readFileSync", "readdirSync"] as const) {
     const real = fs[name] as (...args: unknown[]) => unknown;
     vi.spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
-      if (String(args[0]).startsWith(second)) reads.push(`${name} ${String(args[0])}`);
+      if ([second, unlisted].some((dead) => String(args[0]).startsWith(dead))) reads.push(`${name} ${String(args[0])}`);
       return real.apply(fs, args);
     }) as never);
   }
@@ -337,6 +339,10 @@ it("never reads the shell's folder with --all-machines while its disk does not a
     vi.stubEnv("ADE_PROJECT_ROOT", "");
     await run("projects", "list");
     await run("usage", "limits");
+    // A disk this machine's brain knows nothing about.
+    cwd.mockReturnValue(unlisted);
+    expect(await list("--project-root", "example/box-only")).toEqual([["Box", "example/box-only", "box-only"]]);
+    await run("projects", "list", "--project-root", "example/repo");
     expect(reads).toEqual([]);
   } finally {
     vi.restoreAllMocks();

@@ -67,7 +67,8 @@ daex usage limits --all-machines --text
   that can be read are listed beside it. The CLI looks at neither folder itself,
   nor at the shell's own folder when the command names another project: a blocked
   read there also keeps the process from ending. An id is never read as a folder;
-  an `owner/name` is, once the brain says that disk answers (`selectorFolder`).
+  an `owner/name` is only inside a project here whose disk answers, by the brain's
+  word (`selectorFolder`).
 - `--all-machines` with `--project-root <project id|owner/name>` (or
   `--machine-project`) reads that project's folders here too, never the current
   folder's (`localSide`). With no folder of it here, only the other machines are

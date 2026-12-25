@@ -64,10 +64,13 @@ it("lists a project on a mount that never answers, with its saved origin, and ne
     // The mount stops: a read off the event loop never ends, and one on it is recorded.
     const heldTheBrain: string[] = [];
     const inHung = (target: unknown): boolean => typeof target === "string" && target.startsWith(hung);
+    // Enough such reads take every thread of the pool: the project list's own file waits behind them too.
+    const waits = (target: unknown): boolean => inHung(target) || String(target).endsWith("projects.json");
+    const giveUp: Array<() => void> = [];
     for (const name of ["stat", "lstat", "readFile", "readdir", "realpath"] as const) {
       const real = fs.promises[name] as (...args: unknown[]) => Promise<unknown>;
       vi.spyOn(fs.promises, name).mockImplementation(((...args: unknown[]) =>
-        inHung(args[0]) ? new Promise(() => {}) : real.apply(fs.promises, args)) as never);
+        waits(args[0]) ? new Promise((_resolve, reject) => giveUp.push(() => reject(Object.assign(new Error("gone"), { code: "ENOENT" })))) : real.apply(fs.promises, args)) as never);
     }
     for (const name of ["statSync", "lstatSync", "existsSync", "readFileSync", "readdirSync", "realpathSync"] as const) {
       const real = fs[name] as (...args: unknown[]) => unknown;
@@ -84,6 +87,12 @@ it("lists a project on a mount that never answers, with its saved origin, and ne
     // Every other reader of the registry skips the folder too, from then on.
     expect(registry.list()).toMatchObject([{ projectId, gitOriginUrl: origin }]);
     expect(registry.get(projectId)?.gitOriginUrl).toBe(origin);
+    // The system gives up on the share much later and says "no such folder". That is still no disk that answers.
+    for (const end of giveUp.splice(0)) end();
+    await new Promise((resolve) => setImmediate(resolve));
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(registry.get(projectId)?.gitOriginUrl).toBe(origin);
+    await list();
     expect(heldTheBrain).toEqual([]);
   } finally {
     vi.restoreAllMocks();

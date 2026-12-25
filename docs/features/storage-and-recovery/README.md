@@ -367,7 +367,8 @@ network drive behaves the same.
 - After a wedge in such a call, the next brain marks the whole drive first.
 - A project list asks every saved folder first, off the event loop and in bounded
   time (`ProjectRegistry.listForRpc`). One that does not answer keeps its saved
-  record, origin and last icon, and is not read (`folderIsNotAnswering`). Use
+  record, origin and last icon, and is not read until a check of it answers in
+  time (`folderIsNotAnswering`). Use
   `list({ skipOrigins: true })` when a caller needs no origin.
 - Connected devices are told (`hostHealth.storageWait`; see
   [remote runtime](../remote-runtime/README.md#which-part-failed-the-connection-doctor)).

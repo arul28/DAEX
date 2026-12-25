@@ -24,7 +24,7 @@ import { writeFileAtomic } from "../../../../desktop/src/main/services/state/dur
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
 import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
-import { readProjectFolderStates } from "./projectFolderPresence";
+import { readProjectFolderMarks, readProjectFolderStates } from "./projectFolderPresence";
 import { assertProjectRootReadable } from "./projectRootAccess";
 import { copyProjectHomeFrom, findProjectHome, openProjectHome, openProjectHomeAsync, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
 import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
@@ -654,6 +654,11 @@ export class ProjectRegistry {
     return this.findAtRootPaths([rootPath]).get(rootPath) ?? null;
   }
 
+  /** Whether folders are there, and worktrees, off the event loop and in bounded time (`readProjectFolderMarks`), for the desktop. */
+  readFolderMarks(records: readonly { rootPath: string }[]): ReturnType<typeof readProjectFolderMarks> {
+    return readProjectFolderMarks(records);
+  }
+
   /** `findAtRootPath` for several roots, from one read of the list. */
   findAtRootPaths(rootPaths: readonly string[]): Map<string, ProjectRecord | null> {
     const records = this.list();
@@ -1250,7 +1255,12 @@ export class ProjectRegistry {
   private async askSavedFolders(): Promise<void> {
     let saved: unknown;
     try {
-      saved = (JSON.parse(await fs.promises.readFile(this.layout.projectsPath, "utf8")) as { projects?: unknown } | null)?.projects;
+      // On this thread, as `read()`: a pool whose threads all wait on hung folders would never get to it.
+      const known = this.readCache;
+      const raw = known?.raw != null && known.identity === statIdentity(fs.statSync(this.layout.projectsPath))
+        ? known.raw
+        : fs.readFileSync(this.layout.projectsPath, "utf8");
+      saved = (JSON.parse(raw) as { projects?: unknown } | null)?.projects;
     } catch {
       return; // `read()` reports a file it can't use.
     }

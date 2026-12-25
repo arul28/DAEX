@@ -1706,10 +1706,13 @@ function statStamp(entry: string): Promise<string> {
   return fs.promises.stat(entry).then((stat) => `${stat.mtimeMs}:${stat.size}`, () => "-");
 }
 
-async function projectIconSignature(rootPath: string, sourcePath: string | null): Promise<string> {
+/** Null when the folder's disk is not answering. */
+async function projectIconSignature(rootPath: string, sourcePath: string | null): Promise<string | null> {
   // First, and off the event loop: finding the settings file reads the folder
-  // on it, which a mount that never answers would hold.
+  // on it, which a mount that stopped answering would hold.
+  await readProjectFolderStates([{ rootPath }]);
   const root = await statStamp(rootPath);
+  if (folderIsNotAnswering(rootPath)) return null;
   const watched = [
     path.join(rootPath, "apps"),
     path.join(rootPath, "packages"),
@@ -1739,12 +1742,14 @@ async function resolveRemoteProjectIconInWorker(
   if (timeoutMs <= 0) return EMPTY_PROJECT_ICON;
   const key = projectIconAnswerKey(rootPath, record.mode);
   const kept = projectIconAnswers.get(key);
-  // Its disk is not answering: the icon it had, and no read or worker there.
-  if (folderIsNotAnswering(rootPath)) return kept?.icon ?? EMPTY_PROJECT_ICON;
-  if (kept && kept.signature === await projectIconSignature(rootPath, kept.icon.sourcePath)
-    && projectIconAnswers.get(key) === kept) {
-    if (kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, record);
-    return kept.icon;
+  if (kept) {
+    // Its disk is not answering: the icon it had.
+    if (folderIsNotAnswering(rootPath)) return kept.icon;
+    const signature = await projectIconSignature(rootPath, kept.icon.sourcePath);
+    if (projectIconAnswers.get(key) === kept && (signature === null || signature === kept.signature)) {
+      if (signature !== null && kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, record);
+      return kept.icon;
+    }
   }
   return (await startProjectIconResolve(rootPath, record)) ?? EMPTY_PROJECT_ICON;
 }
@@ -1761,6 +1766,8 @@ function startProjectIconResolve(
   const resolving = (async () => {
     // Taken before the worker reads, so a change while it runs is not hidden.
     const folders = await projectIconSignature(rootPath, null);
+    // No worker for a disk that is not answering: it would only wait there too.
+    if (folders === null) return null;
     // Only the caller has a wait budget. Even a slow signature read can
     // warm the next list. An icon write still cancels a queued resolve.
     const answer = await runProjectIconWorker(rootPath, record.mode, () => projectIconResolves.get(key) === self.promise);
