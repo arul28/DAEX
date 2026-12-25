@@ -84,6 +84,7 @@ import { useAccountStatus } from "../../lib/account";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import {
+  useDirectoryUnavailableAutoRetry,
   WebZeroMachines,
   webZeroMachinesNotice,
 } from "./ProjectWelcomeWebNotices";
@@ -514,6 +515,27 @@ export function ProjectWelcomePage() {
 
   // Lanes shared with this account: they need no computer of its own.
   const sharedRows = useLaneShareHomeRows();
+  const retryWebDirectory = useCallback(() => {
+    if (!workspace) return;
+    setDirectoryRetryError(null);
+    void workspace.retryDirectory().catch((error) => {
+      setDirectoryRetryError(
+        plainErrorText(error, `${BRAND.NAME} couldn't reload the computers.`),
+      );
+    });
+  }, [workspace]);
+
+  const { resetAttempts: resetDirectoryAutoRetry } = useDirectoryUnavailableAutoRetry({
+    active: Boolean(
+      webMode
+      && workspace
+      && webMachines.length === 0
+      && workspace.account.state === "directory_unavailable",
+    ),
+    busy: Boolean(workspace?.directoryLoading),
+    onRetry: retryWebDirectory,
+  });
+
   // Why the hosted client is showing no machines, in the account's own words.
   // Only computed when there is nothing to list — a populated list speaks for
   // itself even when the last directory read failed.
@@ -524,12 +546,8 @@ export function ProjectWelcomePage() {
           directoryLoading: workspace.directoryLoading,
           retryError: directoryRetryError,
           onRetry: () => {
-            setDirectoryRetryError(null);
-            void workspace.retryDirectory().catch((error) => {
-              setDirectoryRetryError(
-                plainErrorText(error, `${BRAND.NAME} couldn't reload the computers.`),
-              );
-            });
+            resetDirectoryAutoRetry();
+            retryWebDirectory();
           },
           onSignIn: () => {
             setDirectoryRetryError(null);
@@ -537,7 +555,7 @@ export function ProjectWelcomePage() {
           },
         })
       : null
-  ), [directoryRetryError, webMachines.length, webMode, workspace]);
+  ), [directoryRetryError, resetDirectoryAutoRetry, retryWebDirectory, webMachines.length, webMode, workspace]);
 
   const openWebChats = useCallback(() => {
     if (!workspace || !activeWebMachine) return;

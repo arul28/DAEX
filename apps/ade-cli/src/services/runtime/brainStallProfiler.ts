@@ -42,12 +42,13 @@ const PROFILE_SAMPLING_US = 2_000;
 /** A run of busy samples at least this long is a freeze, not ordinary work. */
 const MIN_RUN_MS = 1_000;
 /**
- * A single wall-clock sample gap longer than this accounting for >90% of a
- * non-native JS frame's time indicates an OS preemption/sleep/swap pause rather
- * than JS code spinning the CPU (V8 samples every 2 ms while JS executes).
+ * A single wall-clock sample gap longer than this on a non-native JS frame
+ * indicates an OS/gVisor VM preemption, sleep, or swap pause rather than JS
+ * code spinning the CPU (V8 samples every 2 ms while JS executes). Filtered
+ * out per sample before selecting the blamed culprit (ADE-BRAIN-9K / AC).
  */
 const OS_PAUSE_SINGLE_DELTA_MS = 1_000;
-const OS_PAUSE_SINGLE_DELTA_SHARE = 0.9;
+const OS_PAUSE_SINGLE_DELTA_US = OS_PAUSE_SINGLE_DELTA_MS * 1_000;
 /**
  * Minimum major page faults during a 60 s profile before concentrating the
  * fault rate onto a single freeze run (`summary.frozenMs`). Prevents a handful
@@ -300,53 +301,55 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   const nearMisses = runs.filter((run) => run.ms >= BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS);
   const blamed = nearMisses.length > 0 ? nearMisses : runs;
   // Time per leaf node and self time per frame, inside those runs only.
+  // Filter single >1 s wall-clock gaps on JS frames (OS/gVisor VM pauses)
+  // before choosing the heaviest frame so multiple VM pauses in one profile
+  // never blame an innocent JS function (ADE-BRAIN-9K / AC), while blocking
+  // native/Node syscalls (SQLite, fs, child_process, GC) stay attributable.
   const leafUs = new Map<number, number>();
-  const leafMaxDeltaUs = new Map<number, number>();
   const selfUs = new Map<string, number>();
   let maxSampleDeltaUs = 0;
-  let blamedTotalUs = 0;
+  let osPauseUs = 0;
+  let longestActiveBlamedRunUs = 0;
   for (const run of blamed) {
+    let runActiveUs = 0;
     for (let index = run.start; index < run.end; index += 1) {
       const id = samples[index]!;
       const us = Math.max(0, deltas[index + 1] ?? deltas[index] ?? 0);
-      blamedTotalUs += us;
       if (us > maxSampleDeltaUs) maxSampleDeltaUs = us;
-      if (us > (leafMaxDeltaUs.get(id) ?? 0)) leafMaxDeltaUs.set(id, us);
-      leafUs.set(id, (leafUs.get(id) ?? 0) + us);
       const node = byId.get(id);
+      if (node && isAdeFrame(node.callFrame) && us > OS_PAUSE_SINGLE_DELTA_US) {
+        osPauseUs += us;
+        continue;
+      }
+      leafUs.set(id, (leafUs.get(id) ?? 0) + us);
       if (node && !NOT_A_CAUSE.has(node.callFrame.functionName)) {
+        runActiveUs += us;
         const label = frameLabel(node.callFrame);
         selfUs.set(label, (selfUs.get(label) ?? 0) + us);
       }
     }
+    if (runActiveUs > longestActiveBlamedRunUs) longestActiveBlamedRunUs = runActiveUs;
   }
-  // The heaviest stack: the leaf node with the most time, then its callers.
+  // The heaviest stack: the leaf node with the most non-pause time, then its callers.
   let heaviest: number | null = null;
   for (const [id, us] of leafUs) {
     const node = byId.get(id);
     if (!node || NOT_A_CAUSE.has(node.callFrame.functionName)) continue;
     if (heaviest == null || us > (leafUs.get(heaviest) ?? 0)) heaviest = id;
   }
+  const minActiveBlamedMs = nearMisses.length > 0 ? BRAIN_LOOP_WATCHDOG_NEAR_MISS_MS : MIN_RUN_MS;
+  const osPaused = osPauseUs > 0 && (heaviest == null || longestActiveBlamedRunUs / 1_000 < minActiveBlamedMs);
   const frames: CallFrame[] = [];
-  for (let id: number | undefined = heaviest ?? undefined; id != null; id = parentOf.get(id)) {
-    const node = byId.get(id);
-    if (!node || node.callFrame.functionName === "(root)") break;
-    frames.push(node.callFrame);
+  if (!osPaused) {
+    for (let id: number | undefined = heaviest ?? undefined; id != null; id = parentOf.get(id)) {
+      const node = byId.get(id);
+      if (!node || node.callFrame.functionName === "(root)") break;
+      frames.push(node.callFrame);
+    }
   }
   const culpritFrame = frames.find(isAdeFrame) ?? null;
   const leafFrame = frames[0] ?? null;
-  const rawCause = stallCause(frames);
-  const heaviestTotalUs = heaviest != null ? (leafUs.get(heaviest) ?? 0) : 0;
-  const heaviestMaxDeltaUs = heaviest != null ? (leafMaxDeltaUs.get(heaviest) ?? 0) : 0;
-  const singleGapOsPause = rawCause === "ade-code"
-    && leafFrame != null
-    && isAdeFrame(leafFrame)
-    && heaviestTotalUs > 0
-    && blamedTotalUs > 0
-    && heaviestMaxDeltaUs / 1_000 > OS_PAUSE_SINGLE_DELTA_MS
-    && heaviestMaxDeltaUs / heaviestTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE
-    && heaviestMaxDeltaUs / blamedTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE;
-  const cause: BrainStallCause = singleGapOsPause ? "os-pause" : rawCause;
+  const cause: BrainStallCause = osPaused ? "os-pause" : stallCause(frames);
   const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && stableName(frame.functionName))?.functionName ?? null;
   // The cause alone for Node's and SQLite's work: the stack trace says which
   // ADE code asked. ADE's own code, a package's code, and Node module-loader

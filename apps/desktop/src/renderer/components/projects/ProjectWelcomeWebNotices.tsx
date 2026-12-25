@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useCallback, useEffect, useRef } from "react";
 
 import { CloudSlash, UserCircle } from "@phosphor-icons/react";
 
@@ -14,12 +14,15 @@ import { captureWebNoMachineCtaClicked, captureWebNoMachineHomeSeen } from "../h
 //
 // Separate from the recents-row chrome because this is copy-and-account-state
 // logic, not row rendering: `webZeroMachinesNotice` is a pure function of the
-// account snapshot, and the two components below only render what it returns.
+// account snapshot, and the components below only render what it returns.
 // ---------------------------------------------------------------------------
+
+/** Bounded auto-retry cadence while the account directory is unreachable (ADE-WEB-1V). */
+export const DIRECTORY_UNAVAILABLE_RETRY_DELAYS_MS = [5_000, 15_000, 30_000] as const;
 
 export type WebZeroMachinesNotice = {
   /** Stable hook for the reason the list is empty, for tests and telemetry. */
-  kind: "loading" | "signed_out" | "unconfigured" | "unavailable";
+  kind: "loading" | "signed_out" | "unconfigured" | "auth_expired" | "directory_unavailable";
   headline: string;
   detail: string | null;
   /**
@@ -67,14 +70,19 @@ export function webZeroMachinesNotice(args: {
         detail: null,
         action: null,
       };
-    case "auth_expired":
+    case "auth_expired": {
+      const defaultExpiredMessage = `Your ${BRAND.NAME} account session expired. Sign in again.`;
+      const specificDetail = account.message && account.message.trim() !== defaultExpiredMessage
+        ? account.message
+        : `Your ${BRAND.NAME} session expired.`;
       return {
-        kind: "unavailable",
-        headline: "Couldn't load your projects.",
-        detail: account.message ?? `Your ${BRAND.NAME} account session expired.`,
-        reassurance: "Your projects are untouched. Sign in again to bring the list back.",
+        kind: "auth_expired",
+        headline: "Sign in again to see your projects.",
+        detail: specificDetail,
+        reassurance: "Your projects are untouched.",
         action: { label: "Sign in again", onSelect: args.onSignIn, busy: false },
       };
+    }
     case "loading":
       // Nothing has failed yet — the directory read is still in flight. Saying
       // "Couldn't load your projects" here reported a failure that had not
@@ -87,8 +95,8 @@ export function webZeroMachinesNotice(args: {
       };
     case "directory_unavailable":
       return {
-        kind: "unavailable",
-        headline: "Couldn't load your projects.",
+        kind: "directory_unavailable",
+        headline: `Couldn't reach ${BRAND.NAME}.`,
         detail: args.retryError
           ?? account.message
           ?? `${BRAND.NAME} didn't answer.`,
@@ -102,6 +110,94 @@ export function webZeroMachinesNotice(args: {
   }
 }
 
+/**
+ * Automatically retries loading the account directory with bounded backoff when
+ * `directory_unavailable` is shown, pausing while offline or hidden and retrying
+ * promptly when connectivity or tab visibility returns.
+ */
+export function useDirectoryUnavailableAutoRetry(args: {
+  active: boolean;
+  busy: boolean;
+  onRetry: () => void;
+}): { resetAttempts: () => void } {
+  const { active, busy, onRetry } = args;
+  const attemptRef = useRef(0);
+  const deferredRef = useRef(false);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const onRetryRef = useRef(onRetry);
+  onRetryRef.current = onRetry;
+
+  useEffect(() => {
+    if (!active) {
+      attemptRef.current = 0;
+      deferredRef.current = false;
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const runAutoRetry = () => {
+      if (busyRef.current) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        deferredRef.current = true;
+        return;
+      }
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        deferredRef.current = true;
+        return;
+      }
+      deferredRef.current = false;
+      attemptRef.current += 1;
+      onRetryRef.current();
+    };
+
+    if (!busy && attemptRef.current < DIRECTORY_UNAVAILABLE_RETRY_DELAYS_MS.length) {
+      const delay = DIRECTORY_UNAVAILABLE_RETRY_DELAYS_MS[attemptRef.current]!;
+      timer = setTimeout(() => {
+        timer = null;
+        runAutoRetry();
+      }, delay);
+    }
+
+    const handleOnline = () => {
+      if (busyRef.current) return;
+      clearTimer();
+      deferredRef.current = false;
+      attemptRef.current = 0;
+      onRetryRef.current();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible" && deferredRef.current && !busyRef.current) {
+        clearTimer();
+        runAutoRetry();
+      }
+    };
+
+    window.addEventListener("online", handleOnline);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      clearTimer();
+      window.removeEventListener("online", handleOnline);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [active, busy]);
+
+  const resetAttempts = useCallback(() => {
+    attemptRef.current = 0;
+    deferredRef.current = false;
+  }, []);
+
+  return { resetAttempts };
+}
+
 const ZERO_MACHINES_LOOK: Record<
   WebZeroMachinesNotice["kind"],
   { tone: NoticeTone; icon?: React.ReactNode }
@@ -109,7 +205,8 @@ const ZERO_MACHINES_LOOK: Record<
   loading: { tone: "neutral" },
   signed_out: { tone: "warning", icon: <UserCircle size={13} weight="fill" /> },
   unconfigured: { tone: "neutral" },
-  unavailable: { tone: "error", icon: <CloudSlash size={13} weight="fill" /> },
+  auth_expired: { tone: "warning", icon: <UserCircle size={13} weight="fill" /> },
+  directory_unavailable: { tone: "error", icon: <CloudSlash size={13} weight="fill" /> },
 };
 
 export function WebZeroMachines({
@@ -144,7 +241,7 @@ export function WebZeroMachines({
         title: notice.headline,
         detail: lines.length > 0
           ? (
-              <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                 {lines.map((line) => <span key={line}>{line}</span>)}
               </span>
             )

@@ -72,6 +72,47 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Closed pattern matching Apple/macOS NSError / OSStatus domain + numeric code
+ * pairs (e.g. `AVFoundationErrorDomain -11800`, `NSOSStatusErrorDomain -12909`,
+ * `com.apple.coremedia -12780`). Never captures file paths, filenames, or raw
+ * command output so `demo_video.all_engines_failed` stays privacy-safe
+ * (ADE-BRAIN-AQ).
+ */
+const MACOS_ERROR_DOMAIN_CODE_RE = /\b((?:[A-Z][A-Za-z0-9]*ErrorDomain|com\.apple\.[a-z0-9._-]{1,48}))\s+(-?\d{1,10})\b/g;
+
+export type SanitizedMacosErrorCode = {
+  domain: string;
+  code: number;
+};
+
+/** Extracts up to 4 unique sanitized macOS error domain/code pairs from an engine failure message. */
+export function extractSanitizedMacosErrorCodes(message: string): SanitizedMacosErrorCode[] {
+  const seen = new Set<string>();
+  const found: SanitizedMacosErrorCode[] = [];
+  for (const match of message.matchAll(MACOS_ERROR_DOMAIN_CODE_RE)) {
+    const domain = match[1];
+    const code = Number(match[2]);
+    if (!domain || !Number.isSafeInteger(code)) continue;
+    const key = `${domain} ${code}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    found.push({ domain, code });
+    if (found.length >= 4) break;
+  }
+  return found;
+}
+
+type SwiftFailureKind = "spawn_failed" | "timeout" | "killed" | "exit_code" | "media_error";
+
+function classifySwiftFailureKind(message: string, hasErrorCodes: boolean): SwiftFailureKind {
+  if (/^Could not start ade-media\b/.test(message)) return "spawn_failed";
+  if (/\btimed out after\b/i.test(message)) return "timeout";
+  if (/\bwas killed by\b/.test(message)) return "killed";
+  if (hasErrorCodes) return "media_error";
+  return /\bexited with code\b/.test(message) ? "exit_code" : "media_error";
+}
+
 function removeQuietly(file: string): void {
   try {
     fs.rmSync(file, { force: true });
@@ -193,6 +234,20 @@ export async function produceDemoVideo(args: {
   let lastAnalysis: DemoAnalysis | null = null;
   let lastReason = "";
   let failedStage: "analyze" | "render" = "analyze";
+  const swiftErrorCodes: SanitizedMacosErrorCode[] = [];
+  const swiftErrorKeys = new Set<string>();
+  let swiftFailureKind: SwiftFailureKind | null = null;
+  const recordSwiftFailure = (error: unknown): void => {
+    const text = errorText(error);
+    const extracted = extractSanitizedMacosErrorCodes(text);
+    for (const entry of extracted) {
+      const key = `${entry.domain} ${entry.code}`;
+      if (swiftErrorKeys.has(key) || swiftErrorCodes.length >= 4) continue;
+      swiftErrorKeys.add(key);
+      swiftErrorCodes.push(entry);
+    }
+    swiftFailureKind = classifySwiftFailureKind(text, extracted.length > 0);
+  };
   for (const engine of engines) {
     let analysis: DemoAnalysis;
     try {
@@ -201,6 +256,7 @@ export async function produceDemoVideo(args: {
       // A process stuck on the recording's drive: every other engine, and the
       // raw-file fallback, would read the same drive and hang the same way.
       if (args.signal?.aborted || isStuckMediaProcessError(error)) throw error;
+      if (engine.id === "swift") recordSwiftFailure(error);
       lastReason = `the recording could not be read (${errorText(error)})`;
       failedStage = "analyze";
       logger.warn("demo_video.analyze_failed", { engine: engine.id, error: errorText(error) });
@@ -249,6 +305,7 @@ export async function produceDemoVideo(args: {
         // engine and no raw fallback there (a synchronous call would freeze
         // this process with it).
         if (args.signal?.aborted || isStuckMediaProcessError(error)) throw error;
+        if (engine.id === "swift") recordSwiftFailure(error);
         lastError = error;
         removeQuietly(outputPath);
         logger.warn("demo_video.render_failed", { engine: engine.id, plain: attempt.plain, error: errorText(error) });
@@ -267,6 +324,7 @@ export async function produceDemoVideo(args: {
   if (!reportedEngineFailures.has(engineIds)) {
     reportedEngineFailures.add(engineIds);
     const stage = failedStage === "render" ? "the video could not be rendered" : "the recording could not be read";
+    const primarySwiftError = swiftErrorCodes[0] ?? null;
     captureProblem(`demo_video.all_engines_failed: ${stage}`, {
       level: "warning",
       tags: {
@@ -274,8 +332,15 @@ export async function produceDemoVideo(args: {
         platform: process.platform,
         arch: process.arch,
         ...(process.platform === "linux" ? linuxHostTags() : {}),
+        ...(swiftFailureKind ? { swift_failure_kind: swiftFailureKind } : {}),
+        ...(primarySwiftError ? { swift_error_domain: primarySwiftError.domain, swift_error_code: primarySwiftError.code } : {}),
       },
-      extra: { engines: engineIds, stage: failedStage },
+      extra: {
+        engines: engineIds,
+        stage: failedStage,
+        ...(swiftFailureKind ? { swiftFailureKind } : {}),
+        ...(swiftErrorCodes.length > 0 ? { swiftErrors: swiftErrorCodes.map((entry) => `${entry.domain} ${entry.code}`) } : {}),
+      },
       fingerprint: ["demo_video", "all_engines_failed", process.platform, engineIds, failedStage],
     });
   }

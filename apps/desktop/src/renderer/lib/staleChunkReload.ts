@@ -17,7 +17,15 @@ import { isWebClientMode } from "./webClientMode";
 const RELOAD_GUARD_KEY = "ade:stale-chunk-reload-v2";
 const WINDOW_NAME_PREFIX = "ade:stale-chunk:";
 const RELOAD_GUARD_MS = 60_000;
+/**
+ * Wait long enough for Cloudflare Pages edge propagation to finish after a
+ * freshly-reloaded tab still received the prior `index.html` (ADE-WEB-5 / 1T).
+ */
+export const STALE_CHUNK_DELAYED_RETRY_MS = 25_000;
+/** Keep delayed-retry stamps past the retry itself + full guard window so retries never loop. */
+const DELAYED_RETRY_GUARD_MS = RELOAD_GUARD_MS + STALE_CHUNK_DELAYED_RETRY_MS;
 const MAX_RELOADS_PER_WINDOW = 3;
+const MAX_DELAYED_RETRIES_PER_WINDOW = 1;
 const MAX_TRACKED_CHUNKS = 16;
 
 // The host's `/assets/*` worker answers a missing chunk with a 404. Before
@@ -30,13 +38,32 @@ const CHUNK_URL_RE = /(?:https?:\/\/[^\s"'()]+|\/assets\/[^\s"'()]+)/i;
 
 type ReloadGuardRecord = {
   chunks: Record<string, number>;
+  delayed: Record<string, number>;
 };
 
 let reloading = false;
+let resetTimer: ReturnType<typeof setTimeout> | null = null;
+let delayedReloadTimer: ReturnType<typeof setTimeout> | null = null;
+let optionalImportSuppressDepth = 0;
 
-/** True once `reloadForStaleChunk` has started reloading the page for a stale chunk. */
+/** True once `reloadForStaleChunk` has started (or scheduled) reloading the page for a stale chunk. */
 export function isStaleChunkReloading(): boolean {
   return reloading;
+}
+
+/**
+ * Suppress `vite:preloadError` automatic reloads while an optional background
+ * chunk (such as PostHog session replay) is being dynamically imported.
+ * Uses a ref-counted flag rather than URL matching because Safari omits the
+ * failing module URL from its error message.
+ */
+export async function withOptionalChunkImport<T>(load: () => Promise<T>): Promise<T> {
+  optionalImportSuppressDepth += 1;
+  try {
+    return await load();
+  } finally {
+    optionalImportSuppressDepth = Math.max(0, optionalImportSuppressDepth - 1);
+  }
 }
 
 /** A lazy screen's file failed to load: only a page reload fetches it again. */
@@ -60,22 +87,40 @@ export function chunkFailureKey(error: unknown): string {
   return message.slice(0, 160) || "unknown-chunk";
 }
 
+function keepFreshStamps(
+  raw: unknown,
+  now: number,
+  windowMs: number,
+): Record<string, number> {
+  if (!raw || typeof raw !== "object") return {};
+  const fresh: Record<string, number> = {};
+  for (const [key, stamp] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof stamp === "number" && Number.isFinite(stamp) && now - stamp < windowMs) {
+      fresh[key] = stamp;
+    }
+  }
+  return fresh;
+}
+
+function trimStamps(entries: Record<string, number>): Record<string, number> {
+  return Object.fromEntries(
+    Object.entries(entries)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_TRACKED_CHUNKS),
+  );
+}
+
 function parseGuardRecord(raw: string | null, now: number): ReloadGuardRecord {
-  if (!raw) return { chunks: {} };
+  if (!raw) return { chunks: {}, delayed: {} };
   try {
     const parsed = JSON.parse(raw) as Partial<ReloadGuardRecord> | null;
-    const rawChunks = parsed && typeof parsed === "object" && parsed.chunks && typeof parsed.chunks === "object"
-      ? parsed.chunks
-      : {};
-    const fresh: Record<string, number> = {};
-    for (const [key, stamp] of Object.entries(rawChunks)) {
-      if (typeof stamp === "number" && Number.isFinite(stamp) && now - stamp < RELOAD_GUARD_MS) {
-        fresh[key] = stamp;
-      }
-    }
-    return { chunks: fresh };
+    if (!parsed || typeof parsed !== "object") return { chunks: {}, delayed: {} };
+    return {
+      chunks: keepFreshStamps(parsed.chunks, now, RELOAD_GUARD_MS),
+      delayed: keepFreshStamps(parsed.delayed, now, DELAYED_RETRY_GUARD_MS),
+    };
   } catch {
-    return { chunks: {} };
+    return { chunks: {}, delayed: {} };
   }
 }
 
@@ -103,20 +148,27 @@ function readWindowNameGuard(now: number): { record: ReloadGuardRecord; write: (
   }
 }
 
-function mergeGuardRecords(a: ReloadGuardRecord, b: ReloadGuardRecord): ReloadGuardRecord {
-  const merged: Record<string, number> = { ...a.chunks };
-  for (const [key, stamp] of Object.entries(b.chunks)) {
+function mergeStampMaps(a: Record<string, number>, b: Record<string, number>): Record<string, number> {
+  const merged: Record<string, number> = { ...a };
+  for (const [key, stamp] of Object.entries(b)) {
     if (merged[key] === undefined || stamp > merged[key]!) {
       merged[key] = stamp;
     }
   }
-  return { chunks: merged };
+  return merged;
+}
+
+function mergeGuardRecords(a: ReloadGuardRecord, b: ReloadGuardRecord): ReloadGuardRecord {
+  return {
+    chunks: mergeStampMaps(a.chunks, b.chunks),
+    delayed: mergeStampMaps(a.delayed, b.delayed),
+  };
 }
 
 function readGuardRecord(now: number): { record: ReloadGuardRecord; write: (next: ReloadGuardRecord) => boolean } | null {
   const windowNameGuard = readWindowNameGuard(now);
   let storage: Storage | null = null;
-  let storageRecord: ReloadGuardRecord = { chunks: {} };
+  let storageRecord: ReloadGuardRecord = { chunks: {}, delayed: {} };
   try {
     storage = window.sessionStorage;
     storageRecord = parseGuardRecord(storage.getItem(RELOAD_GUARD_KEY), now);
@@ -149,11 +201,23 @@ function readGuardRecord(now: number): { record: ReloadGuardRecord; write: (next
   };
 }
 
+function armReloadLatchReset(): void {
+  if (resetTimer !== null) clearTimeout(resetTimer);
+  // If the user cancels navigation via `beforeunload` ("Stay"), clear the latch
+  // after a short window so error boundaries don't stay stuck on "Updating…".
+  resetTimer = setTimeout(() => {
+    resetTimer = null;
+    reloading = false;
+  }, 5_000);
+  (resetTimer as { unref?: () => void }).unref?.();
+}
+
 /**
  * Reload for a failed chunk when the guard allows (web client only). True when
- * a reload is under way for this kind of failure, so the caller can skip its
- * crash report. A reload the user cancelled ("Stay" on beforeunload) leaves
- * the latch set, so only chunk failures are excused by it, never other crashes.
+ * an immediate or single delayed retry reload is under way for this kind of
+ * failure, so the caller can keep "Updating DAEX…" up and skip its crash report.
+ * A reload the user cancelled ("Stay" on beforeunload) leaves the latch set
+ * briefly, so only chunk failures are excused by it, never other crashes.
  */
 export function reloadForStaleChunk(error: unknown): boolean {
   if (!isWebClientMode()) return false;
@@ -167,30 +231,57 @@ export function reloadForStaleChunk(error: unknown): boolean {
   if (!guard) return false;
   const key = chunkFailureKey(error);
   const existing = guard.record.chunks[key];
+  const existingDelayed = guard.record.delayed[key];
   const recentCount = Object.keys(guard.record.chunks).length;
-  if ((existing !== undefined && now - existing < RELOAD_GUARD_MS) || recentCount >= MAX_RELOADS_PER_WINDOW) {
-    return false;
+  const recentDelayedCount = Object.keys(guard.record.delayed).length;
+
+  // Immediate reload on first miss within the guard window (unless this chunk
+  // already exhausted a delayed retry in the current propagation window).
+  if (existing === undefined && existingDelayed === undefined && recentCount < MAX_RELOADS_PER_WINDOW) {
+    const nextChunks = trimStamps({ ...guard.record.chunks, [key]: now });
+    if (!guard.write({ chunks: nextChunks, delayed: guard.record.delayed })) return false;
+    reloading = true;
+    armReloadLatchReset();
+    window.location.reload();
+    return true;
   }
 
-  const nextEntries = Object.entries({ ...guard.record.chunks, [key]: now })
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_TRACKED_CHUNKS);
-  if (!guard.write({ chunks: Object.fromEntries(nextEntries) })) return false;
+  // Guarded reload failure (e.g. tab reloaded a few seconds after Pages upload
+  // before the edge served the new index.html): keep "Updating DAEX…" up and
+  // retry once after ~25 s, strictly capped so a broken asset never loops.
+  if (existingDelayed === undefined && recentDelayedCount < MAX_DELAYED_RETRIES_PER_WINDOW) {
+    const nextDelayed = trimStamps({ ...guard.record.delayed, [key]: now });
+    if (!guard.write({ chunks: guard.record.chunks, delayed: nextDelayed })) return false;
+    reloading = true;
+    if (delayedReloadTimer !== null) clearTimeout(delayedReloadTimer);
+    delayedReloadTimer = setTimeout(() => {
+      delayedReloadTimer = null;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        reloading = false;
+        return;
+      }
+      armReloadLatchReset();
+      window.location.reload();
+    }, STALE_CHUNK_DELAYED_RETRY_MS);
+    (delayedReloadTimer as { unref?: () => void }).unref?.();
+    return true;
+  }
 
-  reloading = true;
-  // If the user cancels navigation via `beforeunload` ("Stay"), clear the latch
-  // after a short window so error boundaries don't stay stuck on "Updating…".
-  const resetTimer = setTimeout(() => {
-    reloading = false;
-  }, 5_000);
-  (resetTimer as { unref?: () => void }).unref?.();
-  window.location.reload();
-  return true;
+  return false;
 }
 
 /** Test-only reset for unit tests. */
 export function resetStaleChunkReloadForTest(): void {
   reloading = false;
+  optionalImportSuppressDepth = 0;
+  if (resetTimer !== null) {
+    clearTimeout(resetTimer);
+    resetTimer = null;
+  }
+  if (delayedReloadTimer !== null) {
+    clearTimeout(delayedReloadTimer);
+    delayedReloadTimer = null;
+  }
 }
 
 /**
@@ -200,6 +291,7 @@ export function resetStaleChunkReloadForTest(): void {
  */
 export function installStaleChunkReload(): void {
   window.addEventListener("vite:preloadError", (event) => {
+    if (optionalImportSuppressDepth > 0) return;
     reloadForStaleChunk((event as Event & { payload?: unknown }).payload);
   });
 }

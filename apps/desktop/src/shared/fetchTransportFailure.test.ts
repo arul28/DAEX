@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyRemoteUpdateTransportFailure } from "./fetchTransportFailure";
+import { classifyRemoteUpdateTransportFailure, isTransientNetworkError } from "./fetchTransportFailure";
 
 describe("classifyRemoteUpdateTransportFailure", () => {
   it("classifies remote network resets and timeouts as transient_network", () => {
@@ -84,5 +84,19 @@ describe("classifyRemoteUpdateTransportFailure", () => {
       { code: "ERR_UPDATER_INVALID_UPDATE_INFO" },
     );
     expect(classifyRemoteUpdateTransportFailure(malformedFeed, "https://github.com/releases/latest")).toBeNull();
+  });
+});
+
+describe("isTransientNetworkError", () => {
+  it("recognizes browser fetch drops and aborts while rejecting HTTP errors and programming bugs", () => {
+    expect(isTransientNetworkError(new TypeError("Failed to fetch"))).toBe(true);
+    expect(isTransientNetworkError(new TypeError("Load failed"))).toBe(true);
+    expect(isTransientNetworkError(new TypeError("NetworkError when attempting to fetch resource."))).toBe(true);
+    expect(isTransientNetworkError(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }))).toBe(true);
+    expect(isTransientNetworkError(new Error("wrapped", { cause: new TypeError("Failed to fetch") }))).toBe(true);
+
+    expect(isTransientNetworkError(Object.assign(new Error("HTTP 500 Internal Server Error"), { status: 500 }))).toBe(false);
+    expect(isTransientNetworkError(new TypeError("Cannot read properties of undefined (reading 'id')"))).toBe(false);
+    expect(isTransientNetworkError(new SyntaxError("Unexpected token < in JSON"))).toBe(false);
   });
 });

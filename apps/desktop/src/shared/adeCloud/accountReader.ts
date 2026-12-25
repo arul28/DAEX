@@ -1,4 +1,6 @@
 import { captureError } from "../sentry/capture";
+import { isExpectedOutcome } from "../sentry/expectedFailure";
+import { isTransientNetworkError } from "../fetchTransportFailure";
 import { parseCodeHostRemote } from "../codeHost";
 import type { AccountProjectListResult } from "../accountProject";
 /**
@@ -338,8 +340,20 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   const workspaces = async (scope: AdeCloudReadScope): Promise<FilesWorkspace[]> => {
     const lanes: FilesWorkspace[] = (await lanesOf(scope).catch((error) => {
       if (!hosted(scope)) throw error;
-      captureError(new Error("Hosted workspace lane listing failed"));
-      return [];
+      if (!isExpectedOutcome(error) && !isTransientNetworkError(error)) {
+        captureError(new Error("Hosted workspace lane listing failed", { cause: error }), {
+          tags: { area: "ade_cloud_account_reader", action: "list_workspaces" },
+          fingerprint: ["ade_cloud", "hosted_workspace_lanes_failed"],
+          handled: true,
+        });
+      }
+      // Surface the failure to Files instead of returning an empty lane list
+      // that makes a failed read indistinguishable from zero lanes (ADE-WEB-1S).
+      if (isExpectedOutcome(error)) throw error;
+      throw markExpected(
+        new Error("Couldn't load this project's lanes. Check your connection and try again.", { cause: error }),
+        "network",
+      );
     }))
       .filter((lane) => lane.branch)
       .map((lane) => ({

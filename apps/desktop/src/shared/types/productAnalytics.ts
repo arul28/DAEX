@@ -399,6 +399,8 @@ export const WEB_NO_MACHINE_HOME_SURFACES = [
   "notice_signed_out",
   "notice_unconfigured",
   "notice_unavailable",
+  "notice_auth_expired",
+  "notice_directory_unavailable",
 ] as const;
 export type WebNoMachineHomeSurface = (typeof WEB_NO_MACHINE_HOME_SURFACES)[number];
 

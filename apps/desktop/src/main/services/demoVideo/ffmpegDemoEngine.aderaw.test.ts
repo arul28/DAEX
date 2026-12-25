@@ -14,7 +14,7 @@ import type { Logger } from "../logging/logger";
 import { createDemoEngineSet } from "./demoEngines";
 import { createDemoRawWriter } from "./demoRawFormat";
 import { findDemoRawRecordIndexAtTime, inspectDemoRaw } from "./demoRawReader";
-import { produceDemoVideo } from "./demoRenderService";
+import { extractSanitizedMacosErrorCodes, produceDemoVideo } from "./demoRenderService";
 import { createFfmpegDemoEngine, resolveFfmpegTools, type FfmpegTools } from "./ffmpegDemoEngine";
 
 const silentLogger = {
@@ -127,6 +127,16 @@ describe("demoEngines priority for .aderaw", () => {
     expect(findDemoRawRecordIndexAtTime(records, 1.5)).toBe(1);
     expect(findDemoRawRecordIndexAtTime(records, 3.9)).toBe(1);
     expect(findDemoRawRecordIndexAtTime(records, 10.0)).toBe(2);
+  });
+
+  it("extracts only closed macOS error domain/code pairs without leaking file paths", () => {
+    const message =
+      "Could not decode /Users/alice/secret-project/raw.mp4: The operation could not be completed [AVFoundationErrorDomain -11800] (underlying NSOSStatusErrorDomain -12909)";
+    expect(extractSanitizedMacosErrorCodes(message)).toEqual([
+      { domain: "AVFoundationErrorDomain", code: -11800 },
+      { domain: "NSOSStatusErrorDomain", code: -12909 },
+    ]);
+    expect(extractSanitizedMacosErrorCodes("ffmpeg stderr: /Users/alice/video.mp4 invalid stream 42")).toEqual([]);
   });
 });
 

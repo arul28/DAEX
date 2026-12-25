@@ -798,4 +798,46 @@ describe("brainLoopWatchdog", () => {
     expect(pkg?.cause).toBe("module-load");
     expect(pkg?.fingerprint).toEqual(["brain-stall", "module-load", "@modelcontextprotocol/sdk"]);
   });
+
+  it("filters >1 s JS-leaf OS/VM pauses across multiple runs without masking real JS or native stalls", () => {
+    const baseNodes = [
+      { id: 1, callFrame: { functionName: "(root)", url: "", lineNumber: 0, columnNumber: 0 }, children: [2, 3, 4, 5, 6] },
+      { id: 2, callFrame: { functionName: "(idle)", url: "", lineNumber: 0, columnNumber: 0 } },
+      { id: 3, callFrame: { functionName: "innocentA", url: "file:///app/dist/cli.cjs", lineNumber: 10, columnNumber: 1 } },
+      { id: 4, callFrame: { functionName: "innocentB", url: "file:///app/dist/cli.cjs", lineNumber: 20, columnNumber: 1 } },
+      { id: 5, callFrame: { functionName: "realSpinLoop", url: "file:///app/dist/cli.cjs", lineNumber: 30, columnNumber: 1 } },
+      { id: 6, callFrame: { functionName: "readFileSync", url: "node:fs", lineNumber: 40, columnNumber: 1 } },
+    ];
+
+    // Two >1 s VM pauses on different JS frames (neither alone is >90% of total) -> os-pause.
+    const multiPause = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 3, 3, 2, 4, 4, 2],
+      timeDeltas: [2_000, 2_000, 3_000_000, 2_000, 2_000, 3_500_000, 2_000],
+    });
+    expect(multiPause?.cause).toBe("os-pause");
+    expect(multiPause?.fingerprint).toEqual(["brain-stall", "os-pause"]);
+    expect(multiPause?.culprit).toBeNull();
+
+    // One 4 s VM pause on innocentA + a real 2.5 s tight JS loop in realSpinLoop -> blames realSpinLoop.
+    const mixedSamples = [2, 3, 3, 2, ...Array.from({ length: 1_250 }, () => 5), 2];
+    const mixedDeltas = [2_000, 2_000, 4_000_000, 2_000, ...Array.from({ length: 1_250 }, () => 2_000), 2_000];
+    const mixed = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: mixedSamples,
+      timeDeltas: mixedDeltas,
+    });
+    expect(mixed?.cause).toBe("ade-code");
+    expect(mixed?.anchor).toBe("realSpinLoop");
+    expect(mixed?.fingerprint).toEqual(["brain-stall", "ade-code", "realSpinLoop"]);
+
+    // A single 3 s blocking node:fs readFileSync sample is NOT an OS pause -> stays file-system.
+    const nativeBlock = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, 6, 6, 2],
+      timeDeltas: [2_000, 2_000, 3_000_000, 2_000],
+    });
+    expect(nativeBlock?.cause).toBe("file-system");
+    expect(nativeBlock?.fingerprint).toEqual(["brain-stall", "file-system"]);
+  });
 });

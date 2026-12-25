@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudApiClient } from "../cloudApiClient";
+import { connectSentry, type SentryApi } from "../sentry/capture";
 import { runAdeCloudAccountCall } from "./accountCalls";
+import { createAdeCloudAccountReader } from "./accountReader";
 
 /**
  * The account calls the web client and the desktop's main process both send:
@@ -49,5 +51,53 @@ describe("account calls", () => {
     const answer = await runAdeCloudAccountCall(api, { call: "macView", ...given });
     expect(answer).toMatchObject({ ok: false, code: "invalid", status: 400 });
     expect(api.macView).not.toHaveBeenCalled();
+  });
+});
+
+describe("accountReader hosted workspace listing", () => {
+  afterEach(() => {
+    connectSentry(null as unknown as SentryApi);
+  });
+
+  it("surfaces hosted lane-listing failures with cause attached and skips Sentry on transient network drops", async () => {
+    const captured: unknown[] = [];
+    connectSentry({
+      withScope: (cb) => cb({ setTag: () => {}, setExtras: () => {}, setFingerprint: () => {}, setLevel: () => {} }),
+      captureException: (err) => {
+        captured.push(err);
+        return "evt-1";
+      },
+      addBreadcrumb: () => {},
+      logger: { warn: () => {}, error: () => {} },
+    });
+
+    const scope = { origin: "https://git.ade-app.dev/p/abcdefghijklmnopqrstuvwx.git", machineKey: null };
+
+    // Transient browser fetch drop: rejects (never fakes empty lane list) and stays out of Sentry.
+    const transientReader = createAdeCloudAccountReader({
+      hosted: async () => ({}),
+      cloud: () => ({
+        projectOverview: async () => { throw new TypeError("Failed to fetch"); },
+        gitSummary: async () => null,
+      }),
+      github: () => null,
+    });
+    await expect(transientReader.answer(scope, { domain: "file", action: "listWorkspaces" })).rejects.toThrow();
+    expect(captured).toHaveLength(0);
+
+    // Unexpected server error: rejects AND reports to Sentry with the original cause attached.
+    const rootCause = Object.assign(new Error("HTTP 500 Internal Server Error"), { status: 500 });
+    const serverErrReader = createAdeCloudAccountReader({
+      hosted: async () => ({}),
+      cloud: () => ({
+        projectOverview: async () => { throw rootCause; },
+        gitSummary: async () => null,
+      }),
+      github: () => null,
+    });
+    await expect(serverErrReader.answer(scope, { domain: "file", action: "listWorkspaces" })).rejects.toThrow();
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toBeInstanceOf(Error);
+    expect((captured[0] as Error).cause).toBe(rootCause);
   });
 });

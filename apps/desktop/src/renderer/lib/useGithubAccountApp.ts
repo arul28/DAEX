@@ -15,6 +15,7 @@ import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCl
 import { refreshAccountGithubRepositoriesDetailed } from "./useAccountGithubReads";
 import { openExternalUrl } from "./openExternal";
 import { captureError, captureProblem } from "../../shared/sentry/capture";
+import { isTransientNetworkError } from "../../shared/fetchTransportFailure";
 import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../components/app/toast/toastStore";
 import { BRAND } from "../../shared/brand";
 import {
@@ -352,7 +353,7 @@ export async function startGithubAccountAppSignIn(
       : "error";
     settleGithubConnect({ failure: reason === "error" ? "start_failed" : reason });
     // Signed out and an older server are states, not faults; anything else the person can't act on is reported.
-    if (reason === "error") reportGithubConnectError(`start_${safeCode(result.error)}`, null);
+    if (reason === "error") reportGithubConnectError(`start_${safeCode(result.error)}`, null, result.error);
     setPhase({ kind: "failed", reason, message: result.message });
     return "failed";
   }
@@ -402,19 +403,14 @@ function settleFromSignInRead(read: SignInRead, signInId: string) {
 const safeCode = (value: unknown): string => (typeof value === "string" && /^[a-z0-9_]{1,32}$/.test(value) ? value : "other");
 
 function isTransientGithubConnectNetworkError(error: unknown, errorCode?: string | null): boolean {
-  if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+  if (isTransientNetworkError(error)) return true;
   if (
-    errorCode === "github_unavailable"
+    errorCode === "network"
+    || errorCode === "github_unavailable"
     || errorCode === "rate_limited"
     || errorCode?.startsWith("github_unavailable_")
   ) {
     return true;
-  }
-  if (error instanceof Error) {
-    if (error.name === "AbortError") return true;
-    if (/failed to fetch|load failed|networkerror|network request failed|offline|err_internet_disconnected/i.test(error.message)) {
-      return true;
-    }
   }
   return false;
 }

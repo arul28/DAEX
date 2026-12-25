@@ -286,3 +286,65 @@ export function classifyRemoteUpdateTransportFailure(
   if (matchedTlsVerification) return "tls_verification";
   return matchedTransientNetwork ? "transient_network" : null;
 }
+
+/** Browser `fetch()` transport failure phrasings across Chromium, Safari, and Firefox. */
+const BROWSER_TRANSIENT_NETWORK_MESSAGE =
+  /failed to fetch|load failed|networkerror|network request failed|the internet connection appears to be offline|err_internet_disconnected|err_network_changed|err_connection_(?:reset|closed|aborted|refused|timed_out)|err_timed_out|err_name_not_resolved|err_address_unreachable|err_network_io_suspended/i;
+
+/**
+ * True when an error from a browser or Node `fetch()` / network call is a
+ * transient connectivity failure (offline browser, aborted/timed-out request,
+ * or browser/undici transport drop) rather than an HTTP 4xx/5xx or bug.
+ */
+export function isTransientNetworkError(error: unknown): boolean {
+  if (
+    typeof navigator !== "undefined"
+    && navigator.onLine === false
+    && !(error instanceof ReferenceError || error instanceof SyntaxError || error instanceof RangeError)
+  ) {
+    return true;
+  }
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  while (pending.length > 0 && seen.size < MAX_CAUSE_DEPTH) {
+    const next = pending.shift();
+    if (next == null || seen.has(next)) continue;
+    if (typeof next === "string") {
+      seen.add(next);
+      if (HTTP_ERROR_STATUS_IN_MESSAGE.test(next)) return false;
+      if (BROWSER_TRANSIENT_NETWORK_MESSAGE.test(next) || isTransientTransportText(next)) return true;
+      continue;
+    }
+    if (typeof next !== "object") continue;
+    seen.add(next);
+    const record = next as {
+      name?: unknown;
+      message?: unknown;
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    const name = typeof record.name === "string" ? record.name : "";
+    const message = typeof record.message === "string" ? record.message : "";
+    const rawCode = typeof record.code === "string" ? record.code.trim() : "";
+    if (
+      name === "HttpError"
+      || (typeof record.status === "number" && record.status >= 400)
+      || (typeof record.statusCode === "number" && record.statusCode >= 400)
+      || (message && HTTP_ERROR_STATUS_IN_MESSAGE.test(message))
+    ) {
+      return false;
+    }
+    if (name === "AbortError" || name === "TimeoutError") return true;
+    if (rawCode && REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode)) return true;
+    if (isFetchTransportFailure(next)) return true;
+    if (message && (BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message) || isTransientTransportText(message))) {
+      return true;
+    }
+    if (record.cause !== undefined) pending.push(record.cause);
+    if (Array.isArray(record.errors)) pending.push(...record.errors.slice(0, MAX_CAUSE_DEPTH));
+  }
+  return false;
+}

@@ -9,15 +9,17 @@ struct MediaError: Error, CustomStringConvertible {
     init(_ message: String) { self.message = message }
     var description: String { message }
 
-    /// An AVFoundation error, with the underlying reason when it has one: the
-    /// top-level text alone is often just "The operation could not be completed".
+    /// An AVFoundation/CoreMedia error with top-level and underlying domain/code
+    /// tokens: the localized text alone is often just "The operation could not be
+    /// completed", and `demoRenderService` reads these closed tokens for telemetry.
     static func describing(_ error: Error?, context: String) -> MediaError {
         guard let error else { return MediaError(context) }
         let nsError = error as NSError
         var parts = [nsError.localizedDescription]
         if let reason = nsError.localizedFailureReason, !parts.contains(reason) { parts.append(reason) }
+        parts.append("[\(nsError.domain) \(nsError.code)]")
         if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
-            parts.append("\(underlying.domain) \(underlying.code)")
+            parts.append("(underlying \(underlying.domain) \(underlying.code))")
         }
         return MediaError("\(context): \(parts.joined(separator: " "))")
     }
