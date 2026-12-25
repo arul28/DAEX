@@ -618,14 +618,14 @@ struct AccountChangesRetry {
     return true
   }
 
-  /// `inBackground`: short wakes and suspends take turns there, so refusals say
-  /// nothing. The first one ends the wait, and the list read on return starts it.
+  /// `inBackground`: short wakes and suspends take turns there, so a refusal says
+  /// nothing. It does not count, and the store asks again only in the open app.
   mutating func step(after error: Error, of wait: Wait?, inBackground: Bool) -> Step {
     let failure = error as? AccountProjectsClient.ListError
     let stops: Bool
     switch failure {
     case .unauthorized:
-      if inBackground { return Step(pause: nil, isReported: false) }
+      if inBackground { return Step(pause: Self.backoff[0], isReported: false) }
       refusals += 1
       let stops = refusals >= Self.refusalsToStop
       return Step(pause: stops ? nil : Self.backoff[refusals - 1], isReported: stops)
@@ -894,6 +894,13 @@ final class AccountProjectStore: ObservableObject {
     changesRetry = AccountChangesRetry()
   }
 
+  /// Returns when the app is not in the background, or when the task is cancelled.
+  private static func appIsOpen() async {
+    guard UIApplication.shared.applicationState == .background else { return }
+    let opened = NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification).map { _ in }
+    for await _ in opened { return }
+  }
+
   // A cursor notification contains no project data. Fetch the authenticated
   // delta, just as on foreground, and stop on an account change. Every list
   // read that succeeds calls this, so a wait that ended starts again there.
@@ -943,6 +950,7 @@ final class AccountProjectStore: ObservableObject {
           guard let pause = step.pause else { return }
           changesBackingOff = true
           try? await Task.sleep(for: .seconds(pause))
+          await Self.appIsOpen()
           guard changesGeneration == generation else { return }
           changesBackingOff = false
         }

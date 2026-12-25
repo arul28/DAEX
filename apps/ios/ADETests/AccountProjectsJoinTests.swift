@@ -458,8 +458,8 @@ final class AccountProjectsJoinTests: XCTestCase {
       XCTAssertTrue(retry.mayStart(wait))
       XCTAssertEqual(step(refused), Step(pause: 15, isReported: false))
     }
-    // In the background the first refusal ends the wait, with no count or report.
-    for _ in 0..<3 { XCTAssertEqual(step(refused, inBackground: true), Step(pause: nil, isReported: false)) }
+    // In the background a refusal does not count and sends no report.
+    for _ in 0..<3 { XCTAssertEqual(step(refused, inBackground: true), Step(pause: 15, isReported: false)) }
     XCTAssertEqual(step(refused), Step(pause: 30, isReported: false))
 
     // A bad connection between the refusals does not keep a refused wait alive.
