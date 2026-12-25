@@ -924,6 +924,7 @@ export async function handleDaexVoiceRequest(
         env.DB.prepare(`
           update voice_sessions
           set settled_at = ?,
+            initial_hold_micros = ${SQL_INITIAL_HOLD},
             settled_cost_micros = ${SQL_USAGE_EFFECTIVE_COST},
             provisional_cost_micros = 0,
             reserved_cost_micros = max(0, reserved_cost_micros - (${SQL_USAGE_RESERVED_RELEASE}))

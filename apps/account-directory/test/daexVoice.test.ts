@@ -582,5 +582,20 @@ describe("DAEX Voice account-directory routes", () => {
     for (const row of ["user_legacy", VOICE_FLEET_ROW]) {
       expect(legacyEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 100_000 });
     }
+
+    // 7. Row minted in the deploy gap (settled_at = null, initial_hold_micros = 0) still gets repaired on /voice/usage.
+    await legacyEnv.DB.batch([
+      legacyEnv.DB.prepare(
+        "update voice_usage_days set reserved_cost_micros = reserved_cost_micros + 250000 where day = ? and user_id in (?, ?)",
+      ).bind(DAY, "user_legacy", VOICE_FLEET_ROW),
+      legacyEnv.DB.prepare(
+        "insert into voice_sessions (interaction_id, user_id, day, reserved_cost_micros, initial_hold_micros, provisional_cost_micros, settled_cost_micros, created_at, settled_at, revoked_at, auth_token_hash) values ('int_deploy_gap', 'user_legacy', ?, 250000, 0, 0, 0, ?, null, null, null)",
+      ).bind(DAY, NOW),
+    ]);
+    expect((await callVoice(legacyEnv, "/voice/usage", { sub: "user_legacy", nowMs: NOW + 5_000, body: { interactionId: "int_deploy_gap", durationSeconds: 0 } })).status).toBe(200);
+    await cleanupVoiceUsageDays(legacyEnv, NOW + 17 * 60_000);
+    for (const row of ["user_legacy", VOICE_FLEET_ROW]) {
+      expect(legacyEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 350_000 });
+    }
   });
 });
