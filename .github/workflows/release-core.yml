@@ -227,8 +227,8 @@ jobs:
       - name: Install desktop and ADE CLI dependencies (parallel)
         run: |
           set -euo pipefail
-          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
-          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          (cd apps/desktop && bash ../../scripts/ci/npm-ci.sh) & p1=$!
+          (cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh) & p2=$!
           fail=0
           wait "$p1" || fail=1
           wait "$p2" || fail=1
@@ -394,15 +394,11 @@ jobs:
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
           restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      # No audit request and 50 download sockets instead of npm's 15: plain
-      # npm ci took 132-163 s here, about 80 s of it the audit of 1,600
-      # packages; with these flags + parallel installs it finishes in ~45 s.
-      # The installed tree is the same.
       - name: Install desktop and ADE CLI dependencies (parallel)
         run: |
           set -euo pipefail
-          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
-          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          (cd apps/desktop && bash ../../scripts/ci/npm-ci.sh) & p1=$!
+          (cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh) & p2=$!
           fail=0
           wait "$p1" || fail=1
           wait "$p2" || fail=1
@@ -702,8 +698,8 @@ jobs:
       - name: Install desktop and CLI dependencies (parallel)
         run: |
           set -euo pipefail
-          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
-          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          (cd apps/desktop && bash ../../scripts/ci/npm-ci.sh) & p1=$!
+          (cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh) & p2=$!
           fail=0
           wait "$p1" || fail=1
           wait "$p2" || fail=1
@@ -829,8 +825,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50) & p1=$!
-          (cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          (cd apps/desktop && bash ../../scripts/ci/npm-ci.sh) & p1=$!
+          (cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh) & p2=$!
           fail=0
           wait "$p1" || fail=1
           wait "$p2" || fail=1
@@ -1267,9 +1263,8 @@ jobs:
           nohup "$node_x64" -p 'process.version + " " + process.arch' > "$RUNNER_TEMP/node-x64-warmup.log" 2>&1 &
           echo "ADE_STATIC_NODE_BINARY=$node_x64" >> "$GITHUB_ENV"
 
-      # Same flags as build-mac-release's installs; see there.
       - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
+        run: cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh
 
       - name: Stamp runtime release version
         env:
@@ -1558,7 +1553,7 @@ jobs:
           nohup bash -c '
             set -euo pipefail
             cd apps/desktop
-            npm ci --omit=dev --ignore-scripts --no-audit --no-fund --maxsockets=50
+            bash ../../scripts/ci/npm-ci.sh --omit=dev --ignore-scripts
             asar="$(node -p "require(\"./package-lock.json\").packages[\"node_modules/@electron/asar\"].version")"
             npm install --prefix "$GITHUB_WORKSPACE/apps" --no-save --no-package-lock --no-audit --no-fund --ignore-scripts "@electron/asar@$asar"
           ' > "$log" 2>&1 < /dev/null && echo 0 > "$log.exit" || echo 1 > "$log.exit" &

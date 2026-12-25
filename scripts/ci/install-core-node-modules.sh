@@ -15,9 +15,9 @@ set -euo pipefail
 # it here so the cached node_modules carries it, as it did on Electron 41.
 # Without it, every brain a test starts from source downloads Electron before
 # it can listen.
-(cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50 && node scripts/ensure-electron.cjs) &
+(cd apps/desktop && bash ../../scripts/ci/npm-ci.sh && node scripts/ensure-electron.cjs) &
 desktop=$!
-(cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) &
+(cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh) &
 cli=$!
 
 fail=0

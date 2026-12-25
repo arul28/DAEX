@@ -67,7 +67,8 @@ jobs:
         run: echo "PYTHON=$(python3 -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
 
       - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
+        shell: bash
+        run: cd apps/ade-cli && bash ../../scripts/ci/npm-ci.sh
 
       - name: Delete retired Linux npm download caches on main
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
