@@ -207,7 +207,8 @@ export function recordBrainRunStart(args: {
     const previousIsOtherRun = previous != null
       && (previous.pid !== process.pid || Date.parse(previous.startedAt) < bootMs);
     if (previous && previousIsOtherRun && args.causeFacts) {
-      const heartbeat = args.causeFacts.lastHeartbeat;
+      const { lastHeartbeat, wedge } = args.causeFacts;
+      const previousStartedAtMs = Date.parse(previous.startedAt);
       cause = deriveBrainRestartCause({
         nowMs,
         bootMs,
@@ -215,7 +216,7 @@ export function recordBrainRunStart(args: {
         currentVersion: args.causeFacts.currentVersion,
         previous: {
           pid: previous.pid,
-          startedAtMs: Date.parse(previous.startedAt),
+          startedAtMs: previousStartedAtMs,
           build: previous.build,
           stoppedAtMs: previous.stoppedAt ? Date.parse(previous.stoppedAt) : null,
           stoppedBy: previous.stoppedBy ?? null,
@@ -226,13 +227,15 @@ export function recordBrainRunStart(args: {
             ? Date.parse(previous.bootedAt)
             : null,
         },
-        lastHeartbeatMs: heartbeat && heartbeat.pid === previous.pid ? heartbeat.ts : null,
-        wedge: args.causeFacts.wedge,
+        // Beats that began after the previous brain did are from a later brain that got its pid.
+        lastHeartbeatMs: lastHeartbeat?.pid === previous.pid && lastHeartbeat.startedAt <= previousStartedAtMs
+          ? lastHeartbeat.ts
+          : null,
+        wedge: wedge?.pid === previous.pid ? wedge : null,
         memoryPressure: args.causeFacts.memoryPressure,
         updateRequest: args.causeFacts.updateRequest,
         diskGrow: args.causeFacts.diskGrow ?? null,
       });
-      const previousStartedAtMs = Date.parse(previous.startedAt);
       causeRun = cause && Number.isFinite(previousStartedAtMs)
         ? { startedAtMs: previousStartedAtMs, nextStartedAtMs: nowMs }
         : null;
@@ -383,19 +386,20 @@ export function brainRestartCauseRun(): BrainRestartCauseRun | null {
 }
 
 /**
- * The brain whose crash this one started after, and the latest it can have
- * lived. Nothing records the moment of a crash. So this is when its next sign
- * of life was due and did not come, and never after this brain's own start.
+ * The brain whose crash this one started after, and the longest time it can
+ * have lived. Nothing records the moment of a crash. So that time ends when its
+ * next sign of life was due and did not come, and never after this brain's own
+ * start.
  *
  * The sign is the heartbeat, or the watchdog's kill. Only the machine brain
  * writes a heartbeat; for any other brain its row in the project's process
- * registry counts. With no sign at all `aliveUntilMs` is absent: a restart in
- * seconds and one after hours look the same, and in hours the pids of what
- * that brain ran belong to other programs.
+ * registry counts. With no sign at all `lived` is absent: a restart in seconds
+ * and one after hours look the same, and in hours the pids of what that brain
+ * ran belong to other programs.
  */
 export function crashedBrain(
   registry: Pick<ProcessRegistryService, "heartbeatIntervalMs" | "listAllProcesses"> | null | undefined,
-): { pid: number; aliveUntilMs?: number } | null {
+): { pid: number; lived?: { fromMs: number; untilMs: number } } | null {
   const { restart, cause, causeRun } = holder();
   if (!restart) return null;
   const pid = restart.previousPid;
@@ -409,11 +413,12 @@ export function crashedBrain(
     const seenMs = registry.listAllProcesses()
       .filter((row) => row.pid === pid)
       .map((row) => Date.parse(row.lastSeen))
-      // An earlier brain can have had the same pid.
       .filter((ms) => ms >= startedAtMs && ms <= nextStartedAtMs);
-    if (seenMs.length > 0) nextSignMs = Math.max(...seenMs) + registry.heartbeatIntervalMs;
+    // An earlier and a later brain can have had the same pid: the first row after its start is its own.
+    if (seenMs.length > 0) nextSignMs = Math.min(...seenMs) + registry.heartbeatIntervalMs;
   }
-  return nextSignMs == null ? { pid } : { pid, aliveUntilMs: Math.min(nextStartedAtMs, nextSignMs + LATE_BEAT_MARGIN_MS) };
+  if (nextSignMs == null) return { pid };
+  return { pid, lived: { fromMs: startedAtMs, untilMs: Math.min(nextStartedAtMs, nextSignMs + LATE_BEAT_MARGIN_MS) } };
 }
 
 /**

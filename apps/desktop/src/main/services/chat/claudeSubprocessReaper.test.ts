@@ -896,7 +896,7 @@ describe("createClaudeSubprocessReaper", () => {
         platform: "win32",
         registryPath,
         processKill: () => { throw new Error("missing"); },
-        crashedOwner: () => (crashedPid ? { pid: crashedPid, aliveUntilMs } : null),
+        crashedOwner: () => (crashedPid ? { pid: crashedPid, lived: { fromMs: startedAt, untilMs: aliveUntilMs } } : null),
       });
       const projects = [openProject()];
       // An installer that ended the brain by force replaces this one first.
@@ -928,8 +928,10 @@ describe("createClaudeSubprocessReaper", () => {
     { name: "a heartbeat, then hours down", sign: "heartbeat", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
     { name: "no heartbeat (its own socket), then a restart in seconds", sign: "registry", restartMs: 12_000, strangerMs: 12_001, stops: true },
     { name: "no heartbeat (its own socket), then hours down", sign: "registry", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "its own freeze, then hours down", sign: "freeze", restartMs: 7_200_000, strangerMs: 60_000, stops: true },
+    { name: "no heartbeat, and signs of other brains for hours", sign: "registry", others: true, restartMs: 7_200_000, strangerMs: 60_000, stops: true },
     { name: "no sign of life at all", sign: "none", restartMs: 12_000, strangerMs: 12_001, stops: false },
-  ])("on Windows stops what Claude started until the brain crashed, after $name", async ({ sign, restartMs, strangerMs, stops }) => {
+  ])("on Windows stops what Claude started until the brain crashed, after $name", async ({ sign, others, restartMs, strangerMs, stops }) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-reaper-"));
     const registryPath = path.join(dir, "registry.json");
     const socketPath = path.join(dir, "ade.sock");
@@ -942,20 +944,26 @@ describe("createClaudeSubprocessReaper", () => {
       path.join(dir, "brain-run", `${brainRunEndpointKey(socketPath)}.json`),
       JSON.stringify({ pid: brainPid, startedAt: iso(brainStartedAt), build: "b1" }),
     );
-    fs.writeFileSync(registryPath, JSON.stringify([{
-      pid: 3456, ownerPid: brainPid, sessionId: "chat-orphan", laneId: "lane-1", cwd: "C:\\lane",
-      command: "claude.exe", args: [], createdAt: iso(brainStartedAt + 60_000),
-    }]));
+    const claude = (pid: number, sessionId: string, createdAt: number) => ({
+      pid, ownerPid: brainPid, sessionId, laneId: "lane-1", cwd: "C:\\lane", command: "claude.exe", args: [], createdAt: iso(createdAt),
+    });
+    fs.writeFileSync(registryPath, JSON.stringify([
+      claude(3456, "chat-orphan", brainStartedAt + 60_000),
+      // An earlier brain had the same pid.
+      claude(3457, "chat-earlier", brainStartedAt - 60_000),
+    ]));
     windowsProcesses.rows = [
       { pid: 4001, ppid: 3456, started: brainStartedAt + 61_000 },
       { pid: 4002, ppid: 3456, started: lastSignAt + 10_000 },
       // Its parent got the pid after the crash, and is gone too.
       { pid: 4003, ppid: 3456, started: lastSignAt + strangerMs },
+      { pid: 4004, ppid: 3457, started: brainStartedAt + 60_000 },
     ];
     taskkill.capture = [];
     vi.useFakeTimers();
     const uptime = vi.spyOn(os, "uptime").mockReturnValue(7 * 24 * 3_600);
     try {
+      const othersSignAt = lastSignAt + restartMs - 1_000;
       recordBrainRunStart({
         runtimeDir: dir,
         socketPath,
@@ -964,8 +972,13 @@ describe("createClaudeSubprocessReaper", () => {
         nowMs: lastSignAt + restartMs,
         causeFacts: {
           currentVersion: "1.0.0",
-          lastHeartbeat: sign === "heartbeat" ? { pid: brainPid, ts: lastSignAt } : null,
-          wedge: null,
+          // A later brain with the same pid wrote the heartbeat; any brain of this home writes the freeze.
+          lastHeartbeat: others
+            ? { pid: brainPid, ts: othersSignAt, startedAt: lastSignAt + 90_000 }
+            : sign === "heartbeat" ? { pid: brainPid, ts: lastSignAt, startedAt: brainStartedAt - 2_000 } : null,
+          wedge: others
+            ? { pid: brainPid - 1, atMs: othersSignAt, freezeCause: "self" }
+            : sign === "freeze" ? { pid: brainPid, atMs: lastSignAt, freezeCause: "self" } : null,
           memoryPressure: null,
           updateRequest: null,
           diskGrow: null,
@@ -976,8 +989,12 @@ describe("createClaudeSubprocessReaper", () => {
       });
       const processRegistry = {
         heartbeatIntervalMs: 30_000,
-        // An earlier brain had the same pid.
-        listAllProcesses: () => [seen(brainStartedAt - 3_600_000), ...(sign === "registry" ? [seen(lastSignAt)] : [])],
+        // The newest first, as the table gives them. An earlier brain had the same pid.
+        listAllProcesses: () => [
+          ...(others ? [seen(othersSignAt)] : []),
+          ...(sign === "registry" ? [seen(lastSignAt)] : []),
+          seen(brainStartedAt - 3_600_000),
+        ],
       };
       const reaper = createClaudeSubprocessReaper({
         logger: createLogger(),
@@ -989,6 +1006,7 @@ describe("createClaudeSubprocessReaper", () => {
 
       // A chat waits only for a cleanup that can find something.
       expect(reaper.stopsLeftoversOf("chat-orphan")).toBe(stops);
+      expect(reaper.stopsLeftoversOf("chat-earlier")).toBe(false);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(taskkill.capture.map(({ args }) => args[1])).toEqual(stops ? ["4001", "4002"] : []);
       for (const { done } of taskkill.capture) done(null);

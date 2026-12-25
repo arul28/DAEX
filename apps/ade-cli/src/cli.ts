@@ -35889,7 +35889,7 @@ async function runServe(
     onRecovered: (breadcrumb) => {
       const wedgeAtMs = Date.parse(breadcrumb.ts);
       if (Number.isFinite(wedgeAtMs)) {
-        restartCauseFacts.wedge = { atMs: wedgeAtMs, freezeCause: breadcrumb.freezeCause ?? null };
+        restartCauseFacts.wedge = { pid: breadcrumb.pid ?? null, atMs: wedgeAtMs, freezeCause: breadcrumb.freezeCause ?? null };
       }
       // The kill landed while projects were opening: count it against them.
       const struck = projectOpenStrikes.recordFreezeKill(breadcrumb);

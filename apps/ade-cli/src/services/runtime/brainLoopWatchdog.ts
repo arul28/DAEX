@@ -88,6 +88,8 @@ export type BrainLoopProjectOpen = {
 };
 
 export type BrainLoopWatchdogBreadcrumb = {
+  /** The brain that froze: every brain of this home writes the same file. */
+  pid?: number;
   lastCommand: string;
   blockedMs: number;
   ts: string;
@@ -478,6 +480,7 @@ function readBreadcrumb(filePath: string): BrainLoopWatchdogBreadcrumb | null {
       blockedMs: Math.max(0, Math.floor(parsed.blockedMs)),
       ts: parsed.ts,
     };
+    if (Number.isInteger(parsed.pid)) breadcrumb.pid = parsed.pid;
     if (typeof parsed.thresholdMs === "number" && Number.isFinite(parsed.thresholdMs)) {
       breadcrumb.thresholdMs = Math.max(0, Math.floor(parsed.thresholdMs));
     }

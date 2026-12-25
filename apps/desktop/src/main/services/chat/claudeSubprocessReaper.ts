@@ -317,10 +317,10 @@ export function createClaudeSubprocessReaper(args: {
   /** POSIX identity/process-group probe; overridable for the same reason. */
   readProcessInfo?: (pid: number) => PosixProcessInfo | null;
   /**
-   * The brain whose crash this one started after, and the latest it can have
-   * lived when that is known (`crashedBrain`). Null after any orderly stop.
+   * The brain whose crash this one started after, and the longest time it can
+   * have lived when that is known (`crashedBrain`). Null after any orderly stop.
    */
-  crashedOwner?: () => { pid: number; aliveUntilMs?: number } | null;
+  crashedOwner?: () => { pid: number; lived?: { fromMs: number; untilMs: number } } | null;
 }) {
   const logger = args.logger;
   const platform = args.platform ?? process.platform;
@@ -524,14 +524,21 @@ export function createClaudeSubprocessReaper(args: {
     writeRegistry(records);
   };
 
+  /** Windows: by when this Claude's owner was dead, if it is the brain that crashed; else undefined. */
+  const ownerAliveUntil = (record: ClaudeSubprocessRecord): number | undefined => {
+    if (record.ownerAliveUntilMs != null) return record.ownerAliveUntilMs;
+    const lived = record.ownerPid === crashedOwner?.pid ? crashedOwner.lived : undefined;
+    // An earlier brain can have had the same pid.
+    return lived && Date.parse(record.createdAt) >= lived.fromMs ? lived.untilMs : undefined;
+  };
+
   /**
    * Windows: the record of a Claude that is gone, as it stays on the list: until
    * its orphans are stopped (`reapWindowsOrphans`), or for an hour. Null: drop it.
    */
   const keptGoneRecord = (record: ClaudeSubprocessRecord): ClaudeSubprocessRecord | null => {
     const goneSinceMs = record.goneSinceMs ?? Date.now();
-    const ownerAliveUntilMs = record.ownerAliveUntilMs
-      ?? (record.ownerPid === crashedOwner?.pid ? crashedOwner.aliveUntilMs : undefined);
+    const ownerAliveUntilMs = ownerAliveUntil(record);
     if (Date.now() - goneSinceMs >= WINDOWS_GONE_RECORD_KEEP_MS) return null;
     if (ownerAliveUntilMs == null && record.pid === process.pid) return null;
     return { ...record, goneSinceMs, ...(ownerAliveUntilMs != null ? { ownerAliveUntilMs } : {}) };
@@ -720,8 +727,7 @@ export function createClaudeSubprocessReaper(args: {
   const chatsWithLeftovers = new Set(
     crashedOwner
       ? readRegistry()
-        .filter((record) => record.ownerAliveUntilMs != null
-          || (record.ownerPid === crashedOwner.pid && crashedOwner.aliveUntilMs != null))
+        .filter((record) => ownerAliveUntil(record) != null)
         .map((record) => record.sessionId)
       : [],
   );
