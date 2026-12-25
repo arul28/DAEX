@@ -198,6 +198,7 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
   const workGroup = normalizeSessionWorkGroup(value.workGroup);
   if (workGroup) parsed.workGroup = workGroup;
+  if (value.noParent === true) parsed.noParent = true;
 
   return parsed;
 }

@@ -14375,6 +14375,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   if (pollIntervalMs <= 0) throw new CliUsageError("chat launch --poll-interval-ms must be greater than zero.");
   // Text after `--` is the prompt, never flags: split it off before reading selectors.
   const promptTail = takeArgsAfterTerminator(args);
+  const noParent = readFlag(args, ["--no-parent"]);
   const providerRaw = readValue(args, ["--provider"]);
   const selected = readLaunchIdentitySelectors(args, {
     provider: providerRaw,
@@ -14411,6 +14412,7 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
   maybePut(create, "credentialId", credentialId);
   if (fastMode !== undefined) create.fastMode = fastMode;
   if (readFastTierFlag(args)) create.fastTier = "ultrafast";
+  if (noParent) create.noParent = true;
   const launchArgs: JsonObject = {
     kind: "chat",
     // Nothing on this side opens the chat; "foreground" is for a client that does.
@@ -14440,6 +14442,14 @@ function buildChatLaunchPlan(args: string[]): CliPlan {
       const chat = launchArgs.chat as JsonObject;
       if (isRecord(value.create)) Object.assign(chat.create as JsonObject, value.create);
       if (isRecord(value.message)) Object.assign(chat.message as JsonObject, value.message);
+      continue;
+    }
+    if (key === "workGroup") {
+      const chatCreate = (launchArgs.chat as JsonObject).create as JsonObject;
+      const inputChatCreate = isRecord(input.chat) && isRecord(input.chat.create) ? input.chat.create : null;
+      if (!inputChatCreate || !("workGroup" in inputChatCreate)) {
+        chatCreate.workGroup = value;
+      }
       continue;
     }
     launchArgs[key] = value;

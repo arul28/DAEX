@@ -394,6 +394,76 @@ describe("ADE Cloud agent actions: approvals", () => {
       const laneOnly = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
       await laneOnly.actions.lane_launch!({ ...laneLaunchArgs, launch: { ...laneLaunchArgs.launch, kind: "lane" }, approval: agent } as never);
       expect(laneOnly.workGroupPlanCalls).toEqual([]);
+
+      // Malformed non-null workGroup fails loudly instead of silently inheriting the caller's group.
+      const malformed = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await expect(malformed.actions.lane_launch!({ ...chatLaunchWith({ workGroup: { name: "Missing id" } }), approval: agent } as never))
+        .rejects.toThrow(/Invalid workGroup/i);
+      expect(malformed.workGroupPlanCalls).toEqual([]);
+    });
+
+    it("serializes parallel cloud launches from an ungrouped parent so both share one minted Workstream Group", async () => {
+      let parentGroup: SessionWorkGroup | null = null;
+      let parentTitle = "Initial title";
+      let releaseFirstStart!: () => void;
+      const firstStartWaiting = new Promise<void>((resolve) => { releaseFirstStart = resolve; });
+      const starts: Array<{ launchId: string; workGroup: unknown }> = [];
+      const base = setup({ level: "full-auto", answer: "yes" });
+      let startCalls = 0;
+      const deps: CloudAgentActionDeps = {
+        ...base.deps,
+        laneLaunch: () => ({
+          status: async () => null,
+          cancel: async () => null,
+          start: async (input) => {
+            startCalls += 1;
+            const currentCall = startCalls;
+            starts.push({
+              launchId: input.args.launchId,
+              workGroup: input.args.chat?.create?.workGroup,
+            });
+            if (currentCall === 1) {
+              // Parent gets retitled while the first start is still in flight.
+              parentTitle = "Better AI title";
+              await firstStartWaiting;
+            }
+            return {
+              status: { launch: { launchId: input.args.launchId, phase: "running" } } as never,
+              created: true,
+            };
+          },
+        }),
+        approvals: {
+          ...base.deps.approvals!,
+          planWorkGroup: async () => {
+            if (parentGroup) return { group: parentGroup, createdForParent: false };
+            const id = parentTitle === "Initial title" ? "grp_initial_1" : "grp_better_2";
+            return { group: { id, name: parentTitle, icon: "layers" }, createdForParent: true };
+          },
+          setParentWorkGroup: async (_chatId, group) => {
+            if (!parentGroup) parentGroup = group;
+          },
+        },
+      };
+      const { actions } = buildCloudAgentActionsBundle(deps);
+      const first = actions.lane_launch!({
+        ...chatLaunchWith({}, { launchId: "11111111-1111-4111-8111-111111111111" }),
+        approval: agent,
+      } as never);
+      const second = actions.lane_launch!({
+        ...chatLaunchWith({}, { launchId: "22222222-2222-4222-8222-222222222222" }),
+        approval: agent,
+      } as never);
+      // Let both calls finish approval and enter the start queue before releasing the first start.
+      await Promise.resolve();
+      await Promise.resolve();
+      releaseFirstStart();
+      await Promise.all([first, second]);
+
+      expect(starts).toHaveLength(2);
+      expect(parentGroup).toEqual({ id: "grp_initial_1", name: "Initial title", icon: "layers" });
+      expect(starts[0]!.workGroup).toEqual(parentGroup);
+      expect(starts[1]!.workGroup).toEqual(parentGroup);
     });
   });
 

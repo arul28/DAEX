@@ -10,8 +10,10 @@ import {
   chatLaunchAckMark,
   chatLaunchRowSourcesNow,
   chatLaunchStore,
+  clearChatLaunchPendingWorkGroup,
   getChatLaunchEntry,
   getChatLaunchOriginClientId,
+  getChatLaunchPendingWorkGroup,
   hydrateChatLaunches,
   hydrateChatLaunchFromHost,
   insertOptimisticChatLaunch,
@@ -20,6 +22,7 @@ import {
   noteChatLaunchSourceRead,
   resetChatLaunchStartFailure,
   resetChatLaunchStoreForTests,
+  setChatLaunchPendingWorkGroup,
   useChatLaunchForPane,
   useChatLaunchRowSources,
   useChatLaunchRowState,
@@ -245,6 +248,22 @@ describe("chat launch stand-ins", () => {
 
     const [row] = mergeChatLaunchRows([], [{ snapshot: adopted }]);
     expect(row?.workGroup).toEqual(group);
+
+    // Pending group edits made while booting (rename, dissolve, clear, cancel) apply to stand-in rows immediately.
+    applyChatLaunchSnapshot(BINDING_A, adopted);
+    const renamed = { id: "grp_cloud_perf", name: "Cloud Perf v2", icon: "layers" as const };
+    setChatLaunchPendingWorkGroup("launch-wg", renamed);
+    expect(getChatLaunchPendingWorkGroup("launch-wg")).toEqual({ workGroup: renamed });
+    expect(mergeChatLaunchRows([], chatLaunchRowSourcesNow())[0]?.workGroup).toEqual(renamed);
+
+    // Dissolving clears the group on the stand-in row immediately.
+    setChatLaunchPendingWorkGroup("launch-wg", null);
+    expect(mergeChatLaunchRows([], chatLaunchRowSourcesNow())[0]?.workGroup).toBeUndefined();
+
+    // Cancelling the launch drops the pending edit cleanly.
+    applyChatLaunchSnapshot(BINDING_A, { ...adopted, phase: "cancelled", sequence: adopted.sequence + 1 });
+    expect(getChatLaunchPendingWorkGroup("launch-wg")).toBeUndefined();
+    clearChatLaunchPendingWorkGroup("launch-wg");
   });
 
   it("keeps a started chat outside the Work page until its host confirms it is gone", async () => {

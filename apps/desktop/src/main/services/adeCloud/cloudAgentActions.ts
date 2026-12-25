@@ -334,6 +334,9 @@ function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"])
     ...rest
   } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
   const explicitWorkGroup = normalizeSessionWorkGroup(rawWorkGroup);
+  if (rawWorkGroup !== undefined && rawWorkGroup !== null && !explicitWorkGroup) {
+    throw new AdeExpectedError("Invalid workGroup: pass { id, name } with non-empty strings, or null to leave ungrouped.", "user");
+  }
   return {
     create: {
       ...rest,
@@ -347,6 +350,25 @@ function readCloudLaunchCreateWorkGroup(rawCreate: ChatLaunchChatArgs["create"])
 
 export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
   const logger = deps.logger ?? {};
+  // Serializes planWorkGroup -> host.start -> setParentWorkGroup per calling chat
+  // so parallel cloud launches from an ungrouped parent never split into two groups.
+  const workGroupLaunchQueues = new Map<string, Promise<void>>();
+  const serializeWorkGroupLaunch = async <T>(chatSessionId: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = workGroupLaunchQueues.get(chatSessionId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous.then(() => gate, () => gate);
+    workGroupLaunchQueues.set(chatSessionId, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (workGroupLaunchQueues.get(chatSessionId) === tail) {
+        workGroupLaunchQueues.delete(chatSessionId);
+      }
+    }
+  };
 
   const readMachines = async (): Promise<CloudMachinesResult> => {
     const result = await deps.machines.list();
@@ -1295,8 +1317,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         ? (approval.viaAdeMcp ? "mcp" : approval.viaCli ? "cli" : null)
         : null;
       const startCloudLaunch = async (madeByAgent: CloudAgentMaker | null) => {
-        let launchForStart = launch;
-        let plannedWorkGroup: { group: SessionWorkGroup; createdForParent: boolean } | null = null;
         const canInheritWorkGroup = !existing
           && !laneOnly
           && Boolean(launch.chat?.create)
@@ -1308,39 +1328,47 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           && !createWorkGroup?.explicitWorkGroup
           && !createWorkGroup?.explicitlyUngrouped
           && typeof deps.approvals?.planWorkGroup === "function";
-        if (canInheritWorkGroup && chatSessionId && launch.chat?.create) {
-          const isAutomation = await deps.approvals!.isAutomationRun(chatSessionId).catch((error: unknown) => {
-            logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
-            return true;
-          });
-          if (!isAutomation) {
-            plannedWorkGroup = await deps.approvals!.planWorkGroup!(chatSessionId, { originUrl: startArgs.originUrl }).catch((error: unknown) => {
-              logger.warn?.("cloud.lane_launch_work_group_plan_failed", { chatSessionId, error: getErrorMessage(error) });
-              return null;
+        const runStart = async () => {
+          let launchForStart = launch;
+          let plannedWorkGroup: { group: SessionWorkGroup; createdForParent: boolean } | null = null;
+          if (canInheritWorkGroup && chatSessionId && launch.chat?.create) {
+            const isAutomation = await deps.approvals!.isAutomationRun(chatSessionId).catch((error: unknown) => {
+              logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
+              return true;
             });
-            if (plannedWorkGroup?.group) {
-              launchForStart = {
-                ...launch,
-                chat: {
-                  ...launch.chat,
-                  create: { ...launch.chat.create, workGroup: plannedWorkGroup.group },
-                },
-              };
+            if (!isAutomation) {
+              plannedWorkGroup = await deps.approvals!.planWorkGroup!(chatSessionId, { originUrl: startArgs.originUrl }).catch((error: unknown) => {
+                logger.warn?.("cloud.lane_launch_work_group_plan_failed", { chatSessionId, error: getErrorMessage(error) });
+                return null;
+              });
+              if (plannedWorkGroup?.group) {
+                launchForStart = {
+                  ...launch,
+                  chat: {
+                    ...launch.chat,
+                    create: { ...launch.chat.create, workGroup: plannedWorkGroup.group },
+                  },
+                };
+              }
             }
           }
-        }
-        const started = await host.start({ ...startArgs, args: launchForStart, madeByAgent });
-        if (
-          started.created
-          && plannedWorkGroup?.createdForParent
-          && chatSessionId
-          && started.status.launch.phase !== "failed"
-          && started.status.launch.phase !== "cancelled"
-        ) {
-          await deps.approvals?.setParentWorkGroup?.(chatSessionId, plannedWorkGroup.group).catch((error: unknown) => {
-            logger.warn?.("cloud.lane_launch_parent_work_group_failed", { chatSessionId, error: getErrorMessage(error) });
-          });
-        }
+          const started = await host.start({ ...startArgs, args: launchForStart, madeByAgent });
+          if (
+            started.created
+            && plannedWorkGroup?.createdForParent
+            && chatSessionId
+            && started.status.launch.phase !== "failed"
+            && started.status.launch.phase !== "cancelled"
+          ) {
+            await deps.approvals?.setParentWorkGroup?.(chatSessionId, plannedWorkGroup.group).catch((error: unknown) => {
+              logger.warn?.("cloud.lane_launch_parent_work_group_failed", { chatSessionId, error: getErrorMessage(error) });
+            });
+          }
+          return started;
+        };
+        const started = canInheritWorkGroup && chatSessionId
+          ? await serializeWorkGroupLaunch(chatSessionId, runStart)
+          : await runStart();
         if (externalStarter) {
           rememberExternalLaunchStarter(launchId, externalStarter);
           rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);

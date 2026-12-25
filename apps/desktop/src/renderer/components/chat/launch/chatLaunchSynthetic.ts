@@ -92,9 +92,13 @@ export function selectKnownLaunchSessionIds(
   return ids;
 }
 
-export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): TerminalSessionSummary {
+export function buildChatLaunchSessionRow(
+  snapshot: ChatLaunchSnapshot,
+  pendingWorkGroup?: ChatLaunchRowSource["pendingWorkGroup"],
+): TerminalSessionSummary {
   const toolType = chatToolTypeForProvider(launchProvider(snapshot));
   const title = snapshot.title?.trim() || snapshot.prompt.displayText?.trim() || snapshot.prompt.text.trim() || "New chat";
+  const effectiveWorkGroup = pendingWorkGroup ? pendingWorkGroup.workGroup : snapshot.workGroup;
   return {
     id: snapshot.sessionId ?? snapshot.launchId,
     laneId: snapshot.laneId,
@@ -122,7 +126,7 @@ export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): Termina
     resumeMetadata: null,
     chatSessionId: null,
     ...(snapshot.modelId ? { modelId: snapshot.modelId as TerminalSessionSummary["modelId"] } : {}),
-    ...(snapshot.workGroup ? { workGroup: snapshot.workGroup } : {}),
+    ...(effectiveWorkGroup ? { workGroup: effectiveWorkGroup } : {}),
   };
 }
 
@@ -133,17 +137,21 @@ export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): Termina
  */
 export function mergeChatLaunchRows(
   sessions: TerminalSessionSummary[],
-  launches: readonly Pick<ChatLaunchRowSource, "snapshot" | "hostRow">[],
+  launches: readonly Pick<ChatLaunchRowSource, "snapshot" | "hostRow" | "pendingWorkGroup">[],
   knownIds?: ReadonlySet<string>,
 ): TerminalSessionSummary[] {
   if (launches.length === 0) return sessions;
   const present = new Set(sessions.map((session) => session.id));
   const additions: TerminalSessionSummary[] = [];
-  for (const { snapshot, hostRow } of launches) {
+  for (const { snapshot, hostRow, pendingWorkGroup } of launches) {
     const id = snapshot.sessionId ?? snapshot.launchId;
     if (present.has(id) || knownIds?.has(id)) continue;
     present.add(id);
-    additions.push(hostRow ?? buildChatLaunchSessionRow(snapshot));
+    if (hostRow) {
+      additions.push(pendingWorkGroup ? { ...hostRow, workGroup: pendingWorkGroup.workGroup } : hostRow);
+    } else {
+      additions.push(buildChatLaunchSessionRow(snapshot, pendingWorkGroup));
+    }
   }
   if (additions.length === 0) return sessions;
   return [...additions, ...sessions].sort((left, right) => {

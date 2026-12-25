@@ -6084,7 +6084,7 @@ async function requireChatHolding(
   return holder;
 }
 
-function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
+export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
   const local = localChatHolding(runtime);
   const localHasCards = Boolean(local && typeof local.chat.requestChatInput === "function");
   if (!localHasCards && !cloudCardChatLocator) return null;
@@ -6146,7 +6146,8 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
     },
     planWorkGroup: async (chatSessionId, { originUrl }) => {
       const holder = await chatHolding(chatSessionId);
-      // Personal chats and bots scopes have no project root: don't group them with a project's cloud lane.
+      // Skip scopes with no project root; personal chat runtimes use a non-git
+      // state root and are excluded by the origin / same-project check below.
       if (!holder?.projectRoot) return null;
       const launchOrigin = originUrl ? normalizeGitRemoteIdentity(originUrl) : null;
       const holderOriginRaw = readGitOriginUrl(holder.projectRoot);
