@@ -66,7 +66,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
             return await new Promise(() => {});
           }
           if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
-          if (body.kind !== "typing") sent.push(body);
+          // The server sends a key once, however often it is asked.
+          if (body.kind !== "typing" && !sent.some((other) => "key" in other && "key" in body && other.key === body.key)) sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
       }) as never,
@@ -89,10 +90,13 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     sent, open, chat, held, account, line,
     texting: () => texting,
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
-    /** A text or tap arrives; the row changes stamp, which reconnects and drains. */
+    /** A text or tap arrives; the row goes and comes back, which reconnects and drains. */
     async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
       held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
-      row = { botId: SCOUT, at: String(at += 1) };
+      const same = row ?? { botId: SCOUT, at: String(at) };
+      row = null;
+      texting.refresh();
+      row = same;
       texting.refresh();
       await vi.waitFor(() => expect(held.size).toBe(0));
     },
@@ -107,6 +111,14 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     },
     emit: (...events: Array<Record<string, unknown>>) => {
       for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
+    },
+    off() {
+      row = null;
+      texting.refresh();
+    },
+    setUpAgain() {
+      row = { botId: SCOUT, at: String(at += 1) };
+      texting.refresh();
     },
     /** `within`: only the service starts again, in the same run of DAEX. */
     restart({ within = false } = {}) {
@@ -363,13 +375,41 @@ describe("texting a scout from its home computer", () => {
     await quiet();
     expect(scout.words().slice(4)).toEqual([]);
 
+    // So does the answer to a message they send while DAEX makes room, whether Claude or DAEX holds it until then, also
+    // when the texting service starts again meanwhile.
+    const app = (steerId: string, deliveryState: string) => ({ ...inApp, steerId, deliveryState });
+    const claudeStarts = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
+    await scout.arrive({ id: "t9", text: "once more" });
+    scout.emit(read("t9"), done("turn-13", "failed"), starts, app("a1", "inline"), done("turn-14"));
+    scout.restart({ within: true });
+    scout.emit(claudeStarts("a1"), starts, text("App answer.", "m5"), done("turn-15"));
+    await scout.arrive({ id: "t10", text: "once more" });
+    scout.emit(read("t10"), done("turn-16", "failed"), starts, app("a2", "queued"), done("turn-17"));
+    scout.emit(app("a2", "delivered"), starts, text("App answer.", "m6"), done("turn-18"));
+    await quiet();
+    expect(scout.words().slice(4)).toEqual([]);
+    // One that joins a retry doesn't take the text's answer away.
+    await scout.arrive({ id: "t11", text: "once more" });
+    scout.emit(read("t11"), done("turn-19", "failed"), starts, app("a3", "inline"), claudeStarts("a3"), text("Both done.", "m7"), done("turn-20"));
+    await quiet();
+    expect(scout.words().slice(4)).toEqual(["Both done."]);
+
     // The same, with a text still in the queue of a Claude that lives on: it is answered, and nothing was missed.
     await scout.arrive({ id: "t6", text: "read it all" });
     await scout.arrive({ id: "t7", text: "just the title" });
     scout.emit(read("t6"), ...joins("t7", "s7"), done("turn-7", "failed"), starts, { type: "context_compact", trigger: "manual" }, done("turn-8"));
     scout.emit({ type: "command_lifecycle", commandUuid: "u-s7", steerId: "s7", status: "started" }, starts, text("Moss.", "m3"), done("turn-9"));
     await quiet();
-    expect(scout.words().slice(4)).toEqual(["Moss."]);
+    expect(scout.words().slice(5)).toEqual(["Moss."]);
+
+    // Texting goes off in the wait: nothing is texted any more, nor once it is set up again.
+    await scout.arrive({ id: "t12", text: "last one" });
+    scout.emit(read("t12"), done("turn-21", "failed"));
+    scout.off();
+    await quiet();
+    scout.setUpAgain();
+    await quiet();
+    expect(scout.words().slice(6)).toEqual([]);
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
