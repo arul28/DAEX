@@ -200,16 +200,25 @@ jobs:
       # dispatched run invokes gitleaks directly with the same pinned version
       # the action uses. --log-opts limits the walk to this branch's own
       # commits, matching what a pull_request run would scan.
-      - name: Scan this branch's own commits
-        if: github.event_name == 'workflow_dispatch'
+      #
+      # A push to main scans the last three days of main. The action would scan
+      # only that push, and a push whose run is replaced by a newer one (see
+      # `concurrency`) would never be scanned.
+      - name: Scan this branch's own commits, or main's last three days
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          git fetch --no-tags origin main
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            range="--since=3.days HEAD"
+          else
+            git fetch --no-tags origin main
+            range="origin/main..HEAD"
+          fi
           curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz" \
             | tar -xz gitleaks
-          ./gitleaks detect --redact -v --exit-code=2 --log-opts="origin/main..HEAD"
+          ./gitleaks detect --redact -v --exit-code=2 --log-opts="$range"
       - uses: gitleaks/gitleaks-action@v3
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
