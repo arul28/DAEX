@@ -746,7 +746,9 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
   ): Promise<RemoteProjectRecord> => {
     const chat = caller.chatSessionId;
     if (!origin || !chat) return picked;
-    const candidates = records.filter((record) => record.exists !== false && holdsRepositoryVia(record, origin, aliases));
+    // Never a linked worktree: only its own id, path or name picks one (`resolveProject`).
+    const candidates = records.filter((record) =>
+      record.exists !== false && !isLinkedWorktree(record) && holdsRepositoryVia(record, origin, aliases));
     if (candidates.length < 2) return picked;
     const key = `${machine.machineKey}\u0000${origin}\u0000${chat}`;
     const kept = candidates.find((record) => record.projectId === checkoutPicks.get(key));
