@@ -1,7 +1,7 @@
 import type { AgentChatUsageLimitResume, SessionSettleOverride, TerminalRuntimeState, TerminalSessionStatus, TerminalSessionSummary, TerminalToolType } from "../../shared/types";
 import {
   backgroundWorkFromSummary,
-  canonicalSessionState,
+  canonicalStateFromSummary,
   canonicalStatusBucket,
   isSessionFiledAsSnoozed,
   type CanonicalSessionState,
@@ -178,24 +178,7 @@ export function canonicalInputFromSummary(
 }
 
 export function sessionCanonicalUiState(session: SessionCanonicalUiInput): CanonicalSessionState {
-  return canonicalSessionState({
-    status: session.status,
-    runtimeState: session.runtimeState ?? null,
-    toolType: session.toolType ?? null,
-    pendingInputItemId: session.pendingInputItemId ?? null,
-    attentionSource: session.attentionSource ?? null,
-    lastOutputPreview: session.lastOutputPreview,
-    lastActivityAt: session.lastActivityAt ?? null,
-    exitCode: session.exitCode ?? null,
-    settledAt: session.settledAt ?? null,
-    settleOverride: session.settleOverride ?? null,
-    attentionRequestedAt: session.attentionRequestedAt ?? null,
-    lastTurnFailedAt: session.lastTurnFailedAt ?? null,
-    backgroundWork: backgroundWorkFromSummary(session),
-    prWatchActive: Boolean(session.activePrWatch),
-    nowMs: session.nowMs,
-    isChatTool: isChatToolType,
-  });
+  return canonicalStateFromSummary(session, session.nowMs);
 }
 
 /**

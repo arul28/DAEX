@@ -94,6 +94,16 @@ final class FilesTreeModel: ObservableObject {
     states[workspaceId, default: WorkspaceState()].listings.merge(saved) { current, _ in current }
   }
 
+  /// A workspace's id changed: its tree is the same one, asked again as `now`.
+  func move(_ old: String, to now: String) {
+    guard var state = states.removeValue(forKey: old) else { return }
+    state.fetched = []
+    state.loading = []
+    states[now] = state
+    if workspaceId == old { workspaceId = now }
+    publish()
+  }
+
   // MARK: The place
 
   /// Where the workspace's tree is scrolled to.

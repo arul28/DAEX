@@ -625,6 +625,10 @@ struct LaneShareHeaderState: Equatable {
 
 extension SyncService {
   /// The header state of a chat's lane, from the last list its machine gave.
+  func laneShareHeaderState(for lane: LaneShareChatLane) -> LaneShareHeaderState? {
+    laneShareHeaderState(laneId: lane.laneId, laneName: lane.name, isPrimary: lane.isPrimary)
+  }
+
   func laneShareHeaderState(laneId: String, laneName: String, isPrimary: Bool? = nil) -> LaneShareHeaderState? {
     let resolvedPrimary = isPrimary ?? laneShareLaneIsPrimary(laneId: laneId, laneName: laneName, loaded: nil)
     guard let target = laneShareTarget(laneId: laneId, laneName: laneName, isPrimary: resolvedPrimary) else { return nil }

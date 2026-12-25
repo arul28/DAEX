@@ -8262,6 +8262,17 @@ struct LaneListSnapshot: Codable, Identifiable, Equatable {
   var runtime: LaneRuntimeSummary
   var conflictStatus: ConflictStatus?
   var stateSnapshot: LaneStateSnapshotSummary?
+  /// The checkout another machine's row came from (its project id there). Set
+  /// by the phone (`LaneRemoteMachinesModel`); a machine never sends it.
+  var checkoutProjectId: String? = nil
+  /// That checkout's folder, when it is the machine's second one.
+  var copyFolder: String? = nil
+
+  /// Its machine's name, with the folder of a second copy there.
+  func placeName(_ machineName: String?) -> String? {
+    guard let copyFolder else { return machineName }
+    return machineName.map { "\($0) (\(copyFolder))" } ?? copyFolder
+  }
 }
 
 struct LaneDetailPayload: Codable, Equatable {
@@ -8440,6 +8451,10 @@ struct FilesWorkspace: Codable, Identifiable, Equatable {
   /// The machine of a lane workspace on another machine (in memory only; the
   /// id is that lane's namespaced id). Nil for this machine's workspaces.
   var machineName: String? = nil
+  /// The copy of the project that lane is in: its project id on that machine,
+  /// and its folder when it is a machine's second one. In memory only.
+  var checkoutProjectId: String? = nil
+  var copyFolder: String? = nil
 
   init(
     id: String,
@@ -8449,7 +8464,9 @@ struct FilesWorkspace: Codable, Identifiable, Equatable {
     branchRef: String? = nil,
     rootPath: String,
     isReadOnlyByDefault: Bool,
-    machineName: String? = nil
+    machineName: String? = nil,
+    checkoutProjectId: String? = nil,
+    copyFolder: String? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -8459,6 +8476,8 @@ struct FilesWorkspace: Codable, Identifiable, Equatable {
     self.rootPath = rootPath
     self.isReadOnlyByDefault = isReadOnlyByDefault
     self.machineName = machineName
+    self.checkoutProjectId = checkoutProjectId
+    self.copyFolder = copyFolder
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -12185,6 +12204,7 @@ struct MacDesktopStreamSubscribeResult: Codable, Equatable {
   var orderedInput: Bool?
   var liveDrag: Bool?
   var displayMode: String?
+  var displayUnchanged: Bool?
   var canSetCursor: Bool?
   var systemAudioEnabled: Bool?
   var ok: Bool

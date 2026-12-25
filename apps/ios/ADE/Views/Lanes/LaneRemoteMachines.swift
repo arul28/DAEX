@@ -21,8 +21,8 @@ final class LaneRemoteMachinesModel: ObservableObject {
     let machineKey: String
     let name: String
     /// The project id and root of the repository's main checkout on that
-    /// machine, where a new lane goes. A listed lane can be in another one
-    /// (`SyncService.remoteLaneRepo(laneId:)`).
+    /// machine, where a new lane goes. A listed lane can be in another one:
+    /// `LaneListSnapshot.checkoutProjectId` says which.
     let projectId: String
     let rootPath: String?
     let isLive: Bool
@@ -63,6 +63,9 @@ final class LaneRemoteMachinesModel: ObservableObject {
   /// A computer that left the list, as it was last listed: its lane page that
   /// is open stays as it is.
   private var leftMachines: [String: MachineLanes] = [:]
+  /// By a listed lane id that names no checkout: the one it was in. Another
+  /// copy with the same lane can come later, and then no row has that id.
+  private var listedCheckouts: [String: String] = [:]
   /// The last answer of each machine: shown while a read runs, after it fails,
   /// and while the machine's link is down.
   /// Keyed by the checkout's `id`: a read belongs to one machine's checkout.
@@ -137,15 +140,19 @@ final class LaneRemoteMachinesModel: ObservableObject {
   /// roster name this one: it is gone. A machine that is away can be out of the
   /// list with a last answer that has the lane.
   func hasAnswered(without laneId: String, sync: SyncService) -> Bool {
-    guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey else { return false }
+    guard let remote = workParseRemoteLaneId(laneId) else { return false }
+    let machineKey = remote.machineKey
     let answers = lastRead.filter { $0.key.hasPrefix("\(machineKey)|") }
     guard !answers.isEmpty else { return false }
     // The lane can be in any of its checkouts, so each of them has to answer.
+    // One the id names is the only one that has to; a copy that is gone has none.
+    let named = remote.checkoutProjectId
     let checkouts = (sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject())
-      .filter { $0.machineKey == machineKey }
+      .filter { $0.machineKey == machineKey && (named == nil || $0.projectId == named) }
     guard checkouts.allSatisfy({ answers[$0.id] != nil }) else { return false }
-    let named = answers.values.flatMap { $0 } + checkouts.flatMap(laneRemoteRosterSnapshots)
-    return !laneSnapshotsWithoutCloudMainCheckout(named, machineKey: machineKey, sync: sync).contains { $0.lane.id == laneId }
+    let known = checkouts.flatMap { (answers[$0.id] ?? []) + laneRemoteRosterSnapshots($0) }
+    return !laneSnapshotsWithoutCloudMainCheckout(known, machineKey: machineKey, sync: sync)
+      .contains { workParseRemoteLaneId($0.lane.id)?.laneId == remote.laneId }
   }
 
   /// What this phone already knows about every listed machine, with no request.
@@ -175,9 +182,42 @@ final class LaneRemoteMachinesModel: ObservableObject {
   /// A lane's row and its computer: also of a computer that left the list.
   func lane(_ laneId: String) -> (machine: MachineLanes, snapshot: LaneListSnapshot)? {
     for machine in machines + Array(leftMachines.values) {
-      if let snapshot = machine.snapshots.first(where: { $0.lane.id == laneId }) { return (machine, snapshot) }
+      if let snapshot = row(laneId, in: machine) { return (machine, snapshot) }
     }
     return nil
+  }
+
+  /// The row of a lane in its computer's list. A lane's id names its checkout
+  /// only while another copy there has a lane with that id, so an id kept from
+  /// before one came or went finds the same copy's row, never the other one's.
+  private func row(_ laneId: String, in machine: MachineLanes) -> LaneListSnapshot? {
+    guard let remote = workParseRemoteLaneId(laneId), remote.machineKey == machine.machineKey else { return nil }
+    if let exact = machine.snapshots.first(where: { $0.lane.id == laneId }) { return exact }
+    let sameLane = machine.snapshots.filter { workParseRemoteLaneId($0.lane.id)?.laneId == remote.laneId }
+    guard let checkout = remote.checkoutProjectId ?? listedCheckouts[laneId] else {
+      return sameLane.count == 1 ? sameLane[0] : nil
+    }
+    return sameLane.first { $0.checkoutProjectId == checkout }
+  }
+
+  /// The id a listed computer's list has now for a lane that was listed before:
+  /// one still open, or whose id names its copy.
+  func listedId(_ laneId: String) -> String? {
+    guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
+          let machine = machines.first(where: { $0.machineKey == machineKey }) else { return nil }
+    return row(laneId, in: machine)?.lane.id
+  }
+
+  /// The rows a lane id that names no copy can mean, on the computer it names,
+  /// else on the first one that lists the lane. Two are two copies there.
+  func rows(ofLane laneId: String) -> [LaneListSnapshot] {
+    let named = workParseRemoteLaneId(laneId)
+    guard named?.checkoutProjectId == nil else { return [] }
+    let plainId = named?.laneId ?? laneId
+    return machines.lazy
+      .filter { named == nil || $0.machineKey == named?.machineKey }
+      .map { machine in machine.snapshots.filter { workParseRemoteLaneId($0.lane.id)?.laneId == plainId } }
+      .first { !$0.isEmpty } ?? []
   }
 
   /// Built from the machines as they are now: the project or the fleet may
@@ -185,7 +225,12 @@ final class LaneRemoteMachinesModel: ObservableObject {
   /// no listed one.
   private func show(sync: SyncService, fleet: MachineFleet, failures: [String: String]) {
     var next: [MachineLanes] = []
-    for repo in shownRepos(sync: sync, fleet: fleet) {
+    let repos = shownRepos(sync: sync, fleet: fleet)
+    let ids = sync.copyLaneIds(of: repos) { [lastRead] repo in
+      (lastRead[repo.id] ?? []).compactMap { workParseRemoteLaneId($0.lane.id)?.laneId }
+    }
+    let folders = ProjectCopyMachine.secondCopyFolders(of: repos, focusedMachineKey: sync.focusedMachineKey)
+    for repo in repos {
       let isFocused = repo.machineKey == sync.focusedMachineKey
       let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
       let isLive = isFocused ? sync.isFocusedAndLive(repo.machineKey) : machine?.state == .live
@@ -200,14 +245,17 @@ final class LaneRemoteMachinesModel: ObservableObject {
         guard let rosterLaneId = workParseRemoteLaneId(snapshot.lane.id)?.laneId else { return snapshot }
         var next = snapshot
         next.runtime = laneRuntimeByHubRule(snapshot.runtime, rosterLaneId: rosterLaneId, chats: chats[rosterLaneId] ?? [])
+        next.checkoutProjectId = repo.projectId
+        next.copyFolder = folders[repo.id]
+        next.lane.id = ids.laneId(snapshot.lane.id, in: repo)
+        if next.lane.id == snapshot.lane.id { listedCheckouts[next.lane.id] = repo.projectId }
         return next
       }
       LaneEdits.shared.settle(with: snapshots)
       // Another checkout of a listed machine: its lanes join that entry. A lane
-      // id both name is the first one's, where a command for it goes too.
+      // id both have names its checkout in each row (`SyncCopyLaneIds`).
       if let index = next.firstIndex(where: { $0.machineKey == repo.machineKey }) {
-        let listed = Set(next[index].snapshots.map(\.lane.id))
-        next[index].snapshots += snapshots.filter { !listed.contains($0.lane.id) }
+        next[index].snapshots += snapshots
         if next[index].error == nil { next[index].error = failures[repo.id] }
         continue
       }
@@ -260,6 +308,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
     lastRead = ScreenMemory.shared.value(Self.memoryKey, scope: scope) ?? [:]
     readMachines = []
     leftMachines = [:]
+    listedCheckouts = [:]
     if !machines.isEmpty { machines = [] }
     if hasRead { hasRead = false }
   }

@@ -1940,12 +1940,17 @@ extension WorkProjectViewState {
 }
 
 extension WorkProjectViewState {
-  /// The same view after `machineKey` became the focused computer: its lanes
-  /// lose the computer from their ids, and in the Machine filter it is the
-  /// primary one.
-  func rekeyed(forFocusedMachine machineKey: String) -> WorkProjectViewState {
+  /// The same view after `machineKey` became the focused computer: the open
+  /// project's lanes lose the computer from their ids, and in the Machine
+  /// filter it is the primary one. The lanes of its other checkouts
+  /// (`isLaneOfOtherCheckout`) keep naming it, as their rows do.
+  func rekeyed(
+    forFocusedMachine machineKey: String,
+    isLaneOfOtherCheckout: (String) -> Bool
+  ) -> WorkProjectViewState {
     func plain(_ laneId: String) -> String {
-      guard let lane = workParseRemoteLaneId(laneId), lane.machineKey == machineKey else { return laneId }
+      guard let lane = workParseRemoteLaneId(laneId), lane.machineKey == machineKey,
+            !isLaneOfOtherCheckout(laneId) else { return laneId }
       return lane.laneId
     }
     var next = self

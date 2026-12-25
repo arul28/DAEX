@@ -311,6 +311,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       const result = await session.driver.request("physical.stream.stop");
       if (result.width != null && !session.ended) {
         session.geometry = geometryOf(result);
+        if (session.displayMode) {
+          session.displayMode = result.displayMode === "virtual" ? "virtual" : "shared";
+        }
         onChanged(session.id, session.geometry);
       }
     } catch (error) {
@@ -504,7 +507,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     const next = {
       holderId,
       label: label ?? previous?.label ?? null,
-      grantedAtMs: held ? previous!.grantedAtMs : at,
+      grantedAtMs: held && previous ? previous.grantedAtMs : at,
       expiresAtMs: at + MAC_DESKTOP_LEASE_TTL_MS,
     };
     // Before the request, so a second device cannot take it in between.
@@ -530,7 +533,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       throw error;
     }
     if (session.ended || session.lease !== next) refuse(CODES.sessionNotFound, "That screen is no longer shared.");
-    return leaseState(session)!;
+    const state = leaseState(session);
+    if (!state) refuse(CODES.leaseRequired, "Take control of this screen first.");
+    return state;
   };
 
   async function capability(): Promise<MachineDesktopPhysicalCapability> {
@@ -646,24 +651,33 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       });
     },
 
-    displayMode(id: string) {
-      return requireLive(id).displayMode;
+    displayMode(id: string): "virtual" | "shared" | undefined {
+      return live?.id === id && !live.ended && live.streaming && live.owners.size > 0 ? live.displayMode : undefined;
     },
 
-    async changeDisplay(id: string, subscriptionId: string, sink: MacDesktopSyncStreamSink, holder: string, fit?: MachineDesktopFitSize) {
+    async changeDisplay(
+      id: string,
+      subscriptionId: string,
+      connectionId: string,
+      holder: string,
+      fit?: MachineDesktopFitSize,
+    ): Promise<{ unchanged: boolean }> {
       const session = requireLive(id);
-      const owner = macDesktopSubscriptionKey(sink.connectionId, subscriptionId);
+      const owner = macDesktopSubscriptionKey(connectionId, subscriptionId);
       return queued(session, async () => {
         requireLive(id);
-        requireConsent(true);
+        if (requireConsent(true).accountOwnerUserId !== session.accountOwnerUserId) {
+          refuse(CODES.physicalNotAllowed, "Screen sharing access changed.");
+        }
         if (!session.streaming || !session.displayMode || session.geometry.locked) {
           refuse(CODES.fitUnsupported, "This screen cannot change display modes.");
         }
         if (!session.owners.has(owner) || leaseState(session)?.holderId !== holder) {
           refuse(CODES.leaseRequired, "Take control to resize this display.");
         }
-        if (fit && session.displayMode === "virtual" && session.geometry.width === fit.width && session.geometry.height === fit.height) {
-          return session.displayMode;
+        if ((fit && session.displayMode === "virtual" && session.geometry.width === fit.width && session.geometry.height === fit.height) ||
+            (!fit && session.displayMode === "shared")) {
+          return { unchanged: true };
         }
         const next = await send(session, "physical.stream.display", { holderId: holder, ...(fit ? { fit } : {}) });
         requireLive(id);
@@ -673,7 +687,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
         // at stream start would hit the old physical monitor fit path.
         session.fit = !windows && session.displayMode === "virtual" ? fit : undefined;
         onChanged(id, session.geometry);
-        return session.displayMode;
+        return { unchanged: next.displayUnchanged === true };
       });
     },
 
@@ -799,13 +813,23 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           const reason = typeof event.reason === "string" ? event.reason : "";
           endedByItself(session, ENDED_REASONS[reason] ?? "error", typeof event.message === "string" ? event.message : null);
         } else if (event.event === "physical.changed") {
-          const wasLocked = session.geometry.locked;
+          const prev = session.geometry;
+          const wasLocked = prev.locked;
           try {
             session.geometry = geometryOf(event);
           } catch {
             return;
           }
-          if (windows && session.displayMode && (event.displayMode === "shared" || session.geometry.locked)) {
+          // The Windows helper omits `displayMode` on `physical.changed` snapshots when
+          // an unlocked monitor restores or resizes manually; treat any resize out of
+          // virtual mode as returning to shared mode so status stays accurate.
+          if (
+            windows && session.displayMode && (
+              event.displayMode === "shared"
+              || session.geometry.locked
+              || (session.displayMode === "virtual" && (prev.width !== session.geometry.width || prev.height !== session.geometry.height))
+            )
+          ) {
             session.displayMode = "shared";
           }
           const granted = session.geometry.accessibilityGranted;

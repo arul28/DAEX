@@ -516,10 +516,11 @@ struct WorkAutoHandoffSheet: View {
   @State private var errorMessage: String?
 
   /// Lanes a rule may hand off into. `lanes` is the focused project's list,
-  /// so for a chat on another machine none of them exist where the rule runs:
+  /// so for a chat in another checkout none of them exist where the rule runs:
   /// that chat offers no "Another lane" choice (the other targets need no id).
   private var laneOptions: [LaneSummary] {
-    if syncService.isRemoteMachineChat(sessionId: subject.sessionId) { return [] }
+    if syncService.isRemoteMachineChat(sessionId: subject.sessionId)
+      || syncService.isLaneOfOtherCheckout(subject.laneId) { return [] }
     return lanes.filter { $0.id != subject.laneId }
   }
 

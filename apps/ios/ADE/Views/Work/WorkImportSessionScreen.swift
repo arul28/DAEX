@@ -131,6 +131,9 @@ struct WorkImportSessionScreen: View {
   // The machine being browsed.
   @State private var sourceKey: String?
   @State private var remoteLanes: [LaneSummary] = []
+  /// The checkout `remoteLanes` were read from here. Nil for the lanes the
+  /// screen was opened with: their ids say.
+  @State private var remoteLanesRepo: WorkRemoteMachineRepo?
   @State private var remoteLanesLoading = false
   @State private var sourceError: String?
 
@@ -174,12 +177,19 @@ struct WorkImportSessionScreen: View {
     return options.first { $0.machineKey == sourceKey } ?? options[0]
   }
 
-  private var remoteRepo: WorkRemoteMachineRepo? {
-    sourceKey.flatMap { syncService.remoteLaneRepo(machineKey: $0) }
+  /// The checkout the scan reads: the one whose lanes are listed, else the one
+  /// with the lane it is asked about, and the machine's main one until a lane is
+  /// known. Nil for the open project, also when the machine being browsed became
+  /// the focused one.
+  private func scannedRepo() throws -> WorkRemoteMachineRepo? {
+    guard let sourceKey else { return nil }
+    if let remoteLanesRepo { return remoteLanesRepo }
+    if let originLaneId { return try syncService.laneRepo(laneId: originLaneId) }
+    return sourceKey == syncService.focusedMachineKey ? nil : try syncService.requireRemoteLaneRepo(machineKey: sourceKey)
   }
 
   private var source: WorkImportSource {
-    guard let sourceKey, let repo = remoteRepo else { return .primary }
+    guard let sourceKey, let repo = try? scannedRepo() else { return .primary }
     return WorkImportSource(machineKey: sourceKey, markedProjectId: repo.markedProjectId, rootPath: repo.rootPath)
   }
 
@@ -192,7 +202,10 @@ struct WorkImportSessionScreen: View {
 
   /// The prompt box's lane, while its own machine is the one being browsed.
   private var openedLaneId: String? {
-    sourceKey == machineKey ? lane.id : nil
+    guard sourceKey == machineKey else { return nil }
+    // Read again here, its id can name its checkout.
+    guard remoteLanesRepo != nil, let plainId = workParseRemoteLaneId(lane.id)?.laneId else { return lane.id }
+    return remoteLanes.first { workParseRemoteLaneId($0.id)?.laneId == plainId }?.id ?? lane.id
   }
 
   /// The lane the scan is asked about: the prompt box's lane, or the primary
@@ -892,6 +905,7 @@ struct WorkImportSessionScreen: View {
     confirmingKey = nil
     importError = nil
     remoteLanes = []
+    remoteLanesRepo = nil
     if let key = option.machineKey {
       Task { await loadRemoteLanes(machineKey: key) }
     }
@@ -911,7 +925,9 @@ struct WorkImportSessionScreen: View {
     defer { if sourceKey == machineKey { remoteLanesLoading = false } }
     let live = await syncService.machineFleet?.connect(machineKey: machineKey, wake: false) ?? false
     guard sourceKey == machineKey else { return }
-    guard let repo = syncService.remoteLaneRepo(machineKey: machineKey) else {
+    // Back on the prompt box's machine: its lane's own checkout.
+    let openedRepo = machineKey == self.machineKey ? syncService.remoteLaneRepo(laneId: lane.id) : nil
+    guard let repo = openedRepo ?? syncService.remoteLaneRepo(machineKey: machineKey) else {
       sourceError = "That machine has no checkout of this project."
       return
     }
@@ -925,7 +941,8 @@ struct WorkImportSessionScreen: View {
         timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
       )
       guard sourceKey == machineKey else { return }
-      remoteLanes = snapshots.map(\.lane).filter { $0.archivedAt == nil }
+      remoteLanesRepo = repo
+      remoteLanes = syncService.pickerLanes(snapshots.map(\.lane), in: repo)
       if remoteLanes.isEmpty { sourceError = "\(repo.machineName) has no lanes in this project." }
     } catch {
       guard sourceKey == machineKey else { return }
@@ -1021,10 +1038,9 @@ struct WorkImportSessionScreen: View {
 
   // MARK: - Import
 
-  /// The chat lives on the machine it was imported on: its reads, sends and
+  /// The chat lives in the checkout it was imported into: its reads, sends and
   /// stream go there.
-  private func adoptChatScope(sessionId: String) {
-    guard let repo = remoteRepo else { return }
+  private func adoptChatScope(sessionId: String, in repo: WorkRemoteMachineRepo) {
     syncService.setRemoteMachineChatScope(
       sessionId: sessionId,
       machineKey: repo.machineKey,
@@ -1044,6 +1060,9 @@ struct WorkImportSessionScreen: View {
     importError = nil
     defer { importingSessionId = nil }
     do {
+      // The checkout the import goes to, which holds the lane. A lane two
+      // copies list is refused here, before anything is sent.
+      let repo = try syncService.laneRepo(laneId: laneId)
       let result = try await syncService.importExternalSession(
         provider: session.provider,
         sessionId: session.id,
@@ -1052,7 +1071,7 @@ struct WorkImportSessionScreen: View {
         mode: action.mode
       )
       if result.kind == "chat", let chatSessionId = result.chatSessionId {
-        adoptChatScope(sessionId: chatSessionId)
+        if let repo { adoptChatScope(sessionId: chatSessionId, in: repo) }
         let chatSummary: AgentChatSessionSummary
         if let returnedSummary = result.chatSummary {
           chatSummary = returnedSummary
@@ -1116,8 +1135,9 @@ struct WorkImportSessionScreen: View {
 
     if kind == "chat" {
       ADEHaptics.medium()
-      adoptChatScope(sessionId: sessionId)
       do {
+        // The checkout that was scanned, whose records name this chat.
+        if let repo = try scannedRepo() { adoptChatScope(sessionId: sessionId, in: repo) }
         let summary = try await syncService.fetchChatSummary(sessionId: sessionId)
         syncService.cacheChatSummary(summary)
         await onChatImported(summary)

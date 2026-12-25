@@ -117,6 +117,9 @@ struct ThreadCommentOutboxSession {
   var tasks: [UUID: Task<Void, Never>] = [:]
   var retryTask: Task<Void, Never>?
   var retryAttempt = 0
+  /// A send woke the chat's computer, and its list has not come since: `host`
+  /// may miss a guest's edit or another device's send.
+  var unreadSinceWake = false
 
   var hasUnsyncedWork: Bool {
     !changes.isEmpty || !deletedClientIds.isEmpty || locals.contains { $0.failure == nil }
@@ -464,7 +467,9 @@ extension SyncService {
     let sessionId = sending.sessionId
     let intendedIds = Set(sending.comments.map(\.id))
     // One the host refused since the tap is no longer pending, and still stops the send below.
+    // A read that failed after the last wake is owed too.
     guard hasPendingThreadCommentSync(sessionId: sessionId)
+      || threadCommentSession(sessionId).unreadSinceWake
       || threadCommentSession(sessionId).locals.contains(where: { intendedIds.contains($0.comment.id) })
     else { return }
     if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
@@ -502,9 +507,41 @@ extension SyncService {
       let hostClientId: String? = host.map(\.clientId) ?? change.clientId
       return hostSends && hostClientId == nil
     }
-    guard session.locals.contains(where: { intendedIds.contains($0.comment.id) }) || hasBlockingChange
-    else { return }
-    throw threadCommentUserError(
+    if session.locals.contains(where: { intendedIds.contains($0.comment.id) }) || hasBlockingChange {
+      throw threadCommentsUnsyncedError()
+    }
+    // Still no link: the send wakes it again, and reads the comments then.
+    if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil { return }
+    try await readThreadCommentsAfterWake(sessionId: sessionId)
+  }
+
+  func noteThreadCommentsUnreadAfterWake(sessionId: String) {
+    mutateThreadCommentSession(sessionId) { $0.unreadSinceWake = true }
+  }
+
+  /// A send that woke the chat's computer reads its comments before
+  /// `confirmThreadCommentsForSend`, unless the computer's own list came first.
+  /// The host skips a comment that changed without a word, so an unread list
+  /// stops the send.
+  func readThreadCommentsAfterWake(sessionId: String) async throws {
+    // A live update or a save can overtake a read, and a chat snapshot can bring the list first.
+    for _ in 0..<3 where threadCommentSession(sessionId).unreadSinceWake {
+      do {
+        try await refreshThreadComments(sessionId: sessionId)
+      } catch {
+        guard threadCommentSession(sessionId).unreadSinceWake else { return }
+        threadCommentLog.error("read after wake failed: \(error.localizedDescription, privacy: .public)")
+        CrashReporting.capture(error, context: ["area": "thread-comments.wake-read"])
+        throw threadCommentsUnsyncedError()
+      }
+    }
+    guard threadCommentSession(sessionId).unreadSinceWake else { return }
+    threadCommentLog.error("read after wake showed no list session=\(sessionId, privacy: .public)")
+    throw threadCommentsUnsyncedError()
+  }
+
+  private func threadCommentsUnsyncedError() -> NSError {
+    threadCommentUserError(
       17,
       "Your comments couldn’t finish syncing to the chat’s computer yet, so nothing was sent. Try Send again in a moment."
     )
@@ -539,6 +576,7 @@ extension SyncService {
       uniquingKeysWith: { first, _ in first }
     )
     mutateThreadCommentSession(sessionId) { session in
+      session.unreadSinceWake = false
       for (commentId, change) in session.changes where !session.working.contains(commentId) {
         if let host = hostById[commentId], !change.isStale(for: host), !change.isApplied(to: host) {
           session.changes[commentId]?.clientId = host.clientId
@@ -1059,20 +1097,23 @@ extension SyncService {
     }
   }
 
-  func refreshThreadComments(sessionId: String, retryOnChange: Bool = false) async throws {
-    guard supportsThreadComments(sessionId: sessionId) else { return }
+  /// True when the host's list was read and shown.
+  @discardableResult
+  func refreshThreadComments(sessionId: String, retryOnChange: Bool = false) async throws -> Bool {
+    guard supportsThreadComments(sessionId: sessionId) else { return false }
     let thread = chatThreadKey(for: sessionId)
     let startedAt = threadCommentsWriteVersion[sessionId, default: 0]
     let response = try await sendThreadCommentCommand("listThreadComments", sessionId: sessionId, args: [:])
-    guard chatThreadKey(for: sessionId) == thread, response is [Any] else { return }
+    guard chatThreadKey(for: sessionId) == thread, response is [Any] else { return false }
     // A live update or local save won the race. A save may have appended
     // to the pre-send list, so check once more without dropping the save.
     guard threadCommentsWriteVersion[sessionId, default: 0] == startedAt else {
       if retryOnChange, !threadComments(sessionId: sessionId).isEmpty {
-        try await refreshThreadComments(sessionId: sessionId)
+        return try await refreshThreadComments(sessionId: sessionId)
       }
-      return
+      return false
     }
     applyHostThreadComments(decodeThreadComments(response), sessionId: sessionId)
+    return true
   }
 }
