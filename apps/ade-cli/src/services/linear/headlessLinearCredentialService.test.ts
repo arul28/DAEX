@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { ACCOUNT_VAULT_NO_REVISION } from "../../../../desktop/src/shared/types/accountVault";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 import { findProjectHome } from "../projects/projectHome";
 import { openLocalProjectHome } from "../projects/projectRegistry";
@@ -412,7 +413,7 @@ describe("headless Linear credential service", () => {
       fs.writeFileSync(path.join(root, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/renamed.git\n');
       openLocalProjectHome(root, null);
       /** `absent`: what a computer knows while `userId` is null. */
-      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true, takesSignIns: true as boolean | string };
+      const account = { userId: "user_ada" as string | null, absent: undefined as string | null | undefined, takesRemovals: true, takesSignIns: true as boolean | string, sync: (_options?: { maxAgeMs?: number }): "ready" | null => null };
       const items = new Map<string, { value: string | null; refreshOwner: string | null; updatedAt: string; revision: string }>();
       const save = (scope: string, value: string | null, refreshOwner: string | null = null) => {
         items.set(scope, { value, refreshOwner, updatedAt: new Date().toISOString(), revision: `r${items.size}-${Date.now()}` });
@@ -427,7 +428,7 @@ describe("headless Linear credential service", () => {
         get: async (scope: string) => ({ ok: true as const, value: items.get(scope)?.value ?? null }),
         set: async (scope: string, _kind: string, _key: string, value: string, options?: { refreshOwner?: string | null; expectedRevision?: string }) => {
           if (account.takesSignIns !== true && account.takesSignIns !== scope) return { ok: false as const, message: "offline" };
-          if (options?.expectedRevision && options.expectedRevision !== items.get(scope)?.revision) return { ok: false as const, rejected: true, stale: true, message: "stale" };
+          if (options?.expectedRevision && options.expectedRevision !== (items.get(scope)?.revision ?? ACCOUNT_VAULT_NO_REVISION)) return { ok: false as const, rejected: true, stale: true, message: "stale" };
           return save(scope, value, options?.refreshOwner);
         },
         remove: async (scope: string, _kind: string, _key: string, options?: { expectedAccountUserId?: string; expectedRevision?: string }) => {
@@ -435,7 +436,7 @@ describe("headless Linear credential service", () => {
           if (options?.expectedRevision && options.expectedRevision !== items.get(scope)?.revision) return { ok: false as const, rejected: true, stale: true, message: "stale" };
           return save(scope, null);
         },
-        sync: async () => ({ ok: true as const, value: null }),
+        sync: async (options?: { maxAgeMs?: number }) => ({ ok: true as const, value: account.sync(options) }),
       };
       const linear = vi.fn(async () => new Response(JSON.stringify({ access_token: "access-9", refresh_token: "refresh-9", expires_in: 86_399 })));
       vi.stubGlobal("fetch", linear);
@@ -621,6 +622,8 @@ describe("headless Linear credential service", () => {
 
     it.each([
       "the brain finished the disconnect first",
+      "the brain finished the disconnect first, and the relay gave it a later time",
+      "the brain finished the disconnect first, the sign-in came then, and the relay gave the removal a later time",
       "the account did not take the sign-in at first",
       "the account did not take it, and another computer renewed the old one",
       "the process starts again before the account is back",
@@ -629,6 +632,7 @@ describe("headless Linear credential service", () => {
       const { root, account, save, connection, saved, service, start, allTries, cleanUp } = await setUp();
       try {
         const isBrainFirst = order.startsWith("the brain");
+        const isAfterBrain = order.includes("came then");
         account.takesRemovals = false;
         if (isBrainFirst || order.startsWith("the process")) Object.assign(account, { userId: null, absent: "user_ada" });
         else account.takesSignIns = order.startsWith("only one") ? NEW : false;
@@ -636,7 +640,7 @@ describe("headless Linear credential service", () => {
         vi.advanceTimersByTime(1_000);
         if (order.includes("renewed")) for (const scope of [OLD, NEW]) save(scope, connection(2), "other-device");
         vi.advanceTimersByTime(1_000);
-        service.setToken("lin_new");
+        if (!isAfterBrain) service.setToken("lin_new");
         await allTries();
         Object.assign(account, { userId: "user_ada", takesRemovals: true, takesSignIns: true });
         if (isBrainFirst) {
@@ -648,6 +652,14 @@ describe("headless Linear credential service", () => {
           expect(saved()).toEqual([null, null]);
           fs.rmSync(store, { recursive: true, force: true });
           fs.renameSync(`${store}-desktop`, store);
+          if (isAfterBrain) {
+            account.userId = null;
+            service.setToken("lin_new");
+            await allTries();
+            account.userId = "user_ada";
+          }
+          vi.advanceTimersByTime(5_000);
+          if (order.includes("relay")) for (const scope of [OLD, NEW]) save(scope, null);
         }
         const later = order.startsWith("the process") ? start() : service;
         await later.hydrateFromVault();
@@ -712,6 +724,41 @@ describe("headless Linear credential service", () => {
         }
         await service.ensureFreshToken({ force: true });
         expect(linear).not.toHaveBeenCalled();
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each([true, false])("a sync decides about a connection made here that the account's list does not have (another computer's comes: %s)", async (comes) => {
+      const { account, items, save, connection, saved, linear, service, cleanUp } = await madeHere();
+      try {
+        items.clear();
+        account.sync = (options) => {
+          // The list of a moment ago does not have it yet.
+          if (comes && !options?.maxAgeMs) for (const scope of [OLD, NEW]) save(scope, connection(2), "other-device");
+          return "ready";
+        };
+        await service.ensureFreshToken();
+        const token = comes ? "access-2" : "access-9";
+        expect([linear.mock.calls.length, service.getToken(), saved().every((value) => value?.includes(token))]).toEqual([comes ? 0 : 1, token, true]);
+      } finally {
+        cleanUp();
+      }
+    });
+
+    it.each([true, false])("a disconnect that waited for the drive ends only when another process completed it (completed: %s)", async (completed) => {
+      const { root, home, start, service, cleanUp } = await madeHere();
+      try {
+        fs.renameSync(root, `${root}-away`);
+        expect(() => service.clearToken()).toThrow("isn't there");
+        const sibling = start();
+        fs.renameSync(`${root}-away`, root);
+        if (completed) service.setToken("lin_new");
+        else fs.writeFileSync(path.join(findProjectHome(root, home)!, "linear-disconnect.brain.json"), "{");
+        const token = completed ? "lin_new" : null;
+        expect(sibling.getToken()).toBe(token);
+        await sibling.ensureFreshToken();
+        expect([sibling.getToken(), start().getToken()]).toEqual([token, token]);
       } finally {
         cleanUp();
       }

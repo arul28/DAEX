@@ -8,6 +8,8 @@ type UnsavedLinearChange = {
   replaces: string | null | undefined;
   /** Makes the whole change in the store, and nothing else, because it can run again much later. */
   write: () => void;
+  /** It is the sign-out that the record had at the start. Another process can complete that one. */
+  isFromRecord?: boolean;
 };
 
 /**
@@ -27,10 +29,16 @@ export function createLinearUnsavedChange(args: {
   writeDisconnect: () => void;
 }) {
   let change: UnsavedLinearChange | null = args.disconnect.read()
-    ? { credential: null, replaces: undefined, write: args.writeDisconnect }
+    ? { credential: null, replaces: undefined, write: args.writeDisconnect, isFromRecord: true }
     : null;
   /** What the last good read showed. A change made while the store cannot be read replaces this token, not a later one. */
   let lastStoredToken: string | null | undefined;
+
+  const current = (): Pick<UnsavedLinearChange, "credential"> | null => {
+    // Another process completed the sign-out. What the store has now came after it.
+    if (change?.isFromRecord && args.disconnect.isGone()) change = null;
+    return change;
+  };
 
   /** False when the store cannot be read now. */
   const readStoredToken = (): boolean => {
@@ -71,7 +79,7 @@ export function createLinearUnsavedChange(args: {
    */
   const settle = (): Pick<UnsavedLinearChange, "credential"> | null => {
     const readable = readStoredToken();
-    if (!change || !readable) return change;
+    if (!current() || !change || !readable) return change;
     if (change.replaces === undefined) change.replaces = lastStoredToken;
     // Its own token there is a change that stopped halfway, not another process's.
     if (lastStoredToken !== change.replaces && lastStoredToken !== (change.credential?.token ?? null)) {
@@ -89,7 +97,7 @@ export function createLinearUnsavedChange(args: {
   return {
     save,
     settle,
-    current: (): Pick<UnsavedLinearChange, "credential"> | null => change,
+    current,
     /** After another change that the store took. The next change here replaces what that one saved. */
     forget(): void {
       done();

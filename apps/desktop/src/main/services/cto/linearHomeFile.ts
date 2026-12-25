@@ -41,6 +41,17 @@ export function createLinearHomeFile<T extends object>(args: {
         return null;
       }
     },
+    /** Only when the disk says so. A record that can't be read now can still be there. */
+    isGone(): boolean {
+      const file = unsaved ? null : filePath();
+      if (!file) return false;
+      try {
+        fs.statSync(file);
+        return false;
+      } catch (error) {
+        return isEnoentError(error);
+      }
+    },
     save(value: T): void {
       unsaved = value;
       const file = filePath();
@@ -79,6 +90,20 @@ export function createLinearUnsharedSignIn(args: HomeFileArgs & { store: LinearS
     ...args,
     name: `linear-sign-in.${args.store}.json`,
     decode: ({ userId, at }) => (typeof at === "number" && (userId === null || typeof userId === "string") ? { userId, at } : null),
+  });
+}
+
+/**
+ * The account whose connection this computer removed last, until the account
+ * has one again. A sign-in that still waits came after that removal, because a
+ * disconnect ends the ones before it. No time can say so: the account gives the
+ * removal its own, which can be later than the sign-in.
+ */
+export function createLinearDoneRemoval(args: HomeFileArgs) {
+  return createLinearHomeFile<{ userId: string }>({
+    ...args,
+    name: "linear-done-removal.json",
+    decode: ({ userId }) => (typeof userId === "string" ? { userId } : null),
   });
 }
 
