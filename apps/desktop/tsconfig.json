@@ -5,7 +5,6 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "resolveJsonModule": true,
-    "baseUrl": ".",
     "paths": {
       "ai": ["./node_modules/ai"],
       "@muse-code/sdk/dist/src/msp.js": ["./node_modules/@muse-code/sdk/dist/src/msp.d.ts"]
