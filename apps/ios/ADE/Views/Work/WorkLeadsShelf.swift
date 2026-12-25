@@ -766,12 +766,13 @@ struct WorkLeadCustomizeSheet: View {
     // Never race an in-flight `regenerate()` (which draws a fresh `definition`
     // on the host) or `demote()`: any picks made while `regenerate()` is
     // running stay in `draft` and flush cleanly once `adoptGenerated` lands.
-    guard !saving, !requesting, !demoting else { return }
+    guard !saving, !requesting, !demoting, liveLead != nil else { return }
     saving = true
     Task {
       // One save at a time, so quick taps land in order and the last one wins.
       while draft.hasPicks && !requesting && !demoting {
-        if let live = liveLead, live != lastSyncedLead {
+        guard let live = liveLead else { break }
+        if live != lastSyncedLead {
           lastSyncedLead = live
           draft.follow(live)
         }
@@ -801,7 +802,7 @@ struct WorkLeadCustomizeSheet: View {
 
   @MainActor
   private func regenerate() {
-    guard !requesting, !saving, !demoting else { return }
+    guard !requesting, !saving, !demoting, liveLead != nil else { return }
     requesting = true
     errorMessage = nil
     let requested = draft
@@ -810,6 +811,11 @@ struct WorkLeadCustomizeSheet: View {
       var didSucceed = false
       do {
         let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest)
+        guard liveLead != nil else {
+          requesting = false
+          await onChanged()
+          return
+        }
         lastSyncedLead = made
         draft.adoptGenerated(made, for: requested)
         didSucceed = true
@@ -819,7 +825,7 @@ struct WorkLeadCustomizeSheet: View {
         errorMessage = error.localizedDescription
       }
       requesting = false
-      if draft.hasPicks && !demoting {
+      if draft.hasPicks && !demoting && liveLead != nil {
         // Flush any color/finish picks tapped while the host was drawing,
         // even if generation failed, so user edits are never stranded.
         // Preserve a generation failure banner when flushing picks succeeds.

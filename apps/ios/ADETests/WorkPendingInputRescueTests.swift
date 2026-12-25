@@ -511,4 +511,83 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "ADE", code: 500, userInfo: nil)))
     XCTAssertFalse(workModelPickerShouldStopRefresh(NSError(domain: "OtherDomain", code: 26, userInfo: nil)))
   }
+
+  func testLanePinsNormalizesCheckoutQualifiedStorageAndContainsBothForms() {
+    let qualifiedA = workRemoteLaneId(machineKey: "mac-2", laneId: "primary", checkoutProjectId: "proj-a")
+    let qualifiedB = workRemoteLaneId(machineKey: "mac-2", laneId: "primary", checkoutProjectId: "proj-b")
+    let base = workRemoteLaneId(machineKey: "mac-2", laneId: "primary")
+
+    var pins = LanePins(storage: "\(qualifiedA),local-lane")
+    XCTAssertEqual(pins.ids, [base, "local-lane"])
+    XCTAssertTrue(pins.contains(base))
+    XCTAssertTrue(pins.contains(qualifiedA))
+    XCTAssertTrue(pins.contains(qualifiedB))
+
+    pins.toggle(qualifiedB)
+    XCTAssertFalse(pins.contains(base))
+    XCTAssertEqual(pins.storage, "local-lane")
+
+    pins.toggle(qualifiedA)
+    XCTAssertTrue(pins.contains(base))
+    XCTAssertEqual(pins.storage, "\(base),local-lane")
+  }
+
+  func testWorkMergeCopyLaneIdsQualifiesFocusedSecondCheckoutBeforeRosterAndWhenArchived() {
+    let otherCheckout = WorkRemoteMachineRepo(
+      machineKey: "mac-1",
+      machineName: "MacBook",
+      projectId: "proj-b",
+      rootPath: "/work/b",
+      lanes: [
+        RemoteRosterLane(id: "primary", name: "main", color: nil, icon: nil, laneType: "primary", branchRef: "main"),
+        RemoteRosterLane(id: "lane-arch", name: "archived", color: nil, icon: nil, laneType: "worktree", branchRef: "arch"),
+        RemoteRosterLane(id: "lane-uniq", name: "unique", color: nil, icon: nil, laneType: "worktree", branchRef: "uniq"),
+      ],
+      chats: [
+        RemoteRosterChat(id: "chat-b-primary", laneId: "primary", title: "Primary B", provider: "claude", model: nil, toolType: "claude-chat", status: .running),
+        RemoteRosterChat(id: "chat-b-arch", laneId: "lane-arch", title: "Archived B", provider: "claude", model: nil, toolType: "claude-chat", status: .running),
+        RemoteRosterChat(id: "chat-b-uniq", laneId: "lane-uniq", title: "Unique B", provider: "claude", model: nil, toolType: "claude-chat", status: .running),
+      ]
+    )
+    let openPrimary = RemoteRosterLane(id: "primary", name: "main", color: nil, icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    let openArchived = RemoteRosterLane(id: "lane-arch", name: "archived", color: nil, icon: nil, laneType: "worktree", branchRef: "arch").asLaneSummary()
+
+    let merged = workMergeRemoteMachineRows(
+      sessions: [],
+      lanes: [openPrimary],
+      archivedLanes: [openArchived],
+      remote: [otherCheckout],
+      focused: nil,
+      focusedMachineKey: "mac-1"
+    )
+    let laneIdsByChat = Dictionary(uniqueKeysWithValues: merged.sessions.map { ($0.id, $0.laneId) })
+    XCTAssertEqual(laneIdsByChat["chat-b-primary"], workRemoteLaneId(machineKey: "mac-1", laneId: "primary", checkoutProjectId: "proj-b"))
+    XCTAssertEqual(laneIdsByChat["chat-b-arch"], workRemoteLaneId(machineKey: "mac-1", laneId: "lane-arch", checkoutProjectId: "proj-b"))
+    XCTAssertEqual(laneIdsByChat["chat-b-uniq"], workRemoteLaneId(machineKey: "mac-1", laneId: "lane-uniq"))
+  }
+
+  func testWorkResolveManageLaneSnapshotsMatchesAndQualifiesSharedCheckoutLanes() {
+    let repo = WorkRemoteMachineRepo(
+      machineKey: "mac-2",
+      machineName: "Studio",
+      projectId: "proj-b",
+      rootPath: "/studio/b",
+      lanes: [],
+      chats: []
+    )
+    var primaryLane = RemoteRosterLane(id: "primary", name: "main", color: nil, icon: nil, laneType: "primary", branchRef: "main").asLaneSummary()
+    primaryLane.id = workRemoteLaneId(machineKey: "mac-2", laneId: "primary")
+    var uniqueLane = RemoteRosterLane(id: "lane-2", name: "feat", color: nil, icon: nil, laneType: "worktree", branchRef: "feat").asLaneSummary()
+    uniqueLane.id = workRemoteLaneId(machineKey: "mac-2", laneId: "lane-2")
+    let raw = [
+      LaneListSnapshot(lane: primaryLane, runtime: syncRemoteLaneEmptyRuntime),
+      LaneListSnapshot(lane: uniqueLane, runtime: syncRemoteLaneEmptyRuntime),
+    ]
+    let targetQualified = workRemoteLaneId(machineKey: "mac-2", laneId: "primary", checkoutProjectId: "proj-b")
+    let copyIds = SyncCopyLaneIds(shared: ["mac-2": ["primary"]])
+    let resolved = workResolveManageLaneSnapshots(raw, targetLaneId: targetQualified, repo: repo, copyIds: copyIds)
+    XCTAssertEqual(resolved?.target.lane.id, targetQualified)
+    XCTAssertEqual(resolved?.target.checkoutProjectId, "proj-b")
+    XCTAssertEqual(resolved?.snapshots.map(\.lane.id), [targetQualified, workRemoteLaneId(machineKey: "mac-2", laneId: "lane-2")])
+  }
 }

@@ -1689,18 +1689,14 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   /// Lanes the user has pinned, read from the Lanes tab's store.
-  var workPinnedLaneIds: Set<String> {
-    Set(pinnedLaneIdsStorage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+  var workPinnedLaneIds: LanePins {
+    LanePins(storage: pinnedLaneIdsStorage)
   }
 
   func toggleWorkPin(_ lane: LaneSummary) {
     var next = workPinnedLaneIds
-    if next.contains(lane.id) {
-      next.remove(lane.id)
-    } else {
-      next.insert(lane.id)
-    }
-    pinnedLaneIdsStorage = next.sorted().joined(separator: ",")
+    next.toggle(lane.id)
+    pinnedLaneIdsStorage = next.storage
     scheduleSessionPresentationRebuild()
   }
 

@@ -493,7 +493,7 @@ func buildWorkRootSessionPresentation(
   pullRequests: [PullRequestListItem] = [],
   githubPrs: [GitHubPrListItem] = [],
   deletingLaneIds: Set<String> = [],
-  pinnedLaneIds: Set<String> = [],
+  pinnedLaneIds: LanePins = [],
   laneSortMode: WorkLaneSortMode = .created,
   /// By-lane only: fold lanes with nothing waiting on the user into a Working shelf.
   foldBusyLanes: Bool = false,
@@ -522,6 +522,7 @@ func buildWorkRootSessionPresentation(
   let unfilteredNesting = workIndexNestedSubagents(
     sessions: mergedSessions,
     chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
     now: now,
     visibleParentIds: Set(mergedSessions.map(\.id))
   )
@@ -561,6 +562,7 @@ func buildWorkRootSessionPresentation(
     spawnIndex = workIndexNestedSubagents(
       sessions: displaySessions,
       chatSummaries: chatSummaries,
+      archivedSessionIds: archivedSessionIds,
       now: now,
       visibleParentIds: displaySessionIds
     )
@@ -605,20 +607,16 @@ func buildWorkRootSessionPresentation(
 
   // Active Leads render in the dedicated top Leads shelf and are excluded from
   // regular lane/group rows below so they never duplicate. Archived, snoozed, or
-  // settled Leads stay in their normal quiet/archived buckets. Computed from the
-  // unfiltered roster independently of `selectedStatus == .archived` so switching
-  // to Archived does not pollute `laneQuietReferenceSessions`.
+  // unpinned settled Leads stay in their normal quiet/archived buckets. Computed
+  // from the unfiltered roster independently of `selectedStatus == .archived` so
+  // switching to Archived does not pollute `laneQuietReferenceSessions`.
   let activeShelfLeadIds = Set(mergedSessions.compactMap { session -> String? in
-    guard session.isLead,
-          !archivedSessionIds.contains(session.id),
-          !session.isFiledAsSnoozed(summary: chatSummaries[session.id], now: now)
-    else { return nil }
-    let phase = workCanonicalSessionState(
-      session: session,
+    workIsActiveEffectiveLead(
+      session,
       summary: chatSummaries[session.id],
+      archivedSessionIds: archivedSessionIds,
       now: now
-    ).phase
-    return phase == .settled ? nil : session.id
+    ) ? session.id : nil
   })
   let shelfLeadIds: Set<String> = selectedStatus == .archived ? [] : activeShelfLeadIds
   let leadSessions = workSortedLeadShelf(displaySessions.filter {
@@ -721,10 +719,12 @@ func buildWorkRootSessionPresentation(
         ownedIds.insert(childId)
       }
       if let unfilteredShells {
+        let mergedById = Dictionary(mergedSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for session in mergedSessions where unfilteredShells.filedShellIds.contains(session.id) {
           if let rootParentId = workAttachedShellNestParentId(
             session: session,
-            nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId
+            nestedChildToRootParentId: unfilteredNesting.nestedChildToRootParentId,
+            rosterById: mergedById
           ), rootOwnedIds.contains(rootParentId) {
             ownedIds.insert(session.id)
           }
@@ -1056,7 +1056,7 @@ func workLaneOrderInputs(
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String>,
-  pinnedLaneIds: Set<String>,
+  pinnedLaneIds: LanePins,
   now: Date = Date()
 ) -> [String: WorkLaneOrderInput] {
   var latestByLaneId: [String: Date] = [:]
@@ -1095,7 +1095,7 @@ func workLaneOrderInputs(
 func workHeaderlessLaneInputs(
   lanes: [LaneSummary],
   sessions: [TerminalSessionSummary],
-  pinnedLaneIds: Set<String>,
+  pinnedLaneIds: LanePins,
   chatSummaries: [String: AgentChatSessionSummary],
   archivedSessionIds: Set<String> = [],
   nesting: WorkSpawnNestingIndex? = nil,
@@ -1105,6 +1105,7 @@ func workHeaderlessLaneInputs(
   let resolvedNesting = nesting ?? workIndexNestedSubagents(
     sessions: sessions,
     chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
     now: now,
     visibleParentIds: Set(rosterById.keys)
   )
@@ -1186,7 +1187,7 @@ func workSessionGroups(
   /// they finished) move under a collapsed Working shelf. See `workLaneFoldsIntoWorking`.
   foldBusyLanes: Bool = false,
   seenAtBySessionId: [String: Date] = [:],
-  pinnedLaneIds: Set<String> = [],
+  pinnedLaneIds: LanePins = [],
   workStreamGroups: [WorkStreamGroupBucket] = [],
   now: Date = Date()
 ) -> [WorkSessionGroup] {

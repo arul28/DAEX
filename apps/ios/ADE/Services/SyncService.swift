@@ -18304,8 +18304,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let targetProjectId = projectKey ?? scope.projectId
     // An absent prompt means "the one it had", so an empty one goes along too.
     let owner = leadOwner(of: trimmedId, projectKey: projectKey)
-    let baselineLead = (owner.keepsPhoneRow ? database.fetchSession(id: trimmedId)?.lead : nil)
-      ?? rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    let localRowBefore = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
+    // Distinguish "SQLite row absent" from "SQLite row exists with authoritative
+    // CRDT `lead_json = NULL`" so a remotely demoted Lead never coalesces to a
+    // stale `rosterChat.lead` and resurrects in `rosterProjects`.
+    let baselineLead: SessionLeadConfig? = localRowBefore != nil
+      ? localRowBefore?.lead
+      : rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
     var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
     if let color = request.color {
       args["color"] = color
@@ -18329,8 +18334,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       syncChatLog.info("lead_generate_persist_skipped_stale_generation session=\(trimmedId, privacy: .public)")
       return decoded
     }
-    let currentLead = (owner.keepsPhoneRow ? database.fetchSession(id: trimmedId)?.lead : nil)
-      ?? rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    let localRowNow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
+    let currentLead: SessionLeadConfig? = localRowNow != nil
+      ? localRowNow?.lead
+      : rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    guard let currentLead else {
+      syncChatLog.info("lead_generate_persist_skipped_not_lead session=\(trimmedId, privacy: .public)")
+      return decoded
+    }
     if currentLead != baselineLead && currentLead != decoded {
       syncChatLog.info("lead_generate_persist_skipped_remote_changed session=\(trimmedId, privacy: .public)")
       return decoded
@@ -18344,12 +18355,17 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       syncChatLog.error("lead_persist_generated_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
       CrashReporting.capture(error, context: ["area": "lead.persist_generated"])
     }
-    let rosterChanged = applyLocalSessionLead(
-      sessionId: trimmedId,
-      lead: decoded,
-      to: owner,
-      ifNonNil: true
-    )
+    let rosterChanged: Bool
+    if localRowNow != nil && !dbChanged {
+      rosterChanged = false
+    } else {
+      rosterChanged = applyLocalSessionLead(
+        sessionId: trimmedId,
+        lead: decoded,
+        to: owner,
+        ifNonNil: true
+      )
+    }
     if dbChanged || rosterChanged {
       scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     } else {

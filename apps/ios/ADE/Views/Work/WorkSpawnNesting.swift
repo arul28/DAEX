@@ -155,9 +155,34 @@ func workIsNestedDrawerCollapsed(sectionId: String, collapsedSectionIds: Set<Str
   !collapsedSectionIds.contains(workNestedDrawerOpenMarker(sectionId: sectionId))
 }
 
+/// Whether `session` is an active DAEX Lead that renders on the top Leads
+/// shelf and owns its own subtree instead of tucking under its spawner.
+/// Mirrors desktop `isActiveEffectiveLead` in `sessionSpawnNesting.ts`:
+/// unarchived, unsnoozed, and either not settled or pinned.
+func workIsActiveEffectiveLead(
+  _ session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?,
+  archivedSessionIds: Set<String> = [],
+  now: Date
+) -> Bool {
+  guard session.isLead else { return false }
+  let archivedAt = session.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  guard archivedAt.isEmpty,
+        !archivedSessionIds.contains(session.id),
+        !session.isFiledAsSnoozed(summary: summary, now: now)
+  else { return false }
+  let phase = workCanonicalSessionState(
+    session: session,
+    summary: summary,
+    now: now
+  ).phase
+  return phase != .settled || session.pinned
+}
+
 func workIndexNestedSubagents(
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
+  archivedSessionIds: Set<String> = [],
   now: Date,
   visibleParentIds: Set<String>
 ) -> WorkSpawnNestingIndex {
@@ -169,8 +194,21 @@ func workIndexNestedSubagents(
     return workIsQuietParent(parent, summary: chatSummaries[parentId], now: now)
       && workIsNotDone(child, summary: chatSummaries[childId], now: now)
   }
+  func isEffectiveLeadId(_ id: String) -> Bool {
+    byId[id]?.isLead == true
+  }
   var nestUnderImmediate: [String: String] = [:]
   for session in sessions {
+    // Active Leads render on the top Leads shelf and own their own subtree, so
+    // they must not tuck under their spawner.
+    if workIsActiveEffectiveLead(
+      session,
+      summary: chatSummaries[session.id],
+      archivedSessionIds: archivedSessionIds,
+      now: now
+    ) {
+      continue
+    }
     guard let parentId = workImmediateSubagentParentId(
       session: session,
       byId: byId,
@@ -179,20 +217,21 @@ func workIndexNestedSubagents(
     nestUnderImmediate[session.id] = parentId
   }
 
-  // The same rule against the ROOT parent: a working grandchild under a done
-  // child of a quiet root is a top-level row, and its own children stay nested
-  // under it. Shallowest first, so the result does not depend on the order of
-  // `sessions`. A direct child has its root as its parent and passed the rule
-  // above, so only deeper rows are read here.
+  // The same rule against the ROOT parent (or nearest effective Lead ancestor):
+  // a working grandchild under a done child of a quiet root is a top-level row,
+  // and its own children stay nested under it. Shallowest first, so the result
+  // does not depend on the order of `sessions`. A direct child has its root as
+  // its parent and passed the rule above, so only deeper rows are read here.
   let deepChildIds = nestUnderImmediate.keys
-    .map { (id: $0, depth: workSpawnDepth(sessionId: $0, nestUnderImmediate: nestUnderImmediate)) }
+    .map { (id: $0, depth: workSpawnDepth(sessionId: $0, nestUnderImmediate: nestUnderImmediate, shouldStopAt: isEffectiveLeadId)) }
     .filter { $0.depth > 1 }
     .sorted { $0.depth < $1.depth }
     .map(\.id)
   for childId in deepChildIds {
     guard let rootParentId = workFlattenToRootParentId(
       sessionId: childId,
-      nestUnderImmediate: nestUnderImmediate
+      nestUnderImmediate: nestUnderImmediate,
+      shouldStopAt: isEffectiveLeadId
     ), pullsUp(childId, from: rootParentId) else { continue }
     nestUnderImmediate[childId] = nil
   }
@@ -203,7 +242,8 @@ func workIndexNestedSubagents(
   for session in sessions {
     guard let rootParentId = workFlattenToRootParentId(
       sessionId: session.id,
-      nestUnderImmediate: nestUnderImmediate
+      nestUnderImmediate: nestUnderImmediate,
+      shouldStopAt: isEffectiveLeadId
     ) else { continue }
     guard visibleParentIds.contains(rootParentId) else { continue }
     nestedChildIds.insert(session.id)
@@ -222,18 +262,23 @@ func workIndexNestedSubagents(
   )
 }
 
-/// The chat an attached shell (`chatSessionId`) files under: its own chat, or
-/// that chat's root parent when the chat is itself a filed subagent. A chat is
-/// never a shell, whatever `chatSessionId` it carries.
+/// The chat an attached shell (`chatSessionId`) files under: its own chat when
+/// that chat is a DAEX Lead (even if quiet/nested), else that chat's root
+/// parent when the chat is itself a filed subagent. A chat is never a shell,
+/// whatever `chatSessionId` it carries.
 func workAttachedShellNestParentId(
   session: TerminalSessionSummary,
-  nestedChildToRootParentId: [String: String]
+  nestedChildToRootParentId: [String: String],
+  rosterById: [String: TerminalSessionSummary]? = nil
 ) -> String? {
   guard !isWorkChatToolType(session.toolType),
-    let parentId = normalizedWorkParentChatSessionId(session.chatSessionId),
-    parentId != session.id
+    let directParentId = normalizedWorkParentChatSessionId(session.chatSessionId),
+    directParentId != session.id
   else { return nil }
-  return nestedChildToRootParentId[parentId] ?? parentId
+  if let directParent = rosterById?[directParentId], directParent.isLead {
+    return directParentId
+  }
+  return nestedChildToRootParentId[directParentId] ?? directParentId
 }
 
 /// One child's contribution to a nested mark: failed or needs you from the
@@ -305,7 +350,8 @@ private func workAttachedShellPlacement(
   if session.chatSessionId?.hasPrefix("remote:") == true { return .listedElsewhere }
   guard let parentId = workAttachedShellNestParentId(
     session: session,
-    nestedChildToRootParentId: nestedChildToRootParentId
+    nestedChildToRootParentId: nestedChildToRootParentId,
+    rosterById: rosterById
   ), let parent = rosterById[parentId] else { return .topLevel }
   // A shell that waits on the user leaves a quiet chat: its drawer would hide
   // the question on the Snoozed or Settled shelf. A dead, archived one asks
@@ -375,14 +421,19 @@ private func workImmediateSubagentParentId(
   return parent.id
 }
 
-/// How many parents a filed session has above it, before any pull-up. A cycle
-/// ends the count.
-private func workSpawnDepth(sessionId: String, nestUnderImmediate: [String: String]) -> Int {
+/// How many parents a filed session has above it, before any pull-up. Stops at
+/// any ancestor matched by `shouldStopAt` (e.g. a DAEX Lead) or a cycle.
+private func workSpawnDepth(
+  sessionId: String,
+  nestUnderImmediate: [String: String],
+  shouldStopAt: (String) -> Bool = { _ in false }
+) -> Int {
   var depth = 0
   var current = sessionId
   var seen: Set<String> = [sessionId]
   while let parentId = nestUnderImmediate[current], seen.insert(parentId).inserted {
     depth += 1
+    if shouldStopAt(parentId) { break }
     current = parentId
   }
   return depth
@@ -390,17 +441,20 @@ private func workSpawnDepth(sessionId: String, nestUnderImmediate: [String: Stri
 
 private func workFlattenToRootParentId(
   sessionId: String,
-  nestUnderImmediate: [String: String]
+  nestUnderImmediate: [String: String],
+  shouldStopAt: (String) -> Bool = { _ in false }
 ) -> String? {
   guard var parentId = nestUnderImmediate[sessionId] else { return nil }
+  var stoppedAt: String?
   var seen: Set<String> = [sessionId]
   while nestUnderImmediate[parentId] != nil {
     if seen.contains(parentId) { return nil }
+    if stoppedAt == nil, shouldStopAt(parentId) { stoppedAt = parentId }
     seen.insert(parentId)
     guard let next = nestUnderImmediate[parentId] else { break }
     parentId = next
   }
-  return parentId
+  return stoppedAt ?? parentId
 }
 
 private func workIsQuietParent(
