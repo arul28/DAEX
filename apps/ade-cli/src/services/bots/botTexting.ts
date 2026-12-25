@@ -132,6 +132,8 @@ type State = {
   /** Texts the scout has not read yet (`phoneText.id`), oldest first. */
   unread: string[];
   handed: Handed[];
+  /** What the person typed in DAEX while a turn ran (`steerId`): Claude may answer it in a turn of its own. */
+  typedInApp: string[];
   /** The run of DAEX in which a turn started that isn't over yet. */
   turnIn: string | null;
   /** The running turn asked something and was answered by text: its last message is owed, whatever becomes of the texts. */
@@ -185,7 +187,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], typedInApp: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -259,8 +261,6 @@ export function createBotTexting(deps: BotTextingDeps) {
   let turnReports = false;
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
-  /** What the person typed in DAEX while a turn ran (`steerId`): Claude may answer it in a turn of its own. */
-  const typedInApp = new Set<string>();
   const runId = deps.runId ?? PROCESS_RUN;
   let releasing: Promise<void> | null = null;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
@@ -877,7 +877,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       startTyping(botId);
     } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata)) {
       state.lastFrom = "app";
-      if (event.steerId) typedInApp.add(event.steerId);
+      if (event.steerId) state.typedInApp = [...state.typedInApp, event.steerId].slice(-HANDED_MAX);
       // It starts a turn. They go on in DAEX, where they see that the last one failed: the answer stays there.
       if (!event.steerId || state.turnIn !== runId) state.snag = null;
       save();
@@ -969,7 +969,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
         if (!handed) {
           // The same, for one that waited in Claude's queue.
-          if (event.status === "started" && typedInApp.delete(event.steerId ?? "") && state.turnIn !== runId) {
+          if (event.status === "started" && state.typedInApp.includes(event.steerId ?? "") && state.turnIn !== runId) {
             state.snag = null;
             save();
           }
@@ -1152,7 +1152,6 @@ export function createBotTexting(deps: BotTextingDeps) {
       reaction = null;
       turnReports = false;
       startedWork.clear();
-      typedInApp.clear();
       tries.clear();
       stopHeldTimer();
     }

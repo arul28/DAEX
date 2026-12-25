@@ -367,11 +367,13 @@ describe("texting a scout from its home computer", () => {
     await quiet();
     expect(scout.words().slice(4)).toEqual([]);
 
-    // So does the answer to a message they send while DAEX makes room, whether Claude or DAEX holds it until then.
+    // So does the answer to a message they send while DAEX makes room, whether Claude or DAEX holds it until then, also
+    // when the texting service starts again meanwhile.
     const app = (steerId: string, deliveryState: string) => ({ ...inApp, steerId, deliveryState });
     const claudeStarts = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
     await scout.arrive({ id: "t9", text: "once more" });
     scout.emit(read("t9"), done("turn-13", "failed"), starts, app("a1", "inline"), done("turn-14"));
+    scout.restart({ within: true });
     scout.emit(claudeStarts("a1"), starts, text("App answer.", "m5"), done("turn-15"));
     await scout.arrive({ id: "t10", text: "once more" });
     scout.emit(read("t10"), done("turn-16", "failed"), starts, app("a2", "queued"), done("turn-17"));
