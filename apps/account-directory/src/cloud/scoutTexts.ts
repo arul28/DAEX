@@ -196,6 +196,8 @@ const endSetup = (env: CloudEnv, userId: string, now: number): Promise<unknown> 
 
 /** Names the setup to the scout's home, which has the same time from the account's setting. */
 const setupOf = (row: Row): string | undefined => (row.set_up_at ? new Date(row.set_up_at).toISOString() : undefined);
+/** For the DAEX builds that know only the phone (`CloudScoutTextsConnected`). */
+const phoneTagOf = (row: Row): string | undefined => row.phone_hash?.slice(0, 16);
 const lineOf = (row: Row): PhotonLine | null => (row.space_id && row.sender_id ? { spaceId: row.space_id, senderId: row.sender_id } : null);
 /** `sms:` with a body, the way Messages on iPhone and Mac reads it. */
 const messagesLink = (number: string, body?: string): string => `sms:${number}${body ? `&body=${encodeURIComponent(body)}` : ""}`;
@@ -768,6 +770,7 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
   if (!body || !row || !line || row.state !== "on" || row.bot_id !== body.botId) return notTexting();
   // Written for the setup before this one, which can have been another phone's.
   if (body.at != null && row.set_up_at && body.at !== setupOf(row)) return notTexting();
+  if (body.phone != null && body.phone !== phoneTagOf(row)) return notTexting();
   const sent = (messageId: string | null) => json({ ok: true, messageId } satisfies CloudScoutTextSent);
   // Its home is on, and took the newest text. Most often the typing mark says so first, but that one is never tried again.
   await env.DB.prepare("update scout_texts set taken_at = ? where user_id = ?").bind(now, userId).run();
@@ -832,7 +835,7 @@ async function connect(request: Request, env: CloudEnv, userId: string, authoriz
   if (hook.hookId !== row.hook_id) {
     await env.DB.prepare("update scout_texts set hook_id = ?, sealed_hook = ? where user_id = ?").bind(hook.hookId, hook.sealedHook, userId).run();
   }
-  return json({ hookId: hook.hookId, at: setupOf(row) } satisfies CloudScoutTextsConnected);
+  return json({ hookId: hook.hookId, at: setupOf(row), phone: phoneTagOf(row) } satisfies CloudScoutTextsConnected);
 }
 
 async function readFile(env: CloudEnv, userId: string, fileId: string): Promise<Response> {

@@ -287,8 +287,8 @@ describe("texting a scout", () => {
   it("refuses what was written for an earlier setup, with another phone or the same one", async () => {
     const w = world();
     await w.turnOn();
-    const connect = async () => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body as { hookId: string | null; at?: string };
-    const send = async (key: string, at?: string) => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: key, key: `turn-${key}`, at })).status;
+    const connect = async () => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { botId: BOT })).body as { hookId: string | null; at?: string; phone?: string };
+    const send = async (key: string, at?: string, phone?: string) => (await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "text", text: key, key: `turn-${key}`, at, phone })).status;
     const first = await connect();
     // The scout's home compares it with the account's setting.
     expect(first.at).toBe(w.settings.at(-1).value.at);
@@ -301,11 +301,13 @@ describe("texting a scout", () => {
       await w.call("user_a", "DELETE", cloudScoutTextsOffPath(BOT));
       await w.turnOn("user_a", `+1415555010${digits}`, { phone: `415 555 010${digits}` }, NOW + nth * MINUTE);
       const next = await connect();
-      expect(next).toEqual({ hookId: first.hookId, at: w.settings.at(-1).value.at });
+      expect(next).toEqual({ hookId: first.hookId, at: w.settings.at(-1).value.at, phone: expect.any(String) });
       expect(await send(`late-${nth}-answer`, last.at)).toBe(409);
       // A question still open is asked again under its old key, and once.
       for (let tries = 0; tries < 2; tries += 1) expect(await send("answer-one", next.at)).toBe(200);
       expect(w.said().filter((line) => line === "answer-one")).toHaveLength(1 + nth);
+      // A DAEX that knows only the phone can't tell the second setup, with the same one, from the first.
+      expect(await send(`by-phone-${nth}`, undefined, last.phone)).toBe(nth === 2 ? 200 : 409);
       last = next;
     }
     // An older DAEX names no setup, and one from before its time was kept has none to name.

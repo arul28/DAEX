@@ -5258,14 +5258,16 @@ export type CloudScoutTextsSetup = {
 /**
  * `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted.
  * `at` names the setup: when it was made, as in the account's `bots.texting` setting. Missing for one from before the server kept it.
+ * `phone` tells one of the person's phones from another: only DAEX builds from between #3865 and #3877 read it, and need it to connect.
  */
-export type CloudScoutTextsConnected = { hookId: string | null; at?: string };
+export type CloudScoutTextsConnected = { hookId: string | null; at?: string; phone?: string };
 
 /**
  * `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once per setup. `at`: the setup it is for
  * (`CloudScoutTextsConnected`). It is refused once texting was set up again, which can be with another phone.
+ * `phone`: the same from the builds that know only that.
  */
-export type CloudScoutTextSend = { at?: string } & (
+export type CloudScoutTextSend = { at?: string; phone?: string } & (
   | { botId: string; kind: "typing" }
   | { botId: string; kind: "text"; text: string; key: string }
   /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
