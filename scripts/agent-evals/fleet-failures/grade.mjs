@@ -238,7 +238,7 @@ function parseSleepTokenSeconds(token) {
   return val;
 }
 
-const SLEEP_BOUNDARY = String.raw`(?:^|[;&|(){}!\n'"\x60]|\$\(|\b(?:then|do|else|elif|if|while|until|sudo|env|exec|nohup|nice|time)\s+|\bcommand\s+(?!(?:-\S*\s+)*-[a-zA-Z]*[vV]\b)|\btimeout\s+(?:-\S+\s+(?:\d+[smhd]?\s+(?=\d))?)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
+const SLEEP_BOUNDARY = String.raw`(?:^|[;&|(){}!\n'"\x60]|\$\(|\b(?:then|do|else|elif|if|while|until|sudo|env|exec|nohup|nice|time)\s+|(?<!\w-)\bcommand\s+(?!(?:-\S*\s+)*-[a-zA-Z]*[vV][a-zA-Z]*\b)|\btimeout\s+(?:-\S+\s+(?:(?:\d+[smhd]?|[A-Za-z][\w+]*)\s+(?=\d))?)*\d+(?:\.\d+)?[smhd]?\s+)\s*`;
 const SLEEP_PREFIX_ARGS = String.raw`(?:(?:-(?:[uCSgn]|-[a-zA-Z-]+)\s+(?!(?:sleep|start-sleep)\b|-|[A-Za-z_]\w*=)\S+|-\S+|[A-Za-z_]\w*=\S*)\s+)*`;
 const EXEC_SLEEP_CMD_RE = new RegExp(
   `${SLEEP_BOUNDARY}${SLEEP_PREFIX_ARGS}(?:[\\w.~\\\\:-]*[\\\\/])*(?:sleep|start-sleep)(?=$|[\\s;&|)'"\\x60])|::sleep\\s*\\(`,
@@ -290,7 +290,8 @@ function hasExecutableSleep(execCmd) {
 export function hasSleepPollingLoop(execCmd) {
   const s = String(execCmd ?? "");
   const loopPrefix = String.raw`(?:^|[;&|(){}\n\x60]|&&|\|\||\$\(|\b(?:do|then|else|elif)\s+|(?:^|[;&|({\n])\s*(?:!|time)\s+|\s-[a-z]*c(?:ommand)?\s+["']|\beval\s+["'])\s*`;
-  // 1. PowerShell `do { ... } while/until (...)`
+  // 1. PowerShell `do { ... } while/until (...)` — also mask trailing `while|until (...)` terminators so step 2 never mistakes them for a new loop header
+  const chars = [...s];
   const doLoopRe = new RegExp(`${loopPrefix}do\\s*\\{`, "gi");
   for (const m of s.matchAll(doLoopRe)) {
     let depth = 1;
@@ -301,17 +302,35 @@ export function hasSleepPollingLoop(execCmd) {
       i++;
     }
     const body = s.slice(m.index + m[0].length, depth === 0 ? i - 1 : Math.min(s.length, m.index + m[0].length + 400));
-    const tail = s.slice(i, i + 40);
-    if (/^\s*(?:while|until)\b/i.test(tail) && hasExecutableSleep(body)) {
-      return true;
+    const tailMatch = /^\s*(?:while|until)\b/i.exec(s.slice(i, i + 40));
+    if (tailMatch) {
+      if (hasExecutableSleep(body)) {
+        return true;
+      }
+      // Mask `while|until (...)` terminator so step 2 does not treat it as a standalone loop
+      let endTail = i + tailMatch[0].length;
+      let j = endTail;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === "(") {
+        let pDepth = 1;
+        j++;
+        while (j < s.length && pDepth > 0) {
+          if (s[j] === "(") pDepth++;
+          else if (s[j] === ")") pDepth--;
+          j++;
+        }
+        endTail = j;
+      }
+      for (let k = i; k < endTail && k < chars.length; k++) chars[k] = " ";
     }
   }
+  const scanStr = chars.join("");
 
   // 2. POSIX (`for`/`while`/`until ... do ... done`) and PowerShell (`for`/`foreach`/`ForEach-Object`/`%`/`while ... { ... }`) loops
   const startRe = new RegExp(`${loopPrefix}(?:(?:foreach-object|foreach(?!-)|for(?!each)|while|until)\\b|%(?=\\s*\\{))`, "gi");
-  for (const m of s.matchAll(startRe)) {
+  for (const m of scanStr.matchAll(startRe)) {
     const startIdx = m.index + m[0].length;
-    const windowStr = s.slice(startIdx, startIdx + 1200);
+    const windowStr = scanStr.slice(startIdx, startIdx + 1200);
     const psBraceMatch = /^\s*(?:\([\s\S]{0,200}?\)|(?:-[\w-]+\s+)*)\s*\{/.exec(windowStr);
 
     let body = "";
@@ -326,7 +345,7 @@ export function hasSleepPollingLoop(execCmd) {
       }
       body = windowStr.slice(braceIdx + 1, depth === 0 ? i - 1 : Math.min(windowStr.length, braceIdx + 401));
     } else {
-      // Track nested `for`/`while`/`until` vs `done` at command boundaries
+      // Track nested `for`/`while`/`until` vs `done` at command boundaries; require `do` for POSIX loops
       let depth = 1;
       let endPos = Math.min(windowStr.length, 400);
       const tokRe = new RegExp(`${loopPrefix}(for|while|until|done)\\b`, "gi");
@@ -342,7 +361,8 @@ export function hasSleepPollingLoop(execCmd) {
           depth++;
         }
       }
-      body = windowStr.slice(0, endPos);
+      const slice = windowStr.slice(0, endPos);
+      body = /\bdo\b/i.test(slice) ? slice : "";
     }
 
     if (hasExecutableSleep(body)) {

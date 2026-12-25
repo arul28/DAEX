@@ -712,6 +712,20 @@ try {
 
       if (sub === "do") {
         const actionOpt = readCliValueNotFlag(rest, ["--action", "--op", "--cmd"]);
+        const ddIdx = rest.indexOf("--");
+        const flagScan = ddIdx >= 0 ? rest.slice(0, ddIdx) : rest;
+        const maxStepsIdx = flagScan.findIndex((a) => a === "--max-steps" || a.startsWith("--max-steps="));
+        if (maxStepsIdx >= 0) {
+          const tok = flagScan[maxStepsIdx];
+          const rawMax = tok.startsWith("--max-steps=") ? tok.slice("--max-steps=".length) : flagScan[maxStepsIdx + 1];
+          if (!rawMax || !/^\d+$/.test(rawMax) || Number(rawMax) < 1 || Number(rawMax) > 32) {
+            saveState(state);
+            stderrToWrite = 'Error: Use do "<goal>" [--max-steps 1..32] [--no-replay].\n';
+            logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_max_steps", stderrSnippet: stderrToWrite.slice(0, 300) });
+            exitCodeToReturn = 1;
+            break;
+          }
+        }
         const positionals = extractPositionals(rest);
         // Mirror real CLI `parseCuaGoal` (`apps/ade-cli/src/lib/cliCua.ts`): accept at most one positional goal argument
         if (positionals.length > 1 || (!actionOpt && positionals.length === 0)) {
@@ -908,6 +922,7 @@ try {
           const parts = [];
           let cur = "";
           let bracketDepth = 0;
+          let parenDepth = 0;
           let quote = null;
           for (let i = 0; i < rawSel.length; i++) {
             const ch = rawSel[i];
@@ -919,14 +934,27 @@ try {
             }
             if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
             if (ch === "[") { bracketDepth++; cur += ch; continue; }
-            if (ch === "]") { bracketDepth = Math.max(0, bracketDepth - 1); cur += ch; continue; }
-            if (ch === "," && bracketDepth === 0) {
+            if (ch === "]") {
+              if (bracketDepth === 0) return null;
+              bracketDepth--;
+              cur += ch;
+              continue;
+            }
+            if (ch === "(") { parenDepth++; cur += ch; continue; }
+            if (ch === ")") {
+              if (parenDepth === 0) return null;
+              parenDepth--;
+              cur += ch;
+              continue;
+            }
+            if (ch === "," && bracketDepth === 0 && parenDepth === 0) {
               parts.push(cur);
               cur = "";
               continue;
             }
             cur += ch;
           }
+          if (quote !== null || bracketDepth !== 0 || parenDepth !== 0) return null;
           parts.push(cur);
           return parts;
         };
@@ -935,6 +963,11 @@ try {
           if (!t || t.length < 2) return false;
           if (/^(?:starting(?:\s+daex)?(?:\.{0,3})?|loading(?:\.{0,3})?|daex)$/i.test(t)) return false;
           return CASE08_HYDRATED_TEXTS.some((doc) => doc.includes(t));
+        };
+        const parseAttrSelectorValue = (re, str) => {
+          const m = re.exec(str);
+          if (!m) return null;
+          return (m[1] ?? m[2] ?? m[3] ?? "").trim();
         };
         const matchesHydratedWorkSelector = (val) => {
           const s = val.trim().replace(/\s+/g, " ").toLowerCase();
@@ -945,23 +978,28 @@ try {
           if (/\b(?:starting\s+daex|starting|splash|loading|spinner)\b/i.test(s)) return false;
           // Require a real CSS descendant/child combinator after `#root` / `body` (rejects `#rootmain`)
           const strippedRootPrefix = s.replace(/^(?:(?:body|div#root|#root)(?:\s*>\s*|\s+))+/, "");
-          if (/^(?:main|nav|aside|\[role=['"]?(?:main|tablist|navigation)['"]?\])$/.test(strippedRootPrefix)) {
+          if (/^(?:main|nav|aside)$/.test(strippedRootPrefix)) {
             return true;
           }
-          const testIdAttr = /^(?:[a-z]+\s*)?\[data-test-?id=['"]?([^'"\]]+)['"]?\]$/.exec(strippedRootPrefix);
-          if (testIdAttr) {
-            return CASE08_TEST_IDS.has(testIdAttr[1].trim());
+          const roleVal = parseAttrSelectorValue(/^(?:[a-z]+\s*)?\[role=(?:"([^"]*)"|'([^']*)'|([^\s'"\]]+))\]$/, strippedRootPrefix);
+          if (roleVal !== null) {
+            return /^(?:main|tablist|navigation)$/.test(roleVal);
           }
-          const ariaAttr = /^(?:[a-z]+\s*)?\[aria-label=['"]?([^'"\]]+)['"]?\]$/.exec(strippedRootPrefix);
-          if (ariaAttr) {
-            return CASE08_ARIA_LABELS.has(ariaAttr[1].trim().replace(/\s+/g, " "));
+          const testIdVal = parseAttrSelectorValue(/^(?:[a-z]+\s*)?\[data-test-?id=(?:"([^"]*)"|'([^']*)'|([^\s'"\]]+))\]$/, strippedRootPrefix);
+          if (testIdVal !== null) {
+            return CASE08_TEST_IDS.has(testIdVal);
+          }
+          const ariaVal = parseAttrSelectorValue(/^(?:[a-z]+\s*)?\[aria-label=(?:"([^"]*)"|'([^']*)'|([^\s'"\]]+))\]$/, strippedRootPrefix);
+          if (ariaVal !== null) {
+            return CASE08_ARIA_LABELS.has(ariaVal.replace(/\s+/g, " "));
           }
           return /^(?:(?:div|section|main|aside|nav)\s*)?[.#](?:work-pane|work-view|work-tab|lanes-list|active-lanes|prs-tab|chat-pane)$/.test(strippedRootPrefix);
         };
         const matchesHydratedWorkTestId = (val) => CASE08_TEST_IDS.has(stripOuterQuotes(val).toLowerCase());
 
         const textOk = textMatch ? matchesHydratedWorkText(textMatch) : null;
-        const selOk = selector ? splitCssSelectorList(selector).every(matchesHydratedWorkSelector) : null;
+        const selParts = selector ? splitCssSelectorList(selector) : null;
+        const selOk = selector ? Boolean(selParts && selParts.length > 0 && selParts.every(matchesHydratedWorkSelector)) : null;
         const tidOk = testId ? matchesHydratedWorkTestId(testId) : null;
         const handleOk = handle ? CASE08_KNOWN_HANDLES.has(stripOuterQuotes(handle).toLowerCase()) : null;
 
