@@ -898,14 +898,15 @@ function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellD
   if (startsInsideAdeData(cwd, root) || climbsInsideAdeData(cwd, segments)) return false;
   // The folder is judged like the start of a walk: `/`, `/proc` and a process's folder are refused.
   if (namesProcessData("rg", cwd) || climbsInsideProcessData(cwd, segments)) return false;
-  return segments.every((words) => segmentIsReadOnly(words, dialect, options)) && staysReadOnlyOnDisk(segments, dialect, options);
+  return segments.every((words) => segmentIsReadOnly(words, dialect, options)) && staysReadOnlyOnDisk([segments], dialect, options);
 }
 
-function staysReadOnlyOnDisk(segments: Segment[], dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
+/** Whether a command stays a read when the disk is looked at, in each way that it can be split. */
+function staysReadOnlyOnDisk(readings: Segment[][], dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {
   const { cwd, root = cwd } = options;
   const disk = new ShellFolders();
   try {
-    return !reachesPastItsText(cwd, root, segments, dialect, disk) && !gitDiffWalksFolders(segments, options, disk);
+    return readings.every((segments) => !reachesPastItsText(cwd, root, segments, dialect, disk) && !gitDiffWalksFolders(segments, options, disk));
   } catch (error) {
     if (error instanceof TooManyPlacesError) return false;
     throw error;
@@ -927,9 +928,20 @@ function listingPipedIntoFileSearch(segments: Segment[]): boolean {
   return false;
 }
 
-/** Whether a line that `cmd.exe` may run only reads there too. PowerShell's rules know Windows' programs. */
+/**
+ * Whether a line that `cmd.exe` may run only reads there too. PowerShell's rules
+ * know Windows' programs. An operator must be one to every shell: `cmd.exe` runs
+ * what follows the `|` in `'a|b'`, and takes the one in `^|` for a letter. And it
+ * starts a program of the project for `'git'`, because the `'` is in the name.
+ */
 function cmdLineIsReadOnly(command: string, options: ReadOnlyShellOptions): boolean {
-  return segmentsAreReadOnly(splitForCmd(command), "powershell", options) && staysReadOnlyOnDisk(argumentsFromCmd(command), "powershell", options);
+  if (/\^["&|<>]/.test(command)) return false;
+  const words = [splitCommand(command, "bash"), splitCommand(command, "powershell")].flatMap((segments) => segments?.flat() ?? []);
+  if (words.some(({ text }) => /["&|<>]/.test(text))) return false;
+  const readings = argumentsFromCmd(command);
+  return !readings[0]!.some(([program]) => program?.text.includes("'"))
+    && segmentsAreReadOnly(splitForCmd(command), "powershell", options)
+    && staysReadOnlyOnDisk(readings, "powershell", options);
 }
 
 /**
@@ -989,11 +1001,13 @@ function shellInvocation(command: string, dialect: ReadOnlyShellDialect, platfor
  *
  * On Windows the shell that reads the outer line is not known either. A `\"`
  * ends the script in PowerShell and `cmd.exe`, so what follows runs there.
+ * `joinedArguments`: the line only shows the words of a program that starts with
+ * no outer shell (Codex), so a script in `'…'` stays one word.
  */
 export function shellInvocationIsReadOnly(
   command: unknown,
   platform: NodeJS.Platform,
-  options: ReadOnlyShellOptions,
+  options: ReadOnlyShellOptions & { joinedArguments?: boolean },
 ): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
   const run = shellInvocation(command, "bash", platform);
@@ -1002,6 +1016,9 @@ export function shellInvocationIsReadOnly(
     const other = shellInvocation(command, "powershell", platform);
     if (other?.shell !== run.shell || other.words.length !== run.words.length) return false;
     if (other.words.some((word, index) => word.text !== run.words[index]!.text)) return false;
+    // `cmd.exe` runs what follows an operator of a script in `'…'`.
+    const [calls] = argumentsFromCmd(command);
+    if (!options.joinedArguments && (/\^["&|<>]/.test(command) || calls!.length !== 1 || calls![0]![0]!.text.includes("'"))) return false;
   }
   if (run.words.some((word) => word.unsafe || word.globStart !== undefined)) return false;
   const flags = run.words.slice(0, -1).map((word) => word.text);

@@ -53935,7 +53935,7 @@ export function createAgentChatService(args: {
           : managed.laneWorktreePath;
         const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
         if (
-          shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS, cwd: planReadCwd, root: managed.laneWorktreePath })
+          shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS, cwd: planReadCwd, root: managed.laneWorktreePath, joinedArguments: true })
           && !permissionPolicyDeniesByFallback(managed.session)
           && codexCommandApprovalStaysWithinRoot(
             codexContainmentRoot(managed),

@@ -788,8 +788,13 @@ again), `%NAME%` in `cmd.exe`, and
 Windows. PowerShell also refuses a cmdlet option that stores its output in a
 variable, and a line that starts with a variable without `&`. `shellWords.ts`
 splits the line, `shellFolders.ts` looks at the disk.
-To `cmd.exe` a `'` is a part of a name (`'docs'`), so `argumentsFromCmd` reads the names that
-a program really gets, and the disk is looked at for them too.
+To `cmd.exe` a `'` is a part of a name. It starts `'git'.cmd` of the project for `'git' status`,
+so a program's name with a `'` is refused on Windows. It also runs what follows the `|` in
+`'a|b'`, and takes the one in `^|` for a letter. So a word with `&`, `|`, `<`, `>` or a `"` in
+it is refused there, also in a read such as `rg "a|b" src`. `argumentsFromCmd` reads the
+names that a program can get, and the disk is looked at for all of them. Codex starts the
+shell itself and only shows its arguments, so its call can have an operator in `'…'`
+(`joinedArguments`).
 
 
 ## Model selection flow

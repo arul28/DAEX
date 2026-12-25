@@ -273,11 +273,43 @@ export function splitForCmd(command: string): Segment[] | null {
 }
 
 /**
- * The names that a program gets from `cmd.exe` when the line's quotes count: a
- * `'` is a part of the name (`'docs'`), a `^` outside quotes only keeps the next
- * letter, and the program splits what is left itself. Only for looks at the disk.
+ * How a Windows program splits its line: a `"` quotes, and so does a `'` for the
+ * programs of Git for Windows. Before a `"`, two `\` are one, and a single one
+ * makes the `"` a letter.
  */
-export function argumentsFromCmd(command: string): Segment[] {
+function splitArguments(line: string, quotes: string): string[] {
+  const words: string[] = [];
+  let word: string | undefined;
+  let quote = "";
+  for (let i = 0; i < line.length; i += 1) {
+    let end = i;
+    while (line[end] === "\\") end += 1;
+    if (end > i) {
+      const length = end - i;
+      const halved = line[end] === '"' && quote !== "'";
+      word = (word ?? "") + (halved ? "\\".repeat(length >> 1) + (length % 2 ? '"' : "") : line.slice(i, end));
+      i = halved && length % 2 ? end : end - 1;
+      continue;
+    }
+    const char = line[i]!;
+    if (quote ? char === quote : quotes.includes(char)) {
+      quote = quote ? "" : char;
+      word ??= "";
+    } else if (!quote && (char === " " || char === "\t")) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+    } else word = (word ?? "") + char;
+  }
+  return word === undefined ? words : [...words, word];
+}
+
+/**
+ * The names that a program can get from `cmd.exe`, for looks at the disk: a `'`
+ * can be a part of the name (`'docs'`), and a `^` outside quotes only keeps the
+ * next letter. One reading for each way to split the line, also for an agent
+ * that escapes the line's quotes, so that they group nothing.
+ */
+export function argumentsFromCmd(command: string): Segment[][] {
   const text = command.replace(STREAM_REDIRECT, " ");
   const lines = [""];
   let quoted = false;
@@ -291,14 +323,13 @@ export function argumentsFromCmd(command: string): Segment[] {
     }
     lines[lines.length - 1] += char;
   }
-  // Before a `"`, two `\` are one, and a single one makes the `"` a letter.
-  const plain = (word: string): string => word.replace(/(\\*)"/g, (_all, { length }: string) => "\\".repeat(length >> 1) + (length % 2 ? '"' : ""));
-  return lines.filter((line) => line.trim()).map((line) => {
-    const words: Segment = Array.from(line.matchAll(/(?:(?:\\\\)*"(?:\\.|[^"\\])*(?:"|\\?$)|\\(?:\\\\)*"|[^ \t"])+/gs), ([word]) => ({ text: plain(word), unsafe: false }));
+  const read = (quotes: string, escaped: boolean): Segment[] => lines.filter((line) => line.trim()).map((line) => {
+    const words: Segment = splitArguments(escaped ? line.replace(/"/g, "") : line, quotes).map((word) => ({ text: word, unsafe: false }));
     // The rest of a `cd` line is the folder's name.
-    const folder = /^\s*\S+\s+(.*?)\s*$/s.exec(line)?.[1];
-    return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") && folder ? [words[0]!, { text: plain(folder), unsafe: false }] : words;
+    const folder = /^\s*\S+[\s,;=]+(.*?)\s*$/s.exec(line)?.[1]?.replace(/"/g, "");
+    return FOLDER_PROGRAMS.has(programName(words[0]) ?? "") && folder ? [words[0]!, { text: folder, unsafe: false }] : words;
   });
+  return ['"', "\"'"].flatMap((quotes) => [false, true].map((escaped) => read(quotes, escaped)));
 }
 
 /** The CLI path variable in a shell's spelling: `$DAEX_CLI_PATH`, `${env:DAEX_CLI_PATH}` (and the `ADE_` names). */

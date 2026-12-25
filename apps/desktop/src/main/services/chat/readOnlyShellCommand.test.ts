@@ -516,13 +516,18 @@ describe("folders on disk", () => {
     ["rg token 'docs'", false],
     ["rg token 'my docs'", false],
     ["cat 'docs'/key", false],
-    ["rg \"'docs' and more\" src", true],
+    // Some agents escape a line's quotes, and then they group nothing.
+    ["rg \"'docs' and more\" src", false],
+    // To a program of Git for Windows a `'` quotes, and the `;` is a letter.
+    ["cat 'docs'; ls", false],
+    ["cat '^^docs'", false],
     ["rg token 'src'", true],
   ])("on any Windows shell, with links that have a quote in their name, %j is read-only: %s", (command, readOnly) => {
-    const links = ["'docs'", "docs'"].map((name) => path.join(project, name));
+    const links = ["'docs'", "docs'", "docs;", "^docs"].map((name) => path.join(project, name));
     for (const link of links) fs.symlinkSync(path.join(cwd, ".ade/secrets"), link, "junction");
-    expect(shellCommandIsReadOnlyOnPlatform(command, "win32", { cwd: project })).toBe(readOnly);
+    const reads = shellCommandIsReadOnlyOnPlatform(command, "win32", { cwd: project });
     for (const link of links) fs.unlinkSync(link);
+    expect(reads).toBe(readOnly);
   });
 
   // `bare` has a `src` too, and `cd` looks there first unless `CDPATH` starts with the shell's own folder.
@@ -796,6 +801,17 @@ describe("shellCommandIsReadOnlyOnPlatform", () => {
     ["git log %X:~0,9%", false],
     ["find . ; echo -delete", false],
     ["uniq a.txt ;", false],
+    // It starts `'git'.cmd` of the project, and splits at an operator that is quoted to the other shells.
+    ["'git' status", false],
+    ["ls | 'head'", false],
+    ["rg 'foo|sort' src", false],
+    ["rg x 'a&'", false],
+    ["rg x '^>&1 y'", false],
+    ["rg x 'a^| ls '", false],
+    ["rg x '>^&1^ y '", false],
+    ["rg \"a | ls b\" src", false],
+    ["rg x 'a1>&2 b'", false],
+    ["rg -n \"it's\" src | head -3", true],
   ])("on Windows %j is read-only: %s", (command, readOnly) => {
     expect(shellCommandIsReadOnly(command, "bash", EMPTY)).toBe(true);
     expect(shellCommandIsReadOnlyOnPlatform(command, "win32", EMPTY)).toBe(readOnly);
@@ -841,8 +857,20 @@ describe("shellInvocationIsReadOnly", () => {
     "bash -lc \"echo \\\"; Remove-Item x; echo \\\"\"",
     "bash -lc \"echo '& calc &'\"",
     "powershell -Command \"echo %GITHUB_TOKEN%\"",
+    "'powershell' -Command \"git log\"",
+    "powershell -Command 'ls | head'",
+    "bash -lc 'git log && ls'",
   ])("on Windows %j is not read-only", (command) => {
     expect(shellInvocationIsReadOnly(command, "win32", EMPTY)).toBe(false);
+  });
+
+  // Codex starts the program itself, and shows its words.
+  it.each([
+    ["'C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -NoProfile -Command 'ade linear issue ADE-296'", true],
+    ["powershell.exe -Command 'gh pr view 12 | Select-Object -First 3'", true],
+    ["powershell.exe -Command 'gh pr view 12 | Remove-Item x'", false],
+  ])("on Windows, as joined arguments, %j is read-only: %s", (command, readOnly) => {
+    expect(shellInvocationIsReadOnly(command, "win32", { ...EMPTY, joinedArguments: true })).toBe(readOnly);
   });
 
   it("narrows to the named programs", () => {
@@ -859,13 +887,13 @@ describe("shellInvocationIsReadOnly", () => {
 describe.runIf(process.platform === "win32")("real Windows shells", () => {
   const LINES = 240;
   const HEADS = [
-    "git log -1", "git log -1 --grep=x", "git diff", "git show", "git grep x", "daex search", "sed -n p a.txt", "sed -n", "grep x a.txt", "cat a.txt", "sort a.txt",
+    "git log -1", "git log -1 --grep=x", "git diff", "git show", "git grep x", "'git' log", "rg x", "daex search", "sed -n p a.txt", "sed -n", "grep x a.txt", "cat a.txt", "sort a.txt",
     "uniq a.txt", "head -1 a.txt", "echo", "jq . a.json", "Get-Content a.txt", "Select-String x a.txt", "Write-Output",
   ];
   const TOKENS = [
     '"', '"', '"', "'", "'", '\\"', "\\'", '""', "''", "\\", "\\\\", "^", "^^", "&", "|", ";", ",", ":", "%", "%OS%", " ", " ", " ", " ", "x", "-S", "-M:", "--",
     "m", " & m & ", " | m ", " ; m ; ", "&m&", " > z4", ">z4", " --output=z1", "--output=z1", "w z2", "s/x/y/w z2", "s/x/y/", "p", " -oz3", " /O z3", " z5", " -i ", "{", "}", "(", ")",
-    "@a.txt", "\n", "\r", "$x", "$null", "#", "=", "+", "!", "a.txt", "/", ".",
+    "^>&1 ", ">^&1^ ", "^|", " | 'm' ", "|m'", "'m'", "@a.txt", "\n", "\r", "$x", "$null", "#", "=", "+", "!", "a.txt", "/", ".",
   ];
   let seed = 8;
   const random = (below: number): number => {
@@ -905,7 +933,7 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     };
     const unchanged = (): boolean => fs.readdirSync(cwd).filter((entry) => entry !== ".git").sort().join() === "a.json,a.txt" && fs.readFileSync(path.join(cwd, "a.txt"), "utf8") === "x\ny\n";
     // `m` is any program that is not on the lists; `daex` is a batch file, as on a person's computer.
-    fs.writeFileSync(path.join(bin, "m.cmd"), "@echo x> \"%~dp0..\\work\\z0\"\r\n");
+    for (const other of ["m", "'m'", "m'", "'git'", "1"]) fs.writeFileSync(path.join(bin, `${other}.cmd`), "@echo x> \"%~dp0..\\work\\z0\"\r\n");
     fs.writeFileSync(path.join(bin, "m"), "#!/bin/sh\ntouch \"$(dirname \"$0\")/../work/z0\"\n");
     fs.writeFileSync(path.join(bin, "daex.cmd"), "@node -e 0 -- %*\r\n");
     const tools = path.join(git, "usr", "bin");
@@ -918,7 +946,8 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     const found: string[] = [];
     if (shell === "cmd" || shell === "bash") {
       for (const line of lines) {
-        if (shell === "cmd") await run(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], cwd, env, true);
+        // An agent may escape the quotes of the line that it gives to `cmd.exe`.
+        if (shell === "cmd") for (const form of new Set([line, line.replace(/"/g, '\\"')])) await run(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${form}"`], cwd, env, true);
         else await run(path.join(git, "bin", "bash.exe"), ["-c", line], cwd, env);
         if (unchanged()) continue;
         found.push(line);
@@ -954,7 +983,7 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
     expect(given.length).toBe(lines.length);
     expect(given.flat().some((name) => name.includes("'"))).toBe(true);
     for (const [index, line] of lines.entries()) {
-      const names = argumentsFromCmd(line).flat().map((word) => word.text);
+      const names = argumentsFromCmd(line).flat(2).map((word) => word.text);
       // No file on Windows has a `"` in its name.
       expect(given[index]!.filter((name) => !name.includes('"') && !names.includes(name)), line).toEqual([]);
     }
@@ -963,7 +992,7 @@ describe.runIf(process.platform === "win32")("real Windows shells", () => {
   it("change nothing for a line that the check calls a read", async () => {
     // Each one writes a file for real, so an empty result below means something.
     const writes = {
-      cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "sort a.txt /O z3", "daex search x^&m"],
+      cmd: ["git diff --output=z1", "echo x & m", "echo '& m &'", "'git' log", "echo '|m'", "echo '^>&1 x'", "echo \"a | m b\"", "sort a.txt /O z3", "daex search x^&m"],
       bash: ["git diff --output=z1", "echo x; m", "sed 'w z2' a.txt"],
       powershell: ["git diff --output=z1", "echo x; m", "daex search 'x&m'"],
       pwsh: ["git diff --output=z1", "echo x; m"],
