@@ -2,15 +2,27 @@ import { resolveUsageLimitResumeState } from "./usageLimitResumeState";
 import { usageLimitResumeRowStatus } from "./usageLimitResumePresentation";
 import type { AgentChatUsageLimitResume } from "./types/chat";
 import type { CloudComputerRestart } from "./cloudComputerChange";
-import type { SessionActivityReport, TerminalSessionSummary } from "./types/sessions";
+import {
+  isChatToolType,
+  type SessionActivityReport,
+  type SessionAttentionSource,
+  type SessionSettleOverride,
+  type TerminalRuntimeState,
+  type TerminalSessionStatus,
+  type TerminalSessionSummary,
+  type TerminalToolType,
+} from "./types/sessions";
 import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 import { isReportFromTurn } from "./sessionActivity";
-import type {
-  CanonicalSessionPhase,
-  SessionBackgroundWork,
-  SessionLiveness,
+import {
+  backgroundWorkFromSummary,
+  canonicalSessionState,
+  SESSION_STALE_AFTER_MS,
+  totalBackgroundWork,
+  type CanonicalSessionPhase,
+  type SessionBackgroundWork,
+  type SessionLiveness,
 } from "./sessionCanonicalState";
-import { totalBackgroundWork } from "./sessionCanonicalState";
 
 /**
  * The ONE presentation vocabulary for "how does a session's state look and
@@ -605,6 +617,79 @@ export function nextTurnStallDeadlineMs(sessions: Iterable<TurnStallInput>, nowM
     const deadline = anchorMs + TURN_STALL_AFTER_MS;
     if (deadline <= nowMs) continue;
     if (next === null || deadline < next) next = deadline;
+  }
+  return next;
+}
+
+export type SessionStaleInput = {
+  status: TerminalSessionStatus;
+  runtimeState?: TerminalRuntimeState | null;
+  toolType?: TerminalToolType | null;
+  pendingInputItemId?: string | null;
+  attentionSource?: SessionAttentionSource | null;
+  lastOutputPreview?: string | null;
+  lastActivityAt?: string | null;
+  exitCode?: number | null;
+  settledAt?: string | null;
+  settleOverride?: SessionSettleOverride | null;
+  attentionRequestedAt?: string | null;
+  lastTurnFailedAt?: string | null;
+  backgroundWork?: SessionBackgroundWork | null;
+  activeBackgroundTaskCount?: number | null;
+  activePrWatch?: SessionActivePrWatch | null;
+  prWatchActive?: boolean;
+};
+
+/**
+ * The next instant one of these sessions crosses `SESSION_STALE_AFTER_MS` (3h)
+ * into canonical phase `"stale"`, so clock hooks can re-evaluate right at the
+ * transition instead of polling or freezing on an old `nowMs`. Null when none
+ * can cross into `"stale"` after `nowMs`.
+ *
+ * Delegates directly to `canonicalSessionState` at the candidate deadline so
+ * every precedence rule (`needs_you`, settled-at-rest, failed, ended, live
+ * turns, resting non-`pr_watch` `backgroundWork`, `workingCount` outranking
+ * `pr_watch`) stays in exact lockstep with the canonical state machine.
+ */
+export function nextSessionStaleDeadlineMs(
+  sessions: Iterable<SessionStaleInput>,
+  nowMs: number = Date.now(),
+  isChatTool: (toolType: TerminalToolType | null | undefined) => boolean = isChatToolType,
+): number | null {
+  let next: number | null = null;
+  for (const session of sessions) {
+    if (!session.lastActivityAt) continue;
+    const at = Date.parse(session.lastActivityAt);
+    if (!Number.isFinite(at)) continue;
+    const deadline = at + SESSION_STALE_AFTER_MS;
+    if (deadline <= nowMs) continue;
+    if (next !== null && deadline >= next) continue;
+    // Fast pre-reject before evaluating canonical state: an ended row without
+    // a live chat turn, or an idle row with no background work, never enters
+    // `"stale"` in `canonicalSessionState`.
+    const backgroundWork = backgroundWorkFromSummary(session);
+    if (session.status !== "running" && session.runtimeState !== "running") continue;
+    if (session.runtimeState === "idle" && totalBackgroundWork(backgroundWork) <= 0) continue;
+    const stateAtDeadline = canonicalSessionState({
+      status: session.status,
+      runtimeState: session.runtimeState ?? null,
+      toolType: session.toolType ?? null,
+      pendingInputItemId: session.pendingInputItemId ?? null,
+      attentionSource: session.attentionSource ?? null,
+      lastOutputPreview: session.lastOutputPreview,
+      lastActivityAt: session.lastActivityAt,
+      exitCode: session.exitCode ?? null,
+      settledAt: session.settledAt ?? null,
+      settleOverride: session.settleOverride ?? null,
+      attentionRequestedAt: session.attentionRequestedAt ?? null,
+      lastTurnFailedAt: session.lastTurnFailedAt ?? null,
+      backgroundWork,
+      prWatchActive: session.prWatchActive ?? Boolean(session.activePrWatch),
+      nowMs: deadline,
+      isChatTool,
+    });
+    if (stateAtDeadline.phase !== "stale") continue;
+    next = deadline;
   }
   return next;
 }

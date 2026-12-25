@@ -5745,7 +5745,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       bucket: SessionFilingBucket,
       effectiveBucket: SessionFilingBucket | undefined,
     ): { isRunning: boolean; isFailed: boolean; isNeedsYou: boolean; isDone: boolean } => {
-      const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+      const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, stallNowMs)).phase;
       const isNeedsYou = phase === "needs_you" || sessionNeedsYou(session);
       const isFailed = phase === "failed";
       const isRunning =

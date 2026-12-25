@@ -11,7 +11,7 @@ import {
   sessionTurnStallMs,
   type SessionStatusTone,
 } from "./sessionStatusPresentation";
-import { isHiddenFromWork, isTrackedAgentCliToolType, type TerminalSessionSummary } from "./types/sessions";
+import { isChatToolType, isHiddenFromWork, isTrackedAgentCliToolType, type TerminalSessionSummary } from "./types/sessions";
 import { isLeadSession } from "./lead";
 import { pluralCount } from "./formatting";
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
@@ -113,11 +113,7 @@ export function spawnReportingTakenOver(
     && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
 }
 
-export function isChatToolType(toolType: string | null | undefined): boolean {
-  if (!toolType) return false;
-  const normalized = toolType.trim().toLowerCase();
-  return normalized === "cursor" || normalized.endsWith("-chat");
-}
+export { isChatToolType } from "./types/sessions";
 
 /** A chat with an agent behind it: every chat row but a read-only T3 Code copy. */
 export function isLiveChatToolType(toolType: string | null | undefined): boolean {

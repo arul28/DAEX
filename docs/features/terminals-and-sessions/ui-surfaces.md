@@ -16,7 +16,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `useWorkMachineRouter.ts` | The one per-session routing authority (`pinForSession`, `resolveSessionRuntimePin`). |
 | `SessionListPane.tsx`, `SessionListVirtualizer.tsx` | The list: lane/status/time grouping, quiet tails, Focus shelf, filters, bulk bar, board swap, and viewport-chunk virtualization for large session lists. |
 | `SessionCard.tsx`, `SessionHoverCard`, `shared/sessionStatusPresentation.ts` | The three-line row, its status label and hover card. |
-| `workLaneFocus.ts`, `useTurnStallClock.ts` (`renderer/lib/`) | `summarizeLaneFocus` / `workFocusQueueBuckets`: the one Focus rule; stall re-render clock. |
+| `workLaneFocus.ts`, `useTurnStallClock.ts` (`renderer/lib/`) | `summarizeLaneFocus` / `workFocusQueueBuckets`: the one Focus rule; stall, scheduled-wake, and 3h stale re-render clock. |
 | `useWorkFocusGrid.ts`, `useWorkFocusQueueReport.ts`, `WorkFocusGrid.tsx` | The Focus grid. |
 | `WorkKanbanBoard.tsx`, `sessionBoardMoveUi.ts` | The board view and board moves with undo. |
 | `workLaneOrder.ts`, `shared/workSort.ts`, `shared/workGroups.ts`, `useWorkLaneReorder.ts`, `workSessionFilters.ts`, `WorkFilterPanel.tsx` | Lane tiers, Workstream Group folding/order (`workGroupFolds`, `compareWorkGroupOrder`), shared sort helpers, and chip filters. |
