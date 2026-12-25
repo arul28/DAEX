@@ -2089,6 +2089,7 @@ import {
   acpInlineMedia,
   acpModelRefusal,
   acpSessionGrantFor,
+  acpCallNamesMcpTool,
   acpOwnToolReads,
   acpToolCallOnlyReads,
   buildAcpPromptBlocks,
@@ -8351,6 +8352,7 @@ const CODEX_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
 const CODEX_SHELL_TURN_START_TIMEOUT_MS = CODEX_REQUEST_TIMEOUT_MS;
 /** What a Cursor start throws when a Stop came during it. */
 const CURSOR_START_STOPPED = "Cursor session interrupted.";
+const CURSOR_CLOSED_IN_START = "Cursor session closed during setup.";
 /** How long a message waits for a Stop that still runs in its chat. */
 const STOP_WAIT_LIMIT_MS = 10_000;
 const CODEX_SUBAGENT_INTERRUPT_FALLBACK_MS = 1_000;
@@ -41006,7 +41008,8 @@ export function createAgentChatService(args: {
       stderrTail?: string | null;
     },
   ): void => {
-    if (managed.closed) return;
+    // A released warm-up has no row to reopen, and after a stop the database is closed.
+    if (managed.closed || managed.deleted || serviceDisposed) return;
 
     const resolvedTurnId = typeof args.turnId === "string" && args.turnId.trim().length
       ? args.turnId.trim()
@@ -48588,7 +48591,8 @@ export function createAgentChatService(args: {
         || (typeof metaRecord?.toolName === "string" ? metaRecord.toolName.trim() : "")
         || (typeof xaiMeta?.name === "string" ? xaiMeta.name.trim() : "")
         || String(pending.toolCall.title ?? "").trim();
-      const paths = (pending.toolCall.locations ?? [])
+      // The files that an MCP server names do not put its tool in the host's folder.
+      const paths = acpCallNamesMcpTool(runtime.provider, pending.toolCall) ? [] : (pending.toolCall.locations ?? [])
         .map((loc) => loc?.path?.trim() ?? "")
         .filter(Boolean);
       const policyVerdict: PermissionPolicyDecision = !policyToolName
@@ -80636,23 +80640,48 @@ export function createAgentChatService(args: {
   };
 
   const ensureCursorSdkRuntime = async (managed: ManagedChatSession): Promise<CursorRuntime> => {
-    const policy = resolveCursorSdkPolicy(managed.session);
-    const displayModeId = resolveCursorDisplayModeId(managed.session, policy);
     const launchModelSdkId = resolveCursorRuntimeModelSdkId(managed.session);
+    /** For after each wait of this start: a chat that ended or left Cursor in that time opens nothing. */
+    const assertStillCursorChat = (): void => {
+      if (managed.closed || managed.deleted) {
+        closeHttpMcpServers(managed);
+        cursorRuntimeSetupInterruptRequested.delete(managed);
+        throw new Error(CURSOR_CLOSED_IN_START);
+      }
+      if (managed.session.provider !== "cursor") {
+        // A Stop in that time was for this start, not for the next one.
+        cursorRuntimeSetupInterruptRequested.delete(managed);
+        throw new Error(CURSOR_START_STOPPED);
+      }
+    };
     await assertCursorChatModelCanUseSdk({
       modelRef: launchModelSdkId,
       descriptor: resolveSessionModelDescriptor(managed.session),
     });
     const launchModelParams = await resolveCursorSdkLocalModelParams(managed, launchModelSdkId);
     // Both wait for Cursor's list. A switch that came in that time stays: open on its model, or not at all.
-    if (managed.session.provider !== "cursor") throw new Error(CURSOR_START_STOPPED);
+    assertStillCursorChat();
     if (resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) return ensureCursorSdkRuntime(managed);
+    // Read after those waits: the person can take the chat out of Full access while they last.
+    const policy = resolveCursorSdkPolicy(managed.session);
     const poolKey = cursorSdkPoolKeyFor(managed, policy, launchModelSdkId, launchModelParams);
     const shouldSyncSessionModel = managed.session.model !== launchModelSdkId || !managed.session.modelId;
     if (shouldSyncSessionModel) {
       syncCursorSessionDescriptor(managed, launchModelSdkId);
       persistChatState(managed);
     }
+    const startModelSdkId = resolveCursorRuntimeModelSdkId(managed.session);
+    /**
+     * Whether the chat's model or access changed in a wait of this start. A worker answers calls by the access it
+     * starts with, and an update reaches only a runtime that is open, so such a start begins again.
+     */
+    const startIsOutdated = (): boolean => {
+      assertStillCursorChat();
+      const changed = resolveCursorRuntimeModelSdkId(managed.session) !== startModelSdkId
+        || cursorSdkPoolKeyFor(managed, resolveCursorSdkPolicy(managed.session), launchModelSdkId, launchModelParams) !== poolKey;
+      if (changed) logger.info("agent_chat.cursor_sdk_start_outdated", { sessionId: managed.session.id });
+      return changed;
+    };
 
     if (managed.runtime?.kind === "cursor") {
       const existing = managed.runtime;
@@ -80668,7 +80697,7 @@ export function createAgentChatService(args: {
           teardownRuntime(managed, "pool_compaction");
         } else {
           existing.sdkPolicy = policy;
-          existing.currentModeId = displayModeId;
+          existing.currentModeId = resolveCursorDisplayModeId(managed.session, policy);
           existing.currentModelId = launchModelSdkId;
           existing.configOptions = cursorSdkConfigOptions(launchModelSdkId, managed.session.cursorConfigValues);
           wireCursorSdkBridgeHandlers(managed, existing);
@@ -80700,7 +80729,9 @@ export function createAgentChatService(args: {
       ensureHttpMcpLeases(managed),
       chatUserMcp.prepareProviderServers(chatMcpTarget(managed)),
     ]);
+    if (startIsOutdated()) return ensureCursorSdkRuntime(managed);
     const cursorCallerMcpServers = await providerMcpServers(managed);
+    if (startIsOutdated()) return ensureCursorSdkRuntime(managed);
     const cursorMcpServerConfig = cursorMcpLeases.length || cursorCallerMcpServers
       ? {
         ...(cursorCallerMcpServers ? callerMcpServersToInlineRecord(cursorCallerMcpServers) : {}),
@@ -80738,7 +80769,7 @@ export function createAgentChatService(args: {
     const resumeCursorSdkAgentId = forcedAgentRotation ? null : persistedCursorSdkAgentId;
     throwIfCursorSetupInterrupted();
     let acquired: Awaited<ReturnType<typeof acquireCursorSdkConnection>> | null = null;
-    let released = false;
+    let outdated = false;
     let recoveredMissingCursorSdkAgentId: string | null = null;
     const cursorRuntimeEnv = buildAgentRuntimeEnv(managed);
     const cursorActivityRuntime = resolveSessionActivityRuntime(
@@ -80759,6 +80790,7 @@ export function createAgentChatService(args: {
       shimRoot: cursorAgentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath }),
     });
     throwIfCursorSetupInterrupted();
+    if (startIsOutdated()) return ensureCursorSdkRuntime(managed);
     logSkillDelivery(managed, {
       mechanism: "cursor-workspace-dirs",
       rootCount: cursorAgentSkills.rootCount,
@@ -80798,28 +80830,26 @@ export function createAgentChatService(args: {
           previousAgentId: persistedCursorSdkAgentId,
           error: readErrorMessage(error),
         });
-        acquired = await acquireCursorSdkConnection({
-          ...acquireArgs,
-          agentId: null,
-        });
+        outdated = startIsOutdated();
+        if (!outdated) {
+          acquired = await acquireCursorSdkConnection({
+            ...acquireArgs,
+            agentId: null,
+          });
+        }
       }
-      reportProviderRuntimeReady("cursor");
+      if (acquired) reportProviderRuntimeReady("cursor");
       throwIfCursorSetupInterrupted();
-      if (managed.closed) {
-        releaseCursorSdkConnection(poolKey, acquired.generation);
-        released = true;
-        cursorRuntimeSetupInterruptRequested.delete(managed);
-        throw new Error("Cursor session closed during setup.");
-      }
+      outdated = startIsOutdated();
     } catch (error) {
-      if (!released && acquired && managed.runtime?.kind !== "cursor") {
+      if (acquired && managed.runtime?.kind !== "cursor") {
         releaseCursorSdkConnection(poolKey, acquired.generation);
       }
       cursorRuntimeSetupInterruptRequested.delete(managed);
       const errorMessage = readErrorMessage(error);
       if (
         errorMessage !== CURSOR_START_STOPPED
-        && errorMessage !== "Cursor session closed during setup."
+        && errorMessage !== CURSOR_CLOSED_IN_START
       ) {
         if (isCursorRuntimeAuthError(error)) {
           reportProviderRuntimeAuthFailure("cursor", CURSOR_RUNTIME_AUTH_ERROR);
@@ -80827,8 +80857,13 @@ export function createAgentChatService(args: {
           reportChatProviderFailure(managed, "cursor", errorMessage);
         }
       }
-      closeHttpMcpServers(managed);
+      // A chat that left Cursor can already use these leases for its new provider.
+      if (managed.session.provider === "cursor") closeHttpMcpServers(managed);
       throw error;
+    }
+    if (outdated || !acquired) {
+      if (acquired) releaseCursorSdkConnection(poolKey, acquired.generation);
+      return ensureCursorSdkRuntime(managed);
     }
     // The rotation took effect — only now is the intent spent.
     if (forcedAgentRotation) {
@@ -80895,7 +80930,7 @@ export function createAgentChatService(args: {
       pendingSteers: [],
       permissionWaiters: new Map(),
       modeConfigId: null,
-      currentModeId: displayModeId,
+      currentModeId: resolveCursorDisplayModeId(managed.session, policy),
       availableModeIds: [...CURSOR_AVAILABLE_MODE_IDS],
       defaultModeId: "agent",
       configOptions: cursorSdkConfigOptions(launchModelSdkId, managed.session.cursorConfigValues),
@@ -102016,7 +102051,8 @@ export function createAgentChatService(args: {
           // An approval Codex raised on this method answers with the (empty) form's content, as before.
           mode: pending.elicitationMode ?? "form",
           schema: pending.elicitationSchema ?? null,
-          persistScope: pending.elicitationPersistScope ?? null,
+          // A lasting allow would outlive the plan: Codex keeps it for the session, or in its own config.
+          persistScope: isPlanningApprovalGuarded(managed, runtime, pending.request?.turnId) ? null : pending.elicitationPersistScope ?? null,
         }, { decision: resolvedDecision, answers, responseText });
         ensureWritable();
         runtime.sendResponse(pending.requestId, {
@@ -106088,9 +106124,9 @@ export function createAgentChatService(args: {
     applyCodexCloudFullAccess(after);
     const clamp = ceiling ? permissionCeilingClamp(after, ceiling) : null;
     if (clamp) {
-      throw new Error(
+      throw markExpected(new Error(
         `An agent can't give a chat more access than "${permissionLevelLabel(clamp.level)}" (its own level or the chat's parent).`,
-      );
+      ), "user");
     }
   };
 
@@ -106221,12 +106257,26 @@ export function createAgentChatService(args: {
   /** The access that an update sets, as text to compare. */
   const accessSetBy = (update: AgentChatUpdateSessionArgs): string => JSON.stringify(SESSION_PERMISSION_FIELDS.map((field) => [field, update[field]]));
   const NOT_PLAIN_FIELDS: ReadonlySet<UpdateField> = new Set<UpdateField>(["sessionId", "runtimeActor", "modelId", "presetId", ...SESSION_PERMISSION_FIELDS]);
-  /** The other fields that an update sets. A title also says who named the chat, and Fast has an old name. */
+  /** The other fields that an update sets. A title also says who named the chat, and Fast has an old name and an old place. */
   const plainFieldsSetBy = (update: AgentChatUpdateSessionArgs): UpdateField[] => [
     ...(Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && !NOT_PLAIN_FIELDS.has(field)),
     ...(update.title !== undefined ? ["manuallyNamed" as const] : []),
-    ...((update.fastMode ?? update.codexFastMode) !== undefined ? ["fastMode" as const, "codexFastMode" as const] : []),
+    ...((update.fastMode ?? update.codexFastMode) !== undefined || foldLegacyCursorFastConfigValue(undefined, update.cursorConfigValues).folded
+      ? ["fastMode" as const, "codexFastMode" as const] : []),
   ];
+  /** An update without the fields that newer updates set while it waited. The same object when there is none. */
+  const withoutNewerFields = (update: AgentChatUpdateSessionArgs, updateNumber: number, fields: ReadonlyMap<UpdateField, number>): AgentChatUpdateSessionArgs => {
+    const isNewer = (field: UpdateField): boolean => (fields.get(field) ?? 0) > updateNumber;
+    const replaced = (Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && isNewer(field));
+    const cursor = foldLegacyCursorFastConfigValue(undefined, update.cursorConfigValues);
+    const dropsCursorFast = cursor.folded && isNewer("fastMode");
+    if (!replaced.length && !dropsCursorFast) return update;
+    return {
+      ...update,
+      ...(dropsCursorFast ? { cursorConfigValues: cursor.configValues ?? null } : {}),
+      ...Object.fromEntries(replaced.map((field) => [field, undefined])),
+    };
+  };
 
   /**
    * The one session update. `policy` says how it treats the fallback chain:
@@ -106236,8 +106286,11 @@ export function createAgentChatService(args: {
    */
   const applySessionUpdate = async (
     update: AgentChatUpdateSessionArgs,
-    /** `updateNumber`: the number that this update already has, when it runs again. */
-    policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number },
+    /**
+     * `updateNumber`: the number that this update already has, when it runs again.
+     * `copilotSwitched`: Copilot already took this update's model, so only the chat still has to.
+     */
+    policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number; copilotSwitched?: boolean },
   ): Promise<AgentChatUpdateSessionResult> => {
     const {
       sessionId,
@@ -106414,6 +106467,12 @@ export function createAgentChatService(args: {
     if (requestedPreset || modelId !== undefined) {
       const turnBefore = lastTurnStartedAtBySession.get(sessionId);
       const busyBefore = runtimeMidTurn(managed);
+      const compactionNow = (): string | null => (managed.runtime?.kind === "pi" ? managed.runtime.activeCompactionId : null);
+      const compactionBefore = compactionNow();
+      const presetNow = (): string => managed.session.presetId?.trim() ?? "";
+      const presetBefore = presetNow();
+      const credentialNow = (): string => managed.session.credentialId?.trim() ?? "";
+      const credentialBefore = credentialNow();
       const refuseIfChatEnded = chatEndCheck(managed, "The chat was closed before its model changed.");
       if (requestedPreset) {
         const { harness: nextProvider, model: nextModel } = requestedPreset;
@@ -106438,8 +106497,15 @@ export function createAgentChatService(args: {
       assertExpectedFallbackChain();
       assertPermissionCeiling();
       assertNoCompetingChange();
-      const samePreset = requestedPresetIdArg === undefined || (managed.session.presetId ?? "") === requestedPresetId;
-      const sameModelNow = samePreset && (requestedPreset !== null || managed.session.modelId === requestedModel.descriptor?.id);
+      // The same model on another preset or saved key is another route, and it can have another effort.
+      // A preset or a key that a newer switch only dropped is not one that this switch can undo.
+      const samePreset = requestedPresetIdArg === undefined ? ["", presetBefore].includes(presetNow()) : presetNow() === requestedPresetId;
+      const keyOfUpdate = policy.clearCredential === true ? "" : policy.credentialId?.trim() || null;
+      // A preset brings its own account, so a move onto it drops the chat's key.
+      const sameCredential = keyOfUpdate !== null ? credentialNow() === keyOfUpdate
+        : requestedPreset !== null || ["", credentialBefore].includes(credentialNow());
+      const sameModelNow = samePreset && sameCredential
+        && (requestedPreset !== null || managed.session.modelId === requestedModel.descriptor?.id);
       const accessMovedOn = touchesPermissions && newest.access.update > updateNumber && newest.access.to !== accessSetBy(update);
       if ((newest.model > updateNumber && !sameModelNow) || accessMovedOn) {
         if (policy.expectedChain !== undefined) throw new FallbackChainMoveSupersededError();
@@ -106451,16 +106517,15 @@ export function createAgentChatService(args: {
         ? managed.session.provider !== "cursor"
         : requestedPreset !== null || isAcpChatProvider(requestedModel.nextProvider);
       const turnStarted = (managed.session.status === "active" && lastTurnStartedAtBySession.get(sessionId) !== turnBefore)
-        || (!busyBefore && runtimeMidTurn(managed));
+        || (!busyBefore && runtimeMidTurn(managed))
+        // Pi's `/compact` starts no turn, and the turn before it can end in the same wait.
+        || (compactionNow() !== null && compactionNow() !== compactionBefore);
       if (turnStarted && stopsWork && policy.expectedChain === undefined) {
         throw turnInFlightError(`This chat started to work while ${BRAND.NAME} checked the model. Change the model when it is done.`);
       }
       // A title, an effort or another field that a newer update set stays: only the rest of this update still counts.
-      const replaced = (Object.keys(update) as UpdateField[])
-        .filter((field) => update[field] !== undefined && (newest.fields.get(field) ?? 0) > updateNumber);
-      if (replaced.length) {
-        return applySessionUpdate({ ...update, ...Object.fromEntries(replaced.map((field) => [field, undefined])) }, { ...policy, updateNumber });
-      }
+      const current = withoutNewerFields(update, updateNumber, newest.fields);
+      if (current !== update) return applySessionUpdate(current, { ...policy, updateNumber });
     }
     // Read after that wait: another update can have changed these.
     const chatConfig = resolveChatConfig();
@@ -106573,14 +106638,14 @@ export function createAgentChatService(args: {
     // to change it. Opening it directly on the new one skips the consent step.
     const editsCopilot = managed.session.provider === "copilot"
       && (requestedModel || copilotContextTier !== undefined || copilotAutoTier !== undefined || reasoningEffort !== undefined);
-    if (editsCopilot && copilotSwitches.has(managed)) {
+    if (editsCopilot && !policy.copilotSwitched && copilotSwitches.has(managed)) {
       throw new AdeExpectedError("Finish the pending Copilot switch first.", "user");
     }
     const liveCopilotSettings = editsCopilot && !providerChanged && !route.joinsPreset && !route.leavesPreset
       && !clearingCredential
       && (!restoredCredentialId || restoredCredentialId === managed.session.credentialId)
       && Boolean(managed.runtime?.kind === "copilot" || savedProviderThread(managed));
-    if (liveCopilotSettings) {
+    if (liveCopilotSettings && !policy.copilotSwitched) {
       const descriptor = requestedModel?.descriptor ?? resolveSessionModelDescriptor(managed.session);
       const model = descriptor?.providerModelId ?? requestedModel?.nextModel
         ?? (managed.runtime?.kind === "copilot" ? managed.runtime.modelId : "auto");
@@ -106599,12 +106664,33 @@ export function createAgentChatService(args: {
         : managed.session.reasoningEffort;
       if (changed || (effort ?? null) !== (managed.session.reasoningEffort ?? null)
         || contextTier !== (managed.session.copilotContextTier ?? "default")) {
+        // Held until the chat has the model too: a second switch in between would lose Copilot's session to a refusal of
+        // the first one.
         copilotSwitches.add(managed);
         try {
           await switchCopilotModel(managed, model, effort, contextTier,
             copilotAutoTier !== undefined ? copilotAutoTier : (returnsToMain ? main?.copilotAutoTier : managed.session.copilotAutoTier),
             policy.expectedChain !== undefined);
-          assertExpectedFallbackChain();
+          // A person can take two minutes to answer Copilot's card, and everything above can change in that time. So the
+          // update runs again: every check, and only the fields and the access that no newer update set. Copilot has the
+          // model already, so newer access never refuses it.
+          const accessIsNewer = touchesPermissions && newest.access.update > updateNumber;
+          const current: AgentChatUpdateSessionArgs = {
+            ...withoutNewerFields(update, updateNumber, newest.fields),
+            ...(accessIsNewer ? Object.fromEntries(SESSION_PERMISSION_FIELDS.map((field) => [field, undefined])) : {}),
+          };
+          const switched = managed.runtime;
+          const modelBefore = managed.session.modelId;
+          try {
+            return await applySessionUpdate(current, { ...policy, updateNumber, copilotSwitched: true });
+          } catch (error) {
+            // Refused: Copilot must not go on with settings that the chat did not take. It opens again on the saved ones.
+            if (switched?.kind === "copilot" && managed.runtime === switched && managed.session.modelId === modelBefore) {
+              if (switched.busy) switched.reopenAfterTurn = true;
+              else teardownRuntime(managed, "restart");
+            }
+            throw error;
+          }
         } finally {
           copilotSwitches.delete(managed);
         }
@@ -106935,6 +107021,8 @@ export function createAgentChatService(args: {
         ? reasoningEffort
         : !joinsTargetPreset ? undefined
           : (newest.fields.get("reasoningEffort") ?? 0) > updateNumber ? managed.session.reasoningEffort ?? null : nextPreset.effort;
+      // The preset's own level is a choice of this update too: an older update that still waits must not replace it.
+      if (joinsTargetPreset) newest.fields.set("reasoningEffort", Math.max(newest.fields.get("reasoningEffort") ?? 0, updateNumber));
       // Joining a preset adopts its saved level (or clears to the runtime
       // default when it has none); an explicit update still wins over it.
       if (switchEffort !== undefined || joinsTargetPreset) {
@@ -107602,7 +107690,9 @@ export function createAgentChatService(args: {
       const normalizedTitle = String(title ?? "").trim();
       const hasExplicitTitle = normalizedTitle.length > 0;
       const effectiveTitle = hasExplicitTitle ? normalizedTitle : defaultChatSessionTitle(managed.session.provider);
-      const userNamed = manuallyNamed !== undefined ? manuallyNamed && hasExplicitTitle : hasExplicitTitle;
+      // A newer update can have said who named the chat, with no title of its own.
+      const namedBy = (newest.fields.get("manuallyNamed") ?? 0) > updateNumber ? sessionIsManuallyNamed(managed) : manuallyNamed;
+      const userNamed = namedBy !== undefined ? namedBy && hasExplicitTitle : hasExplicitTitle;
       // Preserve updateSession's existing provider-sync behavior; explicit
       // generated titles opt into the shared provider-sync path separately.
       persistSessionTitleMetadata(managed, effectiveTitle, userNamed);
