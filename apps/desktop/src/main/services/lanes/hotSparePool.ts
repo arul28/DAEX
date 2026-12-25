@@ -48,6 +48,7 @@ import {
   laneIdOfManifest,
   lockfileHashesMatch,
   lockfilesDifferOnlyInLineEndings,
+  MANIFEST_WRITING_SUFFIX,
   NODE_MODULES_CACHE_NAMES,
   npmInstallTime,
   npmSettingsChangeInstall,
@@ -1601,8 +1602,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       lockfileHashes: Object.assign({}, ...depRootsNow.map(hashesNow)),
     };
     // A new file, so the record always names the manifest it was written with, also after a crash between the two.
+    // Until the record names it, the marker keeps other processes' maintenance from removing it.
     const manifestFile = `${laneId}.${randomBytes(4).toString("hex")}.dep-manifest.json`;
-    writeFileAtomic(path.join(laneManifestsDir, manifestFile), JSON.stringify(manifest));
+    const manifestPath = path.join(laneManifestsDir, manifestFile);
+    const markerPath = `${manifestPath}${MANIFEST_WRITING_SUFFIX}`;
 
     const provenance: LaneSpareProvenance = {
       version: 1,
@@ -1616,7 +1619,16 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       lockfileHashes: manifest.lockfileHashes,
       depManifestFile: manifestFile,
     };
-    saveLaneProvenance(provenance);
+    let isSaved = false;
+    try {
+      writeFileAtomic(markerPath, JSON.stringify({ pid: process.pid }));
+      writeFileAtomic(manifestPath, JSON.stringify(manifest));
+      saveLaneProvenance(provenance);
+      isSaved = true;
+    } finally {
+      if (!isSaved) removeLaneFile(laneId, manifestPath);
+      removeLaneFile(laneId, markerPath);
+    }
     // Only the one this record took the place of. Any other can be the one that another process's record names by
     // now; what a crash left, maintenance removes.
     const old = existing?.depManifestFile;
@@ -1632,7 +1644,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
   };
 
-  /** Remove all the lane's manifests, also those a crash left. */
+  /** Remove all the lane's manifests and their markers, also those a crash left. */
   const removeLaneManifests = (laneId: string): void => {
     let names: string[] = [];
     try {
@@ -1936,6 +1948,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       slotsDir,
       manifestsDir,
       laneManifestsDir,
+      recycleIndexDir,
       quarantineDir,
       warmLockPath,
       config: effectiveConfig(),

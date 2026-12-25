@@ -8,6 +8,8 @@ import {
   isPathInsideHotSparePool,
   isSpareSlotId,
   laneIdOfManifest,
+  MANIFEST_WRITING_SUFFIX,
+  manifestWriter,
   quarantineAndRemoveDir,
   readSpareSlotMeta,
   removeGitAdminDirSafe,
@@ -42,6 +44,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   slotsDir: string;
   manifestsDir: string;
   laneManifestsDir: string;
+  recycleIndexDir: string;
   quarantineDir: string;
   warmLockPath: string;
   config: Required<HotSparePoolConfig>;
@@ -60,6 +63,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     slotsDir,
     manifestsDir,
     laneManifestsDir,
+    recycleIndexDir,
     quarantineDir,
     warmLockPath,
     config,
@@ -247,21 +251,25 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   // 6. Prune stale lane-manifests: those of lanes no longer in DB, and old ones that their lane's record doesn't name.
   const isLeftBehind = (laneId: string, name: string): boolean => {
     if (laneIdOfManifest(name) === null) return false;
-    // Without a record nothing says which one is in use. A new one can be about to get its record.
+    const file = path.join(laneManifestsDir, name);
+    if (name.endsWith(MANIFEST_WRITING_SUFFIX)) return manifestWriter(file.slice(0, -MANIFEST_WRITING_SUFFIX.length)) === "gone";
+    if (Date.now() - fs.statSync(file).mtimeMs <= STALE_CLAIM_LOCK_MS || manifestWriter(file) === "alive") return false;
+    // Read only after the marker: its writer removes that once the record names the manifest.
+    // Without a record nothing says which one is in use.
     const provenance = getLaneProvenance(laneId);
-    return provenance !== null && provenance.depManifestFile !== name
-      && Date.now() - fs.statSync(path.join(laneManifestsDir, name)).mtimeMs > STALE_CLAIM_LOCK_MS;
+    return provenance !== null && provenance.depManifestFile !== name;
   };
-  if (listActiveLaneIds && fs.existsSync(laneManifestsDir)) {
+  const laneOfRecord = (name: string): string | null => /^(.+)\.meta\.json$/.exec(name)?.[1] ?? laneIdOfManifest(name);
+  const laneOfIndex = (name: string): string | null => /^(.+)\.index$/.exec(name)?.[1] ?? null;
+  for (const [dir, laneOf] of [[laneManifestsDir, laneOfRecord], [recycleIndexDir, laneOfIndex]] as const) {
+    if (!listActiveLaneIds || !fs.existsSync(dir)) continue;
     try {
       const activeIds = listActiveLaneIds();
-      for (const name of fs.readdirSync(laneManifestsDir)) {
-        const laneId = name.endsWith(".meta.json")
-          ? name.slice(0, -".meta.json".length)
-          : laneIdOfManifest(name);
+      for (const name of fs.readdirSync(dir)) {
+        const laneId = laneOf(name);
         if (!laneId) continue;
         try {
-          if (!activeIds.has(laneId) || isLeftBehind(laneId, name)) fs.rmSync(path.join(laneManifestsDir, name), { force: true });
+          if (!activeIds.has(laneId) || (dir === laneManifestsDir && isLeftBehind(laneId, name))) fs.rmSync(path.join(dir, name), { force: true });
         } catch {
           // A program holds it: the next maintenance tries again.
         }

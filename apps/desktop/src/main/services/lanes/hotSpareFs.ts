@@ -466,12 +466,28 @@ export function readJsonFileSafe<T>(filePath: string): T | null {
 }
 
 /**
- * The lane that a manifest in the pool's `lane-manifests` is of, or null for another file. One from
- * a spare has just the lane's name. Each later one has a part of its own too, so it never replaces
+ * The lane that a manifest in the pool's `lane-manifests`, or the marker beside it, is of, or null
+ * for another file. One from a spare has just the lane's name. Each later one has a part of its own too, so it never replaces
  * the one that the lane's record still names.
  */
 export function laneIdOfManifest(fileName: string): string | null {
-  return /^(.+?)(?:\.[0-9a-f]{8})?\.dep-manifest\.json$/.exec(fileName)?.[1] ?? null;
+  return /^(.+?)(?:\.[0-9a-f]{8})?\.dep-manifest\.json(?:\.writing)?$/.exec(fileName)?.[1] ?? null;
+}
+
+/** Added to a manifest's name for the marker that is there until the lane's record names the manifest. */
+export const MANIFEST_WRITING_SUFFIX = ".writing";
+
+/**
+ * Whether a process is about to put `manifestPath` in its lane's record: "none" without a marker.
+ * Its age doesn't say so, as a process can be paused for hours. "alive" too when that can't be told.
+ */
+export function manifestWriter(manifestPath: string): "none" | "alive" | "gone" {
+  try {
+    const { pid } = JSON.parse(fs.readFileSync(`${manifestPath}${MANIFEST_WRITING_SUFFIX}`, "utf8")) as { pid?: unknown };
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && !isPidAlive(pid) ? "gone" : "alive";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "none" : "alive";
+  }
 }
 
 /** The name of a slot: the pool gives one to each spare. */
