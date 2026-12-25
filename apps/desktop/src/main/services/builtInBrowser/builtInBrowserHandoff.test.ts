@@ -380,9 +380,15 @@ describe("built-in browser — agents beside the person", () => {
       service.handTabToChat({ tabId: first, chatSessionId: null });
       service.claim({ tabId: first, ...agent });
       expect(await open()).toBe(second);
-      for (const paste of [{ key: "м", code: "KeyV", control: true }, { key: "Insert", code: "Insert", shift: true }]) {
+      // A paste on a Russian keyboard, one with Shift+Insert, and a character deleted from the phone.
+      Object.assign(fakes.webContentsInstances[0]!, { sendInputEvent: () => undefined });
+      for (const change of [
+        () => type({ key: "м", code: "KeyV", control: true }),
+        () => type({ key: "Insert", code: "Insert", shift: true }),
+        () => service.sendTabInputForRuntime({ tabId: first, event: { type: "key", key: "Backspace" } }),
+      ]) {
         await service.navigate({ tabId: first, url: "https://mine.test" });
-        type(paste);
+        await change();
         service.handTabToChat({ tabId: first, ...agent });
         expect(await open()).toBe(second);
       }

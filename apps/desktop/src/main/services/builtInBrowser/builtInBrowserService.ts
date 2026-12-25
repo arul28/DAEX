@@ -244,7 +244,7 @@ import {
   validatePageGuardValue,
 } from "./builtInBrowserSettle";
 import { createPanelRectSettler } from "./builtInBrowserPanelRectSettler";
-import { createBuiltInBrowserLiveView, type BuiltInBrowserLiveTab } from "./builtInBrowserLiveView";
+import { createBuiltInBrowserLiveView, personKeyUse, type BuiltInBrowserLiveTab, type PersonUse } from "./builtInBrowserLiveView";
 import { startBrowserLocalPreview } from "./builtInBrowserLocalPreview";
 import { createUrlLoader, isAllowedNavigationUrl, normalizeBrowserUrl, urlForBrowserLog } from "./builtInBrowserNavigation";
 import {
@@ -899,19 +899,6 @@ export type BuiltInBrowserHandoffLifecycleEvent =
       endedBy: BuiltInBrowserHandoffEndedBy;
       durationMs: number;
     };
-
-/** What a person did on a tab: typed or clicked in the page, scrolled it, or pressed Keep. */
-type PersonUse = "typed" | "input" | "scroll" | "keep";
-
-function personKeyUse(input: Electron.Input): PersonUse {
-  if (/^(PageUp|PageDown|Shift|Control|Alt|AltGraph|Meta|CapsLock)$/.test(input.key)) return "scroll";
-  // AltGr arrives as Control+Alt and types a character. A paste or cut types
-  // too: by the key's place on the board, as its letter differs by layout.
-  const typed = input.meta || (input.control && !input.alt)
-    ? /^[vx]$/i.test(input.key) || /^Key[VX]$/.test(input.code)
-    : /^(.|Process|Backspace|Delete)$/u.test(input.key) || (input.shift && input.key === "Insert");
-  return typed ? "typed" : "input";
-}
 
 type BrowserTabHandoffState = BuiltInBrowserTabHandoff & {
   startedAtMs: number;
@@ -7706,7 +7693,7 @@ function createBuiltInBrowserWindowService(args: {
     } else {
       return { ok: false };
     }
-    keepTabForPerson(tab, event.type === "scroll" ? "scroll" : event.type === "text" ? "typed" : "input");
+    keepTabForPerson(tab, event.type === "scroll" ? "scroll" : event.type === "text" ? "typed" : event.type === "key" ? personKeyUse(event) : "input");
     return { ok: true };
   }
 
