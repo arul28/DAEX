@@ -56,7 +56,7 @@ const SHELL_PATH_WORD = /(?:^|[\\/])(?:(?:ba|z|da|k)?sh|powershell|pwsh|cmd)(?:\
 const NODE_SCRIPT_ARG = /(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])*node(?:\.exe)?\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*$/i;
 const BARE_PATH_WORD = /^[\w.~:\\/@+-]+$/;
 const RUNS_QUOTED_CMD = /(?:(?:^|[\s;&|(])(?:[\w.~\\:-]*[\\/])*(?:(?:(?:ba|z|da|k)?sh(?:\.exe)?)\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*|eval\s+|(?:powershell|pwsh)(?:\.exe)?\s+(?:-[\w-]+(?:\s+(?!['"])[^\s;&|]+)?\s+)*|cmd(?:\.exe)?\s+(?:\/[a-z]\s+)*)|\balias\s+[\w.-]+=)$/i;
-const EXPANDS_EXEC = /\$\(|\x60/;
+const EXPANDS_EXEC = /(?<!\\)(?:\$\(|\x60)/;
 
 /**
  * Strip quoted literal data and heredoc/here-string bodies that the shell does not

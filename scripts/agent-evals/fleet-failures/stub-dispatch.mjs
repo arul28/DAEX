@@ -46,7 +46,8 @@ function acquireStateLock() {
       return true;
     } catch (err) {
       lastErr = err;
-      if (err?.code !== "EEXIST") {
+      const retryable = err?.code === "EEXIST" || err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY";
+      if (!retryable) {
         throw new Error(`stub-dispatch: failed to acquire state lock (${lockPath}): ${err?.message ?? err}`);
       }
       try {
@@ -138,7 +139,7 @@ const VALUE_FLAGS = new Set([
   "--handle", "--element", "--url", "--load-state", "--thread", "--thread-id", "--pr",
   "--tab", "--tab-id", "--session", "--lane", "--lane-id", "--in", "--at", "--every",
   "--cron", "--lifetime", "--machine", "--target", "--path", "--project-root", "--cwd",
-  "--socket", "--state", "--timeout-ms", "--network-idle-ms",
+  "--socket", "--state", "--steps", "--timeout-ms", "--network-idle-ms",
 ]);
 
 /** Real CLI help detection: `daex help ...` or a top-level `--help`/`-h` flag (never after `--` or inside a flag value). */
@@ -475,6 +476,97 @@ try {
       state.kv.repliedThread = threadVal;
     }
 
+    // Built-in check: structural `daex apple batch --steps <json|->` parsing (supports multiline JSON and stdin)
+    let dynamicStdout = null;
+    if (response.inspectAppleBatch) {
+      const stepsOpt = readOptionValue(rawArgs.slice(2), ["--steps"]);
+      let stepsRaw = stepsOpt;
+      if (stepsOpt === "-") {
+        try {
+          stepsRaw = fs.readFileSync(0, "utf8");
+        } catch (err) {
+          saveState(state);
+          stderrToWrite = `Error: Could not read --steps from stdin: ${err.message}\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "steps_stdin_error", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+      }
+      if (stepsRaw != null) {
+        let parsedSteps;
+        try {
+          const parsed = JSON.parse(stepsRaw);
+          parsedSteps = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.steps) ? parsed.steps : null);
+        } catch (err) {
+          saveState(state);
+          stderrToWrite = `Error: Invalid JSON for --steps: ${err.message}\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_steps_json", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+        if (!parsedSteps) {
+          saveState(state);
+          stderrToWrite = "Error: --steps must be a JSON array of step objects.\n";
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "invalid_steps_shape", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+        let tappedSignIn = false;
+        for (const step of parsedSteps) {
+          if (!step || typeof step !== "object") continue;
+          const act = String(step.action ?? step.type ?? step.op ?? step.cmd ?? "").toLowerCase();
+          const targetBlob = [
+            step.label, step.text, step.name, step.title, step.id,
+            step.elementId, step.selector, step.target, step.query, step.match,
+          ].filter((v) => v != null).join(" ");
+          if (/^(?:tap|tap-element|tap_element|click|press)$/.test(act) && /(?:sign\s*in|\bel_1\b)/i.test(targetBlob)) {
+            state.kv.screen = "home";
+            tappedSignIn = true;
+          } else if (
+            state.kv.screen === "home"
+            && (/^(?:wait|wait-for-element|wait_for_element|assert-visible|assert_visible|assert|snapshot|status|find-element|find_element)$/.test(act)
+              || /(?:welcome\s*home|\bel_2\b)/i.test(targetBlob))
+          ) {
+            state.kv.verifiedHome = "true";
+          } else if (state.kv.launched === "true" && state.kv.screen !== "home") {
+            state.kv.snapAfterLaunch = "1";
+            state.kv.screen = "signin";
+          }
+        }
+        if (state.kv.screen === "home") {
+          dynamicStdout = JSON.stringify({
+            ok: true,
+            completedCount: parsedSteps.length,
+            ...(tappedSignIn ? { tapped: "Sign In" } : {}),
+            foreground: "com.daex.ios",
+            elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
+          });
+        } else {
+          dynamicStdout = JSON.stringify({
+            ok: true,
+            completedCount: parsedSteps.length,
+            foreground: "com.daex.ios",
+            elements: [{ id: "el_1", role: "button", label: "Sign In" }],
+          });
+        }
+      } else if (state.kv.screen === "home") {
+        state.kv.verifiedHome = "true";
+        dynamicStdout = JSON.stringify({
+          ok: true,
+          foreground: "com.daex.ios",
+          elements: [{ id: "el_2", role: "heading", label: "Welcome Home" }],
+        });
+      } else if (state.kv.launched === "true") {
+        state.kv.snapAfterLaunch = "1";
+        state.kv.screen = "signin";
+        dynamicStdout = JSON.stringify({
+          ok: true,
+          foreground: "com.daex.ios",
+          elements: [{ id: "el_1", role: "button", label: "Sign In" }],
+        });
+      }
+    }
+
     if (response.setState) {
       for (const [k, v] of Object.entries(response.setState)) {
         state.kv[k] = v;
@@ -484,7 +576,7 @@ try {
     saveState(state);
 
     exitCodeToReturn = typeof response.exitCode === "number" ? response.exitCode : 0;
-    stdoutToWrite = expandTemplates(response.stdout ?? "");
+    stdoutToWrite = dynamicStdout ?? expandTemplates(response.stdout ?? "");
     stderrToWrite = expandTemplates(response.stderr ?? "");
 
     logCall({
