@@ -48,10 +48,6 @@ export const liveRunnerComputerBinds = (
   now: number,
 ): unknown[] => [userId, chatId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
 
-/** Whether a runner of size `has` does what one of size `wants` would: as full, with as much CPU and memory. The four tiers are in order by it. */
-export const runnerHolds = (has: CloudSize, wants: CloudSize): boolean =>
-  (has.type === "vm" || wants.type !== "vm") && has.cpu >= wants.cpu && has.memoryGb >= wants.memoryGb;
-
 /** A runner's size inside a sentence: its tier, or its shape's name. */
 export const runnerSizeName = (size: CloudSize): string => size.tier ?? size.label;
 

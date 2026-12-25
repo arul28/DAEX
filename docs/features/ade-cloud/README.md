@@ -2888,6 +2888,30 @@ never a pin.
   sends through the account queue (files and comments wait in the box), shows one
   slim job bar above the prompt (`CloudLaneChatStatus`), and Cancel works until
   the copy starts.
+  - One at a time. While a computer moves (either end) or is part of any server
+    job, a resize and a disk grow, the computer's own too, answer 409
+    `computer_busy` (`computerJobBusy`): either would restart it in the middle of
+    the copy. The disk reservation is written under the same rule
+    (`notInJobSql`), so a job that starts beside it wins. A move in turn doesn't
+    start on a computer in a job, being updated, growing its disk or held by a
+    delete (`moveCollision`).
+  - A move to a size whose disk is smaller than the computer's goes by what it
+    copies, not by the disk (`moveFit.ts`): the files its last usage report
+    counted, less Docker's and DAEX's own, plus 4 GB, must fit the new size's
+    maximum. No report from its last time awake, or no room, refuses with the
+    numbers, the sizes that fit and Clear caches. The report can be old, so after
+    the wake, before any chat stops, the `fit` step measures the files that would
+    be copied and the free disk of the new computer; no room there undoes the
+    move: the new computer goes and the old one stays as it was, awake.
+  - Docker images, containers and volumes, and files outside the home folder,
+    aren't copied (`MOVE_LEFT_BEHIND`, `computerCommands.ts`). A move from a full
+    computer to a standard one says so when it is refused and when it is done.
+  - The old computer goes only after the copy is checked (`moveCopyProblem`): both
+    ends count what they packed and unpacked, and a file that couldn't be read,
+    or a count that differs, fails the move and keeps the old computer.
+  - Only the old computer uses credits while both run: the new one's time is free
+    until the old one is gone, or for 3 hours at most (`MOVE_FREE_MAX_MS`), and
+    all of it when the move is undone.
 - **An agent asks**: `daex cloud resize --request --size large --reason "..."`
   (`cloud.tier_request`) posts a card; the person answers above the prompt box;
   answers go to the chat's own machine by its pin (`cloud.tier_request_answer`,
@@ -3424,15 +3448,24 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   disk a repository needed during setup-or from an automatic `system` grow within 2
   hours of computer creation (capped at 16 GB)-is remembered 90 days
   (`cloud_repo_disks`).
-- **Memory** (no swap; out of memory restarts the computer): setup runs beside a
-  guard that stops it below a tenth of memory (`laneSetupMemoryGuard.ts`); a
-  machine-wide guard (`cloudMemoryGuard.ts`) kills the biggest process below a
-  twentieth, never the brain, and tells the chat named by that process's
-  `ADE_CHAT_SESSION_ID` (`reportCloudMemoryKill`; agent CLIs in terminals get no
-  notice).
-- **A launch that needs more memory** on the default size moves Small -> Medium
-  once (`cloudSetupUpsize.ts`, `launchAutoSizeCheck`); remembered 90 days
-  (`cloud_repo_sizes`). A picked size is never moved.
+- **Memory** (a standard computer has no swap, and out of memory restarts it):
+  setup runs beside a guard that stops it below a tenth of memory
+  (`laneSetupMemoryGuard.ts`); a machine-wide guard (`cloudMemoryGuard.ts`) kills
+  the biggest process below a twentieth, never the brain, and tells the chat
+  named by that process's `ADE_CHAT_SESSION_ID` (`reportCloudMemoryKill`; agent
+  CLIs in terminals get no notice). A full computer has zram, compressed swap in
+  its own memory (half of it, `ade-entrypoint.sh`): both guards count its free
+  part for what compression saves (`cloudMemoryHeadroom.ts`), so a build it has
+  room for goes on.
+- **A launch that needs more memory** on the default size moves up by itself while
+  it sets up the lane: Small -> Medium, then Medium -> a standard 16 GB computer
+  (`c-4x16`), each once, never further and never to a full computer
+  (`CLOUD_AUTO_SIZE_STEPS`, `cloudSetupUpsize.ts`, `launchAutoSizeCheck`). Credits,
+  the plan and the disk are checked as for any resize. The size is remembered 90
+  days (`cloud_repo_sizes`). A picked size, and a launch whose agent started, are
+  never moved: the agent asks on a card. The 16 GB size has no tier, so the launch
+  record says it in `autoSizeShape`, and the setup stage in `autoSize`; released
+  apps match the Medium sentence word for word, so that one never changes.
 - The image adds build tools, a `bwrap` wrapper for Codex's sandbox under gVisor,
   the GitHub CLI with DAEX's `gh` shim, and a login-shell PATH fix
   (`infra/ade-cloud/README.md`).

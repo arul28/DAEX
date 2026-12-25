@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
+import { CLOUD_MEMORY_HEADROOM_FILES, CLOUD_MEMORY_HEADROOM_SH } from "../../../../desktop/src/main/services/adeCloud/cloudMemoryHeadroom";
 import type {
   CloudMemoryKillAnswer,
   CloudMemoryKillReport,
@@ -8,10 +9,12 @@ import type {
 /**
  * The last line of defence for an ADE Cloud computer's memory.
  *
- * A cloud computer has no swap, and when its memory runs out the provider
- * restarts the whole computer: the brain, every chat turn and every terminal
- * go with it. An agent's `npm install` or a build in a terminal can do that
- * on a Small (4 GB). Like earlyoom, this guard kills the one biggest process
+ * When a standard computer's memory runs out the provider restarts the whole
+ * computer: the brain, every chat turn and every terminal go with it. It has
+ * no swap, so an agent's `npm install` or a build in a terminal can do that
+ * on a Small (4 GB). A full computer has zram, which counts as memory left as
+ * far as it can still help (`cloudMemoryHeadroom.ts`); past it, the kernel
+ * would stop a process of its own choice. Like earlyoom, this guard kills the one biggest process
  * instead, never the brain or its workers, so the rest keeps running and the
  * command that did it fails with "Killed".
  *
@@ -23,7 +26,7 @@ import type {
 
 const MB = 1024;
 
-/** Free memory below which the biggest process is killed: a twentieth of memory, between 200 and 512 MB. */
+/** Memory left below which the biggest process is killed: a twentieth of memory, between 200 and 512 MB. */
 export function cloudMemoryFloorKb(totalKb: number): number {
   return Math.round(Math.min(512 * MB, Math.max(200 * MB, totalKb / 20)));
 }
@@ -34,9 +37,10 @@ export function cloudMemoryFloorKb(totalKb: number): number {
 // agent process and the commands it runs carry it (`buildAgentRuntimeEnv`),
 // so the brain can tell that chat. A dead process's environment is gone.
 const GUARD_SCRIPT = [
+  CLOUD_MEMORY_HEADROOM_SH,
   'brain=$1; floor=$2; me=$$',
   'while kill -0 "$brain" 2>/dev/null; do',
-  '  a=$(awk \'/^MemAvailable:/{print $2; exit}\' /proc/meminfo)',
+  `  a=$(headroom ${CLOUD_MEMORY_HEADROOM_FILES})`,
   '  if [ -n "$a" ] && [ "$a" -lt "$floor" ]; then',
   '    victim=$(ps -u "$(id -u)" -o pid=,rss=,args= --sort=-rss | awk -v brain="$brain" -v me="$me" \'',
   '      $1 == brain || $1 == me || $1 == 1 { next }',
@@ -56,6 +60,7 @@ const GUARD_SCRIPT = [
 export type CloudMemoryKill = {
   pid: number;
   rssMb: number;
+  /** The memory left when it was killed (`cloudMemoryHeadroom.ts`). */
   availableMb: number;
   command: string;
   /** The chat the process belonged to (its `ADE_CHAT_SESSION_ID`), or null. */

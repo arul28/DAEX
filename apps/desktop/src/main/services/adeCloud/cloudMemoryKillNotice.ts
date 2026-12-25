@@ -1,6 +1,7 @@
+import fs from "node:fs";
 import { scrubString } from "../../../shared/sentry/scrub";
 import { BRAND } from "../../../shared/brand";
-import { cloudTierWithMoreMemory } from "../../../shared/cloudTiers";
+import { cloudSizeWithMoreMemory, type CloudTier } from "../../../shared/cloudTiers";
 
 /**
  * What a chat is told when ADE Cloud's memory guard stopped a process
@@ -69,16 +70,24 @@ export function formatCloudMemoryKillNotice(kill: CloudMemoryKillReport): string
     + "For more memory, move the lane to a bigger size: the agent can ask you for one.";
 }
 
+/** Whether this Linux cloud computer is a full one: only those have KVM. */
+export const isFullCloudComputer = (): boolean => fs.existsSync("/dev/kvm");
+
 /**
  * The one line that tells an agent what to do after a memory kill on a
  * computer of `totalGb`: ask the person for a bigger size on a card instead
  * of quietly narrowing the check (owner, 2026-12-10). The size named is the
- * next one with more memory; at the biggest there is none to ask for.
+ * next one of this computer's own kind. Where a card can't ask for that one
+ * yet, the one it can ask for is a full computer at several times the credits
+ * and a move, so the line says that too. At the biggest there is none to ask for.
  */
-export function cloudMemoryKillResizeHint(totalGb: number): string {
-  const size = cloudTierWithMoreMemory(totalGb);
-  if (!size) return "This is already the biggest size: use less memory (fewer parallel jobs) and tell the person.";
-  return `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --size ${size} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
+export function cloudMemoryKillResizeHint(totalGb: number, type: CloudTier["type"] = isFullCloudComputer() ? "vm" : "default"): string {
+  const { next, ask } = cloudSizeWithMoreMemory(type, totalGb);
+  if (!ask) return "There is no bigger size to ask for: use less memory (fewer parallel jobs) and tell the person.";
+  const request = `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --size ${ask} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
+  return ask === next
+    ? request
+    : `${request} That size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it.`;
 }
 
 const SIGKILL_TEXT = [/\b(?:exit(?:ed with)? (?:code|status)|code)[\s:=]*137\b/i, /^Killed\s*$|\s\d+\s+Killed\s/m];

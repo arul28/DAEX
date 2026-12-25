@@ -2177,9 +2177,10 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     A new lane on its own new ${BRAND.CLOUD_NAME} computer: ${BRAND.NAME} makes the
                                                     computer, gets the repository there (the pushed branch) and
                                                     starts the chat there. --size small, medium, large, xlarge
-                                                    (default: the size you saved for new lanes; a default Small
-                                                    whose setup needs more memory moves to Medium once, and the
-                                                    repo starts at Medium after that). --lane-name <name>
+                                                    (default: the size you saved for new lanes; when its setup
+                                                    needs more memory it moves up by itself, Small to Medium to
+                                                    a standard 16 GB, and the repo starts there after that).
+                                                    --lane-name <name>
                                                     names the lane and its computer (default: from the prompt).
                                                     --os mac starts a ${BRAND.CLOUD_NAME} Mac instead (one size, no
                                                     --size; only where daex cloud status offers a Mac). With no
@@ -2192,8 +2193,8 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
 const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --os mac] [--launch-id <id>] --name <name> [...]
                    (the lane alone, with no chat, on its own new ${BRAND.CLOUD_NAME} computer; asks you first.
                    --os mac: a ${BRAND.CLOUD_NAME} Mac, one size; no --os is Linux.
-                   No --size: the size you saved for new lanes (a Small whose setup needs more memory moves
-                   to Medium once, and the repo starts at Medium after that). The same --launch-id again follows it or
+                   No --size: the size you saved for new lanes (when its setup needs more memory it moves up
+                   by itself, Small to Medium to a standard 16 GB, and the repo starts there after that). The same --launch-id again follows it or
                    goes on from a failed step. A Linear issue needs its whole JSON. No --description
                    or --no-template yet.)
 `;
@@ -36862,9 +36863,9 @@ async function runServe(
     }
     return true;
   };
-  // A setup that ran out of memory on a Small whose size was ADE's default
-  // moves the computer to Medium the same way (`cloudSetupUpsize.ts`): one
-  // step, under the same "nothing else runs" rule, and setup runs again.
+  // A setup that ran out of memory on a computer whose size was ADE's default
+  // moves it up a size the same way (`cloudSetupUpsize.ts`): Small to Medium,
+  // Medium to 16 GB, under the same "nothing else runs" rule, and setup runs again.
   const cloudSetupUpsizer = cloudDiskGrower
     ? (await import("./services/power/cloudSetupUpsize")).createCloudSetupUpsizer({
         instanceId: cloudInstanceId,

@@ -1,7 +1,9 @@
 import {
+  CLOUD_AUTO_SIZE,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
   CLOUD_MAC_SHAPE,
   cloudAutoSizeSentence,
+  cloudAutoSizeStepTo,
   type CloudLaunchAttachment,
   type CloudLaunchRecord,
   type CloudLaunchStage,
@@ -144,24 +146,51 @@ export function markCloudLaunchCancelled(snapshot: ChatLaunchSnapshot, nowIso: s
 }
 
 /** The computer row's words: its size, and why it is bigger than the size asked for. */
-export function cloudLaunchComputerWords(cloud: Pick<ChatLaunchCloudState, "os" | "sizeNote">, tier: CloudTier | null): string | null {
+export function cloudLaunchComputerWords(cloud: Pick<ChatLaunchCloudState, "os" | "sizeNote" | "shapeId">, tier: CloudTier | null): string | null {
   // A DAEX Cloud Mac has one shape, and no size note.
   if (cloud.os === "mac") return `Mac · ${CLOUD_MAC_SHAPE.cpu} CPU, ${CLOUD_MAC_SHAPE.memoryGb} GB`;
-  const words = tier ? `${tier.label} · ${tier.cpu} CPU, ${tier.memoryGb} GB` : null;
+  // A size with no tier (setup needed 16 GB): the tier beside it is only the nearest one.
+  const shape = cloud.shapeId ? cloudAutoSizeStepTo(cloud.shapeId) : null;
+  const words = cloud.shapeId
+    ? (shape ? `${shape.toCpu} CPU, ${shape.toMemoryGb} GB` : null)
+    : tier ? `${tier.label} · ${tier.cpu} CPU, ${tier.memoryGb} GB` : null;
   const note = cloud.sizeNote?.trim();
   return note ? (words ? `${words}. ${note}` : note) : words;
 }
 
 /**
- * The server started a default Small at Medium (this repository's setup
+ * The server started a default-size launch bigger (this repository's setup
  * needed it before) or moved it up since: the snapshot takes the computer's
  * real size, and why. True when the size changed.
  */
 export function takeCloudLaunchSize(snapshot: CloudChatLaunchSnapshot, server: CloudLaunchRecord): boolean {
-  if (!server.sizeId || server.sizeId === snapshot.cloud.sizeId) return false;
-  snapshot.cloud.sizeId = server.sizeId;
-  snapshot.cloud.sizeNote = server.autoSize ? cloudAutoSizeSentence(server.autoSize.why) : null;
+  const { cloud } = snapshot;
+  const shape = server.autoSizeShape;
+  if (shape) {
+    if (shape.shapeId === cloud.shapeId) return false;
+    cloud.sizeId = shape.sizeId;
+    cloud.shapeId = shape.shapeId;
+    cloud.sizeNote = shape.note;
+    return true;
+  }
+  if (!server.sizeId || (server.sizeId === cloud.sizeId && !cloud.shapeId)) return false;
+  cloud.sizeId = server.sizeId;
+  delete cloud.shapeId;
+  cloud.sizeNote = server.autoSize ? cloudAutoSizeSentence(server.autoSize.why) : null;
   return true;
+}
+
+/**
+ * Whether setup moved the computer to a size this card doesn't have yet, so
+ * its size is due a read from the server. The brain's stage names the size
+ * (`autoSize`); an older brain only says it, in the exact words of the one
+ * step it knew.
+ */
+export function setupMovedPastCard(cloud: Pick<ChatLaunchCloudState, "sizeId" | "shapeId">, brain: Pick<ChatLaunchSnapshot, "stages">): boolean {
+  const environment = brain.stages.find((stage) => stage.id === "environment");
+  const to = environment?.autoSize?.to
+    ?? (environment?.detail === cloudAutoSizeSentence("setup_memory") ? CLOUD_AUTO_SIZE.to : null);
+  return to != null && to !== (cloud.shapeId ?? cloud.sizeId);
 }
 
 /** The computer's project is there once its clone is done (or the launch went on past it). */

@@ -12,10 +12,8 @@ import type {
 } from "./types";
 import type { CloudInstance, CloudLaunchAttachment, CloudLaunchMessage, CloudLaunchRecord, CloudLaunchSummary, CloudServerLaunchRequest } from "../../../account-directory/src/cloud/contract";
 import {
-  CLOUD_AUTO_SIZE,
   CLOUD_COMPUTER_DELETE_OWED_CODE,
   CLOUD_LAUNCH_DELETE_OWED,
-  cloudAutoSizeSentence,
 } from "../../../account-directory/src/cloud/contract";
 import { CLOUD_LAUNCH_IN_PROGRESS } from "./accountCloudLaunches";
 import { normalizeCloudMachineName, type CloudCatalog } from "./adeCloud";
@@ -50,6 +48,7 @@ import {
   SERVER_LAUNCH_SLOW_POLL_MS,
   setChatLaunchStage,
   showCloudLaunchRecord,
+  setupMovedPastCard,
   takeCloudLaunchSize,
   withKeptComputerSentence,
   type CloudChatLaunchSnapshot,
@@ -794,8 +793,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     const state = record.snapshot.cloud;
     if (state.sizeNote) showSize(record);
     // Setup moved the computer up: its new size comes from the server, asked at most once a minute.
-    const movedUp = brain.stages.find((stage) => stage.id === "environment")?.detail === cloudAutoSizeSentence("setup_memory");
-    if (movedUp && state.sizeId !== CLOUD_AUTO_SIZE.to && Date.now() - record.sizeReadAt > 60_000) {
+    if (setupMovedPastCard(state, brain) && Date.now() - record.sizeReadAt > 60_000) {
       record.sizeReadAt = Date.now();
       void readSize(record);
     }

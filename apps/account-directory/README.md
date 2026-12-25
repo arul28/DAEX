@@ -755,6 +755,12 @@ account bearer. The plan rules, hours, disk and cleanups are in
   can't leave the account over, and an account over its plan gets
   `over_plan_limits` for a move as for a create. About 25 may be awake at once
   (`AWAKE_COMPUTER_CAP`).
+- A resize or a disk grow, the computer's own too, answers 409 `computer_busy`
+  while its computer moves (either end) or is part of a server job
+  (`computerJobBusy`); a move doesn't start on such a computer, nor beside an
+  update, a disk grow or a delete (`moveCollision`). What fits a move to a
+  smaller disk, how its copy is checked and who pays meanwhile:
+  [the feature doc](../../docs/features/ade-cloud/README.md), "Size change".
 - An outside agent (ADE MCP: lane metadata `ade_made_by_agent: "mcp"`, a
   launch's `madeBy.agent: "mcp"`, or `origin: "mcp"` on a copy, move, start or
   sent message) on the free plan (`past_due` included) is refused with 403

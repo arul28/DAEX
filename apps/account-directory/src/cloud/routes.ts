@@ -2035,8 +2035,8 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     nextDisk = body.disk;
   }
   const shapeChanges = size.cpu !== computer.cpu || size.memoryGb !== computer.memory_gb;
-  // A server launch's setup moving its own computer up a size (`CLOUD_AUTO_SIZE`): only the
-  // computer's own brain sends it, only for a launch whose size was ADE's default, and once.
+  // A server launch's setup moving its own computer up a size (`CLOUD_AUTO_SIZE_STEPS`): only the
+  // computer's own brain sends it, only for a launch whose size was ADE's default, and each step once.
   // The launch and the repository are recorded with the resize itself, never for a refused one.
   let launchStatements: D1PreparedStatement[] = [];
   if (body.launchId !== undefined) {
@@ -2044,7 +2044,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       return badRequest("That size change isn't valid.");
     }
     const check = await launchAutoSizeCheck(env, computer, body.launchId.trim().toLowerCase(), size, now);
-    if (!check.ok) return fail("size_kept", cloudAutoSizeRefusalSentence(check.reason), 409, { reason: check.reason });
+    if (!check.ok) return fail("size_kept", cloudAutoSizeRefusalSentence(check.reason, check.step), 409, { reason: check.reason });
     launchStatements = check.statements;
   }
   if (nextDisk !== currentDisk) {
@@ -2086,7 +2086,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   };
   // The provider call and every write after it run to the end even when the
   // caller goes away. A resize the computer asks for itself (a disk grow, a
-  // setup's move to Medium) restarts that computer within seconds, which drops
+  // setup's move up a size) restarts that computer within seconds, which drops
   // its request, and Cloudflare cancels a request's unfinished work when its
   // client disconnects: the size, the hours stretch and the launch record were
   // then never written, and the computer ran Medium billed as a Small.

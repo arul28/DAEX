@@ -16,6 +16,7 @@ import { trustedHttpsOrigin } from "../trustedOrigin";
 import {
   CLOUD_AUTO_SIZE,
   CLOUD_AUTO_SIZE_MEMORY_MS,
+  CLOUD_AUTO_SIZE_STEPS,
   CLOUD_INSTANCE_HEADER,
   CLOUD_LANE_METADATA,
   CLOUD_LAUNCH_ENV,
@@ -48,10 +49,13 @@ import {
   LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
   CLOUD_SIGN_IN_END_GRACE_MS,
   CLOUD_PATHS,
+  cloudAutoSizeSentence,
+  cloudAutoSizeStepTo,
+  cloudShapeHolds,
   type CloudAutoSizeRefusal,
+  type CloudAutoSizeStep,
   type CloudFreeModelsState,
   type CloudLaunchAttachment,
-  type CloudLaunchAutoSize,
   type CloudLaunchList,
   type CloudLaunchRecord,
   type CloudLaunchSignIn,
@@ -128,7 +132,7 @@ import type { ServerGitCheck } from "./accountVault";
 import { carryLaunchMessagesToChat } from "./chatMessages";
 import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
-import { liveRunnerComputerForChat, runnerHolds, runnerSizeName } from "./runnerComputers";
+import { liveRunnerComputerForChat, runnerSizeName } from "./runnerComputers";
 import { refuseUpstreamRetry } from "./upstream";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { accountRepoScopeKey } from "../../../desktop/src/shared/accountSettingsScope";
@@ -423,7 +427,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
   const kind = body.kind === "chat" || body.kind === "lane" ? body.kind : null;
   if (!kind) return "A launch is a chat or a lane.";
-  // Left out (the web, the phone): Small, ADE's default, which may move up once (`CLOUD_AUTO_SIZE`).
+  // Left out (the web, the phone): Small, ADE's default, which may move up (`CLOUD_AUTO_SIZE_STEPS`).
   const asked = askedSize(body);
   const sizeOmitted = asked === undefined;
   const size = sizeOmitted ? cloudSizeForTier(CLOUD_AUTO_SIZE.from) : asked;
@@ -581,7 +585,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
     kind: row.kind === "chat" || row.kind === "lane" || row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? row.kind : null,
     ...sizeFactsOf(sizeOfKey(row.size_id)),
-    autoSize: autoSizeOf(row),
+    ...autoSizeOf(row),
     projectOrigin: row.project_origin,
     laneId: row.lane_id,
     laneName: row.lane_name,
@@ -826,12 +830,19 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
   };
 }
 
-function autoSizeOf(row: LaunchRow): CloudLaunchAutoSize | null {
-  if (row.auto_size !== "remembered" && row.auto_size !== "setup_memory") return null;
-  return { from: CLOUD_AUTO_SIZE.from, to: CLOUD_AUTO_SIZE.to, why: row.auto_size };
+/** Why a launch's computer is bigger than its asked size, in the field a released app reads right: `autoSize` for a tier only. */
+function autoSizeOf(row: LaunchRow): Pick<CloudLaunchRecord, "autoSize" | "autoSizeShape"> {
+  if (row.auto_size !== "remembered" && row.auto_size !== "setup_memory") return { autoSize: null };
+  const why = row.auto_size;
+  const step = cloudAutoSizeStepTo(row.size_id);
+  const size = sizeOfKey(row.size_id);
+  if (step && size && !size.tier) {
+    return { autoSize: null, autoSizeShape: { shapeId: size.id, sizeId: launchSizeFields(size).sizeId, why, note: cloudAutoSizeSentence(why, step) } };
+  }
+  return { autoSize: { from: CLOUD_AUTO_SIZE.from, to: CLOUD_AUTO_SIZE.to, why } };
 }
 
-/* ---- Sizing itself (CLOUD_AUTO_SIZE) ---- */
+/* ---- Sizing itself (CLOUD_AUTO_SIZE_STEPS) ---- */
 
 /** The setup a launch runs, as `cloud_repo_sizes.setup_key` keys it: its lane template's id, or '' for the project's default. */
 function setupKeyOf(request: CloudServerLaunchRequest | null): string {
@@ -841,27 +852,31 @@ function setupKeyOf(request: CloudServerLaunchRequest | null): string {
 }
 
 /**
- * The size a launch starts at: Medium for a default-size Small whose
- * repository's setup (same account, origin and lane template) needed Medium
- * within `CLOUD_AUTO_SIZE_MEMORY_MS`; otherwise the size it asked for. Medium
- * uses hours, so an account out of hours for it stays at Small (its create
- * would be refused `out_of_hours`; Small may still run). A remembered size
- * that can't be read starts at the size asked for, and the launch's setup
- * moves it up again if it needs to.
+ * The size a launch starts at: for a default-size launch, the step of
+ * `CLOUD_AUTO_SIZE_STEPS` its repository's setup (same account, origin and
+ * lane template) needed within `CLOUD_AUTO_SIZE_MEMORY_MS`, when that is
+ * bigger than the size it asked for; otherwise the size it asked for. A
+ * bigger size uses hours, so an account out of hours stays at the asked one
+ * (its create would be refused `out_of_hours`; Small may still run). A
+ * remembered size that can't be read starts at the size asked for, and the
+ * launch's setup moves it up again if it needs to.
  */
 async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLaunchRequest, now: number): Promise<{ size: CloudSize; remembered: boolean }> {
   const asked = launchSizeOf(parsed);
-  if (parsed.sizeChoice !== "default" || asked.tier !== CLOUD_AUTO_SIZE.from) return { size: asked, remembered: false };
+  const first = CLOUD_AUTO_SIZE_STEPS.findIndex((step) => step.from === asked.tier);
+  if (parsed.sizeChoice !== "default" || first < 0) return { size: asked, remembered: false };
   try {
     const row = await env.DB.prepare(`
       select size_id from cloud_repo_sizes where user_id = ? and project_origin in (select value from json_each(?)) and setup_key = ? and recorded_at > ?
       order by recorded_at desc limit 1
     `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, parsed.project.origin)), setupKeyOf(parsed), now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ size_id: string }>();
-    if (row?.size_id === CLOUD_AUTO_SIZE.to) {
-      const medium = cloudSizeForTier(CLOUD_AUTO_SIZE.to)!;
+    // Only a step from the asked size up: a saved Medium is never started smaller, or again as "remembered".
+    const step = CLOUD_AUTO_SIZE_STEPS.slice(first).find((entry) => entry.to === row?.size_id);
+    const size = step ? sizeOfKey(step.to) : null;
+    if (size) {
       const account = await loadAccount(env, userId, now);
       const liveUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
-      if (!isOutOfHoursFor(account, liveUsed, medium.multiplierMilli)) return { size: medium, remembered: true };
+      if (!isOutOfHoursFor(account, liveUsed, size.multiplierMilli)) return { size, remembered: true };
     }
   } catch (error) {
     reportCloudFailure("cloud.launch_repo_size_read_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -947,31 +962,36 @@ export async function rememberLaunchSetupDisk(env: CloudEnv, computer: ComputerR
 }
 
 /**
- * Whether `computer` may move from Small to Medium for `launchId`'s setup
- * (a resize with `{ origin: "auto", launchId }`): the launch is this
- * account's, this computer is its computer, its size was ADE's default and
- * it hasn't moved up yet. On yes, the statements that record the move with
- * the resize's own batch (the launch's size, and the repository remembered),
- * so a resize the provider refused records nothing.
+ * Whether `computer` may take the next step of `CLOUD_AUTO_SIZE_STEPS` for
+ * `launchId`'s setup (a resize with `{ origin: "auto", launchId }`): the
+ * launch is this account's, this computer is its computer, its size was ADE's
+ * default, its agent hasn't started, and `to` is the step after the size it
+ * is at (so each step is taken once, in order, and none past the last). On
+ * yes, the statements that record the move with the resize's own batch (the
+ * launch's size, and the repository remembered), so a resize the provider
+ * refused records nothing.
  */
 export async function launchAutoSizeCheck(
   env: CloudEnv,
   computer: ComputerRow,
   launchId: string,
-  to: { tier: CloudTierId | null },
+  to: Pick<CloudSize, "id" | "tier">,
   now: number,
-): Promise<{ ok: true; statements: D1PreparedStatement[] } | { ok: false; reason: CloudAutoSizeRefusal }> {
+): Promise<{ ok: true; statements: D1PreparedStatement[] } | { ok: false; reason: CloudAutoSizeRefusal; step?: CloudAutoSizeStep }> {
   const row = UUID.test(launchId) ? await readLaunch(env, launchId) : null;
   if (!row || row.user_id !== computer.user_id || row.instance_id !== computer.instance_id) return { ok: false, reason: "not_launch" };
   if (row.state === "cancelled" || row.state === "retrying" || row.state === "draft") return { ok: false, reason: "not_launch" };
   const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId, column: "request_json" });
-  if (request?.sizeChoice !== "default") return { ok: false, reason: "picked" };
-  // One step, once: a launch already at Medium (moved, or started there from memory), or a computer that isn't a Small.
-  const small = cloudSizeForTier(CLOUD_AUTO_SIZE.from)!;
+  const step = CLOUD_AUTO_SIZE_STEPS.find((entry) => entry.from === row.size_id);
+  if (request?.sizeChoice !== "default") return { ok: false, reason: "picked", step };
+  // Only the launch's own setup: from its agent's start on, a bigger size is the person's to choose.
+  if (row.state === "done" || agentStartedIn(row)) return { ok: false, reason: "started" };
+  // One step at a time, each once: a launch already past this step (moved, or started there from memory), or a computer at another size.
+  const from = step ? sizeOfKey(step.from) : null;
   if (
-    row.size_id !== CLOUD_AUTO_SIZE.from
-    || to.tier !== CLOUD_AUTO_SIZE.to
-    || computer.type !== small.type || computer.cpu !== small.cpu || computer.memory_gb !== small.memoryGb
+    !step || !from
+    || sizeKeyOf(to) !== step.to
+    || computer.type !== from.type || computer.cpu !== from.cpu || computer.memory_gb !== from.memoryGb
   ) {
     return { ok: false, reason: "moved" };
   }
@@ -979,14 +999,14 @@ export async function launchAutoSizeCheck(
   return {
     ok: true,
     statements: [
-      // Only the row this check read: a second move that raced this one finds it Medium already.
+      // Only the row this check read: a second move that raced this one finds it at the next size already.
       env.DB.prepare("update cloud_launches set size_id = ?, auto_size = 'setup_memory', updated_at = ? where launch_id = ? and size_id = ?")
-        .bind(CLOUD_AUTO_SIZE.to, now, launchId, CLOUD_AUTO_SIZE.from),
+        .bind(step.to, now, launchId, step.from),
       ...(origin
         ? [env.DB.prepare(`
             insert into cloud_repo_sizes (user_id, project_origin, setup_key, size_id, launch_id, recorded_at) values (?, ?, ?, ?, ?, ?)
             on conflict (user_id, project_origin, setup_key) do update set size_id = excluded.size_id, launch_id = excluded.launch_id, recorded_at = excluded.recorded_at
-          `).bind(computer.user_id, origin, setupKeyOf(request), CLOUD_AUTO_SIZE.to, launchId, now)]
+          `).bind(computer.user_id, origin, setupKeyOf(request), step.to, launchId, now)]
         : []),
     ],
   };
@@ -1352,7 +1372,7 @@ export async function startServerLaunch(
   }
   const requestJson = JSON.stringify(parsed);
   const expiresAt = now + CLOUD_LAUNCH_RECORD_TTL_MS;
-  // A default-size Small of a repository whose setup needed Medium starts at Medium (the request keeps what was asked).
+  // A default-size launch of a repository whose setup needed a bigger size starts there (the request keeps what was asked).
   let salt = newJoinSalt();
   const [start, initialJoinCode] = await Promise.all([
     startSizeOf(env, userId, parsed, now),
@@ -2056,7 +2076,7 @@ async function liveRunnerLaunchAnswer(
   const computer = await liveRunnerComputerForChat(env, userId, chatSessionId, { os: match.os });
   if (computer) {
     const existingSize = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-    if (match.os === "linux" && match.explicitSize && existingSize && !runnerHolds(existingSize, match.size)) {
+    if (match.os === "linux" && match.explicitSize && existingSize && !cloudShapeHolds(existingSize, match.size)) {
       return fail(
         "runner_too_small",
         `This chat already has a ${runnerSizeName(existingSize)} ${BRAND.CLOUD_NAME} runner, which is smaller than ${runnerSizeName(match.size)}. Resize it or delete it before starting a larger one.`,
@@ -2098,7 +2118,7 @@ async function liveRunnerLaunchAnswer(
     if (!facts || facts.os !== match.os) continue;
     if (match.os === "linux") {
       const liveSize = sizeOfKey(facts.shapeId ?? facts.sizeId) ?? cloudSizeForTier("small")!;
-      if (!runnerHolds(liveSize, match.size)) {
+      if (!cloudShapeHolds(liveSize, match.size)) {
         return fail(
           "runner_too_small",
           `This chat already has a ${runnerSizeName(liveSize)} ${BRAND.CLOUD_NAME} runner starting, which is smaller than ${runnerSizeName(match.size)}. Wait for it to finish, then resize or delete it before starting a larger one.`,
