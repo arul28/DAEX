@@ -957,7 +957,9 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     if (!put.ok) throw new CloudPhoneError(`Uploading ${what} failed (${put.status}).`, "upload_failed");
     // The same content unpacked under another name is another fetch; a retry of this one keeps its key.
     const key = `ade-fetch-${createHash("sha256").update(`${packed.sha256}\0${name}`).digest("hex").slice(0, 32)}`;
-    for (let attempt = 0; attempt < 600; attempt += 1) {
+    // By the clock, not by tries: each one can wait for a busy phone (`send`).
+    const deadline = Date.now() + 10 * 60_000;
+    while (Date.now() < deadline) {
       const response = await nomac(phone, "POST", "/sync/fetch", { sha256: packed.sha256, name }, key);
       const body = response.body;
       if (await isGone(phone, response)) throw new CloudPhoneGoneError();
@@ -998,7 +1000,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     });
     if (!put.ok) throw new CloudPhoneError(`Uploading the StoreKit configuration failed (${put.status}).`, "upload_failed");
     const key = `ade-fetch-${createHash("sha256").update(`${archiveSha}\0${folder}`).digest("hex").slice(0, 32)}`;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    const deadline = Date.now() + 2 * 60_000;
+    while (Date.now() < deadline) {
       const response = await nomac(phone, "POST", "/sync/fetch", { sha256: archiveSha, name: folder }, key);
       const body = response.body;
       if (await isGone(phone, response)) throw new CloudPhoneGoneError();
