@@ -179,6 +179,10 @@ describe("ade skill (bundled agent skills)", () => {
       link(place("notes", "private"), ...app, ".claude", "skills", "leak-folder");
       link(place("notes", "private", "SKILL.md"), ...app, ".claude", "skills", "leak-file", "SKILL.md");
       link(place("notes"), ...app, ".codex", "skills");
+      // `<cwd>/apps/desktop/resources/agent-skills` is a root too: a link there leads to another checkout.
+      fs.mkdirSync(place("other", ".git"), { recursive: true });
+      skill("other", "apps", "desktop", "resources", "agent-skills", "leak-checkout");
+      link(place("other", "apps"), ...app, "apps");
       // The person's own root is still read when a link of the project leads to it.
       link(place("home", ".claude", "skills"), ...app, ".cursor", "skills");
       expect(names(place(...app))).toEqual(["from-top", "mine", "own", "shared"]);

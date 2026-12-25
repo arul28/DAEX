@@ -51,6 +51,7 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["$DAEX_CLI_PATH\\\n sh evil.sh --help", false],
     // zsh runs the word after a `-`.
     ["$DAEX_CLI_PATH - sh evil.sh --help", false],
+    ["$DAEX_CLI_PATH -x/run a --help", false],
     ["$DAEX_CLI_PATH --text lanes list", true],
     // With the folder's variable the first word is a path, set or not.
     ["$DAEX_CLI_BIN_DIR/daex linear issue ADE-296", true],

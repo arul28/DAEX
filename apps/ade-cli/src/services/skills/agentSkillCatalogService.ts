@@ -138,11 +138,14 @@ const ADE_DATA = new RegExp(String.raw`(^|[\\/])${ADE_DIR_NAME_PATTERN}(-[a-z]+)
  * to other folders of its checkout (`.claude/skills/x -> ../../.agents/skills/x`,
  * also from a package of a monorepo). A checkout of the whole home folder does not
  * count, because it holds the person's files. DAEX's own skills stay in their folder.
+ * The search for the checkout starts at `cwd` or above it: below it, a link of the
+ * repo (`apps -> ../other/apps`) would name another checkout.
  */
-function skillBoundary(skillsRoot: string, source: AgentSkillRootSource): string | null {
+function skillBoundary(skillsRoot: string, source: AgentSkillRootSource, cwd: string): string | null {
   if (source === "user") return null;
   if (source === "bundled") return realpathOrNull(skillsRoot) ?? path.resolve(skillsRoot);
-  const lexical = path.dirname(path.dirname(path.resolve(skillsRoot)));
+  const start = path.resolve(cwd);
+  const lexical = isInside(start, path.resolve(skillsRoot)) ? start : path.dirname(path.dirname(path.resolve(skillsRoot)));
   const holder = realpathOrNull(lexical) ?? lexical;
   const home = realpathOrNull(os.homedir()) ?? os.homedir();
   for (let folder = holder; folder !== path.dirname(folder) && !isInside(folder, home); folder = path.dirname(folder)) {
@@ -293,7 +296,7 @@ function buildCatalog(
   for (const candidate of roots) {
     let rootKey: string;
     let dirents: fs.Dirent[];
-    const boundary = skillBoundary(candidate.root, candidate.source);
+    const boundary = skillBoundary(candidate.root, candidate.source, cwd);
     try {
       if (!fs.statSync(candidate.root).isDirectory()) continue;
       if (isPersonal(candidate.root)) continue;
@@ -446,6 +449,7 @@ export function readAgentSkill(
 export function readAgentSkillFile(
   entry: AgentSkillEntry,
   file: string,
+  cwd = process.cwd(),
 ): { relative: string; path: string; content: string } {
   const skillDir = path.dirname(entry.path);
   const lexical = path.relative(skillDir, path.resolve(skillDir, file));
@@ -467,7 +471,7 @@ export function readAgentSkillFile(
       return { relative: lexical, path: path.join(skillDir, lexical), content };
     }
     // The folder of a skill can be a link to the whole checkout.
-    if (isPlantedLink(path.join(skillDir, lexical), layerRootCandidate, entry.source, skillBoundary(layerRootCandidate, entry.source))) {
+    if (isPlantedLink(path.join(skillDir, lexical), layerRootCandidate, entry.source, skillBoundary(layerRootCandidate, entry.source, cwd))) {
       throw new AgentSkillFileError(`${file} is not a Markdown file inside the ${entry.name} skill.`);
     }
     const content = readFileWithinRootSecure(skillDir, lexical).toString("utf8");

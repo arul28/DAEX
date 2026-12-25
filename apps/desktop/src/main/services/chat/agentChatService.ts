@@ -105398,7 +105398,8 @@ export function createAgentChatService(args: {
     if (isAcpChatProvider(nextProvider)) {
       const keptCredential = credential === undefined && nextProvider === managed.session.provider ? managed.session.credentialId : credential;
       const keyBringsModel = Boolean(keptCredential?.trim()) && isHarnessPresetBody(nextProvider);
-      const runsAlready = nextProvider === managed.session.provider && descriptor.id === managed.session.modelId;
+      const keepsCredential = credential === undefined || (credential ?? "") === (managed.session.credentialId ?? "");
+      const runsAlready = keepsCredential && nextProvider === managed.session.provider && descriptor.id === managed.session.modelId;
       if (!keyBringsModel && !runsAlready && acpModelName(nextProvider, nextModelId).toLowerCase() !== "default") {
         const row = await resolveAcpModelByName(nextProvider, nextModelId);
         if (!row) {

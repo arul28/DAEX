@@ -443,8 +443,8 @@ const TRUSTED_WINDOWS_SHELL = /^[a-z]:[\\/](windows[\\/](system32|syswow64)[\\/]
 
 /** `mayVanish`: the CLI is a variable without quotes, so when it is not set, the first of `args` is the program. */
 function adeCommandIsReadOnly(args: string[], mayVanish: boolean): boolean {
-  // zsh runs the word after a `-`, so only an option with a name can stand there.
-  if (mayVanish && args.length > 0 && !ADE_GROUPS_OF_NO_PROGRAM.has(args[0]!) && !/^--?[a-z]/.test(args[0]!)) return false;
+  // zsh runs the word after a `-`, and `-x/run` is a file of the project, so only the name of an option can stand there.
+  if (mayVanish && args.length > 0 && !ADE_GROUPS_OF_NO_PROGRAM.has(args[0]!) && !/^--?[a-z][a-z-]*$/.test(args[0]!)) return false;
   if (argvAlwaysShowsHelp(args)) return true;
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
