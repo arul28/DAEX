@@ -147,18 +147,38 @@ export function parseOutsideDiffFindings(reviewBody, reviewId) {
  * Greptile edits this comment in place to "No findings outside the diff remain."
  * once all outside-diff findings are resolved.
  */
-export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
+/** Strip CommonMark fenced code blocks (backtick or tilde, matching char and length >= opener). */
+function stripMarkdownFences(text) {
+  const out = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of text.split("\n")) {
+    if (!fenceChar) {
+      const open = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+      if (open && !(open[1][0] === "`" && line.slice(open[0].length).includes("`"))) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+function parseGreptileOutsideDiffBullets(commentBody, sourceId) {
   const raw = String(commentBody ?? "").replace(/\r\n/g, "\n");
   const markerMatch = /<!--\s*greptile_outside_diff\s*-->|<h3>\s*Comments Outside Diff\s*<\/h3>/i.exec(raw);
   if (!markerMatch) return [];
   const afterMarker = raw.slice(markerMatch.index + markerMatch[0].length);
   const sectionStart = afterMarker.replace(/^\s*(?:<h3>\s*Comments Outside Diff\s*<\/h3>\s*)?/i, "");
-  // Strip fenced code blocks (CommonMark rule: closing fence must use the same
-  // marker char and be at least as long as the opening fence) BEFORE finding
-  // the next top-level heading.
-  const withoutFences = sectionStart
-    .replace(/^[ \t]*(`{3,}(?!`))[^\n]*\n[\s\S]*?^[ \t]*\1`*[ \t]*$/gm, "")
-    .replace(/^[ \t]*(~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1~*[ \t]*$/gm, "");
+  const withoutFences = stripMarkdownFences(sectionStart);
   const nextHeading = withoutFences.search(/\n(?:#{1,3}\s+|<h[1-3]\b[^>]*>)/i);
   const body = nextHeading === -1 ? withoutFences : withoutFences.slice(0, nextHeading);
   const parsedBullets = [];
@@ -183,42 +203,66 @@ export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
     if (!title) continue;
     const bodyFingerprint = cleanReviewHtmlText(block.split("\n").slice(1).join(" ")).toLowerCase().slice(0, 240);
     const baseKey = `${filePath ?? ""}|${title.toLowerCase()}|${bodyFingerprint}`;
-    parsedBullets.push({ severity, title, filePath, line, baseKey });
+    parsedBullets.push({ sourceId, severity, title, filePath, line, baseKey });
   }
-  const baseKeyCounts = new Map();
+  return parsedBullets;
+}
+
+/**
+ * Assign deterministic `greptile-out:*` keys globally across all parsed bullets
+ * so unique findings stay line-shift-stable, distinct locations with identical
+ * text never collide, and identical findings at the same line across multiple
+ * comments hash identically and dedupe cleanly.
+ */
+function finalizeGreptileOutsideDiffFindings(parsedBullets) {
+  const distinctLinesByBaseKey = new Map();
+  const nullLineCountsBySourceAndBaseKey = new Map();
   for (const item of parsedBullets) {
-    baseKeyCounts.set(item.baseKey, (baseKeyCounts.get(item.baseKey) ?? 0) + 1);
+    let lines = distinctLinesByBaseKey.get(item.baseKey);
+    if (!lines) {
+      lines = new Set();
+      distinctLinesByBaseKey.set(item.baseKey, lines);
+    }
+    if (item.line != null) lines.add(item.line);
+    else {
+      const k = `${item.sourceId}\0${item.baseKey}`;
+      nullLineCountsBySourceAndBaseKey.set(k, (nullLineCountsBySourceAndBaseKey.get(k) ?? 0) + 1);
+    }
   }
-  const findings = [];
-  const seenOccurrence = new Map();
-  for (const item of parsedBullets) {
-    const duplicate = (baseKeyCounts.get(item.baseKey) ?? 0) > 1;
-    // Unique findings stay line-shift-stable (no line in hash); repeated
-    // identical findings in one file include location (`L<line>`) so removing
-    // the first never shifts its addressed key onto the remaining finding.
+  const seenNullOcc = new Map();
+  return parsedBullets.map((item) => {
+    const distinctLines = distinctLinesByBaseKey.get(item.baseKey);
     let keyInput = item.baseKey;
-    if (duplicate) {
-      const disambig = item.line != null
-        ? `L${item.line}`
-        : `#${(seenOccurrence.get(item.baseKey) ?? 0) + 1}`;
-      seenOccurrence.set(item.baseKey, (seenOccurrence.get(item.baseKey) ?? 0) + 1);
-      keyInput = `${item.baseKey}|${disambig}`;
+    if (item.line != null && distinctLines && distinctLines.size > 1) {
+      keyInput = `${item.baseKey}|L${item.line}`;
+    } else if (item.line == null) {
+      const k = `${item.sourceId}\0${item.baseKey}`;
+      if ((nullLineCountsBySourceAndBaseKey.get(k) ?? 0) > 1) {
+        const occ = (seenNullOcc.get(k) ?? 0) + 1;
+        seenNullOcc.set(k, occ);
+        keyInput = `${item.baseKey}|#${occ}`;
+      }
     }
     const digest = createHash("sha256")
       .update(keyInput)
       .digest("hex")
       .slice(0, 12);
-    findings.push({
+    const { sourceId, severity, title, filePath, line, baseKey: _baseKey, ...extra } = item;
+    return {
       key: `greptile-out:${digest}`,
       commentId: sourceId,
       kind: "outside-diff",
-      ...(item.severity ? { severity: item.severity } : {}),
-      title: item.title,
-      path: item.filePath,
-      line: item.line,
-    });
-  }
-  return findings;
+      ...(severity ? { severity } : {}),
+      title,
+      path: filePath,
+      line,
+      ...extra,
+    };
+  });
+}
+
+export function parseGreptileOutsideDiffFindings(commentBody, sourceId) {
+  return finalizeGreptileOutsideDiffFindings(parseGreptileOutsideDiffBullets(commentBody, sourceId));
 }
 
 const isBot = (login) => /\[bot\]$/.test(login ?? "");
@@ -323,49 +367,34 @@ export function summarizePoll({
       };
     });
 
-  const rawReviewFindings = [
+  const greptileBullets = [
     ...reviews
-      .filter((review) => isBot(review.user?.login))
-      .flatMap((review) => [
-        ...parseOutsideDiffFindings(review.body, review.id),
-        ...(isGreptileBot(review.user?.login) ? parseGreptileOutsideDiffFindings(review.body, review.id) : []),
-      ].map((finding) => ({
-        ...finding,
+      .filter((review) => isGreptileBot(review.user?.login))
+      .flatMap((review) => parseGreptileOutsideDiffBullets(review.body, review.id).map((bullet) => ({
+        ...bullet,
         author: review.user.login,
         submittedAt: review.submitted_at,
         ...(review.commit_id ? { commitId: review.commit_id } : {}),
       }))),
     ...issueComments
       .filter((comment) => isGreptileBot(comment.user?.login))
-      .flatMap((comment) => parseGreptileOutsideDiffFindings(comment.body, comment.id).map((finding) => ({
-        ...finding,
+      .flatMap((comment) => parseGreptileOutsideDiffBullets(comment.body, comment.id).map((bullet) => ({
+        ...bullet,
         author: comment.user.login,
         submittedAt: comment.updated_at ?? comment.created_at ?? null,
       }))),
   ];
-  // Disambiguate identical Greptile outside-diff findings reported at different
-  // lines across separate comments/reviews while still deduping identical
-  // findings at the same location.
-  const greptileLinesByKey = new Map();
-  for (const finding of rawReviewFindings) {
-    if (!finding.key.startsWith("greptile-out:") || finding.line == null) continue;
-    let lines = greptileLinesByKey.get(finding.key);
-    if (!lines) {
-      lines = new Set();
-      greptileLinesByKey.set(finding.key, lines);
-    }
-    lines.add(finding.line);
-  }
-  const reviewFindings = rawReviewFindings
-    .map((finding) => {
-      const lines = greptileLinesByKey.get(finding.key);
-      if (!lines || lines.size <= 1 || finding.line == null) return finding;
-      const digest = createHash("sha256")
-        .update(`${finding.key}|L${finding.line}`)
-        .digest("hex")
-        .slice(0, 12);
-      return { ...finding, key: `greptile-out:${digest}` };
-    })
+  const reviewFindings = [
+    ...reviews
+      .filter((review) => isBot(review.user?.login))
+      .flatMap((review) => parseOutsideDiffFindings(review.body, review.id).map((finding) => ({
+        ...finding,
+        author: review.user.login,
+        submittedAt: review.submitted_at,
+        ...(review.commit_id ? { commitId: review.commit_id } : {}),
+      }))),
+    ...finalizeGreptileOutsideDiffFindings(greptileBullets),
+  ]
     .filter((finding, index, all) => all.findIndex((other) => other.key === finding.key) === index)
     .filter((finding) => !addressedFindings.has(finding.key));
 
