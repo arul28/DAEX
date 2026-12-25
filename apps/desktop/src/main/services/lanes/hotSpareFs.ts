@@ -210,6 +210,21 @@ function closeAsOld(fd: number): void {
   }
 }
 
+/**
+ * Whether the open file `fd` was deleted. On Windows such a file can keep its
+ * name until it is closed (`STATUS_DELETE_PENDING`). Reading it by name then
+ * fails with EPERM, as for a file one has no right to, and `lstat` still finds
+ * it: only its count of links, which is zero, tells the two apart. Not when the
+ * file has another name too: that one still counts.
+ */
+function isDeleted(fd: number): boolean {
+  try {
+    return fs.fstatSync(fd).nlink === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** The markers (see `removeLockFile`) that this process has now. */
 const markersInUse = new Set<string>();
 
@@ -299,7 +314,9 @@ export function removeStaleLockFile(lockPath: string): boolean {
  * is released, however long the work takes. Another worker can still take it
  * over, for example after the computer slept: the token in the file shows that,
  * and `onLost` hears it. The file stays open until then, so what is renewed is
- * always the file made here, never another worker's under the same name.
+ * always the file made here, never another worker's under the same name. Once
+ * the lock is lost the file is closed at once, before `onLost`: on Windows a
+ * deleted file can keep its name, and so every other worker out, while it is open.
  */
 export function holdLockFile(
   lockPath: string,
@@ -329,21 +346,46 @@ export function holdLockFile(
     throw error;
   }
 
+  /** Since when every try to read the lock was refused; null when the last one was not. */
+  let refusedSince: number | null = null;
   const holder = (): "us" | "another" | "unknown" => {
     try {
-      const held = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { token?: unknown } | null;
+      const text = fs.readFileSync(lockPath, "utf8");
+      refusedSince = null;
+      const held = JSON.parse(text) as { token?: unknown } | null;
       return held?.token === token ? "us" : "another";
     } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return "another";
+      if (platform === "win32" && (code === "EPERM" || code === "EACCES")) {
+        refusedSince ??= Date.now();
+        // A virus scanner lets go of it again. A deleted file stays like this for as long as it is open.
+        return isDeleted(fd) || Date.now() - refusedSince >= STALE_CLAIM_LOCK_MS ? "another" : "unknown";
+      }
       // Not readable for a moment, or another worker is still writing it.
-      return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "another" : "unknown";
+      refusedSince = null;
+      return "unknown";
     }
   };
-  const renewal = setInterval(() => {
-    if (holder() === "another") {
-      clearInterval(renewal);
-      onLost?.();
-      return;
+  /** Neither renewed nor open any more: released, or lost to another worker. */
+  let ended = false;
+  /** Who has the lock now. When that is another worker, gives up what is left of ours. */
+  const check = (): ReturnType<typeof holder> => {
+    const now = ended ? "another" : holder();
+    if (ended || now !== "another") return now;
+    ended = true;
+    clearInterval(renewal);
+    try {
+      // Not `closeAsOld`: the file can be the other worker's by now.
+      fs.closeSync(fd);
+    } catch {
+      // Closed all the same.
     }
+    onLost?.();
+    return now;
+  };
+  const renewal = setInterval(() => {
+    if (check() === "another") return;
     try {
       const at = new Date();
       fs.futimesSync(fd, at, at);
@@ -353,12 +395,11 @@ export function holdLockFile(
   }, LOCK_RENEW_MS);
   renewal.unref?.();
 
-  let released = false;
   return {
-    isOurs: () => !released && holder() === "us",
+    isOurs: () => check() === "us",
     release: () => {
-      if (released) return;
-      released = true;
+      if (ended) return;
+      ended = true;
       clearInterval(renewal);
       closeAsOld(fd);
       removeLockFile(lockPath, content);
@@ -421,6 +462,31 @@ export function readJsonFileSafe<T>(filePath: string): T | null {
     return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
   } catch {
     return null;
+  }
+}
+
+/**
+ * The lane that a manifest in the pool's `lane-manifests`, or the marker beside it, is of, or null
+ * for another file. One from a spare has just the lane's name. Each later one has a part of its own too, so it never replaces
+ * the one that the lane's record still names.
+ */
+export function laneIdOfManifest(fileName: string): string | null {
+  return /^(.+?)(?:\.[0-9a-f]{8})?\.dep-manifest\.json(?:\.writing)?$/.exec(fileName)?.[1] ?? null;
+}
+
+/** Added to a manifest's name for the marker that is there until the lane's record names the manifest. */
+export const MANIFEST_WRITING_SUFFIX = ".writing";
+
+/**
+ * Whether a process is about to put `manifestPath` in its lane's record: "none" without a marker.
+ * Its age doesn't say so, as a process can be paused for hours. "alive" too when that can't be told.
+ */
+export function manifestWriter(manifestPath: string): "none" | "alive" | "gone" {
+  try {
+    const { pid } = JSON.parse(fs.readFileSync(`${manifestPath}${MANIFEST_WRITING_SUFFIX}`, "utf8")) as { pid?: unknown };
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && !isPidAlive(pid) ? "gone" : "alive";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "none" : "alive";
   }
 }
 
