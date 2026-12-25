@@ -190,7 +190,7 @@ extension SyncService {
       return LaneMoveRoute(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath)
     }
     // The focused machine's other checkout holds the lane.
-    if let repo = remoteLaneRepo(laneId: laneId) {
+    if let repo = try laneRepo(laneId: laneId, namedProjectId: via.flatMap { chatCommandScope(for: $0).projectId }) {
       return LaneMoveRoute(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath)
     }
     if let via {

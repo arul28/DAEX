@@ -595,10 +595,18 @@ extension SyncService {
   /// or one of the focused machine's other checkouts. Nil for a lane of the
   /// open project, when its machine no longer lists the repository, and when two
   /// checkouts list the lane. A lane no checkout is known to hold answers with
-  /// the machine's main one.
+  /// the machine's main one. To send something where nil means the open project,
+  /// use `laneRepo(laneId:)`: it throws instead of hiding which nil this is.
   func remoteLaneRepo(laneId: String) -> WorkRemoteMachineRepo? {
-    guard let target = try? syncRemoteLaneTarget(args: ["laneId": laneId]) else { return nil }
-    return try? laneCheckout(for: target, namedProjectId: nil)
+    try? laneRepo(laneId: laneId)
+  }
+
+  /// `remoteLaneRepo(laneId:)`, where nil is only ever a lane of the open
+  /// project. `namedProjectId` is the project the caller names, marked or not.
+  func laneRepo(laneId: String, namedProjectId: String? = nil) throws -> WorkRemoteMachineRepo? {
+    guard let target = try syncRemoteLaneTarget(args: ["laneId": laneId]) else { return nil }
+    let named = namedProjectId.map { syncFleetParseMarkedProjectId($0)?.projectId ?? $0 }
+    return try laneCheckout(for: target, namedProjectId: named)
   }
 
   /// A checkout's project as its own computer's roster tells it, to open it
@@ -671,10 +679,12 @@ extension SyncService {
 
   /// A namespaced lane of a checkout that is not the open project: another
   /// machine's, or another folder's on the focused one. Its rows and its detail
-  /// are not in `ade.db`.
+  /// are not in `ade.db`. A lane two folders list is not taken for the open
+  /// project's either.
   func isLaneOfOtherCheckout(_ laneId: String) -> Bool {
     guard let remote = workParseRemoteLaneId(laneId) else { return false }
-    return remote.machineKey != focusedMachineKey || remoteLaneRepo(laneId: laneId) != nil
+    if remote.machineKey != focusedMachineKey { return true }
+    do { return try laneRepo(laneId: laneId) != nil } catch { return true }
   }
 
   /// `remoteLaneRepo`, or the error every lane route of another machine
@@ -686,8 +696,7 @@ extension SyncService {
 
   /// `remoteLaneRepo(laneId:)`, or why there is none.
   func requireRemoteLaneRepo(laneId: String) throws -> WorkRemoteMachineRepo {
-    guard let target = try syncRemoteLaneTarget(args: ["laneId": laneId]),
-          let repo = try laneCheckout(for: target, namedProjectId: nil) else { throw syncLaneMachineListsNoCheckout }
+    guard let repo = try laneRepo(laneId: laneId) else { throw syncLaneMachineListsNoCheckout }
     return repo
   }
 

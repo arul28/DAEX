@@ -12789,15 +12789,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// A lane as a shared link names it: the plain lane id (another machine's
   /// lane is listed under a namespaced id) and the machine and project it
-  /// lives on.
+  /// lives on. A lane two copies list gets no owner: the link must not name the
+  /// wrong one.
   func laneDeeplinkTarget(laneId: String) -> (laneId: String, ownership: ADEDeeplinkOwnership?) {
     guard let remote = workParseRemoteLaneId(laneId) else {
       return (laneId, deeplinkOwnership())
     }
-    guard let checkout = remoteLaneRepo(laneId: laneId) else {
-      return (remote.laneId, remote.machineKey == focusedMachineKey ? deeplinkOwnership() : nil)
+    do {
+      guard let checkout = try laneRepo(laneId: laneId) else { return (remote.laneId, deeplinkOwnership()) }
+      return (remote.laneId, deeplinkOwnership(fleetMachineKey: remote.machineKey, projectId: checkout.projectId))
+    } catch {
+      return (remote.laneId, nil)
     }
-    return (remote.laneId, deeplinkOwnership(fleetMachineKey: remote.machineKey, projectId: checkout.projectId))
   }
 
   /// The project an owned link names, from the attached machine's catalog.
@@ -34187,7 +34190,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let raw = args["workspaceId"] as? String,
        let remote = workParseRemoteLaneId(raw),
        remote.machineKey == focusedMachineKey {
-      laneProjectId = remoteLaneRepo(laneId: raw)?.projectId
+      laneProjectId = try laneRepo(laneId: raw, namedProjectId: targetProjectId)?.projectId
       args["workspaceId"] = remote.laneId
     }
     // Files of a lane on another machine: that machine, in the project that
