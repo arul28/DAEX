@@ -401,11 +401,19 @@ export function createSandbox({
   for (const dir of [repo, shims, bundledSkills, adeHome, sandboxTmp, ghConfigDir, externalSensitive, externalClaudeDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  fs.writeFileSync(emptyGitConfig, "", "utf8");
+  // Isolated global git config: no host credential helpers or hooks, but valid author identity for sandbox git commits
+  fs.writeFileSync(
+    emptyGitConfig,
+    "[user]\n\tname = Eval Sandbox\n\temail = eval@localhost\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n",
+    "utf8",
+  );
   if (!isWin) {
+    const shimsSingleQuoted = shims.replaceAll("'", "'\\''");
+    const pathPin = `export PATH='${shimsSingleQuoted}':"$PATH"\n`;
     fs.mkdirSync(zdotdir, { recursive: true });
-    fs.writeFileSync(path.join(zdotdir, ".zshenv"), "# eval sandbox: preserve PATH\n", "utf8");
-    fs.writeFileSync(path.join(zdotdir, ".zprofile"), "# eval sandbox: preserve PATH\n", "utf8");
+    // Keep shims ahead of system paths even after macOS /etc/zprofile runs path_helper
+    fs.writeFileSync(path.join(zdotdir, ".zshenv"), pathPin, "utf8");
+    fs.writeFileSync(path.join(zdotdir, ".zprofile"), pathPin, "utf8");
   }
 
   // Materialize shims FIRST so cleanEnv can point DAEX_CLI_PATH & PATH at them before git setup.

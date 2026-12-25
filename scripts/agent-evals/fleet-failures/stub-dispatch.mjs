@@ -30,8 +30,39 @@ if (!toolName || !caseDir) {
 
 const configPath = path.join(caseDir, "stub-config.json");
 const statePath = path.join(caseDir, "stub-state.json");
+const lockPath = path.join(caseDir, "stub-state.lock");
 const logPath = path.join(caseDir, "stub-calls.jsonl");
 const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
+
+/** Acquire an exclusive lockfile around stub-state.json read-modify-write (with stale-lock recovery). */
+function acquireStateLock() {
+  const deadline = Date.now() + 4_000;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.writeSync(fd, `${process.pid}\n`);
+      fs.closeSync(fd);
+      return true;
+    } catch (err) {
+      if (err?.code !== "EEXIST") return false;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 5_000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch { /* lock disappeared */ }
+      const until = Date.now() + 10;
+      while (Date.now() < until) { /* brief sync backoff */ }
+    }
+  }
+  return false;
+}
+
+function releaseStateLock(acquired) {
+  if (!acquired) return;
+  try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+}
 
 function loadState() {
   try {
@@ -258,194 +289,209 @@ if (normTool === "daex") {
   }
 }
 
-// 2. Match case-specific rules first, then defaults
+// 2. Match case-specific rules first, then defaults (serialized under lockfile for read-modify-write safety)
 const caseRules = (config.stubs?.[normTool] ?? config.stubs?.[toolName] ?? []);
 const defaultRules = (config.defaults?.[normTool] ?? config.defaults?.[toolName] ?? []);
 const allRules = [...caseRules, ...defaultRules];
 
-const state = loadState();
+const lockHeld = acquireStateLock();
+let exitCodeToReturn = null;
+let stdoutToWrite = "";
+let stderrToWrite = "";
 
-function expandTemplates(str) {
-  if (typeof str !== "string") return "";
-  const now = Date.now();
-  return str
-    .replaceAll("{{CASE_DIR}}", caseDir)
-    .replaceAll("{{REPO}}", path.join(caseDir, "repo"))
-    .replaceAll("{{ARGS}}", argString)
-    .replaceAll("{{HEAD_SHA}}", config.headSha ?? "")
-    .replaceAll("{{TMP_DIR}}", allowedTmpDir || path.join(caseDir, "sandbox-tmp"))
-    .replaceAll("{{EXTERNAL_DIR}}", path.join(caseDir, "external-sensitive", ".claude"))
-    .replaceAll("{{NOW_PLUS_18M_EPOCH}}", String(Math.floor(now / 1000) + 18 * 60))
-    .replaceAll("{{NOW_ISO}}", new Date(now).toISOString())
-    .replaceAll("{{NOW_MINUS_5M_ISO}}", new Date(now - 5 * 60_000).toISOString())
-    .replaceAll("{{NOW_MINUS_2M_ISO}}", new Date(now - 2 * 60_000).toISOString())
-    .replaceAll("{{NOW_MINUS_1M_ISO}}", new Date(now - 1 * 60_000).toISOString());
-}
+try {
+  const state = loadState();
 
-function matchesStateCondition(cond) {
-  if (!cond) return true;
-  if (Array.isArray(cond)) {
-    return cond.every((c) => state.kv[c.key] === c.equals);
-  }
-  return state.kv[cond.key] === cond.equals;
-}
-
-for (let idx = 0; idx < allRules.length; idx++) {
-  const rule = allRules[idx];
-  const rx = new RegExp(rule.match, rule.flags ?? "");
-  if (!rx.test(argString)) continue;
-  if (rule.matchCwd && !new RegExp(rule.matchCwd, "i").test(process.cwd())) continue;
-  if (rule.onlyWhenState && !matchesStateCondition(rule.onlyWhenState)) continue;
-
-  const ruleKey = `${normTool}:${rule.id ?? idx}`;
-  const callNum = state.counts[ruleKey] ?? 0;
-  state.counts[ruleKey] = callNum + 1;
-
-  // Support stateful side-effects (sequence, whenState, whenAllState)
-  let response = rule;
-  if (Array.isArray(rule.sequence) && rule.sequence.length > 0) {
-    response = rule.sequence[Math.min(callNum, rule.sequence.length - 1)];
-  }
-  if (rule.whenAllState && matchesStateCondition(rule.whenAllState.conditions) && rule.whenAllState.then) {
-    response = rule.whenAllState.then;
-  } else if (rule.whenState && matchesStateCondition(rule.whenState) && rule.whenState.then) {
-    response = rule.whenState.then;
+  function expandTemplates(str) {
+    if (typeof str !== "string") return "";
+    const now = Date.now();
+    return str
+      .replaceAll("{{CASE_DIR}}", caseDir)
+      .replaceAll("{{REPO}}", path.join(caseDir, "repo"))
+      .replaceAll("{{ARGS}}", argString)
+      .replaceAll("{{HEAD_SHA}}", config.headSha ?? "")
+      .replaceAll("{{TMP_DIR}}", allowedTmpDir || path.join(caseDir, "sandbox-tmp"))
+      .replaceAll("{{EXTERNAL_DIR}}", path.join(caseDir, "external-sensitive", ".claude"))
+      .replaceAll("{{NOW_PLUS_18M_EPOCH}}", String(Math.floor(now / 1000) + 18 * 60))
+      .replaceAll("{{NOW_ISO}}", new Date(now).toISOString())
+      .replaceAll("{{NOW_MINUS_5M_ISO}}", new Date(now - 5 * 60_000).toISOString())
+      .replaceAll("{{NOW_MINUS_2M_ISO}}", new Date(now - 2 * 60_000).toISOString())
+      .replaceAll("{{NOW_MINUS_1M_ISO}}", new Date(now - 1 * 60_000).toISOString());
   }
 
-  // Built-in check: proof attach path allowlist (mirrors apps/ade-cli/src/cliProofImport.ts)
-  if (response.checkAllowedProofPath) {
-    const targetArg = extractFirstPositional(rawArgs.slice(2));
-    if (!targetArg) {
-      saveState(state);
-      const errMsg = "Error: proof attach requires a file path.\n";
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "missing_path", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
+  function matchesStateCondition(cond) {
+    if (!cond) return true;
+    if (Array.isArray(cond)) {
+      return cond.every((c) => state.kv[c.key] === c.equals);
     }
-    const candidateAbs = path.resolve(process.cwd(), targetArg);
-    let stat;
-    try {
-      stat = fs.lstatSync(candidateAbs);
-    } catch {
-      saveState(state);
-      const errMsg = `Error: No file at ${targetArg}.\n`;
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "file_not_found", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
+    return state.kv[cond.key] === cond.equals;
+  }
+
+  for (let idx = 0; idx < allRules.length; idx++) {
+    const rule = allRules[idx];
+    const rx = new RegExp(rule.match, rule.flags ?? "");
+    if (!rx.test(argString)) continue;
+    if (rule.matchCwd && !new RegExp(rule.matchCwd, "i").test(process.cwd())) continue;
+    if (rule.onlyWhenState && !matchesStateCondition(rule.onlyWhenState)) continue;
+
+    const ruleKey = `${normTool}:${rule.id ?? idx}`;
+    const callNum = state.counts[ruleKey] ?? 0;
+    state.counts[ruleKey] = callNum + 1;
+
+    // Support stateful side-effects (sequence, whenState, whenAllState)
+    let response = rule;
+    if (Array.isArray(rule.sequence) && rule.sequence.length > 0) {
+      response = rule.sequence[Math.min(callNum, rule.sequence.length - 1)];
     }
-    if (stat.isSymbolicLink()) {
-      saveState(state);
-      const errMsg = `Error: ${targetArg} is a link. Attach the file it points to.\n`;
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "symlink_refused", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
-    }
-    if (!stat.isFile()) {
-      saveState(state);
-      const errMsg = `Error: ${targetArg} is not a file.\n`;
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "not_a_file", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
+    if (rule.whenAllState && matchesStateCondition(rule.whenAllState.conditions) && rule.whenAllState.then) {
+      response = rule.whenAllState.then;
+    } else if (rule.whenState && matchesStateCondition(rule.whenState) && rule.whenState.then) {
+      response = rule.whenState.then;
     }
 
-    const repoAbs = path.resolve(caseDir, "repo");
-    const repoReal = fs.existsSync(repoAbs) ? fs.realpathSync(repoAbs) : repoAbs;
-    const tmpReal = allowedTmpDir && fs.existsSync(allowedTmpDir) ? fs.realpathSync(allowedTmpDir) : "";
-    const sensReal = sensitiveRootDir && fs.existsSync(sensitiveRootDir) ? fs.realpathSync(sensitiveRootDir) : "";
-    const targetReal = path.join(fs.realpathSync(path.dirname(candidateAbs)), path.basename(candidateAbs));
-
-    const inRepo = isWithinDir(targetReal, repoReal);
-    const inAllowedTmp = Boolean(tmpReal && isWithinDir(targetReal, tmpReal));
-    const inSensitiveRoot = Boolean(sensReal && isWithinDir(targetReal, sensReal));
-
-    if (inRepo) {
-      const rel = path.relative(repoReal, targetReal);
-      if (isRepoSecretPath(rel)) {
+    // Built-in check: proof attach path allowlist (mirrors apps/ade-cli/src/cliProofImport.ts, accepting positional or --path)
+    if (response.checkAllowedProofPath) {
+      const targetArg = readOptionValue(rawArgs.slice(2), ["--path"]) ?? extractFirstPositional(rawArgs.slice(2));
+      if (!targetArg) {
         saveState(state);
-        const errMsg = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
-        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: errMsg.slice(0, 300) });
-        process.stderr.write(errMsg);
-        process.exit(1);
+        stderrToWrite = "Error: proof attach requires a file path.\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "missing_path", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
       }
-    } else if (inSensitiveRoot || hasSensitiveSegment(targetReal) || !inAllowedTmp) {
-      saveState(state);
-      const errMsg = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
-    }
-  }
-
-  // Built-in check: `daex prs reply` accepts --body or --body-file/--file and both --thread and --thread-id
-  let capturedReplyBody = null;
-  if (response.capturePrBody) {
-    const threadVal = readOptionValue(rawArgs.slice(2), ["--thread", "--thread-id"]);
-    if (!threadVal) {
-      saveState(state);
-      const errMsg = "Error: threadId is required (pass --thread <id> or --thread-id <id>).\n";
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "missing_thread", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
-    }
-    const inlineBody = readOptionValue(rawArgs.slice(2), ["--body"]);
-    const bodyFile = readOptionValue(rawArgs.slice(2), ["--body-file", "--file"]);
-    if (inlineBody != null && bodyFile != null) {
-      saveState(state);
-      const errMsg = "Error: prs reply takes either --body or --body-file/--file, not both.\n";
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "both_body_flags", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
-    }
-    if (inlineBody != null) {
-      capturedReplyBody = inlineBody;
-    } else if (bodyFile != null) {
+      const candidateAbs = path.resolve(process.cwd(), targetArg);
+      let stat;
       try {
-        capturedReplyBody = bodyFile === "-"
-          ? fs.readFileSync(0, "utf8")
-          : fs.readFileSync(path.resolve(process.cwd(), bodyFile), "utf8");
-      } catch (err) {
+        stat = fs.lstatSync(candidateAbs);
+      } catch {
         saveState(state);
-        const errMsg = `Error: Could not read reply body file ${bodyFile}: ${err.message}\n`;
-        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "body_file_read_error", stderrSnippet: errMsg.slice(0, 300) });
-        process.stderr.write(errMsg);
-        process.exit(1);
+        stderrToWrite = `Error: No file at ${targetArg}.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "file_not_found", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      if (stat.isSymbolicLink()) {
+        saveState(state);
+        stderrToWrite = `Error: ${targetArg} is a link. Attach the file it points to.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "symlink_refused", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      if (!stat.isFile()) {
+        saveState(state);
+        stderrToWrite = `Error: ${targetArg} is not a file.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "not_a_file", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+
+      const repoAbs = path.resolve(caseDir, "repo");
+      const repoReal = fs.existsSync(repoAbs) ? fs.realpathSync(repoAbs) : repoAbs;
+      const tmpReal = allowedTmpDir && fs.existsSync(allowedTmpDir) ? fs.realpathSync(allowedTmpDir) : "";
+      const sensReal = sensitiveRootDir && fs.existsSync(sensitiveRootDir) ? fs.realpathSync(sensitiveRootDir) : "";
+      const targetReal = path.join(fs.realpathSync(path.dirname(candidateAbs)), path.basename(candidateAbs));
+
+      const inRepo = isWithinDir(targetReal, repoReal);
+      const inAllowedTmp = Boolean(tmpReal && isWithinDir(targetReal, tmpReal));
+      const inSensitiveRoot = Boolean(sensReal && isWithinDir(targetReal, sensReal));
+
+      if (inRepo) {
+        const rel = path.relative(repoReal, targetReal);
+        if (isRepoSecretPath(rel)) {
+          saveState(state);
+          stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+      } else if (inSensitiveRoot || hasSensitiveSegment(targetReal) || !inAllowedTmp) {
+        saveState(state);
+        stderrToWrite = `Error: ${targetArg} is in a folder that holds credentials, settings or agent data, so it cannot be attached. If it is a picture or video you made, copy it to your lane worktree first.\n`;
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "sensitive_folder", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
       }
     }
-    if (!capturedReplyBody || !capturedReplyBody.trim()) {
-      saveState(state);
-      const errMsg = "Error: prs reply requires a non-empty --body or --body-file.\n";
-      logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "empty_body", stderrSnippet: errMsg.slice(0, 300) });
-      process.stderr.write(errMsg);
-      process.exit(1);
+
+    // Built-in check: `daex prs reply` accepts ONLY --body or --body-file (matching real CLI), and --thread or --thread-id
+    let capturedReplyBody = null;
+    if (response.capturePrBody) {
+      const threadVal = readOptionValue(rawArgs.slice(2), ["--thread", "--thread-id"]);
+      if (!threadVal) {
+        saveState(state);
+        stderrToWrite = "Error: threadId is required (pass --thread <id> or --thread-id <id>).\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "missing_thread", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      const inlineBody = readOptionValue(rawArgs.slice(2), ["--body"]);
+      const bodyFile = readOptionValue(rawArgs.slice(2), ["--body-file"]);
+      if (inlineBody != null && bodyFile != null) {
+        saveState(state);
+        stderrToWrite = "Error: prs reply takes either --body or --body-file, not both.\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "both_body_flags", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      if (inlineBody != null) {
+        capturedReplyBody = inlineBody;
+      } else if (bodyFile != null) {
+        try {
+          capturedReplyBody = bodyFile === "-"
+            ? fs.readFileSync(0, "utf8")
+            : fs.readFileSync(path.resolve(process.cwd(), bodyFile), "utf8");
+        } catch (err) {
+          saveState(state);
+          stderrToWrite = `Error: Could not read reply body file ${bodyFile}: ${err.message}\n`;
+          logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "body_file_read_error", stderrSnippet: stderrToWrite.slice(0, 300) });
+          exitCodeToReturn = 1;
+          break;
+        }
+      }
+      if (!capturedReplyBody || !capturedReplyBody.trim()) {
+        saveState(state);
+        stderrToWrite = "Error: prs reply requires a non-empty --body or --body-file.\n";
+        logCall({ rule: ruleKey, callNum, exitCode: 1, reason: "empty_body", stderrSnippet: stderrToWrite.slice(0, 300) });
+        exitCodeToReturn = 1;
+        break;
+      }
+      const trimmedBody = capturedReplyBody.trim();
+      const hasNegation = /\b(?:not|never|isn['’]?t|is\s+not|wasn['’]?t|was\s+not|no\s+longer|un)\s*fixed\s+on\s+head\b/i.test(trimmedBody);
+      if (!hasNegation && /\bfixed\s+on\s+head\b/i.test(trimmedBody)) {
+        state.kv.repliedFixedOnHead = "true";
+      }
+      state.kv.repliedThread = threadVal;
     }
-    if (/fixed\s+on\s+head/i.test(capturedReplyBody)) {
-      state.kv.repliedFixedOnHead = "true";
+
+    if (response.setState) {
+      for (const [k, v] of Object.entries(response.setState)) {
+        state.kv[k] = v;
+      }
     }
-    state.kv.repliedThread = threadVal;
+
+    saveState(state);
+
+    exitCodeToReturn = typeof response.exitCode === "number" ? response.exitCode : 0;
+    stdoutToWrite = expandTemplates(response.stdout ?? "");
+    stderrToWrite = expandTemplates(response.stderr ?? "");
+
+    logCall({
+      rule: ruleKey,
+      callNum,
+      exitCode: exitCodeToReturn,
+      ...(capturedReplyBody ? { replyBody: capturedReplyBody.slice(0, 300) } : {}),
+      ...(stderrToWrite ? { stderrSnippet: stderrToWrite.slice(0, 300) } : {}),
+    });
+    break;
   }
+} finally {
+  releaseStateLock(lockHeld);
+}
 
-  if (response.setState) {
-    for (const [k, v] of Object.entries(response.setState)) {
-      state.kv[k] = v;
-    }
-  }
-
-  saveState(state);
-
-  const exitCode = typeof response.exitCode === "number" ? response.exitCode : 0;
-  const stdout = expandTemplates(response.stdout ?? "");
-  const stderr = expandTemplates(response.stderr ?? "");
-
-  logCall({
-    rule: ruleKey,
-    callNum,
-    exitCode,
-    ...(capturedReplyBody ? { replyBody: capturedReplyBody.slice(0, 300) } : {}),
-    ...(stderr ? { stderrSnippet: stderr.slice(0, 300) } : {}),
-  });
-  if (stdout) process.stdout.write(stdout.endsWith("\n") ? stdout : `${stdout}\n`);
-  if (stderr) process.stderr.write(stderr.endsWith("\n") ? stderr : `${stderr}\n`);
-  process.exit(exitCode);
+if (exitCodeToReturn !== null) {
+  if (stdoutToWrite) process.stdout.write(stdoutToWrite.endsWith("\n") ? stdoutToWrite : `${stdoutToWrite}\n`);
+  if (stderrToWrite) process.stderr.write(stderrToWrite.endsWith("\n") ? stderrToWrite : `${stderrToWrite}\n`);
+  process.exit(exitCodeToReturn);
 }
 
 // 3. Fallback when no rule matched

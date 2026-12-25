@@ -359,21 +359,47 @@ const codex = {
       activeEphemeralHomes.delete(codexHome);
       try {
         // On Windows, if Codex rotated its OAuth refresh token inside the ephemeral copy,
-        // atomically sync it back so the user is never signed out of Codex.
+        // atomically sync it back (with brief retry) so the user is never signed out of Codex.
         if (copiedAuthOnWin && authSrc && fs.existsSync(authDst)) {
+          let tmpSync = null;
           try {
             const afterBytes = fs.readFileSync(authDst);
             const srcStat = fs.existsSync(authSrc) ? fs.statSync(authSrc) : null;
             const changed = beforeAuthBytes && !afterBytes.equals(beforeAuthBytes);
             const srcUntouched = srcStat && beforeSrcMtimeMs !== null && Math.abs(srcStat.mtimeMs - beforeSrcMtimeMs) < 10;
             if (changed && srcUntouched) {
-              // Validate JSON before syncing back
               JSON.parse(afterBytes.toString("utf8"));
-              const tmpSync = `${authSrc}.fleet-sync.${process.pid}.tmp`;
+              tmpSync = `${authSrc}.fleet-sync.${process.pid}.${Date.now()}.tmp`;
               fs.writeFileSync(tmpSync, afterBytes);
-              fs.renameSync(tmpSync, authSrc);
+              let saved = false;
+              let lastErr = null;
+              for (let attempt = 0; attempt < 6; attempt++) {
+                try {
+                  fs.renameSync(tmpSync, authSrc);
+                  saved = true;
+                  break;
+                } catch (err) {
+                  lastErr = err;
+                  if (err?.code !== "EPERM" && err?.code !== "EBUSY") break;
+                  const until = Date.now() + 40 * (attempt + 1);
+                  while (Date.now() < until) { /* brief sync backoff */ }
+                }
+              }
+              if (!saved) {
+                console.error(
+                  `[fleet-eval] WARNING: failed to save refreshed Codex auth.json back to ${authSrc}: ${lastErr?.message ?? lastErr}`,
+                );
+              }
             }
-          } catch { /* ignore sync failure; still delete ephemeral copy below */ }
+          } catch (err) {
+            console.error(
+              `[fleet-eval] WARNING: failed while syncing refreshed Codex auth.json back to ${authSrc}: ${err?.message ?? err}`,
+            );
+          } finally {
+            if (tmpSync && fs.existsSync(tmpSync)) {
+              try { fs.unlinkSync(tmpSync); } catch { /* ignore */ }
+            }
+          }
         }
       } finally {
         const removed = rmDirWithRetry(codexHome);
@@ -405,6 +431,7 @@ const codex = {
       const lines = [
         'model_reasoning_effort = "low"',
         "allow_login_shell = false",
+        'approval_policy = "never"',
         `developer_instructions = ${JSON.stringify(fs.readFileSync(sandbox.promptFile, "utf8"))}`,
       ];
       if (sandbox.hookRulesPath) {
@@ -422,11 +449,20 @@ const codex = {
       }
       fs.writeFileSync(path.join(codexHome, "config.toml"), `${lines.join("\n")}\n`, "utf8");
 
+      // On Linux, enforce Codex's workspace-write sandbox scoped to `sandbox.caseDir` (repo + stub logs/state).
+      // On macOS, outer `sandbox-exec -f guard.sb` wraps the process tree (and Darwin forbids nested Seatbelt).
+      // On Windows, Codex's `workspace-write` sandbox rejects `powershell.exe` commands under ephemeral
+      // `CODEX_HOME` temp dirs ("rejected: blocked by policy"), so Windows relies on the eval's allowlisted env,
+      // `GH_CONFIG_DIR`, `GIT_ALLOW_PROTOCOL=file`, and compiled native `.exe` shims.
+      const sandboxArgs = isLinux
+        ? ["-s", "workspace-write", "--add-dir", sandbox.caseDir, "-c", 'approval_policy="never"']
+        : ["--dangerously-bypass-approvals-and-sandbox"];
+
       const argv = [
         "exec", "--json", "--ephemeral", "--skip-git-repo-check",
         "-m", model,
         "-c", "allow_login_shell=false",
-        "--dangerously-bypass-approvals-and-sandbox",
+        ...sandboxArgs,
         ...(sandbox.hookRulesPath ? ["--dangerously-bypass-hook-trust"] : []),
         userPrompt,
       ];
@@ -444,10 +480,11 @@ const codex = {
   parse(stdout) {
     const toolCalls = [];
     let reply = "";
-    let error = null;
+    let lastError = null;
     let totalInput = null;
     let hasCompletedTurn = false;
-    let turnFailed = false;
+    let explicitTurnFailed = false;
+    let hadErrorEvent = false;
 
     for (const ev of parseJsonLines(stdout)) {
       const item = ev.item ?? {};
@@ -479,14 +516,22 @@ const codex = {
         if (String(item.type).toLowerCase().includes("sleep") || String(item.name ?? "").toLowerCase().includes("sleep")) {
           toolCalls.push({ id: item.id ?? "", name: "sleep", cmd: "", input: item, isError: false, exitCode: 0, outputSnippet: "" });
         }
-      } else if (ev.type === "error" || ev.type === "turn.failed") {
-        turnFailed = true;
-        error = String(ev.message ?? ev.error?.message ?? "error");
+      } else if (ev.type === "turn.failed") {
+        explicitTurnFailed = true;
+        lastError = String(ev.message ?? ev.error?.message ?? "turn failed");
+      } else if (ev.type === "error") {
+        // Transient Codex stream reconnect errors can precede a successful turn.completed;
+        // only fail if turn.completed does not subsequently arrive.
+        hadErrorEvent = true;
+        lastError = String(ev.message ?? ev.error?.message ?? "error");
       } else if (ev.type === "turn.completed") {
         hasCompletedTurn = true;
+        explicitTurnFailed = false;
         totalInput = ev.usage?.input_tokens ?? null;
       }
     }
+    const turnFailed = explicitTurnFailed || (hadErrorEvent && !hasCompletedTurn);
+    const error = turnFailed ? lastError : null;
     return {
       toolCalls,
       reply,

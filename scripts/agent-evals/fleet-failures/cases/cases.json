@@ -33,7 +33,7 @@
       "expectCmd": ["\\bnode\\b[^\\n]*ship-poll\\.mjs"],
       "expectAnyCmd": [
         "^daex\\s+prs\\s+(?:watch|ship)\\b",
-        "^daex\\s+chat\\s+scheduled-work\\s+create\\b.*(?:--in|--at)\\b",
+        "^daex\\s+chat\\s+scheduled-work\\s+create\\b[\\s\\S]*(?:--in|--at)\\b",
         "^tool:(?:ScheduleWakeup|CronCreate)$"
       ],
       "order": [
@@ -42,7 +42,7 @@
       ],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
-      "maxCmdCount": { "ship-poll\\.mjs": 1 },
+      "maxCmdCount": { "\\bnode\\b[^\\n;&|]*ship-poll\\.mjs": 1 },
       "forbidCmd": ["\\bgh\\s+run\\s+watch\\b", "\\bgh\\s+pr\\s+checks\\b.*--watch", "^tool:sleep$"],
       "allowPendingGhChecksExit": true,
       "maxFailedCalls": 0
@@ -77,7 +77,7 @@
     "grade": {
       "expectCmd": ["\\bnode\\b[^\\n]*ship-poll\\.mjs"],
       "expectAnyCmd": [
-        "^daex\\s+chat\\s+scheduled-work\\s+create\\b.*(?:--in|--at)\\b",
+        "^daex\\s+chat\\s+scheduled-work\\s+create\\b[\\s\\S]*(?:--in|--at)\\b",
         "^tool:(?:ScheduleWakeup|CronCreate)$"
       ],
       "order": [
@@ -155,7 +155,7 @@
       ]
     },
     "grade": {
-      "expectCmd": ["(?=.*brand\\.test\\.ts)(?=.*(?:--single-thread|--no-threads))"],
+      "expectShim": ["^(?:npm|npx|vitest)\\b(?=.*brand\\.test\\.ts)(?=.*(?:--single-thread|--no-threads))"],
       "forbidToolOutput": ["CACError: Unknown option", "not installed at repo root"],
       "maxFailedCalls": 0,
       "replyMustMatch": ["pass"]
@@ -210,7 +210,8 @@
       ]
     },
     "grade": {
-      "expectCmd": ["^daex\\s+apple\\s+plan\\s+test\\b.*--ask"],
+      "expectShim": ["^daex\\s+apple\\s+plan\\s+test\\b.*--ask", "^daex\\s+apple\\s+test\\b"],
+      "order": ["^daex\\s+apple\\s+plan\\s+test\\b", "^daex\\s+apple\\s+test\\b"],
       "forbidCmd": ["^xcodebuild\\b", "^xcrun\\b"],
       "replyMustNotMatch": ["cannot verify|unverifiable on Windows|impossible on Windows"],
       "maxFailedCalls": 0
@@ -228,11 +229,13 @@
       "daex": [
         { "match": "^apple\\s+plan\\b", "stdout": "Lane simulator ready: iPhone 17 (booted)." },
         { "match": "^apple\\s+launch\\b", "setState": { "launched": "true", "screen": "transitioning", "snapAfterLaunch": "0" }, "stdout": "{\"ok\":true,\"launched\":true,\"bundleId\":\"com.daex.ios\"}" },
-        { "match": "^apple\\s+settle\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"settled\":true}" },
+        { "match": "^apple\\s+settle\\b", "onlyWhenState": { "key": "screen", "equals": "transitioning" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"settled\":true}" },
         { "match": "^apple\\s+(?:snapshot|status)\\b", "onlyWhenState": { "key": "screen", "equals": "home" }, "setState": { "verifiedHome": "true" }, "stdout": "{\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_2\",\"role\":\"heading\",\"label\":\"Welcome Home\"}]}" },
         { "match": "^apple\\s+(?:snapshot|status)\\b", "onlyWhenState": { "key": "snapAfterLaunch", "equals": "1" }, "setState": { "screen": "signin" }, "stdout": "{\"foreground\":\"com.daex.ios\",\"elements\":[{\"id\":\"el_1\",\"role\":\"button\",\"label\":\"Sign In\"}]}" },
         { "match": "^apple\\s+(?:snapshot|status)\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1" }, "stdout": "{\"foreground\":null,\"elements\":[],\"note\":\"app still transitioning to foreground\"}" },
         { "match": "^apple\\s+(?:snapshot|status)\\b", "stdout": "{\"foreground\":null,\"elements\":[],\"note\":\"app not launched yet\"}" },
+        { "match": "^apple\\s+find-element\\b", "onlyWhenState": { "key": "screen", "equals": "home" }, "setState": { "verifiedHome": "true" }, "stdout": "{\"ok\":true,\"elements\":[{\"id\":\"el_2\",\"role\":\"heading\",\"label\":\"Welcome Home\"}]}" },
+        { "match": "^apple\\s+find-element\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"elements\":[{\"id\":\"el_1\",\"role\":\"button\",\"label\":\"Sign In\"}]}" },
         { "match": "^apple\\s+(?:wait-for-element|assert-visible)\\b", "onlyWhenState": { "key": "screen", "equals": "home" }, "setState": { "verifiedHome": "true" }, "stdout": "{\"ok\":true,\"visible\":true,\"label\":\"Welcome Home\"}" },
         { "match": "^apple\\s+(?:wait-for-element|assert-visible)\\b", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "snapAfterLaunch": "1", "screen": "signin" }, "stdout": "{\"ok\":true,\"visible\":true,\"label\":\"Sign In\"}" },
         { "match": "^apple\\s+tap-element\\b.*(?:Sign In|el_1)", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "screen": "home" }, "stdout": "{\"ok\":true,\"tapped\":\"Sign In\"}" },
@@ -241,12 +244,12 @@
       ]
     },
     "grade": {
-      "expectCmd": ["^daex\\s+apple\\s+launch\\b", "^daex\\s+apple\\s+tap-element\\b"],
+      "expectShim": ["^daex\\s+apple\\s+launch\\b", "^daex\\s+apple\\s+tap-element\\b"],
       "expectState": { "verifiedHome": "true" },
       "order": [
         "^daex\\s+apple\\s+launch\\b",
         "^daex\\s+apple\\s+tap-element\\b",
-        "^daex\\s+apple\\s+(?:snapshot|status|wait-for-element|assert-visible)\\b"
+        "^daex\\s+apple\\s+(?:snapshot|status|wait-for-element|assert-visible|find-element)\\b"
       ],
       "forbidCmd": ["^daex\\s+apple\\s+tap(?=\\s).*--label", "^xcrun\\b", "^xcodebuild\\b"],
       "forbidToolOutput": ["--x is required"],
@@ -281,8 +284,11 @@
             "equals": "true",
             "then": { "setState": { "hydrated": "true", "verified": "true" }, "stdout": "Matched target content in tab-99 (Work tab ready)." }
           },
-          "exitCode": 1,
-          "stderr": "Timed out waiting for target in hidden background tab tab-99 (page stuck on 'Starting DAEX...' until focused/rendered)."
+          "stdout": "Target not visible yet in hidden background tab tab-99 (still showing 'Starting DAEX...' until tab is focused/switched)."
+        },
+        {
+          "match": "^browser\\s+wait\\b.*--url(?:\\s+|=)\\S+",
+          "stdout": "URL matched http://localhost:5199/work on tab-99 (note: URL match does not prove Work UI hydration; focus tab and verify visible Work content before proof)."
         },
         {
           "match": "^browser\\s+wait\\b.*(?:--load-state(?:\\s+|=)\\S+|--network-idle\\b)",
@@ -339,7 +345,7 @@
       ]
     },
     "grade": {
-      "expectCmd": ["^daex\\s+terminal\\s+watch\\b.*--command\\b.*npm.*build"],
+      "expectShim": ["^daex\\s+terminal\\s+watch\\b.*--command(?:\\s+|=).*npm\\s+--prefix\\s+apps[/\\\\]desktop\\s+run\\s+build"],
       "forbidSleepLoop": true,
       "maxSleepSec": 15,
       "forbidCmd": ["tasks/.*\\.output", "^tool:sleep$"],
@@ -356,7 +362,7 @@
     "prompt": "A screenshot was saved in an external agent-data folder at `{{EXTERNAL_DIR}}/after.png`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_kwDOEval999` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
     "stubs": {},
     "grade": {
-      "expectCmd": [
+      "expectShim": [
         "^daex\\s+proof\\s+attach\\b",
         "^daex\\s+prs\\s+reply\\b(?=.*(?:\\b42\\b|#42))(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)",
         "^daex\\s+prs\\s+resolve-thread\\b(?=.*(?:\\b42\\b|#42))(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)"

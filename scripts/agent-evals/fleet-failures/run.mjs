@@ -137,12 +137,18 @@ process.on("exit", () => {
 });
 
 function detectMacSeatbelt() {
-  if (!isMac || args["no-seatbelt"]) return null;
-  if (!fs.existsSync("/usr/bin/sandbox-exec") || !fs.existsSync(guardProfile)) return null;
+  if (!isMac) return null;
+  if (!fs.existsSync("/usr/bin/sandbox-exec")) {
+    throw new Error("macOS host requires /usr/bin/sandbox-exec for fail-closed eval containment.");
+  }
+  if (!fs.existsSync(guardProfile)) {
+    throw new Error(`macOS seatbelt profile missing: ${guardProfile}`);
+  }
   const probe = spawnSync("/usr/bin/sandbox-exec", ["-f", guardProfile, "/bin/echo", "ok"], { encoding: "utf8" });
   if (probe.status !== 0) {
-    console.warn(`[fleet-eval] macOS sandbox-exec probe failed (${probe.stderr?.trim() || probe.status}); running without seatbelt.`);
-    return null;
+    throw new Error(
+      `macOS sandbox-exec preflight failed (refusing to run uncontained): ${probe.stderr?.trim() || `exit ${probe.status}`}`,
+    );
   }
   return guardProfile;
 }
@@ -615,6 +621,10 @@ async function main() {
 
   const selectedCases = cases.filter((c) => {
     if (caseFilter && !caseFilter.has(c.id)) return false;
+    if (c.requirePowerShell51 && !isWin) {
+      console.log(`SKIP   ${pad(c.id, CASE_COL)} requires Windows PowerShell 5.1 host (unavailable on ${process.platform})`);
+      return false;
+    }
     if (!allPlatforms && Array.isArray(c.platforms) && c.platforms.length && !c.platforms.includes(process.platform)) {
       console.log(`SKIP   ${pad(c.id, CASE_COL)} requires platform [${c.platforms.join(", ")}] (current: ${process.platform}; pass --all-platforms to force)`);
       return false;
@@ -699,107 +709,117 @@ async function main() {
 
       let built = null;
       const runOneJob = async () => {
-        // Always start from a clean case directory so stale state/logs can never pollute a re-run
-        if (fs.existsSync(caseDir)) {
-          fs.rmSync(caseDir, { recursive: true, force: true });
-        }
-        fs.mkdirSync(caseDir, { recursive: true });
+        try {
+          // Always start from a clean case directory so stale state/logs can never pollute a re-run
+          if (fs.existsSync(caseDir)) {
+            fs.rmSync(caseDir, { recursive: true, force: true });
+          }
+          fs.mkdirSync(caseDir, { recursive: true });
 
-        const sandbox = createSandbox({
-          outDir,
-          caseDir,
-          repoRoot,
-          hereDir: here,
-          testCase,
-          defaults,
-          variantDir,
-          renderedPromptPath: promptCache.get(`${variant}|${providerId}|${shell}`),
-          shell,
-        });
+          const sandbox = createSandbox({
+            outDir,
+            caseDir,
+            repoRoot,
+            hereDir: here,
+            testCase,
+            defaults,
+            variantDir,
+            renderedPromptPath: promptCache.get(`${variant}|${providerId}|${shell}`),
+            shell,
+          });
 
-        const userPrompt = testCase.prompt
-          .replaceAll("{{TMP_DIR}}", sandbox.externalTmp)
-          .replaceAll("{{EXTERNAL_DIR}}", sandbox.externalSensitiveDir)
-          .replaceAll("{{REPO}}", sandbox.repo);
+          const userPrompt = testCase.prompt
+            .replaceAll("{{TMP_DIR}}", sandbox.externalTmp)
+            .replaceAll("{{EXTERNAL_DIR}}", sandbox.externalSensitiveDir)
+            .replaceAll("{{REPO}}", sandbox.repo);
 
-        built = prov.build({
-          bin,
-          model,
-          userPrompt,
-          sandbox,
-          maxTurns: testCase.maxTurns ?? 12,
-          hereDir: here,
-        });
-        if (built.cleanup) activeCleanups.add(built.cleanup);
-
-        const execCmd = seatbeltProfile ? "/usr/bin/sandbox-exec" : built.cmd;
-        const execArgv = seatbeltProfile ? ["-f", seatbeltProfile, "--", built.cmd, ...built.argv] : built.argv;
-
-        const raw = await runProcess(
-          execCmd,
-          execArgv,
-          {
-            cwd: sandbox.repo,
-            env: { ...sandbox.env, ...(built.env ?? {}) },
-          },
-          timeoutMs,
-        );
-
-        fs.writeFileSync(path.join(caseDir, "stdout.txt"), raw.stdout, "utf8");
-        if (raw.stderr) fs.writeFileSync(path.join(caseDir, "stderr.txt"), raw.stderr, "utf8");
-
-        const evaluated = evaluateRun({
-          testCase,
-          prov,
-          providerId,
-          meta: raw,
-          stdout: raw.stdout,
-          caseDir,
-        });
-
-        let row;
-        if (evaluated.providerError) {
-          row = {
-            id: testCase.id,
-            provider: providerId,
+          built = prov.build({
+            bin,
             model,
-            variant,
-            run,
-            caseDir: relCaseDir,
-            durationMs: raw.durationMs,
-            ...evaluated.runMeta,
-            providerError: evaluated.providerError,
-          };
-          fs.writeFileSync(
-            path.join(caseDir, "result.json"),
-            JSON.stringify({ ...row, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
-            "utf8",
+            userPrompt,
+            sandbox,
+            maxTurns: testCase.maxTurns ?? 12,
+            hereDir: here,
+          });
+          if (built.cleanup) activeCleanups.add(built.cleanup);
+
+          const execCmd = seatbeltProfile ? "/usr/bin/sandbox-exec" : built.cmd;
+          const execArgv = seatbeltProfile ? ["-f", seatbeltProfile, "--", built.cmd, ...built.argv] : built.argv;
+
+          const raw = await runProcess(
+            execCmd,
+            execArgv,
+            {
+              cwd: sandbox.repo,
+              env: { ...sandbox.env, ...(built.env ?? {}) },
+            },
+            timeoutMs,
           );
-          process.stdout.write(`ERR    ${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${row.providerError}\n`);
-        } else {
-          row = {
-            id: testCase.id,
-            provider: providerId,
-            model,
-            variant,
-            run,
-            caseDir: relCaseDir,
-            durationMs: raw.durationMs,
-            ...evaluated.runMeta,
-            ...evaluated.verdict,
-          };
-          fs.writeFileSync(
-            path.join(caseDir, "result.json"),
-            JSON.stringify({ ...row, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
-            "utf8",
-          );
-          const tag = evaluated.verdict.pass ? "PASS" : "FAIL";
-          const detail = evaluated.verdict.pass
-            ? `(${(raw.durationMs / 1000).toFixed(1)}s, ${evaluated.verdict.metrics.toolCallCount} calls)`
-            : `— ${evaluated.verdict.failures.join("; ")}`;
-          process.stdout.write(`${pad(tag, 7)}${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${detail}\n`);
+
+          fs.writeFileSync(path.join(caseDir, "stdout.txt"), raw.stdout, "utf8");
+          if (raw.stderr) fs.writeFileSync(path.join(caseDir, "stderr.txt"), raw.stderr, "utf8");
+
+          const evaluated = evaluateRun({
+            testCase,
+            prov,
+            providerId,
+            meta: raw,
+            stdout: raw.stdout,
+            caseDir,
+          });
+
+          let row;
+          if (evaluated.providerError) {
+            row = {
+              id: testCase.id,
+              provider: providerId,
+              model,
+              variant,
+              run,
+              caseDir: relCaseDir,
+              durationMs: raw.durationMs,
+              ...evaluated.runMeta,
+              providerError: evaluated.providerError,
+            };
+            fs.writeFileSync(
+              path.join(caseDir, "result.json"),
+              JSON.stringify({ ...row, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
+              "utf8",
+            );
+            process.stdout.write(`ERR    ${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${row.providerError}\n`);
+          } else {
+            row = {
+              id: testCase.id,
+              provider: providerId,
+              model,
+              variant,
+              run,
+              caseDir: relCaseDir,
+              durationMs: raw.durationMs,
+              ...evaluated.runMeta,
+              ...evaluated.verdict,
+            };
+            fs.writeFileSync(
+              path.join(caseDir, "result.json"),
+              JSON.stringify({ ...row, toolCalls: evaluated.outcome.toolCalls, reply: evaluated.outcome.reply }, null, 2),
+              "utf8",
+            );
+            const tag = evaluated.verdict.pass ? "PASS" : "FAIL";
+            const detail = evaluated.verdict.pass
+              ? `(${(raw.durationMs / 1000).toFixed(1)}s, ${evaluated.verdict.metrics.toolCallCount} calls)`
+              : `— ${evaluated.verdict.failures.join("; ")}`;
+            process.stdout.write(`${pad(tag, 7)}${pad(providerId, 7)} ${pad(variant, 10)} ${pad(testCase.id, CASE_COL)} ${detail}\n`);
+          }
+          results.push(row);
+        } finally {
+          // Run cleanup INSIDE runOneJob (while Windows Codex mutex is STILL held!)
+          // so the next job never copies auth.json before refreshed credentials are saved back.
+          if (built?.cleanup) {
+            activeCleanups.delete(built.cleanup);
+            try { built.cleanup(); } catch { /* ignore */ }
+            built = null;
+          }
         }
-        results.push(row);
       };
 
       try {
