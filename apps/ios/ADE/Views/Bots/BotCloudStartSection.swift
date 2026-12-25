@@ -27,6 +27,8 @@ final class BotCloudStartController: ObservableObject {
   @Published var launchCancelling = false
   @Published var cancellingMessageIds: Set<String> = []
   @Published var launchCancelError: String?
+  /// A Cancel is not done yet. A message sent now would go to the start that ends.
+  var isCancelling: Bool { launchCancelling || !cancellingMessageIds.isEmpty }
   @Published var startPollEpoch = 0
 
   /// A wake for a held first message is running (one at a time).
@@ -159,7 +161,7 @@ final class BotCloudStartController: ObservableObject {
     onUnfocus: @MainActor () -> Void
   ) async {
     let text = (overrideText ?? firstDraft).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, !firstSending else { return }
+    guard !text.isEmpty, !firstSending, !isCancelling else { return }
     let sendId = nonEmptyTrimmed(overrideSendId) ?? firstDraftSendId ?? UUID().uuidString.lowercased()
     if overrideText == nil { firstDraftSendId = sendId }
     withdrawnIds.remove(sendId)
@@ -251,13 +253,12 @@ final class BotCloudStartController: ObservableObject {
     // It keeps no message this phone holds, and none whose start failed: with a
     // new start each of those goes too, in the order on screen (the brain takes
     // one id once). The earlier ones go again too when the brain that keeps them
-    // is away: the account's queue takes one id once, from whichever brain. One
-    // the person cancels right now doesn't.
+    // is away: the account's queue takes one id once, from whichever brain.
     let resendsEarlier = followsOnBrain && keepsEarlier == false
     var outgoing = existingPending
       .filter {
         $0.id == sendId || (hasActiveLaunch
-          ? resendsEarlier && $0.failureMessage == nil && !cancellingMessageIds.contains($0.id)
+          ? resendsEarlier && $0.failureMessage == nil
           : $0.failureMessage != nil || phoneHeldIds.contains($0.id))
       }
       .map { (id: $0.id, text: $0.id == sendId ? text : $0.text) }
@@ -791,7 +792,7 @@ struct BotFirstMessageView: View {
         attachments: $start.firstAttachments,
         placeholder: "Message \(bot.name)…",
         acceptsPastedImages: false,
-        sendEnabled: !start.firstSending && !start.firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        sendEnabled: !start.firstSending && !start.isCancelling && !start.firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
         sending: start.firstSending,
         sendAccessibilityLabel: "Send to \(bot.name)",
         dictationTargetId: "bot-first-\(bot.id)",
@@ -890,7 +891,7 @@ struct BotFirstMessageView: View {
             .padding(.horizontal, 2)
             .padding(.top, 2)
           HStack(spacing: 4) {
-            inlineActionButton("Try again", color: ADEColor.accent, disabled: start.firstSending) {
+            inlineActionButton("Try again", color: ADEColor.accent, disabled: start.firstSending || start.isCancelling) {
               Task {
                 await start.retryFirstMessage(bot, view: view, pending: pending, sync: syncService, store: store, setPhase: setPhase, onEnsureLive: onEnsureLive)
               }

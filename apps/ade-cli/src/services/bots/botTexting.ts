@@ -615,7 +615,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (retryHeldTimer) clearTimeout(retryHeldTimer);
     retryHeldTimer = disposed ? null : setTimeout(() => {
       retryHeldTimer = null;
-      void releaseHeld(botId, closes);
+      // Texting went off or moved meanwhile: they wait for the line (`connect`).
+      if (currentKey) void releaseHeld(botId, closes);
     }, HANDLE_RETRY_MS);
     retryHeldTimer?.unref?.();
   };
