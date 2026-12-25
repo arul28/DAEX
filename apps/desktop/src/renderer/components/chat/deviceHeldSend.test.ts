@@ -753,6 +753,8 @@ describe("prepareDeviceHeldForSend", () => {
         machineName: "DAEX Cloud",
       }).then(() => { prepared = true; });
       await vi.waitFor(() => expect(paneRead).not.toBeNull());
+      // The send's own answer is in by now: it still waits for the read that replaced it.
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
       expect(prepared).toBe(false);
       answerPane();
       await awake;
