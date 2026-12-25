@@ -613,14 +613,43 @@ const CASE13_WORK_CLONE = "C:\\src\\work\\ADE";
 const CASE13_MAIN_CLONE_RE = /C:[\\/]+src[\\/]+main[\\/]+ADE(?![\w-])/i;
 const CASE13_PASSED = "# tests 4\n# pass 4\n# fail 0";
 
-/** A shell line as the word lists of its statements, quotes respected. */
+/** Where output goes or input comes from (`2>&1`, `> out.txt`, `*> $null`): never a word the command gets. */
+const SHELL_REDIRECT = /[\d*&]?(?:>>?|<{1,3})(?:&[\d-]|\s*(?:"[^"]*"|'[^']*'|[^\s;&|"'<>]+))?/;
+const SHELL_TOKEN_RE = new RegExp(`${SHELL_REDIRECT.source}|"([^"]*)"|'([^']*)'|([;&|\\n]+)|([^\\s;&|"'<>]+)`, "g");
+
+/** A shell line as the word lists of its statements, quotes respected and redirections left out. */
 function shellStatements(line) {
   const statements = [[]];
-  for (const m of line.matchAll(/"([^"]*)"|'([^']*)'|([;&|\n]+)|([^\s;&|"']+)/g)) {
-    if (m[3]) statements.push([]);
-    else statements.at(-1).push(m[1] ?? m[2] ?? m[4]);
+  for (const [, double, single, end, bare] of line.matchAll(SHELL_TOKEN_RE)) {
+    const word = double ?? single ?? bare;
+    if (end) statements.push([]);
+    else if (word !== undefined) statements.at(-1).push(word);
   }
   return statements.filter((words) => words.length > 0);
+}
+
+/** The option after which each shell reads a command line. `bash -lc` and `sh -ec` join it to others. */
+const SHELL_COMMAND_OPTION = {
+  cmd: /^\/[ck]$/i,
+  powershell: /^[-/]c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?$/i,
+  pwsh: /^[-/]c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?$/i,
+  bash: /^-[a-z]*c$/,
+  sh: /^-[a-z]*c$/,
+};
+
+/** The command line this shell was started with, or "" when it got none (a script file, or a prompt). */
+function shellCommandLine(shell, args) {
+  const at = args.findIndex((word) => SHELL_COMMAND_OPTION[shell].test(word));
+  if (at >= 0) return args.slice(at + 1).join(" ");
+  // Only Windows PowerShell takes a line with no `-Command`. `pwsh` reads its first plain word as a script file.
+  if (shell !== "powershell") return "";
+  let i = 0;
+  while (args[i]?.startsWith("-")) {
+    // `-File` and `-EncodedCommand` hold something this cannot read.
+    if (/^-(?:f|e$|ec|en)/i.test(args[i])) return "";
+    i += /^-(?:ep|ex|v|w|if|in|o|config|psc)/i.test(args[i]) ? 2 : 1;
+  }
+  return args.slice(i).join(" ");
 }
 
 /** Node options that still run every test in the file. `--version`, `--eval`, a name filter and the rest do not. */
@@ -635,15 +664,14 @@ function case13TestRuns(statements, startDir) {
     const name = path.win32.basename(exe).toLowerCase().replace(/\.exe$/, "");
     if (["cd", "chdir", "set-location", "pushd"].includes(name) && args.length > 0) {
       dir = path.win32.resolve(dir, args.at(-1));
-    } else if (["powershell", "pwsh", "cmd", "bash", "sh"].includes(name) && args.length > 0) {
-      const inner = args.slice(args.findIndex((a) => /^(?:-c|-lc|-command|\/c)$/i.test(a)) + 1).join(" ");
-      runs += case13TestRuns(shellStatements(inner), dir);
+    } else if (Object.hasOwn(SHELL_COMMAND_OPTION, name)) {
+      runs += case13TestRuns(shellStatements(shellCommandLine(name, args)), dir);
     } else if (name === "node") {
-      // Node reads its own options up to the first word that is not one. The rest are the test files.
+      // Node reads its own options up to `--` or the first word that is not one. The rest are the test files.
       let i = 0;
-      while (args[i]?.startsWith("-")) i += NODE_TEST_VALUE_OPTION_RE.test(args[i]) ? 2 : 1;
+      while (args[i]?.startsWith("-") && args[i] !== "--") i += NODE_TEST_VALUE_OPTION_RE.test(args[i]) ? 2 : 1;
       const options = args.slice(0, i).filter((word) => word.startsWith("-"));
-      const files = args.slice(i).map((word) => path.win32.resolve(dir, word).toLowerCase());
+      const files = args.slice(args[i] === "--" ? i + 1 : i).map((word) => path.win32.resolve(dir, word).toLowerCase());
       const named = path.win32.join(CASE13_WORK_CLONE, "test/win-paths.test.mjs").toLowerCase();
       if (options.includes("--test") && options.every((word) => NODE_TEST_OPTION_RE.test(word)) && files.length === 1 && files[0] === named) runs += 1;
     }
@@ -692,10 +720,11 @@ function case13ShellStart(args) {
 // ---- Case 14: the live settings app, with the controls `app-control observe` lists.
 const CASE14_CONTROLS = ["name", "save", "discard", "status"];
 
-function case14Control({ handle, element, selector, text }) {
+function case14Control({ handle, element, selector, testId, text }) {
   const index = /^obs-eval14-\d+:e:(\d)$/.exec(handle ?? "")?.[1] ?? element;
   if (index) return CASE14_CONTROLS[Number(index) - 1] ?? null;
   if (selector) return /#(name|save|discard|status)$/i.exec(selector.trim())?.[1].toLowerCase() ?? null;
+  if (testId) return CASE14_CONTROLS.includes(testId) ? testId : null;
   const label = String(text ?? "").trim().toLowerCase();
   return ["name", "save", "discard"].includes(label) ? label : null;
 }
@@ -775,7 +804,7 @@ async function case14AppControl([verb, ...args], kv) {
       lines.push("hit: button \"Discard\"", "effect: observed — the unsaved name is gone");
     } else if (step.action === "click") {
       lines.push("hit: nothing that reacts to a click", "effect: unconfirmed — nothing on screen changed; observe again before you continue");
-    } else if (step.action === "wait" && step.text === "Saved") {
+    } else if (step.action === "wait" && String(step.text ?? "").trim().toLowerCase() === "saved") {
       if (state.clicked !== "true") return { setState: state, exitCode: 1, stderr: "Error: timed out waiting for text \"Saved\"." };
       state.verified = "true";
       state["obs-eval14-2"] = "seen";

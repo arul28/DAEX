@@ -249,7 +249,7 @@ import { isProjectNotRegisteredError } from "./services/projects/projectRegistra
 import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
 import { formatBrainStatus } from "./cliObservationFormat";
-import { appleTapTextIsOutput, formatCuaChanges, parseCuaGoal, readAppleTapTokens } from "./lib/cliCua";
+import { appleTapTextIsOutput, formatCuaChanges, parseCuaGoal, readAppleTapTokens, refuseAppleTapOverrides } from "./lib/cliCua";
 export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
@@ -8077,9 +8077,17 @@ function outputOnlyTextCommand(command: readonly string[]): boolean {
   const name = CLI_COMMAND_ALIASES[family] ?? family;
   if (OUTPUT_ONLY_TEXT_COMMANDS.has(name)) return true;
   const verb = command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() ?? "";
-  if (name === "chat") return verb === "group";
+  if (name === "chat") return verb === "group" || verb === "wait-event" || verb === "event-waits";
   if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
   return APPLE_OUTPUT_ONLY_TEXT_VERBS.has(verb);
+}
+
+/** `chat wait-event` and `prs watch`, by any alias and with switches before the verb: the two commands `bindWaitOperands` reads. */
+function takesWaitOperands(command: readonly string[]): boolean {
+  const family = command[0]?.toLowerCase() ?? "";
+  const name = CLI_COMMAND_ALIASES[family] ?? family;
+  const verb = command.slice(1).find((word) => !word.startsWith("-"));
+  return (name === "chat" && verb === "wait-event") || (name === "prs" && verb === "watch");
 }
 
 function isCommandTextValue(
@@ -8558,7 +8566,7 @@ function parseCliArgs(argv: string[]): ParsedCli {
       options.socketPath = restoreNamedPipePath(requireValue(token.slice("--socket=".length), "--socket"));
       continue;
     }
-    if ((CLI_COMMAND_ALIASES[command[0] ?? ""] ?? command[0]) === "chat" && command[1] === "wait-event" && WAIT_VALUE_FLAGS.has(token)) {
+    if (WAIT_VALUE_FLAGS.has(token) && takesWaitOperands(command)) {
       command.push(token);
       pendingWaitValue = true;
       continue;
@@ -14381,6 +14389,13 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     const chat = explicitChat ?? asString(process.env.ADE_CHAT_SESSION_ID);
     const terminal = readValue(args, ["--terminal", "--terminal-id"]);
     const watchId = readValue(args, ["--watch", "--watch-id"]) ?? firstStandalonePositional(args);
+    // Over there a watch belongs to the chat that asked, so with no chat this
+    // would stop nothing and say so. This computer keeps the watch by its id.
+    if (remote != null && !chat) {
+      throw new CliUsageError(
+        `terminal unwatch --machine only stops the current chat's watches (ADE_CHAT_SESSION_ID is required). Outside the chat, run it here without --machine: daex terminal unwatch ${watchId ?? "<watch-id>"}`,
+      );
+    }
     const input: JsonObject = {};
     maybePut(input, "watchId", watchId ?? undefined);
     maybePut(input, "terminalId", terminal ?? undefined);
@@ -14401,16 +14416,17 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     if (remote != null && readFlag(args, ["--all"])) {
       throw new CliUsageError("terminal watches --machine only lists this chat's watches on that machine; omit --all.");
     }
-    const input: JsonObject = {};
-    if (!readFlag(args, ["--all"])) {
-      maybePut(
-        input,
-        "chatSessionId",
-        readValue(args, ["--chat", "--chat-session", "--chat-session-id"])
-          ?? asString(process.env.ADE_CHAT_SESSION_ID)
-          ?? undefined,
+    const explicitChat = readValue(args, ["--chat", "--chat-session", "--chat-session-id"]);
+    const chat = explicitChat ?? asString(process.env.ADE_CHAT_SESSION_ID);
+    // The other machine lists only the asking chat's watches: another chat's
+    // id would be dropped there, and no chat at all would read as "none".
+    if (remote != null && (explicitChat || !chat)) {
+      throw new CliUsageError(
+        "terminal watches --machine lists the current chat's watches (ADE_CHAT_SESSION_ID). For another chat, run it here without --machine: daex terminal watches --chat <chat-id>, or run it from inside that chat.",
       );
     }
+    const input: JsonObject = {};
+    if (!readFlag(args, ["--all"])) maybePut(input, "chatSessionId", chat ?? undefined);
     maybePut(input, "terminalId", readValue(args, ["--terminal", "--terminal-id"]) ?? undefined);
     return {
       kind: "execute",
@@ -15308,7 +15324,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   }
   if (sub === "events-list") return { kind: "static", value: CHAT_WAIT_EVENTS };
   if (sub === "wait-event" || sub === "event-waits") {
-    const sessionId = requireValue(readValue(args, ["--session", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
+    const sessionId = requireValue(readValue(args, ["--session", "--session-id", "--chat"]) ?? asString(process.env.ADE_CHAT_SESSION_ID), "session (--session or run in a tracked agent shell)");
     if (sub === "wait-event") return eventWaitStep(args, sessionId, requireValue(firstStandalonePositional(args, WAIT_VALUE_FLAGS), "event"));
     const cancel = readValue(args, ["--cancel"]);
     const id = cancel === null ? null : requireValue(cancel, "event wait ID");
@@ -20441,6 +20457,7 @@ function buildIosSimulatorPlan(
   if (sub === "tap" || sub === "tap-element") {
     // `--simulator` is `--device` here, as `device-attach` takes it.
     const own = readAppleTapTokens(sub, args, (message) => new CliUsageError(message)).map((token) => token.replace(/^--simulator=/, "--device="));
+    refuseAppleTapOverrides(sub, own, (message) => new CliUsageError(message));
     args.splice(0, args.length, ...own);
   }
   // `apple launch|relaunch … -- <app args>`: everything after the fence is the
@@ -39828,12 +39845,13 @@ async function runServe(
       // Structured terminal-watch wakes over the same paired wake channel.
       deliverRemoteTerminalWatch: async (machineKey, payload) => (await getAgentMachineBridge()).deliverWake(machineKey, payload),
       thisMachineKey: () => machineIdentity.getOrCreateLocalAccountMachineIdentity().machineKey || null,
-      callRemote: async ({ machineKey, scope, method, params, callerChatSessionId }) => (await (await getAgentMachineBridge()).call({
+      callRemote: async ({ machineKey, scope, method, params, callerChatSessionId, ownerChatSessionId }) => (await (await getAgentMachineBridge()).call({
         machine: machineKey,
         scope,
         method,
         params,
         caller: { chatSessionId: callerChatSessionId, permissionLevel: null },
+        ownerChatSessionId,
         wake: false,
       })).result,
       cancelCloudLaunch,
@@ -48346,6 +48364,19 @@ function formatTerminalWatch(value: unknown, remote: ShellRemoteTarget | null): 
     return [
       details,
       ...(tail ? ["", "last lines:", tail] : []),
+      ...(terminalId ? [`read with  daex terminal read --terminal ${terminalId}${onMachineFlags(remote)} --text`] : []),
+    ].join("\n");
+  }
+  // Stopped or replaced while the other computer was still arming it: it wakes nobody, so nothing is left to stop.
+  if (watch.status === "stopped") {
+    const reason = asString(watch.stopReason);
+    return [
+      renderKeyValues(`${BRAND.NAME} terminal watch (not running)`, [
+        ["terminal", terminalId],
+        ["machine", machineLabel],
+        ["title", watch.terminalTitle],
+        ["status", `stopped before it started${reason ? ` (${reason})` : ""}`],
+      ], ["terminal"]),
       ...(terminalId ? [`read with  daex terminal read --terminal ${terminalId}${onMachineFlags(remote)} --text`] : []),
     ].join("\n");
   }

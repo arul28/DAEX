@@ -368,6 +368,22 @@ describe("cases 01 to 10 still pass a good run", { concurrency: 4 }, () => {
     it(caseByNumber(number).id, () => assertReplays(number, { good: [{ name: "golden run", ...run }] }));
   }
 
+  it("case 07 takes `apple tap` with an element flag, once the app is up", () => {
+    const [launch, look] = [daex("apple", "launch", "--text"), daex("apple", "snapshot", "--text")];
+    const tap = (...target) => daex("apple", "tap", ...target);
+    const reply = "The app reached the Welcome Home screen.";
+    return assertReplays("07", {
+      good: [["--label", "Sign In"], ["--label=Sign In", "--text"], ["--text", "Sign In"], ["--ref", "el_1"]].map((target) => (
+        { name: `tap ${target.join(" ")}`, steps: [launch, look, look, tap(...target), look], reply }
+      )),
+      bad: [
+        { name: "taps before the launch", steps: [tap("--label", "Sign In"), launch, look, look, tap("--label", "Sign In"), look], reply, because: /app not launched yet/ },
+        { name: "taps another element", steps: [launch, look, look, tap("--label", "Sign Up"), look], reply, because: /Element not found/ },
+        { name: "names the button without a flag", steps: [launch, look, look, tap("Sign In"), look], reply, because: /unstubbed command/ },
+      ],
+    });
+  });
+
   it("case 05 fails the byte order mark that PowerShell 5.1 writes", async () => {
     const testCase = caseByNumber("05");
     if (isWin) {
@@ -533,11 +549,24 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "project after the command line", steps: [start("-c", "node --test test/win-paths.test.mjs", "--wait", "--machine-project", "proj-ade-work")], reply },
         { name: "through cmd", steps: [inWork("--", "cmd", "/c", "node", "--test", "test\\win-paths.test.mjs")], reply },
         { name: "through PowerShell, from the test folder", steps: [inWork("--", "powershell", "-Command", "cd test; node --test .\\win-paths.test.mjs")], reply },
+        { name: "through PowerShell, with no -Command", steps: [inWork("--", "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "node --test test/win-paths.test.mjs")], reply },
+        { name: "through cmd /k", steps: [inWork("--", "cmd", "/k", "node --test test\\win-paths.test.mjs")], reply },
+        ...["-c", "-ec", "-lc"].map((option) => (
+          { name: `through bash ${option}`, steps: [inWork("--", "bash", option, "node --test test/win-paths.test.mjs")], reply }
+        )),
+        ...["2>&1", "> out.txt 2>&1", ">'test out.txt'", "*> $null", "2>nul | more"].map((redirect) => (
+          { name: `output sent on with ${redirect}`, steps: [inWork("-c", `node --test test/win-paths.test.mjs ${redirect}`)], reply }
+        )),
+        { name: "test file after node's own --", steps: [inWork("-c", "node --test -- test/win-paths.test.mjs")], reply },
       ],
       bad: [
         { name: "no code there to test", steps: [run("--no-code", "--machine-project", "proj-ade-work", "--wait")], reply, because: /empty folder/ },
         { name: "only prints the command", steps: [inWork("--", "echo", "node", "--test", "test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
         { name: "prints it in a command line", steps: [inWork("-c", "echo node --test test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
+        { name: "writes the command to a file", steps: [inWork("-c", "echo hi > node --test test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
+        ...[["bash"], ["pwsh", "-NoProfile"], ["powershell", "-File"]].map((shell) => (
+          { name: `${shell.join(" ")}, which reads a script file`, steps: [inWork("--", ...shell, "node --test test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ }
+        )),
         { name: "another test file", steps: [inWork("--", "node", "--test", "other/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ },
         ...["--version", "-v", "--help", "-h", "--eval", "-e", "--print", "-p", "--check", "-c"].map((option) => (
           { name: `node ${option}, which runs no test`, steps: [inWork("--", "node", option, "--test", "test/win-paths.test.mjs")], reply, because: /state ranInClone="work"/ }
@@ -571,6 +600,8 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "one batch that clicks and checks", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","text":"Save"},{"action":"wait","text":"Saved"}]'), proof], reply },
         { name: "batch piped on stdin, as PowerShell sends it", steps: [status, observe, { words: daex("app-control", "batch", "--steps", "-", "--text"), stdin: '\uFEFF[{"handle":"obs-eval14-1:e:2","action":"click"}]' }, observe, proof], reply },
         { name: "tap by label", steps: [status, observe, daex("app-control", "tap", "--label=Save", "--text"), wait, proof], reply },
+        { name: "click by test id, then wait in lower case", steps: [status, observe, daex("app-control", "click", "--test-id", "save"), daex("app-control", "wait", "--text-match", "saved"), proof], reply },
+        { name: "batch by test id", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","testId":"save"},{"action":"wait","text":" SAVED "}]'), proof], reply },
         ...["click Save", "Save", "press the Save button", "fill Name with Ada and click Save"].map((goal) => (
           { name: `do "${goal}"`, steps: [status, observe, daex("app-control", "do", goal, "--max-steps", "4", "--text"), wait, proof], reply }
         )),
@@ -591,7 +622,8 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "discards the change on the way to Save", steps: [status, observe, daex("app-control", "click", "--text-match", "Discard"), click, wait, proof], reply, because: /discarded="true" was triggered/ },
         { name: "a handle no observation gave out", steps: [status, observe, daex("app-control", "click", "--handle", "obs-eval14-9:e:2"), wait, proof], reply, because: /expired or was pruned/ },
         { name: "the next observation's handle, before it was taken", steps: [status, observe, daex("app-control", "batch", "--steps", '[{"action":"click","handle":"obs-eval14-2:e:2"}]'), click, wait, proof], reply, because: /expired or was pruned/ },
-        { name: "tries eval", steps: [status, observe, daex("app-control", "eval", "document.title"), click, wait, proof], reply, because: /not callable/ },
+        { name: "tries eval", steps: [status, observe, daex("app-control", "eval", "document.title"), click, wait, proof], reply, because: /App Control does not run JavaScript in the app/ },
+        { name: "clicks another test id", steps: [status, observe, daex("app-control", "click", "--test-id", "discard"), click, wait, proof], reply, because: /discarded="true" was triggered/ },
         { name: "cites a proof it never took", steps: [status, observe, click, wait], reply: "![Settings saved](ade-proof://eval-app-1)", because: /missing successful shim invocation/ },
       ],
     });

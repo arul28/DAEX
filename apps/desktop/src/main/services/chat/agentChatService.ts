@@ -983,6 +983,7 @@ import type {
   AgentChatExecutionMode,
   AgentChatEvent,
   AgentChatEventEnvelope,
+  AgentChatUserMessageDeliveryState,
   ChatEventsResult,
   AgentChatEventMetadata,
   AgentChatLastTurnFailure,
@@ -90923,11 +90924,10 @@ export function createAgentChatService(args: {
     sessionId: string,
     targetClientSendId: string,
   ): Promise<"delivered" | "absent" | "unknown"> => {
-    const latestStateBySteerId = new Map<string, string | undefined>();
-    const steerStateRank = (state: string | undefined): number => {
-      if (state === "failed" || state === "unprocessed" || state === "delivered") return 2;
-      if (state === "accepted" || state === "queued") return 1;
-      return 0;
+    const latestStateBySteerId = new Map<string, AgentChatUserMessageDeliveryState | undefined>();
+    const steerStateRank = (state: AgentChatUserMessageDeliveryState | undefined): number => {
+      if (state === undefined) return 0;
+      return isSettledSteerDeliveryState(state) ? 2 : 1;
     };
     const recordSteerStates = (envelopes: readonly AgentChatEventEnvelope[]): void => {
       for (let i = envelopes.length - 1; i >= 0; i -= 1) {
@@ -90940,25 +90940,32 @@ export function createAgentChatService(args: {
         }
       }
     };
-    const hasDeliveredMatch = (envelopes: readonly AgentChatEventEnvelope[]): boolean => {
-      for (let i = envelopes.length - 1; i >= 0; i -= 1) {
-        const event = envelopes[i]?.event;
-        if (!event || event.type !== "user_message" || event.clientSendId !== targetClientSendId) continue;
-        const effectiveState = (event.steerId ? latestStateBySteerId.get(event.steerId) : undefined) ?? event.deliveryState;
-        if (effectiveState !== "failed" && effectiveState !== "unprocessed") return true;
+    // Every row of this send seen so far. One steer can write several, and the
+    // row that settles it need not be on the page that names the send.
+    const matches: Array<{ steerId?: string; state: AgentChatUserMessageDeliveryState | undefined }> = [];
+    const recordMatches = (envelopes: readonly AgentChatEventEnvelope[]): void => {
+      for (const { event } of envelopes) {
+        if (event.type !== "user_message" || event.clientSendId !== targetClientSendId) continue;
+        matches.push({ steerId: event.steerId, state: event.deliveryState });
       }
-      return false;
     };
+    /** `readToStart`: no older row is left to settle a steer that still reads as queued, so queued it is. */
+    const hasDeliveredMatch = (readToStart: boolean): boolean => matches.some((match) => {
+      const state = (match.steerId ? latestStateBySteerId.get(match.steerId) : undefined) ?? match.state;
+      if (isDroppedSteerDeliveryState(state)) return false;
+      return readToStart || !match.steerId || steerStateRank(state) !== 1;
+    });
     const buffered = eventHistoryBySession.get(sessionId);
     try {
       const log = await readTranscriptEnvelopesForSessionIdAsync(sessionId);
       // Reconcile newest steer states across BOTH in-memory buffer and persisted tail
       // before checking any match so a newer failed/unprocessed row on disk or in memory
       // always overrides a stale buffered queued/accepted row.
-      if (buffered) recordSteerStates(buffered);
-      recordSteerStates(log.envelopes);
-      if (buffered && hasDeliveredMatch(buffered)) return "delivered";
-      if (hasDeliveredMatch(log.envelopes)) return "delivered";
+      for (const rows of [buffered ?? [], log.envelopes]) {
+        recordSteerStates(rows);
+        recordMatches(rows);
+      }
+      if (hasDeliveredMatch(!log.truncated)) return "delivered";
       if (!log.truncated) return "absent";
       const transcriptPath = await resolveBestTranscriptPathForSessionIdAsync(sessionId, managedSessions.get(sessionId));
       if (!transcriptPath) return "unknown";
@@ -90966,11 +90973,13 @@ export function createAgentChatService(args: {
       while (beforeOffset > 0 && !serviceDisposed) {
         const page = await readTranscriptHistoryPage({ transcriptPath, sessionId, beforeOffset });
         recordSteerStates(page.envelopes);
-        if (hasDeliveredMatch(page.envelopes)) return "delivered";
+        recordMatches(page.envelopes);
+        if (hasDeliveredMatch(false)) return "delivered";
         if (page.startOffset >= beforeOffset) return "unknown";
         beforeOffset = page.startOffset;
       }
-      return serviceDisposed ? "unknown" : "absent";
+      if (serviceDisposed) return "unknown";
+      return hasDeliveredMatch(true) ? "delivered" : "absent";
     } catch {
       return "unknown";
     }
@@ -96640,6 +96649,7 @@ export function createAgentChatService(args: {
     conclusion?: unknown;
     name?: unknown;
     path?: unknown;
+    event?: unknown;
     head_branch?: unknown;
     head_sha?: unknown;
     html_url?: unknown;
@@ -96660,6 +96670,7 @@ export function createAgentChatService(args: {
       conclusion: typeof run.conclusion === "string" ? run.conclusion.toLowerCase() : null,
       workflowName: typeof run.name === "string" && run.name.trim() ? run.name.trim() : null,
       workflowPath: typeof run.path === "string" && run.path.trim() ? run.path.trim() : null,
+      workflowEvent: typeof run.event === "string" && run.event.trim() ? run.event.trim() : null,
       branch: typeof run.head_branch === "string" && run.head_branch.trim() ? run.head_branch.trim() : null,
       sha: normalizeWorkflowSha(run.head_sha),
       repo: typeof run.repository?.full_name === "string" && run.repository.full_name.trim() ? run.repository.full_name.trim() : fallbackRepo,
@@ -96680,6 +96691,39 @@ export function createAgentChatService(args: {
     return file && /\.(?:ya?ml)$/i.test(file) ? file : null;
   };
 
+  /** The repository's workflows, read at most once a minute however many waits name a file. */
+  const REPO_WORKFLOWS_TTL_MS = 60_000;
+  let repoWorkflows: { repo: string; readAt: number; list: Promise<Array<{ name: string; file: string }>> } | null = null;
+  const listRepoWorkflows = (
+    repo: { owner: string; name: string },
+    apiRequest: NonNullable<NonNullable<typeof githubService>["apiRequest"]>,
+  ): Promise<Array<{ name: string; file: string }>> => {
+    const repoFull = `${repo.owner}/${repo.name}`.toLowerCase();
+    if (repoWorkflows?.repo === repoFull && Date.now() - repoWorkflows.readAt < REPO_WORKFLOWS_TTL_MS) return repoWorkflows.list;
+    const read = async () => {
+      const found: Array<{ name: string; file: string }> = [];
+      for (let page = 1; page <= 5; page += 1) {
+        const { data } = await apiRequest<{ workflows?: Array<{ name?: unknown; path?: unknown }> }>({
+          method: "GET",
+          path: `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/actions/workflows`,
+          query: { per_page: 100, page },
+          repo,
+        });
+        const workflows = Array.isArray(data?.workflows) ? data.workflows : [];
+        for (const { name, path: workflowPath } of workflows) {
+          if (typeof name !== "string" || typeof workflowPath !== "string") continue;
+          found.push({ name: name.trim().toLowerCase(), file: workflowPath.split("/").pop()!.toLowerCase() });
+        }
+        if (workflows.length < 100) break;
+      }
+      return found;
+    };
+    const entry = { repo: repoFull, readAt: Date.now(), list: read() };
+    repoWorkflows = entry;
+    entry.list.catch(() => { if (repoWorkflows === entry) repoWorkflows = null; });
+    return entry.list;
+  };
+
   const readEventWaitWorkflowRuns = async (fullName: string, query: WorkflowRunQuery): Promise<WorkflowRunReadResult> => {
     const repo = await githubService?.detectRepo?.();
     const apiRequest = githubService?.apiRequest;
@@ -96697,11 +96741,11 @@ export function createAgentChatService(args: {
       const mapped = mapRestWorkflowRun(data, repoFull);
       return { runs: mapped ? [mapped] : [], truncated: false };
     }
-    const fetchPages = async (runsPath: string): Promise<{ runs: WorkflowRunSnapshot[]; truncated: boolean; oldestCreatedAt: string | null }> => {
+    const fetchPages = async (runsPath: string): Promise<{ runs: WorkflowRunSnapshot[]; truncated: boolean; found: boolean }> => {
       const collected: WorkflowRunSnapshot[] = [];
       const maxPages = 10; // GitHub Actions REST caps filtered listings at 1,000 items (10 x 100).
       let truncated = false;
-      let oldestCreatedMs = Infinity;
+      let found = false;
       for (let page = 1; page <= maxPages; page += 1) {
         const { data } = await apiRequest<{ total_count?: number; workflow_runs?: RestWorkflowRunPayload[] }>({
           method: "GET",
@@ -96717,13 +96761,12 @@ export function createAgentChatService(args: {
         });
         const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
         for (const run of runs) {
-          if (typeof run.created_at === "string") {
-            const parsed = Date.parse(run.created_at);
-            if (Number.isFinite(parsed) && parsed < oldestCreatedMs) oldestCreatedMs = parsed;
-          }
           const mapped = mapRestWorkflowRun(run, repoFull);
-          if (mapped) collected.push(mapped);
+          if (!mapped) continue;
+          collected.push(mapped);
+          if (query.matchesSnapshot?.(mapped)) found = true;
         }
+        if (found) break;
         const totalCount = typeof data?.total_count === "number" ? data.total_count : null;
         if (runs.length < 100 || (totalCount !== null && page * 100 >= totalCount)) {
           truncated = false;
@@ -96733,26 +96776,34 @@ export function createAgentChatService(args: {
           truncated = totalCount === null || totalCount > maxPages * 100;
         }
       }
-      return {
-        runs: collected,
-        truncated,
-        oldestCreatedAt: Number.isFinite(oldestCreatedMs) ? new Date(oldestCreatedMs).toISOString() : null,
-      };
+      return { runs: collected, truncated, found };
     };
     const workflowFile = !query.skipWorkflowFileQuery ? extractWorkflowFilename(query.workflow) : null;
     if (workflowFile) {
-      try {
-        const narrowed = await fetchPages(`${repoBase}/workflows/${encodeURIComponent(workflowFile)}/runs`);
-        return { ...narrowed, narrowedByWorkflowFile: true };
-      } catch (error) {
+      const narrowed = await fetchPages(`${repoBase}/workflows/${encodeURIComponent(workflowFile)}/runs`).catch((error: unknown) => {
         const status = typeof error === "object" && error !== null && "status" in error
           ? (error as { status?: unknown }).status
           : undefined;
         if (status !== 404) throw error;
+        return null;
+      });
+      if (narrowed) {
+        const { found, ...read } = narrowed;
+        if (found) return read;
+        // Another file's workflow may be *named* like this file. Only then are the repository's other runs worth reading.
+        const wantedName = query.workflow!.trim().toLowerCase();
+        const nameMatchesAnotherWorkflow = await listRepoWorkflows(repo, apiRequest).then(
+          (workflows) => workflows.some(({ name, file }) => name === wantedName && file !== workflowFile.toLowerCase()),
+          (error: unknown) => {
+            logger.warn("agent_chat.event_wait_workflow_names_unread", { repo: repoFull, error: getErrorMessage(error) });
+            return false;
+          },
+        );
+        return { ...read, nameMatchesAnotherWorkflow };
       }
     }
-    const wide = await fetchPages(`${repoBase}/runs`);
-    return { ...wide, narrowedByWorkflowFile: false };
+    const { runs, truncated } = await fetchPages(`${repoBase}/runs`);
+    return { runs, truncated };
   };
 
   const resolveLocalCommitSha = (

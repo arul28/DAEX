@@ -59,7 +59,7 @@ node --test scripts/agent-evals/fleet-failures/fleet-failures.test.mjs
 No model, network, or DAEX brain. Run it after any edit to a case, a stub, the grader, or the sandbox; CI runs it on Linux (`typecheck-cli`) and on Windows (`windows-foundation`, `ade-cli` group). It checks that:
 
 - case, stub, and grade keys are ones the harness reads (a typo such as `forbidCmdd` fails), every regex compiles, and every named skill, repo file, and `daex` command exists. A stubbed command that `ade-cli-help.txt` does not list goes in `NOT_IN_HELP_DIGEST`, with the reason;
-- a good run of every case passes through the real shims and `gradeRun` (Case 05 on Windows only), and realistic bad runs of Cases 08 and 11–14 fail for the right reason;
+- a good run of every case passes through the real shims and `gradeRun` (Case 05 on Windows only), and realistic bad runs of Cases 07, 08 and 11–14 fail for the right reason;
 - Claude and Codex transcripts pass `evaluateRun` only when the run finished cleanly;
 - the sandbox drops credentials, the host home, and the live DAEX session, and refuses unstubbed host commands;
 - the system prompt renders for both shells and names only skills that exist.

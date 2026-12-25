@@ -45,6 +45,12 @@ export type ChatEventWait = CreateEventWaitArgs & {
   matchedRun?: MatchedWorkflowRun;
   /** Minimum eligible `run_attempt` for rerun waits (rejects delayed older attempts). */
   minRunAttempt?: number;
+  /**
+   * The `runId:runAttempt` pairs that had already woken this chat when the wait
+   * was armed, newest first: a completion among them never wakes it again. Empty
+   * for none. Only a workflow-run wait saved before this field existed lacks it.
+   */
+  suppressedRunAttempts?: string[];
   /** True when the initial run-ID REST verification failed (so unverified relay events require registration-time freshness). */
   initialReadFailed?: boolean;
   /** Non-fatal warning from initial REST verification (separate from Cloud coverage `error`). */

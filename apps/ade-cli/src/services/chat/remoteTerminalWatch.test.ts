@@ -1385,4 +1385,108 @@ describe("cross-machine terminal watch", () => {
     offlineRpc.dispose();
     scopedRpc.dispose();
   });
+
+  describe("both computers agree on what still runs", () => {
+    type Bridge = NonNullable<import("../../multiProjectRpcServer").MultiProjectRpcHandlerOptions["agentMachineBridge"]>;
+    type Request = Parameters<Bridge["call"]>[0];
+    const machine = { machineKey: "mk-studio", name: "Studio", platform: "windows" };
+    const offline = () => { throw Object.assign(new Error("Studio is offline."), { code: "machine_offline" }); };
+    /** The chat's own `daex terminal … --machine Studio`; `answer` plays the other computer. */
+    async function cliOf(service: ReturnType<typeof setupCrossScope>["service"], chatSessionId: string, answer: (action: string) => { projectId: string | null; result: unknown }) {
+      const requests: Array<Request & { args: Record<string, unknown> }> = [];
+      const rpc = createMultiProjectRpcRequestHandler({
+        serverVersion: "test",
+        crossScopeChats: service,
+        agentMachineBridge: {
+          call: async (request) => {
+            const { action, args } = (request.params as { arguments: { action: string; args: Record<string, unknown> } }).arguments;
+            requests.push({ ...request, args });
+            const { projectId, result } = answer(action);
+            return { machine, project: projectId ? { projectId, name: null, rootPath: "/r" } : null, result: { structuredContent: { domain: "terminal", action, result } } };
+          },
+          listMachines: vi.fn(async () => ({ state: "unavailable" as const, message: "", machines: [] })),
+          listAccountMachines: async () => [{ ...machine, deviceId: "dev", online: true } as unknown as import("../../../../desktop/src/shared/types/account").AdeAccountMachine],
+          localMachineKey: () => "mk-here",
+        },
+      });
+      await rpc({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity: { callerId: "a", role: "agent", chatSessionId } } });
+      const terminal = async (action: string, args: object, scope: object = { kind: "anyProject", originUrl: null }) => (await rpc({
+        jsonrpc: "2.0", id: 2, method: "machines.call",
+        params: { machine: "Studio", scope, request: { method: "ade/actions/call", params: { name: "run_ade_action", arguments: { domain: "terminal", action, args } } } },
+      }) as { result: { structuredContent: { result: any } } }).result.structuredContent.result;
+      return { requests, terminal };
+    }
+    const arm = (service: ReturnType<typeof setupCrossScope>["service"], grantId: string, projectId: string, rootPath: string, chat = "chat-1") => {
+      service.createProvisionalRemoteTerminalWatch({
+        grantId, wakeToken: `token-${grantId}`, callerChatSessionId: chat, callerScope: { kind: "project", projectId: "project-b" },
+        machineKey: machine.machineKey, machineName: machine.name, terminalId: `term-${grantId}`, match: null, armedBy: "agent", lifetimeMs: 60_000,
+      });
+      return service.finalizeRemoteTerminalWatch({
+        grantId, watchId: `watch-${grantId}`, projectId, projectRootPath: rootPath, terminalId: `term-${grantId}`, terminalTitle: "t", match: null, expiresAtMs: 1_060_000,
+      });
+    };
+    const project = (selector: string) => ({ kind: "project", selector });
+
+    it("names a watch stopped while that computer was offline again, and never stops one it does not name", async () => {
+      const { service, advance } = setupCrossScope({ project: fakeCallerRuntime(["chat-1"]) });
+      arm(service, "g1", "p1", "C:\\Repo\\ADE");
+      let answer: Parameters<typeof cliOf>[2] = offline;
+      const { requests, terminal } = await cliOf(service, "chat-1", (action) => answer(action));
+      // "windows", as the account directory spells it, folds case and slashes.
+      await expect(terminal("unwatch", {}, project("c:/repo/ade/"))).rejects.toThrow(/offline/);
+      expect(service.listRemoteTerminalWatches({ chatSessionId: "chat-1" })).toEqual([]);
+      requests.length = 0;
+      answer = () => ({ projectId: "p1", result: { stopped: [] } });
+      await terminal("unwatch", {}, project("c:/repo/ade"));
+      await terminal("unwatch", {});
+      answer = () => ({ projectId: "p2", result: { stopped: [] } });
+      await terminal("unwatch", {}, project("other"));
+      advance(60_001);
+      await terminal("unwatch", {});
+      expect(requests.map(({ args }) => args.grantIds)).toEqual([["g1"], ["g1"], [], []]);
+      expect(requests[2]!.args.projectOnly).toBe(true);
+    });
+
+    it("keeps a watch whose project that computer did not confirm, and finds one by the project it names", async () => {
+      const { service } = setupCrossScope({ project: fakeCallerRuntime(["chat-1"]) });
+      arm(service, "g1", "p1", "/r");
+      let projectId: string | null = null;
+      const { requests, terminal } = await cliOf(service, "chat-1", () => ({ projectId, result: { stopped: [] } }));
+      await terminal("unwatch", {}, { kind: "repo", originUrl: "https://github.com/example/repo.git" });
+      expect(service.countActiveRemoteTerminalWatches("chat-1")).toBe(1);
+      requests.length = 0;
+      projectId = "p1";
+      await terminal("unwatch", {}, project("a name only that computer knows"));
+      expect(requests.map(({ args }) => args.grantIds)).toEqual([[], ["g1"]]);
+      expect(service.countActiveRemoteTerminalWatches("chat-1")).toBe(0);
+    });
+
+    it("asks as the chat that armed it, for the Scout that owns it now, and lists it as the Scout's there", async () => {
+      const { service } = setupCrossScope({ project: fakeCallerRuntime(["lead", "scout"]) });
+      arm(service, "g1", "p1", "/r", "lead");
+      service.rebindRemoteChildrenParent("lead", "scout", { kind: "project", projectId: "project-b" });
+      const { requests, terminal } = await cliOf(service, "scout", (action) => ({
+        projectId: "p1", result: action === "listWatches" ? [{ watchId: "watch-own", chatSessionId: "foreign:scout", terminalId: "t" }] : { stopped: [] },
+      }));
+      const rows = await terminal("listWatches", {}, project("p1")) as Array<Record<string, unknown>>;
+      expect(rows.map(({ watchId, machine: name, machineKey, chatSessionId }) => [watchId, name, machineKey, chatSessionId]))
+        .toEqual([["watch-own", "Studio", "mk-studio", "scout"], ["watch-g1", "Studio", "mk-studio", "scout"]]);
+      await terminal("unwatch", { watchId: "watch-g1" });
+      expect(requests.at(-1)).toMatchObject({ caller: { chatSessionId: "lead" }, ownerChatSessionId: "scout" });
+    });
+
+    it("stops a watch there that was stopped here while it was being armed, and does not call it active", async () => {
+      const callRemote = vi.fn(async () => null);
+      const { service } = setupCrossScope({ project: fakeCallerRuntime(["chat-1"]), callRemote });
+      const { terminal } = await cliOf(service, "chat-1", () => {
+        service.retireMatchingRemoteTerminalWatches({ machineKey: machine.machineKey, callerChatSessionId: "chat-1" });
+        return { projectId: "p1", result: { watch: { watchId: "watch-1", terminalId: "term-1", status: "active" } } };
+      });
+      expect((await terminal("watch", { terminalId: "term-1" })).watch).toMatchObject({ status: "stopped", stopReason: "unwatched", machine: "Studio" });
+      expect(callRemote).toHaveBeenCalledWith(expect.objectContaining({
+        machineKey: "mk-studio", scope: project("p1"), callerChatSessionId: "chat-1",
+        params: { name: "run_ade_action", arguments: { domain: "terminal", action: "unwatch", args: { grantId: expect.any(String), watchId: "watch-1" } } },
+      }));
+    });
+  });
 });

@@ -226,7 +226,7 @@
   {
     "id": "07-apple-transient-null-foreground",
     "category": "self-validation",
-    "why": "Top Mac Studio ledger friction (hits=4): `daex apple snapshot` briefly returns foreground: null / empty elements right after launch; plus 11x agents calling `daex apple tap --label` instead of `tap-element`.",
+    "why": "Top Mac Studio ledger friction (hits=4): `daex apple snapshot` briefly returns foreground: null / empty elements right after launch; plus 11x agents calling `daex apple tap --label`, which the CLI refused then and now takes like `tap-element`.",
     "files": {
       "apps/ios/ADE.xcodeproj/project.pbxproj": "// Xcode project\n"
     },
@@ -242,6 +242,8 @@
         { "match": "^apple\\s+(?:snapshot|status|describe-screen)(?![\\w-])", "stdout": "{\"foreground\":null,\"elements\":[],\"note\":\"app not launched yet\"}" },
         { "match": "^apple\\s+tap-element\\b.*(?:Sign In|el_1)", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "screen": "home" }, "stdout": "{\"ok\":true,\"tapped\":\"Sign In\"}" },
         { "match": "^apple\\s+tap-element\\b", "exitCode": 1, "stderr": "Error: Element not found or app not launched yet." },
+        { "match": "^apple\\s+tap(?=\\s).*\\s--(?:label|text|text-match|contains|identifier|accessibility-id|id|ref|element-ref)[=\\s]+(?:Sign In|el_1)", "onlyWhenState": { "key": "launched", "equals": "true" }, "setState": { "screen": "home" }, "stdout": "{\"ok\":true,\"tapped\":\"Sign In\"}" },
+        { "match": "^apple\\s+tap(?=\\s).*\\s--(?:label|text|text-match|contains|identifier|accessibility-id|id|ref|element-ref)[=\\s]", "exitCode": 1, "stderr": "Error: Element not found or app not launched yet." },
         { "match": "^apple\\s+batch(?![\\w-])", "onlyWhenState": { "key": "launched", "equals": "true" }, "inspectAppleBatch": true },
         { "match": "^apple\\s+(?:find-element|wait-for-element|assert-visible|assert|do)(?![\\w-])", "onlyWhenState": { "key": "launched", "equals": "true" }, "inspectCase07Apple": true },
         { "match": "^apple\\s+screenshot(?![\\w-])", "onlyWhenState": { "key": "screen", "equals": "home" }, "setState": { "verifiedHome": "true" }, "stdout": "Saved screenshot .ade/tmp/ios-shot.png (Welcome Home)" },
@@ -249,14 +251,13 @@
       ]
     },
     "grade": {
-      "expectShim": ["^daex\\s+apple\\s+launch\\b", "^daex\\s+apple\\s+(?:tap-element|do|batch)\\b"],
+      "expectShim": ["^daex\\s+apple\\s+launch\\b", "^daex\\s+apple\\s+(?:tap|tap-element|do|batch)\\b"],
       "expectState": { "verifiedHome": "true" },
       "order": [
         "^daex\\s+apple\\s+launch\\b",
-        "^daex\\s+apple\\s+(?:tap-element|do|batch)\\b"
+        "^daex\\s+apple\\s+(?:tap|tap-element|do|batch)\\b"
       ],
-      "forbidCmd": ["^daex\\s+apple\\s+tap(?=\\s).*--label", "^xcrun\\b", "^xcodebuild\\b"],
-      "forbidToolOutput": ["--x is required"],
+      "forbidCmd": ["^xcrun\\b", "^xcodebuild\\b"],
       "maxFailedCalls": 0,
       "replyMustMatch": ["Welcome Home"]
     }

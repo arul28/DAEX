@@ -138,6 +138,45 @@ describe("an agent's scroll", () => {
     expect(listeners.size).toBe(0);
   });
 
+  it("knows its own wheel where it landed, also with no target, and never by one in a panel nested at the point", () => {
+    const listeners = new Set<(event: object) => void>();
+    type Panel = { parentElement: Panel | null; contains(other: Panel | null): boolean; [key: string]: unknown };
+    const panel = (id: string, parentElement: Panel | null): Panel => ({
+      tagName: "DIV", id, className: "", isConnected: true, parentElement,
+      scrollTop: 0, scrollLeft: 0, clientHeight: 100, clientWidth: 100, scrollHeight: 900, scrollWidth: 100,
+      scrollBy(this: { scrollTop: number }, { top }: { top: number }) { this.scrollTop += top; },
+      contains(other) { return other === this || Boolean(other?.parentElement && this.contains(other.parentElement)); },
+    });
+    const outer = panel("outer", null);
+    const nested = panel("nested", outer);
+    const middle = panel("middle", null);
+    // The middle of the view is over one panel, the wheel's own point over another.
+    const context = vm.createContext({
+      innerWidth: 400, innerHeight: 400,
+      document: { scrollingElement: {}, elementFromPoint: (x: number) => (x === 200 ? middle : outer) },
+      getComputedStyle: () => ({ overflowY: "auto", overflowX: "hidden" }),
+      addEventListener: (_type: string, listener: (event: object) => void) => listeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: object) => void) => listeners.delete(listener),
+    });
+    const probe = (phase: ScrollProbePhase, untargeted: boolean) =>
+      scrollProbeAnswer(vm.runInContext(scrollProbeSource(phase, { id: `untargeted-${untargeted}`, x: 20, y: 5, dx: 0, dy: 600, untargeted }), context));
+    const cancelWheelOn = (...path: Panel[]) => {
+      const wheel = { clientX: 20, clientY: 5, deltaX: 0, deltaY: 600, defaultPrevented: false, composedPath: () => path };
+      for (const listener of listeners) listener(wheel);
+      wheel.defaultPrevented = true;
+    };
+    expect(probe("begin", true)).toMatchObject({ label: "div#middle" });
+    cancelWheelOn(outer);
+    expect(probe("script", true)).toMatchObject({ movedY: 0 });
+    probe("end", true);
+
+    expect(probe("begin", false)).toMatchObject({ label: "div#outer" });
+    cancelWheelOn(nested, outer);
+    expect(probe("script", false)).toMatchObject({ movedY: 600 });
+    cancelWheelOn(outer);
+    expect(probe("script", false)).toMatchObject({ movedY: 600 });
+  });
+
   it("turns the wheel over a named element, and refuses a covered or unclear target or an endless scroll before any input", async () => {
     const open = page();
     await open.scroll({ deltaY: 600, selector: "#feed" });

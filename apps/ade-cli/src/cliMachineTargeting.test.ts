@@ -680,12 +680,10 @@ it("reaches a terminal by its id on a machine without this repository, where a -
     return { machine: { name: "Box" }, result: { structuredContent: { domain: call.domain, action: call.action, result: { id: "term-1", ptyId: "pty-1", disposed: true, data: "", sessions: [] } } } };
   });
   const there = ["--socket", socketPath, "--project-root", dir];
-  await runCli([...there, "shell", "close", "pty-1", "--machine", "Box", "--json"]);
-  await runCli([...there, "terminal", "read", "--terminal", "term-1", "--machine", "Box", "--json"]);
-  await runCli([...there, "terminal", "resume", "term-1", "--machine", "Box", "--json"]);
-  await runCli([...there, "terminal", "unwatch", "watch-1", "--machine", "Box", "--json"]);
-  await runCli([...there, "terminal", "close", "term-1", "--machine", "Box", "--json"]);
-  await runCli([...there, "terminal", "list", "--machine", "Box", "--json"]);
+  vi.stubEnv("ADE_CHAT_SESSION_ID", "chat-1"); // `unwatch` acts on this chat's watches.
+  for (const command of ["shell close pty-1", "terminal read --terminal term-1", "terminal resume term-1", "terminal unwatch watch-1", "terminal close term-1", "terminal list"]) {
+    await runCli([...there, ...command.split(" "), "--machine", "Box", "--json"]);
+  }
   const repo = { kind: "repo", originUrl: "https://github.com/example/repo.git" };
   // A list is this repository's, so it still says when that machine has no copy.
   const { "terminal.list": listed, ...byId } = scopes;

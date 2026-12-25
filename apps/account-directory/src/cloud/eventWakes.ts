@@ -337,7 +337,7 @@ function factsOf(raw: unknown): RoutineEventFacts | null {
   const source = raw as Record<string, unknown>;
   if (typeof source.type !== "string" || !source.type) return null;
   const facts: RoutineEventFacts = { type: source.type };
-  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "runId", "workflowName", "workflowPath", "sha", "conclusion", "headRepo", "branch", "targetBranch", "author", "title", "body", "summary", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "runId", "workflowName", "workflowPath", "workflowEvent", "sha", "conclusion", "headRepo", "branch", "targetBranch", "author", "title", "body", "summary", "project", "team", "assignee", "stateTransition"] as const) {
     const value = factText(source[key]);
     if (value !== undefined && (value !== null || !key.startsWith("linear"))) {
       Object.assign(facts, { [key]: value });
