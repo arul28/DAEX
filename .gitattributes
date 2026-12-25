@@ -6,3 +6,5 @@
 *.sh text eol=lf
 # Built from remoteMcpApp/*.ts and app.css by scripts/generate-remote-mcp-app.mjs.
 apps/ade-cli/src/services/remoteMcp/remoteMcpApp/app.generated.ts linguist-generated=true
+# Built from the installed @phosphor-icons/react by apps/desktop/scripts/phosphor-types.mjs.
+apps/desktop/src/types/phosphor-icons-react.d.ts linguist-generated=true
