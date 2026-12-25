@@ -9,7 +9,7 @@ import { CANT_READ } from "../../../shared/readableLaneTemplate";
 import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary, TestEvent } from "../../../shared/types";
 import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
 import { createTestService } from "../tests/testService";
-import { createLaneEnvironmentService, lowerSetupChildPriority } from "./laneEnvironmentService";
+import { createLaneEnvironmentService, lowerSetupChildPriority, resolveSetupCommandInvocation } from "./laneEnvironmentService";
 import { laneSetupGroupConcurrency } from "./laneSetupSteps";
 
 // Real `/bin/sh` commands: the contracts here are process lifecycle (groups,
@@ -53,6 +53,14 @@ const statuses = (progress: LaneEnvInitProgress) => progress.steps.map((step) =>
  */
 const rendezvous = (name: string, waitFor: string[]) =>
   `touch ${name}.started; for i in $(seq 1 100); do ok=1; for w in ${waitFor.join(" ")}; do [ -f "$w" ] || ok=0; done; [ "$ok" = 1 ] && echo ${name} > ${name}.txt && exit 0; sleep 0.05; done; exit 7`;
+
+// With quotes, `npm.cmd` can't find npm. Without them, cmd.exe runs its own `mkdir`, which makes a folder "-p".
+it.each([
+  ["npm", 'npm "ci"'], ["npm.cmd", 'npm.cmd "ci"'], ["docker", 'docker "ci"'],
+  ["mkdir", '"mkdir" "ci"'], ["Echo", '"Echo" "ci"'], ["a&b", '"a&b" "ci"'], ["C:\\my tools\\npm.cmd", '"C:\\my tools\\npm.cmd" "ci"'],
+])("a template's %s starts on Windows as %s", (command, line) => {
+  expect(resolveSetupCommandInvocation(command, ["ci"], {}, "win32").args).toEqual(["/d", "/s", "/c", `"${line}"`]);
+});
 
 describePosix("laneEnvironmentService setup steps", () => {
   it("runs flat setup commands as the one blocking step they always were", async () => {

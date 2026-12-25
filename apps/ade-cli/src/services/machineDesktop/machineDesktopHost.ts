@@ -420,7 +420,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     // knows where the window is at the moment of the event.
     session.display = { width: geometry.width, height: geometry.height, scale: geometry.scale, origin: { x: 0, y: 0 } };
     session.locked = geometry.locked;
-    if (geometry.locked) session.lease = null;
+    if (geometry.locked || geometry.accessibilityGranted === false) session.lease = null;
     if (session.target) session.target = { ...session.target, name: geometry.name };
   }
 

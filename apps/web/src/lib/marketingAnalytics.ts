@@ -172,6 +172,7 @@ export const MARKETING_CTA_POSITIONS = {
   // The phone dialog's choices (the iPhone app, the web app).
   PHONE_DIALOG: "phone_dialog",
   INVITE_PAGE: "invite_page",
+  PAIR_PAGE: "pair_page",
   IOS_PAGE: "ios_page",
   PRICING_PAGE: "pricing_page",
   // The ADE Cloud section of the home page: its four plan tiles.

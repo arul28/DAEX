@@ -107,7 +107,12 @@ export type CloudProvider = {
   accessAnswer?(): Promise<CloudAccessAnswer>;
   /** Plan, hours, disk and billing state (`/cloud/account`). */
   getAccount(): Promise<CloudAccountState>;
-  listInstances(): Promise<CloudInstance[]>;
+  /**
+   * Lists the account's cloud computers. Defaults to a fresh conditional GET
+   * (`maxAgeMs = 0`); callers that tolerate a short in-memory TTL across bursts
+   * (e.g. parallel remote-work target checks) opt in explicitly via `maxAgeMs`.
+   */
+  listInstances(options?: { maxAgeMs?: number }): Promise<CloudInstance[]>;
   /**
    * Authoritative lowercased machine keys of the account's live DAEX Cloud computers
    * from `/cloud/bootstrap?instances=0` (allowed even for blocked/read-only accounts).

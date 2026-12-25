@@ -118,4 +118,59 @@ describe("firstLoadRetry", () => {
       stop();
     }
   });
+
+  it("suppresses premature Sentry timeout reports while local brain repair is active and reports once repair fails or expires", async () => {
+    let runtimeStatusListener: ((status: unknown) => void) | null = null;
+    let repairState: { startedAt: string; deadlineAt: string; reason: "missing" | "incompatible" | "isolated_recovery" } | null = {
+      startedAt: new Date(Date.now()).toISOString(),
+      deadlineAt: new Date(Date.now() + 90_000).toISOString(),
+      reason: "missing",
+    };
+    let installState: "not_attempted" | "failed" = "not_attempted";
+    (globalThis as unknown as { window: unknown }).window = {
+      ade: {
+        analytics: { capture: vi.fn(async () => {}) },
+        app: {
+          getInfo: vi.fn(async () => ({
+            localRuntime: {
+              connectionState: "connecting",
+              repairing: repairState,
+              serviceInstall: { state: installState },
+              serviceHealth: { state: "unknown" },
+            },
+          })),
+          onRuntimeStatusChanged: vi.fn((listener: (status: unknown) => void) => {
+            runtimeStatusListener = listener;
+            return () => { runtimeStatusListener = null; };
+          }),
+        },
+      },
+    };
+
+    const load = vi.fn(async () => {
+      throw new Error("Request timed out after 10000ms");
+    });
+
+    const stop = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load,
+      onStatusChange: () => {},
+    });
+
+    try {
+      // Advance well past the normal 43s reporting threshold while repair is still active.
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(captureProblem).not.toHaveBeenCalled();
+      expect(runtimeStatusListener).toBeTypeOf("function");
+
+      // Once repair fails, the next transient failure reports to Sentry cleanly.
+      installState = "failed";
+      repairState = null;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(captureProblem).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
 });

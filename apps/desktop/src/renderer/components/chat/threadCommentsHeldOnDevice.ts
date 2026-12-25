@@ -8,6 +8,8 @@ import {
   newThreadCommentClientId,
   normalizeThreadCommentAnchor,
   normalizeThreadCommentClientId,
+  threadCommentMovedOn,
+  threadCommentRevision,
   type ChatThreadComment,
 } from "../../../shared/threadComments";
 
@@ -53,7 +55,16 @@ export type HeldChat = {
  * An edit, a tick or a delete of a host comment, by its host id: each key only
  * when changed here. A delete stands alone.
  */
-export type HeldChange = { commentId: string; body?: string; includeInNextSend?: boolean; deleted?: true };
+export type HeldChange = {
+  commentId: string;
+  /** The client id the host has for the comment: a send names it to leave out a delete or untick, after a reload too. */
+  clientId?: string;
+  body?: string;
+  includeInNextSend?: boolean;
+  /** Body revision the owner saw when ticking a guest comment without rewriting its body. */
+  expectedRevision?: number;
+  deleted?: true;
+};
 const EMPTY_HELD: HeldChat = { comments: [], tried: [], gone: [], changes: [] };
 let heldBySession: Map<string, HeldChat> | null = null;
 
@@ -125,15 +136,20 @@ export function storedChanges(raw: unknown): HeldChange[] {
     const value = entry as Record<string, unknown>;
     const commentId = typeof value.commentId === "string" ? value.commentId.trim() : "";
     if (!commentId || commentId.length > 200 || isDeviceHeldThreadComment(commentId) || isLocalThreadComment(commentId)) continue;
+    const clientId = normalizeThreadCommentClientId(value.clientId);
     if (value.deleted === true) {
-      byId.set(commentId, { commentId, deleted: true });
+      byId.set(commentId, { commentId, clientId, deleted: true });
       continue;
     }
     const body = value.body === undefined ? null : cleanThreadCommentBody(value.body);
+    const includeInNextSend = typeof value.includeInNextSend === "boolean" ? value.includeInNextSend : undefined;
+    const expectedRevision = typeof value.expectedRevision === "number" ? value.expectedRevision : undefined;
     const change: HeldChange = {
       commentId,
+      clientId,
       ...(body ? { body } : {}),
-      ...(typeof value.includeInNextSend === "boolean" ? { includeInNextSend: value.includeInNextSend } : {}),
+      ...(includeInNextSend !== undefined ? { includeInNextSend } : {}),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
     };
     if (change.body !== undefined || change.includeInNextSend !== undefined) byId.set(commentId, change);
   }
@@ -295,6 +311,7 @@ export function withHeldChanges(host: ChatThreadComment[], changes: readonly Hel
   for (const comment of host) {
     const change = byId.get(comment.id);
     if (!change) shown.push(comment);
+    else if (threadCommentMovedOn(comment, change.expectedRevision)) shown.push(comment);
     else if (!change.deleted) shown.push(withChange(comment, change));
   }
   return shown;
@@ -309,7 +326,12 @@ function withChange(comment: ChatThreadComment, change: HeldChange): ChatThreadC
 }
 
 export function sameHeldChange(a: HeldChange, b: HeldChange): boolean {
-  return a.commentId === b.commentId && a.body === b.body && a.includeInNextSend === b.includeInNextSend && a.deleted === b.deleted;
+  return a.commentId === b.commentId
+    && a.clientId === b.clientId
+    && a.body === b.body
+    && a.includeInNextSend === b.includeInNextSend
+    && a.expectedRevision === b.expectedRevision
+    && a.deleted === b.deleted;
 }
 
 /**
@@ -342,10 +364,17 @@ export function mergeCommentChange(
   // The host unticks a guest's comment when it takes new text, so new text
   // always goes with its tick: a tick made after the edit still reaches the host.
   const includeInNextSend = guest && body !== undefined && body !== host.body ? tick ?? false : tick;
+  // Ticking a guest's comment without rewriting its body pins the revision the
+  // owner saw: if the guest edits meanwhile, the host refuses the stale tick.
+  const expectedRevision = guest && body === undefined && includeInNextSend === true
+    ? (patch.includeInNextSend === true ? undefined : previous?.expectedRevision) ?? threadCommentRevision(host)
+    : undefined;
   return {
     commentId: host.id,
+    clientId: host.clientId,
     ...(body !== undefined ? { body } : {}),
     ...(includeInNextSend !== undefined ? { includeInNextSend } : {}),
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
   };
 }
 
@@ -367,13 +396,20 @@ export function holdChangeAgainst(
   const host = hostComments.find((comment) => comment.id === commentId);
   const chat = heldChat(sessionId);
   const merged = mergeCommentChange(host, chat.changes.find((change) => change.commentId === commentId), patch);
+  const guest = host!.author?.kind === "guest";
   const heldBody = merged.body !== host!.body ? merged.body : undefined;
-  const guestBodyHeld = host!.author?.kind === "guest" && heldBody !== undefined;
+  const guestBodyHeld = guest && heldBody !== undefined;
   const tick = merged.includeInNextSend;
+  const heldTick = tick !== undefined && (guestBodyHeld || tick !== host!.includeInNextSend) ? tick : undefined;
+  const expectedRevision = guest && heldBody === undefined && heldTick === true
+    ? (merged.expectedRevision ?? threadCommentRevision(host!))
+    : undefined;
   const change: HeldChange = {
     commentId,
+    clientId: merged.clientId,
     ...(heldBody !== undefined ? { body: heldBody } : {}),
-    ...(tick !== undefined && (guestBodyHeld || tick !== host!.includeInNextSend) ? { includeInNextSend: tick } : {}),
+    ...(heldTick !== undefined ? { includeInNextSend: heldTick } : {}),
+    ...(expectedRevision !== undefined ? { expectedRevision } : {}),
   };
   const others = chat.changes.filter((entry) => entry.commentId !== commentId);
   const changed = change.body !== undefined || change.includeInNextSend !== undefined;
@@ -394,10 +430,11 @@ export function holdDeleteAgainst(
   commentId: string,
 ): { deleted: boolean } {
   const chat = heldChat(sessionId);
-  if (!host.some((comment) => comment.id === commentId)) return { deleted: false };
+  const existing = host.find((comment) => comment.id === commentId);
+  if (!existing) return { deleted: false };
   saveHeld(sessionId, {
     ...chat,
-    changes: [...chat.changes.filter((entry) => entry.commentId !== commentId), { commentId, deleted: true }],
+    changes: [...chat.changes.filter((entry) => entry.commentId !== commentId), { commentId, clientId: existing.clientId, deleted: true }],
   });
   return { deleted: true };
 }
@@ -422,8 +459,8 @@ export function dropHeldComment(sessionId: string, commentId: string): void {
   saveHeld(sessionId, { ...chat, comments: chat.comments.filter((comment) => comment.id !== commentId) });
 }
 
-/** A held change the host applied, unless it changed again while the call was out. */
-export function dropAppliedHeldChange(sessionId: string, change: HeldChange): void {
+/** Drops a held change that is done or stale, unless it changed again meanwhile. */
+export function dropHeldChange(sessionId: string, change: HeldChange): void {
   const chat = heldChat(sessionId);
   if (chat.changes.some((entry) => sameHeldChange(entry, change))) {
     saveHeld(sessionId, { ...chat, changes: chat.changes.filter((entry) => !sameHeldChange(entry, change)) });

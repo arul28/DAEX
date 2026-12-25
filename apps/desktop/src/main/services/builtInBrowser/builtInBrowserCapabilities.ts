@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { resolvePathWithinRoot } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
 import { redactSecretTokens } from "../../../shared/secretTokenShapes";
@@ -16,7 +17,7 @@ import type {
   BuiltInBrowserRecordingFps,
 } from "../../../shared/types";
 import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
-import { isPathInside, pathKey } from "../shared/pathCompare";
+import { isPathInside, pathKey, pathsEqual } from "../shared/pathCompare";
 
 /**
  * Pure helpers behind the browser capability surface (zoom, the opt-in full
@@ -547,6 +548,13 @@ function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readon
   return false;
 }
 
+/** Where a file can be put so that an upload may read it. */
+function uploadFolderHint(roots: readonly string[]): string {
+  const temporary = roots.filter((root) => pathsEqual(root, path.resolve(tmpdir()))
+    || ADE_DIR_NAMES.some((dir) => pathsEqual(root, path.join(path.dirname(path.dirname(root)), dir, "tmp"))));
+  return temporary.join(" or ") || roots[0] || "the project";
+}
+
 export function resolveBuiltInBrowserUploadPaths(
   rawPaths: readonly unknown[],
   roots: readonly string[],
@@ -618,7 +626,8 @@ export function resolveBuiltInBrowserUploadPaths(
       }
     }
     throw new Error(
-      `Browser upload path is outside the allowed roots (${normalizedRoots.join(", ")}): ${path.resolve(candidate)}`,
+      `Browser upload path is outside the allowed roots (${normalizedRoots.join(", ")}): ${path.resolve(candidate)}. `
+      + `Copy the file into ${uploadFolderHint(normalizedRoots)} and upload the copy.`,
     );
   });
 }

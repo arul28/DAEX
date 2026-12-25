@@ -1127,36 +1127,17 @@ public actor DeviceSession {
             }
         }
         if await foldableInput() != nil {
-            // CoreDevice's digitizer has no wheel: scroll is a short drag the
-            // other way, clamped inside the safe content area so drags never
-            // start or end inside the iOS status bar / Dynamic Island / Control
-            // Center / Home Indicator.
-            let minX = min(24.0, metrics.pointWidth * 0.1)
-            let maxX = max(minX, metrics.pointWidth - 24.0)
-            let minY = min(96.0, metrics.pointHeight * 0.2)
-            let maxY = max(minY, metrics.pointHeight - 64.0)
-            let clampX: (Double) -> Double = { min(max($0, minX), maxX) }
-            let clampY: (Double) -> Double = { min(max($0, minY), maxY) }
-            let defaultStartY: Double = deltaY > 0
-                ? min(maxY, metrics.pointHeight * 0.72)
-                : (deltaY < 0 ? max(minY, metrics.pointHeight * 0.28) : metrics.pointHeight / 2)
-            let rawStart = anchor ?? DevicePoint(x: metrics.pointWidth / 2, y: defaultStartY)
-            let start = DevicePoint(x: clampX(rawStart.x), y: clampY(rawStart.y))
-            let end = DevicePoint(x: clampX(start.x - deltaX), y: clampY(start.y - deltaY))
-            let steps = 8
-            _ = try await foldableTouch(.begin, [start])
-            for step in 1...steps {
-                let t = Double(step) / Double(steps)
-                try? await Task.sleep(nanoseconds: 16_000_000)
-                _ = try await foldableTouch(.move, [DevicePoint(
-                    x: start.x + (end.x - start.x) * t,
-                    y: start.y + (end.y - start.y) * t
-                )])
+            // CoreDevice's digitizer has no wheel, so the scroll is drags.
+            for stroke in ScrollDrag.plan(deltaX: deltaX, deltaY: deltaY, anchor: anchor, metrics: metrics) {
+                _ = try await foldableTouch(.begin, [stroke[0]])
+                for point in stroke.dropFirst() {
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                    _ = try await foldableTouch(.move, [point])
+                }
+                // A still finger before the lift, so the list has no speed left.
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                _ = try await foldableTouch(.end, [stroke[stroke.count - 1]])
             }
-            // Brief dwell before lifting the finger so iOS UIScrollView does not
-            // fling with high inertial velocity and swallow the following tap.
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            _ = try await foldableTouch(.end, [end])
             return
         }
         try await ensureHID()

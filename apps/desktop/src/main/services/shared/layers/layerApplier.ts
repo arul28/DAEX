@@ -62,7 +62,9 @@ export function isFastLayerSupportedPlatform(
 }
 const MAX_RELEASE_BYTES = 256 * 1024;
 const MAX_SIGNATURE_BYTES = 1024;
-const DEFAULT_TIMEOUT_MS = 60_000;
+/** Longest wait for the next byte of a download, and longest time for all of it. */
+const STALL_TIMEOUT_MS = 60_000;
+const MAX_DOWNLOAD_MS = 5 * 60_000;
 const DEFAULT_MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
 const TAR_CACHE_DIR = "tar-cache";
 const MEDIA_DIR = "media";
@@ -471,73 +473,77 @@ function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0):
 }
 
 /**
- * Downloads `url` with a hard byte cap and timeout. Never sends credentials:
- * no auth headers, `credentials: "omit"`. Integrity comes from the caller's
- * signature or SHA-256 check, never from the transport.
+ * Downloads `url` with a hard byte cap. It times out when no byte arrives for
+ * `STALL_TIMEOUT_MS`, or when the whole download passes `MAX_DOWNLOAD_MS`: a slow
+ * link that keeps moving must finish, because the fallback is a full update
+ * many times this size. Never sends credentials: no auth headers,
+ * `credentials: "omit"`. Integrity comes from the caller's signature or
+ * SHA-256 check, never from the transport.
  */
 async function fetchBoundedBytes(
   fetchImpl: LayerFetch,
   url: string,
-  options: { maxBytes: number; timeoutMs: number; onBytes?: (delta: number) => void },
+  options: { maxBytes: number; onBytes?: (delta: number) => void },
 ): Promise<Buffer> {
-  const timeoutSignal = AbortSignal.timeout(options.timeoutMs);
-  let response: Response;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const abort = (): void => controller.abort(new DOMException("The layer download timed out.", "TimeoutError"));
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  timedOut.catch(() => undefined);
+  const stallTimer = setTimeout(abort, STALL_TIMEOUT_MS);
+  const overallTimer = setTimeout(abort, MAX_DOWNLOAD_MS);
+  // Raced, because a stalled body does not have to notice its request was aborted.
+  const progress = async <T>(work: Promise<T>): Promise<T> => {
+    const result = await Promise.race([work, timedOut]);
+    stallTimer.refresh();
+    return result;
+  };
   try {
-    response = await fetchImpl(url, {
+    const response = await progress(fetchImpl(url, {
       method: "GET",
       headers: { accept: "*/*" },
       credentials: "omit",
       cache: "no-store",
       redirect: "follow",
-      signal: timeoutSignal,
-    });
-  } catch (error) {
-    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
-    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
-  }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new LayerDownloadError(`http_${response.status}`, `Layer download answered HTTP ${response.status}.`);
-  }
-  const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > options.maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
-  }
-  if (!response.body) {
-    let buffer: Buffer;
-    try {
-      buffer = Buffer.from(await response.arrayBuffer());
-    } catch (error) {
-      const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
-      throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
+      signal,
+    }));
+    if (!response.ok) {
+      throw new LayerDownloadError(`http_${response.status}`, `Layer download answered HTTP ${response.status}.`);
     }
-    if (buffer.length > options.maxBytes) throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
-    options.onBytes?.(buffer.length);
-    return buffer;
-  }
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
+    const tooLarge = (): LayerDownloadError => new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > options.maxBytes) throw tooLarge();
+    if (!response.body) {
+      const buffer = Buffer.from(await progress(response.arrayBuffer()));
+      if (buffer.length > options.maxBytes) throw tooLarge();
+      options.onBytes?.(buffer.length);
+      return buffer;
+    }
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await progress(reader.read());
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
-      if (total > options.maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
-      }
+      if (total > options.maxBytes) throw tooLarge();
       chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
       options.onBytes?.(value.byteLength);
     }
+    return Buffer.concat(chunks, total);
   } catch (error) {
     if (error instanceof LayerDownloadError) throw error;
-    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+    const reason = isDownloadTimeoutError(error, signal) ? "timeout" : "network";
     throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
+  } finally {
+    clearTimeout(stallTimer);
+    clearTimeout(overallTimer);
+    // Ends the request of a download that failed. One that finished has nothing left to end.
+    controller.abort();
   }
-  return Buffer.concat(chunks, total);
 }
 
 function tarCachePath(layersRootDir: string, component: LayerComponent): string {
@@ -613,7 +619,6 @@ export type StageLayerOfferOptions = {
   revokedVersions?: readonly string[];
   skippedVersions?: readonly string[];
   fetchImpl?: LayerFetch;
-  timeoutMs?: number;
   maxArtifactBytes?: number;
   tarLimits?: TarLimits;
   onProgress?: (progress: { transferredBytes: number; totalBytes: number | null }) => void;
@@ -634,7 +639,6 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     return { ok: false, stage: "gate", reason: "shell_compat_missing", detail: "Built-in shell-compat.json is missing." };
   }
   const fetchImpl: LayerFetch = options.fetchImpl ?? ((url, init) => fetch(url, init));
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
   const tarLimits = options.tarLimits ?? {};
   const releaseUrl = resolveLayerArtifactUrl(options.offer.releaseUrl, options.offerBaseUrl);
@@ -648,8 +652,8 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
   let signatureBytes: Buffer;
   try {
     [releaseBytes, signatureBytes] = await Promise.all([
-      fetchBoundedBytes(fetchImpl, releaseUrl, { maxBytes: MAX_RELEASE_BYTES, timeoutMs }),
-      fetchBoundedBytes(fetchImpl, signatureUrl, { maxBytes: MAX_SIGNATURE_BYTES, timeoutMs }),
+      fetchBoundedBytes(fetchImpl, releaseUrl, { maxBytes: MAX_RELEASE_BYTES }),
+      fetchBoundedBytes(fetchImpl, signatureUrl, { maxBytes: MAX_SIGNATURE_BYTES }),
     ]);
   } catch (error) {
     return {
@@ -738,7 +742,6 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     if (!url) throw new LayerDownloadError("invalid_url", "Layer artifact URL is not allowed.");
     const bytes = await fetchBoundedBytes(fetchImpl, url, {
       maxBytes: Math.min(maxArtifactBytes, artifact.size),
-      timeoutMs,
       onBytes,
     });
     if (bytes.length !== artifact.size || sha256Hex(bytes) !== artifact.sha256) {

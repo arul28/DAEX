@@ -340,8 +340,10 @@ closed, never retried as SSH.
 
 ### A remote machine whose brain is not running
 
-The POSIX SSH relay runs `daex --socket … rpc --stdio`, which never spawns a
-brain, so a stopped machine answers `ENOENT` / `ECONNREFUSED`.
+The POSIX SSH relay runs `daex --socket … --timeout-ms … rpc --stdio`, which never
+spawns a brain, so a stopped machine answers `ENOENT` / `ECONNREFUSED`. The timeout
+is the longest call this side makes (`runTests`): a relay that gives up first
+cancels the call on the remote brain.
 
 - A connect the person asked for (`"user"`) runs `daex brain start --text` over
   SSH and redials every 2 s for up to 90 s (`REMOTE_BRAIN_SOCKET_WAIT_MS`).

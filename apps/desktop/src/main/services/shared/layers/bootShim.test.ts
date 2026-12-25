@@ -1078,31 +1078,32 @@ describe("bootShim", () => {
     });
   });
 
-  it("resolves package.json exports subpaths (require and dynamic import) strictly inside locked shell node_modules", async () => {
+  it("gives import() the ES module build and require() the CommonJS build of a locked package that ships both", async () => {
     const root = makeTempDir("ade-boot-exports-");
     const layersRootDir = path.join(root, "layers");
     const shellNodeModules = path.join(root, "app.asar", "node_modules");
-    const sdkRoot = path.join(shellNodeModules, "@scope", "exports-sdk");
-    fs.mkdirSync(path.join(sdkRoot, "dist", "cjs", "client"), { recursive: true });
-    fs.mkdirSync(path.join(sdkRoot, "dist", "esm", "client"), { recursive: true });
-    fs.writeFileSync(
-      path.join(sdkRoot, "package.json"),
-      JSON.stringify({
+    // Shaped like @cursor/sdk: Node cannot read named exports out of its webpack CommonJS bundle.
+    const webpackBundle = (exported: string) => `(()=>{var a={};a.Client=${JSON.stringify(exported)};module.exports=a})();\n`;
+    for (const [file, text] of Object.entries({
+      "package.json": JSON.stringify({
         name: "@scope/exports-sdk",
         version: "1.0.0",
         type: "module",
         exports: {
-          "./*": {
-            import: "./dist/esm/*",
-            require: "./dist/cjs/*",
-          },
+          ".": { require: "./dist/cjs/index.js", import: "./dist/esm/index.js" },
+          "./*": { import: "./dist/esm/*", require: "./dist/cjs/*" },
         },
       }),
-    );
-    fs.writeFileSync(path.join(sdkRoot, "dist", "cjs", "package.json"), JSON.stringify({ type: "commonjs" }));
-    fs.writeFileSync(path.join(sdkRoot, "dist", "cjs", "client", "index.js"), "exports.Client = 'cjs-client';\n");
-    fs.writeFileSync(path.join(sdkRoot, "dist", "esm", "package.json"), JSON.stringify({ type: "module" }));
-    fs.writeFileSync(path.join(sdkRoot, "dist", "esm", "client", "index.js"), "export const Client = 'esm-client';\n");
+      "dist/cjs/package.json": JSON.stringify({ type: "commonjs" }),
+      "dist/cjs/index.js": webpackBundle("cjs-root"),
+      "dist/cjs/client/index.js": webpackBundle("cjs-client"),
+      "dist/esm/index.js": "export const Client = 'esm-root';\n",
+      "dist/esm/client/index.js": "export const Client = 'esm-client';\n",
+    })) {
+      const target = path.join(shellNodeModules, "@scope", "exports-sdk", file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, text);
+    }
 
     const kp = generateKeyPair();
     const keySet: LayerPublicKeySet = { active: kp.publicPem };
@@ -1113,13 +1114,12 @@ describe("bootShim", () => {
       seq: 1,
       files: {
         "main.cjs": `
-          const cjs = require("@scope/exports-sdk/client/index.js");
           module.exports = {
-            cjsClient: cjs.Client,
-            async loadDynamic() {
-              const mod = await import("@scope/exports-sdk/client/index.js");
-              return mod.Client ?? mod.default?.Client ?? null;
-            },
+            required: [require("@scope/exports-sdk").Client, require("@scope/exports-sdk/client/index.js").Client],
+            imported: async () => [
+              (await import("@scope/exports-sdk")).Client,
+              (await import("@scope/exports-sdk/client/index.js")).Client,
+            ],
           };
         `,
       },
@@ -1141,9 +1141,9 @@ describe("bootShim", () => {
     });
 
     expect(boot.relaunched).toBe(false);
-    const modExports = boot.exports as { cjsClient: string; loadDynamic: () => Promise<string | null> };
-    expect(modExports.cjsClient).toBe("cjs-client");
-    expect(await modExports.loadDynamic()).toBe("cjs-client");
+    const layer = boot.exports as { required: string[]; imported: () => Promise<string[]> };
+    expect(layer.required).toEqual(["cjs-root", "cjs-client"]);
+    expect(await layer.imported()).toEqual(["esm-root", "esm-client"]);
   });
 
   it("resolves transitive CJS require and ESM import across sibling locked roots while refusing planted ancestor deps", async () => {

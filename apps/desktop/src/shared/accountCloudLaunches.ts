@@ -27,6 +27,7 @@ export {
   isWarmSnapshotLaunch,
   shouldShowFirstLaunchSnapshotNotice,
 } from "../../../account-directory/src/cloud/contract";
+import { BRAND } from "./brand";
 import { CloudApiError, type CloudApiClient } from "./cloudApiClient";
 
 export type AccountCloudLaunchesBridge = {
@@ -50,6 +51,28 @@ export async function launchFreeModelVia(api: Pick<CloudApiClient, "launchFreeMo
     await api.launchFreeModel(launchId);
     return { ok: true };
   } catch (error) {
+    const code = error instanceof CloudApiError ? error.code : null;
+    const known = code === "free_models_consent" || code === "free_models_unavailable" || code === "launch_not_waiting" ? code : "failed";
+    return { ok: false, code: known, message: error instanceof Error ? error.message : "That didn't work. Try again." };
+  }
+}
+
+export type CloudLaunchSwitchModelResult =
+  | { ok: true }
+  | { ok: false; code: "free_models_consent" | "free_models_unavailable" | "launch_not_waiting" | "unsupported" | "failed"; message: string };
+
+/** `POST .../model` as a result, so the sign-in wait card can switch to ANY model/provider in place. */
+export async function launchSwitchModelVia(
+  api: Pick<CloudApiClient, "launchSwitchModel">,
+  args: { launchId: string; provider: string; modelId: string },
+): Promise<CloudLaunchSwitchModelResult> {
+  try {
+    await api.launchSwitchModel(args.launchId, { provider: args.provider, modelId: args.modelId });
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof CloudApiError && error.status === 404) {
+      return { ok: false, code: "unsupported", message: `Update ${BRAND.CLOUD_NAME} to switch models mid-launch.` };
+    }
     const code = error instanceof CloudApiError ? error.code : null;
     const known = code === "free_models_consent" || code === "free_models_unavailable" || code === "launch_not_waiting" ? code : "failed";
     return { ok: false, code: known, message: error instanceof Error ? error.message : "That didn't work. Try again." };

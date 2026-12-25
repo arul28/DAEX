@@ -1503,6 +1503,7 @@ export const IPC = {
   cloudGitPreflight: "ade.cloud.gitPreflight",
   cloudLaunchSignInCode: "ade.cloud.launchSignInCode",
   cloudLaunchFreeModel: "ade.cloud.launchFreeModel",
+  cloudLaunchSwitchModel: "ade.cloud.launchSwitchModel",
   /** A message for an existing ADE Cloud chat, through the account's queue (`POST /cloud/chats/:m/:c/messages`). Account-level, no pin. */
   cloudChatMessageSend: "ade.cloud.chatMessageSend",
   /** One server launch's record (`GET /cloud/launches/:id`), for a launch the queue started. Account-level, no pin. */

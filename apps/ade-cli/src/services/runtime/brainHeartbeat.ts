@@ -3,9 +3,10 @@ import path from "node:path";
 import { SUSPEND_GAP_THRESHOLD_MS } from "../power/suspendGapDetector";
 import { writeJsonAtomic, writeJsonAtomicAsync } from "./atomicJson";
 import { isMachineEndpointName } from "../projects/machineLayout";
+import { BRAIN_HEARTBEAT_INTERVAL_MS } from "../../../../desktop/src/main/services/runtime/brainRestartCause";
 
-// Re-exported from its old home so existing importers keep working.
-export { writeJsonAtomic };
+// Re-exported from their old home so existing importers keep working.
+export { BRAIN_HEARTBEAT_INTERVAL_MS, writeJsonAtomic };
 
 /**
  * External liveness proof for the brain.
@@ -48,9 +49,6 @@ export function servesMachineRuntimeEndpoint(
 ): boolean {
   return isMachineEndpointName(requestedSocketPath, machineEndpointNames);
 }
-
-/** How often the brain refreshes the heartbeat. */
-export const BRAIN_HEARTBEAT_INTERVAL_MS = 15_000;
 
 /**
  * How old a heartbeat may get before the brain counts as STALE.

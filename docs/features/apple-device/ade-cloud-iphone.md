@@ -386,7 +386,10 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   `screenshot`, `launch`, `installApp`, `control`, `logs`, `record`, `runTests`,
   `perf`; `build` and `buildLog` (no phone, no credits, so agents use them
   without the spending guard); and `view` and `keepAlive` for the pane. `getStatus` carries
-  `lastActivityAt` (this brain's last call) for the idle countdown. When an agent
+  `lastActivityAt` (this brain's last call) for the idle countdown. With no live
+  phone it carries `lastEndReason` and `lastStoppedWhy`, and `daex apple status`
+  prints them ("last phone ended: …"), so a phone that died by itself does not
+  read as one that was stopped. When an agent
   chat's call starts a phone, that chat gets one notice, and another when the
   phone is found ended (`cloudPhoneRun.ts`).
 - **CLI.** `cliCloudIphone.ts` maps each `daex apple` verb to one `cloud_phone`

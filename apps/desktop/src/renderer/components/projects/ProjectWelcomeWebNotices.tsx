@@ -1,10 +1,12 @@
-import React from "react";
+import React, { useEffect } from "react";
 
 import { CloudSlash, UserCircle } from "@phosphor-icons/react";
 
 import type { BrowserAccountSnapshot } from "../../webclient/account/client";
 import { Banner, type NoticeTone } from "../ui/notice";
 import { BRAND } from "../../../shared/brand";
+import type { HomeLandingGateMode } from "../../../shared/types/productAnalytics";
+import { captureWebNoMachineCtaClicked, captureWebNoMachineHomeSeen } from "../home/homeAnalytics";
 
 // ---------------------------------------------------------------------------
 // What the hosted welcome surface says when it has no machines to list, and
@@ -110,9 +112,25 @@ const ZERO_MACHINES_LOOK: Record<
   unavailable: { tone: "error", icon: <CloudSlash size={13} weight="fill" /> },
 };
 
-export function WebZeroMachines({ notice }: { notice: WebZeroMachinesNotice }) {
+export function WebZeroMachines({
+  notice,
+  projectCount = 0,
+  freeGithubGateMode = "unknown",
+}: {
+  notice: WebZeroMachinesNotice;
+  projectCount?: number;
+  freeGithubGateMode?: HomeLandingGateMode;
+}) {
   const look = ZERO_MACHINES_LOOK[notice.kind];
   const lines = [notice.detail, notice.reassurance].filter((line): line is string => Boolean(line));
+  useEffect(() => {
+    captureWebNoMachineHomeSeen({
+      surface: `notice_${notice.kind}`,
+      hasProjects: projectCount > 0,
+      projectCount,
+      freeGithubGateMode,
+    });
+  }, [freeGithubGateMode, notice.kind, projectCount]);
   return (
     <Banner
       testId="ade-web-machines-empty"
@@ -134,7 +152,10 @@ export function WebZeroMachines({ notice }: { notice: WebZeroMachinesNotice }) {
         actions: notice.action
           ? [{
               label: notice.action.label,
-              onClick: notice.action.onSelect,
+              onClick: () => {
+                captureWebNoMachineCtaClicked("notice_action");
+                notice.action?.onSelect();
+              },
               busy: notice.action.busy,
             }]
           : undefined,

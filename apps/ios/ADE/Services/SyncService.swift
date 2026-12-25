@@ -22941,7 +22941,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     attachments: [AgentChatFileRef]? = nil,
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil,
-    includeThreadComments: Bool = false,
+    sendingThreadComments: SendingThreadCommentsToken? = nil,
     compactFirst: Bool? = nil,
     cloudFiles: [CloudQueuedFile] = [],
     cloudPicks: CloudChatPicks? = nil,
@@ -22970,13 +22970,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // Only a composer send that shows pending comments sets this; the key is
     // left out otherwise so older hosts see the payload they always did.
     if let compactFirst { args["compactFirst"] = compactFirst }
-    if includeThreadComments {
+    let includeThreadComments = sendingThreadComments != nil
+    if let sendingThreadComments {
       args["includeThreadComments"] = true
-      let guestPicks = guestCommentsForNextSend(sessionId: sessionId)
+      let guestPicks = guestCommentsForNextSend(sendingThreadComments)
       if !guestPicks.isEmpty {
         args["includeGuestComments"] = guestPicks.map { ["id": $0.id, "revision": $0.revision] }
       }
-      let excludedClientIds = threadCommentClientIdsToExclude(sessionId: sessionId)
+      let excludedClientIds = threadCommentClientIdsToExclude(sendingThreadComments)
       if !excludedClientIds.isEmpty {
         args["excludeThreadCommentClientIds"] = excludedClientIds
       }
@@ -23614,12 +23615,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     text: String,
     attachments: [AgentChatFileRef]? = nil,
     dispatchMode: String? = nil,
-    includeThreadComments: Bool = false
+    sendingThreadComments: SendingThreadCommentsToken? = nil
   ) async throws -> SyncChatMessageDelivery {
     let scope = chatCommandScope(for: sessionId)
-    let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
-    let guestPicks = includeThreadComments ? guestCommentsForNextSend(sessionId: sessionId) : []
-    let excludedClientIds = includeThreadComments ? threadCommentClientIdsToExclude(sessionId: sessionId) : []
+    let commentThread = sendingThreadComments == nil ? nil : chatThreadKey(for: sessionId)
+    let guestPicks = sendingThreadComments.map { guestCommentsForNextSend($0) } ?? []
+    let excludedClientIds = sendingThreadComments.map { threadCommentClientIdsToExclude($0) } ?? []
     let response = try await sendChatCommand(
       action: chatActionName("chat.steer", sessionId: sessionId),
       payload: AgentChatSteerRequest(
@@ -23627,7 +23628,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         text: text,
         attachments: attachments,
         dispatchMode: dispatchMode,
-        includeThreadComments: includeThreadComments ? true : nil,
+        includeThreadComments: sendingThreadComments == nil ? nil : true,
         includeGuestComments: guestPicks.isEmpty ? nil : guestPicks,
         excludeThreadCommentClientIds: excludedClientIds.isEmpty ? nil : excludedClientIds
       ),

@@ -37,6 +37,7 @@ export type MachineDesktopPhysicalGeometry = {
   scale: number | null;
   name: string | null;
   locked: boolean;
+  accessibilityGranted?: boolean;
 };
 
 export type MachineDesktopPhysicalDeps = {
@@ -105,12 +106,6 @@ const ENDED_REASONS: Record<string, MachineDesktopEndedReason> = {
   target_lost: "target_lost",
 };
 
-/** The driver's modifier names. A name it would silently drop changes the key, so those refuse. */
-const MODIFIER_NAMES: Record<string, string> = {
-  cmd: "cmd", command: "cmd", win: "cmd", super: "cmd",
-  ctrl: "ctrl", control: "ctrl", alt: "alt", opt: "alt", option: "alt", shift: "shift",
-};
-
 function translated(error: unknown): unknown {
   if (!(error instanceof PhysicalDriverError)) return error;
   return new MachineDesktopError(DRIVER_CODES[error.code] ?? error.code, error.message);
@@ -130,6 +125,7 @@ function geometryOf(result: Record<string, unknown>): MachineDesktopPhysicalGeom
     scale: typeof result.scale === "number" ? result.scale : null,
     name: typeof result.name === "string" ? result.name : null,
     locked: result.locked === true,
+    ...(typeof result.accessibilityGranted === "boolean" ? { accessibilityGranted: result.accessibilityGranted } : {}),
   };
 }
 
@@ -155,18 +151,27 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
   let watch: unknown = null;
   let requesting = false;
   let retryPromptAt = 0;
-  let missingAccessibility = false;
+  // Fallback for older helpers that omit Accessibility from live geometry.
+  let accessibilityGranted = false;
   let probe: { at: number; result: Promise<Record<string, unknown>> } | null = null;
   let onEnded: (id: string, reason: MachineDesktopEndedReason, message: string | null) => void = () => {};
   let onChanged: (id: string, geometry: MachineDesktopPhysicalGeometry) => void = () => {};
 
   const windows = deps.platform === "win32";
+  // The Windows helper treats cmd as Ctrl for common shortcuts like Copy.
+  // The system key (Win+D, etc.) must stay distinct.
+  const systemKey = windows ? "win" : "cmd";
+  const modifierNames: Record<string, string> = {
+    cmd: "cmd", command: "cmd", win: systemKey, super: systemKey, meta: systemKey,
+    ctrl: "ctrl", control: "ctrl", alt: "alt", opt: "alt", option: "alt", shift: "shift",
+  };
   const supported = () => (deps.platform === "darwin" || windows) && deps.available();
   const requireSupported = (): void => {
     if (!supported()) refuse(CODES.physicalUnsupported, unsupportedReason());
   };
 
   const currentConsent = () => effectivePhysicalConsent(deps.consent(), deps.signedInUserId);
+  const hasAccessibility = () => windows || (live?.geometry.accessibilityGranted ?? accessibilityGranted);
 
   const requireConsent = (control = false): MachineDesktopPhysicalConsent => {
     const consent = currentConsent();
@@ -336,7 +341,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       try {
         await queued(session, async () => {
           if (session.streaming) return syncCursor(session);
-          const fit = requireConsent().control ? session.fit : undefined;
+          const fit = requireConsent().control && hasAccessibility() ? session.fit : undefined;
           try {
             const started = await send(session, "physical.stream.start", fit ? { fit } : {});
             session.geometry = geometryOf(started);
@@ -558,9 +563,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
         ...on, fitSupported: true as const,
         ...(!windows && hello.liveFitSupported === true ? { liveFitSupported: true as const } : {}),
       } : on;
+      // A retry immediately after unlocking or returning to the console must see the change.
+      if (probe === currentProbe && (hello.locked !== false || (windows && hello.inConsoleSession !== true))) probe = null;
       if (windows) {
-        // A retry immediately after unlocking or returning to the console must see the change.
-        if (probe === currentProbe && (hello.inConsoleSession !== true || hello.locked !== false)) probe = null;
         if (hello.inConsoleSession !== true) {
           return { ...on, control: false, targets: [], reason: "DAEX is running in a disconnected or remote session. Open DAEX on this PC’s console." };
         }
@@ -569,10 +574,11 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       }
       const permissions = (hello.permissions ?? {}) as { screenRecording?: unknown; accessibility?: unknown };
       if (hello.locked !== false) return { ...on, control: false, targets: [], reason: "That Mac is locked. Unlock it at the Mac first." };
-      missingAccessibility = permissions.accessibility !== "granted";
+      const needsAccessibility = permissions.accessibility !== "granted";
+      if (probe === currentProbe) accessibilityGranted = !needsAccessibility;
       const missingPermissions: NonNullable<MachineDesktopPhysicalCapability["missingPermissions"]> = [];
       if (permissions.screenRecording !== "granted") missingPermissions.push("screenRecording");
-      if (on.control && missingAccessibility) missingPermissions.push("accessibility");
+      if (on.control && needsAccessibility) missingPermissions.push("accessibility");
       if (missingPermissions.length) {
         // A new helper sees newly granted Screen Recording. Do not cache a denial through the phone's retry window.
         if (probe === currentProbe) probe = null;
@@ -698,7 +704,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     liveDrag: (id: string): boolean => live?.id === id && live.fullDisplay && live.streaming && live.driver.liveDrag === true,
     canSetCursor: (id: string): boolean => live?.id === id && live.driver.canSetCursor === true,
 
-    viewOnly: (): boolean => missingAccessibility || currentConsent()?.control !== true,
+    viewOnly: (): boolean => !hasAccessibility() || currentConsent()?.control !== true,
 
     /** The session is still shared: its helper has not ended or begun to. */
     isLive: (id: string): boolean => Boolean(live && live.id === id && !live.ended && !live.ending),
@@ -757,12 +763,20 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       } catch (error) {
         throw translated(error);
       }
+      if (live) {
+        await driver.close();
+        refuse(CODES.sessionLimit, "This computer's screen is already shared. Open that session, or stop it first.");
+      }
+      // A previous capability probe may predate a grant, or still be in flight.
+      probe = null;
+      const permissions = driver.initialHello?.permissions as { accessibility?: unknown } | undefined;
+      if (!windows && permissions) accessibilityGranted = permissions.accessibility === "granted";
       const session: Live = {
         id: args.id,
         accountOwnerUserId,
         driver,
         fullDisplay: args.target.type === "display",
-        fit: args.target.type === "display" && !missingAccessibility && currentConsent()?.control ? args.fit : undefined,
+        fit: args.target.type === "display" && hasAccessibility() && currentConsent()?.control ? args.fit : undefined,
         geometry: { width: 0, height: 0, scale: null, name: null, locked: false },
         lease: null,
         owners: new Map(),
@@ -778,10 +792,6 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
         ending: false,
         ended: false,
       };
-      if (live) {
-        await driver.close();
-        refuse(CODES.sessionLimit, "This computer's screen is already shared. Open that session, or stop it first.");
-      }
       live = session;
       driver.onEvent((event) => {
         if (session.ended) return;
@@ -798,8 +808,13 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           if (windows && session.displayMode && (event.displayMode === "shared" || session.geometry.locked)) {
             session.displayMode = "shared";
           }
+          const granted = session.geometry.accessibilityGranted;
+          if (!windows && granted !== undefined && granted !== accessibilityGranted) {
+            accessibilityGranted = granted;
+            probe = null;
+          }
           if (wasLocked !== session.geometry.locked) {
-            if (windows) probe = null;
+            probe = null;
             session.lockGeneration++;
             if (session.geometry.locked) {
               for (const reader of session.readers) {
@@ -811,8 +826,8 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
               void session.driver.request("physical.stream.keyframe").catch(() => undefined);
             }
           }
-          // The helper drops its lease when the computer locks; so does this side.
-          if (session.geometry.locked) {
+          // Mirror the helper's lease loss on lock or Accessibility revocation.
+          if (session.geometry.locked || session.geometry.accessibilityGranted === false) {
             session.lease = null;
             session.localCursor = null;
           }
@@ -876,7 +891,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       const session = requireLive(String(args.laneId));
       if (kind !== "releaseInput") requireConsent(true);
       const { laneId: _laneId, controllerId, mode: _mode, silent: _silent, modifiers, ...fields } = args;
-      const names = (modifiers as string[] | undefined)?.map((name) => MODIFIER_NAMES[name]
+      const names = (modifiers as string[] | undefined)?.map((name) => modifierNames[name]
         ?? refuse(CODES.invalidArgs, `This computer cannot press '${name}' from here.`));
       return await send(session, "physical.input", {
         ...fields,

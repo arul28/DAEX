@@ -6,6 +6,7 @@ import { withChatPin } from "./chatMachinePin";
 import { attachmentMachine } from "./draftAttachmentSources";
 import { copyDraftAttachmentsToMachine } from "./draftAttachmentTransfer";
 import { hasHeldAttachments, isHeldAttachmentPath, stageHeldAttachments } from "./heldChatAttachments";
+import { GUEST_COMMENT_CHANGED_NOT_SENT, isThreadCommentRevisionChanged } from "./threadCommentErrors";
 import { threadCommentsHeldOnDevice } from "./threadCommentsHeldOnDevice";
 import { handOverHeldThreadComments } from "./threadCommentsSend";
 import { BRAND } from "../../../shared/brand";
@@ -21,6 +22,7 @@ function notReached(what: "files" | "comments", machineName: string | null | und
   const reason = stripElectronErrorWrapper(error instanceof Error ? error.message : String(error));
   console.warn(`[chat] ${what} for a send did not reach the chat's machine`, reason);
   if (reason.includes(SAVED_CHAT_COMPUTER_GONE_MESSAGE)) return new Error(`Not sent. ${SAVED_CHAT_COMPUTER_GONE_MESSAGE}`);
+  if (isThreadCommentRevisionChanged(error)) return new Error(GUEST_COMMENT_CHANGED_NOT_SENT);
   const machine = machineName?.trim() || "the chat's computer";
   return new Error(what === "files"
     ? `Not sent. ${BRAND.NAME} couldn't copy your files to ${machine}. Your message and files are still in the box, so press Send to try again.`
@@ -177,7 +179,7 @@ export async function prepareDeviceHeldForSend(args: {
 
   if (sessionId && (args.carriesComments || !args.machineRests) && threadCommentsHeldOnDevice(sessionId)) {
     try {
-      await handOverHeldThreadComments(sessionId, pin, api.threadComments, onSendMachine);
+      await handOverHeldThreadComments(sessionId, api.threadComments, onSendMachine);
     } catch (error) {
       throw notReached("comments", args.machineName, error);
     }

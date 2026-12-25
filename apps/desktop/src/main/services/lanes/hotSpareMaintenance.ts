@@ -2,19 +2,23 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
 import { runGit } from "../git/git";
+import { cleanupAbandonedTempFiles } from "../state/durableFile";
 import {
-  acquireExclusiveLockFile,
+  holdLockFile,
   isHotSparePoolInPlace,
-  isLockFileStale,
   isPathInsideHotSparePool,
   isSpareSlotId,
+  laneIdOfManifest,
+  MANIFEST_WRITING_SUFFIX,
+  manifestWriter,
   quarantineAndRemoveDir,
   readSpareSlotMeta,
   removeGitAdminDirSafe,
+  removeStaleLockFile,
   STALE_CLAIM_LOCK_MS,
 } from "./hotSpareFs";
 import { findOwnWorktreeRecord, removeLaneTrashInBackground } from "./laneFolderRemoval";
-import type { HotSparePoolConfig, SpareSlotMeta } from "./hotSparePool";
+import type { HotSparePoolConfig, LaneSpareProvenance, SpareSlotMeta } from "./hotSparePool";
 
 /**
  * Startup recovery sweep and periodic maintenance for the hot-spare pool:
@@ -24,7 +28,7 @@ import type { HotSparePoolConfig, SpareSlotMeta } from "./hotSparePool";
  * - Sweeps `.spare-pool/quarantine/`.
  * - Evicts idle spares older than `maxIdleMs`, spares when free disk drops below
  *   `minFreeDiskBytes`, or excess spares beyond `targetCount`.
- * - Prunes stale lane-manifests for deleted lanes.
+ * - Prunes stale lane-manifests for deleted lanes, and those a crash left for the others.
  */
 
 export type HotSpareMaintenanceResult = {
@@ -41,6 +45,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   slotsDir: string;
   manifestsDir: string;
   laneManifestsDir: string;
+  recycleIndexDir: string;
   quarantineDir: string;
   warmLockPath: string;
   config: Required<HotSparePoolConfig>;
@@ -48,6 +53,8 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   renameSyncFn: (src: string, dst: string) => void;
   getFreeDiskBytesFn: (dirPath: string) => Promise<number | null>;
   listActiveLaneIds?: () => Set<string>;
+  /** The lane's record, or null when there is none that can be used. */
+  getLaneProvenance: (laneId: string) => LaneSpareProvenance | null;
   logger: Logger;
 }): Promise<HotSpareMaintenanceResult> {
   const {
@@ -57,6 +64,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     slotsDir,
     manifestsDir,
     laneManifestsDir,
+    recycleIndexDir,
     quarantineDir,
     warmLockPath,
     config,
@@ -64,6 +72,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     renameSyncFn,
     getFreeDiskBytesFn,
     listActiveLaneIds,
+    getLaneProvenance,
     logger,
   } = args;
 
@@ -96,10 +105,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
   }
 
   // 1. Clean stale warm.lock.
-  if (fs.existsSync(warmLockPath) && isLockFileStale(warmLockPath, STALE_CLAIM_LOCK_MS)) {
-    fs.rmSync(warmLockPath, { force: true });
-    result.cleanedLocks += 1;
-  }
+  if (removeStaleLockFile(warmLockPath)) result.cleanedLocks += 1;
 
   // 2. Clean stale claim locks and inspect slot entries.
   const validAdminIds = new Set<string>();
@@ -116,9 +122,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     const activeLockedSlotIds = new Set<string>();
     for (const entry of entries) {
       if (entry.isFile() && entry.name.endsWith(".claim.lock")) {
-        const lockPath = path.join(slotsDir, entry.name);
-        if (isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS)) {
-          fs.rmSync(lockPath, { force: true });
+        if (removeStaleLockFile(path.join(slotsDir, entry.name))) {
           result.cleanedLocks += 1;
         } else {
           activeLockedSlotIds.add(entry.name.slice(0, -".claim.lock".length));
@@ -216,16 +220,8 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     const isExcess = !config.enabled || remainingReady > config.targetCount;
     if (!isIdleExpired && !lowDisk && !isExcess) continue;
 
-    const lockPath = slotClaimLockPath(slot.slotId);
-    if (
-      !acquireExclusiveLockFile(
-        lockPath,
-        { pid: process.pid, claimedAt: new Date().toISOString(), laneId: "evict", targetWorktreePath: "" },
-        platform,
-      )
-    ) {
-      continue;
-    }
+    const lock = holdLockFile(slotClaimLockPath(slot.slotId), { laneId: "evict" }, platform);
+    if (!lock) continue;
     try {
       if (commonGitDir) removeGitAdminDirSafe(commonGitDir, slot.gitWorktreeId);
       quarantineAndRemoveDir(slotDirPath(slot.slotId), quarantineDir, `${slot.slotId}-evict`, renameSyncFn, logger);
@@ -238,7 +234,7 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
         reason: !config.enabled ? "disabled" : lowDisk ? "low-disk" : isIdleExpired ? "idle-expired" : "excess",
       });
     } finally {
-      fs.rmSync(lockPath, { force: true });
+      lock.release();
     }
   }
 
@@ -253,18 +249,49 @@ export async function runHotSpareRecoveryAndMaintenance(args: {
     }
   }
 
-  // 6. Prune stale lane-manifests for lanes no longer in DB.
-  if (listActiveLaneIds && fs.existsSync(laneManifestsDir)) {
+  // 6. Prune stale lane-manifests: those of lanes no longer in DB, and old ones that their lane's record doesn't name.
+  const isLeftBehind = (laneId: string, name: string): boolean => {
+    if (laneIdOfManifest(name) === null) return false;
+    const file = path.join(laneManifestsDir, name);
+    if (name.endsWith(MANIFEST_WRITING_SUFFIX)) return manifestWriter(file.slice(0, -MANIFEST_WRITING_SUFFIX.length)) === "gone";
+    if (Date.now() - fs.statSync(file).mtimeMs <= STALE_CLAIM_LOCK_MS || manifestWriter(file) === "alive") return false;
+    // Read only after the marker: its writer removes that once the record names the manifest.
+    // Without a record nothing says which one is in use.
+    const provenance = getLaneProvenance(laneId);
+    return provenance !== null && provenance.depManifestFile !== name;
+  };
+  /**
+   * The deleted lanes that a worker, also one of another process, makes a spare of now: it still needs their files.
+   * It has its lock from before the lane leaves the database until it has removed them. Throws when a lock can't be read.
+   */
+  const lanesBeingRecycled = (): Set<string> => {
+    const locks = fs.existsSync(slotsDir) ? fs.readdirSync(slotsDir).filter((name) => name.endsWith(".claim.lock")) : [];
+    return new Set(locks.flatMap((name) => {
+      try {
+        const { laneId } = JSON.parse(fs.readFileSync(path.join(slotsDir, name), "utf8")) as { laneId?: unknown };
+        return typeof laneId === "string" && laneId.startsWith("recycle:") ? [laneId.slice("recycle:".length)] : [];
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
+        throw error;
+      }
+    }));
+  };
+  cleanupAbandonedTempFiles(laneManifestsDir);
+  const laneOfRecord = (name: string): string | null => /^(.+)\.meta\.json$/.exec(name)?.[1] ?? laneIdOfManifest(name);
+  const laneOfIndex = (name: string): string | null => /^(.+)\.index$/.exec(name)?.[1] ?? null;
+  for (const [dir, laneOf] of [[laneManifestsDir, laneOfRecord], [recycleIndexDir, laneOfIndex]] as const) {
+    if (!listActiveLaneIds || !fs.existsSync(dir)) continue;
     try {
       const activeIds = listActiveLaneIds();
-      for (const name of fs.readdirSync(laneManifestsDir)) {
-        const laneId = name.endsWith(".meta.json")
-          ? name.slice(0, -".meta.json".length)
-          : name.endsWith(".dep-manifest.json")
-            ? name.slice(0, -".dep-manifest.json".length)
-            : null;
-        if (laneId && !activeIds.has(laneId)) {
-          fs.rmSync(path.join(laneManifestsDir, name), { force: true });
+      // Only after the lanes: one that is no longer among them has its lock already.
+      const recycled = lanesBeingRecycled();
+      for (const name of fs.readdirSync(dir)) {
+        const laneId = laneOf(name);
+        if (!laneId || recycled.has(laneId)) continue;
+        try {
+          if (!activeIds.has(laneId) || (dir === laneManifestsDir && isLeftBehind(laneId, name))) fs.rmSync(path.join(dir, name), { force: true });
+        } catch {
+          // A program holds it: the next maintenance tries again.
         }
       }
     } catch {

@@ -247,7 +247,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   const longPressAt = async (laneId: string, x: number, y: number, durationMs: number) => {
     const serial = deps.liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
     invalidateUi(laneId);
-    if (serial && deps.streams.hasDisplaySize(serial)) {
+    if (serial && await deps.streams.touchReady(serial)) {
       const gesture = await deps.streams.prepareTouch(serial).catch(asStreamFailure);
       let downSent = false;
       try {
@@ -566,7 +566,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         atMs: Date.now(), seconds: (DRAG_HOLD_MS + durationMs) / 1000, source: args.source,
       });
       const serial = deps.liveStreamSerial(laneId) ?? await deps.inputSerial(laneId);
-      if (serial && deps.streams.hasDisplaySize(serial)) {
+      if (serial && await deps.streams.touchReady(serial)) {
         // Hold first, so the item lifts (a list reorder, an icon), then move with deadline pacing.
         const gesture = await deps.streams.prepareTouch(serial).catch(asStreamFailure);
         let downSent = false;

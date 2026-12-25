@@ -52,7 +52,7 @@ import {
   settledRoomFor,
 } from "../../shared/sessionPagination";
 import { readWorkHistoryPage, type WorkHistoryCursor } from "../lib/workHistoryPage";
-import { sameSessionWorkGroupValue } from "../lib/sessionListCache";
+import { sameSessionWorkGroupValue, setSessionWorkGroups, withSessionWorkGroups } from "../lib/sessionListCache";
 import type { SessionWorkGroup } from "../../shared/workGroups";
 import { isHiddenFromWork } from "../../shared/types/sessions";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
@@ -118,6 +118,13 @@ import {
   type RemoteReadTier,
 } from "./machineReadTimeout";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
+import {
+  applyHeldWorkGroup,
+  holdWorkGroups,
+  type HeldWorkGroup,
+  type WorkGroupChanges,
+  type WorkGroupHoldState,
+} from "./workGroupWrites";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
@@ -1396,11 +1403,7 @@ function applyPendingForeignPins(
 }
 
 /** A Workstream Group change shown before its foreign write lands, per binding and session id. */
-const pendingForeignWorkGroupsByBinding = new Map<
-  string,
-  Map<string, { workGroup: SessionWorkGroup | null; expiresAtMs: number; writing: boolean }>
->();
-const FOREIGN_PENDING_WORK_GROUP_TTL_MS = 15_000;
+const pendingForeignWorkGroupsByBinding = new Map<string, Map<string, HeldWorkGroup>>();
 
 /**
  * Show a Workstream Group assignment/ungroup/dissolve on another machine's rows
@@ -1408,63 +1411,35 @@ const FOREIGN_PENDING_WORK_GROUP_TTL_MS = 15_000;
  */
 export function patchCrossMachineSessionsWorkGroup(
   binding: OpenProjectBinding,
-  updates: ReadonlyMap<string, SessionWorkGroup | null>,
-  options: { writing?: boolean; clearPending?: boolean } = {},
-): string | null {
-  if (updates.size === 0) return null;
-  const writing = options.writing === true;
-  const clearPending = options.clearPending === true;
-  const held = clearPending
-    ? pendingForeignWorkGroupsByBinding.get(binding.key)
-    : (pendingForeignWorkGroupsByBinding.get(binding.key) ?? new Map());
-  const expiresAtMs = Date.now() + FOREIGN_PENDING_WORK_GROUP_TTL_MS;
-  const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
-  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
-  const older = olderSettledForeignSessionsByBinding.get(binding.key);
+  changes: WorkGroupChanges,
+  state: WorkGroupHoldState,
+): void {
+  if (changes.size === 0) return;
+  const held = pendingForeignWorkGroupsByBinding.get(binding.key) ?? new Map<string, HeldWorkGroup>();
+  holdWorkGroups(held, changes, state, Date.now());
+  if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
+  else pendingForeignWorkGroupsByBinding.set(binding.key, held);
 
-  for (const [id, workGroup] of updates) {
-    if (clearPending) {
-      held?.delete(id);
-    } else {
-      held?.set(id, { workGroup, expiresAtMs, writing });
-    }
+  const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
+  for (const [id, workGroup] of changes) {
     const entry = optimistic?.get(id);
     if (entry && !sameSessionWorkGroupValue(entry.session.workGroup, workGroup)) {
       optimistic?.set(id, { ...entry, session: { ...entry.session, workGroup } });
     }
-    const hydratedRow = hydrated?.get(id);
-    if (hydratedRow && !sameSessionWorkGroupValue(hydratedRow.workGroup, workGroup)) {
-      hydrated?.set(id, { ...hydratedRow, workGroup });
-    }
-    const olderRow = older?.get(id);
-    if (olderRow && !sameSessionWorkGroupValue(olderRow.workGroup, workGroup)) {
-      older?.set(id, { ...olderRow, workGroup });
-    }
   }
-  if (held) {
-    if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
-    else pendingForeignWorkGroupsByBinding.set(binding.key, held);
-  }
+  setSessionWorkGroups(hydratedForeignSessionsByBinding.get(binding.key), changes);
+  setSessionWorkGroups(olderSettledForeignSessionsByBinding.get(binding.key), changes);
 
   const store = rootAppStoreApi.getState();
   const existing = machineEntryForBinding(store, binding);
-  if (!existing) return null;
-  let changed = false;
-  const sessions = existing.sessions.map((session) => {
-    if (!updates.has(session.id)) return session;
-    const nextGroup = updates.get(session.id) ?? null;
-    if (sameSessionWorkGroupValue(session.workGroup, nextGroup)) return session;
-    changed = true;
-    return { ...session, workGroup: nextGroup };
+  if (!existing) return;
+  const sessions = withSessionWorkGroups(existing.sessions, changes);
+  if (sessions === existing.sessions) return;
+  store.mergeCrossMachineLanes({
+    machineId: existing.machineId,
+    machineName: existing.machineName,
+    sessions,
   });
-  if (changed) {
-    store.mergeCrossMachineLanes({
-      machineId: existing.machineId,
-      machineName: existing.machineName,
-      sessions,
-    });
-  }
-  return existing.machineId;
 }
 
 /** Keep a Workstream Group change the person just made over a stale foreign read. */
@@ -1476,18 +1451,13 @@ function applyPendingForeignWorkGroups(
   const held = pendingForeignWorkGroupsByBinding.get(binding.key);
   if (!held?.size) return sessions;
   for (const [id, entry] of held) {
-    if (!entry.writing && entry.expiresAtMs <= nowMs) held.delete(id);
+    if (entry.expiresAtMs <= nowMs) held.delete(id);
   }
   let changed = false;
   const next = sessions.map((session) => {
-    const entry = held.get(session.id);
-    if (!entry) return session;
-    if (sameSessionWorkGroupValue(session.workGroup, entry.workGroup)) {
-      if (!entry.writing) held.delete(session.id);
-      return session;
-    }
-    changed = true;
-    return { ...session, workGroup: entry.workGroup };
+    const shown = applyHeldWorkGroup(held, session, nowMs);
+    if (shown !== session) changed = true;
+    return shown;
   });
   if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
   return changed ? next : sessions;

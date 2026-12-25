@@ -208,7 +208,7 @@ export const LANE_SHARE_GUEST_COMMANDS: Readonly<Record<string, LaneShareGuestCo
   "chat.createThreadComment": {
     scope: "session",
     kinds: CHAT,
-    args: ["messageKey", "messageExcerpt", "anchor", "body"],
+    args: ["messageKey", "messageExcerpt", "anchor", "body", "clientId"],
     needs: (rights) => rights.speak.comment,
     kind: "write",
   },

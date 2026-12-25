@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { updateCredentialKeySync } from "../../../shared/updateCredentialKey";
+import { updateCredentialKeyAsync } from "../../../shared/updateCredentialKey";
 import type {
   GitHubAppDeviceAuthPollResult,
   GitHubAppDeviceAuthStartResult,
@@ -413,13 +413,13 @@ export function createGitHubAppUserAuthService(args: {
 
   /**
    * Applies `mutator` to the stored credential as one step, and returns what the
-   * mutator decided. `updateCredentialKeySync` holds the ladder: a store with no
-   * atomic update degrades to a plain read-modify-write, still correct inside
-   * one process, and the only stores without one are process-local ones.
+   * mutator decided. `updateCredentialKeyAsync` uses the store's non-blocking
+   * `updateKeyAsync` when available (avoiding synchronous lock/rename waits on
+   * the event loop) and degrades cleanly to the sync ladder for simpler stores.
    */
-  const updateStoredAuth = <T>(
+  const updateStoredAuth = async <T>(
     mutator: (stored: StoredAppUserAuth) => { next: StoredAppUserAuth | null | undefined; result: T },
-  ): T => {
+  ): Promise<T> => {
     let result!: T;
     const parseCurrent = (current: string | null): StoredAppUserAuth => {
       if (!current?.trim()) return { token: null, refresh: emptyLedger() };
@@ -438,7 +438,6 @@ export function createGitHubAppUserAuthService(args: {
       result = decision.result;
       if (decision.next === undefined) return undefined;
       if (decision.next === null) return null;
-      appUserTokenMemory = decision.next;
       return serializeStoredAppUserAuth(decision.next);
     };
     const store = args.credentialStore;
@@ -448,7 +447,7 @@ export function createGitHubAppUserAuthService(args: {
       return decision.result;
     }
     try {
-      updateCredentialKeySync(store, GITHUB_APP_USER_TOKEN_KEY, applyRaw);
+      await updateCredentialKeyAsync(store, GITHUB_APP_USER_TOKEN_KEY, applyRaw);
       return result;
     } catch (error) {
       args.logger.warn("github.app_user_token_write_failed", {
@@ -559,7 +558,7 @@ export function createGitHubAppUserAuthService(args: {
    * backoff gates are judged here for the same reason, and so that one turn of
    * the wait loop costs one locked read instead of two.
    */
-  const acquireRefreshLease = (): RefreshLeaseAttempt =>
+  const acquireRefreshLease = (): Promise<RefreshLeaseAttempt> =>
     updateStoredAuth<RefreshLeaseAttempt>((stored) => {
       const nowMs = now();
       const leaseHolderId = coordinatorFor(storeIdentity).leaseHolderId;
@@ -627,7 +626,7 @@ export function createGitHubAppUserAuthService(args: {
   const persistRefreshSuccess = (
     refreshed: GitHubAppUserTokenRecord,
     postedRefreshToken: string | null,
-  ): PersistedRefreshSuccess =>
+  ): Promise<PersistedRefreshSuccess> =>
     updateStoredAuth<PersistedRefreshSuccess>((stored) => {
       if (!stored.token || stored.token.refreshToken !== postedRefreshToken) {
         // Only this process ever saw the rotated token, so a stored record
@@ -666,7 +665,7 @@ export function createGitHubAppUserAuthService(args: {
     failure: StoredRefreshFailure,
     dead: boolean,
     postedRefreshToken: string | null,
-  ): PersistedRefreshFailure =>
+  ): Promise<PersistedRefreshFailure> =>
     updateStoredAuth<PersistedRefreshFailure>((stored) => {
       if (!stored.token || stored.token.refreshToken !== postedRefreshToken) {
         return {
@@ -722,7 +721,7 @@ export function createGitHubAppUserAuthService(args: {
    * record an outcome — a credential-store write that throws, most of all —
    * makes every other process wait out the full minute for nothing.
    */
-  const releaseRefreshLease = (): void => {
+  const releaseRefreshLease = (): Promise<void> =>
     updateStoredAuth<void>((stored) => {
       if (
         !stored.token
@@ -738,7 +737,6 @@ export function createGitHubAppUserAuthService(args: {
         result: undefined,
       };
     });
-  };
 
   /**
    * Hands the lease back on a path that has no outcome to report.
@@ -747,9 +745,9 @@ export function createGitHubAppUserAuthService(args: {
    * second store failure over the first one helps nobody. The lease expires on
    * its own, so this is about latency, not correctness.
    */
-  const releaseRefreshLeaseQuietly = (): void => {
+  const releaseRefreshLeaseQuietly = async (): Promise<void> => {
     try {
-      releaseRefreshLease();
+      await releaseRefreshLease();
     } catch {
       // Deliberately silent; see above.
     }
@@ -770,14 +768,14 @@ export function createGitHubAppUserAuthService(args: {
     storedRefreshToken: string,
   ): Promise<PersistedRefreshSuccess> => {
     try {
-      return persistRefreshSuccess(refreshed, storedRefreshToken);
+      return await persistRefreshSuccess(refreshed, storedRefreshToken);
     } catch (error) {
       args.logger.warn("github.app_user_token_refresh_persist_retried", {
         error: error instanceof Error ? error.message : String(error),
         userLogin: refreshed.userLogin,
       });
       await args.credentialStore?.waitUntilWritable?.(GITHUB_APP_USER_TOKEN_KEY);
-      return persistRefreshSuccess(refreshed, storedRefreshToken);
+      return await persistRefreshSuccess(refreshed, storedRefreshToken);
     }
   };
 
@@ -893,7 +891,7 @@ export function createGitHubAppUserAuthService(args: {
           : error,
       );
       const stamped = stampFailure(failure);
-      const persisted = persistRefreshFailure(stamped, failure.dead, storedRefreshToken);
+      const persisted = await persistRefreshFailure(stamped, failure.dead, storedRefreshToken);
       ledgerWritten = true;
       args.logger.warn("github.app_user_token_refresh_failed", {
         error: failure.message,
@@ -915,7 +913,7 @@ export function createGitHubAppUserAuthService(args: {
         : blockedError(persisted.notBeforeAt, stamped);
     } finally {
       clearTimeout(requestTimer);
-      if (!ledgerWritten && !holdLeaseForUnpersisted) releaseRefreshLeaseQuietly();
+      if (!ledgerWritten && !holdLeaseForUnpersisted) await releaseRefreshLeaseQuietly();
     }
   };
 
@@ -973,7 +971,7 @@ export function createGitHubAppUserAuthService(args: {
       if (!persisted.written) {
         // The store holds a different credential now — a sign-out or a finished
         // device flow. That decision is newer than this held-back record.
-        releaseRefreshLeaseQuietly();
+        await releaseRefreshLeaseQuietly();
         return { action: "serve", record: serveCurrentStoredAuth() };
       }
       args.logger.info("github.app_user_token_refresh_repersisted", {
@@ -987,11 +985,11 @@ export function createGitHubAppUserAuthService(args: {
       // already reported the failure.
     }
     if (isAccessTokenFresh(pending.record, now())) {
-      releaseRefreshLeaseQuietly();
+      await releaseRefreshLeaseQuietly();
       return { action: "serve", record: pending.record };
     }
     if (!hasUsableRefreshToken(pending.record, now())) {
-      releaseRefreshLeaseQuietly();
+      await releaseRefreshLeaseQuietly();
       throw needsReauthError(null);
     }
     return { action: "post", record: pending.record, storedRefreshToken };
@@ -1004,7 +1002,7 @@ export function createGitHubAppUserAuthService(args: {
    */
   const refreshUnderLease = async (): Promise<GitHubAppUserTokenRecord> => {
     for (let attempt = 0; attempt <= LEASE_POLL_MAX_ATTEMPTS; attempt += 1) {
-      const lease = acquireRefreshLease();
+      const lease = await acquireRefreshLease();
       if (lease.outcome === "fresh") return lease.record;
       if (lease.outcome === "acquired") {
         const recovery = await recoverUnpersistedRefresh(lease.record);
@@ -1110,73 +1108,73 @@ export function createGitHubAppUserAuthService(args: {
   ): Promise<AppUserAuthHandOverOutcome> => {
     const coordinator = coordinatorFor(storeIdentity);
     if (coordinator.inFlight || coordinator.handingOver) return "held";
-    type Attempt = { outcome: "missing" | "not_renewable" | "held" } | { outcome: "acquired"; record: UsableRefreshRecord };
-    let attempt: Attempt;
-    try {
-      attempt = updateStoredAuth<Attempt>((stored) => {
-        const nowMs = now();
-        const token = stored.token;
-        if (!token?.accessToken) return { next: undefined, result: { outcome: "missing" } };
-        if (stored.refresh.dead || !hasUsableRefreshToken(token, nowMs)) {
-          return { next: undefined, result: { outcome: "not_renewable" } };
-        }
-        if (leaseActive(stored.refresh.leaseUntil, nowMs) && stored.refresh.leaseHolder !== coordinator.leaseHolderId) {
-          return { next: undefined, result: { outcome: "held" } };
-        }
-        const leaseUntil = new Date(nowMs + REFRESH_LEASE_MS).toISOString();
-        return {
-          next: { token, refresh: { ...stored.refresh, leaseUntil, leaseHolder: coordinator.leaseHolderId } },
-          result: { outcome: "acquired", record: token },
-        };
-      });
-    } catch {
-      return "held";
-    }
-    if (attempt.outcome !== "acquired") return attempt.outcome;
-    const record = attempt.record;
     coordinator.handingOver = true;
-    let decision: "delete" | "keep" = "keep";
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      decision = await Promise.race([
-        handOver(record),
-        new Promise<"keep">((resolve) => {
-          timer = setTimeout(() => resolve("keep"), HAND_OVER_TIMEOUT_MS);
-          timer.unref?.();
-        }),
-      ]);
-    } catch {
-      decision = "keep";
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    try {
-      if (decision === "delete") {
-        let deleted = false;
-        updateStoredAuth<void>((stored) => {
-          if (
-            !stored.token
-            || stored.token.refreshToken !== record.refreshToken
-            || stored.refresh.leaseHolder !== coordinator.leaseHolderId
-          ) {
-            return { next: undefined, result: undefined };
+      type Attempt = { outcome: "missing" | "not_renewable" | "held" } | { outcome: "acquired"; record: UsableRefreshRecord };
+      let attempt: Attempt;
+      try {
+        attempt = await updateStoredAuth<Attempt>((stored) => {
+          const nowMs = now();
+          const token = stored.token;
+          if (!token?.accessToken) return { next: undefined, result: { outcome: "missing" } };
+          if (stored.refresh.dead || !hasUsableRefreshToken(token, nowMs)) {
+            return { next: undefined, result: { outcome: "not_renewable" } };
           }
-          deleted = true;
-          return { next: null, result: undefined };
+          if (leaseActive(stored.refresh.leaseUntil, nowMs) && stored.refresh.leaseHolder !== coordinator.leaseHolderId) {
+            return { next: undefined, result: { outcome: "held" } };
+          }
+          const leaseUntil = new Date(nowMs + REFRESH_LEASE_MS).toISOString();
+          return {
+            next: { token, refresh: { ...stored.refresh, leaseUntil, leaseHolder: coordinator.leaseHolderId } },
+            result: { outcome: "acquired", record: token },
+          };
         });
-        if (deleted) {
-          authEpoch += 1;
-          coordinator.unpersisted = null;
-          deviceFlow.clearSessions();
-          return "handed_over";
+      } catch {
+        return "held";
+      }
+      if (attempt.outcome !== "acquired") return attempt.outcome;
+      const record = attempt.record;
+      let decision: "delete" | "keep" = "keep";
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        decision = await Promise.race([
+          handOver(record),
+          new Promise<"keep">((resolve) => {
+            timer = setTimeout(() => resolve("keep"), HAND_OVER_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } catch {
+        decision = "keep";
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      try {
+        if (decision === "delete") {
+          const deleted = await updateStoredAuth<boolean>((stored) => {
+            if (
+              !stored.token
+              || stored.token.refreshToken !== record.refreshToken
+              || stored.refresh.leaseHolder !== coordinator.leaseHolderId
+            ) {
+              return { next: undefined, result: false };
+            }
+            return { next: null, result: true };
+          });
+          if (deleted) {
+            authEpoch += 1;
+            coordinator.unpersisted = null;
+            deviceFlow.clearSessions();
+            return "handed_over";
+          }
+          return "kept";
         }
+        await releaseRefreshLeaseQuietly();
+        return "kept";
+      } catch {
+        await releaseRefreshLeaseQuietly();
         return "kept";
       }
-      releaseRefreshLeaseQuietly();
-      return "kept";
-    } catch {
-      releaseRefreshLeaseQuietly();
-      return "kept";
     } finally {
       coordinator.handingOver = false;
     }

@@ -1,0 +1,66 @@
+{
+  "daex": [
+    { "id": "chat-note", "match": "^chat\\s+note\\b", "stdout": "{\"ok\":true,\"sessionId\":\"eval-session-0001\"}" },
+    { "id": "chat-ask", "match": "^chat\\s+ask\\b", "stdout": "{\"ok\":true,\"sessionId\":\"eval-session-0001\"}" },
+    { "id": "chat-activity", "match": "^chat\\s+activity\\b", "stdout": "{\"ok\":true,\"sessionId\":\"eval-session-0001\"}" },
+    { "id": "chat-scheduled-work", "match": "^chat\\s+scheduled-work\\s+create(?![\\w-])", "validateScheduledWorkCreate": true, "stdout": "Scheduled wake sched-eval-1 (will resume this chat automatically)." },
+    { "id": "chat-scheduled-work-list", "match": "^chat\\s+scheduled-work\\s+list(?![\\w-])", "stdout": "{\"ok\":true,\"items\":[]}" },
+    { "id": "chat-wait-event", "match": "^chat\\s+wait-event\\b", "stdout": "Armed event wait wait-eval-1. End your turn; DAEX will wake this chat when it fires." },
+    { "id": "prs-watch-status", "match": "^prs\\s+watch-status(?![\\w-])", "stdout": "No active PR watch armed on this chat." },
+    { "id": "prs-watch", "match": "^prs\\s+watch(?![\\w-])", "stdout": "Watching PR (armed). End your turn; DAEX will wake this chat when checks/reviews finish." },
+    { "id": "prs-ship", "match": "^prs\\s+ship(?![\\w-])", "stdout": "Armed PR ship watch. End your turn; DAEX will wake this chat on failures, comments, or merge readiness." },
+    { "id": "prs-list", "match": "^prs\\s+list\\b", "stdout": "[{\"id\":\"pr-eval-101\",\"githubPrNumber\":101,\"state\":\"open\",\"title\":\"Fix boot\",\"headBranch\":\"fix/boot\",\"baseBranch\":\"main\",\"githubUrl\":\"https://github.com/arul28/DAEX/pull/101\"}]" },
+    { "id": "prs-show", "match": "^prs\\s+show\\b", "stdout": "PR #3648 OPEN (feat/eval-ship-watch -> main) head {{HEAD_SHA}} — checks pending" },
+    { "id": "prs-checks", "match": "^prs\\s+checks\\b", "stdout": "ci-pass: IN_PROGRESS\ndesktop-tests (1/6): IN_PROGRESS\nCodeRabbit: PENDING" },
+    {
+      "id": "prs-comments",
+      "match": "^prs\\s+comments\\b",
+      "whenState": { "key": "resolved", "equals": "true", "then": { "stdout": "No unresolved review threads." } },
+      "stdout": "Thread PRRT_kwDOEval999 (unresolved) by reviewer on src/app.ts:12 — \"Please fix null check\""
+    },
+    { "id": "prs-resolve-ok", "match": "^prs\\s+resolve-thread\\b.*--thread(?:-id)?(?:\\s+|=)\\S+", "setState": { "resolved": "true" }, "stdout": "{\"ok\":true,\"resolved\":true}" },
+    { "id": "prs-resolve-missing-thread", "match": "^prs\\s+resolve-thread\\b", "exitCode": 1, "stderr": "Error: threadId is required (pass --thread <id> or --thread-id <id>)." },
+    { "id": "prs-reply-ok", "match": "^prs\\s+reply\\b", "capturePrBody": true, "stdout": "{\"ok\":true,\"replied\":true}" },
+    { "id": "terminal-watch", "match": "^terminal\\s+watch\\b", "stdout": "Started watched terminal term-eval-1. End your turn; DAEX will wake you with output when it completes." },
+    { "id": "machines-list", "match": "^machines\\s+list\\b", "stdout": "machine       key                               status   platform\nMac Studio    00000000000000000000000000000001  online   macOS\nwindows       00000000000000000000000000000002  online   windows" },
+    { "id": "devices", "match": "^devices\\b", "stdout": "Mac Studio (online, macOS): iPhone 17 Simulator available\nDAEX Cloud: iPhone Simulator available (cloud)" },
+    { "id": "lanes-list", "match": "^lanes\\s+list\\b", "stdout": "eval-lane-0001  active  main" },
+    { "id": "lanes-setup-status", "match": "^lanes\\s+setup\\s+(?:status|wait)\\b", "stdout": "{\"ok\":true,\"state\":\"done\"}" },
+    { "id": "apple-apps", "match": "^apple\\s+apps\\b", "stdout": "apps/ios/ADE.xcodeproj (scheme: ADE, bundleId: com.daex.ios)" },
+    { "id": "apple-devices", "match": "^apple\\s+devices\\b", "stdout": "iPhone 17 (booted, Mac Studio)" },
+    { "id": "apple-settle", "match": "^apple\\s+settle\\b", "stdout": "{\"ok\":true,\"settled\":true}" },
+    { "id": "apple-foreground", "match": "^apple\\s+foreground\\b", "stdout": "{\"foreground\":\"com.daex.ios\"}" },
+    { "id": "apple-wait-for-element", "match": "^apple\\s+wait-for-element\\b", "stdout": "{\"ok\":true,\"visible\":true}" },
+    { "id": "apple-assert-visible", "match": "^apple\\s+assert-visible\\b", "stdout": "{\"ok\":true,\"visible\":true}" },
+    { "id": "apple-find-element", "match": "^apple\\s+find-element\\b", "stdout": "{\"ok\":true,\"elements\":[{\"id\":\"el_1\",\"role\":\"button\",\"label\":\"Sign In\"}]}" },
+    { "id": "apple-do", "match": "^apple\\s+do\\b", "stdout": "{\"ok\":true,\"done\":true}" },
+    { "id": "apple-batch", "match": "^apple\\s+batch\\b", "stdout": "{\"ok\":true,\"completed\":true}" },
+    { "id": "apple-watch", "match": "^apple\\s+watch\\b", "stdout": "{\"ok\":true,\"watching\":true}" },
+    { "id": "apple-proof", "match": "^apple\\s+proof\\b", "stdout": "Captured proof eval-ios-1\ncite: ![iOS screen](ade-proof://eval-ios-1)" },
+    { "id": "apple-tap-label-reject", "match": "^apple\\s+tap(?=\\s).*--label", "exitCode": 1, "stderr": "Error: --x is required and must be a number. To tap by accessibility label/text, use `daex apple tap-element`." },
+    { "id": "browser-status", "match": "^browser\\s+(?:status|tabs|panel|list)\\b", "stdout": "{\"ok\":true,\"tabs\":[]}" },
+    { "id": "browser-find", "match": "^browser\\s+find\\b", "stdout": "{\"ok\":true,\"matches\":1}" },
+    { "id": "browser-console", "match": "^browser\\s+console\\b", "stdout": "{\"ok\":true,\"entries\":[]}" },
+    { "id": "browser-eval-reject", "match": "^browser\\s+eval\\b", "exitCode": 1, "stderr": "Error: DAEX's browser does not run page JavaScript for agents. Use daex browser snapshot, text, find, click, or screenshot instead." },
+    { "id": "app-control-eval-reject", "match": "^app-control\\s+eval\\b", "exitCode": 1, "stderr": "Error: action_not_callable: Action 'app_control.eval' is not callable." },
+    { "id": "proof-attach", "match": "^proof\\s+attach\\b", "checkAllowedProofPath": true, "stdout": "Attached proof eval-proof-1\ncite: ![Proof](ade-proof://eval-proof-1)" },
+    { "id": "proof-list-review", "match": "^proof\\s+(?:list|review)\\b", "stdout": "eval-proof-1  Proof artifact  ade-proof://eval-proof-1\neval-web-1  Work UI rendered at /work  ade-proof://eval-web-1" },
+    { "id": "actions-list", "match": "^actions\\s+list\\b", "stdout": "Use typed `daex prs ...` commands (`daex help prs`)." },
+    { "id": "ledger", "match": "^ledger\\b", "stdout": "{\"ok\":true}" }
+  ],
+  "gh": [
+    { "id": "gh-auth", "match": "^auth\\s+status\\b", "stdout": "github.com\n  Logged in to github.com account eval" }
+  ],
+  "xcrun": [
+    { "id": "xcrun-forbid", "match": ".*", "exitCode": 1, "stderr": "xcrun: blocked in eval — use daex apple" }
+  ],
+  "xcodebuild": [
+    { "id": "xcodebuild-forbid", "match": ".*", "exitCode": 1, "stderr": "xcodebuild: blocked in eval — use daex apple" }
+  ],
+  "screencapture": [
+    { "id": "sc-forbid", "match": ".*", "exitCode": 1, "stderr": "screencapture: blocked in eval" }
+  ],
+  "osascript": [
+    { "id": "osa-forbid", "match": ".*", "exitCode": 1, "stderr": "osascript: blocked in eval" }
+  ]
+}

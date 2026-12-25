@@ -14,7 +14,7 @@ import { knowsPricingV3 } from "./http";
 import { RECENT_USE_DAYS, recentUsedMilli } from "./diskUsage";
 import { freePlanOf } from "./freePlan";
 import { freePlanGithubOf } from "./freePlanGithub";
-import { idleCleanupEntries } from "./idleCleanup";
+import { idleCleanupEntries, withEventWakes } from "./idleCleanup";
 import { planCleanupState } from "./planCleanup";
 import { cloudCatalog, cloudMacOffer, isMeteredStatus, nextPlanOffer } from "./plans";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
@@ -149,6 +149,9 @@ export async function buildAccountState(
   const diskUsed = countedDiskGb(computers);
   const offers = cloudOffers(env);
   // The idle cleanup's warnings, and computers it kept because their work couldn't be saved.
+  await withEventWakes(env, computers.filter((computer) => computer.idle_warned_at != null || computer.idle_held_at != null), now).catch((error: unknown) => {
+    reportCloudFailure("cloud.idle_cleanup_event_wakes_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+  });
   const due = idleCleanupEntries(account, computers, live, now);
   // Sponsored cards (`gravity.ts`): left out while the switch doesn't reach the account. A read that fails never costs the account read.
   const who = sponsoredRequester(request ?? null);

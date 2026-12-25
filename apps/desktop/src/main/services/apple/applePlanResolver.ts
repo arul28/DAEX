@@ -20,6 +20,7 @@ import {
   MOBILE_PLAN_VALIDITY_MS,
   type AppleAppStack,
   type AppleHostReadiness,
+  type ApplePlanBuild,
   type ApplePlanCardMetadata,
   type ApplePlanCloudIphoneKindA,
   type ApplePlanCloudIphoneKindB,
@@ -799,6 +800,14 @@ function cloudIphoneSupportsAppPlatform(app: MobilePlanFacts["app"]): boolean {
   return app.platformTargets.some((t) => t === "ios" || t === "ipados");
 }
 
+/** The scheme and configuration a release was asked for, on every command the plan prints. */
+function buildFlags(build: ApplePlanBuild | undefined): string[] {
+  return [
+    ...(build?.scheme ? ["--scheme", build.scheme] : []),
+    ...(build?.configuration ? ["--configuration", build.configuration] : []),
+  ];
+}
+
 function laneFlags(laneId: string | null | undefined): string[] {
   return laneId && laneId.trim() ? ["--lane", laneId.trim()] : [];
 }
@@ -815,13 +824,13 @@ function targetFlags(preference?: string): string[] {
  * every row with its Set it up steps, and Check again plans afresh so a row
  * that's ready by then can be picked. The agent waits on it as on any card.
  */
-function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined, preference?: string): MobilePlanOption {
+function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined, preference?: string, build?: ApplePlanBuild): MobilePlanOption {
   return {
     id: "check-again", label: "Check again",
     subtitle: "Looks again for what’s ready.",
     eta: "A few seconds",
     cost: { kind: "free", label: "Free", requiresSpendConsent: false }, recommended: false, caveats: [], requires: [],
-    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), ...targetFlags(preference), "--ask"] }],
+    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), ...targetFlags(preference), ...buildFlags(build), "--ask"] }],
   };
 }
 
@@ -1078,6 +1087,8 @@ export function resolveMobilePlan(input: {
   /** An automation run: nobody is there to ask, so a preview or test takes the best place itself. */
   automation?: boolean;
   targetPreference?: string;
+  /** `ship`: the scheme and the configuration to archive, when named. */
+  build?: ApplePlanBuild;
   now?: Date;
 }): MobilePlan {
   const now = input.now ?? new Date();
@@ -1160,6 +1171,7 @@ export function resolveMobilePlan(input: {
       validUntil,
       intent,
       ...(input.targetPreference ? { targetPreference: input.targetPreference } : {}),
+      ...(buildFlags(input.build).length ? { build: input.build } : {}),
       mode: draft.mode,
       why: draft.why,
       facts: finalFacts,
@@ -1209,7 +1221,7 @@ export function resolveMobilePlan(input: {
       requires: [],
       steps: [{
         label: `Plan ${intent} for ${cand.name}`,
-        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, ...targetFlags(input.targetPreference),
+        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, ...targetFlags(input.targetPreference), ...buildFlags(input.build),
           ...(input.change ? ["--change"] : []), ...(input.ask ? ["--ask"] : []), "--text"],
       }],
     }));
@@ -1879,7 +1891,8 @@ export function resolveMobilePlan(input: {
     });
   }
 
-  const shipFlags = [...laneFlags(laneId), ...pathFlags(explicitSubpath)];
+  const releaseBuild = buildFlags(input.build);
+  const shipFlags = [...laneFlags(laneId), ...pathFlags(explicitSubpath), ...releaseBuild];
   const planShipAgain = { label: "Check the release again", argv: ["daex", "apple", "plan", "ship", ...shipFlags, "--ask"] };
   const fixOptions: MobilePlanOption[] = [];
   const fix = (id: string, check: MobilePlanCheck["id"], label: string, steps: MobilePlanStep[], caveats: string[] = []): string => {
@@ -2009,6 +2022,11 @@ export function resolveMobilePlan(input: {
     && cloudIphoneSupportsAppPlatform(facts.app);
   const caveats = [...capsCaveats, "Confirm the app, signing team and TestFlight upload before running release."];
   if (blocked) caveats.unshift("Not while any readiness line is open: nothing uploads until every line is ok.");
+  if (releaseBuild.length) {
+    caveats.push(`The readiness lines read the project's default app target. Run the release command with --dry-run in place of --upload first. On a Mac it checks ${releaseBuild.join(" ")} itself; a cloud release checks that only in its build.`);
+  } else {
+    caveats.push("This builds the default scheme with the Release configuration. If the app ships from another one, plan again with --scheme <name> --configuration <name>.");
+  }
   if (facts.app.existingTooling.easJson) caveats.push("Found eas.json. This release uses App Store Connect directly.");
   if (facts.app.existingTooling.matchfile) caveats.push("Found a Fastlane Matchfile in this repository.");
   for (const id of facts.asc.appGroupsOff ?? []) {
@@ -2023,6 +2041,11 @@ export function resolveMobilePlan(input: {
     })),
     ...(cloudBuilder ? [{ id: "release-cloud", name: BRAND.CLOUD_NAME, machine: "cloud", machineKey: null, off: null }] : []),
   ];
+  // The person confirms an upload, so the card names a build that isn't the default one.
+  const buildLine = [
+    ...(input.build?.scheme ? [` Scheme: ${input.build.scheme}.`] : []),
+    ...(input.build?.configuration ? [` Configuration: ${input.build.configuration}.`] : []),
+  ].join("");
   const cloudNote = "Cloud release uploads the checkout and signs only with the default App Store Connect team in the account vault.";
   for (const team of choices) {
     // Not connected yet: the cloud signs with the default team once there is one.
@@ -2059,7 +2082,7 @@ export function resolveMobilePlan(input: {
       const developerTeam = signTeam ? developerTeams[signTeam] : undefined;
       const argv = [
         ...(machine ? peerCli : ["daex"]), "apple", "release", "--upload",
-        ...(machine ? ["--machine", machine] : laneFlags(laneId)), ...pathFlags(explicitSubpath),
+        ...(machine ? ["--machine", machine] : laneFlags(laneId)), ...pathFlags(explicitSubpath), ...releaseBuild,
         ...(!cloud && team.id ? ["--team", team.id] : []),
         ...(developerTeam ? ["--team-id", developerTeam.id] : []), "--text",
       ];
@@ -2068,9 +2091,7 @@ export function resolveMobilePlan(input: {
         // (A single team's id stays the destination's, so a saved release host matches; its argv
         // carries --team, and a late answer is refused when that argv changed: `sameRoute`.)
         label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : formatOnMachineLabel(name),
-        subtitle: cloud
-          ? "Builds in the cloud."
-          : "Builds and uploads. Keep it on.",
+        subtitle: `${cloud ? "Builds in the cloud." : "Builds and uploads. Keep it on."}${buildLine}`,
         eta: cloud ? "20–40 min" : "15–30 min",
         needs: cloud ? ["Included in your plan."] : ["About 15–30 minutes.", "Then Apple checks it."],
         recommended: false,
@@ -2124,7 +2145,7 @@ export function resolveMobilePlan(input: {
   const remembered = !multiple && savedRelease && !input.change ? findMatchingOption(usable, savedRelease.value) : null;
   const preferred = remembered ?? (multiple ? null : usable[0] ?? null);
   const options = [...shipOptions.map((o) => ({ ...o, recommended: o === preferred })), ...fixOptions,
-    ...(setupOnly ? [checkAgainOption("ship", laneId, explicitSubpath)] : [])];
+    ...(setupOnly ? [checkAgainOption("ship", laneId, explicitSubpath, undefined, input.build)] : [])];
   const extras = { explainer: TESTFLIGHT_EXPLAINER, checklist };
   // A remembered build place is preselected, never sent on its own: each
   // upload is its own Send on the card.
@@ -3335,6 +3356,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ask: rawArgs.ask === true,
       automation,
       targetPreference: rawArgs.targetPreference,
+      build: rawArgs.build,
       now: now(),
     });
     // The agent chose this app (a --path, a --project-root or its shell's folder), not the repository's one app.
@@ -3409,6 +3431,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ...(replayRoot ? ["--project-root", replayRoot] : []),
       ...(replayPath ? ["--path", replayPath] : []),
       ...(where ? [] : targetFlags(rawArgs.targetPreference)),
+      ...buildFlags(rawArgs.build),
       "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
 
     // A preview or a test asks through the one "Where should iPhone work run?" card.
@@ -3458,7 +3481,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       return { ...next, chosen: { optionId: next.chosen.optionId, source: "user-card", remembered: outcome.pick.scope !== "chat", ...(paid ? { creditsConfirmed: true } : {}) } };
     }
 
-    const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey, rawArgs.targetPreference ?? ""].join("\u0000") : "";
+    const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey, rawArgs.targetPreference ?? "", ...buildFlags(rawArgs.build)].join("\u0000") : "";
     // A pick already made on this request's card is read before anything else.
     const pendingAsk = rawArgs.ask && chatSessionId ? openPlanAsks.get(askKey) : undefined;
 

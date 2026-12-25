@@ -16,6 +16,10 @@
  *   asked or answered by text: the text links to the scout in DAEX.
  * - What it still owes, and an answer that hasn't gone out yet, is on disk
  *   (`texting.json`), so a restart or a bad connection still answers.
+ * - A text that joins a running turn can wait in Claude's own queue, which a
+ *   failed turn or a restart may take along without a word. Claude starts on
+ *   what waits as soon as a turn is over, so a text still waiting once the
+ *   scout has gone quiet is lost: the person is asked to send it again.
  * - Raw errors are never texted.
  */
 import { randomUUID } from "node:crypto";
@@ -105,38 +109,46 @@ const NOTHING_WRITTEN: Written = { key: "", itemId: "", text: "", worked: true, 
 /** Names this run of DAEX in what it saves (`Handed.waiting`): Claude's queue ends with the process, not with this service. */
 const PROCESS_RUN = randomUUID();
 
-/** A text handed to the scout, until Claude says it started on it (`command_lifecycle`). The other providers never say. */
+/** A text handed to the scout. It is owed an answer only while `read`: until its turn is over, or an early answer. */
 type Handed = {
   /** Its message in the chat. */
   id: string;
   textId: string;
-  /** The turn it was handed to is over: starting on it now is a turn of its own, whose last message answers it. */
-  left?: true;
-  /** That turn failed and nothing was said yet: `owed` and `more` still count this text. */
-  counted?: true;
-  /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
+  /** The running turn has it. */
+  read?: true;
+  /** It waits in Claude's own queue (`command_lifecycle`; the other providers have none), in this run of DAEX. */
   waiting?: string;
+  /** A turn ended while it waited: a Stop now is not about this text. */
+  older?: true;
 };
 
 type State = {
   v: 1;
   botId: BotId | null;
+  /** When texting was set up (the row's `at`). */
+  at: string | null;
   sessionId: string | null;
   /** Where the person last wrote to this scout, and when they last texted. */
   lastFrom: "text" | "app";
   lastTextAt: number;
   /** Texts the scout has not read yet (`phoneText.id`), oldest first. */
   unread: string[];
-  /** The running turn read a text: its last message is the answer. */
-  owed: boolean;
-  /** How many more texts it read. Each can have an answer of its own before that last message. */
-  more: number;
-  /** The running turn asked something and was answered by text: its last message is owed, whatever becomes of the texts. */
-  answered: boolean;
   handed: Handed[];
+  /** What the person typed in DAEX while a turn ran (`steerId`): Claude may answer it in a turn of its own. */
+  typedInApp: string[];
+  /** The run of DAEX in which a turn started that isn't over yet. */
+  turnIn: string | null;
+  /** The running turn asked something and was answered by text: its last message is owed, whatever becomes of the texts. */
+  due: boolean;
+  /** The failed turn (its text's key) that left something unanswered. Told once the scout has gone quiet, unless a later turn answers or the person goes on in DAEX. */
+  snag: string | null;
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
   held: TextEvent[];
+  /** The card a restart left open that the newest text closes: `held` doesn't wait for it. */
+  closes: string | null;
+  /** How often in a row the scout's chat didn't open for `held`. On disk: a cloud Mac starts anew for each try. */
+  hostTries: number;
   outgoing: Outgoing[];
   /** Relay deliveries already handled, newest last. */
   seen: string[];
@@ -154,8 +166,8 @@ const BY_TEXT_MS = 24 * 60 * 60_000;
 /** Messages drops the typing dots after about a minute. */
 const TYPING_REFRESH_MS = 45_000;
 const TYPING_MAX_MS = 15 * 60_000;
-/** A failed turn often goes on by itself (another model, a retry): wait before saying so. */
-const SNAG_DELAY_MS = 25_000;
+/** The scout is quiet this long after a turn. A failed one often goes on by itself (another model, a retry), and Claude starts on a waiting text at once. */
+const QUIET_MS = 25_000;
 /** An `approval_request` is often answered by DAEX at once. */
 const ASK_DELAY_MS = 400;
 /** After a failure the last wait repeats. After "not this scout" it stops there: the row and the server can disagree for a moment, not for long. */
@@ -163,8 +175,9 @@ const CONNECT_RETRY_MS = [3_000, 30_000, 60_000, 5 * 60_000, 15 * 60_000] as con
 const SEND_RETRY_MS = [2_000, 8_000, 30_000] as const;
 const HANDLE_TRIES = 3;
 const HANDLE_RETRY_MS = 15_000;
+/** The waits for a scout's chat that doesn't open, while texts wait for it. After the last one the person hears that they didn't go. */
+const HOST_RETRY_MS = [HANDLE_RETRY_MS, 60_000, 5 * 60_000, 15 * 60_000] as const;
 const QUESTION_CHARS = 1_200;
-const MISSED = "I missed your last text. Can you send it again?";
 /** How often an open setup card asks the account server whether the first text is in. */
 const SETUP_POLL_MS = 3_000;
 
@@ -176,7 +189,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, answered: false, handed: [], asked: null, held: [], outgoing: [], seen: [] });
+  ({ v: 1, botId, at: null, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], handed: [], typedInApp: [], turnIn: null, due: false, snag: null, asked: null, held: [], closes: null, hostTries: 0, outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -233,7 +246,9 @@ export function createBotTexting(deps: BotTextingDeps) {
   let hookId: string | null = null;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
-  let snagTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryHeldTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextHeldRetryAt: number | null = null;
+  let quietTimer: ReturnType<typeof setTimeout> | null = null;
   let askTimer: ReturnType<typeof setTimeout> | null = null;
   let outgoingTimer: ReturnType<typeof setTimeout> | null = null;
   let nextOutgoingRetryAt: number | null = null;
@@ -259,8 +274,11 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   const load = (): State => {
     try {
-      const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<State>;
-      if (saved?.v === 1) return { ...freshState(null), ...saved };
+      const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<State> & { owed?: boolean; more?: number };
+      if (saved?.v !== 1) return freshState(null);
+      // Written by 1.2.154-beta.3 or older in the middle of a turn: it counted the texts in Claude's queue as owed too.
+      const waiting = saved.handed?.filter((handed) => handed.waiting && !("left" in handed)).length ?? 0;
+      return { ...freshState(null), due: saved.owed === true && 1 + (saved.more ?? 0) > waiting, ...saved };
     } catch (error) {
       // No file yet means nothing is owed. A broken one may have held an answer; its message can quote a text, so only the kind is logged.
       const kind = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "unknown");
@@ -279,6 +297,9 @@ export function createBotTexting(deps: BotTextingDeps) {
   };
 
   const linkOf = (botId: BotId): string => buildDeeplink({ kind: "bot", botId }, { form: "https" });
+  const readTexts = (): Handed[] => state.handed.filter(({ read }) => read);
+  /** What the running turn writes last is an answer to the person's phone. */
+  const owed = (): boolean => state.due || state.snag !== null || readTexts().length > 0;
   const byText = (): boolean => state.lastFrom === "text" && now() - state.lastTextAt < BY_TEXT_MS;
 
   /* ── Out ── */
@@ -433,7 +454,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (disposed || !currentKey || !byText()) return;
     const host = await deps.host(botId);
     const request = openRequest(host);
-    if (!request) return;
+    // The newest text closes this one: nobody has to answer it.
+    if (!request || pendingInputItemId(request) === state.closes) return;
     const asked = state.asked;
     if (pendingInputItemId(request) !== asked?.itemId) await ask(botId, request, 0, []);
     // Cut off by a restart: the same step again, under the same key, so it can't arrive twice.
@@ -450,11 +472,10 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   const answerWith = async (host: BotTextingHost, request: PendingInputRequest, flags: Partial<PendingInputResponseFlags>): Promise<void> => {
     const { itemId, decision, answers, responseText } = resolvePendingInputResponse([request], true, { sessionId: host.sessionId, itemId: pendingInputItemId(request), ...flags });
-    const before = { asked: state.asked, owed: state.owed, answered: state.answered };
+    const before = { asked: state.asked, due: state.due };
     state.asked = null;
     // What the scout does with the answer is texted, whoever started the turn.
-    state.owed = true;
-    state.answered = true;
+    state.due = true;
     save();
     try {
       await host.chat.respondToInput({ sessionId: host.sessionId, itemId, decision, ...(answers ? { answers } : {}), ...(responseText ? { responseText } : {}) });
@@ -555,18 +576,51 @@ export function createBotTexting(deps: BotTextingDeps) {
     return request && request.blocking !== false ? request : null;
   };
 
-  /** The chat takes no message until `request` is answered: ask it (if it wasn't), and send this one after. */
-  const holdBehind = async (botId: BotId, event: TextEvent, request: PendingInputRequest): Promise<void> => {
+  /** Last in the line of texts that wait. */
+  const hold = (event: TextEvent): void => {
     state.held = [...state.held, event].slice(-CLOUD_SCOUT_TEXTS_PER_DAY);
     save();
+  };
+  /** The chat takes no message until `request` is answered: ask it (if it wasn't), and send this one after. */
+  const holdBehind = async (botId: BotId, event: TextEvent, request: PendingInputRequest): Promise<void> => {
+    hold(event);
     if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
   };
 
-  /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
+  /**
+   * Sends the scout what waited behind a question, once none is open but the one the newest text `closes`. A text the
+   * chat doesn't take is tried again, as often as one that never waited. A chat that doesn't open is no try of a text.
+   */
   const sendHeld = async (botId: BotId): Promise<void> => {
+    // Another scout is texted now: its texts and their timer are not this one's.
+    if (state.botId !== botId) return;
+    stopHeldTimer();
+    let host: BotTextingHost;
     try {
-      const host = await deps.host(botId);
-      while (state.botId === botId && state.held.length && !blockingRequest(host)) {
+      host = await deps.host(botId);
+      if (state.botId !== botId) return;
+      state.sessionId = host.sessionId;
+      state.hostTries = 0;
+      save();
+    } catch (error) {
+      logger.warn("bots.text_not_taken", { botId, held: true, tried: 0, error: errorText(error) });
+      const [first, ...others] = state.botId === botId ? state.held : [];
+      if (!first) return;
+      const wait = HOST_RETRY_MS[state.hostTries];
+      state.hostTries += 1;
+      if (wait === undefined) Object.assign(state, { hostTries: 0, held: [] });
+      save();
+      if (wait !== undefined) return releaseHeldSoon(wait);
+      for (const { id } of others) markSeen(id);
+      await giveUpOn(botId, first.id);
+      return;
+    }
+    try {
+      const blocked = (): boolean => {
+        const request = blockingRequest(host);
+        return request !== null && pendingInputItemId(request) !== state.closes;
+      };
+      while (state.botId === botId && state.held.length && !blocked()) {
         const next = state.held[0]!;
         try {
           await deliver(host, next);
@@ -577,11 +631,39 @@ export function createBotTexting(deps: BotTextingDeps) {
           throw error;
         }
         state.held = state.held.filter((event) => event.id !== next.id);
+        tries.delete(next.id);
         save();
       }
     } catch (error) {
-      logger.warn("bots.text_not_taken", { botId, held: true, error: errorText(error) });
+      const next = state.botId === botId ? state.held[0] : undefined;
+      const tried = next ? (tries.get(next.id) ?? 0) + 1 : 0;
+      logger.warn("bots.text_not_taken", { botId, held: true, tried, error: errorText(error) });
+      if (!next) return;
+      tries.set(next.id, tried);
+      if (tried >= HANDLE_TRIES) {
+        // The person hears it, and the texts behind it go on.
+        state.held = state.held.filter((event) => event.id !== next.id);
+        save();
+        await giveUpOn(botId, next.id);
+      }
+      if (state.held.length) releaseHeldSoon();
     }
+  };
+
+  const stopHeldTimer = (): void => {
+    if (retryHeldTimer) clearTimeout(retryHeldTimer);
+    retryHeldTimer = null;
+    nextHeldRetryAt = null;
+  };
+  const releaseHeldSoon = (after: number = HANDLE_RETRY_MS): void => {
+    if (disposed || retryHeldTimer) return;
+    nextHeldRetryAt = now() + after;
+    retryHeldTimer = setTimeout(() => {
+      stopHeldTimer();
+      // Texting went off or moved meanwhile: they wait for the line (`connect`).
+      if (currentKey && state.botId) void releaseHeld(state.botId);
+    }, after);
+    retryHeldTimer.unref?.();
   };
 
   /** One at a time. A caller waits for the one under way, then sends what that one had to leave. */
@@ -611,12 +693,15 @@ export function createBotTexting(deps: BotTextingDeps) {
       return;
     }
     const words = event.text.trim();
+    state.closes = null;
     if (request) {
       if (words && await takeAnswer(botId, host, request, words, event.id)) return;
       if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
         // As in the chat: a message instead of a yes declines the card and says what to do.
         // One a restart left open is closed by the message itself, with no "no" to the agent.
-        if (!leftByRestart(host, request)) {
+        if (leftByRestart(host, request)) {
+          state.closes = pendingInputItemId(request);
+        } else {
           await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
         }
         state.asked = null;
@@ -625,12 +710,20 @@ export function createBotTexting(deps: BotTextingDeps) {
         return;
       }
     }
-    await releaseHeld(botId);
+    // A try that waits for its time stays there: quick texts must not use up the tries of the one before them.
+    // One that waited for the chat to open goes now: it did.
+    if (!retryHeldTimer || state.hostTries) await releaseHeld(botId);
     // An older text made the scout ask meanwhile: this one waits behind that question too.
     // (A card a restart left open is still there, and this message closes it.)
     const asked = blockingRequest(host);
     if (asked && (!request || pendingInputItemId(asked) !== pendingInputItemId(request))) {
       await holdBehind(botId, event, asked);
+      return;
+    }
+    // The chat didn't take an older text yet: this one goes after it.
+    if (state.held.length) {
+      hold(event);
+      releaseHeldSoon();
       return;
     }
     await deliver(host, event);
@@ -640,6 +733,15 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (state.seen.includes(id)) return;
     state.seen = [...state.seen, id].slice(-SEEN_MAX);
     save();
+  };
+  /** The chat didn't take this text in any of its tries. */
+  const giveUpOn = async (botId: BotId, id: string): Promise<void> => {
+    tries.delete(id);
+    // No text is left that closes a card, so the next question is asked again.
+    if (!state.held.length) state.closes = null;
+    markSeen(id);
+    stopTyping();
+    await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${id}`);
   };
   const drainSoon = (): void => {
     retryDrainTimer ??= setTimeout(() => {
@@ -680,8 +782,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         // Not taken: the relay keeps it for the retry.
         throw error;
       }
-      stopTyping();
-      await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${event.id}`);
+      await giveUpOn(botId, event.id);
     }
     tries.delete(event.id);
     markSeen(event.id);
@@ -699,22 +800,61 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── The scout's chat, as it happens ── */
 
-  const noteRead = (botId: BotId): void => {
-    // The scout is at work again after a failed turn.
-    if (snagTimer) clearTimeout(snagTimer);
-    snagTimer = null;
-    if (state.owed) state.more += 1;
-    state.owed = true;
+  /** Asks for texts the scout never got to. */
+  const askAgainFor = (botId: BotId, textIds: string[]): void => {
+    const count = textIds.length;
+    const newest = state.seen.slice(-count).every((id, index) => id === textIds[index]);
+    const which = count > 1 ? (newest ? `your last ${count} texts` : `${count} of your texts`) : newest ? "your last text" : "an earlier text";
+    void say(botId, `I missed ${which}. Can you send ${count > 1 ? "them" : "it"} again?`, `missed:${textIds[0]}`);
+  };
+  /** These no longer wait in Claude's queue. (One it starts on after all is still answered.) */
+  const stopWaiting = (texts: Handed[]): void => {
+    for (const handed of texts) {
+      delete handed.waiting;
+      delete handed.older;
+    }
+  };
+
+  const takeBack = (gone: Handed): void => {
+    state.handed = state.handed.filter((handed) => handed !== gone);
     save();
-    startTyping(botId);
+    if (!owed() && !state.unread.length) stopTyping();
+  };
+
+  const stopQuietWait = (): void => {
+    if (quietTimer) clearTimeout(quietTimer);
+    quietTimer = null;
+  };
+  const noteTurnRuns = (): void => {
+    stopQuietWait();
+    if (state.turnIn === runId) return;
+    state.turnIn = runId;
+    save();
+  };
+  /** Once the scout has gone quiet: says what a failed turn left unanswered, or asks for the texts that were lost. */
+  const waitForQuiet = (botId: BotId): void => {
+    const waiting = (): Handed[] => state.handed.filter((handed) => handed.waiting);
+    stopQuietWait();
+    if (disposed || state.turnIn === runId || (!state.snag && !waiting().length)) return;
+    quietTimer = setTimeout(() => {
+      quietTimer = null;
+      const lost = waiting();
+      const { snag } = state;
+      stopWaiting(lost);
+      state.snag = null;
+      save();
+      if (snag) void say(botId, `I ran into a problem and couldn't finish that. Here's where I got to: ${linkOf(botId)}`, `${snag}:snag`);
+      else if (lost.length) askAgainFor(botId, lost.map(({ textId }) => textId));
+      logger.info("bots.text_quiet", { botId, failed: snag !== null, lost: lost.length });
+    }, QUIET_MS);
+    quietTimer.unref?.();
   };
 
   const noteUserMessage = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>): void => {
     const metadata: AgentChatEventMetadata | null | undefined = event.metadata;
     const read = event.steerId ? steerReachedModel(event.deliveryState) : event.deliveryState !== "queued";
     if (!event.steerId && read) {
-      if (snagTimer) clearTimeout(snagTimer);
-      snagTimer = null;
+      noteTurnRuns();
       message = NOTHING_WRITTEN;
       reaction = null;
       turnReports = Boolean(metadata?.spawnCompletion || metadata?.botReply);
@@ -728,46 +868,32 @@ export function createBotTexting(deps: BotTextingDeps) {
         // The turn ended before the scout read it. In DAEX the row offers to send it again; a text can't.
         state.unread = state.unread.filter((id) => id !== textId);
         save();
-        void say(botId, MISSED, `missed:${textId}`);
+        askAgainFor(botId, [textId]);
         return;
       }
       if (!read || !state.unread.includes(textId)) return;
       state.unread = state.unread.filter((id) => id !== textId);
-      const messageId = event.steerId ?? event.messageId;
-      if (messageId) state.handed = [...state.handed, { id: messageId, textId }].slice(-HANDED_MAX);
-      noteRead(botId);
-    } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata) && state.lastFrom !== "app") {
+      const handed: Handed = { id: event.steerId ?? event.messageId ?? textId, textId, read: true };
+      state.handed = [...state.handed, handed].slice(-HANDED_MAX);
+      save();
+      startTyping(botId);
+    } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata)) {
       state.lastFrom = "app";
+      if (event.steerId) state.typedInApp = [...state.typedInApp, event.steerId].slice(-HANDED_MAX);
+      // It starts a turn. They go on in DAEX, where they see that the last one failed: the answer stays there.
+      if (!event.steerId || state.turnIn !== runId) state.snag = null;
       save();
     }
-  };
-
-  /** The scout will never read these: nothing it writes answers them. */
-  const neverRead = (gone: Handed[]): void => {
-    state.handed = state.handed.filter((entry) => !gone.includes(entry));
-    // Counted as read when they were handed over.
-    const open = Math.max(state.answered ? 1 : 0, (state.owed ? 1 + state.more : 0) - gone.filter(({ left, counted }) => !left || counted).length);
-    state.owed = open > 0;
-    state.more = Math.max(0, open - 1);
-    save();
-    if (!state.owed) stopTyping();
   };
 
   /** Texts still in Claude's queue when this computer's last run ended went with it: the scout never saw them. */
   const askAgainForLost = (botId: BotId): void => {
     const lost = state.handed.filter(({ waiting }) => waiting && waiting !== runId);
     if (!lost.length) return;
-    neverRead(lost);
-    logger.info("bots.text_lost_in_restart", { botId, count: lost.length });
-    void say(botId, lost.length > 1 ? `I missed your last ${lost.length} texts. Can you send them again?` : MISSED, `missed:${lost[0]!.textId}`);
-  };
-
-  const settled = (): void => {
-    state.owed = false;
-    state.more = 0;
-    state.answered = false;
-    for (const handed of state.handed) delete handed.counted;
+    state.handed = state.handed.filter((handed) => !lost.includes(handed));
     save();
+    logger.info("bots.text_lost_in_restart", { botId, count: lost.length });
+    askAgainFor(botId, lost.map(({ textId }) => textId));
   };
 
   /**
@@ -776,12 +902,14 @@ export function createBotTexting(deps: BotTextingDeps) {
    * the turn read more texts than it has answered.
    */
   const answerEarly = (botId: BotId): void => {
-    const { phase, owed, worked } = message;
+    const { phase, worked } = message;
     const words = message.text.trim();
-    if (!owed || !words || (phase ? phase === "commentary" : worked || !state.more)) return;
+    const [answered, ...more] = readTexts();
+    if (!message.owed || !words || (phase ? phase === "commentary" : worked || !more.length)) return;
     const key = `early:${message.key}:${message.itemId}`;
     message = NOTHING_WRITTEN;
-    state.more = Math.max(0, state.more - 1);
+    // The last message of the turn is an answer too: one text stays owed.
+    if (more.length) delete answered!.read;
     save();
     reply(botId, words, key);
   };
@@ -793,44 +921,37 @@ export function createBotTexting(deps: BotTextingDeps) {
   const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
-    for (const handed of state.handed) {
-      // Until the turn is settled: below, or after a failure's wait.
-      if (!handed.left && state.owed) handed.counted = true;
-      handed.left = true;
-      // Stopped in DAEX by the person: they know. One from before a restart is still theirs to hear about.
-      if (event.status === "interrupted" && handed.waiting === runId) delete handed.waiting;
-    }
-    if (state.handed.length) save();
     const words = message.text.trim();
     const emoji = reaction;
+    const answers = owed() || (turnReports && byText());
     message = NOTHING_WRITTEN;
     reaction = null;
-    const answers = state.owed || (turnReports && byText());
     turnReports = false;
-    if (!answers) return;
-    stopTyping();
+    state.turnIn = null;
+    if (!state.unread.length) stopTyping();
     if (event.status === "completed") {
-      if (words) reply(botId, words, key);
-      else if (emoji) void say(botId, emoji, key);
-      settled();
-      logger.info("bots.text_answered", { botId, chars: words.length });
-      return;
+      if (answers && words) reply(botId, words, key);
+      else if (answers && emoji) void say(botId, emoji, key);
+      // A turn that says nothing (DAEX making room in the conversation) answers no failed one.
+      if (words || emoji) state.snag = null;
+      if (answers) logger.info("bots.text_answered", { botId, chars: words.length });
+    } else if (event.status === "interrupted") {
+      // The person pressed Stop in DAEX, on what waited behind this turn too. (A restart ends no turn here: what is `read` stays for the turn that goes on.)
+      state.snag = null;
+      stopWaiting(state.handed.filter(({ older }) => !older));
+    } else if (owed()) {
+      // A report's own failure isn't something the person asked about by text.
+      state.snag = key;
     }
-    if (event.status === "interrupted") {
-      // The person pressed Stop in DAEX. (A restart ends no turn here: `owed` stays for the turn that goes on.)
-      settled();
-      return;
+    state.due = false;
+    // Its texts are done with, but stay known: one handed over as the turn ended is still to be queued and started on.
+    stopWaiting(readTexts());
+    for (const handed of state.handed) {
+      delete handed.read;
+      if (handed.waiting) handed.older = true;
     }
-    // A report's own failure isn't something the person asked about by text.
-    if (!state.owed) return;
-    snagTimer ??= setTimeout(() => {
-      snagTimer = null;
-      // A turn that fails often takes Claude's queue with it, and nothing says so. This covers the texts in it.
-      for (const handed of state.handed) delete handed.waiting;
-      settled();
-      void say(botId, `I ran into a problem and couldn't finish that. Here's where I got to: ${linkOf(botId)}`, `${key}:snag`);
-    }, SNAG_DELAY_MS);
-    snagTimer.unref?.();
+    save();
+    waitForQuiet(botId);
   };
 
   /** Every event of the chat services here; returns at once for any chat but the texted scout's. */
@@ -842,20 +963,42 @@ export function createBotTexting(deps: BotTextingDeps) {
       case "user_message":
         noteUserMessage(botId, event);
         return;
+      case "status":
+        // A retry can start with no message of its own.
+        if (event.turnStatus === "started") noteTurnRuns();
+        return;
       case "command_lifecycle": {
         const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
-        if (!handed) return;
-        if (event.status === "queued") handed.waiting = runId;
-        else state.handed = state.handed.filter((entry) => entry !== handed);
+        if (!handed) {
+          // The same, for one that waited in Claude's queue.
+          if (event.status === "started" && state.typedInApp.includes(event.steerId ?? "") && state.turnIn !== runId) {
+            noteTurnRuns();
+            state.snag = null;
+            save();
+          }
+          return;
+        }
+        if (event.status === "cancelled" || event.status === "discarded") return takeBack(handed);
+        if (event.status === "queued") {
+          handed.waiting = runId;
+          // The message that starts a turn passes through the queue as well: that turn is its own.
+          if (event.steerId) delete handed.read;
+          // Handed over just as the last turn ended: no `done` comes for it if Claude ends now.
+          waitForQuiet(botId);
+        } else if (event.status === "started") {
+          noteTurnRuns();
+          stopWaiting([handed]);
+          handed.read = true;
+          startTyping(botId);
+        }
         save();
-        if (event.status === "started" && handed.left) noteRead(botId);
         return;
       }
       case "text": {
         const id = event.messageId ?? event.itemId ?? "";
         if (event.phase === "partial_answer" && id.startsWith(CTO_INTERIM_REPLY_ID_PREFIX)) {
           // `replyNow`: an answer in the middle of the work.
-          if (state.owed || state.unread.length) reply(botId, event.text, `now:${id}`);
+          if (owed() || state.unread.length) reply(botId, event.text, `now:${id}`);
           return;
         }
         // Two Codex messages in a row can share an id; their items still differ. The label of either says it is
@@ -863,7 +1006,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         const nextItem = Boolean(event.itemId && message.itemId && event.itemId !== message.itemId);
         if (message.worked || (nextItem && (event.phase || message.phase)) || (id && message.key && id !== message.key)) {
           answerEarly(botId);
-          message = { key: id, itemId: event.itemId ?? "", text: "", worked: false, owed: state.owed };
+          message = { key: id, itemId: event.itemId ?? "", text: "", worked: false, owed: owed() };
         }
         message = {
           ...message,
@@ -893,7 +1036,7 @@ export function createBotTexting(deps: BotTextingDeps) {
         // The person took it back in DAEX. ("Delivering your queued message..." names one too.)
         if (!event.steerId || !/^Queued message cancelled\b/.test(event.message)) return;
         const handed = state.handed.find(({ id, waiting }) => id === event.steerId && waiting);
-        if (handed) neverRead([handed]);
+        if (handed) takeBack(handed);
         return;
       }
       case "user_message_reaction":
@@ -927,6 +1070,8 @@ export function createBotTexting(deps: BotTextingDeps) {
     hookId = null;
     drain.stop();
     stopTyping();
+    // Starts over with the line (`connect`).
+    stopQuietWait();
   }
 
   const connectLater = (key: string, botId: BotId, attempt: number, wait: number): void => {
@@ -957,12 +1102,16 @@ export function createBotTexting(deps: BotTextingDeps) {
       drain.start();
       flushOutgoing(botId);
       askAgainForLost(botId);
-      // The chat this scout has now: its turns may already owe an answer from before a restart.
-      if (state.owed || state.asked || state.unread.length || state.held.length) state.sessionId = (await deps.host(botId)).sessionId;
+      waitForQuiet(botId);
       // A restart can close a question, or ask it again before this line is up: ask what is open now, or send what waited behind it.
-      if (state.asked || state.held.length) {
-        askSoon(botId);
-        await releaseHeld(botId);
+      if (state.asked || state.held.length) askSoon(botId);
+      // Before the read below: when the chat doesn't open, these have tries of their own, and in the end the person hears it.
+      if (!retryHeldTimer || !state.hostTries) await releaseHeld(botId);
+      if (disposed || key !== currentKey) return;
+      // The chat this scout has now: its turns may already owe an answer from before a restart.
+      if (owed() || state.asked || state.unread.length || state.held.length) {
+        const { sessionId } = await deps.host(botId);
+        if (state.botId === botId) state.sessionId = sessionId;
       }
     } catch (error) {
       if (disposed || key !== currentKey) return;
@@ -1006,8 +1155,14 @@ export function createBotTexting(deps: BotTextingDeps) {
       reaction = null;
       turnReports = false;
       startedWork.clear();
-      if (snagTimer) clearTimeout(snagTimer);
-      snagTimer = null;
+      tries.clear();
+      stopHeldTimer();
+    }
+    if (state.at !== here.at) {
+      // Set up again since: a turn that failed before that is old news, maybe on another phone.
+      if (state.at) state.snag = null;
+      state.at = here.at;
+      save();
     }
     void connect(key, here.botId);
   }
@@ -1102,10 +1257,12 @@ export function createBotTexting(deps: BotTextingDeps) {
     setUp,
     /** The relay hook this computer's texts wait on: a DAEX Cloud computer at rest wakes for it. */
     hookId: (): string | null => hookId,
-    /** When a held text reply next retries (or soon while one is in flight), so a cloud computer doesn't sleep before it goes out. */
+    /** When a text that waits, in or out, is next tried (soon while a reply is in flight), so a cloud computer doesn't sleep before it goes. */
     nextWakeAt: (): number | null => {
-      if (disposed || !currentKey || !state.outgoing.length) return null;
-      return nextOutgoingRetryAt ?? now() + 1_000;
+      if (disposed || !currentKey) return null;
+      const held = state.held.length ? nextHeldRetryAt : null;
+      if (!state.outgoing.length) return held;
+      return Math.min(nextOutgoingRetryAt ?? now() + 1_000, held ?? Infinity);
     },
     /**
      * `daex scouts text` from the scout's own chat. Null when that chat isn't
@@ -1136,7 +1293,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       disposed = true;
       nextOutgoingRetryAt = null;
       stopLine();
-      for (const timer of [retryDrainTimer, snagTimer, askTimer, outgoingTimer]) if (timer) clearTimeout(timer);
+      for (const timer of [retryDrainTimer, retryHeldTimer, quietTimer, askTimer, outgoingTimer]) if (timer) clearTimeout(timer);
     },
   };
 }

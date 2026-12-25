@@ -13,7 +13,7 @@
  * person deleting the lane, which also deletes the lane's backups.
  */
 
-import { CLOUD_LANE_METADATA, CLOUD_PATHS, type CloudLaneSizeId, type CloudLaneWithoutComputer } from "./contract";
+import { CLOUD_LANE_METADATA, CLOUD_PATHS, type CloudLaneWithoutComputer } from "./contract";
 import { cloudSizeFor } from "./plans";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import type { CloudDb, ComputerRow } from "./store";
@@ -187,15 +187,21 @@ export function endLaneStatement(env: CloudDb, userId: string, laneId: string | 
 /** What a Mac lane is called while the Mac switch doesn't reach the account: a plain lane at Medium's shape, nothing of the Mac. */
 const HIDDEN_MAC_LANE = { type: "default", cpu: 4, memoryGb: 8 } as const;
 
+/** What a lane's last computer was, as clients read it (`CloudLaneWithoutComputer`). */
+export type LaneSize = Required<Pick<CloudLaneWithoutComputer, "type" | "cpu" | "memoryGb" | "sizeId" | "shapeId">>;
+
 /**
  * The size a lane's last computer had, as a message that continues its chats
- * makes it again (`CloudLaneWithoutComputer.sizeId`): one of the four sizes,
- * or `mac` while the Mac switch reaches the account (otherwise the plain lane
- * it reads as). Null for a size DAEX no longer offers.
+ * makes it again: its stored shape, with its tier (`sizeId`; null for a size
+ * with none) and its own id (`shapeId`). A Mac is `mac` while the Mac switch
+ * reaches the account, otherwise the plain lane it reads as.
  */
-export function laneSizeIdOf(shape: { type: string; cpu: number; memory_gb: number }, macShown: boolean): CloudLaneSizeId | null {
-  if (shape.type === "mac") return macShown ? "mac" : cloudSizeFor(HIDDEN_MAC_LANE.type, HIDDEN_MAC_LANE.cpu, HIDDEN_MAC_LANE.memoryGb)?.tier ?? null;
-  return cloudSizeFor(shape.type, shape.cpu, shape.memory_gb)?.tier ?? null;
+export function laneSizeOf(shape: { type: string; cpu: number; memory_gb: number }, macShown: boolean): LaneSize {
+  if (shape.type === "mac" && macShown) return { type: "mac", cpu: shape.cpu, memoryGb: shape.memory_gb, sizeId: "mac", shapeId: null };
+  const { type, cpu, memoryGb } = shape.type === "mac" ? HIDDEN_MAC_LANE
+    : { type: shape.type === "vm" ? "vm" as const : "default" as const, cpu: shape.cpu, memoryGb: shape.memory_gb };
+  const size = cloudSizeFor(type, cpu, memoryGb);
+  return { type, cpu, memoryGb, sizeId: size?.tier ?? null, shapeId: size?.id ?? null };
 }
 
 export type LaneShape = { lane_id: string; type: string; cpu: number; memory_gb: number };
@@ -213,13 +219,13 @@ export type PreloadedKeptLanes = {
  * out. Two reads, whatever the number of lanes (or zero when `preloaded.keptLanes`
  * already covers every requested lane).
  */
-export async function lastLaneSizeIds(
+export async function lastLaneSizes(
   env: { DB: CloudDb["DB"] },
   userId: string,
   laneIds: readonly string[],
   macShown: () => Promise<boolean>,
   preloaded?: { keptLanes?: PreloadedKeptLanes },
-): Promise<Map<string, CloudLaneSizeId | null>> {
+): Promise<Map<string, LaneSize>> {
   if (laneIds.length === 0) return new Map();
   const uniqueLaneIds = [...new Set(laneIds)];
   const shapes = new Map<string, LaneShape>();
@@ -242,21 +248,17 @@ export async function lastLaneSizeIds(
     for (const row of [...(kept.results ?? []), ...(computers.results ?? [])]) if (!shapes.has(row.lane_id)) shapes.set(row.lane_id, row);
   }
   const mac = [...shapes.values()].some((shape) => shape.type === "mac") && await macShown();
-  return new Map([...shapes].map(([laneId, shape]) => [laneId, laneSizeIdOf(shape, mac)]));
+  return new Map([...shapes].map(([laneId, shape]) => [laneId, laneSizeOf(shape, mac)]));
 }
 
 function toLane(row: LaneRow, macShown: boolean): CloudLaneWithoutComputer {
-  if (row.type === "mac" && !macShown) return { ...toLane({ ...row, type: "default" }, false), ...HIDDEN_MAC_LANE, sizeId: laneSizeIdOf(row, false) };
   return {
     laneId: row.lane_id,
     laneName: row.lane_name,
     projectOrigin: row.project_origin,
     branchRef: row.branch_ref,
     reason: row.reason === "inactive" || row.reason === "idle_cleanup" || row.reason === "plan_limit" ? row.reason : "freed",
-    type: row.type === "vm" || row.type === "mac" ? row.type : "default",
-    cpu: row.cpu,
-    memoryGb: row.memory_gb,
-    sizeId: laneSizeIdOf(row, macShown),
+    ...laneSizeOf(row, macShown),
     formerInstanceId: row.former_instance_id,
     formerMachineKey: row.former_machine_key,
     since: row.created_at,

@@ -539,10 +539,13 @@ export type CloudLaneWithoutComputer = {
    * app names none (`CloudChatMessageRequest.sizeId`), for an app that sends
    * `X-ADE-Pricing: 3`: the last computer's. `mac` only while the Mac switch
    * reaches the account (otherwise the plain lane it reads as, Medium). Null:
-   * a size DAEX no longer offers, so Small, or bigger if the project needs
-   * it. An older app gets Small or bigger, as before. Older servers leave it out.
+   * a size with no tier. The message makes that size again only when it sends
+   * the `shapeId` below, else a Small: what apps that can't name it show. An
+   * older app gets Small or bigger, as before. Older servers leave it out.
    */
   sizeId?: CloudLaneSizeId | null;
+  /** The same size by its own id (`CloudCatalog.sizes[].id`), tier or not; null for a Mac. Older servers leave it out: use `type`, `cpu` and `memoryGb`. */
+  shapeId?: string | null;
   formerInstanceId: string;
   /** The old computer's ADE machine key: its saved chats are filed under it. */
   formerMachineKey: string | null;
@@ -1040,8 +1043,8 @@ export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: numb
 export const CLOUD_IGNORED_FILES_MAX_PATHS = 10;
 
 /**
- * A computer the idle cleanup will delete (`idleCleanup.ts`): unused for 2
- * days on the free plan (deleted at 3), 7 days on a paid one (deleted at 10).
+ * A computer the idle cleanup will delete (`idleCleanup.ts`): unused for the
+ * days its plan and its disk's size allow (`cloudIdleCleanupDays`), warned before.
  * Before the delete ADE commits its work and pushes it to the lane's own
  * branch. `held`: that save didn't go through, so ADE kept the computer and
  * tries again at `deletesAt`. Older servers send only `instanceId`, `name`
@@ -1056,8 +1059,12 @@ export type CloudIdleCleanupEntry = {
   branch?: string | null;
   /** When the warning went out. */
   warnedAt?: number | null;
-  /** The plan's rule: deleted after this many days unused. */
+  /** The rule for its plan and disk: deleted after this many days unused. */
   idleDays?: number;
+  /** Its disk, when it is over 20 GB. */
+  bigDiskGb?: number;
+  /** The plan's days for a smaller disk, when this disk makes it go sooner. */
+  usualDays?: number;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -1165,6 +1172,19 @@ export type CloudHoursState = "none" | "warn80" | "warn95" | "zero";
 export type CloudTierId = "small" | "medium" | "large" | "xlarge";
 
 /**
+ * A Linux size a request names exactly, for one that has no tier: by
+ * `shapeId` (`CloudCatalog.sizes[].id`), or by `type`, `cpu` and `memoryGb`
+ * together. Either wins over a tier (`sizeId`) sent beside it, so an app can send
+ * the nearest tier too, for a server that reads only tiers.
+ */
+export type CloudShapeAsk = {
+  shapeId?: string;
+  type?: "default" | "vm";
+  cpu?: number;
+  memoryGb?: number;
+};
+
+/**
  * What a plan includes (Pricing v2; `docs/features/ade-cloud/README.md`, "Plans, credits and sizes"):
  * how many cloud computers the account may have, asleep or not
  * (`computerLimit`), and a month's hours for the sizes bigger than Small.
@@ -1206,14 +1226,18 @@ export const CLOUD_CREDIT_UNIT_SENTENCE = "A credit is an hour on a Medium compu
  */
 export type CloudCatalog = {
   sizes: Array<{
+    /** The size's own id (`c-4x16`, `vm-4x8`), as `CloudShapeAsk.shapeId` names it. Never shown. Older servers leave it out. */
+    id?: string;
+    /** Whether an app lists it for a new computer or a resize. False: not shown (yet, or any more), though a computer may run at it. Older servers leave it out: list the rows with a `tier`. */
+    offered?: boolean;
     type: "default" | "vm";
     cpu: number;
     memoryGb: number;
     multiplierMilli: number;
-    /** One of the four sizes of the main list, or null for the other four. Older servers leave it out. */
+    /** One of the four sizes of the main list, or null for the others. Older servers leave it out. */
     tier?: CloudTierId | null;
     label?: string;
-    /** How far the disk may grow at this size. */
+    /** How far the disk may grow at this size. A computer's disk may already be bigger (it grew under an older cap): it keeps it and grows no further. */
     diskMaxGb?: number;
     /**
      * Pricing v3: the ad price of this size, in the same unit as
@@ -1805,10 +1829,49 @@ export function idleCleanupWhen(deletesAt: number, now: number): string {
 
 /**
  * Days a computer may go unused before the idle cleanup deletes it (its work
- * pushed first): the free plan's, and every paid plan's. The website's
- * pricing page reads these too.
+ * pushed first): the free plan's, and every paid plan's, for a disk of 20 GB or
+ * less. The website's pricing page reads these too.
  */
 export const CLOUD_IDLE_CLEANUP_DAYS: Readonly<Record<"free" | "paid", number>> = { free: 3, paid: 10 };
+
+/**
+ * A bigger disk costs as much asleep as awake, so its computer goes sooner:
+ * disks over `overGb` are kept at most `days` unused. Biggest first. A disk is
+ * a multiple of 4 GB, so these are the 44 GB and 24 GB steps and up.
+ */
+export const CLOUD_IDLE_DISK_DAYS: ReadonlyArray<{ overGb: number; days: number }> = [
+  { overGb: 40, days: 2 },
+  { overGb: 20, days: 4 },
+];
+
+/** A disk over this counts as a big one for the idle cleanup: the smallest step of `CLOUD_IDLE_DISK_DAYS`. */
+export const CLOUD_IDLE_BIG_DISK_OVER_GB = Math.min(...CLOUD_IDLE_DISK_DAYS.map((step) => step.overGb));
+
+/** Days a computer with this disk may go unused on this kind of plan: the shorter of the plan's and the disk's. */
+export function cloudIdleCleanupDays(plan: "free" | "paid", diskGb: number): number {
+  const planDays = CLOUD_IDLE_CLEANUP_DAYS[plan];
+  const disk = CLOUD_IDLE_DISK_DAYS.find((step) => diskGb > step.overGb);
+  return disk ? Math.min(planDays, disk.days) : planDays;
+}
+
+/** Why a computer goes sooner than the plan's days, for the warning emails; null when it doesn't. */
+export function idleSoonerSentence(rule: { days: number; bigDiskGb: number | null; usualDays: number | null }): string | null {
+  if (rule.usualDays == null || rule.bigDiskGb == null) return null;
+  return `It goes after ${rule.days} days unused, not ${rule.usualDays}, because of its ${rule.bigDiskGb} GB disk: a disk that size costs as much asleep as awake.`;
+}
+
+/** What a big disk often holds and a delete loses: the save covers the lane's folder only. */
+export const CLOUD_IDLE_OUTSIDE_LANE_SENTENCE = `${BRAND.NAME} saves the lane's folder only. Anything outside it, such as Docker volumes and virtual machines, is deleted with the computer.`;
+
+/**
+ * What a disk grow changes about the idle cleanup, for the grow's own notice:
+ * null when the days stay the same. The same steps as `cloudIdleCleanupDays`.
+ * Only the server knows which computers an event can wake, so the notice names them.
+ */
+export function idleDaysAfterGrowSentence(plan: "free" | "paid", fromGb: number, toGb: number): string | null {
+  const [before, after] = [cloudIdleCleanupDays(plan, fromGb), cloudIdleCleanupDays(plan, toGb)];
+  return after < before ? `With a ${toGb} GB disk, ${BRAND.CLOUD_NAME} deletes this computer after ${after} days unused, not ${before}, unless an automation or a waiting chat can wake it.` : null;
+}
 
 /** What happens before the delete, in ADE and the emails. ADE never commits or pushes for the person: it saves the lane's work in ADE Cloud. */
 export function idleCleanupSaveSentence(branch: string | null | undefined): string {
@@ -1934,7 +1997,7 @@ export type CloudIdleHeldWords = {
  * chats; it saves and pushes nothing.
  */
 export function idleHeldWords(
-  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "branch" | "idleDays" | "ignoredFiles" | "deletesAt"> & { held: NonNullable<CloudIdleCleanupEntry["held"]> },
+  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & { held: NonNullable<CloudIdleCleanupEntry["held"]> },
   now: number,
 ): CloudIdleHeldWords {
   const laneName = entry.laneName?.trim() || null;
@@ -1958,7 +2021,7 @@ export function idleHeldWords(
   const retryAt = entry.held.retryAt ?? entry.deletesAt;
   const why = [
     entry.idleDays
-      ? `${BRAND.CLOUD_NAME} deletes a computer after ${entry.idleDays} days without use, and saves its ${laneName ? "lane's " : ""}work first.`
+      ? `${BRAND.CLOUD_NAME} deletes a computer${entry.usualDays != null ? " with a disk this size" : ""} after ${entry.idleDays} days without use, and saves its ${laneName ? "lane's " : ""}work first.`
       : `${BRAND.CLOUD_NAME} deletes a computer that isn't used, and saves its ${laneName ? "lane's " : ""}work first.`,
     reason || CLOUD_BACKUP_NOT_SAVED_SENTENCE,
     ...(ignoredLine ? [ignoredLine] : []),
@@ -2335,11 +2398,14 @@ export type CloudChatComputer =
      * The size a message that continues this chat makes when the app names
      * none, for an app that sends `X-ADE-Pricing: 3`: its lane's last
      * computer's, as `CloudLaneWithoutComputer.sizeId` says for a kept lane
-     * (`mac` only while the Mac switch reaches the account). Null: no lane, or
-     * a size DAEX no longer offers, so Small, or bigger if the project needs
-     * it. An older app gets Small or bigger, as before. Older servers leave it out.
+     * (`mac` only while the Mac switch reaches the account). Null: no lane
+     * (Small, or bigger if the project needs it), or a size with no tier,
+     * which `shapeId` names. An older app gets Small or bigger, as before.
+     * Older servers leave it out.
      */
     sizeId?: CloudLaneSizeId | null;
+    /** That size by its own id, as `CloudLaneWithoutComputer.shapeId`. */
+    shapeId?: string | null;
   };
 
 export type CloudChatRow = CloudChatRowInput & {
@@ -2804,7 +2870,8 @@ export type CloudChatMessageRequest = {
    * before. A size that can't start now (credits, the plan's limits, a Mac
    * that can't start) is refused as a new start of it is, and no other size
    * is made.
-   * Ignored when the chat's computer still exists.
+   * Ignored when the chat's computer still exists. A size with no tier is
+   * named as in `CloudShapeAsk`.
    */
   sizeId?: CloudTierId | null;
   /**
@@ -2816,7 +2883,7 @@ export type CloudChatMessageRequest = {
   origin?: "person" | "agent" | "automation" | "mcp" | "bot";
   /** With `origin: "bot"`: the ask. Kept sealed with the text; given back only to the chat's computer. */
   botAsk?: CloudBotAskEnvelope | null;
-};
+} & CloudShapeAsk;
 
 /**
  * One ask of a cloud bot through the account's queue (`BotAskArgs` without
@@ -3352,7 +3419,9 @@ export type CloudLaneOverview = {
   /** The machine key its saved chats are under (the computer's, or the former computer's). */
   machineKey: string | null;
   computer: CloudComputerTruth | null;
-  withoutComputer: Pick<CloudLaneWithoutComputer, "reason" | "since" | "formerInstanceId" | "sizeId"> | null;
+  withoutComputer: Pick<CloudLaneWithoutComputer, "reason" | "since" | "formerInstanceId" | "sizeId" | "shapeId">
+    /** Older servers leave these out. */
+    & Partial<Pick<CloudLaneWithoutComputer, "type" | "cpu" | "memoryGb">> | null;
   prState: CloudLaneWork["prState"];
   /**
    * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`: the one of its
@@ -3910,7 +3979,10 @@ export type CloudServerLaunchRequest = {
    * reach the account refuses `mac` like an unknown size.
    */
   os?: CloudComputerOs;
+  /** With a `shapeId`: the tier nearest to it, for a computer that reads only tiers. */
   sizeId: CloudTierId;
+  /** The size when it has no tier (`CloudCatalog.sizes[].id`): it wins over `sizeId`. Left out: `sizeId` is the size. */
+  shapeId?: string;
   /** How `sizeId` was chosen (`CloudLaunchSizeChoice`); left out is `picked`. */
   sizeChoice?: CloudLaunchSizeChoice;
   /** Canonical GitHub or DAEX origin. Keep the account id across a rename or publish. */
@@ -4024,7 +4096,7 @@ export type CloudServerLaunchRequest = {
  * - `sizeId`: left out is Small, chosen by ADE (`sizeChoice: "default"`).
  * The record's `request` always holds the filled-in `CloudServerLaunchRequest`.
  */
-export type CloudLaunchStartRequest = Omit<CloudServerLaunchRequest, "project" | "lane" | "sizeId"> & {
+export type CloudLaunchStartRequest = Omit<CloudServerLaunchRequest, "project" | "lane" | "sizeId"> & CloudShapeAsk & {
   sizeId?: CloudTierId;
   project: { origin?: string; accountProjectId?: string };
   lane?: Partial<CloudServerLaunchRequest["lane"]>;
@@ -4064,8 +4136,10 @@ export type CloudLaunchRecord = {
   state: CloudLaunchState;
   /** `machine`: a computer that only joins the account (`CloudMachineLaunchRequest`); its `request` is null and `machine` says what it is. */
   kind: CloudLaunchKind | null;
-  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. */
+  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. Null for a size with no tier: `shapeId` names it. */
   sizeId: CloudTierId | null;
+  /** The size by its own id, only when it has no tier. */
+  shapeId?: string;
   /** Why the computer is bigger than the size asked for; absent or null when it isn't. */
   autoSize?: CloudLaunchAutoSize | null;
   projectOrigin: string | null;
@@ -4139,7 +4213,7 @@ export type CloudLaunchRecord = {
  * 409 `machine_launch_unavailable` while ADE Cloud's computers can't run one
  * yet (an older ADE on the image).
  */
-export type CloudMachineLaunchRequest = {
+export type CloudMachineLaunchRequest = CloudShapeAsk & {
   launchId: string;
   kind: "machine";
   /** Left out: Small. A Full computer is `large` or `xlarge` (`CloudTierId`). */
@@ -4170,7 +4244,7 @@ export type CloudMachineLaunchFacts = {
  * time is billed by the usual price rules; nothing here is a person's act.
  * The computer carries `CLOUD_BOT_METADATA.botId` and `CLOUD_BOT_HOME_ENV`.
  */
-export type CloudBotLaunchRequest = {
+export type CloudBotLaunchRequest = CloudShapeAsk & {
   launchId: string;
   kind: "bot";
   bot: {
@@ -4233,7 +4307,7 @@ export const CLOUD_BOT_HOME_ENV = "ADE_BOT_HOME_ID";
  * App Control, screens, shells, or emulators while the agent stays local.
  * Counts toward the account's plan computer limit per tier (no 1-per-account cap).
  */
-export type CloudRunnerLaunchRequest = {
+export type CloudRunnerLaunchRequest = CloudShapeAsk & {
   launchId: string;
   kind: "runner";
   /** The local chat session id that owns this borrowed runner. */
@@ -4259,7 +4333,9 @@ export type CloudRunnerLaunchRequest = {
 export type CloudRunnerLaunchFacts = {
   chatSessionId: string;
   os: CloudComputerOs;
+  /** Null for a Mac, and for a size with no tier (`shapeId` names it). */
   sizeId: CloudTierId | null;
+  shapeId?: string;
   projectOrigin: string | null;
   name: string;
 };
@@ -4289,6 +4365,8 @@ export type CloudMoveRequest = {
   to: CloudMoveKind;
   /** The new computer's size, of the new kind. Left out: the same CPU and memory as now (Small when that kind has no such size). */
   sizeId?: CloudTierId;
+  /** Instead of `sizeId`: the new computer's size by its own id (`CloudCatalog.sizes[].id`), of the new kind. */
+  shapeId?: string;
   /** Instead of `sizeId`: the new kind's CPU and memory, for a size outside the four (a desktop's 2 CPU, 4 GB full computer). */
   resources?: { cpu: number; memoryGb: number };
   /** Who asks; left out is the person. */
@@ -4344,8 +4422,9 @@ export type CloudMoveRecord = {
   sourceName: string;
   targetInstanceId: string | null;
   to: CloudMoveKind;
-  /** The new computer's size; null when it isn't one of the four sizes. */
+  /** The new computer's size; null when it isn't one of the four sizes (`shapeId` names it). */
   sizeId: CloudTierId | null;
+  shapeId?: string;
   state: CloudMoveState;
   /** The server job's current step (e.g. `wait_idle`, `make`, `copy`, `register`). Left out by an older server. */
   step?: string;
@@ -4440,6 +4519,8 @@ export type CloudCopyRequest = {
   name?: string;
   /** The copy's size, of the original's kind. Left out: the original's CPU and memory. */
   sizeId?: CloudTierId;
+  /** Instead of `sizeId`: the size by its own id (`CloudCatalog.sizes[].id`), of the original's kind. */
+  shapeId?: string;
   /** Instead of `sizeId`: CPU and memory outside the four sizes (a desktop's own shapes). */
   resources?: { cpu: number; memoryGb: number };
   /** Who asks; left out is the person. */
@@ -4465,8 +4546,9 @@ export type CloudCopyRecord = {
   name: string;
   /** The copy, once ADE Cloud made it. */
   targetInstanceId: string | null;
-  /** The copy's size; null when it isn't one of the four sizes. */
+  /** The copy's size; null when it isn't one of the four sizes (`shapeId` names it). */
   sizeId: CloudTierId | null;
+  shapeId?: string;
   state: CloudCopyState;
   /** One plain sentence for the UI. */
   message: string;
@@ -4965,7 +5047,9 @@ export type CloudAutomationSpec = {
   name: string;
   project: { origin: string };
   triggers: CloudAutomationTrigger[];
+  /** With a `shapeId`, the nearest tier, as in `CloudServerLaunchRequest`. */
   sizeId: CloudTierId;
+  shapeId?: string;
   chat: { provider: string; modelId: string; effort?: string | null; permissions: string; fast?: boolean; prompt: string };
   /** A new lane each run, from this branch's pushed copy (the default branch when null). */
   lane?: { from?: string | null } | null;

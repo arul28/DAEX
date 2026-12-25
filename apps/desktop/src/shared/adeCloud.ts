@@ -147,6 +147,8 @@ export {
   CLOUD_IGNORED_FILES_MAX_PATHS,
   idleCleanupSaveSentence,
   idleCleanupWhen,
+  idleDaysAfterGrowSentence,
+  CLOUD_IDLE_OUTSIDE_LANE_SENTENCE,
   ignoredFilesList,
   ignoredFilesSentence,
   idleHeldWords,

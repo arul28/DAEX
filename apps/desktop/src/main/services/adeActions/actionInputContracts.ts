@@ -1063,7 +1063,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     updateThreadComment: {
       description: "Edit a pending thread comment, or hold it back from the next send. User clients only.",
-      input: "object { sessionId: string, commentId: string, body?: string, includeInNextSend?: boolean }",
+      input: "object { sessionId: string, commentId: string, body?: string, includeInNextSend?: boolean, expectedRevision?: number }",
       example: "daex actions run chat.updateThreadComment --input-json '{\"sessionId\":\"chat-123\",\"commentId\":\"c-1\",\"includeInNextSend\":false}'",
     },
     deleteThreadComment: {
@@ -1504,7 +1504,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Attach or detach the running simulator from a desktop chat.",
       input: "argsList: [chatSessionId: string | null, callerChatSessionId?: string | null, options?: { takeOver?: boolean, laneId?: string | null }]",
     },
-    deviceList: appleInput({ "installed?": "boolean", "disk?": "boolean", "runtimes?": "boolean" }),
+    deviceList: appleInput({ "installed?": "boolean", "disk?": "boolean", "runtimes?": "boolean", "known?": "boolean" }),
     deviceCreate: appleInput({ "runtime?": "string", "deviceType?": "string", "from?": "string", "name?": "string", "extra?": "boolean" }),
     deviceAttach: appleInput({ simulator: "string" }),
     deviceStart: appleInput({ "udid?": "string", "create?": "{ sourceUdid?: string; runtime?: string; deviceType?: string }" }),
@@ -1522,7 +1522,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     runtimeInstall: appleInput({ "version?": "string", "platform?": "string" }),
     runtimeInstallCancel: appleInput({}),
     derivedDataList: appleInput({ "measure?": "boolean" }),
-    setPosture: appleInput({ "deviceUdid?": "string", "pose?": "AppleDevicePose", "angle?": "number", "follow?": "boolean" }),
+    setPosture: appleInput({ "deviceUdid?": "string", "pose?": "AppleDevicePose", "angle?": "number", "follow?": "boolean", "orientation?": "AppleDeviceOrientation" }),
     getPosture: appleInput({ "deviceUdid?": "string" }),
     getDuoModel: appleInput({}),
     duoAppStoreScreenshots: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "proof?": "boolean" }),
@@ -1629,9 +1629,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run ios_simulator.getStatus --json",
     },
     plan: {
-      publicKeys: ["intent", "ask", "path", "projectRoot", "cwd", "targetPreference", "laneId", "planId", "timeoutMs", "change"],
+      publicKeys: ["intent", "ask", "path", "projectRoot", "cwd", "targetPreference", "scheme", "configuration", "laneId", "planId", "timeoutMs", "change", "why", "surface"],
       description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
-      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, projectRoot?: string, cwd?: string, targetPreference?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
+      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, projectRoot?: string, cwd?: string, targetPreference?: string, scheme?: string (ship), configuration?: string (ship), laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean, why?: string, surface?: 'desktop-host' | 'desktop-remote' | 'web' | 'mobile' | 'headless' }",
       example: "daex apple plan preview --ask --json",
     },
     getPlanPreferences: {

@@ -29,6 +29,7 @@ import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expect
 import { conditionalActionResult } from "./conditionalActionResult";
 import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../desktop/src/shared/conditionalActionResult";
 import { BACKGROUND_JOB_PARAM, backgroundJobFingerprint, createBackgroundActionJobs } from "./backgroundActionJobs";
+import { runClientRequest } from "../../desktop/src/main/services/runtime/callerScope";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -541,8 +542,8 @@ export type MultiProjectRpcHandlerOptions = {
   pushCloudWork?: ((args: { check: boolean; message?: string | null }) => Promise<unknown>) | null;
   /** On a cloud computer: saves what clients read at rest, fork capsules too (`ade cloud save-for-rest`). */
   saveCloudForRest?: ((args: { capsules: boolean }) => Promise<unknown>) | null;
-  /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). */
-  drainCloudMessages?: (() => Promise<unknown>) | null;
+  /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). `sleptAt`: when the server that woke it read it asleep. */
+  drainCloudMessages?: ((args: { sleptAt: number | null }) => Promise<unknown>) | null;
   /** On a cloud computer: reads live in-memory busy state for wait-for-idle probes (`cloud.busyState`). */
   readCloudBusyState?: (() => Promise<{
     busy: boolean;
@@ -4841,7 +4842,7 @@ export function createMultiProjectRpcRequestHandler(
     // The server runs this after it woke the computer for a queued message.
     if (method === "cloud.drainMessages") {
       if (!options.drainCloudMessages) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "This runtime can't send queued chat messages.");
-      return await options.drainCloudMessages();
+      return await options.drainCloudMessages({ sleptAt: typeof params.sleptAt === "number" ? params.sleptAt : null });
     }
     // Lightweight read-only live busy probe for wait-for-idle clients (0 ms
     // staleness, zero exec overhead). Returns null on non-cloud brains.
@@ -6828,7 +6829,9 @@ export function createMultiProjectRpcRequestHandler(
         key: `${projectId}\u0000${jobId}`,
         fingerprint: backgroundJobFingerprint(actionDomain, actionName, actionArgs),
         waitMs: Number((jobParam as { waitMs?: unknown }).waitMs) || 0,
-        start: () => jobEntry.handler({ ...request, params: jobless as typeof forwardedParams }),
+        // No signal: the caller follows the job by its id, so a link that
+        // drops in the first call must not stop it.
+        start: () => runClientRequest(null, () => jobEntry.handler({ ...request, params: jobless as typeof forwardedParams })),
       });
       if (outcome.state === "running") {
         return { ok: true, domain: actionDomain, action: actionName, result: null, backgroundJob: { id: jobId, state: "running" } };

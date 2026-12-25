@@ -259,7 +259,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
 
       let droppedMoves = 0;
       const serial = await deps.inputSerial(laneId);
-      if (!serial || !streams.hasDisplaySize(serial)) {
+      if (!serial || !(await streams.touchReady(serial))) {
         const adbStarted = performance.now();
         const booted = await requireBooted(laneId);
         const first = scheduled[0]!;
@@ -337,7 +337,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         : 1;
       const serial = await deps.inputSerial(laneId);
       // Without device geometry a reduced video would clamp device pixels.
-      if (serial && streams.hasDisplaySize(serial)) {
+      if (serial && await streams.touchReady(serial)) {
         for (let i = 0; i < count; i += 1) {
           if (i > 0) await sleep(50);
           await touch(serial, [{ action: "down", x, y }, { action: "up", x, y }]);
@@ -359,7 +359,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const toY = finiteNumber(args.toY, "toY");
       const durationMs = Math.min(10_000, Math.max(48, typeof args.durationMs === "number" && Number.isFinite(args.durationMs) ? args.durationMs : SWIPE_DEFAULT_MS));
       const serial = await deps.inputSerial(laneId);
-      if (!serial || !streams.hasDisplaySize(serial)) {
+      if (!serial || !(await streams.touchReady(serial))) {
         const booted = await requireBooted(laneId);
         await adbInput(booted.adbPath, booted.serial, [
           "swipe",

@@ -1184,7 +1184,7 @@ import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } fr
 import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
-import { connectAccountScreens } from "../shared/machineDesktopPhysicalConsent";
+import { enrollSignedInAccountScreens } from "../shared/machineDesktopPhysicalConsent";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -11038,7 +11038,15 @@ export function registerIpc({
 
   handle(IPC.agentChatGetEventHistory, async (
     _event,
-    arg: { sessionId?: string; maxEvents?: number; maxBytes?: number; includeLeadingMessage?: boolean; afterOffset?: number; historyGeneration?: number },
+    arg: {
+      sessionId?: string;
+      maxEvents?: number;
+      maxBytes?: number;
+      includeLeadingMessage?: boolean;
+      afterOffset?: number;
+      historyGeneration?: number;
+      supersessionScope?: string;
+    },
   ): Promise<AgentChatEventHistorySnapshot> => {
     const ctx = getCtx();
     const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
@@ -11065,14 +11073,16 @@ export function registerIpc({
         : undefined;
     const afterOffset = Number.isSafeInteger(arg?.afterOffset) && (arg.afterOffset as number) > 0 ? arg.afterOffset : undefined;
     const historyGeneration = Number.isSafeInteger(arg?.historyGeneration) ? arg.historyGeneration : undefined;
-    const options = maxEvents != null || maxBytes != null || afterOffset != null
-      ? {
-          ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
-          ...(maxEvents != null ? { maxEvents } : {}),
-          ...(maxBytes != null ? { maxBytes } : {}),
-          ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
-        }
+    const supersessionScope = typeof arg?.supersessionScope === "string" && arg.supersessionScope.trim().length > 0
+      ? arg.supersessionScope.trim().slice(0, 128)
       : undefined;
+    const options = {
+      ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
+      ...(maxEvents != null ? { maxEvents } : {}),
+      ...(maxBytes != null ? { maxBytes } : {}),
+      ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
+      ...(supersessionScope != null ? { supersessionScope } : {}),
+    };
     return await service.getChatEventHistory(sessionId, options);
   });
 
@@ -11101,11 +11111,15 @@ export function registerIpc({
       typeof value === "number" && Number.isFinite(value) ? value : undefined;
     const aroundSequence = finite(arg?.aroundSequence);
     const afterOffset = finite(arg?.afterOffset);
+    const supersessionScope = typeof arg?.supersessionScope === "string" && arg.supersessionScope.trim().length > 0
+      ? arg.supersessionScope.trim().slice(0, 128)
+      : undefined;
     return await service.getChatEventHistoryPage(sessionId, {
       beforeOffset,
       ...(maxBytes != null ? { maxBytes } : {}),
       ...(aroundSequence != null ? { aroundSequence } : {}),
       ...(afterOffset != null ? { afterOffset } : {}),
+      ...(supersessionScope != null ? { supersessionScope } : {}),
     });
   });
 
@@ -14649,15 +14663,12 @@ export function registerIpc({
     }
   }
 
-  // Only successful interactive desktop sign-ins that disclosed access. Status
-  // checks, renewals, account recovery, sync commands and agents do not enroll.
   const connectPhoneScreens = (status: AdeAccountStatus) => {
-    if (!status.signedIn || !status.userId || (process.platform !== "darwin" && process.platform !== "win32")) return;
-    try {
-      connectAccountScreens(resolveMachineAdeLayout().adeDir, status.userId);
-    } catch {
-      getCtx().logger.warn("phone_screen.enrollment_failed", {});
-    }
+    enrollSignedInAccountScreens({
+      adeDir: resolveMachineAdeLayout().adeDir,
+      userId: status.signedIn ? status.userId : null,
+      logger: getCtx().logger,
+    });
   };
 
   handle(IPC.accountStartLogin, async (): Promise<AdeAccountLoginStart> => {

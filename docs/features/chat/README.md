@@ -1368,9 +1368,12 @@ maximum context; the running thread's reported limit is authoritative. See
   children at shutdown, and the next start reaps what a crashed brain left. On
   Windows a brain crash ends Claude but not what Claude started, so 30 seconds
   after that start it also stops the dead Claude's own children, found by parent
-  pid and start time (`killOrphansOfDeadWindowsProcesses`). The chat's wakes and
-  its continue wait for that (`stopsLeftoversOf`), and the note for its next turn
-  says that DAEX stops them.
+  pid and start time (`killOrphansOfDeadWindowsProcesses`). A child counts only
+  if it started before that brain was dead at the latest (`crashedBrain`: one
+  missed heartbeat or process registry beat, never after this start), because
+  Windows gives the pid out again. With no such beat DAEX stops nothing. The
+  chat's wakes and its continue wait for that (`stopsLeftoversOf`), and the note
+  for its next turn says that DAEX stops them.
 - Hook events, progress summaries, prompt suggestions, file checkpointing and
   all skills are on. Retry/refusal/notification events become `system_notice`
   rows; `TaskCreate`/`TaskUpdate` become `todo_update`.
@@ -1493,7 +1496,14 @@ device until the host answers:
 - **A retry never wakes a computer.** Only a send does.
 - **A send waits for its own comments only.** When one cannot reach the host,
   nothing is sent. The send names every host copy the person does not see as
-  going with it in `excludeThreadCommentClientIds`.
+  going with it in `excludeThreadCommentClientIds`. An untick or delete of a
+  comment the host has no `clientId` for (an older host) can't be named, so it
+  must land first.
+- **A tick approves the text the owner saw.** Ticking a guest's comment sends
+  `expectedRevision`; the host refuses it when the guest edited the text since.
+  A send whose ticked guest comment changed stops, and the owner reviews it.
+- **Only a full host list settles pending work.** One write's answer changes that
+  one comment, and never counts as having read the list.
 - **A refusal stays on the comment** (Retry and Discard for a new one). It never
   holds back a later send.
 - A lane-sharing guest has no outbox: a change shows at once, and a failed one

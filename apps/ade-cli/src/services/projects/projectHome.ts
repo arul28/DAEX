@@ -280,6 +280,70 @@ function copySettings(from: string, to: string): void {
   fs.cpSync(from, to, { recursive: true, filter: (source) => path.relative(from, source) !== ABOUT_FILE });
 }
 
+/** Async counterpart to {@link copySettings} using `fs.promises.cp` off the event loop. */
+async function copySettingsAsync(from: string, to: string): Promise<void> {
+  await fs.promises.cp(from, to, { recursive: true, filter: (source) => path.relative(from, source) !== ABOUT_FILE });
+}
+
+async function removeStagedHomeDirAsync(machineDir: string, dir: string): Promise<void> {
+  if (!isAtOwnPlace(machineDir, dir)) return;
+  await fs.promises.rm(dir, { recursive: true, force: true });
+}
+
+async function stageHomeDirAsync(
+  machineDir: string,
+  files: ReadonlyMap<string, Buffer>,
+  copyOf: Home | null,
+): Promise<{ key: string; dir: string }> {
+  const key = randomBytes(16).toString("hex");
+  const dir = path.join(homesDir(machineDir), key);
+  try {
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+    if (copyOf) await copySettingsAsync(copyOf.dir, dir);
+    for (const [name, content] of files) {
+      await fs.promises.mkdir(path.dirname(path.join(dir, name)), { recursive: true, mode: 0o700 });
+      writeFileAtomic(path.join(dir, name), content, { mode: 0o600 });
+    }
+    return { key, dir };
+  } catch (error) {
+    await removeStagedHomeDirAsync(machineDir, dir).catch(() => undefined);
+    throw error;
+  }
+}
+
+function finalizeHome(
+  machineDir: string,
+  root: string,
+  key: string,
+  dir: string,
+  copyOfKey: string | null,
+  logger: Logger | null,
+): Home {
+  // Last: a folder without it was never finished, and nothing reads it.
+  const about: About = { root, folder: folderIdentity(root) };
+  const home = saveAbout({ key, dir, about }, about);
+  // Before the path names it: who finds it there also finds its key in the project.
+  return settleAt(machineDir, root, home, writeKeyInProject(root, key, copyOfKey, logger));
+}
+
+function prepareProjectHomePlan(
+  machineDir: string,
+  root: string,
+  options: OpenProjectHomeOptions,
+  logger: Logger | null,
+): { atPath: Home | null; key: string | null; files: Map<string, Buffer> } {
+  // The project's drive can be slow: read it before the lock.
+  const atPath = homeAtPath(machineDir, root);
+  const keys = keysInProject(machineDir, root);
+  const key = keys.find((candidate) => candidate === atPath?.key) ?? keys[0] ?? null;
+  const known = options.known || cameWithComputer(machineDir, root);
+  const files: Map<string, Buffer> = !atPath && !key && known
+    ? settingsFromProjectFolder(root, logger)
+    // A copy gets what the folder it is a copy of has.
+    : new Map(key ? [] : [NEW_HERE]);
+  return { atPath, key, files };
+}
+
 function createHome(machineDir: string, root: string, files: ReadonlyMap<string, Buffer>, copyOf: Home | null, logger: Logger | null): Home {
   const key = randomBytes(16).toString("hex");
   const dir = path.join(homesDir(machineDir), key);
@@ -299,11 +363,7 @@ function createHome(machineDir: string, root: string, files: ReadonlyMap<string,
     }
     return first;
   }
-  // Last: a folder without it was never finished, and nothing reads it.
-  const about: About = { root, folder: folderIdentity(root) };
-  const home = saveAbout({ key, dir, about }, about);
-  // Before the path names it: who finds it there also finds its key in the project.
-  return settleAt(machineDir, root, home, writeKeyInProject(root, key, copyOf?.key ?? null, logger));
+  return finalizeHome(machineDir, root, key, dir, copyOf?.key ?? null, logger);
 }
 
 function withHomesLock<T>(machineDir: string, logger: Logger | null, task: () => T): T {
@@ -333,15 +393,7 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
     return existing.dir;
   }
 
-  // The project's drive can be slow: read it before the lock.
-  const atPath = homeAtPath(machineDir, root);
-  const keys = keysInProject(machineDir, root);
-  const key = keys.find((candidate) => candidate === atPath?.key) ?? keys[0] ?? null;
-  const known = options.known || cameWithComputer(machineDir, root);
-  const files: Map<string, Buffer> = !atPath && !key && known
-    ? settingsFromProjectFolder(root, logger)
-    // A copy gets what the folder it is a copy of has.
-    : new Map(key ? [] : [NEW_HERE]);
+  const { key, files } = prepareProjectHomePlan(machineDir, root, options, logger);
 
   return withHomesLock(machineDir, logger, () => {
     // Another process of DAEX opened the project meanwhile.
@@ -351,6 +403,57 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
     if (now && now.key === key) return settleAt(machineDir, root, now);
     return createHome(machineDir, root, files, readHome(machineDir, key), logger);
   }).dir;
+}
+
+/**
+ * Async counterpart to {@link openProjectHome} for background brain sweeps.
+ * Stages any recursive settings copy off the event loop via `fs.promises.cp`
+ * BEFORE acquiring the synchronous homes lock, so an in-process synchronous
+ * `openProjectHome` caller can never deadlock waiting on `.lock`.
+ */
+export async function openProjectHomeAsync(root: string, options: OpenProjectHomeOptions): Promise<string> {
+  await fs.promises.stat(root);
+  const machineDir = options.machineDir ?? resolveMachineAdeDir();
+  const logger = options.logger ?? null;
+  const existing = homeOfFolder(machineDir, root);
+  if (existing) {
+    settleAt(machineDir, root, existing, writeKeyInProject(root, existing.key, null, logger));
+    return existing.dir;
+  }
+
+  const { atPath, key, files } = prepareProjectHomePlan(machineDir, root, options, logger);
+  const copyOf = atPath && atPath.key === key ? null : readHome(machineDir, key);
+  const staged = atPath && atPath.key === key
+    ? null
+    : await stageHomeDirAsync(machineDir, files, copyOf);
+
+  let usedStaged = false;
+  let resolved: Home;
+  try {
+    resolved = withHomesLock(machineDir, logger, () => {
+      const same = homeOfFolder(machineDir, root);
+      if (same) return same;
+      const now = homeAtPath(machineDir, root);
+      if (now && now.key === key) return settleAt(machineDir, root, now);
+      if (!staged) return createHome(machineDir, root, files, readHome(machineDir, key), logger);
+      usedStaged = true;
+      return finalizeHome(machineDir, root, staged.key, staged.dir, copyOf?.key ?? null, logger);
+    });
+  } catch (error) {
+    if (staged && !usedStaged) {
+      await removeStagedHomeDirAsync(machineDir, staged.dir).catch(() => undefined);
+    }
+    throw error;
+  }
+
+  if (staged && !usedStaged) {
+    try {
+      await removeStagedHomeDirAsync(machineDir, staged.dir);
+    } catch (error) {
+      logger?.warn("project_home.unused_not_removed", { root, code: (error as NodeJS.ErrnoException).code ?? null });
+    }
+  }
+  return resolved.dir;
 }
 
 /** The project moved from one of `oldRoots` to `newRoot`; its folder here goes along. */

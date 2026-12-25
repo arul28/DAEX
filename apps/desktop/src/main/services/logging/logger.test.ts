@@ -175,16 +175,17 @@ describe("createFileLogger", () => {
 
     it("keeps `.1` and writes the batch when the log cannot be moved, then rotates once the lock clears", async () => {
       const { dir, logPath, rotatedPath, logger } = setup(0);
-      const realRename = fs.renameSync;
+      const syncRenameSpy = vi.spyOn(fs, "renameSync");
+      const realRename = fs.promises.rename.bind(fs.promises);
       let lockHeld = true;
-      vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
         if (lockHeld && from === logPath) throw locked("EPERM");
-        realRename(from, to);
+        return await realRename(from, to);
       });
-      const realTruncate = fs.truncateSync;
+      const realTruncate = fs.truncateSync.bind(fs);
       vi.spyOn(fs, "truncateSync").mockImplementation((file, len) => {
         if (lockHeld && file === logPath) throw locked("EBUSY");
-        realTruncate(file, len);
+        return realTruncate(file, len);
       });
 
       logger.info("while.locked");
@@ -199,14 +200,15 @@ describe("createFileLogger", () => {
       expect(fs.readFileSync(logPath, "utf8")).not.toContain("while.locked");
       expect(fs.readFileSync(rotatedPath, "utf8")).toContain("while.locked");
       expect(fs.readdirSync(dir).sort()).toEqual(["test.1.log", "test.log"]);
+      expect(syncRenameSpy).not.toHaveBeenCalled();
     });
 
     it("does not retry a locked rotation on every flush", async () => {
       const { logPath, logger } = setup(60_000);
-      const rename = vi.spyOn(fs, "renameSync").mockImplementation(() => {
+      const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async () => {
         throw locked("EBUSY");
       });
-      vi.spyOn(fs, "copyFileSync").mockImplementation(() => {
+      vi.spyOn(fs.promises, "copyFile").mockImplementation(async () => {
         throw locked("EBUSY");
       });
 
@@ -220,10 +222,10 @@ describe("createFileLogger", () => {
 
     it("rotates by copy and truncate when only the rename is refused", async () => {
       const { dir, logPath, rotatedPath, logger } = setup(0);
-      const realRename = fs.renameSync;
-      vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const realRename = fs.promises.rename.bind(fs.promises);
+      vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
         if (from === logPath) throw locked("EPERM");
-        realRename(from, to);
+        return await realRename(from, to);
       });
 
       logger.info("after.rotation");

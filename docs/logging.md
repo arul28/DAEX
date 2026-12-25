@@ -561,6 +561,14 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
 
+**What a DAEX Cloud day cost.** `ade_cloud_day` is sent for every account with a
+power change, a disk or any cost that day, so an account whose computers slept
+all day, or with only repository snapshots stored, is in it. A Mac's minutes are
+in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
+`phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
+on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
+(`cloud_account_days`) and the owner's daily report.
+
 **Gifted plans and owner bonus credits.** Server-side plan-bearing PostHog
 events (`ade_cloud_action`, `ade_cloud_day`, `ade_cloud_phone`,
 `ade_cloud_idle_cleanup`, `ade_free_models_refused`, `ade_free_models_bar`,
@@ -829,7 +837,8 @@ Only the production build receives the public `VITE_POSTHOG_*` values.
 Each settled agent turn sends one `$ai_generation`
 (`captureAgentTurnSettledAnalytics`, `agentTurnProductAnalytics.ts`, from
 desktop main and the brain): `$ai_provider` (the closed provider list),
-`$ai_model` (the model id only when it is in `MODEL_REGISTRY`, else `other`),
+`$ai_model` (the model id only when it is in `MODEL_REGISTRY` or
+`ADE_FREE_MODELS`, else `other`),
 token counts, `$ai_total_cost_usd`, `$ai_latency`, `$ai_is_error`, `feature`
 and `outcome`; a failed turn adds a closed `error_kind` (`turnFailureKind`).
 `$ai_trace_id` is the salted session hash. There is no field for a prompt,

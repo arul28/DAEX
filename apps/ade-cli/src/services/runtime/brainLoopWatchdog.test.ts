@@ -539,6 +539,7 @@ describe("brainLoopWatchdog", () => {
     try {
       const recovered = recoverBrainLoopWatchdogBreadcrumb({ runtimeDir, warn: vi.fn() });
       expect(recovered?.freezeCause ?? null).toBe(recovers ? "memory" : null);
+      expect(recovered?.pid ?? null).toBe(recovers ? breadcrumb.pid : null);
       expect(fs.existsSync(breadcrumbPath)).toBe(!recovers);
       expect(readBrainLoopWatchdogLastWedge(runtimeDir)?.lastCommand ?? null).toBe(recovers ? "projects.open" : null);
     } finally {

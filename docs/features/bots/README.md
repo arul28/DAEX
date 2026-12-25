@@ -683,13 +683,26 @@ once those are taken.
   the home (`texting.json`) and tried every 5 minutes for 6 hours.
   Claude can end a turn with a text unread and answer it in the next one; it says so
   when it starts on it (`command_lifecycle`), and that turn's last message goes out too.
-  A text still in Claude's queue when the home restarts is lost with it, so the scout
-  texts "I missed your last text. Can you send it again?". A text Claude never reads is
-  owed no answer: one lost that way, one taken back in DAEX, and one in the queue of a
-  turn that failed ("I ran into a problem" already covers it).
+  Until then the text is owed nothing.
+- **A lost text or a failed turn** is told once the scout has been quiet for 25 seconds,
+  so a retry, or Claude getting to the text after all, comes first. Claude starts on a
+  waiting text as soon as a turn is over, so one that still waits by then went with
+  Claude's queue: "I missed your last text. Can you send it again?" ("an earlier text"
+  when newer ones came since). A restart ends that queue for certain, so then it is said
+  at once. A failed turn that no later turn made up for is "I ran into a problem and
+  couldn't finish that", with a link, and covers a text lost with it. A turn that says
+  nothing, such as DAEX making room in the conversation, makes up for nothing. A text
+  taken back in DAEX, or stopped there, is not mentioned, nor is a failure once the person
+  goes on in the scout's chat there: they see it, and that answer stays in DAEX.
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
-  asked or answered by text: the text links to the scout in DAEX.
+  asked or answered by text: the text links to the scout in DAEX. A text that waits
+  behind a question goes before any newer one (`sendHeld`). When the chat doesn't take
+  it, the newer ones wait behind it for up to three tries, 15 seconds apart; then the
+  person hears that it didn't go, and the others go on. When the scout's chat doesn't
+  open at all, the texts that wait are tried again after 15 seconds, 1, 5 and 15 minutes
+  (`HOST_RETRY_MS`; a cloud computer stays up or wakes for it, and a restart keeps the
+  count); then the person hears it.
 - **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
   with no text a warning email goes out, and on day 15 the number is given back.
   Deleting the texted scout gives it back too, from any of the person's computers.

@@ -29,8 +29,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`, or failing sends while `failSend`. */
-  const line = { hangs: false, hung: 0, failSend: false };
+  /** Questions with choices that never get an answer from the server, while `hangs`, failing sends while `failSend`, or no chat while `failHost`. */
+  const line = { hangs: false, hung: 0, failSend: false, failHost: false };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -53,7 +53,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       pull: async () => { if (news) row = news; return true; },
       isHere: (botId) => botId === SCOUT,
       isDeleted: () => false,
-      host: async () => ({ chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir }),
+      host: async () => {
+        if (line.failHost) throw new Error("the project didn't open");
+        return { chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir };
+      },
       api: async () => ({
         scoutTexts: async () => account.texts,
         connectScoutTexts: async () => ({ hookId: HOOK }),
@@ -63,7 +66,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
             return await new Promise(() => {});
           }
           if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
-          if (body.kind !== "typing") sent.push(body);
+          // The server sends a key once, however often it is asked.
+          if (body.kind !== "typing" && !sent.some((other) => "key" in other && "key" in body && other.key === body.key)) sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
       }) as never,
@@ -86,10 +90,13 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     sent, open, chat, held, account, line,
     texting: () => texting,
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
-    /** A text or tap arrives; the row changes stamp, which reconnects and drains. */
+    /** A text or tap arrives; the row goes and comes back, which reconnects and drains. */
     async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
       held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
-      row = { botId: SCOUT, at: String(at += 1) };
+      const same = row ?? { botId: SCOUT, at: String(at) };
+      row = null;
+      texting.refresh();
+      row = same;
       texting.refresh();
       await vi.waitFor(() => expect(held.size).toBe(0));
     },
@@ -105,8 +112,17 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     emit: (...events: Array<Record<string, unknown>>) => {
       for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
     },
-    restart() {
-      run += 1;
+    off() {
+      row = null;
+      texting.refresh();
+    },
+    setUpAgain() {
+      row = { botId: SCOUT, at: String(at += 1) };
+      texting.refresh();
+    },
+    /** `within`: only the service starts again, in the same run of DAEX. */
+    restart({ within = false } = {}) {
+      if (!within) run += 1;
       texting.dispose();
       texting = start();
     },
@@ -116,6 +132,17 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
 const read = (id: string) => ({ type: "user_message", text: "note", metadata: { phoneText: { id } } });
 const text = (words: string, messageId: string) => ({ type: "text", text: words, messageId });
 const done = (turnId: string, status = "completed") => ({ type: "done", turnId, status });
+const starts = { type: "status", turnStatus: "started" };
+/** Claude's own queue: a text that joins a running turn waits in it, and the scout goes quiet once it is empty (or gone). */
+const claude = (scout: ReturnType<typeof setup>) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  cleanups.push(() => vi.useRealTimers());
+  return {
+    inApp: { type: "user_message", text: "typed in the app" },
+    joins: (id: string, steerId: string) => [{ ...read(id), steerId, deliveryState: "inline" }, { type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "queued" }],
+    quiet: async () => { await vi.advanceTimersByTimeAsync(30_000); await vi.waitFor(() => expect(scout.held.size).toBe(0)); },
+  };
+};
 const question = (itemId: string) => ({
   requestId: itemId, itemId, source: "ade", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
   questions: [{ id: "q", question: "Merge now?", options: [{ label: "Merge", value: "merge" }, { label: "Wait", value: "wait" }] }],
@@ -149,15 +176,15 @@ describe("texting a scout from its home computer", () => {
     );
     await vi.waitFor(() => expect(scout.words().slice(2)).toEqual(["Three open.", "Nine closed."]));
 
-    // Claude can end the turn with a text unread and answer it in a turn of its own, which it says by starting on it.
-    // A turn nobody texted for stays in the app.
+    // A text handed over just as the turn ends: Claude queues it and answers it in a turn of its own, which it says by
+    // starting on it. A turn nobody texted for stays in the app.
     const started = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
     await scout.arrive({ id: "t5", text: "how many merged?" });
     await scout.arrive({ id: "t6", text: "and today?" });
     scout.emit(
       read("t5"), { ...read("t6"), steerId: "s3", deliveryState: "inline" }, text("Forty merged.", "m10"), done("turn-5"),
-      started("s3"), text("Two today.", "m11"), done("turn-6"),
-      started("s3"), text("A background check ended.", "m12"), done("turn-7"),
+      { ...started("s3"), status: "queued" }, started("s3"), text("Two today.", "m11"), done("turn-6"),
+      starts, text("A background check ended.", "m12"), done("turn-7"),
     );
     await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Forty merged.", "Two today."]));
 
@@ -185,14 +212,14 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t1", text: "never mind this" });
     scout.emit(inApp, ...joins("t1", "s1"), { type: "system_notice", noticeKind: "info", steerId: "s1", message: "Queued message cancelled." }, text("App answer.", "m1"), done("turn-1"));
 
-    // The turn fails and takes the queue with it: said once, and not again at a restart days later.
+    // The app's turn fails and takes the queue with it: said once, and not again at a restart days later.
     await scout.arrive({ id: "t2", text: "what broke?" });
     vi.useFakeTimers();
     scout.emit(inApp, ...joins("t2", "s2"), done("turn-2", "failed"));
     await vi.advanceTimersByTimeAsync(30_000);
     vi.useRealTimers();
     scout.restart();
-    await vi.waitFor(() => expect(scout.words()).toEqual([expect.stringContaining("I ran into a problem")]));
+    await vi.waitFor(() => expect(scout.words()).toEqual([missed]));
 
     // A restart loses one that joined a turn from the app: the person hears so, and that turn's answer stays in the app.
     await scout.arrive({ id: "t3", text: "and today?" });
@@ -210,7 +237,7 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t6", text: "where?" });
     scout.emit(read("t6"));
     scout.restart();
-    await vi.waitFor(() => expect(scout.words().slice(3)).toEqual([missed]));
+    await vi.waitFor(() => expect(scout.words().slice(3)).toEqual(["I missed an earlier text. Can you send it again?"]));
     scout.emit(text("Here.", "m5"), done("turn-5"));
     await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Here."]));
 
@@ -231,7 +258,7 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t9", text: "try it" });
     await scout.arrive({ id: "t10", text: "and check it" });
     vi.useFakeTimers();
-    scout.emit(read("t9"), done("turn-7", "failed"), ...joins("t10", "s10"));
+    scout.emit(read("t9"), done("turn-7", "failed"), starts, ...joins("t10", "s10"));
     await vi.advanceTimersByTimeAsync(30_000);
     vi.useRealTimers();
     scout.emit({ ...queued("s10"), status: "started" }, text("Done.", "m7"), done("turn-8"));
@@ -247,6 +274,142 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t12", text: "hello?" });
     scout.emit(read("t12"), text("Hi.", "m9"), done("turn-11"));
     await vi.waitFor(() => expect(scout.words().slice(9)).toEqual(["Hi."]));
+  });
+
+  it("asks again for a text Claude's queue lost, once the scout has gone quiet without starting on it", async () => {
+    const scout = setup();
+    const { inApp, joins, quiet } = claude(scout);
+    const queue = (steerId: string, status: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status });
+    const lastOne = "I missed your last text. Can you send it again?";
+    const earlier = "I missed an earlier text. Can you send it again?";
+
+    // Another text is answered on its own, with nothing sent early for the lost one. A restart later has nothing left to say.
+    await scout.arrive({ id: "t1", text: "what broke?" });
+    scout.emit(inApp, ...joins("t1", "s1"), done("turn-1", "failed"));
+    await scout.arrive({ id: "t2", text: "hello?" });
+    scout.emit(read("t2"), text("Let me look.", "m1"), text("All good.", "m2"), done("turn-2"));
+    await quiet();
+    expect(scout.words()).toEqual(["All good.", earlier]);
+    scout.restart();
+
+    // Taken back, by Claude's own word for it: the app's answer stays in the app.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t3", text: "never mind" });
+    scout.emit(...joins("t3", "s3"), queue("s3", "cancelled"), text("App answer.", "m3"), done("turn-3"));
+    // Stopping the turn that went on doesn't hide what was lost before it.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t4", text: "and now?" });
+    scout.emit(...joins("t4", "s4"), done("turn-4", "failed"), inApp, done("turn-5", "interrupted"));
+    await quiet();
+    expect(scout.words().slice(2)).toEqual([lastOne]);
+
+    // Claude outlived the failed turn and gets to its texts after all, one by one. Each is answered with its turn's last
+    // message, and the one the next failure takes is the only one missed.
+    scout.emit(inApp);
+    for (const id of ["t5", "t6", "t7"]) await scout.arrive({ id, text: "how many?" });
+    scout.emit(...joins("t5", "s5"), ...joins("t6", "s6"), ...joins("t7", "s7"), done("turn-6", "failed"));
+    scout.emit(queue("s5", "started"), starts, text("Let me count.", "m4"), text("Three.", "m5"), done("turn-7"));
+    scout.emit(queue("s6", "started"), starts, text("Since Monday.", "m6"), done("turn-8"));
+    scout.emit(inApp, done("turn-9", "failed"), inApp, text("Another app answer.", "m7"), done("turn-10"));
+    await quiet();
+    expect(scout.words().slice(3)).toEqual(["Three.", "Since Monday.", lastOne]);
+    await scout.arrive({ id: "t8", text: "thanks" });
+    scout.emit(read("t8"), text("Sure.", "m8"), done("turn-11"));
+    await quiet();
+    expect(scout.words().slice(6)).toEqual(["Sure."]);
+
+    // The texting service starts again while a long turn runs: the text behind that turn is not lost.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t9", text: "still on it?" });
+    scout.emit(...joins("t9", "s9"));
+    scout.restart({ within: true });
+    await quiet();
+    scout.emit(done("turn-12"), queue("s9", "started"), text("Yes.", "m9"), done("turn-13"));
+    await quiet();
+    expect(scout.words().slice(7)).toEqual(["Yes."]);
+
+    // Handed over just as a turn ended, and Claude ends before it gets to it.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t10", text: "and now?" });
+    const [handed, queued] = joins("t10", "s10");
+    scout.emit(done("turn-14"), handed!, queued!);
+    await quiet();
+    expect(scout.words().slice(8)).toEqual([lastOne]);
+  });
+
+  it("says a failed turn ran into a problem only when nothing came of it", async () => {
+    const scout = setup();
+    const { inApp, joins, quiet } = claude(scout);
+    const problem = expect.stringContaining("I ran into a problem");
+
+    // The only text in it is taken back meanwhile.
+    scout.emit(inApp);
+    await scout.arrive({ id: "t1", text: "never mind" });
+    scout.emit(...joins("t1", "s1"), done("turn-1", "failed"), { type: "system_notice", noticeKind: "info", steerId: "s1", message: "Queued message cancelled." });
+    await quiet();
+    expect(scout.words()).toEqual([]);
+
+    // A retry DAEX starts by itself answers one text; the one in Claude's queue is lost.
+    await scout.arrive({ id: "t2", text: "what broke?" });
+    await scout.arrive({ id: "t3", text: "and why?" });
+    scout.emit(read("t2"), ...joins("t3", "s3"), done("turn-2", "failed"));
+    scout.emit(starts, text("Let me look.", "m1"), text("The build.", "m2"), done("turn-3"));
+    await quiet();
+    expect(scout.words()).toEqual(["The build.", "I missed your last text. Can you send it again?"]);
+
+    // DAEX only made room in the conversation after it: nothing came of the text. Nor does a restart in the wait hide that.
+    await scout.arrive({ id: "t4", text: "read it all" });
+    scout.emit(read("t4"), done("turn-4", "failed"), starts, { type: "context_compact", trigger: "manual" }, done("turn-5"));
+    await quiet();
+    expect(scout.words().slice(2)).toEqual([problem]);
+    await scout.arrive({ id: "t5", text: "again" });
+    scout.emit(read("t5"), done("turn-6", "failed"));
+    scout.restart();
+    await quiet();
+    expect(scout.words().slice(3)).toEqual([problem]);
+
+    // The person goes on in the app, where they see the failure: that turn's answer stays there.
+    await scout.arrive({ id: "t8", text: "once more" });
+    scout.emit(read("t8"), done("turn-10", "failed"), starts, { type: "context_compact", trigger: "manual" }, done("turn-11"));
+    scout.emit(inApp, starts, text("App answer.", "m4"), done("turn-12"));
+    await quiet();
+    expect(scout.words().slice(4)).toEqual([]);
+
+    // So does the answer to a message they send while DAEX makes room, whether Claude or DAEX holds it until then, also
+    // when the texting service starts again meanwhile.
+    const app = (steerId: string, deliveryState: string) => ({ ...inApp, steerId, deliveryState });
+    const claudeStarts = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
+    await scout.arrive({ id: "t9", text: "once more" });
+    scout.emit(read("t9"), done("turn-13", "failed"), starts, app("a1", "inline"), done("turn-14"));
+    scout.restart({ within: true });
+    scout.emit(claudeStarts("a1"), starts, text("App answer.", "m5"), done("turn-15"));
+    await scout.arrive({ id: "t10", text: "once more" });
+    scout.emit(read("t10"), done("turn-16", "failed"), starts, app("a2", "queued"), done("turn-17"));
+    scout.emit(app("a2", "delivered"), starts, text("App answer.", "m6"), done("turn-18"));
+    await quiet();
+    expect(scout.words().slice(4)).toEqual([]);
+    // One that joins a retry doesn't take the text's answer away.
+    await scout.arrive({ id: "t11", text: "once more" });
+    scout.emit(read("t11"), done("turn-19", "failed"), starts, app("a3", "inline"), claudeStarts("a3"), text("Both done.", "m7"), done("turn-20"));
+    await quiet();
+    expect(scout.words().slice(4)).toEqual(["Both done."]);
+
+    // The same, with a text still in the queue of a Claude that lives on: it is answered, and nothing was missed.
+    await scout.arrive({ id: "t6", text: "read it all" });
+    await scout.arrive({ id: "t7", text: "just the title" });
+    scout.emit(read("t6"), ...joins("t7", "s7"), done("turn-7", "failed"), starts, { type: "context_compact", trigger: "manual" }, done("turn-8"));
+    scout.emit({ type: "command_lifecycle", commandUuid: "u-s7", steerId: "s7", status: "started" }, starts, text("Moss.", "m3"), done("turn-9"));
+    await quiet();
+    expect(scout.words().slice(5)).toEqual(["Moss."]);
+
+    // Texting goes off in the wait: nothing is texted any more, nor once it is set up again.
+    await scout.arrive({ id: "t12", text: "last one" });
+    scout.emit(read("t12"), done("turn-21", "failed"));
+    scout.off();
+    await quiet();
+    scout.setUpAgain();
+    await quiet();
+    expect(scout.words().slice(6)).toEqual([]);
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
@@ -313,6 +476,64 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t3", text: "how is it going?" });
     await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes", "how is it going?"]));
     expect(scout.chat.respondToInput).not.toHaveBeenCalled();
+
+    // A text that waited behind a card goes before the newer one that closes a card a restart left open, though the
+    // chat takes neither of its first two tries: the newer one keeps its place and its own tries.
+    const [secret, approval] = scout.open.splice(0);
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(false);
+    scout.open.push(secret!);
+    await scout.arrive({ id: "t4", text: "older" });
+    scout.open.splice(0, 1, approval!);
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(true);
+    for (let i = 0; i < 2; i += 1) scout.chat.sendMessage.mockRejectedValueOnce(new Error("busy"));
+    vi.useFakeTimers();
+    cleanups.push(() => vi.useRealTimers());
+    await scout.arrive({ id: "t5", text: "newer" });
+    await scout.arrive({ id: "t6", text: "newest" });
+    expect(taken().slice(3)).toEqual(["older", "older"]);
+    // Nor does a restart in that wait leave them behind the card, or ask the card that the newest one closes.
+    const said = scout.words();
+    scout.restart();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(taken().slice(5)).toEqual(["older", "newer", "newest"]);
+    expect(scout.words()).toEqual(said);
+
+    // One the chat never takes doesn't hold the others for good: the person hears it, and they go on.
+    scout.chat.sendMessage.mockImplementation(async ({ text: words }) => { if (words === "stuck") throw new Error("busy"); return {}; });
+    scout.open.splice(0, 1, secret!);
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(false);
+    await scout.arrive({ id: "t7", text: "stuck" });
+    scout.open.splice(0);
+    await scout.arrive({ id: "t8", text: "last" });
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(taken().slice(8)).toEqual(["stuck", "stuck", "stuck", "last"]);
+    expect(scout.words().at(-1)).toMatch(/^Sorry, I couldn't get to that/);
+
+    // A chat that doesn't open for a while is no try of the text that waits: it goes once the chat opens.
+    scout.open.push(secret!);
+    await scout.arrive({ id: "t9", text: "patient" });
+    const before = scout.words();
+    scout.open.splice(0);
+    scout.line.failHost = true;
+    scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    // A cloud computer stays up, or wakes, for the next try.
+    expect(scout.texting().nextWakeAt()! - Date.now()).toBeGreaterThan(0);
+    scout.line.failHost = false;
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect([taken().slice(12), scout.words(), scout.texting().nextWakeAt()]).toEqual([["patient"], before, null]);
+
+    // One that stays closed ends the tries, also over a restart: the person hears it once, and nothing wakes the computer for it any more.
+    scout.open.push(secret!);
+    await scout.arrive({ id: "t10", text: "too late" });
+    const asked = scout.words();
+    scout.open.splice(0);
+    scout.line.failHost = true;
+    scout.emit({ type: "pending_input_resolved", itemId: "secret-1" });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    scout.restart();
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect([taken().slice(13), scout.words().slice(asked.length), scout.texting().nextWakeAt()]).toEqual([[], [expect.stringMatching(/^Sorry, I couldn't get to that/)], null]);
   });
 
   it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {

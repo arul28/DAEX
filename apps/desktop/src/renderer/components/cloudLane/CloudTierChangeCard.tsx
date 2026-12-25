@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
 import { ArrowRight } from "@phosphor-icons/react";
-import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState } from "../../../shared/adeCloud";
+import { cloudCatalogOf, cloudHoursLeftMilli, idleDaysAfterGrowSentence, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneTierTiming } from "../../../shared/cloudLaneLife";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import { sameMachineKey } from "../../../shared/machineAddress";
-import { cloudTierChangeRateText, cloudTierHoldsDisk, cloudTierHoursOnText, cloudTiers, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudTierChangeRateText, cloudTierHoldsDisk, cloudTierHoursOnText, cloudTiers, type CloudTier, type CloudTierId, type CloudTierShape } from "../../../shared/cloudTiers";
 import { cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf, cloudTierRateNowMilli, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import { ipcErrorMessage } from "../../lib/format";
@@ -225,9 +225,12 @@ export function CloudTierChangeCard({
 }) {
   const tiers = useMemo(() => {
     const all = cloudTiers(cloudCatalogOf(account));
-    const kind = sameKindOnly ? all.find((tier) => tier.id === facts.fromSizeId)?.type : undefined;
+    const fromType = computer?.type === "vm" ? "vm"
+      : computer?.type === "box" ? "default"
+      : all.find((tier) => tier.id === facts.fromSizeId)?.type;
+    const kind = sameKindOnly ? fromType : undefined;
     return kind ? all.filter((tier) => tier.type === kind) : all;
-  }, [account, facts.fromSizeId, sameKindOnly]);
+  }, [account, computer?.type, facts.fromSizeId, sameKindOnly]);
   const words = cloudUnitWords(account);
   const [picked, setPicked] = useState<CloudTierId | null>(facts.toSizeId);
   const diskMode = diskOnly;
@@ -274,17 +277,21 @@ export function CloudTierChangeCard({
   });
   const effectiveTiming = resolveCloudTierTiming(turnState, stopTurn);
   const from = tiers.find((tier) => tier.id === facts.fromSizeId) ?? null;
+  const fromShape: CloudTierShape | null = computer?.type != null && computer.memoryGb != null
+    ? { type: computer.type, cpu: computer.cpu ?? null, memoryGb: computer.memoryGb }
+    : from;
   // A disk-only grow stays at the size it has: the same size with a bigger disk is the server's disk grow.
   const to = tiers.find((tier) => tier.id === (diskMode ? facts.fromSizeId : picked)) ?? null;
-  const move = Boolean(from && to && from.type !== to.type);
+  const fromType = computer?.type ? (computer.type === "vm" ? "vm" : "default") : from?.type ?? null;
+  const move = Boolean(fromType && to && fromType !== to.type);
   const changed = to != null && to.id !== facts.fromSizeId;
   const available = cloudLaneChangesAvailable();
   const leftMilli = hoursLeftOf(account);
   const hours = hoursText(leftMilli, to, words, cloudPricingOf(account) ? cloudAdsViewOf(account) : null);
   const currentDiskGb = computer?.diskGb ?? null;
   // A disk never shrinks: a size whose cap is below it is refused, so it can't be started.
-  const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb);
-  const diskLine = to && changed ? tierChangeDiskLine({ to, move, currentGb: currentDiskGb }) : null;
+  const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb, fromShape);
+  const diskLine = to && changed ? tierChangeDiskLine({ to, move, currentGb: currentDiskGb, from: fromShape }) : null;
   const diskGrow = useMemo(
     () => (to && (diskMode || (changed && !move)) ? tierChangeDiskChoices({ account, to, currentGb: currentDiskGb }) : { choices: [], why: null }),
     [account, changed, currentDiskGb, diskMode, move, to],
@@ -292,9 +299,11 @@ export function CloudTierChangeCard({
   // The disk to grow to with the resize: none until the person picks one (a disk-only grow starts at the next step).
   const [growTo, setGrowTo] = useState<number | null>(null);
   const growDiskGb = growTo != null && diskGrow.choices.includes(growTo) ? growTo : diskMode ? diskGrow.choices[0] ?? null : null;
+  // A bigger disk can shorten how long the computer may go unused: said before the grow, not after.
+  const idleNote = account && currentDiskGb != null && growDiskGb != null ? idleDaysAfterGrowSentence(account.plan, currentDiskGb, growDiskGb) : null;
   // Something to start: a new size, or (disk only) a bigger disk at this size.
   const startable = diskMode ? growDiskGb != null : changed;
-  const android = to && changed && from?.type !== to.type
+  const android = to && changed && fromType !== to.type
     ? tierChangeAndroidNote({ account, to, computer: computer ?? { diskGb: null, usedGb: null } })
     : null;
 
@@ -350,6 +359,7 @@ export function CloudTierChangeCard({
           currentDiskGb={currentDiskGb}
           choices={diskGrow.choices}
           growDiskGb={growDiskGb}
+          idleNote={idleNote}
           onGrowTo={setGrowTo}
           onSizes={onShowSizes ?? null}
         />
@@ -367,6 +377,7 @@ export function CloudTierChangeCard({
             ariaLabel="New size"
             words={words}
             currentDiskGb={currentDiskGb}
+            currentShape={fromShape}
           />
         </div>
       ) : null}
@@ -420,6 +431,7 @@ export function CloudTierChangeCard({
             </>
           ) : null}
           {android ? (<><dt>Android</dt><dd style={android.fits ? undefined : { color: noticeTone("warning").text }}>{android.sentence}</dd></>) : null}
+          {idleNote ? (<><dt>If unused</dt><dd>{idleNote}</dd></>) : null}
           <dt>Wait</dt><dd>{waitText(move)}{growDiskGb ? " Growing the disk adds a few minutes." : ""}</dd>
         </dl>
       ) : null}
@@ -467,6 +479,7 @@ function DiskOnlyFacts({
   currentDiskGb,
   choices,
   growDiskGb,
+  idleNote,
   onGrowTo,
   onSizes,
 }: {
@@ -477,6 +490,8 @@ function DiskOnlyFacts({
   currentDiskGb: number | null;
   choices: readonly number[];
   growDiskGb: number | null;
+  /** How much sooner the idle cleanup comes with the disk picked, when it does. */
+  idleNote: string | null;
   onGrowTo: (gb: number) => void;
   onSizes: (() => void) | null;
 }) {
@@ -510,6 +525,7 @@ function DiskOnlyFacts({
           </button>
         ) : null}
       </dd>
+      {idleNote ? (<><dt>If unused</dt><dd>{idleNote}</dd></>) : null}
       <dt>Wait</dt><dd>{tierChangeDiskOnlyWait(resting)}</dd>
     </dl>
   );

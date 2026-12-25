@@ -18,6 +18,7 @@ import {
 import { inspectGitIndex, patchGitIndexStats } from "./gitIndexStatPatcher";
 import { checkHotSpareEligibility } from "./hotSpareEligibility";
 import {
+  configuredDepRootsFromProjectConfig,
   createLaneHotSparePool,
   renameWithWindowsRetry,
   writeDotGitFileSafe,
@@ -169,6 +170,7 @@ function listTrackedSnapshot(worktreeRoot: string): Map<string, string> {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try {
@@ -964,7 +966,8 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     // Untracked junk in lane will be cleaned during recycle while verified `node_modules` stays intact.
     fs.writeFileSync(path.join(created.worktreePath, "scratch-junk.txt"), "remove me");
     const trashDir = path.join(worktreesDir, ".fast-lane.ade-deleting-12345678");
-    fs.renameSync(created.worktreePath, trashDir);
+    // The lane's index may still be refreshed in the background.
+    await renameWithWindowsRetry(created.worktreePath, trashDir);
     const adminDir = path.join(repoRoot, ".git", "worktrees", path.basename(created.worktreePath));
     pool.captureIndexForRecycle(created.id, adminDir);
     fs.rmSync(adminDir, { recursive: true, force: true });
@@ -1005,7 +1008,7 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
     const created2 = await laneService.create({ name: "tampered-lane" });
     fs.writeFileSync(path.join(created2.worktreePath, "node_modules", "pkg", "index.js"), "TAMPERED!\n");
     const trashDir2 = path.join(worktreesDir, ".tampered-lane.ade-deleting-87654321");
-    fs.renameSync(created2.worktreePath, trashDir2);
+    await renameWithWindowsRetry(created2.worktreePath, trashDir2);
     const adminDir2 = path.join(repoRoot, ".git", "worktrees", path.basename(created2.worktreePath));
     fs.rmSync(adminDir2, { recursive: true, force: true });
 
@@ -1060,6 +1063,197 @@ describe("hotSparePool (claim race, fault rollback, advance parity, recycle, Win
 
     pool.stop();
     db.close();
+  });
+
+  it("a template's npm install is served from the spare, and runs again once a lockfile or package.json says otherwise", async () => {
+    const { repoRoot, worktreesDir } = initTestRepo("daex-deps-");
+    const web = path.join(repoRoot, "apps", "web");
+    const install = (version: string) => {
+      const packages = { "node_modules/a": { version, resolved: `https://r.test/a-${version}.tgz`, integrity: `sha512-${version}` } };
+      fs.mkdirSync(path.join(web, "node_modules", "a"), { recursive: true });
+      fs.writeFileSync(path.join(web, "node_modules", "a", "index.js"), version);
+      fs.writeFileSync(path.join(web, "node_modules", ".package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
+    };
+    const commitLockfile = (version: string) => {
+      const packages = { "": { dependencies: { a: "*" } }, "node_modules/a": { version, resolved: `https://r.test/a-${version}.tgz`, integrity: `sha512-${version}` } };
+      fs.writeFileSync(path.join(web, "package.json"), JSON.stringify({ name: "web", dependencies: { a: "*" } }));
+      fs.writeFileSync(path.join(web, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
+      gitSync(repoRoot, ["add", "-A"]);
+      gitSync(repoRoot, ["commit", "-m", `a ${version}`]);
+      return gitSync(repoRoot, ["rev-parse", "HEAD"]).trim();
+    };
+    fs.mkdirSync(web, { recursive: true });
+    commitLockfile("1.0.0");
+    install("1.0.0");
+    fs.mkdirSync(path.join(web, "node_modules", ".cache"));
+
+    const command = ["npm", "ci", "--offline", "--no-audit", "--no-fund"];
+    const effective = {
+      defaultLaneTemplate: "t",
+      laneTemplates: [{
+        id: "t",
+        name: "t",
+        dependencies: [
+          { command, cwd: "./apps/web/" },
+          // These run whatever is there, so a copy would only be deleted again.
+          { command: ["npm", "ci", "--prefix", "apps/api"] },
+          { command: ["pnpm", "install", "--frozen-lockfile"], cwd: "apps/pnpm" },
+          { command: ["npm", "ci"], cwd: "../outside" },
+        ],
+        setupScript: { commands: ["npm ci --prefix apps/other"] },
+      }],
+    } as never;
+    expect(configuredDepRootsFromProjectConfig(effective).map((root) => (typeof root === "string" ? root : root.path))).toEqual(["apps/web/node_modules"]);
+
+    const logger = createLogger();
+    let packagesInUse = false;
+    const pool = createLaneHotSparePool({
+      projectRoot: repoRoot,
+      worktreesDir,
+      defaultBaseRef: "main",
+      logger,
+      getConfiguredDepRoots: () => configuredDepRootsFromProjectConfig(effective),
+      getFreeDiskBytesFn: async () => null,
+      defaultRacyWaitMs: 0,
+      renameSyncFn: (from, to) => {
+        if (packagesInUse && path.basename(from) === "node_modules") throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        fs.renameSync(from, to);
+      },
+      sleepFn: async () => {},
+    });
+    const envService = createLaneEnvironmentService({ projectRoot: repoRoot, adeDir: path.join(repoRoot, ".ade"), logger, broadcastEvent: () => {}, hotSparePool: pool });
+    const claim = async (n: number) => {
+      const lane = { id: `${String(n).padStart(8, "0")}-1111-4111-8111-111111111111`, name: `deps-${n}`, branchRef: `daex/deps-${n}`, worktreePath: path.join(worktreesDir, `deps-${n}`) };
+      const claimed = await pool.claimSpare({ laneId: lane.id, branchRef: lane.branchRef, startPoint: "main", targetWorktreePath: lane.worktreePath, branchPreexisted: false });
+      expect(claimed.hit).toBe(true);
+      return { lane: lane as never, web: path.join(lane.worktreePath, "apps", "web") };
+    };
+    // `npm run test` sets some of these, and with them the install always runs.
+    for (const key of Object.keys(process.env)) if (/^npm_config_/i.test(key)) vi.stubEnv(key, "");
+    vi.stubEnv("HOME", createTempDir("daex-home-"));
+    const installWith = (installCommand: string[]) => ({ dependencies: [{ command: installCommand, cwd: "./apps/web/" }] });
+    const setUp = async (lane: never, config: Parameters<typeof envService.initLaneEnvironment>[1] = installWith(command)) => {
+      logger.events.length = 0;
+      const progress = await envService.initLaneEnvironment(lane, config, {});
+      return { status: progress.overallStatus, reused: logger.events.some((e: { event: string }) => e.event === "lane_env_init.dependency_reused_from_spare") };
+    };
+
+    // The packages are in the spare, without the main checkout's cache, and the install is skipped.
+    expect(await pool.warmSpare()).toMatchObject({ warmed: true, depRoots: ["apps/web/node_modules"] });
+    const first = await claim(1);
+    expect(fs.readdirSync(path.join(first.web, "node_modules")).sort()).toEqual([".package-lock.json", "a"]);
+    expect(await setUp(first.lane)).toEqual({ status: "completed", reused: true });
+
+    // The deleted lane becomes the next spare, whose packages may still stand in for npm's install, and only for that.
+    const recycle = async ({ id, worktreePath }: { id: string; worktreePath: string }) => {
+      const trashPath = path.join(worktreesDir, `.${id}.ade-deleting-12345678`);
+      fs.renameSync(worktreePath, trashPath);
+      fs.rmSync(path.join(repoRoot, ".git", "worktrees", path.basename(worktreePath)), { recursive: true });
+      return pool.recycleOrRemoveTrash({ laneId: id, trashPath, fallbackRemove: () => {}, racyWaitMs: 0 });
+    };
+    expect(await recycle(first.lane)).toMatchObject({ recycled: true, depRoots: ["apps/web/node_modules"] });
+    const again = await claim(4);
+    expect(await setUp(again.lane)).toEqual({ status: "completed", reused: true });
+    expect(await recycle(again.lane)).toMatchObject({ recycled: true });
+    // Another setup than the one the copy was made for starts without it, as in a lane without a spare.
+    const after = (...first: string[]) => ({ dependencies: [{ command: first, cwd: "apps/web" }, ...installWith(command).dependencies] });
+    const installsOnTop = (web: string) => ({ setupScript: { commands: [`node -e "process.exit(require('fs').existsSync('${path.join(web, "node_modules", "a").replace(/\\/g, "/")}') ? 1 : 0)"`] } });
+    for (const [n, config] of [
+      [5, () => installWith(["pnpm", "install", "--frozen-lockfile", "--offline"])],
+      // Also when an install the copy is for comes after one it isn't for.
+      [6, () => ({ dependencies: [...installWith(["npm", "install", "--foreground-scripts", "--offline"]).dependencies, ...installWith(command).dependencies] })],
+      [7, installsOnTop],
+      [8, (web: string) => {
+        fs.writeFileSync(path.join(web, ".npmrc"), "omit=dev\n");
+        return installWith(command);
+      }],
+      // A command before the install may have changed the packages, or filled them from another folder.
+      [9, () => after("node", "-e", "require('fs').writeFileSync('node_modules/a/index.js', 'changed')")],
+      [10, () => ({ dependencies: [{ command: ["npm", "install", "--prefix", "apps/web", "--offline"] }, ...installWith(command).dependencies] })],
+    ] as const) {
+      const other = await claim(n);
+      const { status, reused } = await setUp(other.lane, config(other.web));
+      expect({ n, status, reused }).toEqual({ n, status: n === 7 ? "completed" : "failed", reused: false });
+      expect(fs.existsSync(path.join(other.web, "node_modules", "a", "index.js"))).toBe(false);
+      // npm itself failed, as it is offline here. On Windows it once didn't even start.
+      if (n !== 5 && n !== 7) expect(envService.getProgress((other.lane as { id: string }).id)!.steps[0]!.error).toContain("npm error code ENOTCACHED");
+      expect(await pool.warmSpare()).toMatchObject({ warmed: true, depRoots: ["apps/web/node_modules"] });
+    }
+
+    // A program holds the packages: nothing runs on top of them, and no later install is skipped for them.
+    const held = await claim(11);
+    packagesInUse = true;
+    for (const config of [installWith(["npm", "install", "--foreground-scripts", "--offline"]), installWith(command), installsOnTop(held.web),
+      // Nor does a command after the install that could not start.
+      { dependencies: [...installWith(command).dependencies, { command: ["node", "--version"] }], setupScript: { commands: ["node --version"] } },
+    ]) {
+      expect(await setUp(held.lane, config)).toEqual({ status: "failed", reused: false });
+      expect(envService.getProgress((held.lane as { id: string }).id)!.steps[0]!.error).toContain("Another program may have them open");
+      expect(logger.events.some((e: { event: string }) => e.event === "lane_env_init.command_done")).toBe(false);
+    }
+    packagesInUse = false;
+    /** Setup, or `attempt`, fails while what ends in `name` can't be read, or says `text`. */
+    const failsWithout = async ({ lane, web }: typeof held, name: string, text?: string, attempt = async () => (await setUp(lane, installsOnTop(web))).status) => {
+      const unlessNamed = (read: (...args: never[]) => unknown) => ((...args: never[]) => {
+        if (!String(args[0]).endsWith(name)) return read(...args);
+        if (text === undefined) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        return text;
+      }) as never;
+      const [realpath, readFile] = [unlessNamed(fs.realpathSync.native), unlessNamed(fs.readFileSync as never)];
+      const spies = [vi.spyOn(fs.realpathSync, "native").mockImplementation(realpath), vi.spyOn(fs, "readFileSync").mockImplementation(readFile)];
+      logger.events.length = 0;
+      expect(await attempt().finally(() => spies.forEach((spy) => spy.mockRestore()))).toBe("failed");
+      const ran = logger.events.some((e: { event: string }) => e.event === "lane_env_init.command_done");
+      expect({ ran, unused: pool.getLaneProvenance((lane as { id: string }).id)?.unusedInstalls }).toEqual({ ran: false, unused: ["apps/web/node_modules"] });
+    };
+    // Whether the copy is there, or still is the copy, can't be told: that is not the same as gone or changed.
+    const [record, manifest, a] = [{ version: 1, laneId: "00000011-1111-4111-8111-111111111111", worktreePath: "lane", depRoots: [], lockfileHashes: {} }, { version: 1, roots: ["apps/web/node_modules"], lockfileHashes: {}, entries: [] }, "apps/web/node_modules/a"];
+    const manifests = [{}, { ...manifest, version: 9 }, { ...manifest, lockfileHashes: null }, { ...manifest, roots: ["./apps/web/node_modules"] }, ...[null, "../a"].map((root) => ({ ...manifest, roots: [...manifest.roots, root] })), ...[null, ["d", a], ["d", a, "1"], ["d", a, 1, 1], ["x", a, 1], ["f", a, 1], ["d", "", 1], ["d", "apps/api/a", 1], ["d", `${a}/../b`, 1], ["d", `/${a}`, 1], ["d", "apps/web/node_modules\\a", 1]].map((entry) => ({ ...manifest, entries: [entry] }))];
+    const records = [{}, ...Object.entries({ version: [9], unusedInstalls: ["bad", ["../a"], null], depRoots: [[1], null], verifiedInstalls: [[null], null], depManifestFile: [1, null, ""], lockfileHashes: [null, undefined, [], { a: 1 }] }).flatMap(([key, values]) => values.map((value) => ({ ...record, [key]: value })))];
+    const damaged = [[".dep-manifest.json", "close it, or delete the folder", manifests], ["111111111111.meta.json", `${record.laneId}.meta.json. Close any program that has this file open, or delete the file`, records]] as const;
+    for (const [name, hint, values] of damaged) for (const text of [undefined, "{", ...values.map((value) => JSON.stringify(value))]) {
+      await failsWithout(held, name, text);
+      expect(envService.getProgress(record.laneId)!.steps[0]!.error).toContain(hint);
+    }
+    expect(await setUp(held.lane, installsOnTop(held.web))).toEqual({ status: "completed", reused: false });
+
+    // Someone installed by hand after a first try, whatever stopped that: those packages are theirs, and stay.
+    for (const [n, firstTry] of [
+      [13, (lane: typeof held) => failsWithout(lane, "node_modules")],
+      [14, (lane: typeof held) => failsWithout(lane, "deps-14", undefined, () => pool.dropUnusedInstallCopies((lane.lane as { id: string }).id, path.join(worktreesDir, "deps-14")).then(() => "completed", () => "failed"))],
+      [15, async ({ lane }: typeof held) => expect(await setUp(lane, { dependencies: [{ command, cwd: "../outside" }, ...installWith(command).dependencies] })).toEqual({ status: "failed", reused: false })],
+    ] as const) {
+      expect(await pool.warmSpare()).toMatchObject({ warmed: true });
+      const byHand = await claim(n);
+      await firstTry(byHand);
+      fs.writeFileSync(path.join(byHand.web, "node_modules", "a", "index.js"), "mine");
+      expect(await setUp(byHand.lane, { setupScript: { commands: ["node --version"] } })).toEqual({ status: "completed", reused: false });
+      expect(fs.readFileSync(path.join(byHand.web, "node_modules", "a", "index.js"), "utf8")).toBe("mine");
+      expect(pool.getLaneProvenance((byHand.lane as { id: string }).id)?.unusedInstalls).toEqual([]);
+    }
+
+    // One that changed nothing leaves the packages good for the install.
+    expect(await pool.warmSpare()).toMatchObject({ warmed: true });
+    expect(await setUp((await claim(12)).lane, after("node", "--version"))).toEqual({ status: "completed", reused: true });
+    expect(await pool.warmSpare()).toMatchObject({ warmed: true });
+
+    // package.json asks for a package the lockfile lacks: the install runs, and here fails as npm would.
+    const second = await claim(2);
+    fs.writeFileSync(path.join(second.web, "package.json"), JSON.stringify({ name: "web", dependencies: { a: "*", b: "1" } }));
+    expect(await setUp(second.lane)).toEqual({ status: "failed", reused: false });
+    // It started without the copy, which `npm install` would have built on.
+    expect(fs.existsSync(path.join(second.web, "node_modules", "a", "index.js"))).toBe(false);
+
+    // A new lockfile was pulled and nobody installed: the two lockfiles match, the packages don't.
+    const spareFrom = await pool.warmSpare();
+    expect(spareFrom).toMatchObject({ depRoots: ["apps/web/node_modules"] });
+    commitLockfile("2.0.0");
+    // A spare from before the pull loses its packages when it is claimed.
+    const third = await claim(3);
+    expect(fs.existsSync(path.join(third.web, "node_modules"))).toBe(false);
+    // One made after it never gets them.
+    expect(await pool.warmSpare()).toMatchObject({ warmed: true, depRoots: [] });
+    pool.stop();
   });
 
   it("supports Windows Hidden .git file r+ truncate writes and EPERM exponential-backoff rename retry/fallback", async () => {

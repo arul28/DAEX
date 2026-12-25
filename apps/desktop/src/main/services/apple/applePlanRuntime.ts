@@ -6,6 +6,7 @@ import {
   isApplePlanPrefSlot,
   isAppleSpendConsentResource,
   isMobilePlanIntent,
+  type ApplePlanBuild,
   type ApplePlanPreferencesResult,
   type ApplePlanPrefSlot,
   type ApplePlanRequestArgs,
@@ -142,6 +143,14 @@ function looksLikeCloudMacHostname(value: string | null | undefined): boolean {
   const norm = (value ?? "").trim().toLowerCase();
   if (!norm) return false;
   return norm.startsWith("ade-cloud-") || norm.startsWith("daex-cloud-") || norm.includes("cloud-mac");
+}
+
+/** The scheme and the configuration a `ship` plan was asked for, without empty values. */
+function planBuild(record: Record<string, unknown>): ApplePlanBuild {
+  const named = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  const scheme = named(record.scheme);
+  const configuration = named(record.configuration);
+  return { ...(scheme ? { scheme } : {}), ...(configuration ? { configuration } : {}) };
 }
 
 function asObject(value: unknown): Record<string, unknown> {
@@ -507,6 +516,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
         intent,
         ask: record.ask === true,
         ...(typeof record.targetPreference === "string" ? { targetPreference: record.targetPreference.trim() } : {}),
+        ...(intent === "ship" ? { build: planBuild(record) } : {}),
         path: typeof record.path === "string" ? record.path : null,
         laneId: typeof record.laneId === "string" ? record.laneId : null,
         chatSessionId: typeof record.chatSessionId === "string" ? record.chatSessionId : null,

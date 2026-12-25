@@ -55,6 +55,8 @@ export type CloudDiskGrowState =
     chats?: CloudDiskGrowChat[];
     /** The chats' grow card, updated in place after the restart. */
     cardId?: string;
+    /** How much sooner the idle cleanup comes with the bigger disk, for that card. */
+    idleNote?: string;
     /** The lane size-change job that wrote this note (`noteOutsideGrow`): only that job's cleanup removes it. */
     jobId?: string;
   }

@@ -95,11 +95,11 @@ export async function reconcileDays(
       // The provider charges every awake minute, an update's free time too, at the rate the day ran at.
       const providerAwakeMs = entry.awakeMinutes * 60_000;
       const meteredCost = row.cost_micros ?? 0;
-      // What Agent 37 billed for the day when it says, less the disk that day's `cloud_disk_days` counted
-      // (never more than the account's peak that day, so a later grow doesn't eat the day's compute);
-      // otherwise its public price for the awake minutes.
+      // What Agent 37 billed for the day's CPU and memory when it says; else its whole bill less the disk
+      // that day's `cloud_disk_days` counted (never more than the account's peak that day, so a later grow
+      // doesn't eat the day's compute); otherwise its public price for the awake minutes.
       const countedDiskGb = Math.min(row.disk_gb, row.day_disk_gb ?? 0);
-      const providerCost = entry.costMicros != null
+      const providerCost = entry.computeMicros != null ? entry.computeMicros : entry.costMicros != null
         ? Math.max(0, Math.round(entry.costMicros - countedDiskGb * DISK_COST_MICROS_PER_GB_DAY))
         : meteredMs > 0 && meteredCost > 0
           ? Math.round((providerAwakeMs * meteredCost) / meteredMs)
@@ -167,13 +167,14 @@ export async function reconcileDays(
       }
       // The free share of the day's cost follows the correction in proportion; a day with no metered cost takes the plan the account is on now.
       statements.push(env.DB.prepare(`
-        insert into cloud_computer_days (instance_id, day, user_id, multiplier_milli, provider_minutes, corrected_milli, reconciled_at, cost_micros, free_cost_micros)
-        select ?, ?, ?, ?, ?, ?, ?, ?, ${freeShareSql("?", "?")}
+        insert into cloud_computer_days (instance_id, day, user_id, multiplier_milli, provider_minutes, corrected_milli, reconciled_at, cost_micros, disk_cost_micros, free_cost_micros)
+        select ?, ?, ?, ?, ?, ?, ?, ?, ?, ${freeShareSql("?", "?")}
         where 1
         on conflict (instance_id, day) do update set provider_minutes = excluded.provider_minutes,
           corrected_milli = excluded.corrected_milli, reconciled_at = excluded.reconciled_at, cost_micros = excluded.cost_micros,
+          disk_cost_micros = excluded.disk_cost_micros,
           free_cost_micros = case when cost_micros > 0 then cast(round(free_cost_micros * 1.0 * excluded.cost_micros / cost_micros) as integer) else excluded.free_cost_micros end
-      `).bind(entry.id, day, row.user_id, multiplier, entry.awakeMinutes, inPeriod ? delta : 0, now, providerCost, row.user_id, providerCost));
+      `).bind(entry.id, day, row.user_id, multiplier, entry.awakeMinutes, inPeriod ? delta : 0, now, providerCost, entry.diskMicros, row.user_id, providerCost));
       if (gapMinutes > UNEXPLAINED_MINUTES) unexplained.push({ instanceId: entry.id, day, minutes: gapMinutes });
     }
     if (statements.length) await env.DB.batch(statements);

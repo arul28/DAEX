@@ -231,6 +231,7 @@ export function createProcessRegistryService(options: ProcessRegistryServiceOpti
   return {
     pid,
     role,
+    heartbeatIntervalMs,
 
     get startedAt(): string | null {
       return ownStartedAt;

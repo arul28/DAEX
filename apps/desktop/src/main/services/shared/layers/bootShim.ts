@@ -310,17 +310,21 @@ function isModuleNotFoundError(error: unknown): boolean {
   return code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND";
 }
 
+/**
+ * Finds a package in the locked roots, for an `import` its ES module build
+ * first. Node reads a CommonJS file's named exports out of its source, and
+ * finds none in a webpack bundle (`@cursor/sdk`): that import has only `default`.
+ */
 function resolveInsideLockedRoots(
   specifier: string,
   lockedPaths: readonly string[],
   context: NodeModuleResolveContext,
   nextResolve: (specifier: string, context?: NodeModuleResolveContext) => unknown,
-  preferEsmOrder: boolean,
 ): { url: string; shortCircuit: true; [key: string]: unknown } | null {
+  const isRequire = context.conditions?.includes("require") === true;
+  const isImport = !isRequire && context.conditions?.includes("import") === true;
   const tryAnchoredNextResolve = (): { url: string; shortCircuit: true; [key: string]: unknown } | null => {
-    const anchorFile = context.conditions?.includes("require") && !preferEsmOrder
-      ? LAYER_RESOLVE_ANCHOR_CJS
-      : LAYER_RESOLVE_ANCHOR_MJS;
+    const anchorFile = isRequire ? LAYER_RESOLVE_ANCHOR_CJS : LAYER_RESOLVE_ANCHOR_MJS;
     for (const root of lockedPaths) {
       try {
         const anchorUrl = pathToFileURL(path.join(root, anchorFile)).href;
@@ -347,7 +351,7 @@ function resolveInsideLockedRoots(
     return null;
   };
 
-  return preferEsmOrder
+  return isImport
     ? (tryAnchoredNextResolve() ?? tryLockedExternal())
     : (tryLockedExternal() ?? tryAnchoredNextResolve());
 }
@@ -385,7 +389,6 @@ function ensureLockedDynamicImportHook(): void {
           return nextResolve(specifier, context);
         }
         const isRequire = Array.isArray(context?.conditions) && context.conditions.includes("require");
-        const isEsmImport = Array.isArray(context?.conditions) && context.conditions.includes("import") && !isRequire;
         let firstError: unknown = null;
         try {
           const direct = nextResolve(specifier, context) as { url?: unknown } | null | undefined;
@@ -410,7 +413,7 @@ function ensureLockedDynamicImportHook(): void {
         // Fallback: resolve strictly inside the sibling locked roots (e.g. `app.asar/node_modules`).
         inLockedFallbackResolve = true;
         try {
-          const fallback = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, isEsmImport);
+          const fallback = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve);
           if (fallback) {
             return fallback;
           }
@@ -452,7 +455,7 @@ function ensureLockedDynamicImportHook(): void {
       }
       inLockedFallbackResolve = true;
       try {
-        const resolved = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, false);
+        const resolved = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve);
         if (resolved) {
           return resolved;
         }

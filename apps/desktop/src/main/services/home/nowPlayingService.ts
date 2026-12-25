@@ -38,8 +38,6 @@ export type NowPlayingOverride = {
   /** Current state; push changes with the `emit` given to `setOverride`. */
   getState: () => HomeNowPlayingState;
   command: (command: HomeNowPlayingCommand) => Promise<void> | void;
-  /** A browser tab started to play sound. */
-  otherSound?: () => void;
 };
 
 type Logger = { warn: (event: string, data?: Record<string, unknown>) => void };
@@ -411,8 +409,6 @@ export function createNowPlayingService(args: {
     },
     /** A source changed outside the calls above (the browser's tabs). */
     notifyChanged: changed,
-    /** A browser tab started to play sound: ADE's own player makes way. */
-    browserTabHeard: () => override?.otherSound?.(),
     dispose() {
       subscribers.clear();
       stopOs();

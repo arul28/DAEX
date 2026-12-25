@@ -265,10 +265,14 @@ fn publish(conn: &Connection, out: &Output, sent: &mut HashMap<String, Sent>, la
         read.insert(id);
     }
     sent.retain(|id, _| read.contains(id));
-    if signature == *last && !last.is_empty() {
+    // No player is an answer too: it is said once, not at every signal.
+    if signature.is_empty() {
+        signature.push_str("none");
+    }
+    if signature == *last {
         return;
     }
-    *last = if signature.is_empty() { "none".into() } else { signature };
+    *last = signature;
     for (line, (id, cover)) in sessions.iter_mut().zip(covers) {
         let Some(entry) = sent.get_mut(&id) else { continue };
         if entry.cover_key.as_deref() != Some(cover.as_str()) {

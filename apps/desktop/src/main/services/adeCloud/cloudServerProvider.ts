@@ -10,7 +10,7 @@
 
 import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
-import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { cloneConditionalCacheValue, InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudInviteRedeemResult, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
 import {
   CLOUD_COMPUTER_FEATURES,
@@ -187,6 +187,14 @@ function statusOf(body: unknown, fallback: string): string {
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
   const coalescer = new InFlightGetCoalescer();
+  let instancesCache: { instances: CloudInstance[]; fetchedAt: number; writeEpoch: number } | null = null;
+  const combinedWriteEpoch = (): number => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
+  const invalidateWriteCaches = (clearEtag = false): void => {
+    instancesCache = null;
+    bumpSharedCloudWriteEpoch();
+    coalescer.invalidateWrites();
+    if (clearEtag) getSharedCloudApiEtagCache().clear();
+  };
 
   const assertSameAccount = (): void => {
     if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
@@ -219,8 +227,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     } = {},
   ): Promise<unknown> {
     if (method !== "GET") {
-      bumpSharedCloudWriteEpoch();
-      coalescer.invalidateWrites();
+      invalidateWriteCaches();
     }
     const base = deps.baseUrl()?.replace(/\/+$/, "");
     if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
@@ -228,7 +235,6 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     const sharedEtag = getSharedCloudApiEtagCache();
     const etagCache = init.conditional && method === "GET" ? sharedEtag : null;
     const conditionalStartEpoch = sharedEtag.currentEpoch();
-    const combinedWriteEpoch = () => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
     const startWriteEpoch = combinedWriteEpoch();
     const token = await accountToken();
     const conditionalSubject = etagCache ? jwtSubjectScope(token) : null;
@@ -320,9 +326,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         throw failure;
       }
       if (method !== "GET") {
-        bumpSharedCloudWriteEpoch();
-        coalescer.invalidateWrites();
-        sharedEtag.clear();
+        invalidateWriteCaches(true);
       } else if (etagCache && conditionalSubject && body !== null && startWriteEpoch === combinedWriteEpoch() && (!init.validate || init.validate(body))) {
         etagCache.store(conditionalSubject, url, response.headers?.get?.("etag"), body, conditionalStartEpoch);
       }
@@ -336,8 +340,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         try {
           return await execute();
         } finally {
-          bumpSharedCloudWriteEpoch();
-          coalescer.invalidateWrites();
+          invalidateWriteCaches();
         }
       }
       return await execute();
@@ -376,7 +379,20 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return account as CloudAccountState;
     },
 
-    async listInstances(): Promise<CloudInstance[]> {
+    async listInstances(options?: { maxAgeMs?: number }): Promise<CloudInstance[]> {
+      assertSameAccount();
+      const maxAgeMs = typeof options?.maxAgeMs === "number" && Number.isFinite(options.maxAgeMs)
+        ? Math.max(0, options.maxAgeMs)
+        : 0;
+      const readWriteEpoch = combinedWriteEpoch();
+      if (
+        maxAgeMs > 0
+        && instancesCache
+        && instancesCache.writeEpoch === readWriteEpoch
+        && Date.now() - instancesCache.fetchedAt < maxAgeMs
+      ) {
+        return cloneConditionalCacheValue(instancesCache.instances);
+      }
       const data = record(await request("GET", INSTANCES, {
         conditional: true,
         coalesce: true,
@@ -385,7 +401,15 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // An unreadable reply is a failed read, never "no computers": a caller
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);
-      return data.map(readInstance);
+      const instances = data.map(readInstance);
+      if (combinedWriteEpoch() === readWriteEpoch) {
+        instancesCache = {
+          instances: cloneConditionalCacheValue(instances),
+          fetchedAt: Date.now(),
+          writeEpoch: readWriteEpoch,
+        };
+      }
+      return instances;
     },
 
     async listCloudMachineKeys(): Promise<Set<string>> {
