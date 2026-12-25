@@ -385,9 +385,10 @@ struct AccountSessionEdits: Codable, Equatable {
   /// that copy to differ from: there a pin, snooze, settle, group or role the
   /// account has counts. A missing one doesn't (an older DAEX saved rows without
   /// it), nor does a name, which the two can word differently. A row that says
-  /// nothing of a group or a role changes none. With no copy on this phone there
-  /// is nothing to take a group or a role from: "in none" is no change, or it
-  /// would hide the one the chat gets later. Returns whether what shows here changed.
+  /// nothing of a group or a role changes none. What says the same as the copy
+  /// again, or is empty with no copy on this phone to take it from, leaves no
+  /// edit: it would hide what the chat gets later. Returns whether what shows
+  /// here changed.
   mutating func hear(
     _ rows: [CloudSavedChatRow],
     openMachineKey machineKey: String,
@@ -428,9 +429,12 @@ struct AccountSessionEdits: Codable, Equatable {
           group: Self.groupValue($0.workGroup), lead: Self.leadValue($0.lead)
         )
       }
-      for field in changed where edits[row.chatId]?[field] != nil
-        || (copied.map { $0[field] != says[field] } ?? (before?[field] != nil || says[field]?.isEmpty != true)) {
-        edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
+      for field in changed {
+        if !ofOpenComputer || (copied.map { $0[field] != says[field] } ?? (says[field]?.isEmpty == false)) {
+          edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
+        } else {
+          drop(field, for: row.chatId)
+        }
       }
     }
     return edits != editsBefore

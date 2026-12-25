@@ -746,6 +746,7 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       XCTAssertTrue(edits.isEmpty)
       XCTAssertTrue(try hear(#","workGroup":null,\#(lead)"#), "a role given while the computer sleeps still shows")
       XCTAssertTrue(try hear(#","workGroup":null,"lead":null"#), "and is taken again")
+      XCTAssertTrue(edits.isEmpty, "which leaves nothing that hides the next one")
       edits = AccountSessionEdits()
       var copyWithLead = makeSession(id: "session-2", laneId: "lane-1")
       copyWithLead.lead = SessionLeadConfigCoding.decode(#"{"v":1,"promotedAt":"2026-08-10T12:00:00.000Z"}"#)

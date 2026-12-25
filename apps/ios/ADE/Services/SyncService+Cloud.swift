@@ -2926,7 +2926,7 @@ enum CloudSessionRest {
 }
 
 /// A chat in no list here that owns a borrowed computer, or a parent of one, and the computer that answered for it.
-struct UnlistedBorrower {
+struct UnlistedBorrower: Equatable {
   let machineKey: String
   /// Every project of that computer that has the chat: more than one when the project has another copy there.
   let projectIds: Set<String>
