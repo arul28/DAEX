@@ -133,6 +133,8 @@ export type AccountAppTokenStore = {
    * the machine. Return `undefined` to write nothing, `null` to delete.
    */
   update(mutator: (current: string | null) => string | null | undefined): void;
+  /** Non-blocking counterpart to `update`, preferred on every async path. */
+  updateAsync?(mutator: (current: string | null) => string | null | undefined): Promise<void>;
   /** Names the storage, so every client over one file shares one in-flight read. */
   identity(): string;
 };
@@ -296,6 +298,19 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     options.store.update(mutator);
   };
 
+  const updateAsync = async (mutator: (current: string | null) => string | null | undefined): Promise<void> => {
+    if (!options.store) {
+      const next = mutator(scope.memory);
+      if (next !== undefined) scope.memory = next;
+      return;
+    }
+    if (typeof options.store.updateAsync === "function") {
+      await options.store.updateAsync(mutator);
+      return;
+    }
+    options.store.update(mutator);
+  };
+
   /** The cache entry for the signed-in account, or null (another account's entry reads as none). */
   const readEntry = (userId: string): AccountAppCacheEntry | null => {
     const entry = parseAccountAppCacheEntry(readRaw());
@@ -307,9 +322,9 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       ? entry.accessToken
       : null;
 
-  const writeEntry = (userId: string, next: Omit<AccountAppCacheEntry, "v" | "accountUserId">): void => {
+  const writeEntry = async (userId: string, next: Omit<AccountAppCacheEntry, "v" | "accountUserId">): Promise<void> => {
     try {
-      update((current) => {
+      await updateAsync((current) => {
         const existing = parseAccountAppCacheEntry(current);
         // The account changed while the request ran: the answer belongs to the
         // old account, so it must not land under the new one.
@@ -404,15 +419,15 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     return { status: response.status, body: parsed, retryAfterSec };
   };
 
-  const negative = (
+  const negative = async (
     userId: string,
     state: Exclude<AccountAppCacheEntry["state"], "active">,
     retryInMs: number,
     reason: string | null,
     keep: AccountAppCacheEntry | null,
-  ): AccountAppTokenResult => {
+  ): Promise<AccountAppTokenResult> => {
     const retryAtEpochMs = now() + retryInMs;
-    writeEntry(userId, {
+    await writeEntry(userId, {
       state,
       stateReason: reason,
       retryAtEpochMs,
@@ -441,7 +456,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       if (answer.error === "no_directory") {
         return { ok: false, state: "unsupported", reason: "no_directory", retryAtEpochMs: null };
       }
-      return negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "network", previous);
+      return await negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "network", previous);
     }
     const code = errorCodeOf(answer.body);
     if (answer.status === 200 && isRecord(answer.body)) {
@@ -451,7 +466,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         const receivedAt = now();
         const githubLogin = shortString(answer.body.githubLogin, 100);
         const generation = finiteNumber(answer.body.generation);
-        writeEntry(userId, {
+        await writeEntry(userId, {
           state: "active",
           accessToken,
           useUntilEpochMs: Math.min(accountAppUseUntil(receivedAt, useForSec, holdMarginMs), receivedAt + (route?.maxHoldMs ?? Infinity)),
@@ -468,34 +483,34 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         });
         return { ok: true, token: accessToken, githubLogin, generation, verified: answer.body.verified === true };
       }
-      return negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "bad_answer", previous);
+      return await negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, "bad_answer", previous);
     }
     if (answer.status === 404 && code === "not_connected") {
-      return negative(userId, "not_connected", RETRY_NOT_CONNECTED_MS, null, null);
+      return await negative(userId, "not_connected", RETRY_NOT_CONNECTED_MS, null, null);
     }
     if (answer.status === 409 && code === "needs_reauth") {
-      return negative(userId, "needs_reauth", route?.retryEndedMs ?? RETRY_NEEDS_REAUTH_MS, errorReasonOf(answer.body), previous);
+      return await negative(userId, "needs_reauth", route?.retryEndedMs ?? RETRY_NEEDS_REAUTH_MS, errorReasonOf(answer.body), previous);
     }
     if (answer.status === 503 && code === "github_app_not_configured") {
-      return negative(userId, "unsupported", RETRY_UNSUPPORTED_MS, "not_configured", previous);
+      return await negative(userId, "unsupported", RETRY_UNSUPPORTED_MS, "not_configured", previous);
     }
     // A route the server does not know: a directory older than the GitHub App
     // routes. The machine behaves as before them.
     if ((answer.status === 404 || answer.status === 405) && code !== "not_connected") {
-      return negative(userId, "unsupported", RETRY_UNSUPPORTED_MS, "old_server", previous);
+      return await negative(userId, "unsupported", RETRY_UNSUPPORTED_MS, "old_server", previous);
     }
     if (answer.status === 429 || answer.status === 503) {
-      return negative(userId, "unavailable", retryAfterMs(answer.retryAfterSec), code, previous);
+      return await negative(userId, "unavailable", retryAfterMs(answer.retryAfterSec), code, previous);
     }
-    return negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, `http_${answer.status}`, previous);
+    return await negative(userId, "unavailable", RETRY_UNAVAILABLE_DEFAULT_MS, `http_${answer.status}`, previous);
   };
 
   type LeaseAttempt = { kind: "cached"; token: string; entry: AccountAppCacheEntry } | { kind: "held" } | { kind: "acquired" };
 
-  const acquireLease = (userId: string, rejectedSha: string | null, rejectedToken: string | null): LeaseAttempt => {
+  const acquireLease = async (userId: string, rejectedSha: string | null, rejectedToken: string | null): Promise<LeaseAttempt> => {
     let result: LeaseAttempt = { kind: "acquired" };
     try {
-      update((current) => {
+      await updateAsync((current) => {
         const at = now();
         const parsed = parseAccountAppCacheEntry(current);
         const entry = parsed?.accountUserId === userId ? parsed : null;
@@ -528,9 +543,9 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     return result;
   };
 
-  const releaseLease = (): void => {
+  const releaseLease = async (): Promise<void> => {
     try {
-      update((current) => {
+      await updateAsync((current) => {
         const entry = parseAccountAppCacheEntry(current);
         if (!entry || entry.fetchLeaseHolder !== options.holderId) return undefined;
         const next = { ...entry };
@@ -557,7 +572,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     if (!force && !rejectedToken && entry && entry.state !== "active" && (entry.retryAtEpochMs ?? 0) > now()) {
       return { ok: false, state: entry.state, reason: entry.stateReason ?? null, retryAtEpochMs: entry.retryAtEpochMs ?? null };
     }
-    let lease = acquireLease(userId, rejectedSha, rejectedToken);
+    let lease = await acquireLease(userId, rejectedSha, rejectedToken);
     for (let attempt = 0; lease.kind === "held" && attempt < LEASE_POLL_MAX_ATTEMPTS; attempt += 1) {
       await sleep(LEASE_POLL_INTERVAL_MS);
       entry = readEntry(userId);
@@ -569,7 +584,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       if (entry && entry.state !== "active" && !entry.fetchLeaseHolder && (entry.retryAtEpochMs ?? 0) > now() && !force) {
         return { ok: false, state: entry.state, reason: entry.stateReason ?? null, retryAtEpochMs: entry.retryAtEpochMs ?? null };
       }
-      lease = acquireLease(userId, rejectedSha, rejectedToken);
+      lease = await acquireLease(userId, rejectedSha, rejectedToken);
     }
     if (lease.kind === "cached") {
       return { ok: true, token: lease.token, githubLogin: lease.entry.githubLogin ?? null, generation: lease.entry.generation ?? null, verified: false };
@@ -580,7 +595,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     try {
       return await fetchToken(userId, rejectedSha, entry);
     } finally {
-      releaseLease();
+      await releaseLease();
     }
   };
 
@@ -668,10 +683,32 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     }
   };
 
+  const clearNegativeAsync = async (): Promise<void> => {
+    try {
+      await updateAsync((current) => {
+        const entry = parseAccountAppCacheEntry(current);
+        if (!entry || entry.state === "active") return undefined;
+        return null;
+      });
+    } catch {
+      // Nothing to clear.
+    }
+  };
+
   /** Drops the cache entry, token included (sign-out, account switch, disconnect). */
   const clearCache = (): void => {
     try {
       update((current) => (current == null ? undefined : null));
+    } catch (error) {
+      options.logger?.warn?.("github.account_app_cache_clear_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const clearCacheAsync = async (): Promise<void> => {
+    try {
+      await updateAsync((current) => (current == null ? undefined : null));
     } catch (error) {
       options.logger?.warn?.("github.account_app_cache_clear_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -700,6 +737,21 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     }
   };
 
+  const dropForeignEntryAsync = async (): Promise<void> => {
+    const userId = options.getAccountUserId()?.trim() || null;
+    const isForeign = (current: string | null): boolean => {
+      if (current == null) return false;
+      const entry = parseAccountAppCacheEntry(current);
+      return !(entry && userId && entry.accountUserId === userId);
+    };
+    try {
+      if (!isForeign(readRaw())) return;
+      await updateAsync((current) => (isForeign(current) ? null : undefined));
+    } catch {
+      // Read paths ignore a foreign entry anyway.
+    }
+  };
+
   const status = async (): Promise<
     | { ok: true; status: GithubAppStatusResponse }
     | { ok: false; error: "signed_out" | "unsupported" | "unavailable" }
@@ -723,8 +775,8 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       const userId = options.getAccountUserId()?.trim() || null;
       if (userId) {
         const entry = readEntry(userId);
-        if (!parsed.connected && entry?.state === "active") clearCache();
-        if (parsed.connected && parsed.state === "active" && entry && entry.state !== "active") clearNegative();
+        if (!parsed.connected && entry?.state === "active") await clearCacheAsync();
+        if (parsed.connected && parsed.state === "active" && entry && entry.state !== "active") await clearNegativeAsync();
       }
       return { ok: true, status: parsed };
     }
@@ -777,7 +829,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         : null;
       if (statusValue === "done") {
         // The account has a new grant: any negative answer or old token here is stale.
-        clearCache();
+        await clearCacheAsync();
       }
       return {
         ok: true,
@@ -800,7 +852,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     const answer = await directoryRequest("DELETE", GITHUB_APP_PATHS.grant);
     if ("error" in answer) return { ok: false, error: answer.error };
     if (answer.status === 200 && isRecord(answer.body)) {
-      clearCache();
+      await clearCacheAsync();
       return {
         ok: true,
         result: {
@@ -838,7 +890,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       ? shortString(answer.body.githubLogin, 100) ?? (isRecord(answer.body.error) ? shortString(answer.body.error.githubLogin, 100) : null)
       : null;
     if (answer.status === 201 || answer.status === 200) {
-      clearCache();
+      await clearCacheAsync();
       return { kind: "adopted", githubLogin: login };
     }
     if (answer.status === 409 && code === "already_connected") return { kind: "already_connected", githubLogin: login };
@@ -860,6 +912,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     clearNegative,
     clearCache,
     dropForeignEntry,
+    dropForeignEntryAsync,
     status,
     startSignIn,
     readSignIn,

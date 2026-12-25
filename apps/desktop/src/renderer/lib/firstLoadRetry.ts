@@ -1,7 +1,7 @@
 import { captureProblem } from "../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
 import { parseCodedErrorMessage } from "../../shared/codedError";
-import type { RemoteRuntimeConnectionStatus } from "../../shared/types";
+import type { LocalRuntimeStatus, RemoteRuntimeConnectionStatus } from "../../shared/types";
 
 /**
  * Keeps trying a list's first load until it answers.
@@ -21,6 +21,8 @@ import type { RemoteRuntimeConnectionStatus } from "../../shared/types";
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000] as const;
 /** Long enough that a machine restarting for an update is not reported as a bug. */
 const REPORT_AFTER_FAILING_FOR_MS = 30_000;
+/** Hard ceiling on suppressing local first-load timeout reports while a local brain repair is active. */
+const MAX_LOCAL_REPAIR_SUPPRESSION_MS = 240_000;
 /** Deterministic backend/DB failures (schema/IO/logic) report after one retry confirms it isn't a transient glitch. */
 const REPORT_DETERMINISTIC_AFTER_ATTEMPTS = 2;
 const ANALYTICS_DEDUPE_MS = 60 * 60 * 1_000;
@@ -148,6 +150,30 @@ async function readConnection(targetId: string | null): Promise<RemoteRuntimeCon
   }
 }
 
+async function readLocalRuntimeStatus(): Promise<LocalRuntimeStatus | null> {
+  try {
+    const info = await window.ade?.app?.getInfo?.();
+    return info?.localRuntime ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function isLocalBrainRepairActive(
+  localRuntime: LocalRuntimeStatus | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  const repair = localRuntime?.repairing;
+  if (!repair) return false;
+  if (localRuntime.serviceInstall.state === "failed") return false;
+  const startedAtMs = Date.parse(repair.startedAt);
+  const deadlineAtMs = Date.parse(repair.deadlineAt);
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(deadlineAtMs)) return false;
+  if (nowMs >= deadlineAtMs) return false;
+  if (nowMs - startedAtMs > MAX_LOCAL_REPAIR_SUPPRESSION_MS) return false;
+  return true;
+}
+
 export function runFirstLoadWithRetry(args: {
   surface: FirstLoadSurface;
   /** The machine the list is read from when that is not this computer. */
@@ -184,9 +210,15 @@ export function runFirstLoadWithRetry(args: {
   };
 
   const details = async () => {
-    const connection = await readConnection(targetId);
+    const [connection, localRuntime] = await Promise.all([
+      readConnection(targetId),
+      targetId ? Promise.resolve(null) : readLocalRuntimeStatus(),
+    ]);
+    const localRepairActive = !targetId && isLocalBrainRepairActive(localRuntime);
     return {
       connection,
+      localRuntime,
+      localRepairActive,
       fields: {
         surface,
         bindingKind,
@@ -195,30 +227,43 @@ export function runFirstLoadWithRetry(args: {
         windowUptimeMs: Math.round(performance.now()),
         errorCode: firstLoadErrorCode(lastError),
         errorClass: classifyFirstLoadError(lastError),
-        connectionState: connection?.state ?? null,
+        connectionState: connection?.state ?? localRuntime?.connectionState ?? null,
         // The same id as this machine's `remote.connect_failed` for that dial.
         correlationId: connection?.lastErrorInfo?.correlationId ?? connection?.route?.correlationId ?? null,
         failure: connection?.lastErrorInfo?.failure ?? null,
         routeKind: connection?.route?.kind ?? null,
         peerVersion: connection?.version ?? null,
+        ...(!targetId && localRuntime ? {
+          localRepairActive,
+          localRepairReason: localRuntime.repairing?.reason ?? null,
+          localServiceInstallState: localRuntime.serviceInstall?.state ?? null,
+          localServiceHealthState: localRuntime.serviceHealth?.state ?? null,
+        } : {}),
       },
     };
   };
 
   const reportStillFailing = async () => {
-    const { connection, fields } = await details();
+    const { connection, localRepairActive, fields } = await details();
     if (!waitingReported) captureFirstLoadOutcome("failed");
-    // A machine that is really offline, or a brain mid-update, is not a bug.
-    // One that is connected, or this computer's own service, should have
-    // answered by now, so a machine that comes back and still fails gets its
-    // issue then.
+    // A machine that is really offline, a brain mid-update, or a local brain
+    // actively inside its bounded repair window is not a bug. One that is
+    // connected, or whose repair failed/expired, should have answered by now,
+    // so a failure that persists past repair gets its issue then.
     const offline = fields.errorClass === "network" || (typeof navigator !== "undefined" && navigator.onLine === false);
     // `not_connected` is the web sync client saying it is reconnecting to that
     // machine. The connection snapshot can still read "connected" for that
     // moment (ADE-WEB-B: every fetch failing, snapshot "connected"), so the
     // error's own code counts as the machine being away.
     const reconnecting = Boolean(targetId) && fields.errorCode === "not_connected";
-    if (fields.errorClass === "update_in_progress" || offline || reconnecting || (targetId && connection?.state !== "connected")) {
+    const repairingLocal = localRepairActive && TRANSIENT_FIRST_LOAD_CLASSES.has(fields.errorClass);
+    if (
+      fields.errorClass === "update_in_progress"
+      || repairingLocal
+      || offline
+      || reconnecting
+      || (targetId && connection?.state !== "connected")
+    ) {
       if (!waitingReported) forwardSignalToSentry("work.first_load_waiting", fields, surface);
       waitingReported = true;
       return;
@@ -286,7 +331,12 @@ export function runFirstLoadWithRetry(args: {
         targetWasConnected = connected;
         if (justConnected) wake();
       })
-      : undefined;
+      : window.ade?.app?.onRuntimeStatusChanged?.((status) => {
+        const connected = status.connectionState === "connected";
+        const justConnected = connected && !targetWasConnected;
+        targetWasConnected = connected;
+        if (justConnected) wake();
+      });
     stopWatching = () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       stopWatchingConnection?.();

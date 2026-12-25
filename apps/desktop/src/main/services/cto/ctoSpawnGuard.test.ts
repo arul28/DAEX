@@ -106,6 +106,62 @@ describe("CTO spawn guard", () => {
     expect(later.check({ ctoSessionId: CTO, request: work("fix login-bug"), facts: facts({ liveChildren: live, personAskedThisTurn: true }) }).allowed).toBe(true);
   });
 
+  it("exempts a usage-limit-blocked child from duplicate blocking only when replacing with a different instanceId", () => {
+    const db = memoryKv();
+    const guard = createCtoSpawnGuard({ db, now: () => T0 + CTO_DUPLICATE_SPAWN_WINDOW_MS / 2 });
+    guard.recordSpawn({
+      ctoSessionId: CTO,
+      request: work("Fix: login bug", { instanceId: "claude-acct-1" }),
+      unattended: false,
+      laneId: "lane-1",
+      sessionId: "child-1",
+    });
+    const blockedChild = child(1, {
+      title: "Fix: login bug",
+      startedAtMs: T0,
+      instanceId: "claude-acct-1",
+      usageLimitBlocked: true,
+    });
+    const healthyChild = child(2, {
+      title: "Fix: login bug",
+      startedAtMs: T0,
+      instanceId: "claude-acct-1",
+      usageLimitBlocked: false,
+    });
+
+    // Different account instance is allowed to replace the usage-limit-blocked child (even with matching state.spawns).
+    const replacement = guard.check({
+      ctoSessionId: CTO,
+      request: work("fix login-bug", { instanceId: "claude-acct-2" }),
+      facts: facts({ liveChildren: [blockedChild], personAskedThisTurn: true }),
+    });
+    expect(replacement.allowed).toBe(true);
+
+    // Same account instance stays blocked.
+    const sameAccount = guard.check({
+      ctoSessionId: CTO,
+      request: work("fix login-bug", { instanceId: "CLAUDE-ACCT-1" }),
+      facts: facts({ liveChildren: [blockedChild], personAskedThisTurn: true }),
+    });
+    expect(sameAccount.allowed ? null : sameAccount.reason).toBe("duplicate");
+
+    // Omitting instanceId stays blocked.
+    const noAccount = guard.check({
+      ctoSessionId: CTO,
+      request: work("fix login-bug"),
+      facts: facts({ liveChildren: [blockedChild], personAskedThisTurn: true }),
+    });
+    expect(noAccount.allowed ? null : noAccount.reason).toBe("duplicate");
+
+    // A healthy child with the same title still blocks even when a different instanceId is passed.
+    const healthyBlocked = guard.check({
+      ctoSessionId: CTO,
+      request: work("fix login-bug", { instanceId: "claude-acct-2" }),
+      facts: facts({ liveChildren: [healthyChild], personAskedThisTurn: true }),
+    });
+    expect(healthyBlocked.allowed ? null : healthyBlocked.reason).toBe("duplicate");
+  });
+
   it("caps unattended spawns since the person's last message, across a restart, and resets only on a person's message", () => {
     const db = memoryKv();
     let nowMs = T0;

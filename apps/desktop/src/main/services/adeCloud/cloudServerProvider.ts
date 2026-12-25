@@ -80,6 +80,8 @@ const BACKUP_TIMEOUT_MS = 15 * 60_000;
 const EXEC_RESPONSE_GRACE_MS = 10_000;
 
 const INSTANCES = "/cloud/instances";
+/** Short TTL for `listInstances()` so bursts of parallel remote-work checks don't fan out repeated round-trips; invalidated immediately on any cloud write. */
+const LIST_INSTANCES_CACHE_TTL_MS = 20_000;
 
 /** This computer's free-plan id (`CLOUD_COMPUTER_HEADER`) and its OS (`CLOUD_COMPUTER_PLATFORM_HEADER`). */
 export type CloudComputerSignal = { id: string; platform: NodeJS.Platform };
@@ -187,6 +189,14 @@ function statusOf(body: unknown, fallback: string): string {
 export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudProvider {
   const fetcher: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
   const coalescer = new InFlightGetCoalescer();
+  let instancesCache: { instances: CloudInstance[]; expiresAt: number; writeEpoch: number } | null = null;
+  const combinedWriteEpochNow = (): number => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
+  const cloneInstances = (list: readonly CloudInstance[]): CloudInstance[] =>
+    list.map((entry) => ({
+      ...entry,
+      metadata: { ...entry.metadata },
+      publicPorts: [...entry.publicPorts],
+    }));
 
   const assertSameAccount = (): void => {
     if (deps.signedInAccount && deps.signedInAccount() !== deps.account) {
@@ -219,6 +229,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     } = {},
   ): Promise<unknown> {
     if (method !== "GET") {
+      instancesCache = null;
       bumpSharedCloudWriteEpoch();
       coalescer.invalidateWrites();
     }
@@ -320,6 +331,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         throw failure;
       }
       if (method !== "GET") {
+        instancesCache = null;
         bumpSharedCloudWriteEpoch();
         coalescer.invalidateWrites();
         sharedEtag.clear();
@@ -336,6 +348,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         try {
           return await execute();
         } finally {
+          instancesCache = null;
           bumpSharedCloudWriteEpoch();
           coalescer.invalidateWrites();
         }
@@ -377,6 +390,15 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async listInstances(): Promise<CloudInstance[]> {
+      assertSameAccount();
+      const readWriteEpoch = combinedWriteEpochNow();
+      if (
+        instancesCache
+        && instancesCache.writeEpoch === readWriteEpoch
+        && Date.now() < instancesCache.expiresAt
+      ) {
+        return cloneInstances(instancesCache.instances);
+      }
       const data = record(await request("GET", INSTANCES, {
         conditional: true,
         coalesce: true,
@@ -385,7 +407,15 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // An unreadable reply is a failed read, never "no computers": a caller
       // that reads absence as deleted (a launch's gone-computer check) must not.
       if (!Array.isArray(data)) throw new Error(`${BRAND.CLOUD_NAME} sent a list of computers ${BRAND.NAME} couldn't read.`);
-      return data.map(readInstance);
+      const instances = data.map(readInstance);
+      if (combinedWriteEpochNow() === readWriteEpoch) {
+        instancesCache = {
+          instances: cloneInstances(instances),
+          expiresAt: Date.now() + LIST_INSTANCES_CACHE_TTL_MS,
+          writeEpoch: readWriteEpoch,
+        };
+      }
+      return instances;
     },
 
     async listCloudMachineKeys(): Promise<Set<string>> {

@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { createCloudServerProvider } from "./cloudServerProvider";
+import { createCloudBrainAccess } from "./cloudBrainAccess";
+import { cloudAccessDepsFor } from "./cloudAccess";
 import { CloudProviderError } from "./cloudProvider";
 
 const createProvider = ({ fetch }: { fetch: (url: string, init?: RequestInit) => Promise<Response> }) =>
@@ -471,5 +473,114 @@ describe("a push on a Mac it just started", () => {
     } as never;
     await wakeThroughTransition(providerRetry, "inst-2", () => clock, undefined, noWait);
     expect(retries).toBe(2);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("caches cloudServerProvider.listInstances() within its TTL and invalidates on writes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-01T12:00:00.000Z"));
+    const fake = fakeCloud([
+      { id: "box-1", status: "running", metadata: { ade_machine_key: "mk-1" }, auth: { exitCode: 0, stdout: "{}" } },
+    ]);
+    const provider = createProvider({ fetch: fake.fetch });
+
+    const [first, second, third] = await Promise.all([
+      provider.listInstances(),
+      provider.listInstances(),
+      provider.listInstances(),
+    ]);
+    expect(first.map((item) => item.id)).toEqual(["box-1"]);
+    expect(second.map((item) => item.id)).toEqual(["box-1"]);
+    expect(third.map((item) => item.id)).toEqual(["box-1"]);
+    expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(1);
+
+    // A write invalidates the TTL cache immediately.
+    await provider.deleteInstance("box-1");
+    const afterDelete = await provider.listInstances();
+    expect(afterDelete).toEqual([]);
+    expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(2);
+
+    // After the 20s TTL expires, the next read hits the server again.
+    vi.advanceTimersByTime(21_000);
+    await provider.listInstances();
+    expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(3);
+  });
+
+  it("retries cloudBrainAccess.checkRemoteWorkTarget once on transient list failure and fails closed if both attempts fail", async () => {
+    let instanceCalls = 0;
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/cloud/access")) {
+        return new Response(JSON.stringify({ enabled: true, readOnly: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/cloud/instances") && (init?.method ?? "GET") === "GET") {
+        instanceCalls += 1;
+        if (instanceCalls === 1) {
+          return new Response(JSON.stringify({ error: { code: "transient", message: "try again" } }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-1", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-1",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      const ok = await access.checkRemoteWorkTarget(
+        { machineKey: "mk-laptop", name: "My Laptop", cloud: null },
+        "chat-1",
+      );
+      expect(ok).toEqual({ allowAutoClone: false });
+      expect(instanceCalls).toBe(2);
+
+      // Fail closed when both attempts fail.
+      const alwaysFail = vi.fn(async (input: string | URL): Promise<Response> => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/cloud/access")) {
+          return new Response(JSON.stringify({ enabled: true, readOnly: false }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ error: { code: "down", message: "down" } }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      });
+      vi.stubGlobal("fetch", alwaysFail);
+      const failingAccess = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-2", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-2",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      await expect(
+        failingAccess.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1"),
+      ).rejects.toThrow(/Couldn't verify/);
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+    }
   });
 });

@@ -1135,6 +1135,10 @@ export type ChatTerminalReadResult = {
   terminalId: string;
   data: string;
   nextSince: number;
+  /** True when output before or beyond this slice was truncated or dropped. */
+  truncated?: boolean;
+  /** Characters skipped between the caller's cursor (or start) and the returned slice. */
+  droppedBytes?: number;
   /** The terminal's state when read (older brains omit it). */
   status?: TerminalSessionStatus;
   /** Its exit code once it ended; null while it runs or when unknown. */

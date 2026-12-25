@@ -973,6 +973,8 @@ export function createCodexVoiceSessions<
     // Registered before any await, so a stop or a second start can end it.
     sessions.set(chat.session.id, session);
     const stopped = () => new Error("Voice was stopped.");
+    let startAcked = false;
+    let answerTimedOut = false;
     try {
       const transport = session.mode === "native"
         ? await nativeTransport(chat)
@@ -1024,6 +1026,7 @@ export function createCodexVoiceSessions<
       // slow `account/voiceSettings/write` does not consume the answer budget.
       const answer = callId ? Promise.resolve("") : new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
+          answerTimedOut = true;
           finish(chat, session, "Codex did not answer the voice offer in time.", true, "error");
         }, ANSWER_TIMEOUT_MS);
         session.answer = { resolve, reject, timer };
@@ -1064,6 +1067,12 @@ export function createCodexVoiceSessions<
         logger.warn("agent_chat.codex_voice_start_compat", { sessionId: chat.session.id });
         await transport.request("thread/realtime/start", params);
       }
+      // Track that the app server acknowledged `thread/realtime/start` before
+      // the answer timer fired so post-ack upstream SDP timeouts can be
+      // distinguished from pre-ack start request hangs (`ADE-DESKTOP-MJ`).
+      if (!answerTimedOut && !session.finished) {
+        startAcked = true;
+      }
       const answerSdp = await answer;
       if (session.finished) throw stopped();
       session.live = true;
@@ -1093,16 +1102,35 @@ export function createCodexVoiceSessions<
       return { threadId: transport.threadId, sdp: answerSdp, token: session.token, limitMs: VOICE_CALL_LIMIT_MS };
     } catch (error) {
       const message = humanizeError(error instanceof Error ? error.message : String(error));
+      const phase = !session.startSent
+        ? "setup"
+        : startAcked
+          ? "awaiting_sdp_answer"
+          : "start_request";
       // A start that fails releases whatever it opened, including a call the
       // app server already accepted.
       finish(chat, session, message, true, "error");
-      logger.warn("agent_chat.codex_realtime_start_failed", { sessionId: chat.session.id, error: message });
+      logger.warn("agent_chat.codex_realtime_start_failed", {
+        sessionId: chat.session.id,
+        phase,
+        startAcked,
+        answerTimedOut,
+        error: message,
+      });
       // Hanging up while it connects, or calling again, is not a failed start.
       if (session.endCause === "error") recordStart(chat, "failed");
       // A custom Codex base URL (a local gateway) with no realtime endpoint
-      // answers 404 on `/live`: the person's setup, not a defect.
+      // answers 404 on `/live`: the person's setup, not a defect. A post-ack
+      // SDP answer timeout is an upstream network wait after `thread/realtime/start`
+      // settled (`ADE-DESKTOP-MJ`).
       const failure = new Error(message);
-      throw /\b404\b/.test(message) && /\/live\b/.test(message) ? markExpected(failure, "environment") : failure;
+      if (/\b404\b/.test(message) && /\/live\b/.test(message)) {
+        throw markExpected(failure, "environment");
+      }
+      if (startAcked && answerTimedOut) {
+        throw markExpected(failure, "network");
+      }
+      throw failure;
     }
   };
 

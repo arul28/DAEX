@@ -6,7 +6,7 @@ import { TIMER_NOTES_COMPLETE_FILE } from "../../../../desktop/src/main/services
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isAtOwnPlace, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
-import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
+import { ExclusiveFileLockTimeoutError, withExclusiveFileLock, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { resolveMachineAdeDir } from "./machineLayout";
 import { realpathIfExists } from "./projectRoots";
 
@@ -280,6 +280,50 @@ function copySettings(from: string, to: string): void {
   fs.cpSync(from, to, { recursive: true, filter: (source) => path.relative(from, source) !== ABOUT_FILE });
 }
 
+/** Async counterpart to {@link copySettings} using `fs.promises.cp` off the event loop. */
+async function copySettingsAsync(from: string, to: string): Promise<void> {
+  await fs.promises.cp(from, to, { recursive: true, filter: (source) => path.relative(from, source) !== ABOUT_FILE });
+}
+
+async function createHomeAsync(
+  machineDir: string,
+  root: string,
+  files: ReadonlyMap<string, Buffer>,
+  copyOf: Home | null,
+  logger: Logger | null,
+): Promise<Home> {
+  const key = randomBytes(16).toString("hex");
+  const dir = path.join(homesDir(machineDir), key);
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  if (copyOf) await copySettingsAsync(copyOf.dir, dir);
+  for (const [name, content] of files) {
+    await fs.promises.mkdir(path.dirname(path.join(dir, name)), { recursive: true, mode: 0o700 });
+    writeFileAtomic(path.join(dir, name), content, { mode: 0o600 });
+  }
+  const first = homeOfFolder(machineDir, root);
+  if (first) {
+    try {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+    } catch (error) {
+      logger?.warn("project_home.unused_not_removed", { root, code: (error as NodeJS.ErrnoException).code ?? null });
+    }
+    return first;
+  }
+  const about: About = { root, folder: folderIdentity(root) };
+  const home = saveAbout({ key, dir, about }, about);
+  return settleAt(machineDir, root, home, writeKeyInProject(root, key, copyOf?.key ?? null, logger));
+}
+
+async function withHomesLockAsync<T>(machineDir: string, logger: Logger | null, task: () => Promise<T>): Promise<T> {
+  try {
+    return await withExclusiveFileLock(path.join(homesDir(machineDir), ".lock"), task, { waitMs: LOCK_WAIT_MS, label: "the project settings" });
+  } catch (error) {
+    if (!(error instanceof ExclusiveFileLockTimeoutError)) throw error;
+    logger?.warn("project_home.lock_timeout", { machineDir });
+    return await task();
+  }
+}
+
 function createHome(machineDir: string, root: string, files: ReadonlyMap<string, Buffer>, copyOf: Home | null, logger: Logger | null): Home {
   const key = randomBytes(16).toString("hex");
   const dir = path.join(homesDir(machineDir), key);
@@ -351,6 +395,38 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
     if (now && now.key === key) return settleAt(machineDir, root, now);
     return createHome(machineDir, root, files, readHome(machineDir, key), logger);
   }).dir;
+}
+
+/**
+ * Async counterpart to {@link openProjectHome} for background brain sweeps,
+ * using non-blocking lock waits and `fs.promises.cp` for settings copies.
+ */
+export async function openProjectHomeAsync(root: string, options: OpenProjectHomeOptions): Promise<string> {
+  await fs.promises.stat(root);
+  const machineDir = options.machineDir ?? resolveMachineAdeDir();
+  const logger = options.logger ?? null;
+  const existing = homeOfFolder(machineDir, root);
+  if (existing) {
+    settleAt(machineDir, root, existing, writeKeyInProject(root, existing.key, null, logger));
+    return existing.dir;
+  }
+
+  const atPath = homeAtPath(machineDir, root);
+  const keys = keysInProject(machineDir, root);
+  const key = keys.find((candidate) => candidate === atPath?.key) ?? keys[0] ?? null;
+  const known = options.known || cameWithComputer(machineDir, root);
+  const files: Map<string, Buffer> = !atPath && !key && known
+    ? settingsFromProjectFolder(root, logger)
+    : new Map(key ? [] : [NEW_HERE]);
+
+  const home = await withHomesLockAsync(machineDir, logger, async () => {
+    const same = homeOfFolder(machineDir, root);
+    if (same) return same;
+    const now = homeAtPath(machineDir, root);
+    if (now && now.key === key) return settleAt(machineDir, root, now);
+    return await createHomeAsync(machineDir, root, files, readHome(machineDir, key), logger);
+  });
+  return home.dir;
 }
 
 /** The project moved from one of `oldRoots` to `newRoot`; its folder here goes along. */

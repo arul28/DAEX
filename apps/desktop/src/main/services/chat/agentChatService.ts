@@ -21371,7 +21371,9 @@ export function createAgentChatService(args: {
     stat: fs.Stats,
     maxBytes: number,
     signal?: AbortSignal,
+    supersessionScope?: string | null,
   ): Promise<{ raw: string; truncated: boolean; startOffset: number; endOffset: number }> => {
+    const readOptions = supersessionScope ? { signal, supersessionScope } : signal;
     if (transcriptPath.endsWith(".gz")) {
       const size = await readHistoryFileSize(transcriptPath);
       const start = Math.max(0, size - maxBytes);
@@ -21379,7 +21381,7 @@ export function createAgentChatService(args: {
         transcriptPath,
         start,
         size - start,
-        signal,
+        readOptions,
       );
       let startOffset = start;
       if (start > 0 && slice.length > 0) {
@@ -21407,7 +21409,7 @@ export function createAgentChatService(args: {
       transcriptPath,
       readStart,
       length,
-      signal,
+      readOptions,
     );
     const truncated = start > 0;
     let startOffset = readStart;
@@ -21533,13 +21535,14 @@ export function createAgentChatService(args: {
     transcriptPath: string,
     requestedMaxBytes = CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES,
     signal?: AbortSignal,
+    supersessionScope?: string | null,
   ): Promise<TranscriptHistoryCacheEntry> => {
     const stat = await fs.promises.stat(transcriptPath);
     const maxBytes = normalizedTranscriptHistoryMaxBytes(requestedMaxBytes);
     const cached = cachedTranscriptHistoryTail(sessionId, transcriptPath, stat, maxBytes);
     if (cached) return cached;
     const readKey = `${sessionId}\0${transcriptPath}\0${stat.size}\0${stat.mtimeMs}\0${maxBytes}`;
-    const existingRead = signal ? null : transcriptHistoryReadInFlight.get(readKey);
+    const existingRead = signal || supersessionScope ? null : transcriptHistoryReadInFlight.get(readKey);
     if (existingRead) return await existingRead;
     const read = (async () => {
       const tail = await readTranscriptTailForHistoryAsync(
@@ -21547,14 +21550,15 @@ export function createAgentChatService(args: {
         stat,
         maxBytes,
         signal,
+        supersessionScope,
       );
       return buildTranscriptHistoryCacheEntry({ sessionId, transcriptPath, stat, maxBytes, tail });
     })();
-    if (!signal) transcriptHistoryReadInFlight.set(readKey, read);
+    if (!signal && !supersessionScope) transcriptHistoryReadInFlight.set(readKey, read);
     try {
       return await read;
     } finally {
-      if (!signal && transcriptHistoryReadInFlight.get(readKey) === read) {
+      if (!signal && !supersessionScope && transcriptHistoryReadInFlight.get(readKey) === read) {
         transcriptHistoryReadInFlight.delete(readKey);
       }
     }
@@ -21781,6 +21785,7 @@ export function createAgentChatService(args: {
     sessionId: string,
     maxBytes = CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES,
     signal?: AbortSignal,
+    supersessionScope?: string | null,
   ): Promise<{
     envelopes: AgentChatEventEnvelope[];
     truncated: boolean;
@@ -21811,7 +21816,7 @@ export function createAgentChatService(args: {
     });
     if (!transcriptPath) return empty();
     const readParentTail = async (path: string) => {
-      const tail = await parseTranscriptHistoryTailAsync(sessionId, path, maxBytes, signal);
+      const tail = await parseTranscriptHistoryTailAsync(sessionId, path, maxBytes, signal, supersessionScope);
       // Foreign or unreadable complete lines retain their original cursor.
       if (tail.envelopes.length || !tail.truncated || (!tail.physicalEnvelopeCount && !tail.noCompleteRow)) return tail;
       // A large child row or run of child rows can fill the physical tail.
@@ -22783,6 +22788,11 @@ export function createAgentChatService(args: {
        */
       afterOffset?: number;
       historyGeneration?: number;
+      /**
+       * Optional viewer supersession scope (e.g. a single desktop pane
+       * switching chats rapidly) forwarded to compressed history inflation.
+       */
+      supersessionScope?: string | null;
     },
   ): Promise<AgentChatEventHistorySnapshot> => {
     const trimmedId = sessionId.trim();
@@ -22808,6 +22818,7 @@ export function createAgentChatService(args: {
       // An aligned cut may reach back up to one more budget for its boundary.
       initialReadBytes,
       options?.signal,
+      options?.supersessionScope,
     );
     // A rested orchestration parent may never have been detached itself.
     if (!managedSessions.has(trimmedId)

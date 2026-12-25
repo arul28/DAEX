@@ -130,6 +130,17 @@ export type LocalRuntimeStatus = {
      */
     backgroundItem?: "enabled" | "requires_approval" | "not_registered" | "not_found" | "unknown" | null;
   };
+  /**
+   * Set while a bounded local service repair (install + reconnect) is actively
+   * running so renderer first-load retry waits cleanly through the repair
+   * budget instead of firing premature timeout reports. Always cleared on
+   * completion/failure and bounded by `deadlineAt`.
+   */
+  repairing?: {
+    startedAt: string;
+    deadlineAt: string;
+    reason: "missing" | "incompatible" | "isolated_recovery";
+  } | null;
 };
 
 /**

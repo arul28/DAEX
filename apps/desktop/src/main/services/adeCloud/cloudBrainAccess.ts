@@ -13,6 +13,57 @@ import { cloudInstanceForMachine, wakeCloudMachineForUse } from "./cloudSleep";
 
 /** How long a call waits on the account's computers to tell "asleep" from "offline". */
 const ASLEEP_READ_TIMEOUT_MS = 5_000;
+/** Bounded retry settings for fail-closed remote-work target verification (`shell-start-parallel-verify`). */
+const REMOTE_WORK_VERIFY_MAX_ATTEMPTS = 2;
+const REMOTE_WORK_VERIFY_RETRY_DELAY_MS = 250;
+
+async function readBoundedOnce<T>(
+  read: () => Promise<T>,
+  timeoutMs: number,
+  onError?: (error: unknown) => void,
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      read().catch((error: unknown) => {
+        onError?.(error);
+        return null;
+      }),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function readWithBoundedRetry<T>(
+  read: () => Promise<T>,
+  options: {
+    timeoutMs: number;
+    maxAttempts: number;
+    retryDelayMs: number;
+    onError: (error: unknown, attempt: number) => void;
+  },
+): Promise<T | null> {
+  for (let attempt = 1; attempt <= options.maxAttempts; attempt += 1) {
+    const value = await readBoundedOnce(
+      read,
+      options.timeoutMs,
+      (error) => options.onError(error, attempt),
+    );
+    if (value !== null) return value;
+    if (attempt < options.maxAttempts && options.retryDelayMs > 0) {
+      await new Promise<void>((resolve) => {
+        const delayTimer = setTimeout(resolve, options.retryDelayMs);
+        delayTimer.unref?.();
+      });
+    }
+  }
+  return null;
+}
 
 export function createCloudBrainAccess(credentials: CloudAccessDeps) {
   // The brain owns this account here, so its chats' skill listings follow it.
@@ -45,10 +96,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
     async asleep(machine: Pick<AdeAccountMachine, "machineKey" | "name">): Promise<boolean | null> {
       const cloud = await client().catch(() => null);
       if (!cloud) return null;
-      const instances = await Promise.race([
-        cloud.listInstances().catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), ASLEEP_READ_TIMEOUT_MS).unref?.()),
-      ]);
+      const instances = await readBoundedOnce(() => cloud.listInstances(), ASLEEP_READ_TIMEOUT_MS);
       const instance = instances ? cloudInstanceForMachine(instances, machine.machineKey, machine.name) : null;
       return instance ? instance.status !== "running" : null;
     },
@@ -86,15 +134,20 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         if (machine.cloud != null) throw privateLaneError();
         const direct = server();
         if (!direct?.listCloudMachineKeys) throw unverifiableError();
-        const cloudKeys = await Promise.race([
-          direct.listCloudMachineKeys().catch((error: unknown) => {
-            credentials.logger?.warn("cloud.remote_work_check_blocked_keys_failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-            return null;
-          }),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), ASLEEP_READ_TIMEOUT_MS).unref?.()),
-        ]);
+        const cloudKeys = await readWithBoundedRetry(
+          () => direct.listCloudMachineKeys!(),
+          {
+            timeoutMs: ASLEEP_READ_TIMEOUT_MS,
+            maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
+            retryDelayMs: REMOTE_WORK_VERIFY_RETRY_DELAY_MS,
+            onError: (error, attempt) => {
+              credentials.logger?.warn("cloud.remote_work_check_blocked_keys_failed", {
+                attempt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          },
+        );
         if (!cloudKeys) throw unverifiableError();
         if (cloudKeys.has(machine.machineKey.trim().toLowerCase())) throw privateLaneError();
         return { allowAutoClone: false };
@@ -103,15 +156,20 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         throw unverifiableError();
       }
       const cloud = access.provider;
-      const instances = await Promise.race([
-        cloud.listInstances().catch((error: unknown) => {
-          credentials.logger?.warn("cloud.remote_work_check_list_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return null;
-        }),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), ASLEEP_READ_TIMEOUT_MS).unref?.()),
-      ]);
+      const instances = await readWithBoundedRetry(
+        () => cloud.listInstances(),
+        {
+          timeoutMs: ASLEEP_READ_TIMEOUT_MS,
+          maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
+          retryDelayMs: REMOTE_WORK_VERIFY_RETRY_DELAY_MS,
+          onError: (error, attempt) => {
+            credentials.logger?.warn("cloud.remote_work_check_list_failed", {
+              attempt,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          },
+        },
+      );
       if (!instances) {
         throw unverifiableError();
       }

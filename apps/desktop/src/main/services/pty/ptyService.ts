@@ -1217,6 +1217,10 @@ type PtyEntry = {
   recentOutputChunks: string[];
   recentOutputHead: number;
   recentOutputChars: number;
+  /** Monotonic char count emitted by this PTY run before `recentOutputChunks[recentOutputHead]`. */
+  recentOutputStartOffset: number;
+  /** Existing transcript size on disk before this PTY run started (0 for fresh runs). */
+  initialTranscriptBytes: number;
   shellPromptVisible: boolean;
   cliStatusLastTailHash: string | null;
   runtimeWindowTitleScanBuffer: string;
@@ -1788,6 +1792,96 @@ const REMOTE_RUN_ONCE_ENV: Readonly<Record<string, string>> = {
 };
 
 /**
+ * Windows `CreateProcess` caps command lines at ~32,767 UTF-16 chars, and
+ * PowerShell `-EncodedCommand` expands UTF-16LE base64 by ~2.67x (~12 KB
+ * scripts hit the limit). Stage larger Windows scripts into a temp file run
+ * via `-File` (or a `.sh` file for Git Bash) and remove it on exit.
+ */
+const WINDOWS_REMOTE_RUN_ONCE_INLINE_MAX_CHARS = 8_000;
+const WINDOWS_REMOTE_RUN_ONCE_ENCODED_MAX_CHARS = 24_000;
+const REMOTE_RUN_ONCE_SCRIPT_DIR_NAME = "daex-remote-shell-scripts";
+const REMOTE_RUN_ONCE_SCRIPT_STALE_MS = 6 * 60 * 60_000;
+const REMOTE_RUN_ONCE_SCRIPT_SWEEP_LIMIT = 32;
+const REMOTE_RUN_ONCE_STAGED_FILENAME_RE = /^run-\d+-[0-9a-zA-Z_-]+\.(?:ps1|sh)$/i;
+const POWERSHELL_SCRIPT_HEADER_DIRECTIVE_RE = /^\s*(?:#[^\r\n]*\r?\n\s*)*(?:using\s+|param\s*\(|\[cmdletbinding\b)/i;
+
+function defaultRemoteRunOnceScriptDir(): string {
+  return path.join(os.tmpdir(), REMOTE_RUN_ONCE_SCRIPT_DIR_NAME);
+}
+
+function sweepStaleRemoteRunOnceScripts(stagingDir: string): void {
+  try {
+    const entries = fs.readdirSync(stagingDir);
+    const cutoff = Date.now() - REMOTE_RUN_ONCE_SCRIPT_STALE_MS;
+    let inspected = 0;
+    for (const name of entries) {
+      if (inspected >= REMOTE_RUN_ONCE_SCRIPT_SWEEP_LIMIT) break;
+      if (!REMOTE_RUN_ONCE_STAGED_FILENAME_RE.test(name)) continue;
+      inspected += 1;
+      const fullPath = path.join(stagingDir, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile() && stat.mtimeMs > 0 && stat.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // best effort
+      }
+    }
+  } catch {
+    // best effort
+  }
+}
+
+function stageWindowsRemoteRunOnceScript(
+  body: string,
+  script: string,
+  stagingDir: string,
+  extension: "ps1" | "sh",
+): string {
+  fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  sweepStaleRemoteRunOnceScripts(stagingDir);
+  const scriptPath = path.join(stagingDir, `run-${process.pid}-${randomUUID()}.${extension}`);
+  if (extension === "ps1") {
+    // Wrap in try/finally so the staged file is removed as soon as PowerShell
+    // finishes (including explicit `exit N`), unless top-of-file directives
+    // (`using`, `param(...)`, `[CmdletBinding()]`) disallow wrapping.
+    const stagedBody = POWERSHELL_SCRIPT_HEADER_DIRECTIVE_RE.test(body)
+      ? `${script}\r\n`
+      : `try {\r\n${script}\r\n} finally {\r\n  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n}\r\n`;
+    // Windows PowerShell 5.1 reads UTF-8 `-File` scripts as Windows-1252 ANSI
+    // unless prefixed with a UTF-8 BOM.
+    fs.writeFileSync(scriptPath, `\uFEFF${stagedBody}`, { encoding: "utf8", mode: 0o600 });
+  } else {
+    const stagedBody = `trap 'rm -f -- "$0"' EXIT\n${script}\n`;
+    fs.writeFileSync(scriptPath, stagedBody, { encoding: "utf8", mode: 0o600 });
+  }
+  return scriptPath;
+}
+
+function stagedRemoteRunOnceScriptPathFromArgs(args: readonly string[]): string | null {
+  const stagingRoot = path.resolve(defaultRemoteRunOnceScriptDir()).toLowerCase();
+  const matchesStagedPath = (candidate: string | undefined): string | null => {
+    if (!candidate) return null;
+    const base = path.basename(candidate);
+    if (!REMOTE_RUN_ONCE_STAGED_FILENAME_RE.test(base)) return null;
+    const resolvedDir = path.resolve(path.dirname(candidate)).toLowerCase();
+    return resolvedDir === stagingRoot ? candidate : null;
+  };
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index]?.toLowerCase() === "-file") {
+      const staged = matchesStagedPath(args[index + 1]);
+      if (staged) return staged;
+    }
+  }
+  if (args.length > 0) {
+    const last = matchesStagedPath(args[args.length - 1]);
+    if (last) return last;
+  }
+  return null;
+}
+
+/**
  * How to run one command once, for a chat on another machine
  * (`ade shell start --machine … --wait`): this machine's shell, started clean
  * (no rc files, as for every command ADE runs), not interactive, so the output
@@ -1797,24 +1891,39 @@ const REMOTE_RUN_ONCE_ENV: Readonly<Record<string, string>> = {
  *
  * `preferredShellPath` is the machine's saved terminal shell, when it has one.
  * On Windows, PowerShell runs it (pwsh when that is the saved shell) with
- * `-EncodedCommand`, so no quoting is lost on the way, and with this run's
- * execution policy bypassed so npm's `.ps1` shims start; Git Bash runs it when
- * that is the saved shell. cmd.exe is never used: its quoting cannot carry an
- * arbitrary line.
+ * `-EncodedCommand` for compact scripts so no quoting is lost on the way (and
+ * stages scripts past the inline threshold into a self-cleaning temp `.ps1`
+ * file executed via `-File` so large commands stay well under Windows' 32 KB
+ * `CreateProcess` cap), and with this run's execution policy bypassed so npm's
+ * `.ps1` shims start; Git Bash runs it when that is the saved shell. cmd.exe
+ * is never used: its quoting cannot carry an arbitrary line.
  */
 export function remoteRunOnceShellLaunch(
   command: { argv: string[] } | { line: string },
   preferredShellPath: string | null,
   platform: NodeJS.Platform = process.platform,
+  options?: { stagingDir?: string; inlineMaxChars?: number },
 ): { command: string; args: string[]; env: Record<string, string> } {
   const preferred = preferredShellPath ? shellSpecForInstalledShell(preferredShellPath, "clean") : null;
   const posixLine = "argv" in command ? posixArgvLine(command.argv) : command.line;
+  const inlineMaxChars = typeof options?.inlineMaxChars === "number" && Number.isFinite(options.inlineMaxChars)
+    ? Math.max(1, Math.floor(options.inlineMaxChars))
+    : WINDOWS_REMOTE_RUN_ONCE_INLINE_MAX_CHARS;
+  const stagingDir = options?.stagingDir?.trim() || defaultRemoteRunOnceScriptDir();
   if (platform !== "win32") {
     const spec = preferred ?? resolveShellCandidates("clean")[0] ?? { file: "/bin/sh", args: [] };
     return { command: spec.file, args: [...spec.args, "-c", posixLine], env: { ...spec.env, ...REMOTE_RUN_ONCE_ENV } };
   }
   const preferredKind = preferred ? resolveWindowsShellKind(preferred.file) : null;
   if (preferred && preferredKind === "git-bash") {
+    if (posixLine.length > inlineMaxChars) {
+      const stagedPath = stageWindowsRemoteRunOnceScript(posixLine, posixLine, stagingDir, "sh");
+      return {
+        command: preferred.file,
+        args: [...preferred.args, stagedPath.replace(/\\/g, "/")],
+        env: { ...preferred.env, ...REMOTE_RUN_ONCE_ENV },
+      };
+    }
     return { command: preferred.file, args: [...preferred.args, "-c", posixLine], env: { ...preferred.env, ...REMOTE_RUN_ONCE_ENV } };
   }
   const usePwsh = Boolean(preferred && /pwsh(\.exe)?$/i.test(preferred.file));
@@ -1838,9 +1947,18 @@ export function remoteRunOnceShellLaunch(
   // swallow them. `$?` is read before anything else runs: the `if` would reset
   // it. A command that never ran leaves $LASTEXITCODE null; its success decides then.
   const script = `${body}\n$adeOk = $?\nif ($null -eq $LASTEXITCODE) { exit [int](-not $adeOk) }\nexit $LASTEXITCODE`;
+  const encoded = script.length <= inlineMaxChars ? Buffer.from(script, "utf16le").toString("base64") : null;
+  if (!encoded || encoded.length > WINDOWS_REMOTE_RUN_ONCE_ENCODED_MAX_CHARS) {
+    const stagedPath = stageWindowsRemoteRunOnceScript(body, script, stagingDir, "ps1");
+    return {
+      command: shellPath,
+      args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", stagedPath],
+      env: { ...REMOTE_RUN_ONCE_ENV },
+    };
+  }
   return {
     command: shellPath,
-    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
     env: { ...REMOTE_RUN_ONCE_ENV },
   };
 }
@@ -2108,10 +2226,11 @@ function cliScreenShowsSelectionMenu(screen: string): boolean {
 
 type RecentOutputRingFields = Pick<
   PtyEntry,
-  "recentOutputChunks" | "recentOutputHead" | "recentOutputChars"
+  "recentOutputChunks" | "recentOutputHead" | "recentOutputChars" | "recentOutputStartOffset"
 >;
 
 function clearRecentOutputTail(entry: RecentOutputRingFields): void {
+  entry.recentOutputStartOffset += entry.recentOutputChars;
   entry.recentOutputChunks.length = 0;
   entry.recentOutputHead = 0;
   entry.recentOutputChars = 0;
@@ -2137,6 +2256,9 @@ function readRecentOutputTail(entry: RecentOutputRingFields): string {
   const trimmed = joined.length > LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
     ? tailString(joined, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS)
     : joined;
+  if (joined.length > trimmed.length) {
+    entry.recentOutputStartOffset += joined.length - trimmed.length;
+  }
   entry.recentOutputChunks = trimmed.length > 0 ? [trimmed] : [];
   entry.recentOutputHead = 0;
   entry.recentOutputChars = trimmed.length;
@@ -3577,6 +3699,68 @@ export function createPtyService({
   const terminalChatSessions = new Map<string, string>();
   const activeTerminalByChatSession = new Map<string, string>();
   const activeAuxiliaryTerminalByChatSession = new Map<string, string>();
+  const MAX_EXITED_TERMINAL_SNAPSHOTS = 64;
+  const EXITED_TERMINAL_SNAPSHOT_MAX_CHARS = DEFAULT_TERMINAL_READ_MAX_BYTES * 2;
+  type ExitedTerminalReadSnapshot = {
+    text: string;
+    startOffset: number;
+    endOffset: number;
+    initialTranscriptBytes: number;
+  };
+  const exitedTerminalSnapshots = new Map<string, ExitedTerminalReadSnapshot>();
+  const exitedTerminalEndOffsets = new Map<string, number>();
+  const captureExitedTerminalReadState = (entry: PtyEntry) => {
+    const liveTail = readRecentOutputTail(entry);
+    const endOffset = entry.recentOutputStartOffset + liveTail.length;
+    if (endOffset <= 0) return;
+    const kept = liveTail.length > EXITED_TERMINAL_SNAPSHOT_MAX_CHARS
+      ? tailString(liveTail, EXITED_TERMINAL_SNAPSHOT_MAX_CHARS)
+      : liveTail;
+    const startOffset = endOffset - kept.length;
+    setBoundedMapEntry(
+      exitedTerminalSnapshots,
+      entry.sessionId,
+      {
+        text: kept,
+        startOffset,
+        endOffset,
+        initialTranscriptBytes: entry.initialTranscriptBytes,
+      },
+      MAX_EXITED_TERMINAL_SNAPSHOTS,
+    );
+    setBoundedMapEntry(
+      exitedTerminalEndOffsets,
+      entry.sessionId,
+      entry.initialTranscriptBytes + endOffset,
+      MAX_RETAINED_TERMINAL_CHAT_SESSIONS,
+    );
+  };
+  const readTranscriptOverflowBytesBestEffort = (transcriptPath: string, maxBytes: number): number => {
+    if (!transcriptPath) return 0;
+    try {
+      const plainExists = fs.existsSync(transcriptPath);
+      if (plainExists) {
+        const stat = fs.statSync(transcriptPath);
+        if (!stat.isFile()) return 0;
+        const rollover = loadTranscriptRolloverStateSync(transcriptPath, stat.size);
+        if (rollover.baseOffset > 0 || stat.size > maxBytes) {
+          return rollover.baseOffset + stat.size;
+        }
+        return 0;
+      }
+      const gzPath = `${transcriptPath}.gz`;
+      if (fs.existsSync(gzPath)) {
+        const uncompressed = readGzipUncompressedSizeSync(gzPath);
+        if (uncompressed != null && uncompressed > maxBytes) {
+          const rollover = loadTranscriptRolloverStateSync(transcriptPath, uncompressed);
+          return rollover.baseOffset + uncompressed;
+        }
+      }
+    } catch {
+      // best effort
+    }
+    return 0;
+  };
   const missingResumeTargetBackfillFailures = new Map<string, { toolType: TerminalToolType | null; checkedAtMs: number }>();
   const claudeTitleCaptureKeys = new Set<string>();
   const resumeRuntimeFlights = new Map<string, Promise<PtyCreateResult>>();
@@ -6801,6 +6985,9 @@ export function createPtyService({
     }
     cleanupEntryPaths(entry);
     flushPreview(entry);
+    // Preserve the bounded output tail and monotonic end offset before clearing
+    // the 2 MB live ring so post-exit `terminal.read` cursors past 220 KB keep working.
+    captureExitedTerminalReadState(entry);
     // Release the live-tail chunk ring (up to LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
     // per session) immediately so async close callbacks cannot keep 2 MB pinned.
     clearRecentOutputTail(entry);
@@ -7120,7 +7307,9 @@ export function createPtyService({
   const appendRecentOutput = (entry: PtyEntry, data: string) => {
     if (!data) return;
     if (data.length >= LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS) {
+      const prevEnd = entry.recentOutputStartOffset + entry.recentOutputChars;
       const trimmed = tailString(data, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS);
+      entry.recentOutputStartOffset = prevEnd + (data.length - trimmed.length);
       entry.recentOutputChunks = [trimmed];
       entry.recentOutputHead = 0;
       entry.recentOutputChars = trimmed.length;
@@ -7136,11 +7325,14 @@ export function createPtyService({
           entry.recentOutputChunks[entry.recentOutputHead] = "";
           entry.recentOutputHead += 1;
           entry.recentOutputChars -= headChunk.length;
+          entry.recentOutputStartOffset += headChunk.length;
         } else {
           const excess = entry.recentOutputChars - LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS;
           const nextHead = tailString(headChunk, headChunk.length - excess);
+          const dropped = headChunk.length - nextHead.length;
           entry.recentOutputChunks[entry.recentOutputHead] = nextHead;
-          entry.recentOutputChars -= headChunk.length - nextHead.length;
+          entry.recentOutputChars -= dropped;
+          entry.recentOutputStartOffset += dropped;
           break;
         }
       }
@@ -10263,6 +10455,10 @@ export function createPtyService({
       let transcriptLastErrorAt = 0;
       // `args.freshRun`, not `freshRun`: a row deleted mid-relaunch is recreated
       // under the same id and transcript path, and must not inherit its old log.
+      if (args.freshRun === true || !existingSession) {
+        exitedTerminalSnapshots.delete(sessionId);
+        exitedTerminalEndOffsets.delete(sessionId);
+      }
       if (tracked && args.freshRun === true) {
         // A fresh run starts a fresh log, so `app-control logs` shows this run
         // and not the one it replaces. The old run's close work (rollover, stream
@@ -11243,6 +11439,8 @@ export function createPtyService({
         let lastErr: unknown = null;
         let created: IPty | null = null;
         if (directCommand) {
+          const stagedRunOnceScript = stagedRemoteRunOnceScriptPathFromArgs(directArgs);
+          if (stagedRunOnceScript) cleanupPaths.push(stagedRunOnceScript);
           // Windows cannot start a command line past its limit, and conpty
           // does not say so: the spawn hangs, then the fallback below would
           // type the same line into a shell. Refused here, with the reason.
@@ -11458,6 +11656,8 @@ export function createPtyService({
         recentOutputChunks: [],
         recentOutputHead: 0,
         recentOutputChars: 0,
+        recentOutputStartOffset: 0,
+        initialTranscriptBytes: transcriptBytesWritten,
         shellPromptVisible: false,
         cliStatusLastTailHash: null,
         runtimeWindowTitleScanBuffer: "",
@@ -13478,16 +13678,93 @@ export function createPtyService({
         : DEFAULT_TERMINAL_READ_MAX_BYTES;
       const diskTail = await sessionService.readTranscriptTail(session.transcriptPath, maxBytes, { raw: true });
       const liveEntry = liveEntryBySessionId(terminalId)?.[1];
-      const live = liveEntry ? readRecentOutputTail(liveEntry) : "";
-      const full = mergeTranscriptTailWithLiveOutput(diskTail, live, maxBytes);
-      const since = typeof args.since === "number" && Number.isFinite(args.since)
-        ? Math.max(0, Math.floor(args.since))
-        : 0;
-      const data = since > 0 ? full.slice(Math.min(since, full.length)) : full;
+      const exitedSnapshot = liveEntry ? null : (exitedTerminalSnapshots.get(terminalId) ?? null);
+      const streamText = liveEntry ? readRecentOutputTail(liveEntry) : (exitedSnapshot?.text ?? "");
+      const streamStartOffset = liveEntry
+        ? liveEntry.recentOutputStartOffset
+        : (exitedSnapshot?.startOffset ?? 0);
+      const initialTranscriptBytes = liveEntry
+        ? liveEntry.initialTranscriptBytes
+        : (exitedSnapshot?.initialTranscriptBytes ?? 0);
+
+      let windowText: string;
+      let windowStart: number;
+      let windowEnd: number;
+      if (streamText.length > 0) {
+        let preRunPrefix = "";
+        if (diskTail.length > 0 && streamStartOffset === 0) {
+          const diskAlreadyCovered = initialTranscriptBytes === 0 && (
+            streamText.startsWith(diskTail)
+            || streamText.endsWith(diskTail)
+            || streamText.includes(diskTail)
+            || (diskTail.startsWith("\uFFFD") && diskTail.length > 4 && streamText.includes(diskTail.replace(/^\uFFFD+/, "")))
+          );
+          if (!diskAlreadyCovered) {
+            const overlap = computeSuffixPrefixOverlap(diskTail, streamText, Math.max(maxBytes, diskTail.length));
+            preRunPrefix = diskTail.slice(0, diskTail.length - overlap);
+          }
+        }
+        windowText = preRunPrefix ? `${preRunPrefix}${streamText}` : streamText;
+        const preRunBaseOffset = initialTranscriptBytes > 0
+          ? Math.max(0, initialTranscriptBytes - preRunPrefix.length)
+          : 0;
+        windowStart = preRunPrefix
+          ? preRunBaseOffset
+          : (initialTranscriptBytes + streamStartOffset);
+        windowEnd = windowStart + windowText.length;
+      } else {
+        const knownExitedEndOffset = exitedTerminalEndOffsets.get(terminalId) ?? 0;
+        const diskOverflowEndOffset = readTranscriptOverflowBytesBestEffort(session.transcriptPath, maxBytes);
+        windowText = diskTail;
+        windowEnd = Math.max(diskTail.length, knownExitedEndOffset, diskOverflowEndOffset);
+        windowStart = Math.max(0, windowEnd - windowText.length);
+      }
+
+      const hasSince = typeof args.since === "number" && Number.isFinite(args.since);
+      const since = hasSince ? Math.max(0, Math.floor(args.since!)) : 0;
+
+      let data: string;
+      let nextSince: number;
+      let truncated = false;
+      let droppedBytes = 0;
+
+      if (!hasSince) {
+        if (windowText.length > maxBytes) {
+          data = tailString(windowText, maxBytes);
+          droppedBytes = windowEnd - data.length;
+          truncated = true;
+        } else {
+          data = windowText;
+          droppedBytes = windowStart;
+          truncated = windowStart > 0;
+        }
+        nextSince = windowEnd;
+      } else if (since >= windowEnd) {
+        data = "";
+        nextSince = since;
+        truncated = false;
+        droppedBytes = 0;
+      } else {
+        const effectiveStart = Math.max(since, windowStart);
+        droppedBytes = effectiveStart - since;
+        const available = windowText.slice(effectiveStart - windowStart);
+        if (available.length > maxBytes) {
+          data = available.slice(0, maxBytes);
+          nextSince = effectiveStart + data.length;
+          truncated = true;
+        } else {
+          data = available;
+          nextSince = effectiveStart + data.length;
+          truncated = droppedBytes > 0;
+        }
+      }
+
       return {
         terminalId,
         data,
-        nextSince: since + data.length,
+        nextSince,
+        truncated,
+        droppedBytes,
         status: session.status,
         exitCode: session.exitCode ?? null,
       };
@@ -14421,6 +14698,7 @@ export function createPtyService({
       }
       flushQueuedPtyData(entry, { ptyId, sessionId: entry.sessionId });
       cleanupEntryPaths(entry);
+      captureExitedTerminalReadState(entry);
       // Release the live-tail chunk ring; see closeEntry for rationale.
       clearRecentOutputTail(entry);
       stopPtyAndTrackExit(ptyId, entry);

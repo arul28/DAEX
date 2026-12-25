@@ -173,21 +173,28 @@ function notesFullMessage(bytes: number, limit: number): string {
   return `Notes are full (${bytes} of ${limit} bytes). Merge or forget notes first.`;
 }
 
-/** A move that never loses the source: an existing target gets a stamped name. */
-function moveAside(source: string, targetDir: string): void {
-  if (!fs.existsSync(source)) return;
+/**
+ * Moves a v1 file/folder aside on the same volume synchronously, or returns
+ * `{ source, target }` for an async copy+remove fallback when Windows refuses
+ * rename across volumes or on a held folder (never blocking with `fs.cpSync`).
+ */
+function tryRenameAsideSync(source: string, targetDir: string): { source: string; target: string } | null {
+  if (!fs.existsSync(source)) return null;
   fs.mkdirSync(targetDir, { recursive: true });
   const base = path.basename(source);
   let target = path.join(targetDir, base);
   if (fs.existsSync(target)) target = path.join(targetDir, `${base}.${Date.now()}`);
   try {
     fs.renameSync(source, target);
+    return null;
   } catch {
-    // Windows refuses a rename across volumes or of a held folder: copy, then
-    // remove the source only once the copy is complete.
-    fs.cpSync(source, target, { recursive: true, errorOnExist: false });
-    fs.rmSync(source, { recursive: true, force: true });
+    return { source, target };
   }
+}
+
+async function copyAndRemoveAsideAsync(source: string, target: string): Promise<void> {
+  await fs.promises.cp(source, target, { recursive: true, errorOnExist: false });
+  await fs.promises.rm(source, { recursive: true, force: true });
 }
 
 /** One part of the CTO's memory as the chat service stages it, sent again only when it changes. */
@@ -844,20 +851,42 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
       const hasV1 = entries.some((entry) => LEGACY_ENTRIES.includes(entry) || entry.startsWith("context-store.json"));
       // git could not say which files are the repository's: the next open tries again.
       if (hasV1 && !knowsTrackedFiles(path.dirname(args.adeDir))) return;
+      const deferredCopies: Array<{ entry: string; source: string; target: string }> = [];
       for (const entry of entries) {
         const isLegacy = LEGACY_ENTRIES.includes(entry) || entry.startsWith("context-store.json")
           || (hasV1 && entry === "MEMORY.md");
         // A file the repository tracks stays where the repository has it.
         if (!isLegacy || repositoryTracks(path.dirname(args.adeDir), path.join(ctoDir, entry))) continue;
         try {
-          moveAside(path.join(ctoDir, entry), legacyDir);
+          const deferred = tryRenameAsideSync(path.join(ctoDir, entry), legacyDir);
+          if (deferred) deferredCopies.push({ entry, ...deferred });
         } catch (error) {
           warn("cto_memory.reset_move_failed", error, { entry });
         }
       }
-      fs.mkdirSync(ctoDir, { recursive: true });
-      writeTextAtomic(markerPath, `${nowIso()}\n`);
-      if (hasV1) logger?.info?.("cto_memory.reset_from_v1", { movedTo: LEGACY_DIR });
+      const finishReset = (): void => {
+        fs.mkdirSync(ctoDir, { recursive: true });
+        writeTextAtomic(markerPath, `${nowIso()}\n`);
+        if (hasV1) logger?.info?.("cto_memory.reset_from_v1", { movedTo: LEGACY_DIR });
+      };
+      if (deferredCopies.length === 0) {
+        finishReset();
+        return;
+      }
+      void (async () => {
+        for (const item of deferredCopies) {
+          try {
+            await copyAndRemoveAsideAsync(item.source, item.target);
+          } catch (error) {
+            warn("cto_memory.reset_move_failed", error, { entry: item.entry });
+          }
+        }
+        try {
+          finishReset();
+        } catch (error) {
+          warn("cto_memory.reset_failed", error);
+        }
+      })();
     } catch (error) {
       warn("cto_memory.reset_failed", error);
     }

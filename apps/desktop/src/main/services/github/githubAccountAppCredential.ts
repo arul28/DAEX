@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
+import { updateCredentialKeyAsync, updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import {
   createAccountAppTokenClient,
   GITHUB_ACCOUNT_APP_TOKEN_KEY,
@@ -66,6 +66,9 @@ function storeAdapter(store: CredentialStoreLike): AccountAppTokenStore {
     read: () => store.getSync(GITHUB_ACCOUNT_APP_TOKEN_KEY) ?? null,
     update: (mutator) => {
       updateCredentialKeySync(store, GITHUB_ACCOUNT_APP_TOKEN_KEY, mutator);
+    },
+    updateAsync: async (mutator) => {
+      await updateCredentialKeyAsync(store, GITHUB_ACCOUNT_APP_TOKEN_KEY, mutator);
     },
     identity: () => `account-app:${store.credentialStoreIdentity?.() ?? "unnamed"}`,
   };
@@ -201,7 +204,7 @@ export function createGithubAccountAppCredential(deps: {
   const adoptLocalSignIn = async (): Promise<void> => {
     if (!adoption) return;
     // A cache entry of another account (an account switch) is dropped first.
-    client?.dropForeignEntry();
+    await client?.dropForeignEntryAsync();
     await adoption.run();
   };
 

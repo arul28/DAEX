@@ -171,7 +171,7 @@ export function createFileLogger(
     return Date.now() - lastRotateCheckAt >= rotationCheckIntervalMs;
   };
 
-  const ensureLogDir = (): boolean => {
+  const ensureLogDirSync = (): boolean => {
     if (logDirReady) return true;
     try {
       fs.mkdirSync(logDir, { recursive: true });
@@ -182,13 +182,24 @@ export function createFileLogger(
     }
   };
 
-  const refreshEstimatedFileSizeIfNeeded = (): void => {
+  const ensureLogDirAsync = async (): Promise<boolean> => {
+    if (logDirReady) return true;
+    try {
+      await fs.promises.mkdir(logDir, { recursive: true });
+      logDirReady = true;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const refreshEstimatedFileSizeIfNeeded = async (): Promise<void> => {
     if (estimatedFileSize != null && !shouldCheckRotation()) return;
     writesSinceRotateCheck = 0;
     lastRotateCheckAt = Date.now();
 
     try {
-      const stat = fs.statSync(logFilePath);
+      const stat = await fs.promises.stat(logFilePath);
       estimatedFileSize = stat.size;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
@@ -237,9 +248,9 @@ export function createFileLogger(
   // is nothing to stage. A locked active log (Windows) cannot be renamed, so
   // fall back to copy-then-truncate in place; if that fails too, throw and
   // leave both logs as they were.
-  const stageActiveLog = (): boolean => {
+  const stageActiveLog = async (): Promise<boolean> => {
     try {
-      fs.renameSync(logFilePath, stagingLogFilePath);
+      await fs.promises.rename(logFilePath, stagingLogFilePath);
       return true;
     } catch (err) {
       const code = errorCode(err);
@@ -247,12 +258,12 @@ export function createFileLogger(
       if (!code || !LOCKED_FILE_CODES.has(code)) throw err;
     }
     try {
-      fs.copyFileSync(logFilePath, stagingLogFilePath);
-      fs.truncateSync(logFilePath, 0);
+      await fs.promises.copyFile(logFilePath, stagingLogFilePath);
+      await fs.promises.truncate(logFilePath, 0);
       return true;
     } catch (err) {
       try {
-        fs.rmSync(stagingLogFilePath, { force: true });
+        await fs.promises.rm(stagingLogFilePath, { force: true });
       } catch {
         // A copy left behind is promoted or overwritten on the next rotation.
       }
@@ -263,9 +274,9 @@ export function createFileLogger(
   // The previous `.1` is replaced only by a rename over it, never deleted
   // first, so a failure here (or a crash) always leaves either the old `.1`
   // or the staged history on disk.
-  const promoteStagedLog = (): void => {
+  const promoteStagedLog = async (): Promise<void> => {
     try {
-      fs.renameSync(stagingLogFilePath, rotatedLogFilePath);
+      await fs.promises.rename(stagingLogFilePath, rotatedLogFilePath);
     } catch (err) {
       if (errorCode(err) !== "ENOENT") throw err;
     }
@@ -275,7 +286,7 @@ export function createFileLogger(
   // place, so the caller still writes its batch there.
   const rotateIfNeeded = async (upcomingWriteBytes: number): Promise<void> => {
     try {
-      refreshEstimatedFileSizeIfNeeded();
+      await refreshEstimatedFileSizeIfNeeded();
     } catch {
       return; // The size is unknown; try again on a later flush.
     }
@@ -288,9 +299,9 @@ export function createFileLogger(
     try {
       // History a failed or interrupted rotation left staged goes to `.1`
       // first; if that fails, the active log is not staged over it.
-      promoteStagedLog();
-      stageActiveLog();
-      promoteStagedLog();
+      await promoteStagedLog();
+      await stageActiveLog();
+      await promoteStagedLog();
     } catch {
       // Back off so a log that stays locked is not retried on every flush;
       // lines keep going to the (oversized) active log until then. Clear the
@@ -305,8 +316,8 @@ export function createFileLogger(
     estimatedFileSize = 0;
   };
 
-  const getLogStream = (): fs.WriteStream | null => {
-    if (!ensureLogDir()) return null;
+  const getLogStream = async (): Promise<fs.WriteStream | null> => {
+    if (!(await ensureLogDirAsync())) return null;
     if (logStream) return logStream;
     const stream = fs.createWriteStream(logFilePath, { flags: "a" });
     stream.on("error", () => {
@@ -320,23 +331,22 @@ export function createFileLogger(
     return stream;
   };
 
-  const writePayload = (payload: string): Promise<boolean> => new Promise((resolve) => {
-    const stream = getLogStream();
-    if (!stream) {
-      resolve(false);
-      return;
-    }
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      stream.off("error", onError);
-      resolve(ok);
-    };
-    const onError = () => finish(false);
-    stream.once("error", onError);
-    stream.write(payload, "utf8", (error) => finish(!error));
-  });
+  const writePayload = async (payload: string): Promise<boolean> => {
+    const stream = await getLogStream();
+    if (!stream) return false;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        stream.off("error", onError);
+        resolve(ok);
+      };
+      const onError = () => finish(false);
+      stream.once("error", onError);
+      stream.write(payload, "utf8", (error) => finish(!error));
+    });
+  };
 
   const flush = (): Promise<void> => {
     if (closed) return Promise.resolve();
@@ -359,8 +369,17 @@ export function createFileLogger(
     const run = (async () => {
       let written = false;
       try {
-        if (!ensureLogDir()) return;
+        if (!(await ensureLogDirAsync())) return;
+        if (inFlightPayload !== payload) {
+          // `flushSync()` already drained this batch synchronously before async I/O finished.
+          written = true;
+          return;
+        }
         await rotateIfNeeded(bytes);
+        if (inFlightPayload !== payload) {
+          written = true;
+          return;
+        }
         written = await writePayload(payload);
         if (written && estimatedFileSize !== null) estimatedFileSize += bytes;
       } catch {
@@ -431,8 +450,9 @@ export function createFileLogger(
     if (pending.length === 0 && queuedLines.length === 0) return;
     const payload = pending + queuedLines.splice(0, queuedLines.length).join("");
     try {
-      if (!ensureLogDir()) return;
+      if (!ensureLogDirSync()) return;
       fs.appendFileSync(logFilePath, payload);
+      if (inFlightPayload === pending) inFlightPayload = null;
       if (estimatedFileSize !== null) estimatedFileSize += Buffer.byteLength(payload, "utf8");
     } catch {
       // Same contract as flush(): never crash the app over a log write.

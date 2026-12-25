@@ -146,6 +146,15 @@ export type SyncCredentialStore = CredentialStore & {
     mutator: (current: string | null) => string | null | undefined,
   ): void;
   /**
+   * Non-blocking counterpart to `updateKeySync`: acquires the file lock and
+   * retries Windows rename contention asynchronously so async callers never
+   * stall the event loop with `sleepSync`.
+   */
+  updateKeyAsync?(
+    key: string,
+    mutator: (current: string | null) => string | null | undefined,
+  ): Promise<void>;
+  /**
    * Waits, without blocking the thread, until no other process has the lock on
    * the file that holds `key`. Call it right before a synchronous write that
    * must not fail: that write then has nothing to wait for. False when a live
@@ -1420,6 +1429,40 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     });
   }
 
+  /**
+   * Atomically updates ONE key without blocking the event loop on lock waits
+   * or Windows antivirus/indexer rename contention (`ADE-BRAIN-CW`/`AB`).
+   * The lock is acquired and released synchronously inside each attempt while
+   * lock and rename backoff waits happen asynchronously between attempts.
+   */
+  async updateKeyAsync(
+    key: string,
+    mutator: (current: string | null) => string | null | undefined,
+  ): Promise<void> {
+    const normalized = normalizeCredentialKey(key);
+    this.assertProjectFolderPresent();
+    await retryWindowsRenameAsync(() => this.withLockAsync(() => {
+      const values = this.readAll({ forWrite: true, retryOnWindows: false });
+      const next = mutator(values[normalized] ?? null);
+      if (next === undefined) return;
+      if (next === null) {
+        if (!(normalized in values)) return;
+        delete values[normalized];
+        this.writeAll(values, { retryOnWindows: false });
+        return;
+      }
+      const trimmed = next.trim();
+      if (!trimmed.length) {
+        if (!(normalized in values)) return;
+        delete values[normalized];
+        this.writeAll(values, { retryOnWindows: false });
+        return;
+      }
+      values[normalized] = trimmed;
+      this.writeAll(values, { retryOnWindows: false });
+    }));
+  }
+
   credentialStoreIdentity(): string {
     return credentialPathKey(this.credentialsPath);
   }
@@ -1485,7 +1528,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
    * caller that is about to delete the file anyway.
    */
   private readAll(
-    args: { forWrite: boolean; rebind?: boolean },
+    args: { forWrite: boolean; rebind?: boolean; retryOnWindows?: boolean },
   ): Record<string, string> {
     this.lastReadSettled = false;
     const credentialsExist = fs.existsSync(this.credentialsPath);
@@ -1498,6 +1541,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
         reason: "store_format",
         recoverableByPeer: false,
         forWrite: args.forWrite,
+        retryOnWindows: args.retryOnWindows,
       });
     }
     if (credentialsExist && (raw == null || Object.keys(raw).length === 0)) {
@@ -1511,6 +1555,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
         reason: "store_format",
         recoverableByPeer: false,
         forWrite: args.forWrite,
+        retryOnWindows: args.retryOnWindows,
       });
     }
     const machineKey = readOrCreateMachineKey(this.machineKeyPath);
@@ -1569,6 +1614,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
         reason: attempt.reason,
         recoverableByPeer: attempt.recoverableByPeer,
         forWrite: args.forWrite,
+        retryOnWindows: args.retryOnWindows,
       });
     }
     this.lastReadState = credentialsExist ? "available" : "missing";
@@ -1580,12 +1626,12 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       // derives. Only ever in this direction.
       if (attempt.sealedBinding !== "machine") {
         try {
-          this.writeAll(values);
+          this.writeAll(values, { retryOnWindows: args.retryOnWindows });
         } catch {
           // Best effort — the ciphertext still reads as it is.
         }
       }
-      const recovered = this.recoverQuarantinedStore(values, machineKey, keyMaterial);
+      const recovered = this.recoverQuarantinedStore(values, machineKey, keyMaterial, args.retryOnWindows);
       if (recovered) values = recovered;
       this.lastReadSettled = attempt.sealedBinding === "machine" && !recovered;
     }
@@ -1607,6 +1653,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     reason: CredentialStoreReadFailureReason;
     recoverableByPeer: boolean;
     forWrite: boolean;
+    retryOnWindows?: boolean;
   }): Record<string, string> {
     this.lastReadState = "unreadable";
     this.lastReadFailureReason = args.reason;
@@ -1624,7 +1671,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       // key is absent, and `updateSync` when the updater declines — and each of
       // those would otherwise quarantine the same unreadable file again on the
       // next call, one copy per attempt.
-      this.writeAll({});
+      this.writeAll({}, { retryOnWindows: args.retryOnWindows });
       this.lastQuarantineProbeAt = 0;
     }
     return {};
@@ -1647,6 +1694,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     values: Record<string, string>,
     machineKey: Buffer,
     readMaterial: () => Buffer | null,
+    retryOnWindows?: boolean,
   ): Record<string, string> | null {
     const record = this.readQuarantineRecordThrottled();
     if (!record) return null;
@@ -1686,7 +1734,7 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       changed = true;
     }
     try {
-      if (changed) this.writeAll(merged);
+      if (changed) this.writeAll(merged, { retryOnWindows });
       // The quarantined copy is live credential ciphertext that this process can
       // decrypt. Once its contents are back in the store, keeping it is only
       // extra secret material at rest.
@@ -2065,6 +2113,33 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     await this.mutateSafeStorageValuesAsync((values) => {
       if (!(normalized in values)) return false;
       delete values[normalized];
+      return true;
+    });
+  }
+
+  async updateKeyAsync(
+    key: string,
+    mutator: (current: string | null) => string | null | undefined,
+  ): Promise<void> {
+    const normalized = normalizeCredentialKey(key);
+    await this.mutateSafeStorageValuesAsync((values) => {
+      const next = mutator(values[normalized] ?? null);
+      if (next === undefined) return false;
+      if (next === null) {
+        if (!(normalized in values)) return false;
+        delete values[normalized];
+        return true;
+      }
+      const trimmed = next.trim();
+      if (!trimmed.length) {
+        if (!(normalized in values)) return false;
+        delete values[normalized];
+        return true;
+      }
+      if (isFileBackedCredentialKey(normalized) && values[normalized] !== trimmed) {
+        throw fileBackedCredentialWriteError(normalized);
+      }
+      values[normalized] = trimmed;
       return true;
     });
   }

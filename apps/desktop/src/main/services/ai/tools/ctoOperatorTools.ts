@@ -1698,6 +1698,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
+        instanceId: instanceId?.trim() || null,
         targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: isPrimaryHelperTarget,

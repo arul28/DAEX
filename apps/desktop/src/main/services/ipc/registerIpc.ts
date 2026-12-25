@@ -11037,7 +11037,7 @@ export function registerIpc({
   });
 
   handle(IPC.agentChatGetEventHistory, async (
-    _event,
+    event,
     arg: { sessionId?: string; maxEvents?: number; maxBytes?: number; includeLeadingMessage?: boolean; afterOffset?: number; historyGeneration?: number },
   ): Promise<AgentChatEventHistorySnapshot> => {
     const ctx = getCtx();
@@ -11065,14 +11065,14 @@ export function registerIpc({
         : undefined;
     const afterOffset = Number.isSafeInteger(arg?.afterOffset) && (arg.afterOffset as number) > 0 ? arg.afterOffset : undefined;
     const historyGeneration = Number.isSafeInteger(arg?.historyGeneration) ? arg.historyGeneration : undefined;
-    const options = maxEvents != null || maxBytes != null || afterOffset != null
-      ? {
-          ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
-          ...(maxEvents != null ? { maxEvents } : {}),
-          ...(maxBytes != null ? { maxBytes } : {}),
-          ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
-        }
-      : undefined;
+    const viewerScope = typeof event?.sender?.id === "number" ? `viewer:${event.sender.id}` : "viewer";
+    const options = {
+      ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
+      ...(maxEvents != null ? { maxEvents } : {}),
+      ...(maxBytes != null ? { maxBytes } : {}),
+      ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
+      supersessionScope: viewerScope,
+    };
     return await service.getChatEventHistory(sessionId, options);
   });
 

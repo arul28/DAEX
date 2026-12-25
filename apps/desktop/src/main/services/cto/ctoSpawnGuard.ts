@@ -1,4 +1,5 @@
 import type { AgentChatSessionSummary } from "../../../shared/types/chat";
+import { isUsageLimitFailureText } from "../../../shared/usageLimitResumePresentation";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
 import type { KvDb as BotKvDb } from "./ctoStallJudge";
@@ -155,6 +156,8 @@ export type CtoSpawnRequest = {
   tool: "spawnChat" | "createLane";
   title: string | null;
   modelId?: string | null;
+  /** Account instance requested for `spawnChat`; enables usage-limit replacement on another account. */
+  instanceId?: string | null;
   /** Resolved local destination lane (`spawnChat`), so a worker taking over an already-counted bare lane is neither double-counted nor rejected as a twin. */
   targetLaneId?: string | null;
   /** A read-only helper on the CTO's own lane: no new worktree. */
@@ -195,6 +198,10 @@ export type CtoLiveChild = {
   laneId: string | null;
   startedAtMs: number;
   readOnlyHelper: boolean;
+  /** Account instance this child runs under, when known. */
+  instanceId?: string | null;
+  /** True when this child is currently blocked/failed on a provider usage limit. */
+  usageLimitBlocked?: boolean;
 };
 
 export type CtoSpawnFacts = {
@@ -213,6 +220,23 @@ export type CtoSpawnDecision =
 /** Lowercase words only, so "Fix: login bug" and "fix login-bug" are one title. */
 export function normalizeCtoSpawnTitle(title: string | null | undefined): string {
   return (title ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function normalizeInstanceId(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed.toLowerCase() : null;
+}
+
+function isUsageLimitBlockedChildSummary(chat: AgentChatSessionSummary): boolean {
+  if (chat.usageLimitResume || chat.usageLimitParkedUntil) return true;
+  if (
+    chat.completion
+    && chat.completion.status === "blocked"
+    && (isUsageLimitFailureText(chat.completion.blockerDescription) || isUsageLimitFailureText(chat.completion.summary))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -241,6 +265,8 @@ export function ctoLiveChildren(args: {
       laneId: chat.laneId ?? null,
       startedAtMs: Date.parse(chat.startedAt),
       readOnlyHelper: chat.permissionMode === "plan" && args.primaryLaneIds.has(chat.laneId),
+      instanceId: chat.instanceId?.trim() || null,
+      usageLimitBlocked: isUsageLimitBlockedChildSummary(chat),
     });
   }
   return out;
@@ -280,7 +306,7 @@ export function evaluateCtoSpawn(args: {
   // so commit-before-reserve races cannot slip past concurrent limits.
   let recentCommittedWorkers = 0;
   let recentCommittedHelpers = 0;
-  const recentCommittedTitles: Array<{ title: string | null; label: string }> = [];
+  const recentCommittedTitles: Array<{ title: string | null; label: string; sessionId: string | null }> = [];
   for (const item of recentlyCommitted) {
     if (item.remote || item.tool !== "spawnChat") continue;
     if (item.sessionId && liveIds.has(item.sessionId)) continue;
@@ -291,6 +317,7 @@ export function evaluateCtoSpawn(args: {
     recentCommittedTitles.push({
       title: item.title,
       label: item.sessionId ? `chat ${item.sessionId}` : "a recently started chat",
+      sessionId: item.sessionId,
     });
   }
   // Lanes the CTO made with createLane and has put no live chat in yet
@@ -339,19 +366,52 @@ export function evaluateCtoSpawn(args: {
   // 2. Duplicates.
   const title = normalizeCtoSpawnTitle(request.title);
   if (title) {
+    const requestedInstanceId = request.tool === "spawnChat" ? normalizeInstanceId(request.instanceId) : null;
+    // Exempt a child blocked on a provider usage limit when spawning a
+    // replacement explicitly targeting a different account instance.
+    const exemptUsageLimitChildIds = new Set<string>();
+    if (requestedInstanceId) {
+      for (const child of facts.liveChildren) {
+        if (!child.usageLimitBlocked) continue;
+        if (normalizeInstanceId(child.instanceId) !== requestedInstanceId) {
+          exemptUsageLimitChildIds.add(child.sessionId);
+        }
+      }
+    }
+    const nonExemptLiveChildLanes = new Set<string>();
+    for (const child of facts.liveChildren) {
+      if (!exemptUsageLimitChildIds.has(child.sessionId) && child.laneId) {
+        nonExemptLiveChildLanes.add(child.laneId);
+      }
+    }
+    const exemptUsageLimitLaneIds = new Set<string>();
+    for (const child of facts.liveChildren) {
+      if (exemptUsageLimitChildIds.has(child.sessionId) && child.laneId && !nonExemptLiveChildLanes.has(child.laneId)) {
+        exemptUsageLimitLaneIds.add(child.laneId);
+      }
+    }
     const recent = (atMs: number) => Number.isFinite(atMs) && nowMs - atMs <= CTO_DUPLICATE_SPAWN_WINDOW_MS;
-    const twinChat = facts.liveChildren.find((child) => recent(child.startedAtMs) && normalizeCtoSpawnTitle(child.title) === title);
+    const twinChat = facts.liveChildren.find(
+      (child) => !exemptUsageLimitChildIds.has(child.sessionId)
+        && recent(child.startedAtMs)
+        && normalizeCtoSpawnTitle(child.title) === title,
+    );
     const twinLane = request.tool === "createLane"
       ? facts.liveLanes?.find((lane) => recent(lane.createdAtMs) && normalizeCtoSpawnTitle(lane.name) === title)
       : undefined;
     const twinRemote = state.spawns.find((spawn) => spawn.remote && recent(spawn.atMs) && normalizeCtoSpawnTitle(spawn.title) === title);
     const twinSpawn = state.spawns.find((spawn) => !spawn.remote && recent(spawn.atMs)
       && normalizeCtoSpawnTitle(spawn.title) === title
+      && !(spawn.sessionId && exemptUsageLimitChildIds.has(spawn.sessionId))
+      && !(request.tool === "spawnChat" && spawn.tool === "createLane" && spawn.laneId && exemptUsageLimitLaneIds.has(spawn.laneId))
       // Putting a worker into the bare lane that `createLane` just made is not a duplicate.
       && !(targetLaneId && spawn.tool === "createLane" && spawn.laneId === targetLaneId)
       && ((spawn.sessionId && liveIds.has(spawn.sessionId)) || (spawn.tool === "createLane" && spawn.laneId && liveLaneIds?.has(spawn.laneId))));
     const twinPending = pending.find((item) => normalizeCtoSpawnTitle(item.title) === title);
-    const twinRecent = recentCommittedTitles.find((item) => normalizeCtoSpawnTitle(item.title) === title);
+    const twinRecent = recentCommittedTitles.find(
+      (item) => !(item.sessionId && exemptUsageLimitChildIds.has(item.sessionId))
+        && normalizeCtoSpawnTitle(item.title) === title,
+    );
     const twin = twinChat
       ? `chat ${twinChat.sessionId}`
       : twinLane ? `lane ${twinLane.id}`

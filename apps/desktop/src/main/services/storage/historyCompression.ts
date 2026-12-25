@@ -207,6 +207,7 @@ const smallHistorySnapshotCache = new Map<string, {
 let smallHistorySnapshotCacheBytes = 0;
 type HistoryInflateAdmission = {
   sequence: number;
+  supersessionScope: string | null;
   read: () => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
@@ -216,7 +217,52 @@ type HistoryInflateAdmission = {
 const pendingHistoryInflateAdmissions: HistoryInflateAdmission[] = [];
 let historyInflateAdmissionActive = false;
 let historyInflateRequestSequence = 0;
-let latestHistoryInflateRequestSequence = 0;
+/**
+ * Per-scope newest inflate request sequence. Only callers that opt into an
+ * explicit `supersessionScope` (such as a single UI chat pane switching chats
+ * rapidly) supersede earlier queued reads in that same scope; unscoped
+ * concurrent CLI/RPC `getChatTranscript` reads queue cleanly behind the single
+ * global inflater without cancelling siblings.
+ */
+const latestHistoryInflateSequenceByScope = new Map<string, number>();
+const MAX_HISTORY_SUPERSESSION_SCOPES = 256;
+
+export type ReadHistoryFileRangeOptions = {
+  signal?: AbortSignal;
+  /**
+   * Explicit supersession scope (e.g. a single UI viewer pane). Queued
+   * inflations sharing the same non-empty scope supersede older queued reads
+   * in that scope; omit for independent CLI/RPC reads that must not cancel
+   * sibling reads.
+   */
+  supersessionScope?: string | null;
+};
+
+function recordLatestHistoryInflateScopeSequence(scope: string, sequence: number): void {
+  if (latestHistoryInflateSequenceByScope.has(scope)) {
+    latestHistoryInflateSequenceByScope.delete(scope);
+  }
+  latestHistoryInflateSequenceByScope.set(scope, sequence);
+  while (latestHistoryInflateSequenceByScope.size > MAX_HISTORY_SUPERSESSION_SCOPES) {
+    const oldest = latestHistoryInflateSequenceByScope.keys().next().value as string | undefined;
+    if (!oldest) break;
+    latestHistoryInflateSequenceByScope.delete(oldest);
+  }
+}
+
+function normalizeReadHistoryFileRangeArgs(
+  signalOrOptions?: AbortSignal | ReadHistoryFileRangeOptions,
+): { signal?: AbortSignal; supersessionScope: string | null } {
+  if (!signalOrOptions) return { signal: undefined, supersessionScope: null };
+  if (typeof signalOrOptions === "object" && "aborted" in signalOrOptions) {
+    return { signal: signalOrOptions as AbortSignal, supersessionScope: null };
+  }
+  const opts = signalOrOptions as ReadHistoryFileRangeOptions;
+  const scope = typeof opts.supersessionScope === "string" && opts.supersessionScope.trim().length > 0
+    ? opts.supersessionScope.trim()
+    : null;
+  return { signal: opts.signal, supersessionScope: scope };
+}
 type LargeHistoryDiskSnapshot = {
   sourceMtimeMs: number;
   sourceSize: number;
@@ -302,27 +348,34 @@ function supersededHistoryReadError(): Error {
 }
 
 /**
- * Admit one inflater at a time and retain only the newest queued request.
- * Rapid chat switching can therefore leave at most the active archive plus
- * the current destination; superseded queued reads fail through the existing
- * retryable history-error path instead of keeping the brain busy long after
- * the viewer moved on.
+ * Admit one inflater at a time. When `supersessionScope` is set (e.g. a single
+ * UI chat pane switching chats rapidly), retain only the newest queued request
+ * for that scope and reject older queued siblings in that same scope with
+ * `compressed_history_read_superseded`. Unscoped callers (such as parallel
+ * CLI/RPC `getChatTranscript` reads of independent chats) queue cleanly without
+ * cancelling each other.
  */
 function withAsyncHistoryInflateAdmission<T>(
   read: () => Promise<T>,
   sequence: number,
   signal?: AbortSignal,
+  supersessionScope: string | null = null,
 ): Promise<T> {
   signal?.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
-    if (sequence < latestHistoryInflateRequestSequence) {
-      reject(supersededHistoryReadError());
-      return;
-    }
-    while (pendingHistoryInflateAdmissions.length > 0) {
-      const superseded = pendingHistoryInflateAdmissions.shift()!;
-      superseded.removeAbortListener();
-      superseded.reject(supersededHistoryReadError());
+    if (supersessionScope) {
+      const latestForScope = latestHistoryInflateSequenceByScope.get(supersessionScope) ?? 0;
+      if (sequence < latestForScope) {
+        reject(supersededHistoryReadError());
+        return;
+      }
+      for (let index = pendingHistoryInflateAdmissions.length - 1; index >= 0; index -= 1) {
+        const candidate = pendingHistoryInflateAdmissions[index]!;
+        if (candidate.supersessionScope !== supersessionScope) continue;
+        pendingHistoryInflateAdmissions.splice(index, 1);
+        candidate.removeAbortListener();
+        candidate.reject(supersededHistoryReadError());
+      }
     }
     let admission: HistoryInflateAdmission;
     const onAbort = () => {
@@ -333,6 +386,7 @@ function withAsyncHistoryInflateAdmission<T>(
     };
     admission = {
       sequence,
+      supersessionScope,
       read,
       resolve: (value) => resolve(value as T),
       reject,
@@ -488,6 +542,7 @@ async function ensureLargeHistoryDiskSnapshot(
   logicalSize: number,
   requestSequence: number,
   signal?: AbortSignal,
+  supersessionScope: string | null = null,
 ): Promise<LargeHistoryDiskSnapshot> {
   signal?.throwIfAborted();
   const cached = largeHistoryDiskSnapshotCache.get(cacheKey);
@@ -503,7 +558,7 @@ async function ensureLargeHistoryDiskSnapshot(
   if (cached) await evictLargeHistoryDiskSnapshot(cacheKey);
 
   const readKey = `${cacheKey}\0${sourceStat.mtimeMs}\0${sourceStat.size}`;
-  const existingRead = signal ? null : largeHistoryDiskSnapshotReads.get(readKey);
+  const existingRead = signal || supersessionScope ? null : largeHistoryDiskSnapshotReads.get(readKey);
   if (existingRead) return await existingRead;
   const read = withAsyncHistoryInflateAdmission(async () => {
     signal?.throwIfAborted();
@@ -535,12 +590,12 @@ async function ensureLargeHistoryDiskSnapshot(
     largeHistoryDiskSnapshotCache.set(cacheKey, snapshot);
     largeHistoryDiskSnapshotCacheBytes += snapshot.logicalSize;
     return snapshot;
-  }, requestSequence, signal);
-  if (!signal) largeHistoryDiskSnapshotReads.set(readKey, read);
+  }, requestSequence, signal, supersessionScope);
+  if (!signal && !supersessionScope) largeHistoryDiskSnapshotReads.set(readKey, read);
   try {
     return await read;
   } finally {
-    if (!signal && largeHistoryDiskSnapshotReads.get(readKey) === read) {
+    if (!signal && !supersessionScope && largeHistoryDiskSnapshotReads.get(readKey) === read) {
       largeHistoryDiskSnapshotReads.delete(readKey);
     }
   }
@@ -586,6 +641,7 @@ async function readHistoryFileRangeUncoalesced(
   position: number,
   length: number,
   signal?: AbortSignal,
+  supersessionScope: string | null = null,
 ): Promise<Buffer> {
   const normalizedPosition = Math.max(0, Number.isFinite(position) ? Math.floor(position) : 0);
   const normalizedLength = Math.max(
@@ -607,7 +663,9 @@ async function readHistoryFileRangeUncoalesced(
   }
 
   const requestSequence = ++historyInflateRequestSequence;
-  latestHistoryInflateRequestSequence = requestSequence;
+  if (supersessionScope) {
+    recordLatestHistoryInflateScopeSequence(supersessionScope, requestSequence);
+  }
   const cacheKey = path.resolve(filePath);
   const initialStat = await fs.promises.stat(cacheKey);
   const initialCached = readCachedSmallHistorySnapshot(
@@ -625,6 +683,7 @@ async function readHistoryFileRangeUncoalesced(
       initialLogicalSize,
       requestSequence,
       signal,
+      supersessionScope,
     );
     const requestedEnd = Math.min(
       snapshot.logicalSize,
@@ -683,17 +742,18 @@ async function readHistoryFileRangeUncoalesced(
       normalizedPosition,
       normalizedPosition + normalizedLength,
     );
-  }, requestSequence, signal);
+  }, requestSequence, signal, supersessionScope);
 }
 
 export async function readHistoryFileRange(
   filePath: string,
   position: number,
   length: number,
-  signal?: AbortSignal,
+  signalOrOptions?: AbortSignal | ReadHistoryFileRangeOptions,
 ): Promise<Buffer> {
-  if (signal) {
-    return await readHistoryFileRangeUncoalesced(filePath, position, length, signal);
+  const { signal, supersessionScope } = normalizeReadHistoryFileRangeArgs(signalOrOptions);
+  if (signal || supersessionScope) {
+    return await readHistoryFileRangeUncoalesced(filePath, position, length, signal, supersessionScope);
   }
   const readKey = `${path.resolve(filePath)}\0${position}\0${length}`;
   const existing = historyFileRangeReads.get(readKey);
