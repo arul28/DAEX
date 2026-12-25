@@ -361,8 +361,12 @@ struct AccountSessionEdits: Codable, Equatable {
 
   private var edits: [String: [Field: Edit]] = [:]
   /// What the account's list said of each chat when this phone last had a live
-  /// link to its computer, so when the phone's own copy was up to date.
+  /// link to its computer, so when the phone's own copy was up to date. A field
+  /// that the account changed at rest since then holds `changedSince`.
   private var heard: [String: [Field: String]] = [:]
+  /// No list says this, so each later list is compared with the copy: the
+  /// change can be taken back, and the copy can come later than the list.
+  private static let changedSince = "\u{0}"
 
   var isEmpty: Bool { edits.isEmpty }
 
@@ -430,6 +434,7 @@ struct AccountSessionEdits: Codable, Equatable {
         )
       }
       for field in changed {
+        if ofOpenComputer, resting, let before, before[field] != says[field] { heard[row.chatId]?[field] = Self.changedSince }
         if !ofOpenComputer || (copied.map { $0[field] != says[field] } ?? (says[field]?.isEmpty == false)) {
           edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
         } else {
