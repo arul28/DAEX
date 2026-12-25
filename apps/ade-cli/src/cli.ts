@@ -34014,15 +34014,22 @@ type RuntimeHandshakeLimits = {
   checkCaller: () => void;
 };
 
-/** Asked before a brain is started for a relay's caller. */
-function callerLeft(handshake: RuntimeHandshakeLimits | null | undefined): boolean {
-  handshake?.checkCaller();
-  return handshake?.signal.aborted === true;
+/** Asked before a brain is started or stopped for a relay's caller. */
+async function callerLeft(handshake: RuntimeHandshakeLimits | null | undefined): Promise<boolean> {
+  if (!handshake) return false;
+  if (!handshake.signal.aborted) {
+    // Let stdin callbacks already ready in this I/O poll turn (such as the
+    // caller's first JSON byte or a stdin close) run before probing stdout
+    // or deciding to stop/replace a live brain.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (!handshake.signal.aborted) handshake.checkCaller();
+  }
+  return handshake.signal.aborted;
 }
 
 /** Called before the brain behind `client` is stopped or removed for a relay's caller: throws when that caller is gone. */
-function keepBrainIfCallerLeft(client: SocketJsonRpcClient, handshake: RuntimeHandshakeLimits | null | undefined): void {
-  if (!callerLeft(handshake)) return;
+async function keepBrainIfCallerLeft(client: SocketJsonRpcClient, handshake: RuntimeHandshakeLimits | null | undefined): Promise<void> {
+  if (!(await callerLeft(handshake))) return;
   client.close();
   throw handshake?.signal.reason;
 }
@@ -34032,8 +34039,8 @@ function keepBrainIfCallerLeft(client: SocketJsonRpcClient, handshake: RuntimeHa
  * brain took the connection and is slow to answer. Never a reason to repair or
  * replace that brain, which can hold live chats.
  */
-function handshakeWasGivenUp(error: unknown, handshake: RuntimeHandshakeLimits | null | undefined): boolean {
-  return handshake != null && (callerLeft(handshake) || error instanceof RpcRequestTimeoutError);
+async function handshakeWasGivenUp(error: unknown, handshake: RuntimeHandshakeLimits | null | undefined): Promise<boolean> {
+  return handshake != null && (error instanceof RpcRequestTimeoutError || await callerLeft(handshake));
 }
 
 /**
@@ -34372,7 +34379,7 @@ async function repairMachineRuntimeServiceConnection(args: {
         localRuntime: isLocalRuntimeSocketPath(args.socketPath),
       });
       if (selfShutdownBlock) throw selfShutdownBlock;
-      keepBrainIfCallerLeft(client, args.handshake);
+      await keepBrainIfCallerLeft(client, args.handshake);
       // Until it says otherwise: an uninstall that fails can have stopped the brain already.
       installed = false;
       removedBrain = true;
@@ -34388,7 +34395,7 @@ async function repairMachineRuntimeServiceConnection(args: {
       || error instanceof RuntimeServiceStillStartingError
       || error instanceof RuntimeVersionSkewError
       || error instanceof UnmanagedRuntimeMismatchError
-      || (installed && handshakeWasGivenUp(error, args.handshake))
+      || (installed && await handshakeWasGivenUp(error, args.handshake))
     ) throw error;
     return { client: null, removedBrain };
   } finally {
@@ -34596,7 +34603,7 @@ async function connectMachineRuntimeDaemon(
         client.close();
         throw selfShutdownBlock;
       }
-      keepBrainIfCallerLeft(client, handshake);
+      await keepBrainIfCallerLeft(client, handshake);
       if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
         client.close();
         throw manualMachineRuntimeSpawnBlockedError(socketPath);
@@ -34653,7 +34660,7 @@ async function connectMachineRuntimeDaemon(
           restarted.close();
           throw selfShutdownBlock;
         }
-        keepBrainIfCallerLeft(restarted, handshake);
+        await keepBrainIfCallerLeft(restarted, handshake);
         await shutdownMachineRuntimeDaemon(restarted, handshake);
         throw new Error(
           `${BRAND.NAME} runtime ${restartedMismatch}.`,
@@ -34666,11 +34673,11 @@ async function connectMachineRuntimeDaemon(
     if (firstError instanceof RuntimeSelfShutdownBlockedError) throw firstError;
     if (firstError instanceof UnmanagedRuntimeMismatchError) throw firstError;
     if (firstError instanceof RuntimeVersionSkewError) throw firstError;
-    if (!allowSpawn || handshakeWasGivenUp(firstError, handshake)) throw firstError;
+    if (!allowSpawn || await handshakeWasGivenUp(firstError, handshake)) throw firstError;
     const repaired = await repairServiceConnection();
     if (repaired.client) return repaired.client;
     // The caller left while the service was looked at: start nothing for it.
-    if (!repaired.removedBrain && callerLeft(handshake)) throw firstError;
+    if (!repaired.removedBrain && await callerLeft(handshake)) throw firstError;
     if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
       throw manualMachineRuntimeSpawnBlockedError(socketPath);
     }
@@ -34714,7 +34721,7 @@ async function connectMachineRuntimeDaemon(
           client.close();
           throw selfShutdownBlock;
         }
-        keepBrainIfCallerLeft(client, handshake);
+        await keepBrainIfCallerLeft(client, handshake);
         await shutdownMachineRuntimeDaemon(client, handshake);
         throw new Error(
           `${BRAND.NAME} runtime ${mismatch}.`,
