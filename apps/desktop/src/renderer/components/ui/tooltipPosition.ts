@@ -28,9 +28,9 @@ export type TooltipRect = {
 
 /**
  * The window's edges, in the same coordinate space as the trigger. That space
- * starts at the window's corner only for a tooltip in the body: inside a
- * transformed dialog the window's `left`/`top` are negative, so all four edges
- * are required (`fixedViewport` returns them).
+ * starts at the window's corner for a tooltip in the body, but not inside a
+ * transformed container, where `left`/`top` can be other than 0. So all four
+ * edges are required (`fixedViewport` returns them).
  */
 export type TooltipViewport = { left: number; top: number; right: number; bottom: number };
 
@@ -89,7 +89,7 @@ function fitsOn(
   side: TooltipSide,
   trigger: TooltipRect,
   tooltip: { width: number; height: number },
-  viewport: { width: number; height: number },
+  viewport: TooltipViewport,
   gap: number,
   pad: number,
 ): boolean {

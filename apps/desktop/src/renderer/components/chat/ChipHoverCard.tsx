@@ -12,7 +12,7 @@
 //     caret stays in the composer and a hover cannot swallow the next keystroke.
 //     That is also why this does not use Radix `Popover`, which moves focus into
 //     its content by design.
-//   - **Placement is the repo's tested module.** `computeTooltipPosition` —
+//   - **Placement is the repo's shared module.** `computeTooltipPosition` —
 //     flip-before-shift, never over the trigger — the same one the pane and
 //     smart tooltips use.
 //   - **Degrades to nothing.** No lane, no session row, no PR record, no
