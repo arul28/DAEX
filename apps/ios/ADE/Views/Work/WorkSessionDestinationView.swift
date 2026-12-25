@@ -322,6 +322,9 @@ struct WorkSessionDestinationSyncInputs: Equatable {
 
   var prsProjectionRevision: Int
   var prsRemoteRevision: Int
+  /// What the account's overview lists as this lane's pull requests while its
+  /// DAEX Cloud computer has no live link; 0 for every other chat.
+  var cloudLanePrsRevision: Int
   var laneShareState: LaneShareHeaderState?
   var laneShareMenuTarget: LaneShareTarget?
 
@@ -366,6 +369,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       return root == repo.rootPath
     }()
     let threadKey = syncService.chatThreadKey(for: sessionId)
+    let savedCloudCopyAccountKey = threadKey.flatMap { syncService.savedCloudChatAccountKey(forThreadKey: $0) }
     let showsHostLive = syncService.chatHostShowsLive(sessionId: sessionId)
     let sessionCloudMachineKey: String? = personalChat
       ? (personalChatMachineKey ?? remoteChatMachineKey)
@@ -528,7 +532,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
         ? sessionCloudMachineKey.flatMap { syncService.cloudAccountMachineKey(fleetKey: $0) }
         : nil,
       chatSendsThroughCloudAccount: !personalChat && syncService.chatSendsThroughCloudAccount(sessionId: sessionId),
-      savedCloudCopyAccountKey: threadKey.flatMap { syncService.savedCloudChatAccountKey(forThreadKey: $0) },
+      savedCloudCopyAccountKey: savedCloudCopyAccountKey,
       cloudServerLastReadFailed: isCloudFleetKey && syncService.cloudServerLastReadFailed,
       cloudServerInstance: isCloudFleetKey ? syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey) : nil,
       cloudReplacementInstance: isProjectCloudFleetKey ? syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey) : nil,
@@ -551,6 +555,9 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       supportsSideChat: supportsSideChat,
       prsProjectionRevision: (showsLaneActions && !personalChat) ? syncService.prsProjectionRevision : 0,
       prsRemoteRevision: (showsLaneActions && !personalChat) ? syncService.prsRemoteRevision : 0,
+      cloudLanePrsRevision: (showsLaneActions && !personalChat)
+        ? savedCloudCopyAccountKey.map { WorkSavedLanePrs.read(accountKey: $0, laneId: trimmedLaneId, sessionId: sessionId).hashValue } ?? 0
+        : 0,
       laneShareState: laneShareState,
       laneShareMenuTarget: laneShareMenuTarget,
       composer: WorkComposerSyncInputs.capture(syncService: syncService, sessionId: sessionId),
@@ -715,7 +722,15 @@ struct WorkSessionDestinationOpening {
     // The open project's repo only: its saved list says nothing about another.
     guard !personalChat, !isRemoteOnly || inputs.isRemoteMachineChatOfOpenProject,
           let lane = lanes.first(where: { $0.id == laneId }),
-          let tag = selectLaneTabPrTag(lane: lane, pullRequests: [], githubPrs: syncService.cachedLaneGithubPrItems)
+          let tag = workChatResolveLanePr(
+            lane: lane,
+            pullRequests: [],
+            remoteSummary: nil,
+            githubPrs: syncService.cachedLaneGithubPrItems,
+            saved: inputs.savedCloudCopyAccountKey.map {
+              WorkSavedLanePrs.read(accountKey: $0, laneId: session.laneId, sessionId: sessionId, lane: lane)
+            }
+          ).tag
     else { return }
     lanePr = WorkChatLanePrMemory(laneId: laneId, tag: tag)
   }
@@ -759,6 +774,8 @@ struct WorkSessionDestinationView: View {
   // Read by `WorkDestinationAccountInputs.capture`.
   @ObservedObject private var pushNotificationService = PushNotificationService.shared
   @ObservedObject private var accountCloud = AccountCloudStore.shared
+  // The saved pull requests of a resting chat's lane (`cloudLanePrsRevision`).
+  @ObservedObject private var cloudAtRest = CloudAtRestStore.shared
   // "Sign in again" on the chat's computer, from any screen (`cloudLaneState`).
   @ObservedObject private var computerActions = CloudComputerActions.shared
 
@@ -985,9 +1002,7 @@ struct WorkSessionDestinationView: View {
       return .android(.running)
     case .cloudIphone:
       let json = #"{"access":"on","supported":true,"capabilities":["screenshot","tap","type"],"minutes":{"included":300,"used":42,"left":258},"phone":{"id":"preview-phone","state":"ready","device":"iphone","idleSeconds":120}}"#
-      let decoded = (try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(json.utf8)))
-        ?? (try! JSONDecoder().decode(CloudIphoneStatus.self, from: Data("{}".utf8)))
-      return .cloudIphone(decoded)
+      return .cloudIphone((try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(json.utf8))) ?? .off)
     }
   }
   #endif
@@ -1958,7 +1973,7 @@ struct WorkSessionDestinationContent: View {
     // refreshes it mid-task, which would otherwise cancel and double-fire the
     // RPC on cold open. Reactive updates from external PRs-tab refreshes are
     // handled directly via `.onChange(of: syncService.laneGithubPrItems)`.
-    return "\(laneId)|\(laneBranch)|\(hostReachable)|\(syncService.connectionState == .connected)|\(isRemoteMachineChatOfOpenProject)|\(liveTurnActiveHint == true)|\(syncService.prsProjectionRevision)|\(syncService.prsRemoteRevision)"
+    return "\(laneId)|\(laneBranch)|\(hostReachable)|\(syncService.connectionState == .connected)|\(isRemoteMachineChatOfOpenProject)|\(liveTurnActiveHint == true)|\(syncService.prsProjectionRevision)|\(syncService.prsRemoteRevision)|\(syncInputs.cloudLanePrsRevision)"
   }
 
   /// The lane whose sharing the header shows: a lane-backed session of the
@@ -3769,12 +3784,15 @@ struct WorkSessionDestinationContent: View {
     guard sharesActiveProjectRepo, resolvesLanePr else { return }
     let trimmed = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let lane = lanes.first(where: { $0.id == trimmed }) else { return }
-    let resolvedTag = selectLaneTabPrTag(
+    let saved = restingLanePrs
+    let listedTag = workChatResolveLanePr(
       lane: lane,
       pullRequests: laneOpenPr.map { [$0] } ?? [],
-      githubPrs: newItems
-    )
-    if let resolvedTag {
+      remoteSummary: nil,
+      githubPrs: newItems,
+      saved: saved
+    ).tag
+    if let resolvedTag = saved == nil ? listedTag : workChatRestingPrTag(shown: lanePrTag, next: listedTag) {
       if lanePrTag != resolvedTag {
         lanePrTag = resolvedTag
       }

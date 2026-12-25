@@ -5,7 +5,6 @@ import {
   base64ToBytes,
   base64UrlEncode,
   claimPeriodicRun,
-  constantTimeEqual,
   contentLengthExceedsLimit,
   hasValidGitHubSignatureShape,
   type CursorRow,
@@ -23,11 +22,10 @@ import {
   type RelayEnv,
   requireWebSocketUpgrade,
   runAfterResponse,
-  sha256Hex,
   text,
-  toHex,
   verifyGitHubSignature,
 } from "./shared";
+import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
 import { authenticateAccount, hasValidBearerAccountToken, readBearerToken } from "./auth";
 import { handleLinearAgentRequest } from "./linearAgent";
 import {

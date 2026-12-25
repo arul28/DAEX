@@ -2033,7 +2033,9 @@ function withPinnedProviderArgv(
  */
 function withPinnedStartupLine(line: string, binaries: readonly string[], argv: readonly string[]): string {
   if (!line) return line;
-  if (process.platform === "win32") {
+  // A canonical line is never PowerShell's: `& claude` in it is text in an
+  // argument, and a swap there made the line unreadable, so it was typed raw.
+  if (process.platform === "win32" && !resolveCanonicalCommandLineLaunch(line)) {
     const powerShell = withPowerShellProviderCommand(line, binaries, argv.map(quotePowerShellArg).join(" "));
     if (powerShell !== line) return powerShell;
   }

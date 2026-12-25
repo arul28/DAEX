@@ -278,11 +278,11 @@ export function emitGithubRequestUsageSummary(
 /**
  * Binds the machine-scoped summary sink and arms the ten-minute emitter.
  *
- * Takes a resolver, not a logger: both GitHub service owners are constructed
- * once per project — desktop `createGithubService`, daemon
- * `createHeadlessGitHubService` — and the logger they hold is project-scoped or
- * (in the multi-project RPC server) a no-op. A resolver lets each owner name
- * its machine sink without opening it until there is something to write.
+ * Takes a resolver, not a logger: the GitHub service is constructed once per
+ * project, and the logger it holds is project-scoped or (in the multi-project
+ * RPC server) a no-op. A resolver lets each app name its machine sink
+ * (`GithubServiceHost.machineLogger`) without opening it until there is
+ * something to write.
  *
  * Idempotent: a second construction must not stack timers.
  */

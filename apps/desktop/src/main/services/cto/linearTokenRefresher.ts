@@ -1,0 +1,164 @@
+import type { Logger } from "../logging/logger";
+import type { LinearAccountCredential, LinearAccountSync } from "./linearAccountSync";
+import {
+  LinearOAuthRefreshLockTimeoutError,
+  withLinearOAuthRefreshLock,
+} from "./linearOAuthRefreshLock";
+import {
+  LINEAR_REFRESH_OWNER_RECHECK_MS,
+  linearInvalidGrantLikelyStaleRotation,
+  linearTokenNeedsRefresh,
+  refreshLinearOAuthAccessToken,
+} from "./linearTokenRefresh";
+
+/** Where a credential service keeps the connection that the refresher renews. */
+export type LinearTokenRefreshStore = {
+  /** The connection in use. The service can answer from its memory. */
+  read: () => LinearAccountCredential | null;
+  /** The connection in the store now. The service drops the copy in its memory first. */
+  reload: () => LinearAccountCredential | null;
+  readClient: () => { clientId: string; clientSecret?: string | null } | null;
+  waitUntilWritable: () => Promise<boolean>;
+  /** The directory of the lock that other DAEX processes use, or null when no other process shares the store. */
+  lockDir: string | null;
+  /** Never publishes: the refresher does that. */
+  saveRenewed: (record: LinearAccountCredential) => void;
+  saveRevoked: (options: { publish: boolean }) => void;
+};
+
+/**
+ * Renews the OAuth access token of a project's Linear connection when it is at
+ * or near expiry (Linear tokens expire about 24 hours after sign-in). Both
+ * Linear credential services (desktop main and the headless brain) use it over
+ * their own store. Linear spends a refresh token on each exchange, so one flow
+ * decides who renews, when, and what a refusal means.
+ *
+ * Concurrent callers share one refresh. A manual token, an environment token
+ * and a connection without a refresh token need none.
+ */
+export function createLinearTokenRefresher(args: {
+  logger?: Logger | null;
+  accountSync: LinearAccountSync;
+  store: LinearTokenRefreshStore;
+  fetchImpl?: typeof fetch;
+}) {
+  const { accountSync, store } = args;
+  /** Until when another machine is known to own the refresh grant (see LINEAR_REFRESH_OWNER_RECHECK_MS). */
+  let ownedElsewhereUntilMs = 0;
+  let inFlight: Promise<void> | null = null;
+
+  const exchange = async (
+    refreshToken: string,
+    client: { clientId: string; clientSecret?: string | null },
+    options: { publish: boolean; force: boolean },
+  ): Promise<void> => {
+    // The exchange spends the stored refresh token, so it waits for a free store before and after.
+    if (!(await store.waitUntilWritable())) {
+      args.logger?.warn("linear_sync.oauth_refresh_store_busy", {});
+      return;
+    }
+    const result = await refreshLinearOAuthAccessToken({
+      refreshToken,
+      clientId: client.clientId,
+      clientSecret: client.clientSecret,
+      fetchImpl: args.fetchImpl,
+    });
+    if (result.ok) {
+      const renewed: LinearAccountCredential = {
+        token: result.accessToken,
+        authMode: "oauth",
+        refreshToken: result.refreshToken ?? refreshToken,
+        expiresAt: result.expiresAt,
+        // The exchange with this client went through: the grant is proven to be its.
+        clientId: client.clientId,
+      };
+      await store.waitUntilWritable();
+      store.saveRenewed(renewed);
+      // The owner publishes each turn before the lock opens, so a sibling
+      // process here (or another machine) reads it instead of exchanging.
+      if (options.publish) await accountSync.publishNow(renewed);
+      args.logger?.info("linear_sync.oauth_token_refreshed", { expiresAt: result.expiresAt });
+      return;
+    }
+    const failure = { status: result.status, message: result.message };
+    if (!result.invalidGrant) {
+      args.logger?.warn("linear_sync.oauth_refresh_failed", failure);
+      return;
+    }
+    const reread = store.reload();
+    if (
+      linearInvalidGrantLikelyStaleRotation({
+        attemptedRefreshToken: refreshToken,
+        rereadRefreshToken: reread?.refreshToken,
+        rereadExpiresAt: reread?.expiresAt,
+        trustFreshExpiresAt: !options.force,
+      })
+    ) {
+      args.logger?.info("linear_sync.oauth_refresh_rotated_elsewhere", failure);
+      return;
+    }
+    // Only the owner of a shared grant may say it is dead everywhere.
+    store.saveRevoked({ publish: options.publish });
+    args.logger?.warn("linear_sync.oauth_refresh_invalid_grant", failure);
+  };
+
+  const refresh = async (
+    current: LinearAccountCredential & { refreshToken: string },
+    client: { clientId: string; clientSecret?: string | null },
+    force: boolean,
+  ): Promise<void> => {
+    const plan = await accountSync.planRefresh(current);
+    if (!plan.renew) {
+      ownedElsewhereUntilMs = Date.now() + LINEAR_REFRESH_OWNER_RECHECK_MS;
+      store.reload();
+      args.logger?.info("linear_sync.oauth_refresh_skipped_other_owner", {});
+      return;
+    }
+    const options = { publish: plan.publish, force };
+    if (!store.lockDir) {
+      await exchange(current.refreshToken, client, options);
+      return;
+    }
+    try {
+      await withLinearOAuthRefreshLock(store.lockDir, async () => {
+        const latest = store.reload();
+        if (!isRenewable(latest)) return;
+        if (!force && !linearTokenNeedsRefresh(latest.expiresAt, Date.now())) return;
+        if (await accountSync.adoptNewerTurn(latest)) return;
+        await exchange(latest.refreshToken, client, options);
+      });
+    } catch (error: unknown) {
+      if (!(error instanceof LinearOAuthRefreshLockTimeoutError)) throw error;
+      args.logger?.warn("linear_sync.oauth_refresh_lock_timeout", { message: error.message });
+    }
+  };
+
+  return {
+    async ensureFresh(options?: { force?: boolean }): Promise<void> {
+      const force = options?.force === true;
+      const current = store.read();
+      if (!isRenewable(current)) return;
+      if (!force && !linearTokenNeedsRefresh(current.expiresAt, Date.now())) return;
+      // A forced refresh follows a 401, which is worth asking the vault about again.
+      if (!force && Date.now() < ownedElsewhereUntilMs) return;
+      if (!inFlight) {
+        const client = store.readClient();
+        if (!client) return;
+        inFlight = refresh(current, client, force).finally(() => {
+          inFlight = null;
+        });
+      }
+      await inFlight;
+    },
+    /** A new or cleared sign-in, or an adopted one, can move the refresh grant: ask the vault again. */
+    forgetOtherOwner(): void {
+      ownedElsewhereUntilMs = 0;
+    },
+  };
+}
+
+function isRenewable(
+  record: LinearAccountCredential | null,
+): record is LinearAccountCredential & { refreshToken: string } {
+  return record?.authMode === "oauth" && Boolean(record.refreshToken);
+}

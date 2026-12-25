@@ -7,7 +7,8 @@
 
 import { CLOUD_PHONE_NATIVE_LOCKFILES, CLOUD_PHONE_NODE_LOCKFILES, CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS } from "./contract";
 import { fail, json } from "./http";
-import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, revylErrorOf, sha256Hex, stringArg, workspaceApp, workspaceJson, workspaceOf, type RevylAnswer, type WorkspaceRow } from "./phoneRevylWorkspace";
+import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, revylErrorOf, stringArg, workspaceApp, workspaceJson, workspaceOf, type RevylAnswer, type WorkspaceRow } from "./phoneRevylWorkspace";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { logCloud, type CloudEnv } from "./store";
 
 /**

@@ -104,6 +104,7 @@ Folder names keep `ade` (`docs/features/ade-cloud/`, `docs/features/ade-mcp/`,
 | `apps/desktop/src/renderer/webclient/**` | `docs/features/web-client/README.md` + `docs/ARCHITECTURE.md` (§1.1, §2.4) | `ade-perf-boot` |
 | `apps/account-directory/**` | `docs/features/ade-cloud/README.md` + `apps/account-directory/README.md` | — |
 | `apps/push-relay/**` (keywords: vault, Passwords, browser allowlist, Activity) | `docs/features/passwords/README.md` + `apps/push-relay/README.md` + `docs/features/sync-and-multi-device/push-notifications.md` | — |
+| `apps/worker-common/**` | `docs/ARCHITECTURE.md` (§2.6 Cloudflare Workers) + `docs/logging.md` | — |
 | `apps/webhook-relay/**` (keywords: webhook, event wake) | `apps/webhook-relay/README.md` + `docs/features/automations/README.md` | — |
 | `apps/ade-cli/src/services/remoteMcp/**`, `apps/ade-cli/src/cliRemoteMcp.ts`, `apps/tunnel-relay/**`, `apps/desktop/src/renderer/components/settings/AdeMcpPage.tsx` (keywords: remote MCP, MCP server, DAEX MCP, `daex mcp`, connector) | `docs/features/ade-mcp/README.md` + `apps/tunnel-relay/README.md` | — |
 | `packages/sdk/**`, `packages/chat-ui/**` (keywords: SDK, `@daex-dev/sdk`, sidecar) | `docs/features/sdk/README.md` + `packages/sdk/README.md` | — |

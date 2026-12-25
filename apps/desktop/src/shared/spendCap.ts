@@ -16,6 +16,7 @@
 import type { AgentChatUsageAccount } from "./types/chat";
 import type { BudgetCapConfig } from "./types/usage";
 import { isKnownTimeZone, zonedWallParts, zoneFormatter } from "./timeZones";
+import { isRecord } from "./guards";
 
 
 /** The account settings row (repo scope, and `all` for every project). */
@@ -368,10 +369,6 @@ export function spendPeriodStart(period: "day" | "week", nowMs: number, timeZone
 // ---------------------------------------------------------------------------
 
 const KINDS: readonly SpendCapKind[] = ["usd-per-day", "usd-per-week", "five-hour-percent", "weekly-percent", "monthly-percent", "usd-per-run"];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function choice(value: unknown, fallback: SpendCapChoice): SpendCapChoice {
   return value === "block" || value === "warn" ? value : fallback;

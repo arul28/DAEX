@@ -199,6 +199,9 @@ describe("a --machine command's calls to a sleeping cloud computer", () => {
     // The write is built from the read before it: judged by the call it names, never by a build that has no answer yet.
     ["daex drafts update --in reads the draft first, for work", ["drafts", "update", "draft-1", "--in", "30m"], true],
     ["daex github issue comment reads the repository first, for work", ["github", "issue", "comment", "12", "--body", "done"], true],
+    // Built from the open question: with no answer yet the build throws, so it must name its call.
+    ["daex chat respond --option reads the open question first, for work", ["chat", "respond", "chat-1", "--option", "1"], true],
+    ["daex android stop --device checks the brain first, and a stop starts nothing", ["android", "stop", "--device", "Pixel_9"], false],
     ["daex github issue view only reads, its call built the same way", ["github", "issue", "view", "12"], false],
     ["daex chat list only reads", ["chat", "list"], false],
     ["daex lanes list only reads", ["lanes", "list"], false],

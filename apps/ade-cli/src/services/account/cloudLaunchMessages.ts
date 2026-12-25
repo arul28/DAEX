@@ -10,6 +10,7 @@ import { randomBytes } from "node:crypto";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { CLOUD_COMPUTER_SLEEPING_SENTENCE } from "../power/cloudDeleteFreeze";
 
 type MessageDeps = Pick<CloudBootLaunchDeps, "launchId" | "logger" | "stateFile" | "api" | "sendChatMessage" | "waitForChatIdle" | "typeIntoCli">;
 /** The chat the queued messages go to; `cli`: a restored CLI, so each one is typed at its prompt. */
@@ -62,6 +63,14 @@ export function writeMessageJournal(file: string, journal: MessageJournal): void
 /** A send the chat refused because a turn runs (Codex's `turn_in_flight`). */
 function isTurnInFlight(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "turn_in_flight";
+}
+
+/**
+ * A send the chat refused because this computer goes to sleep (`cloudDeleteFreeze.ts`; the chat's refusal is only
+ * that sentence, with no code). The computer wakes for a message that waits, so it is sent then.
+ */
+function isGoingToSleep(error: unknown): boolean {
+  return errorText(error).includes(CLOUD_COMPUTER_SLEEPING_SENTENCE);
 }
 
 /** One queued message, as both queues list it. Its `text` is the owner's: never in a log. */
@@ -167,8 +176,8 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
     try {
       await channel.send(message);
     } catch (error) {
-      // Refused for a running turn (Codex): not sent, so not an attempt; a later round sends it.
-      if (isTurnInFlight(error)) {
+      // Refused for a running turn (Codex) or by the computer's sleep: not sent, so not an attempt; a later round sends it.
+      if (isTurnInFlight(error) || isGoingToSleep(error)) {
         journal.attempted = journal.attempted.filter((id) => id !== message.messageId);
         channel.saveJournal();
         done = false;

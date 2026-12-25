@@ -112,7 +112,7 @@ Sentry runs on every surface, with no setting and no notice. Organization
 | `ade-desktop` | Electron main, renderer (over IPC to main), preload, native crashes | `apps/desktop/src/main/sentry/initMain.ts`; renderer `src/renderer/sentry/initRenderer.ts` |
 | `ade-brain` | the brain (`daex serve`: desktop-started, background service, remote machine) | `apps/ade-cli/src/sentry/initBrain.ts` |
 | `ade-web` | hosted web client | `apps/desktop/src/renderer/webclient/sentry.ts`, after first paint |
-| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker |
+| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker's `src/sentry.ts`, on the shared `apps/worker-common/src/sentry.ts` |
 | `ade-ios` | the iOS app (not widgets or the App Clip) | `apps/ios/ADE/Services/CrashReporting.swift` |
 
 **When it runs.** Packaged builds only. Workers report only where their deployed
@@ -209,8 +209,11 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
 - A DAEX Cloud computer that one busy reason kept awake for 3 hours
   (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
   and one with `ended: true` when the reason stops, with `reason`, `since`,
-  `minutes` and `otherReasons`. Only DAEX's own reason names: never a command,
-  a path or an id, and a name it does not know is written as `other`. A sleep
+  `minutes` and `otherReasons`. For `in_use` it adds `uses`: the three calls
+  that came most and how often (`chat.sendMessage 40`; `hold.<reason>` is DAEX's
+  own work there, such as a clone). Only DAEX's own names:
+  never a command, a path, an id or a call's arguments, and a reason it does
+  not know is written as `other`. A sleep
   or a restart of the brain starts the count again; a restart writes no end
   line.
 - Expected outcomes of an IPC call or brain action (`EXPECTED_OUTCOME_PATTERNS`,
@@ -701,7 +704,16 @@ in never resets the daily quota.
 
 Some facts happen on a server, so the account-directory Worker records them
 itself, on the account's `ade_user_…` distinct id with uuids derived from the
-account (so retries dedupe):
+account (so retries dedupe).
+
+Every event `src/cloud/analytics.ts` sends about an account carries
+`is_internal`: `true` when the account's Clerk private or public metadata holds
+`ade_internal: true` (the sign-up's rule, `hasInternalFlag`), else `false`. The
+Worker reads it from Clerk as it sends and keeps an answer up to 10 minutes. An
+event about the server itself, or one sent while Clerk gave no answer, goes
+without it, so the dashboards still count it.
+
+The events:
 
 - `ade_signed_up` and `ade_account_deleted` from Clerk's `user.created` /
   `user.deleted` webhook (`apps/account-directory/src/signupAnalytics.ts`,
@@ -886,7 +898,7 @@ that are unmasked.
 ### Worker logs (PostHog Logs)
 
 The four Workers send sampled OTLP log records to PostHog Logs
-(`src/posthogLogs.ts` in each, `/i/v1/logs`, under `ctx.waitUntil` with a
+(`apps/worker-common/src/posthogLogs.ts`, `/i/v1/logs`, under `ctx.waitUntil` with a
 two-second timeout; a failure is swallowed). A record holds the Worker name and
 environment, the event name and closed fields only.
 
@@ -898,7 +910,7 @@ Live voice calls (`gemini-live-1` via `daexVoiceMainService.ts`,
 rules as the rest of DAEX:
 
 - **Scrubbing:** Both `shared/secretTokenShapes.ts` / `shared/sentry/scrub.ts`
-  and all four Workers' `sentryScrub.ts` strip Google API keys (`AIza…`) and
+  and the Workers' `apps/worker-common/src/sentryScrub.ts` strip Google API keys (`AIza…`) and
   ephemeral Live Interactions tokens (`auth_tokens/<hex>` in both free text and
   `DELETE .../auth_tokens/<hex>` URLs). `CONTENT_KEY` and
   `ipcChannelRedaction.ts` redact `systemInstruction`, `transcriptLines`,
@@ -1066,7 +1078,8 @@ Clients:
 Servers and operations:
 
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
-  `src/cloud/analytics.ts`; `src/posthogLogs.ts` in each Worker.
+  `src/cloud/analytics.ts`, `src/cloud/adoptedActionAnalytics.ts`;
+  `apps/worker-common/src/posthogLogs.ts` for the Workers.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.

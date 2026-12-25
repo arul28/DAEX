@@ -5,7 +5,6 @@ import {
   type AccountMappingRow,
   awaitAllBackgroundTasks,
   claimPeriodicRun,
-  constantTimeEqual,
   contentLengthExceedsLimit,
   type CursorRow,
   DEFAULT_RETENTION_DAYS,
@@ -19,10 +18,9 @@ import {
   type RelayEnv,
   requireWebSocketUpgrade,
   runAfterResponse,
-  sha256Hex,
   text,
-  toHex,
 } from "./shared";
+import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
 import { authenticateAccount, linearGraphqlUrl, readAuthorizationHeader, verifyLinearViewerOrganization } from "./auth";
 import { notifyLinearTopic, postLinearAgentAcknowledgement } from "./linearAgentCore";
 import { linearAgentMemberAccountMatches, routeLinearAgentSessionEvent, subscribeLinearTopic } from "./linearAgent";

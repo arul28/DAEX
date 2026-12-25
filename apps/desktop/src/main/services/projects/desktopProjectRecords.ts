@@ -24,6 +24,7 @@ import {
   writeProjectRecordPending,
   type ProjectRecordIconEncoder,
 } from "./projectRecordHost";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * The shared project record (`shared/projectRecord.ts`) for projects on this
@@ -98,8 +99,6 @@ export function createDesktopProjectRecords(args: {
     }
   };
 
-  const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
   const readPending = (projectRoot: string, scope: string): unknown => {
     try {
       return readProjectRecordPending(projectRoot, scope, PROJECT_RECORD_ICON_KEY);
@@ -114,7 +113,7 @@ export function createDesktopProjectRecords(args: {
       writeProjectRecordPending(projectRoot, scope, PROJECT_RECORD_ICON_KEY, value);
       return true;
     } catch (error) {
-      args.logger.warn("project.record_pending_write_failed", { key: PROJECT_RECORD_ICON_KEY, error: errorText(error) });
+      args.logger.warn("project.record_pending_write_failed", { key: PROJECT_RECORD_ICON_KEY, error: errorMessage(error) });
       return false;
     }
   };
@@ -146,7 +145,7 @@ export function createDesktopProjectRecords(args: {
     try {
       createProjectRecordStandInStore(projectRoot).set(scope, PROJECT_RECORD_ICON_KEY, value);
     } catch (error) {
-      args.logger.warn("project.record_write_failed", { key: PROJECT_RECORD_ICON_KEY, error: errorText(error) });
+      args.logger.warn("project.record_write_failed", { key: PROJECT_RECORD_ICON_KEY, error: errorMessage(error) });
     }
     if (kind === "user" && setPending(projectRoot, scope, value)) {
       args.logger.warn("project.record_write_pending", { key: PROJECT_RECORD_ICON_KEY });
@@ -172,7 +171,7 @@ export function createDesktopProjectRecords(args: {
       try {
         standIn = createProjectRecordStandInStore(projectRoot).get(scope, PROJECT_RECORD_ICON_KEY);
       } catch (error) {
-        args.logger.warn("project.record_read_failed", { error: errorText(error) });
+        args.logger.warn("project.record_read_failed", { error: errorMessage(error) });
         return pending === undefined ? null : { raw: pending };
       }
     }
@@ -225,7 +224,7 @@ export function createDesktopProjectRecords(args: {
         try {
           clearProjectIconOverride(projectRoot);
         } catch (error) {
-          args.logger.warn("project.record_override_clear_failed", { error: errorText(error) });
+          args.logger.warn("project.record_override_clear_failed", { error: errorMessage(error) });
         }
         return resolveLocal({ ignoreOverride: true });
       }
@@ -252,7 +251,7 @@ export function createDesktopProjectRecords(args: {
         const value = overridePath ? encodeOverride(overridePath) : null;
         if (value) await send(projectRoot, scope, value, "user");
       } catch (error) {
-        args.logger.warn("project.record_write_failed", { key: PROJECT_RECORD_ICON_KEY, error: errorText(error) });
+        args.logger.warn("project.record_write_failed", { key: PROJECT_RECORD_ICON_KEY, error: errorMessage(error) });
       }
     },
 

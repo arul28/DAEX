@@ -7865,11 +7865,6 @@ struct AgentChatDismissPendingInputRequest: Codable, Equatable {
   var itemId: String
 }
 
-/// Spend one banked provider reset credit.
-struct UsageConsumeResetCreditRequest: Codable, Equatable {
-  var accountId: String
-}
-
 struct UsageConsumeResetCreditResponse: Codable, Equatable {
   var ok: Bool?
   var status: String?
@@ -11602,9 +11597,10 @@ struct WorkToolsMacDesktopRecording: Codable, Equatable {
 
 /// The newest frame captured on the lane's screen. `screenshotPath` is opaque
 /// and goes straight back to `workTools.readObservationPreview`, exactly like a
-/// `WorkToolsObservation.path`.
+/// `WorkToolsObservation.path`. Optional for safety only: a host leaves out an
+/// observation with no picture, and one null must not fail the whole state.
 struct WorkToolsMacDesktopObservation: Codable, Equatable {
-  var screenshotPath: String
+  var screenshotPath: String?
   var caption: String?
   /// Optional on newer hosts; the phone can still show the frame when the
   /// accessibility walk reports that it stopped early.

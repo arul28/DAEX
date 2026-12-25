@@ -90,7 +90,7 @@ until it is merged or genuinely blocked.
 - **One push per iteration. Wait for BOTH signals before fixing anything.** Never push a CI-only fix while review bots are still running, and never push a review-only fix while CI is still running. Both signals must be **terminal** before the iteration commits — that is, every required check has a final conclusion AND every review bot with current-head start evidence has posted or settled. This is not just an efficiency rule: **review-comment fixes routinely introduce new CI failures**, so applying them on a partial signal means the next push fails and you've thrown away the prior CI cycle. Wait for both, then dispatch ci-fix-agent and review-fix-agent in parallel with full knowledge of both, and combine their edits into one commit. If only one signal has landed when you wake, do not iterate — reschedule and sleep.
 - **Absence is not a running review.** A review bot is pending only when the current head has positive start evidence: a queued/pending/in-progress check, review, trigger acknowledgement, or bot comment. Give bots one full 12-minute post-push grace window to appear. After that window, if every available DAEX and GitHub surface has zero evidence for a bot, classify it as `inactive` / `not-triggered`, treat it as terminal-neutral, and continue. Put it in `inactiveReviewBots`, not `pendingReviewBots`; never schedule a second wait solely for an unobserved bot. A branch-protection rule that requires the absent check is handled later as merge policy, not invented as bot activity.
 - **Default wait is 12 minutes.** After any push, schedule the next poll ~720s out (unless CI hasn't started at all — then 270s to stay in cache). 12 minutes is the **floor** that lets both CI shards and the slower review bots (especially Greptile) finish. Re-entering before that almost always shows a partial state and produces the wrong decision. Only schedule shorter (270s) in Phase 0 immediately post-push to observe CI has kicked off.
-- **Token-idle waits.** Waiting is done by the agent's native scheduler/resume primitive, or by a shell `sleep` followed by one-shot checks. Between wake-ups, agents should be asleep, not consuming model context or tokens.
+- **Token-idle waits.** Waiting is done by DAEX's durable scheduler (`daex chat scheduled-work create` / `ScheduleWakeup`) and optional `daex prs watch` wakes — never by foreground shell `sleep` loops. Between wake-ups, agents end the turn and stay idle, not consuming model context or tokens.
 - **Idempotent resume.** All state lives in `.ade/shipLane/<branch>.json`. A re-invocation reads that file and picks up where it left off.
 
 ## Fix discipline (read this; every fix-agent prompt should link here)
@@ -841,15 +841,7 @@ This is a one-shot poll. Do not use `gh pr checks --watch`, shell `while` loops,
   **CodeRabbit**, but configuration can disable or skip either one. GitHub
   Copilot is neither pinged nor expected, so its events never gate the loop.
 
-If either signal is still in flight, return "still waiting" and let Phase 5 reschedule. **Do not push a fix on a partial signal.**
-
-When a CLI has no native scheduler but can run shell commands, the best fallback is one shell sleep followed by one bounded check. For example:
-
-```bash
-sleep 720 && gh pr checks 185 && gh run list --branch ade/cli-prs-fixes-747d7096 --limit 5
-```
-
-The shell can sleep without spending model tokens. The agent resumes reasoning only when that command returns.
+If either signal is still in flight, return "still waiting" and let Phase 5 schedule the next wake (Section 5.3) and end the turn. **Do not push a fix on a partial signal, and never run a foreground `sleep` loop.**
 
 ### 1.1 PR and CI state
 
@@ -1205,7 +1197,11 @@ For a Windows-relevant diff, the bound head must have a terminal-green native
 `gh pr edit <n> --add-label windows`). Adding the label starts the same matrix
 at once through `windows-label.yml` (checks `windows-label / tests (<group>)`).
 That run is outside `ci-pass`, so read it in the poll; the next push runs the
-matrix under `ci-pass`. Other PRs skip the job; it still runs on every push to `main`. Also require the packaged Windows job when the diff
+matrix under `ci-pass`. Similarly, adding the `runtime-binaries` label to an
+open PR targeting `main` starts all five targets at once through
+`runtime-binaries-label.yml` (checks `runtime-binaries-label / <target>`, also
+outside `ci-pass`; skipped when packaging files already triggered all five in
+`ci.yml`). Other PRs skip the job; it still runs on every push to `main`. Also require the packaged Windows job when the diff
 changes packaging, native bundle contents, or release-contract inputs. Record
 Computer Use evidence by capability: native screenshot/video/OS GUI control
 may be explicitly unavailable on Windows while App Control and proof-file
@@ -1326,7 +1322,7 @@ lane that reaches the cap green routes to Phase 3c.0 instead.
 
 - State file shows `iteration >= 5` AND `forceFinalize` is unset/false.
 - `merged == false` from the latest poll.
-- The previous wake's poll has BOTH signals terminal (CI conclusion known, review bots settled). If only the review-bots signal is back and CI is still running, sleep on the normal cadence and let CI settle first — force-finalize is a CI-fix pass, not a partial-signal push.
+- The previous wake's poll has BOTH signals terminal (CI conclusion known, review bots settled). If only the review-bots signal is back and CI is still running, reschedule on the normal cadence (Section 5.3) and let CI settle first — force-finalize is a CI-fix pass, not a partial-signal push.
 
 If preconditions fail (PR is merged, or this phase already ran), do not enter 3d.
 
@@ -1391,7 +1387,7 @@ When the next wake polls:
 - `conflicting == true` → run Phase 3a (rebase) once, push, schedule next wake. Do NOT count it as a new iteration; force-finalize already ran.
 - CI terminal AND green → route **immediately** through Phase 3c. Do NOT wait on review bots; review is intentionally bypassed in this phase.
 - CI terminal AND any required check still failing → exit `blocked`, `exitReason: "force-finalize-ci-failed"`, post a PR comment listing the failing job names + links. Do not start a seventh iteration.
-- CI still running → sleep on the normal cadence; do not act on a partial signal.
+- CI still running → reschedule on the normal cadence (Section 5.3) and end the turn; do not act on a partial signal.
 
 There is no second force-finalize. Iteration 6 is one shot at landing the lane.
 
@@ -1455,12 +1451,12 @@ On a diff of 250 files or fewer, Phase 4 posts nothing and falls straight throug
 
 ### 5.3 Self-pace the next wake
 
-Agent-CLI-agnostic guidance. Pick the right primitive for the harness:
+Agent-CLI-agnostic guidance. Never sleep-poll inside a DAEX Work chat:
 
-- **Claude Code CLI** maps this to `ScheduleWakeup` (CLI scheduler re-invokes the command later).
-- **Claude Agent SDK in DAEX Work chats** runs through the SDK `query()` stream and advances when DAEX feeds a fresh user turn into its async input pump. Background task notifications are surfaced in the stream, but they are still not a durable scheduler by themselves. In an SDK chat, either poll synchronously inside the current turn (foreground bash with one bounded `until ... ; do sleep N; done`) or stop with `status: running` written to the state file and ask the user or an external runner to re-invoke the playbook.
-- **Codex in a terminal** should usually use shell `sleep ... && <one-shot checks>`.
-- **Any other DAEX Work chat** has no scheduler of its own that starts a later turn. Before ending the turn while CI or review is still in flight, arm DAEX's scheduler: `daex chat scheduled-work create --in 12m --prompt "/ship"` (4m just after a push, 12m while CI or review is running, 30m when only a person is left). Pass the same `/ship` arguments this run was given. Ending the turn without that command, or without an in-turn sleep, leaves the lane idle.
+- **Any DAEX Work chat (Claude Agent SDK, Codex, Antigravity, Cursor, etc.):** Do **not** run foreground `sleep`, `Start-Sleep`, `until ... ; do sleep N; done`, `gh run watch`, `gh pr checks --watch`, or `tool:sleep` loops — mid-turn sleeps waste wall time and hold DAEX PR-watch wakes until the turn finishes. Poll once with `node scripts/ship-poll.mjs --pr <n> --text`, then arm an async wake and **end the turn immediately**:
+  - For pending CI or review bots: **always** arm a durable timer `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (4m just after push, 12m while CI/bots run, 30m waiting on a human; in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler), preserving ALL original `/ship` flags (including `--stack-ready --base <parent>`). You may also arm `daex prs watch <pr>` for faster event wakes, but never rely on `daex prs watch` alone — it does not wake when a review bot (like Greptile) finishes clean with zero comments, and never use `daex prs ship <pr>` in `--stack-ready` mode.
+  - For an exhausted GitHub GraphQL rate limit (`threadsUnavailable` / `resets <ISO>`): schedule one wake past reset (`daex chat scheduled-work create --in <mins+1>m --prompt "/ship <original-args>" --text` or `ScheduleWakeup`, preserving all original `/ship` flags) and **end the turn** — never sleep until reset or merge with unread threads.
+- **Standalone terminal outside DAEX:** Use `ScheduleWakeup` in Claude Code CLI; if no scheduler exists, write the state file and stop with the next intended wake time rather than running a foreground sleep loop.
 
 Cadence (applies once you've picked a primitive):
 
@@ -1471,7 +1467,7 @@ Cadence (applies once you've picked a primitive):
 
 **Do not re-wake at 270s after the initial push-settled poll.** 270s is only useful to confirm CI started; after that, bump to 720s so review bots can post. Re-entering every 270s before Greptile finishes is exactly how you end up pushing a CI-only fix and wasting the next review cycle.
 
-The cadence is a hint, not a live polling budget. Prefer longer sleeps over frequent checks. Each model or CLI may expose a different way to sleep, checkpoint, or resume; use the native one when it exists. If no native scheduler exists but shell commands can run, start a shell sleep followed by one bounded poll command, then let the shell wait without model activity. If the harness has no native scheduler and is not a DAEX Work chat, write the updated state file and stop with a summary that names the next intended wake time; an external runner or human can re-invoke the playbook later. A DAEX Work chat uses `daex chat scheduled-work` instead of stopping. Do not emulate scheduling with an active model loop.
+The cadence is a hint, not a live polling budget. Never emulate scheduling with an active model loop or foreground shell `sleep`. Arm a DAEX watch or scheduled wake and end the turn.
 
 ---
 
@@ -1510,6 +1506,6 @@ The cadence is a hint, not a live polling budget. Prefer longer sleeps over freq
 ## Notes for non-Claude agent CLIs
 
 - Replace `TeamCreate` with your native team/task spawning primitive. If none exists, run phases serially and compact aggressively between phases.
-- Replace `ScheduleWakeup` with your native resume mechanism (cron, setTimeout-equivalent, agent checkpoint). If you are operating like Codex in a terminal and have no native scheduler, use shell sleep plus one-shot checks, for example `sleep 720 && gh pr checks <PR> && gh run list --branch <branch> --limit 5`.
+- Replace `ScheduleWakeup` with `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (plus optional `daex prs watch <pr>`) and end the turn. Never run `sleep 720` or `until ... sleep` inside a DAEX Work chat.
 - Everything else — `gh`, `git`, `npx vitest`, `eslint`, `tsc` — is shell, and should work identically.
 - CI runs the desktop tests in **8** shards and the ade-cli tests in 2 (`.github/workflows/ci.yml`). Never run them all locally inside the loop (Fix discipline §2).

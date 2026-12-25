@@ -13,7 +13,7 @@ import {
 } from "../src/usageResearch";
 import { quotaAddress } from "../src/sinkUtils";
 import worker from "../src/index";
-import { FakeD1Database, type StoredUsageResearchRow } from "./fakeD1";
+import { DirectoryD1, type StoredUsageResearchRow } from "./directoryD1";
 
 const URL_ = "https://directory.test/usage-research/daily";
 
@@ -22,12 +22,12 @@ const FIXED_NOW = Date.UTC(2026, 8, 23, 12, 0, 0);
 const TODAY = "2026-09-23";
 const MB = 1024 * 1024;
 
-type Env = UsageResearchEnv & { DB: FakeD1Database };
+type Env = UsageResearchEnv & { DB: DirectoryD1 };
 
 function makeEnv(overrides: Partial<UsageResearchEnv> = {}): Env {
   // MODEL_REGISTRY_REFRESH off: the cron handler would otherwise fetch the
   // public model-registry sources, which these tests must not touch.
-  return { DB: new FakeD1Database(), MODEL_REGISTRY_REFRESH: "0", ...overrides } as unknown as Env;
+  return { DB: new DirectoryD1(), MODEL_REGISTRY_REFRESH: "0", ...overrides } as unknown as Env;
 }
 
 /** What a report row counts against the storage ceiling. */
@@ -438,7 +438,7 @@ describe("usage research route", () => {
     await send(env, post());
     const firstBytes = onlyRow(env).bytes;
     // Pretend the table is full to within a few bytes of 1 MB.
-    env.DB.usageResearchTotalBytes = MB - 10;
+    env.DB.write("update usage_research_totals set bytes = ?", MB - 10);
 
     const refused = await send(env, post({ body: envelope({ installId: installId(2) }) }));
     expect(refused.status).toBe(429);
@@ -458,7 +458,7 @@ describe("usage research route", () => {
 
   it("clamps the storage ceiling so no var can point it past the database", async () => {
     const env = makeEnv({ USAGE_RESEARCH_STORAGE_CEILING_MB: "999999" });
-    env.DB.usageResearchTotalBytes = MAX_USAGE_RESEARCH_STORAGE_CEILING_MB * MB - 10;
+    env.DB.write("update usage_research_totals set bytes = ?", MAX_USAGE_RESEARCH_STORAGE_CEILING_MB * MB - 10);
     const refused = await send(env, post());
     expect(refused.status).toBe(429);
     expect(await refused.json()).toEqual({ error: "usage_research_storage_full" });
@@ -517,7 +517,7 @@ describe("usage research route", () => {
   it("lets only one of two racing first sends write, and keeps the byte total exact", async () => {
     const env = makeEnv();
     // Both requests read "no row" before either writes.
-    env.DB.synchronizeUsageResearchReads(2);
+    void env.DB.holdReads(/from usage_research_daily/, 2);
     const small = { turns: 1 };
     const large = { turns: 2, pad: "x".repeat(4_000) };
     const [first, second] = await Promise.all([
@@ -539,7 +539,7 @@ describe("usage research route", () => {
   it("lets only one of two racing replaces write, and keeps the byte total exact", async () => {
     const env = makeEnv();
     await send(env, post());
-    env.DB.synchronizeUsageResearchReads(2);
+    void env.DB.holdReads(/from usage_research_daily/, 2);
     const [first, second] = await Promise.all([
       send(env, post({ body: envelope({ report: { turns: 7 } }) })),
       send(env, post({ body: envelope({ report: { turns: 8, pad: "y".repeat(3_000) } }) })),
@@ -620,7 +620,7 @@ describe("usage research sweep", () => {
   }
 
   function seedReport(env: Env, n: number, day: string, bytes = 100): void {
-    env.DB.usageResearchRows.set(`${installId(n)}|${day}`, {
+    env.DB.insert("usage_research_daily", {
       install_id: installId(n),
       day,
       schema_version: 1,
@@ -633,7 +633,7 @@ describe("usage research sweep", () => {
       received_at: 0,
       updated_at: 0,
     });
-    env.DB.usageResearchTotalBytes = (env.DB.usageResearchTotalBytes ?? 0) + bytes;
+    env.DB.write("update usage_research_totals set bytes = bytes + ?", bytes);
   }
 
   it("deletes only reports older than the retention window, and keeps the byte total exact", async () => {
@@ -710,10 +710,10 @@ describe("usage research sweep", () => {
 
   it("prunes fleet-budget rows after a week and identity rows once their day is over", async () => {
     const env = makeEnv();
-    for (const offset of [-30, -8, -7, -1, 0]) env.DB.usageResearchDays.set(dayOffset(offset), 5);
-    env.DB.usageResearchIdentityDays.set(`${dayOffset(-2)}|${"a".repeat(64)}`, 3);
-    env.DB.usageResearchIdentityDays.set(`${dayOffset(-1)}|${"b".repeat(64)}`, 3);
-    env.DB.usageResearchIdentityDays.set(`${TODAY}|${"c".repeat(64)}`, 3);
+    for (const offset of [-30, -8, -7, -1, 0]) env.DB.insert("usage_research_days", { day: dayOffset(offset), writes: 5 });
+    env.DB.insert("usage_research_identity_days", { day: dayOffset(-2), identity: "a".repeat(64), writes: 3 });
+    env.DB.insert("usage_research_identity_days", { day: dayOffset(-1), identity: "b".repeat(64), writes: 3 });
+    env.DB.insert("usage_research_identity_days", { day: TODAY, identity: "c".repeat(64), writes: 3 });
 
     const result = await cleanupUsageResearch(env, FIXED_NOW);
 

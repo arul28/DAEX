@@ -38,7 +38,9 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     cloudSavedCopy: true,
     ...(row.settledAt ? { settledAt: row.settledAt } : {}),
     ...(row.snoozedUntil ? { snoozedUntil: row.snoozedUntil } : {}),
-    ...(row.parentChatId ? { orchestrationParentSessionId: row.parentChatId } : {}),
+    ...(row.parentChatId && row.parentChatId !== row.sessionId ? { orchestrationParentSessionId: row.parentChatId } : {}),
+    ...(row.spawnKind === "subagent" || row.spawnKind === "peer" ? { spawnKind: row.spawnKind } : {}),
+    ...(row.chatSessionId ? { chatSessionId: row.chatSessionId } : {}),
   };
 }
 

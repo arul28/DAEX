@@ -287,7 +287,7 @@ import {
 } from "./services/ai/cliExecutableResolver";
 import { applyOsSpellCheckerLanguages } from "./services/window/spellCheckerLanguages";
 // `./services/chat/cursorSdkPool` and `./services/chat/cursorSdkWorkerOrphans` are loaded lazily on shutdown / deferred startup.
-import { createGithubService } from "./services/github/githubService";
+import { createDesktopGithubService } from "./services/github/desktopGithubService";
 import { createProjectScaffoldService } from "./services/projects/projectScaffoldService";
 import { createProjectTabDragService } from "./services/projects/projectTabDragService";
 import type { createPrService } from "./services/prs/prService";
@@ -6789,7 +6789,7 @@ app.whenReady().then(async () => {
     }
 
     let githubRelaySecretService: ReturnType<typeof createAutomationSecretService> | null = null;
-    const githubService = createGithubService({
+    const githubService = createDesktopGithubService({
       logger,
       projectRoot,
       appDataDir: app.getPath("userData"),
@@ -9451,7 +9451,7 @@ app.whenReady().then(async () => {
     // The account's GitHub App sign-in, so a welcome-screen clone works on a
     // machine with no GitHub sign-in of its own.
     const dormantAccountAuthService = getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir, logger });
-    const dormantGithubService = createGithubService({
+    const dormantGithubService = createDesktopGithubService({
       logger,
       projectRoot: normalizedRoot,
       appDataDir: app.getPath("userData"),

@@ -11,6 +11,7 @@ import {
 } from "../lanes/lanePageModel";
 import { prRouteCoordinatesKey } from "../prs/prsRouteState";
 import { reconcileRowsById } from "../../lib/stableIdentity";
+import { withListedPr } from "../../state/savedPullRequests";
 
 type LanePrCoordinateInput = {
   repoOwner: string;
@@ -104,6 +105,20 @@ function shareWithPrevious(
   return everyLaneKept ? previous : next;
 }
 
+/**
+ * The rows with GitHub's newer state on each bookmark (a resting lane's pull
+ * request, `savedPullRequests.ts`): nobody else updates it. Matched by number
+ * over the whole list, because the branch match leaves out pull requests from forks.
+ */
+function withListedBookmarks(prs: PrSummary[], githubPrs: GitHubPrListItem[]): PrSummary[] {
+  if (githubPrs.length === 0 || !prs.some((pr) => pr.unmapped)) return prs;
+  const listed = new Map(githubPrs.map((item) => [lanePrCoordinateKey(item), item]));
+  return prs.map((pr) => {
+    const item = pr.unmapped ? listed.get(lanePrCoordinateKey(pr)) : undefined;
+    return item ? withListedPr(pr, item) : pr;
+  });
+}
+
 export function buildLanePrsByLaneId(
   args: {
     lanes: LaneSummary[];
@@ -114,9 +129,10 @@ export function buildLanePrsByLaneId(
   previous?: Map<string, PrSummary[]>,
 ): Map<string, PrSummary[]> {
   const byLane = new Map<string, PrSummary[]>();
+  const prs = withListedBookmarks(args.prs, args.githubPrs);
   for (const lane of args.lanes) {
     const githubPrs = selectGithubLanePrTags(lane, args.githubPrs);
-    const mapped = selectLanePrs(lane, args.prs)
+    const mapped = selectLanePrs(lane, prs)
       .map((pr) => ({
         ...pr,
         stack: githubPrs.find((githubPr) => (

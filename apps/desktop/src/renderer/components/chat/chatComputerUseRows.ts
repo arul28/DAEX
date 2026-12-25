@@ -17,7 +17,7 @@ import {
   layoutComputerUseRun,
 } from "../../../shared/computerUseActionPresentation";
 import { imageViewHasPicture } from "../../../shared/chatImageUrls";
-import { readRecord } from "../../../shared/readRecord";
+import { readRecord } from "../../../shared/guards";
 import { isWindowsAbsolutePath } from "../../lib/pathUtils";
 import { isShellToolName } from "./toolPresentation";
 import type { ChatWorkLogEntry, ChatWorkLogGroupEvent, CodexImageViewRenderEvent } from "./chatTranscriptRows";

@@ -166,6 +166,51 @@ struct CloudComputerTruth: Decodable, Equatable {
   }
 }
 
+/// One pull request of a cloud lane, known with no computer awake
+/// (`CloudLanePr`). It is a bookmark: GitHub has the live state, by repository
+/// and number. The account can know no more than those two, so the rest is
+/// optional, and nil means unknown.
+struct CloudLanePr: Decodable, Hashable {
+  let number: Int
+  let title: String?
+  /// `open`, `draft`, `merged` or `closed`.
+  let state: String?
+  /// The repository the pull request is in, not the fork its head can be in.
+  let repoOwner: String
+  let repoName: String
+  let headBranch: String?
+  let baseBranch: String?
+  /// `owner/name` of the head's repository; another one for a fork.
+  let headRepoFullName: String?
+  /// GitHub's own change time (ms), as last read.
+  let updatedAt: Double?
+  /// The chat links, as `PrSummary` has them; left out when there are none.
+  let chatSessionIds: [String]?
+  let crossLaneChatSessionIds: [String]?
+  let dismissedChatSessionIds: [String]?
+
+  private enum CodingKeys: String, CodingKey {
+    case number, title, state, repoOwner, repoName, headBranch, baseBranch, headRepoFullName, updatedAt
+    case chatSessionIds, crossLaneChatSessionIds, dismissedChatSessionIds
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    number = try c.decode(Int.self, forKey: .number)
+    title = c.lenient(String.self, forKey: .title)
+    state = c.lenient(String.self, forKey: .state)
+    repoOwner = try c.decode(String.self, forKey: .repoOwner)
+    repoName = try c.decode(String.self, forKey: .repoName)
+    headBranch = c.lenient(String.self, forKey: .headBranch)
+    baseBranch = c.lenient(String.self, forKey: .baseBranch)
+    headRepoFullName = c.lenient(String.self, forKey: .headRepoFullName)
+    updatedAt = c.lenient(Double.self, forKey: .updatedAt)
+    chatSessionIds = c.lenient([String].self, forKey: .chatSessionIds)
+    crossLaneChatSessionIds = c.lenient([String].self, forKey: .crossLaneChatSessionIds)
+    dismissedChatSessionIds = c.lenient([String].self, forKey: .dismissedChatSessionIds)
+  }
+}
+
 /// One cloud lane in the overview: on a computer, or without one.
 struct CloudLaneOverview: Decodable, Equatable {
   let laneId: String
@@ -179,8 +224,10 @@ struct CloudLaneOverview: Decodable, Equatable {
   /// Set when the lane has no computer now (`reason`: why it was freed).
   let withoutComputerReason: String?
   let prState: String?
+  /// The lane's pull requests; nil from an older server, which does not list them.
+  let prs: [CloudLanePr]?
 
-  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState }
+  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState, prs }
   private struct Without: Decodable { let reason: String? }
 
   init(from decoder: Decoder) throws {
@@ -193,6 +240,7 @@ struct CloudLaneOverview: Decodable, Equatable {
     computer = c.lenient(CloudComputerTruth.self, forKey: .computer)
     withoutComputerReason = c.lenient(Without.self, forKey: .withoutComputer).map { $0.reason ?? "other" }
     prState = c.lenient(String.self, forKey: .prState)
+    prs = c.lenient(ADELossyArray<CloudLanePr>.self, forKey: .prs)?.wrappedValue
   }
 }
 
@@ -210,6 +258,10 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   let projectKey: String?
   /// The chat that started it, when an agent did.
   let parentChatId: String?
+  /// Spawn lineage (`subagent` or `peer`) for CLI subagents; nil from older computers.
+  let spawnKind: String?
+  /// Owning chat session id for an attached shell; nil from older computers.
+  let chatSessionId: String?
   /// `running` or `exited`, as the computer last saw it.
   let status: String?
   let lastActivityAt: String?
@@ -227,14 +279,14 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   var isShell: Bool { kind == "shell" }
 
   private enum CodingKeys: String, CodingKey {
-    case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, status, lastActivityAt, lineCount, updatedAt, laneColor
+    case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, spawnKind, chatSessionId, status, lastActivityAt, lineCount, updatedAt, laneColor
     case pinned, settledAt, snoozedUntil
   }
 
   init(
     machineKey: String, sessionId: String, kind: String, title: String?, laneId: String?, laneName: String?,
     toolType: String?, projectKey: String?, parentChatId: String?, status: String?, lastActivityAt: String?,
-    lineCount: Int, updatedAt: Double, laneColor: String? = nil
+    lineCount: Int, updatedAt: Double, laneColor: String? = nil, spawnKind: String? = nil, chatSessionId: String? = nil
   ) {
     self.laneColor = laneColor
     self.machineKey = machineKey
@@ -246,6 +298,8 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     self.toolType = toolType
     self.projectKey = projectKey
     self.parentChatId = parentChatId
+    self.spawnKind = spawnKind
+    self.chatSessionId = chatSessionId
     self.status = status
     self.lastActivityAt = lastActivityAt
     self.lineCount = lineCount
@@ -263,6 +317,8 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     toolType = c.lenient(String.self, forKey: .toolType)
     projectKey = c.lenient(String.self, forKey: .projectKey)?.lowercased()
     parentChatId = c.lenient(String.self, forKey: .parentChatId)
+    spawnKind = c.lenient(String.self, forKey: .spawnKind)
+    chatSessionId = c.lenient(String.self, forKey: .chatSessionId)
     status = c.lenient(String.self, forKey: .status)
     lastActivityAt = c.lenient(String.self, forKey: .lastActivityAt)
     lineCount = c.lenient(Int.self, forKey: .lineCount) ?? 0
@@ -1261,6 +1317,35 @@ final class CloudAtRestStore: ObservableObject {
       }) { return lane }
     }
     return nil
+  }
+
+  /// The pull requests saved for one lane: under this computer's key, else
+  /// under the key of the lane's other computer (a replaced one), plus any
+  /// pull request on another lane that explicitly links `sessionId`.
+  func lanePrs(machineKey: String, laneId: String, sessionId: String? = nil) -> [CloudLanePr] {
+    var result = (lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.prs ?? []
+    guard let sessionId = nonEmptyTrimmed(sessionId) else { return result }
+    var seen = Set(result.map { "\($0.repoOwner.lowercased())/\($0.repoName.lowercased())#\($0.number)" })
+    for overview in overviews.values {
+      for other in overview.lanes where other.laneId != laneId {
+        guard let prs = other.prs else { continue }
+        for pr in prs where pr.crossLaneChatSessionIds?.contains(sessionId) == true {
+          let key = "\(pr.repoOwner.lowercased())/\(pr.repoName.lowercased())#\(pr.number)"
+          if seen.insert(key).inserted {
+            result.append(pr)
+          }
+        }
+      }
+    }
+    return result
+  }
+
+  /// The branch one lane is on: the one its computer saved beside its pull
+  /// requests, else the account's own record of the lane.
+  func laneBranch(machineKey: String, laneId: String) -> String? {
+    let saved = overviews.values.flatMap(\.git).filter { $0.laneId == laneId }
+    return nonEmptyTrimmed((saved.first { $0.machineKey.lowercased() == machineKey.lowercased() } ?? saved.first)?.branch)
+      ?? nonEmptyTrimmed((lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.branch)
   }
 
   /// Reads one project's overview, unless it was read in the last 15 s. A

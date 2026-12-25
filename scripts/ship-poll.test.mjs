@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { formatText, parseOutsideDiffFindings, summarizePoll } from "./ship-poll.mjs";
+import {
+  formatText,
+  normalizeRestChecks,
+  parseArgs,
+  parseGreptileOutsideDiffFindings,
+  parseOutsideDiffFindings,
+  parsePrRef,
+  summarizePoll,
+} from "./ship-poll.mjs";
 
 // A CodeRabbit review body as GitHub returns it, cut to the finding it carries.
 const CODERABBIT_REVIEW_BODY = [
@@ -368,4 +376,332 @@ test("separates current-head bot notices from historical notices in JSON and tex
   assert.match(text, /bot notices \(current head\): 2/);
   assert.match(text, /bot notices \(historical\): 2/);
   assert.match(text, /coderabbitai\[bot\] \(old0000\)/);
+});
+
+test("parseArgs and parsePrRef validate PR selectors without guessing repo or branch numbers", () => {
+  assert.deepEqual(parseArgs(["3497", "--json"]), { pr: "3497", statePath: null, text: false, help: false });
+  assert.deepEqual(parseArgs(["#3497", "--text"]), { pr: "3497", statePath: null, text: true, help: false });
+  assert.deepEqual(parseArgs(["--pr", "#3497"]), { pr: "3497", statePath: null, text: false, help: false });
+  assert.deepEqual(parseArgs(["https://github.com/other/repo/pull/3497/files"]), {
+    pr: "https://github.com/other/repo/pull/3497/files",
+    statePath: null,
+    text: false,
+    help: false,
+  });
+  assert.equal(parseArgs(["--help"]).help, true);
+  assert.throws(() => parseArgs(["--bogus"]), /Unknown option: --bogus/);
+  assert.throws(() => parseArgs(["--pr"]), /--pr requires a value/);
+  assert.throws(() => parseArgs(["--pr", "#"]), /--pr requires a PR number/);
+  assert.throws(() => parseArgs(["--pr", "   "]), /--pr requires a value/);
+  assert.throws(() => parseArgs(["--pr", "--text"]), /--pr requires a value/);
+  assert.throws(() => parseArgs(["--state"]), /--state requires a value/);
+  assert.throws(() => parseArgs(["3497", "--pr", "9"]), /PR specified more than once/);
+
+  assert.deepEqual(parsePrRef("https://github.com/other/repo/pull/42/files"), {
+    kind: "url",
+    owner: "other",
+    repo: "repo",
+    number: "42",
+  });
+  assert.deepEqual(parsePrRef("#3497"), { kind: "number", number: "3497" });
+  assert.deepEqual(parsePrRef("feat-v2"), { kind: "other", raw: "feat-v2" });
+  assert.deepEqual(parsePrRef(null), { kind: "branch" });
+});
+
+const GREPTILE_OUTSIDE_DIFF_COMMENT = [
+  "<!-- greptile_outside_diff -->",
+  "",
+  "<h3>Comments Outside Diff</h3>",
+  "",
+  "These findings could not be posted inline.",
+  "",
+  '- <img alt="P2" src="https://greptile-static-assets.s3.amazonaws.com/badges/p2.svg?v=9" align="top">&nbsp;**Cross\\-project writes lose coverage** `apps/desktop/src/renderer/state/appStore.test.ts:1358` <a href="https://github.com/arul28/ade/blob/1496ed3c/apps/desktop/src/renderer/state/appStore.test.ts#L1355-L1358">▶</a>',
+  "",
+  "  Deleting this test removes coverage.",
+].join("\n");
+
+test("parses Greptile outside-diff issue comments as fix work and clears when resolved", () => {
+  const findings = parseGreptileOutsideDiffFindings(GREPTILE_OUTSIDE_DIFF_COMMENT, 6902865353);
+  assert.equal(findings.length, 1);
+  assert.match(findings[0].key, /^greptile-out:[0-9a-f]{12}$/);
+  assert.equal(findings[0].severity, "p2");
+  assert.equal(findings[0].title, "Cross-project writes lose coverage");
+  assert.equal(findings[0].path, "apps/desktop/src/renderer/state/appStore.test.ts");
+  assert.equal(findings[0].line, 1358);
+
+  const open = poll({
+    issueComments: [{
+      id: 6902865353,
+      user: { login: "greptile-apps[bot]" },
+      created_at: "2026-10-05T17:00:00Z",
+      updated_at: "2026-10-05T17:40:00Z",
+      body: GREPTILE_OUTSIDE_DIFF_COMMENT,
+    }],
+  });
+  assert.equal(open.next, "fix");
+  assert.equal(open.reviewFindings.length, 1);
+
+  const handled = poll({
+    issueComments: [{
+      id: 6902865353,
+      user: { login: "greptile-apps[bot]" },
+      created_at: "2026-10-05T17:00:00Z",
+      body: GREPTILE_OUTSIDE_DIFF_COMMENT,
+    }],
+    state: { lastPushAt: PUSHED_AT, addressedReviewFindings: [findings[0].key] },
+  });
+  assert.equal(handled.reviewFindings.length, 0);
+  assert.equal(handled.next, "merge");
+
+  const cleared = parseGreptileOutsideDiffFindings(
+    "<!-- greptile_outside_diff -->\n\n<h3>Comments Outside Diff</h3>\n\nNo findings outside the diff remain.",
+    6902865353,
+  );
+  assert.deepEqual(cleared, []);
+
+  // Adversarial cases: fenced code diff lines AND `# heading` inside fenced code,
+  // two same-title findings in one file, quoting the resolved sentence,
+  // host:port in title, shifting line numbers, and non-Greptile / human authors.
+  const tricky = [
+    "<!-- greptile_outside_diff -->",
+    "<h3>Comments Outside Diff</h3>",
+    '- <img alt="P1" src="x">&nbsp;**UI logs `127.0.0.1:18765` and "No findings outside the diff remain." too early** `scripts/ship-poll.mjs:153` <a href="https://github.com/arul28/DAEX/blob/abcdef0/scripts/ship-poll.mjs#L153">▶</a>',
+    "  First location leaks token.",
+    "  ```bash",
+    "  ~~~",
+    "  # Validate the input",
+    "  - const oldLine = true;",
+    "  ````",
+    '- <img alt="P2" src="x">&nbsp;**UI logs `127.0.0.1:18765` and "No findings outside the diff remain." too early** `scripts/ship-poll.mjs:290` <a href="https://github.com/arul28/DAEX/blob/abcdef0/scripts/ship-poll.mjs#L290">▶</a>',
+    "  Second distinct location drops retry.",
+    "  ~~~yaml",
+    "  ```",
+    "  - nested: true",
+    "  ~~~",
+    "## Unrelated Footer",
+    "- Footnote bullet",
+  ].join("\n");
+  const parsedTricky = parseGreptileOutsideDiffFindings(tricky, 999);
+  assert.equal(parsedTricky.length, 2);
+  assert.equal(parsedTricky[0].path, "scripts/ship-poll.mjs");
+  assert.equal(parsedTricky[0].line, 153);
+  assert.equal(parsedTricky[0].severity, "p1");
+  assert.equal(parsedTricky[1].line, 290);
+  assert.notEqual(parsedTricky[0].key, parsedTricky[1].key);
+  // Shifting line number keeps the same deterministic key.
+  const shifted = parseGreptileOutsideDiffFindings(tricky.replaceAll("153", "160"), 999);
+  assert.equal(shifted[0].key, parsedTricky[0].key);
+  // Non-Greptile bots and human accounts named `greptile-*` cannot inject Greptile findings,
+  // while genuine `greptile-apps[bot]` review bodies ARE parsed.
+  const nonGreptile = poll({
+    reviews: [{ id: 55, user: { login: "coderabbitai[bot]" }, state: "COMMENTED", submitted_at: "2026-10-05T17:40:00Z", body: tricky }],
+    issueComments: [
+      { id: 56, user: { login: "coderabbitai[bot]" }, created_at: "2026-10-05T17:40:00Z", body: tricky },
+      { id: 57, user: { login: "greptile-helper" }, created_at: "2026-10-05T17:20:00Z", body: tricky },
+    ],
+  });
+  assert.equal(nonGreptile.reviewFindings.length, 0);
+  const greptileReview = poll({
+    reviews: [{ id: 58, user: { login: "greptile-apps[bot]" }, state: "COMMENTED", submitted_at: "2026-10-05T17:40:00Z", body: tricky }],
+  });
+  assert.equal(greptileReview.reviewFindings.length, 2);
+  // Identical findings at different lines across comments stay distinct,
+  // while same-line duplicates dedupe even when one comment has 2 bullets and another has 1.
+  const crossComment = poll({
+    issueComments: [
+      { id: 59, user: { login: "greptile-apps[bot]" }, created_at: "2026-10-05T17:35:00Z", body: "<!-- greptile_outside_diff -->\n- **Missing guard** `src/a.ts:10`\n- **Missing guard** `src/a.ts:80`" },
+      { id: 60, user: { login: "greptile-apps[bot]" }, created_at: "2026-10-05T17:36:00Z", body: "<!-- greptile_outside_diff -->\n- **Missing guard** `src/a.ts:10`" },
+    ],
+  });
+  assert.equal(crossComment.reviewFindings.length, 2);
+  assert.notEqual(crossComment.reviewFindings[0].key, crossComment.reviewFindings[1].key);
+  assert.match(formatText(open), /\[outside-diff\/p2\]/);
+});
+
+test("surfaces degraded review-bot check notices cleanly while avoiding false positives and walkthrough clobbering", () => {
+  const summary = poll({
+    checks: [
+      CI_PASS,
+      { name: "CodeRabbit", state: "SUCCESS", bucket: "pass", description: "Review rate limited", updatedAt: "2026-10-05T17:41:00Z" },
+      { name: "Greptile Review", state: "SUCCESS", bucket: "pass", description: "Reviewed rate limit handling — 10 remaining tasks; 12 files reviewed." },
+      { name: "Codex", state: "SUCCESS", bucket: "pass", description: "Review skipped: 153 files exceed the limit of 100" },
+      { name: "Cursor Bugbot", state: "SUCCESS", bucket: "pass", description: "Bugbot couldn't run - usage limit reached" },
+      { name: "Devin Review", state: "SUCCESS", bucket: "pass", description: "Review limit reached" },
+    ],
+    issueComments: [
+      { id: 301, user: { login: "cursor[bot]" }, created_at: "2026-10-05T17:39:00Z", body: "Bugbot couldn't run - usage limit reached" },
+      { id: 302, user: { login: "my-codex-helper[bot]" }, created_at: "2026-10-05T17:39:00Z", body: "rate-limit notice from custom helper" },
+      { id: 303, user: { login: "devin-ai-integration[bot]" }, created_at: "2026-10-05T17:39:00Z", body: "Review limit reached" },
+    ],
+  });
+  assert.equal(summary.next, "merge");
+  // Cursor Bugbot & Devin Review checks dedupe against cursor[bot] & devin-ai-integration[bot],
+  // Greptile normal text is ignored, and custom my-codex-helper[bot] does not suppress Codex.
+  assert.deepEqual(
+    summary.currentHeadBotNotices.map((n) => n.bot).sort(),
+    ["CodeRabbit", "Codex", "cursor[bot]", "devin-ai-integration[bot]", "my-codex-helper[bot]"],
+  );
+  const cr = summary.currentHeadBotNotices.find((n) => n.bot === "CodeRabbit");
+  assert.equal(cr?.source, "check");
+  assert.equal(cr?.at, "2026-10-05T17:41:00Z");
+  assert.equal(cr?.commitId, "abc1234567");
+  assert.match(formatText(summary), /CodeRabbit \[check: SUCCESS\]: Review rate limited/);
+
+  // CodeRabbit editing its walkthrough after a review must NOT hide the review's notice.
+  const withWalkthroughEdit = poll({
+    reviews: [{
+      id: 400,
+      commit_id: "abc1234567",
+      user: { login: "coderabbitai[bot]" },
+      state: "COMMENTED",
+      submitted_at: "2026-10-05T17:35:00Z",
+      body: "Your plan provides up to 2 included reviews per hour; 0 remain after this review.",
+    }],
+    issueComments: [{
+      id: 401,
+      user: { login: "coderabbitai[bot]" },
+      created_at: "2026-10-05T17:31:00Z",
+      updated_at: "2026-10-05T17:45:00Z",
+      body: "<!-- walkthrough_start -->\nSummary of changes",
+    }],
+  });
+  assert.equal(withWalkthroughEdit.currentHeadBotNotices.length, 1);
+  assert.match(withWalkthroughEdit.currentHeadBotNotices[0].notice, /0 remain/);
+
+  // CodeRabbit's sticky comment carrying BOTH summarize and rate-limited/skip markers stays visible
+  // even when skip-review prose does not match BOT_NOTICE keywords.
+  const combinedRateLimited = poll({
+    issueComments: [{
+      id: 404,
+      user: { login: "coderabbitai[bot]" },
+      created_at: "2026-10-05T17:31:00Z",
+      updated_at: "2026-10-05T17:46:00Z",
+      body: "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n> Skipped by configuration.",
+    }],
+  });
+  assert.equal(combinedRateLimited.currentHeadBotNotices.length, 1);
+  assert.match(combinedRateLimited.currentHeadBotNotices[0].notice, /Skipped by configuration/);
+
+  // A later skip notice is NOT suppressed by an earlier clean review on the same head.
+  const laterNoticeAfterClean = poll({
+    reviews: [{
+      id: 405,
+      commit_id: "abc1234567",
+      user: { login: "cursor[bot]" },
+      state: "COMMENTED",
+      submitted_at: "2026-10-05T17:36:00Z",
+      body: "Bugbot reviewed your changes and found no bugs.",
+    }],
+    issueComments: [{
+      id: 406,
+      user: { login: "cursor[bot]" },
+      created_at: "2026-10-05T17:42:00Z",
+      body: "Bugbot couldn't run - usage limit reached",
+    }],
+  });
+  assert.equal(laterNoticeAfterClean.currentHeadBotNotices.length, 1);
+
+  // Editing an old pre-push failure comment after a clean current-head review does not resurrect it.
+  const notResurrected = poll({
+    reviews: [{
+      id: 402,
+      commit_id: "abc1234567",
+      user: { login: "cursor[bot]" },
+      state: "COMMENTED",
+      submitted_at: "2026-10-05T17:36:00Z",
+      body: "Bugbot reviewed your changes and found no bugs.",
+    }],
+    issueComments: [{
+      id: 403,
+      user: { login: "cursor[bot]" },
+      created_at: "2026-10-05T16:00:00Z",
+      updated_at: "2026-10-05T17:45:00Z",
+      body: "Bugbot couldn't run - usage limit reached",
+    }],
+  });
+  assert.deepEqual(notResurrected.currentHeadBotNotices, []);
+});
+
+test("normalizeRestChecks preserves independent same-named checks and queued reruns; UNKNOWN mergeability waits", () => {
+  const checks = normalizeRestChecks([
+    { id: 10, name: "External", status: "completed", conclusion: "failure", started_at: "2026-10-05T17:31:00Z", app: { id: 1 }, check_suite: { id: 100 } },
+    { id: 11, name: "External", status: "completed", conclusion: "success", started_at: "2026-10-05T17:32:00Z", app: { id: 2 }, check_suite: { id: 101 } },
+    { id: 20, name: "test-desktop (1)", status: "completed", conclusion: "failure", started_at: "2026-10-05T17:31:00Z", app: { id: 9 }, check_suite: { id: 200 } },
+    { id: 25, name: "test-desktop (1)", status: "queued", conclusion: null, started_at: null, app: { id: 9 }, check_suite: { id: 200 } },
+  ], [
+    { context: "ci-pass", state: "success", description: "all green" },
+  ]);
+  assert.equal(checks.filter((c) => c.name === "External").length, 2);
+  const rerun = checks.find((c) => c.name === "test-desktop (1)");
+  assert.equal(rerun?.bucket, "pending");
+  const polled = poll({ checks });
+  assert.equal(polled.next, "wait");
+  assert.equal(polled.ciFailed.some((c) => c.name === "External"), true);
+
+  // UNKNOWN mergeability or mergeable: null defers merge and mark-ready.
+  const unknownOpen = poll({
+    pr: { state: "OPEN", isDraft: false, mergeable: null, mergeStateStatus: "UNKNOWN", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(unknownOpen.next, "wait");
+  assert.match(formatText(unknownOpen), /mergeability computing/);
+  const unknownDraft = poll({
+    pr: { state: "OPEN", isDraft: true, mergeable: null, mergeStateStatus: "UNKNOWN", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(unknownDraft.next, "wait");
+
+  // Stale completed check runs stay pending (matching `gh pr checks`) so they never trigger merge.
+  const staleChecks = normalizeRestChecks([
+    { id: 30, name: "ci-pass", status: "completed", conclusion: "success", started_at: "2026-10-05T17:31:00Z", app: { id: 9 }, check_suite: { id: 300 } },
+    { id: 31, name: "test-desktop (2)", status: "completed", conclusion: "stale", started_at: "2026-10-05T17:31:00Z", app: { id: 9 }, check_suite: { id: 300 } },
+  ], []);
+  assert.equal(staleChecks.find((c) => c.name === "test-desktop (2)")?.bucket, "pending");
+  assert.equal(poll({ checks: staleChecks }).next, "wait");
+
+  // Replaced workflow suite supersedes older failed suite of the SAME workflow_id,
+  // while two distinct workflows sharing display name "CI" keep independent failures
+  // and an independent running review-bot suite stays visible.
+  const suiteChecks = normalizeRestChecks(
+    [
+      { id: 40, name: "ci-pass", status: "completed", conclusion: "failure", app: { id: 9 }, check_suite: { id: 401 } },
+      { id: 41, name: "ci-pass", status: "completed", conclusion: "success", app: { id: 9 }, check_suite: { id: 402 } },
+      { id: 44, name: "ci-pass", status: "completed", conclusion: "failure", app: { id: 9 }, check_suite: { id: 403 } },
+      { id: 42, name: "Greptile Review", status: "in_progress", conclusion: null, app: { id: 77 }, check_suite: { id: 501 } },
+      { id: 43, name: "Greptile Review", status: "completed", conclusion: "success", app: { id: 77 }, check_suite: { id: 502 } },
+      {
+        id: 45,
+        name: "CodeRabbit",
+        status: "completed",
+        conclusion: "success",
+        app: { id: 88 },
+        check_suite: { id: 601 },
+        output: { title: "A".repeat(310), summary: `${"x".repeat(210)} Review rate limited on this head` },
+      },
+    ],
+    [],
+    [
+      { id: 1, workflowId: 10, name: "CI", suiteId: 401, status: "completed", conclusion: "failure", createdAt: "2026-10-05T17:30:00Z" },
+      { id: 2, workflowId: 10, name: "CI", suiteId: 402, status: "completed", conclusion: "success", createdAt: "2026-10-05T17:40:00Z" },
+      { id: 3, workflowId: 20, name: "CI", suiteId: 403, status: "completed", conclusion: "failure", createdAt: "2026-10-05T17:35:00Z" },
+    ],
+  );
+  const suitePoll = poll({ checks: suiteChecks });
+  assert.equal(suitePoll.ciFailed.length, 1);
+  assert.deepEqual(suitePoll.pendingReviewBots, ["Greptile Review"]);
+  assert.equal(suitePoll.currentHeadBotNotices.some((n) => n.bot === "CodeRabbit" && /Review rate limited/.test(n.notice)), true);
+  assert.equal(suitePoll.next, "wait");
+
+  // Merged PRs do not print "(mergeability computing)".
+  const mergedUnknown = poll({
+    pr: { state: "MERGED", isDraft: false, mergeable: null, mergeStateStatus: "UNKNOWN", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(mergedUnknown.next, "merged");
+  assert.doesNotMatch(formatText(mergedUnknown), /mergeability computing/);
+
+  // BLOCKED exposes mergeStateStatus explicitly for branch-protection policy.
+  const blocked = poll({
+    pr: { state: "OPEN", isDraft: false, mergeable: true, mergeStateStatus: "BLOCKED", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(blocked.mergeStateStatus, "BLOCKED");
+  assert.equal(blocked.next, "merge");
+  assert.match(formatText(blocked), /blocked by branch protection/);
 });

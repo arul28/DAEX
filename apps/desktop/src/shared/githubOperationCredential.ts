@@ -13,10 +13,9 @@ import { BRAND } from "./brand";
 /**
  * How long a resolved GitHub credential is reused before it is read again.
  *
- * Shared by the desktop service and its headless twin, at the granularity each
- * one caches: the desktop service reuses the WHOLE credential inventory, while
- * the headless twin caches only the App-token lookup so the `gh` CLI and PAT
- * reads keep answering live. Both hold their entry in an
+ * The desktop reuses the WHOLE credential inventory, while the brain reuses
+ * only the App-token lookup so the `gh` CLI and PAT reads keep answering live
+ * (`GithubServiceHost.keepsWholeInventory`). Both hold their entry in a
  * `createExpiringPromiseCache` from `./expiringPromiseCache`.
  *
  * The window exists because resolving the App credential on an expired access

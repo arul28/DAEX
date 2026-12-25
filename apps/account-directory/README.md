@@ -68,7 +68,7 @@ path), stored by migration `0011` and returned on every row. A register that
 omits them keeps the stored values.
 
 Shown client text (`adeHome`, the device flow's `machine_name`) goes through
-`boundedDisplayText` (`src/displayText.ts`): it replaces control and format
+`boundedDisplayText` (`apps/worker-common/src/displayText.ts`): it replaces control and format
 characters, folds whitespace and cuts the length. It cleans, never refuses.
 
 ## A resting ADE Cloud computer in the machine list
@@ -333,10 +333,8 @@ D1 refuses every write, so the route can never fill it.
 ADE machines. ADE's model router reads it to rate each route (harness × model
 × effort). The Worker builds a new snapshot once a day.
 
-The contract is `src/modelRegistryContract.ts`. Its desktop copy is
-`apps/desktop/src/shared/routerRegistry.ts`, and
-`test/modelRegistryContract.test.ts` fails when the two disagree. The contract
-names each field and its units.
+The contract is `apps/desktop/src/shared/routerRegistry.ts`, which the desktop
+app and this Worker both import. It names each field and its units.
 
 | | |
 |---|---|
@@ -1161,11 +1159,11 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | `POST /cloud/chats/:m/:c/move` (`chats.ts`) | From the new computer after a continue: the D1 row takes the new machine key and keeps its R2 key, so old parts stay readable. It records `forked_from_*`, deletes the old capsule, and moves the queued messages. A GET of the old key finds the moved row; a PUT to it answers 409. The same move again answers `moved: false`. | |
 | `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
-| `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane. A PUT with an older `checkedAt` answers `kept: false`. | |
+| `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane, with the lane's pull requests (`prs`: number, title, state, branches and chat links). A PUT with an older `checkedAt` answers `kept: false`. A PUT with no `prs` (an older computer, or a failed read) keeps the saved list; an empty list removes it. | 500 changed files; 10 pull requests |
 | `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, each lane's file and folder names, and the models it can run. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files; `part=models` answers only the models, compact (`{ savedAt, models }`, `shared/cloudSavedModels.ts`: about 9 KB for 184 models). A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
 | `PUT /cloud/capsules/:m/:c/parts/:n`, `POST .../commit`, `GET` (`forkCapsules.ts`) | A provider's native history for a continue on a new computer. Part 1 starts a new upload; parts come in order (409 `capsule_out_of_order`). The commit checks each part and deletes the old parts. | 6 MiB a part; 20 MiB a capsule; 1 GiB an account |
 | `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Every delete changes the row first and records the objects to delete in the same write (`storageSweeps.ts`): a row never names objects that are gone, and the minute tick deletes what a failed call left. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
-| `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. One fixed set of indexed reads, no provider call. | |
+| `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. Each lane has its pull requests (`lanes[].prs`, at most 10; the Git summaries here leave them out) from three sources: its Git summary, its Upstream task (also a pull request from a fork, which comes first so a full saved list never drops it, and a merge while the computer sleeps), and the number in the account lane index when the summary has no `prs`. One fixed set of indexed reads, no provider call. | |
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git
@@ -1832,7 +1830,7 @@ policy's Retention section lists what stays; change it with this code.
 
 Only `production` reports: `env.production` sets `SENTRY_ENVIRONMENT`, and
 anything else (this development Worker, `wrangler dev`) is `development`,
-which `src/sentry.ts` never sends. The minute cron checks in to one Sentry
+which `apps/worker-common/src/sentry.ts` never sends. The minute cron checks in to one Sentry
 cron monitor, `account-directory-cleanup` (`CLEANUP_MONITOR_CONFIG` in
 `src/index.ts`); change its schedule with `triggers.crons`.
 

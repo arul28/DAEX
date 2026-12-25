@@ -314,6 +314,9 @@ type PrAutoLinkIgnoreRow = {
   created_at: string;
 };
 
+/** `headRepoFullName`: `owner/name` of the head's repository, a fork's differs from the PR's; null when unknown. */
+export type LanePullRequest = PrSummary & { headRepoFullName: string | null };
+
 /** One open PR on the repo, lane-linked or not (`listOpenRepoPullRequests`). */
 export type OpenRepoPullRequest = {
   repoOwner: string;
@@ -807,17 +810,26 @@ function applyLinearPrLinkage(
   body: string,
   lane: LaneSummary,
   closePrimaryOnMerge: boolean,
+  includeAdeSections = true,
 ): string {
   const refs = collectLinearPrIssueReferences(lane, closePrimaryOnMerge);
-  if (!refs.length) return body;
+  if (!refs.length) return includeAdeSections ? body : ensureLinearPrIssueLinkSection(body, []);
   const withMagicWords = ensureLinearPrReferences(body, refs, { preserveExisting: false });
-  return ensureLinearPrIssueLinkSection(withMagicWords, refs);
+  return ensureLinearPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
-function applyGitHubPrLinkage(body: string, refs: GitHubPrIssueReference[]): string {
-  if (!refs.length) return body;
-  const withMagicWords = ensureGitHubPrReferences(body, refs, { preserveExisting: false });
-  return ensureGitHubPrIssueLinkSection(withMagicWords, refs);
+function applyGitHubPrLinkage(
+  body: string,
+  refs: GitHubPrIssueReference[],
+  includeAdeSections = true,
+  targetRepo?: GitHubRepoRef,
+): string {
+  if (!refs.length) return includeAdeSections ? body : ensureGitHubPrIssueLinkSection(body, []);
+  const withMagicWords = ensureGitHubPrReferences(body, refs, {
+    preserveExisting: false,
+    ...(targetRepo ? { targetRepo } : {}),
+  });
+  return ensureGitHubPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
 function applyJiraPrLinkage(body: string, keys: string[]): string {
@@ -1362,6 +1374,14 @@ function isGithubWideFailure(error: unknown): boolean {
 function isGithubRateLimitFailure(error: unknown): boolean {
   return githubAuthFailureKindOf(error) === "rate_limited";
 }
+
+/** Whether GitHub answered HTTP 404, typed rather than by substring matching. */
+function isGithubNotFoundFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  return (error as { status?: unknown }).status === 404;
+}
+
+const CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS = [250, 500] as const;
 
 /**
  * The reset instant GitHub named on a rate-limit rejection, or null.
@@ -2044,12 +2064,20 @@ export function createPrService({
     body: string,
     lane: LaneSummary,
     closePrimaryOnMerge: boolean,
+    options?: { includeAdeSections?: boolean; targetRepo?: GitHubRepoRef },
   ): string => {
     const githubRefs = collectGitHubPrIssueReferencesForLaneSessions(lane.id);
+    const targetRepo = options?.targetRepo;
     // An Upstream pull request goes to somebody else's project: only the words that close its issue.
-    if (isUpstreamPrText(body)) return ensureGitHubPrReferences(body, githubRefs, { preserveExisting: false });
-    const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge);
-    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs);
+    if (isUpstreamPrText(body)) {
+      return ensureGitHubPrReferences(body, githubRefs, {
+        preserveExisting: false,
+        ...(targetRepo ? { targetRepo } : {}),
+      });
+    }
+    const includeAdeSections = options?.includeAdeSections !== false;
+    const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge, includeAdeSections);
+    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs, includeAdeSections, targetRepo);
     return applyJiraPrLinkage(withGitHub, collectJiraIssueKeysForLaneSessions(lane.id));
   };
 
@@ -2627,11 +2655,20 @@ export function createPrService({
     return { sessionId, lane, repo, sameRepo };
   };
 
-  /** Why a PR is not the lane's own branch PR in this repository, or null when it is. */
-  const shellPullMismatch = (pull: any, lane: LaneSummary, sameRepo: (owner: unknown, name: unknown) => boolean): string | null => {
+  /**
+   * Why a PR is not the lane's own branch PR in this repository, or null when it
+   * is. Only a caller with other proof that the lane made the PR sets
+   * `forkHeadAllowed`: anyone can name a branch in their fork like the lane's.
+   */
+  const shellPullMismatch = (
+    pull: any,
+    lane: LaneSummary,
+    sameRepo: (owner: unknown, name: unknown) => boolean,
+    forkHeadAllowed = false,
+  ): string | null => {
     const headRef = normalizeBranchName(asString(pull?.head?.ref));
     if (!sameRepo(pull?.base?.repo?.owner?.login, pull?.base?.repo?.name)) return "other_repo";
-    if (!sameRepo(pull?.head?.repo?.owner?.login, pull?.head?.repo?.name)) return "fork_head";
+    if (!forkHeadAllowed && !sameRepo(pull?.head?.repo?.owner?.login, pull?.head?.repo?.name)) return "fork_head";
     if (!headRef || headRef !== normalizeBranchName(branchNameFromRef(lane.branchRef))) return "head_not_lane_branch";
     if (headRef === normalizeBranchName(asString(pull?.base?.ref))) return "head_is_base";
     return null;
@@ -2656,7 +2693,9 @@ export function createPrService({
       logger.warn("prs.shell_link_github_read_failed", { prNumber: args.prNumber, error: getErrorMessage(error) });
       return { status: "skipped", reason: "github_unreadable" };
     }
-    const mismatch = shellPullMismatch(pull, lane, sameRepo);
+    // Who cannot push to the project opens the PR from a fork. The chat's own
+    // `gh pr create` is the proof that such a PR is this lane's.
+    const mismatch = shellPullMismatch(pull, lane, sameRepo, args.kind === "create");
     if (mismatch) return skip(mismatch);
     const headRef = normalizeBranchName(asString(pull?.head?.ref));
 
@@ -2720,12 +2759,16 @@ export function createPrService({
     logger,
     projectRoot,
     resolveChatLane: resolveShellChatLane,
-    pullMismatch: shellPullMismatch,
+    pullMismatch: (pull, lane, sameRepo) => shellPullMismatch(pull, lane, sameRepo),
     lanePrNumber: (lane) => getRowForLaneBranch(lane.id, normalizeBranchName(branchNameFromRef(lane.branchRef)))?.github_pr_number ?? null,
     fetchPull: (repo, prNumber) => fetchPr(repo, prNumber, { fresh: true }),
     stampBody: (text, lane, repo, prNumber) => {
-      const linked = applyIssuePrLinkage(text, lane, primaryLinearLinkClosesOnMerge(lane));
-      if (!prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber)) return linked;
+      const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
+      const linked = applyIssuePrLinkage(text, lane, primaryLinearLinkClosesOnMerge(lane), {
+        includeAdeSections: includeAdeLink,
+        targetRepo: repo,
+      });
+      if (!includeAdeLink) return linked;
       return ensureAdeDeeplinkFooter(linked, {
         repoOwner: repo.owner,
         repoName: repo.name,
@@ -2906,6 +2949,34 @@ export function createPrService({
     return target;
   };
 
+  // Parallel `addPullRequestReviewThreadReply` calls on the same PR can race
+  // inside GitHub's implicit single-comment review lifecycle and leave replies
+  // attached to an unsubmitted PENDING review draft. Serialize replies per PR.
+  const prReplyLocks = new Map<string, Promise<void>>();
+  const withPrReplyLock = async <T>(
+    repo: GitHubRepoRef,
+    prNumber: number,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`;
+    const previous = prReplyLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate, () => gate);
+    prReplyLocks.set(key, tail);
+    await previous.catch(() => {});
+    try {
+      return await run();
+    } finally {
+      release();
+      if (prReplyLocks.get(key) === tail) {
+        prReplyLocks.delete(key);
+      }
+    }
+  };
+
   /**
    * Replies in a review thread. The reply carries its REST `databaseId` as
    * `githubId`, because the comment edit endpoint takes only that number.
@@ -2913,63 +2984,231 @@ export function createPrService({
   const postReviewThreadReply = async (args: { prId: string; threadId: string; body: string }): Promise<PrReviewThreadComment> => {
     const target = await assertThreadBelongsToPr(args.prId, args.threadId);
     const { repo } = target;
-    const data = await graphqlRequest<{
-      addPullRequestReviewThreadReply?: {
-        comment?: {
-          id?: unknown;
-          databaseId?: unknown;
-          pullRequestReview?: { submittedAt?: string | null; author?: { login?: string | null } | null } | null;
-          body?: unknown;
-          url?: unknown;
-          createdAt?: unknown;
-          updatedAt?: unknown;
-          author?: { login?: unknown; avatarUrl?: unknown } | null;
+    return await withPrReplyLock(repo, target.prNumber, async () => {
+      const data = await graphqlRequest<{
+        addPullRequestReviewThreadReply?: {
+          comment?: {
+            id?: unknown;
+            databaseId?: unknown;
+            pullRequestReview?: {
+              id?: unknown;
+              state?: unknown;
+              submittedAt?: string | null;
+              body?: unknown;
+              comments?: { totalCount?: unknown } | null;
+              author?: { login?: string | null } | null;
+            } | null;
+            body?: unknown;
+            url?: unknown;
+            createdAt?: unknown;
+            updatedAt?: unknown;
+            author?: { login?: unknown; avatarUrl?: unknown } | null;
+          } | null;
         } | null;
-      } | null;
-    }>(
-      `
-        mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
-          addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
-            comment {
-              id
-              databaseId
-              pullRequestReview { submittedAt author { login } }
-              body
-              url
-              createdAt
-              updatedAt
-              author { login avatarUrl }
+      }>(
+        `
+          mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
+            addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+              comment {
+                id
+                databaseId
+                pullRequestReview {
+                  id
+                  state
+                  submittedAt
+                  body
+                  comments(first: 2) { totalCount }
+                  author { login }
+                }
+                body
+                url
+                createdAt
+                updatedAt
+                author { login avatarUrl }
+              }
             }
           }
+        `,
+        { threadId: args.threadId, body: args.body },
+        { repo },
+      );
+      const comment = data.addPullRequestReviewThreadReply?.comment;
+      if (!comment) {
+        throw new Error("GitHub did not return the review-thread reply.");
+      }
+      const commentId = asString(comment.id);
+      forgetActivityInputs(repo, target.prNumber);
+      // Record the created comment id immediately, before pending-review
+      // handling can throw: if a pending review is later submitted on GitHub,
+      // PR Watch must still recognize this reply as DAEX-authored.
+      if (commentId) {
+        recordAdeCommentForPr(target, commentId);
+      }
+      const deletePendingReply = async (): Promise<boolean> => {
+        if (!commentId) return false;
+        try {
+          await graphqlRequest(
+            `
+              mutation AdeDeletePendingReplyComment($commentId: ID!) {
+                deletePullRequestReviewComment(input: { id: $commentId }) {
+                  pullRequestReview { id }
+                }
+              }
+            `,
+            { commentId },
+            { repo },
+          );
+          return true;
+        } catch (deleteError) {
+          logger.warn("prs.reply_pending_cleanup_failed", {
+            prNumber: target.prNumber,
+            commentId,
+            error: getErrorMessage(deleteError),
+          });
+          return false;
         }
-      `,
-      { threadId: args.threadId, body: args.body },
-      { repo },
-    );
-    const comment = data.addPullRequestReviewThreadReply?.comment;
-    if (!comment) {
-      throw new Error("GitHub did not return the review-thread reply.");
-    }
-    forgetActivityInputs(repo, target.prNumber);
-    // ADE posted it for an agent: a PR watch must not wake that agent with
-    // its own reply.
-    recordAdeCommentForPr(target, asString(comment.id));
-    // GitHub can also emit an empty "commented" review for this reply.
-    // Match both its author and timestamp, never just the time of our post.
-    const review = comment.pullRequestReview;
-    if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
-      recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
-    }
-    return {
-      id: asString(comment.id) || String(randomUUID()),
-      author: asString(comment.author?.login) || "unknown",
-      authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
-      body: asString(comment.body) || null,
-      url: asString(comment.url) || null,
-      createdAt: asString(comment.createdAt) || null,
-      updatedAt: asString(comment.updatedAt) || null,
-      githubId: positiveGithubId(comment.databaseId),
-    };
+      };
+      let review = comment.pullRequestReview ?? null;
+      const reviewState = asString(review?.state).toUpperCase();
+      const reviewId = asString(review?.id);
+      const isPendingReview = reviewState === "PENDING"
+        || (!reviewState && Boolean(reviewId) && review?.submittedAt === null);
+      if (isPendingReview) {
+        const totalComments = typeof review?.comments?.totalCount === "number"
+          ? review.comments.totalCount
+          : null;
+        const hasReviewBody = Boolean(asString(review?.body).trim());
+        // Only auto-submit when the pending review contains exclusively this
+        // single reply and no draft review body, so we never publish a user's
+        // unfinished review draft.
+        if (reviewId && totalComments === 1 && !hasReviewBody) {
+          let submittedReview: {
+            id?: unknown;
+            state?: unknown;
+            submittedAt?: string | null;
+            author?: { login?: string | null } | null;
+          } | null = null;
+          let lastSubmitError: unknown = null;
+          // Retry submit once on transient failure so a single hiccup does not
+          // strand an orphaned PENDING review that blocks later replies.
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const submitted = await graphqlRequest<{
+                submitPullRequestReview?: {
+                  pullRequestReview?: {
+                    id?: unknown;
+                    state?: unknown;
+                    submittedAt?: string | null;
+                    author?: { login?: string | null } | null;
+                  } | null;
+                } | null;
+              }>(
+                `
+                  mutation AdeSubmitPendingReplyReview($reviewId: ID!) {
+                    submitPullRequestReview(input: { pullRequestReviewId: $reviewId, event: COMMENT }) {
+                      pullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const candidate = submitted.submitPullRequestReview?.pullRequestReview ?? null;
+              const candidateState = asString(candidate?.state).toUpperCase();
+              if (candidate && candidateState !== "PENDING" && candidate.submittedAt) {
+                submittedReview = candidate;
+                break;
+              }
+              lastSubmitError = new Error(`Review ${reviewId} remained ${candidateState || "unsubmitted"}`);
+            } catch (submitError) {
+              lastSubmitError = submitError;
+            }
+          }
+          if (!submittedReview) {
+            // Confirm the review's current state before deleting: if the first
+            // submit succeeded on GitHub but its response was lost, the second
+            // attempt can fail because the review is already submitted.
+            let confirmedPending = false;
+            try {
+              const check = await graphqlRequest<{
+                node?: {
+                  id?: unknown;
+                  state?: unknown;
+                  submittedAt?: string | null;
+                  author?: { login?: string | null } | null;
+                } | null;
+              }>(
+                `
+                  query AdeCheckPendingReplyReview($reviewId: ID!) {
+                    node(id: $reviewId) {
+                      ... on PullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const current = check.node ?? null;
+              const currentState = asString(current?.state).toUpperCase();
+              if (current && currentState !== "PENDING" && current.submittedAt) {
+                submittedReview = current;
+              } else if (currentState === "PENDING") {
+                confirmedPending = true;
+              }
+            } catch (checkError) {
+              logger.warn("prs.reply_pending_state_check_failed", {
+                prNumber: target.prNumber,
+                reviewId,
+                error: getErrorMessage(checkError),
+              });
+            }
+            if (!submittedReview) {
+              const reason = lastSubmitError ? ` (${getErrorMessage(lastSubmitError)})` : "";
+              if (!confirmedPending) {
+                throw new Error(
+                  `GitHub left the reply in pending review (${reviewId}) on PR #${target.prNumber} and its final state could not be confirmed${reason}. Check PR #${target.prNumber} on GitHub before retrying.`,
+                );
+              }
+              const cleanedUp = await deletePendingReply();
+              if (cleanedUp) {
+                throw new Error(
+                  `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. The draft reply was removed; safe to retry.`,
+                );
+              }
+              throw new Error(
+                `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. Submitting that pending review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
+              );
+            }
+          }
+          review = submittedReview;
+        } else {
+          const cleanedUp = await deletePendingReply();
+          if (cleanedUp) {
+            throw new Error(
+              `Reply could not be published because you have an unsubmitted pending review on PR #${target.prNumber}. The temporary reply was removed from your draft; submit or discard your pending review on GitHub, then retry.`,
+            );
+          }
+          throw new Error(
+            `Reply was attached to your unsubmitted pending review on PR #${target.prNumber} and is not visible to reviewers yet. Submitting that review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
+          );
+        }
+      }
+      // GitHub can also emit an empty "commented" review for this reply.
+      // Match both its author and timestamp, never just the time of our post.
+      if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
+        recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
+      }
+      return {
+        id: commentId || String(randomUUID()),
+        author: asString(comment.author?.login) || "unknown",
+        authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
+        body: asString(comment.body) || null,
+        url: asString(comment.url) || null,
+        createdAt: asString(comment.createdAt) || null,
+        updatedAt: asString(comment.updatedAt) || null,
+        githubId: positiveGithubId(comment.databaseId),
+      };
+    });
   };
 
   /**
@@ -3256,6 +3495,13 @@ export function createPrService({
     const previousBranch = normalizeBranchName(branchNameFromRef(previous?.head_branch ?? ""));
     if (!previous || !previousBranch || previousBranch === laneBranch) return null;
     return withGithubStackMembership(rowToSummary(previous));
+  };
+
+  /** `getForLane` for many lanes, with one read of the GitHub PR list. */
+  const getForLanes = (laneIds: readonly string[]): Map<string, PrSummary | null> => {
+    let projectionRows: GitHubPrProjectionRow[] | null = null;
+    const readOnce = () => (projectionRows ??= listUnmappedGithubProjectionRowsForDisplay());
+    return new Map(laneIds.map((laneId) => [laneId, getForLane(laneId, readOnce)] as const));
   };
 
   const getActiveRowForCurrentLaneBranch = (laneId: string): PullRequestRow | null => {
@@ -8121,7 +8367,7 @@ export function createPrService({
       throw new Error("PR head commit is unavailable for inline review comments.");
     }
 
-    const { data } = await githubService.apiRequest<any>({
+    const { data } = await withPrReplyLock(repo, target.prNumber, () => githubService.apiRequest<any>({
       method: "POST",
       path: `/repos/${repo.owner}/${repo.name}/pulls/${target.prNumber}/reviews`,
       body: {
@@ -8138,7 +8384,7 @@ export function createPrService({
             }
           : {}),
       },
-    });
+    }));
 
     await refreshAfterMutation(target);
     const submittedAt = asString(data?.submitted_at) || null;
@@ -9394,7 +9640,10 @@ export function createPrService({
     const repo = await githubService.getRepoOrThrow();
     const closeLinearIssueOnMerge = args.closeLinearIssueOnMerge !== false;
     const includeAdeLink = args.includeAdeLink ?? prDeeplinkFooterEnabled();
-    const linearAdjustedBody = applyIssuePrLinkage(args.body ?? "", lane, closeLinearIssueOnMerge);
+    const linearAdjustedBody = applyIssuePrLinkage(args.body ?? "", lane, closeLinearIssueOnMerge, {
+      includeAdeSections: includeAdeLink,
+      targetRepo: repo,
+    });
     // Append the branded "Open in ADE" footer when enabled (branch link only at this point;
     // we'll PATCH the PR body with the PR-number-aware variant once we know it).
     const prBody = includeAdeLink
@@ -9415,13 +9664,16 @@ export function createPrService({
       const existingPrNumber = Number(existingPr?.number);
       if (Number.isFinite(existingPrNumber) && existingPrNumber > 0) {
         const existingBody = typeof existingPr?.body === "string" ? existingPr.body : "";
-        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge);
         // An adopted PR keeps a per-PR footer opt-out it already recorded.
         const adoptedFooterRow = getLiveRowForRepoPr(repo.owner, repo.name, existingPrNumber);
         const includeAdoptedLink = args.includeAdeLink
           ?? (adoptedFooterRow?.deeplink_footer_opted_out != null
             ? adoptedFooterRow.deeplink_footer_opted_out === 0
             : includeAdeLink);
+        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge, {
+          includeAdeSections: includeAdoptedLink,
+          targetRepo: repo,
+        });
         if (includeAdoptedLink) {
           patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
             repoOwner: repo.owner,
@@ -9529,11 +9781,14 @@ export function createPrService({
     // link is present. The footer is idempotent: if the rendered output is
     // unchanged (rare — happens when prBody was rebuilt elsewhere), we skip.
     const currentBody = typeof pr?.body === "string" ? pr.body : prBody;
-    const linkedBody = applyIssuePrLinkage(currentBody, lane, closeLinearIssueOnMerge);
     // An explicit choice wins; otherwise an adopted row's per-PR choice, then
     // the effective setting (a brand-new PR has no row yet).
     const includeEnrichedLink = args.includeAdeLink
       ?? prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
+    const linkedBody = applyIssuePrLinkage(currentBody, lane, closeLinearIssueOnMerge, {
+      includeAdeSections: includeEnrichedLink,
+      targetRepo: repo,
+    });
     const enrichedBody = includeEnrichedLink
       ? ensureAdeDeeplinkFooter(linkedBody, {
           repoOwner: repo.owner,
@@ -9661,15 +9916,40 @@ export function createPrService({
       });
     });
 
-    // The PR exists on GitHub and its row is filed: a refresh refused by a
-    // spent REST quota (the GraphQL fallback above) answers with the row.
-    let refreshed: PrSummary;
-    try {
-      refreshed = await refreshOne(prId);
-    } catch (error) {
+    // The PR exists on GitHub and its row is filed: retry briefly on GitHub's
+    // read-after-write 404 lag, and fall back to the saved row if a spent REST
+    // quota, lingering 404, or transient GitHub outage blocks the immediate refresh.
+    let refreshed: PrSummary | null = null;
+    let lastRefreshError: unknown = null;
+    for (let attempt = 0; attempt <= CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (attempt > 0) {
+        await delay(CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS[attempt - 1]!);
+        if (callerSignal()?.aborted) break;
+      }
+      try {
+        refreshed = await refreshOne(prId);
+        break;
+      } catch (error) {
+        lastRefreshError = error;
+        if (!isGithubNotFoundFailure(error) || callerSignal()?.aborted) break;
+      }
+    }
+    if (!refreshed) {
       const row = getRow(prId);
-      if (!isGithubRateLimitFailure(error) || !row) throw error;
-      logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      const tolerable = isGithubRateLimitFailure(lastRefreshError)
+        || isGithubNotFoundFailure(lastRefreshError)
+        || isGithubWideFailure(lastRefreshError);
+      if (!tolerable || !row) throw lastRefreshError;
+      if (isGithubRateLimitFailure(lastRefreshError)) {
+        logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      } else {
+        logger.warn("prs.create_refresh_fallback", {
+          prId,
+          prNumber,
+          error: getErrorMessage(lastRefreshError),
+        });
+      }
+      markHotRefresh([prId]);
       refreshed = rowToSummary(row);
     }
     const withStack = withGithubStackMembership(refreshed) ?? refreshed;
@@ -9736,8 +10016,12 @@ export function createPrService({
       normalizePrCreationStrategy(existingRow?.creation_strategy) ?? "pr_target";
 
     const currentBody = typeof pr?.body === "string" ? pr.body : "";
-    const linkedBody = applyIssuePrLinkage(currentBody, lane, primaryLinearLinkClosesOnMerge(lane));
-    const patchedBody = prDeeplinkFooterEnabledFor(repo.owner, repo.name, locator.number)
+    const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, locator.number);
+    const linkedBody = applyIssuePrLinkage(currentBody, lane, primaryLinearLinkClosesOnMerge(lane), {
+      includeAdeSections: includeAdeLink,
+      targetRepo: repo,
+    });
+    const patchedBody = includeAdeLink
       ? ensureAdeDeeplinkFooter(linkedBody, {
           repoOwner: repo.owner,
           repoName: repo.name,
@@ -9852,10 +10136,9 @@ export function createPrService({
   };
 
   const cleanupBranch = async (args: CleanupPrBranchArgs): Promise<CleanupPrBranchResult> => {
-    // Works without a local row: state and head branch come from GitHub when
-    // ADE has no row of its own. The local half of the cleanup is already
-    // guarded by a `show-ref` check, so a PR with no local branch simply
-    // deletes nothing locally.
+    // Works without a local row: state and head branch come from GitHub. The
+    // local half of the cleanup is already guarded by a `show-ref` check, so a
+    // PR with no local branch simply deletes nothing locally.
     const target = await resolvePrTarget(args.prId);
     const row = target.row;
     // Everything below runs `git` inside `projectRoot` and against its `origin`,
@@ -9866,17 +10149,18 @@ export function createPrService({
     if (!(await isSameRepoAfterRenames(target.repo, projectRepo))) {
       throw new Error("Branch cleanup only works on pull requests in this project's repository.");
     }
+    const pull = await fetchPr(target.repo, target.prNumber, { fresh: true }).catch(() => null);
+    if (!pull) throw new Error(`Couldn't read PR #${target.prNumber} from GitHub.`);
+    // A fork PR's head branch lives in someone else's repository. `target.repo`
+    // is the *base* repo, so deleting that branch name here would delete an
+    // unrelated same-named branch out of this repository instead. A lane's row
+    // has the branch name but not its repository, so it is asked about too.
+    if (!sameRepoHeadBranch(pull, target.repo)) {
+      throw new Error("This PR is from a fork, so its branch can't be cleaned up from here.");
+    }
     let state = row?.state ?? "";
     let headBranchRef = row?.head_branch ?? "";
     if (!row) {
-      const pull = await fetchPr(target.repo, target.prNumber, { fresh: true }).catch(() => null);
-      if (!pull) throw new Error(`Couldn't read PR #${target.prNumber} from GitHub.`);
-      // A fork PR's head branch lives in someone else's repository. `target.repo`
-      // is the *base* repo, so deleting that branch name here would delete an
-      // unrelated same-named branch out of this repository instead.
-      if (!rawPullHasSameRepoHead(pull, target.repo)) {
-        throw new Error("This PR is from a fork, so its branch can't be cleaned up from here.");
-      }
       state = toPrState({
         state: asString(pull?.state) || "open",
         draft: Boolean(pull?.draft),
@@ -9976,6 +10260,8 @@ export function createPrService({
      * the caller now has to ask.
      */
     deleteRemoteBranch?: boolean;
+    /** The PR as GitHub gave it, when the caller has it; read here otherwise. */
+    latestPull?: unknown;
     operationId?: string | null;
   }): Promise<{
     branchDeleted: boolean;
@@ -9988,7 +10274,6 @@ export function createPrService({
     }
     const repo: GitHubRepoRef = { owner: row.repo_owner, name: row.repo_name };
     const baseBranch = args.baseBranch ?? row.base_branch;
-    const headBranch = row.head_branch;
     let branchDeleted = false;
     let laneArchived = false;
 
@@ -10022,22 +10307,7 @@ export function createPrService({
       }
 
       if (args.deleteRemoteBranch) {
-        try {
-          await githubService.apiRequest({
-            method: "DELETE",
-            path: `/repos/${repo.owner}/${repo.name}/git/refs/heads/${headBranch}`
-          });
-          branchDeleted = true;
-        } catch (error) {
-          // 404-tolerant: if the branch was already deleted (e.g. by gh pr
-          // merge --delete-branch on a previous attempt), treat as success.
-          const msg = getErrorMessage(error);
-          if (msg.includes("404") || msg.toLowerCase().includes("not found")) {
-            branchDeleted = true;
-          } else {
-            logger.warn("prs.delete_branch_failed", { prId: row.id, headBranch, error: msg });
-          }
-        }
+        branchDeleted = await deleteMergedHeadBranchByCoords(repo, Number(row.github_pr_number), args.latestPull);
       }
 
       if (args.archiveLane) {
@@ -10222,9 +10492,13 @@ export function createPrService({
     return { success: true, mergeCommitSha: null };
   };
 
-  /** A fetched PR's head branch when it lives in `repo` itself; null for a fork. */
+  /**
+   * The head branch of a PR read from `repo`, when it lives in that repository
+   * itself; null for a fork, and for a head GitHub no longer names. The PR's own
+   * base is compared, so an origin with a renamed repo's old name still matches.
+   */
   const sameRepoHeadBranch = (pull: any, repo: GitHubRepoRef): string | null => {
-    if (!pull || !rawPullHasSameRepoHead(pull, repo)) return null;
+    if (!pull || !rawPullHasSameRepoHead(pull, rawPullBaseRepo(pull, repo) ?? repo)) return null;
     const headBranch = branchNameFromRef(asString(pull?.head?.ref));
     return headBranch && headBranch !== "HEAD" ? headBranch : null;
   };
@@ -10247,18 +10521,21 @@ export function createPrService({
   };
 
   /**
-   * Delete a just-merged PR's head branch on the remote, for a PR ADE holds no
-   * row for. Guarded on a same-repo head: a fork PR's branch name belongs to
-   * someone else's repository, and deleting it here would delete an unrelated
-   * same-named branch out of the base repo.
+   * Delete a just-merged PR's head branch on the remote. Guarded on a same-repo
+   * head: a fork PR's branch name belongs to someone else's repository, and
+   * deleting it here would delete an unrelated same-named branch out of the
+   * base repo. A PR GitHub does not answer for keeps its branch.
    */
   const deleteMergedHeadBranchByCoords = async (
     repo: GitHubRepoRef,
     prNumber: number,
+    latestPull?: unknown,
   ): Promise<boolean> => {
-    const pull = await fetchPr(repo, prNumber, { fresh: true }).catch(() => null);
+    const pull = latestPull ?? await fetchPr(repo, prNumber, { fresh: true }).catch(() => null);
     const headBranch = sameRepoHeadBranch(pull, repo);
-    return headBranch ? await deleteRemoteHeadBranch(repo, prNumber, headBranch) : false;
+    if (headBranch) return await deleteRemoteHeadBranch(repo, prNumber, headBranch);
+    logger.info("prs.delete_branch_skipped", { prNumber, reason: pull ? "fork_head" : "github_unreadable" });
+    return false;
   };
 
   /**
@@ -10275,6 +10552,7 @@ export function createPrService({
     mergeCommitSha: string | null,
     operationId: string,
     baseBranch: string,
+    latestPull: unknown,
   ): Promise<{ branchDeleted: boolean; laneArchived: boolean }> => {
     if (!target.row) {
       forgetActivityInputs(target.repo, target.prNumber);
@@ -10293,7 +10571,7 @@ export function createPrService({
       // `branchDeleted: false` unconditionally made that opt-in a silent no-op
       // for exactly the PRs this branch exists to support.
       const branchDeleted = args.deleteRemoteBranch
-        ? await deleteMergedHeadBranchByCoords(target.repo, target.prNumber)
+        ? await deleteMergedHeadBranchByCoords(target.repo, target.prNumber, latestPull)
         : false;
       try {
         operationService.finish({
@@ -10322,6 +10600,7 @@ export function createPrService({
       mergeCommitSha,
       archiveLane: Boolean(args.archiveLane),
       deleteRemoteBranch: Boolean(args.deleteRemoteBranch),
+      latestPull,
       operationId,
     });
     // GitHub merged the PR: this is the one point both merge paths reach.
@@ -10415,8 +10694,9 @@ export function createPrService({
     });
 
     let mergeBaseBranch = String(row?.base_branch ?? "").trim();
+    let latestPull: any = null;
     try {
-      const latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
+      latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
       const liveStackNumber = githubStackStore.parseMembership(latestPull?.stack)?.number ?? null;
       if (liveStackNumber) {
         return await githubStackMerge.land(target, args, liveStackNumber, op.operationId);
@@ -10473,7 +10753,7 @@ export function createPrService({
       });
 
       const mergeCommitSha = asString(merge.data?.sha) || null;
-      const cleanup = await finishSuccessfulMerge(target, args, mergeCommitSha, op.operationId, mergeBaseBranch);
+      const cleanup = await finishSuccessfulMerge(target, args, mergeCommitSha, op.operationId, mergeBaseBranch, latestPull);
 
       return {
         prId: args.prId,
@@ -10505,6 +10785,7 @@ export function createPrService({
             adminAttempt.mergeCommitSha,
             op.operationId,
             mergeBaseBranch,
+            latestPull,
           );
           return {
             prId: args.prId,
@@ -12774,11 +13055,36 @@ export function createPrService({
       return getForLane(laneId);
     },
 
-    /** `getForLane` for many lanes, with one read of the GitHub PR list. */
     getForLanes(laneIds: readonly string[]): Map<string, PrSummary | null> {
-      let projectionRows: GitHubPrProjectionRow[] | null = null;
-      const readOnce = () => (projectionRows ??= listUnmappedGithubProjectionRowsForDisplay());
-      return new Map(laneIds.map((laneId) => [laneId, getForLane(laneId, readOnce)] as const));
+      return getForLanes(laneIds);
+    },
+
+    /**
+     * Each lane's PRs with their chat links, for a computer that saves them
+     * before it rests: the PRs linked to the lane, and its current branch's PR
+     * when no lane holds that one. Stored rows only, no network.
+     */
+    listForLanes(laneIds: readonly string[]): Map<string, LanePullRequest[]> {
+      const lanes = new Map(laneIds.map((laneId) => [laneId, [] as PrSummary[]] as const));
+      for (const row of listRows()) {
+        if (!row.detached_at) lanes.get(row.lane_id)?.push(rowToSummary(row));
+      }
+      for (const [laneId, shown] of getForLanes(laneIds)) {
+        const prs = lanes.get(laneId);
+        if (shown && prs && !prs.some((pr) => pr.id === shown.id)) prs.push(shown);
+      }
+      // A seeded row copies the base repository as its head's, so it says nothing about a fork.
+      const headRepos = new Map(db.all<{ key: string; head: string | null }>(
+        `select ${GITHUB_PR_KEY_SQL} as key, head_repo_owner || '/' || head_repo_name as head
+           from github_pr_projections
+          where project_id = ? and coalesce(last_event_name, '') <> 'local_pull_request_row'
+            and github_pr_number in (select value from json_each(?))`,
+        [projectId, JSON.stringify([...lanes.values()].flat().map((pr) => pr.githubPrNumber))],
+      ).map((row) => [row.key, row.head]));
+      return new Map([...lanes].map(([laneId, prs]) => [laneId, withChatSessionLinks(prs).map((pr) => ({
+        ...pr,
+        headRepoFullName: headRepos.get(repoPrKey(pr.repoOwner, pr.repoName, pr.githubPrNumber)) ?? null,
+      }))]));
     },
 
     listAll(args: { laneId?: string } = {}): PrSummary[] {
@@ -13240,8 +13546,9 @@ export function createPrService({
      * action: the session id comes from the chat event, never from a caller.
      *
      * Nothing is linked on the command's word alone. GitHub must confirm the PR
-     * is in this project's repository, comes from that repository (no fork),
-     * and has the chat lane's current branch as its head. A PR the user
+     * is in this project's repository and has the chat lane's current branch as
+     * its head. A PR from a fork is linked only by the command that created it,
+     * never by a merge. A PR the user
      * unlinked from this chat, or unmapped from this lane, stays unlinked.
      * `github.autoMapByBranch` does not apply: that setting stops ADE guessing
      * a PR's lane from its branch, and this is the chat's own verified PR,

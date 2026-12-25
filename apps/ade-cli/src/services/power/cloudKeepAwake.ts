@@ -173,6 +173,10 @@ export const CLOUD_TYPING_KEEPS_AWAKE_MS = 5 * 60_000;
  * (`cloud.long_hold`), and once more when it ends. Reporting only: no limit.
  */
 const CLOUD_LONG_HOLD_MS = 3 * 60 * 60_000;
+/** A long hold by someone's use names this many of the calls that came most. */
+const LONG_HOLD_USES_NAMED = 3;
+/** `chat.sendMessage`, `terminal_input`: a name of DAEX's, never an id, a path or text. */
+const USE_NAME = /^(?=.{1,64}$)[A-Za-z_]+(?:\.[A-Za-z_]+)?$/;
 /** A command or turn this silent, with nothing typed, counts as idle. */
 export const CLOUD_UNTOUCHED_IDLE_MS = 60 * 60_000;
 /**
@@ -630,9 +634,10 @@ export type CloudKeepAwake = {
    * Another machine just did work here (a command, a chat send, a file copied
    * in; never a read). Short commands finish between pings, so without this a
    * machine someone works on through the relay looked idle and slept under
-   * them. Pings at once unless one went out within the interval.
+   * them. Pings at once unless one went out within the interval. `what` names
+   * the call (`chat.sendMessage`), so a long hold can say what kept it awake.
    */
-  noteUse(): Promise<void>;
+  noteUse(what?: string): Promise<void>;
   /**
    * Someone is typing in a chat of this machine. Counts as use (the machine
    * sleeps three minutes after the last keystroke) only within
@@ -789,6 +794,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
 
   /** The busy reasons of the last check: since when each has held, and whether its long hold was reported. */
   const heldReasons = new Map<string, { since: number; lastSeenAt: number; reported: boolean }>();
+  /** The calls counted as use while `in_use` holds, with how often each came. */
+  const usesInHold = new Map<string, number>();
+  const topUses = (): string => [...usesInHold].sort((a, b) => b[1] - a[1]).slice(0, LONG_HOLD_USES_NAMED)
+    .map(([what, count]) => `${what} ${count}`).join(", ");
   /** One check's reasons (none at a wake: every hold ended with the sleep). */
   const noteHeldReasons = (reasons: readonly string[], at: number): void => {
     // A hold file can hold any text, so the line names only the reasons DAEX knows.
@@ -800,12 +809,14 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         minutes: Math.round((held.lastSeenAt - held.since) / 60_000),
         ended,
         otherReasons: reasons.filter((other) => other !== reason).map(named),
+        ...(reason === "in_use" && usesInHold.size > 0 ? { uses: topUses() } : {}),
       });
     };
     for (const [reason, held] of heldReasons) {
       if (reasons.includes(reason)) continue;
       heldReasons.delete(reason);
       if (held.reported) report(reason, held, true);
+      if (reason === "in_use") usesInHold.clear();
     }
     for (const reason of reasons) {
       const held = heldReasons.get(reason);
@@ -1719,7 +1730,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (timer) clearInterval(timer);
       timer = null;
     },
-    async noteUse() {
+    async noteUse(what) {
       if (!enabled) return;
       // Synchronous, before the first await: the caller's door runs next.
       useEndsFreezeBeforeAsk();
@@ -1728,6 +1739,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (freeze || cloudFreezeRefusal(now())) return;
       usedSinceTick = true;
       workedSinceTick = true;
+      // Names of DAEX's own calls only: another machine sends this text.
+      if (what && USE_NAME.test(what) && (usesInHold.has(what) || usesInHold.size < 50)) usesInHold.set(what, (usesInHold.get(what) ?? 0) + 1);
       lastBusyAt = now();
       lastWorkAt = lastBusyAt;
       lastUseAt = lastBusyAt;

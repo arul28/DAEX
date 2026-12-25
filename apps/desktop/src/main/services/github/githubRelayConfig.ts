@@ -361,13 +361,10 @@ export async function fetchGitHubAppInstallationStatus(args: {
  * The whole installation check for one repository: ask for the App user token,
  * keep the reason when there is none, and fetch the status with both.
  *
- * The desktop GitHub service and its headless CLI twin ran identical copies of
- * this sequence, and the reason it must not be split back apart is the middle
- * step: the failure the token lookup produced is what the repo axis is ALLOWED
- * to say. A copy that drops it reports the relay's own 401 — "GitHub auth token
- * is required" — which blames the repository for a problem with ADE's
- * authorization. Only the repo, and how each caller reaches its own config,
- * differ between the two.
+ * Do not split the middle step out: the failure the token lookup produced is
+ * what the repo axis is ALLOWED to say. A copy that drops it reports the
+ * relay's own 401 — "GitHub auth token is required" — which blames the
+ * repository for a problem with ADE's authorization.
  */
 export async function fetchAppInstallationStatusForRepo(args: {
   repo: GitHubRepoRef | null;

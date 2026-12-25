@@ -514,12 +514,16 @@ export function requireAndroidExtrasSupport(plan: CliPlan & { kind: "execute" },
   const [call, ...rest] = plan.steps;
   if (!call) return plan;
   const params = call.params;
+  // The check below throws without its answer, so the step names its call for `commandStartsComputer`.
+  const { name, arguments: target } = record(typeof params === "function" ? null : params);
+  const { domain, action } = record(target);
   return {
     ...plan,
     steps: [
       listActionsStep("extrasSupport", ANDROID_EMULATOR_DOMAIN),
       {
         ...call,
+        ...(typeof name === "string" ? { calls: { name, ...(typeof domain === "string" ? { domain } : {}), ...(typeof action === "string" ? { action } : {}) } } : {}),
         params: (values: JsonObject) => {
           const known = records(record(values.extrasSupport).actions).some((entry) => entry.action === ANDROID_EXTRAS_ACTION);
           if (!known) {

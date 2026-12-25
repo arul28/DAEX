@@ -344,6 +344,9 @@
     "apps/desktop/src/main/services/git/git.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
+    "apps/desktop/src/main/services/github/desktopGithubService.ts": {
+      "ade-ui/no-cross-app-relative-import": 2
+    },
     "apps/desktop/src/main/services/github/githubGhAccountSync.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
@@ -354,7 +357,7 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/github/githubService.ts": {
-      "ade-ui/no-cross-app-relative-import": 3
+      "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/github/githubSessionEnv.ts": {
       "ade-ui/no-cross-app-relative-import": 1

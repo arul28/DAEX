@@ -108,6 +108,34 @@ describe("headless Linear credential service", () => {
     }
   });
 
+  it("follows a renewal and a sign-out that another process makes", async () => {
+    const adeDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-headless-linear-sibling-")), ".ade");
+    const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+    const signedIn = createHeadlessLinearCredentialService({ adeDir });
+    const sibling = createHeadlessLinearCredentialService({ adeDir });
+    signedIn.setOAuthToken({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: at(1) });
+    const reader = createHeadlessLinearCredentialService({ adeDir });
+    // The sibling spends the refresh token first, so Linear refuses the reader's exchange.
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      sibling.setOAuthToken({ accessToken: "access-2", refreshToken: "refresh-2", expiresAt: at(24 * 60) });
+      return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+    }));
+    try {
+      await reader.ensureFreshToken();
+      await signedIn.ensureFreshToken();
+      expect([reader.getToken(), signedIn.getToken()]).toEqual(["access-2", "access-2"]);
+      expect(reader.getRefreshToken()).toBe("refresh-2");
+
+      sibling.clearToken();
+      await reader.ensureFreshToken();
+      expect(reader.getToken()).toBeNull();
+      expect(reader.getStatus().tokenStored).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      fs.rmSync(path.dirname(adeDir), { recursive: true, force: true });
+    }
+  });
+
   it("A1: does not hydrate or change an environment Linear token", async () => {
     const previous = {
       adeLinearApi: process.env.ADE_LINEAR_API,

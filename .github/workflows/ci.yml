@@ -207,8 +207,8 @@ jobs:
           INPUTS_HASH: ${{ hashFiles('apps/desktop/package-lock.json', 'apps/ade-cli/package-lock.json', 'apps/desktop/tsconfig.json') }}
         run: |
           set -euo pipefail
-          desktop_ts="$(node -p 'require("./apps/desktop/node_modules/typescript/package.json").version')"
-          echo "prefix=tsc-desktop-v1-${RUNNER_OS}-ts${desktop_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          desktop_ts="$(node -p 'require("./apps/desktop/node_modules/typescript-native/package.json").version')"
+          echo "prefix=tsc-desktop-v2-${RUNNER_OS}-ts${desktop_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
           mkdir -p .tsbuildinfo
       # Only main saves build infos (the last step), so restore-keys can only
       # match a main commit's entry with the same inputs, the newest first.
@@ -220,10 +220,6 @@ jobs:
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
           restore-keys: ${{ steps.tsc_cache.outputs.prefix }}
       - name: "desktop: typecheck"
-        env:
-          # tsc on the desktop codebase sits near Node's default ~4GB heap;
-          # the lint script already needs --max-old-space-size=8192.
-          NODE_OPTIONS: --max-old-space-size=8192
         run: cd apps/desktop && npm run typecheck -- --incremental --tsBuildInfoFile "$GITHUB_WORKSPACE/.tsbuildinfo/desktop.tsbuildinfo"
       - name: Delete main's build info entries this save replaces
         id: prune_tsc
@@ -232,8 +228,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
         run: |
-          scripts/ci/prune-cache-entries.sh "tsc-desktop-v1-${RUNNER_OS}-" "$KEY"
-          scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
+          scripts/ci/prune-cache-entries.sh "tsc-desktop-v2-${RUNNER_OS}-" "$KEY"
+          # Only the current prefix should set the save decision.
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-desktop-v1-${RUNNER_OS}-" "tsc-desktop-v1-${RUNNER_OS}-none" || true
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
 
       - name: Save the desktop typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
@@ -264,8 +262,8 @@ jobs:
           INPUTS_HASH: ${{ hashFiles('apps/ade-cli/package-lock.json', 'apps/ade-cli/tsconfig.json') }}
         run: |
           set -euo pipefail
-          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript/package.json").version')"
-          echo "prefix=tsc-cli-v1-${RUNNER_OS}-ts${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript-native/package.json").version')"
+          echo "prefix=tsc-cli-v2-${RUNNER_OS}-ts${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
           mkdir -p .tsbuildinfo
       - name: Restore the ade-cli typecheck build info of main
         if: github.event_name == 'pull_request'
@@ -303,7 +301,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
-        run: scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "$KEY"
+        run: |
+          scripts/ci/prune-cache-entries.sh "tsc-cli-v2-${RUNNER_OS}-" "$KEY"
+          GITHUB_OUTPUT= scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "tsc-cli-v1-${RUNNER_OS}-none" || true
       - name: Save the ade-cli typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
         uses: actions/cache/save@v6
@@ -313,11 +313,6 @@ jobs:
 
   lint-desktop:
     runs-on: ubuntu-latest
-    # Deletes main's lint cache entries that its save replaces
-    # (scripts/ci/prune-cache-entries.sh).
-    permissions:
-      contents: read
-      actions: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -327,35 +322,7 @@ jobs:
         with:
           install-on-miss: "true"
       - run: cd apps/desktop && npm run test:lint-tooling
-      - name: Lint cache key
-        id: lint_cache
-        env:
-          INPUTS_HASH: ${{ hashFiles('apps/desktop/eslint.config.mjs', 'apps/desktop/eslint-rules/**', 'apps/desktop/scripts/lint-ratchet.mjs', 'apps/desktop/package-lock.json') }}
-        run: |
-          set -euo pipefail
-          echo "prefix=eslint-desktop-v1-${RUNNER_OS}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
-          mkdir -p .eslint-cache
-      - name: Restore desktop lint cache of main
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@v6
-        with:
-          path: .eslint-cache
-          key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
-          restore-keys: ${{ steps.lint_cache.outputs.prefix }}
-      - run: cd apps/desktop && npm run lint:ci -- --cache-file "$GITHUB_WORKSPACE/.eslint-cache/desktop.json"
-      - name: Delete main's lint cache entries this save replaces
-        id: prune_lint
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEY: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
-        run: scripts/ci/prune-cache-entries.sh "eslint-desktop-v1-${RUNNER_OS}-" "$KEY"
-      - name: Save desktop lint cache
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_lint.outputs.save != 'false'
-        uses: actions/cache/save@v6
-        with:
-          path: .eslint-cache
-          key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
+      - run: cd apps/desktop && npm run lint:ci
       # The iOS scene shell and the web client's scene headers are copies of
       # the scene document's one source; this fails when either has drifted.
       - run: node apps/desktop/scripts/generate-ios-scene-shell.mjs --check
@@ -363,6 +330,9 @@ jobs:
       - run: node apps/desktop/scripts/generate-ios-settings-catalog.mjs --check
       # The iPhone's per-message actions are a copy of the composer's table.
       - run: node apps/desktop/scripts/generate-ios-message-actions.mjs --check
+      # Generated SDK API/type docs require TypeScript from apps/desktop's
+      # node_modules, which the docs job intentionally skips; enforce it here.
+      - run: node scripts/generate-sdk-reference.mjs --check
 
   # The desktop and ade-cli suites run in shards. Each vitest.config.ts sets a
   # sequencer (scripts/ci/test-shards.mjs) that splits the files Vitest finds
@@ -404,6 +374,15 @@ jobs:
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
+      # Run generated-artifact checks once in shard 1 rather than via
+      # package.json pretest, so targeted local `npm --prefix apps/ade-cli run test -- <file>`
+      # invokes Vitest directly without spawning nested npm processes.
+      - name: "ade-cli: check tools manifest"
+        if: matrix.shard == 1
+        run: cd apps/ade-cli && npm run tools:manifest:check
+      - name: "ade-cli: check remote MCP app"
+        if: matrix.shard == 1
+        run: cd apps/ade-cli && npm run mcp-app:check
       - run: cd apps/ade-cli && npm test -- --shard=${{ matrix.shard }}/2
 
   # The five Cloudflare Workers in one job, with one step per check. Every
@@ -506,10 +485,6 @@ jobs:
       - name: Source NUL bytes
         if: ${{ !cancelled() }}
         run: node scripts/check-source-nul-bytes.mjs
-      # The four Workers' Sentry scrubbers and transient-failure helpers are files kept in four places.
-      - name: Worker Sentry scrubbers
-        if: ${{ !cancelled() }}
-        run: node scripts/check-worker-sentry-scrub.mjs
       # Every PostHog event a surface sends is in docs/analytics/tracking-plan.json,
       # every planned event is sent, and the dashboards only use sent events.
       - name: Analytics tracking plan
@@ -691,9 +666,11 @@ jobs:
   # linux-x64 still bundles, packages and smoke-tests it. The two macOS
   # targets held two of the account's five macOS slots on every PR.
   #
-  # Any doubt (a failed or empty diff) builds all five. Adding the label does
-  # not start a run: the next push runs with it (a re-run replays the old
-  # event and its old labels, so push -- an empty commit works).
+  # Any doubt (a failed or empty diff) builds all five. Adding the
+  # `runtime-binaries` label after the PR opens (including `daex prs create
+  # --label runtime-binaries`) starts `runtime-binaries-label.yml` right away
+  # without waiting for the next push; the next push brings all five targets
+  # under ci-pass here.
   #
   # The packaging files: the ade-cli manifest, lockfile, pnpm build allowlist
   # and tsup config (native modules, platform packages, externals); the
@@ -702,8 +679,8 @@ jobs:
   # probe-runtime-crsqlite,
   # verify-built-cli and the build-runtime-npm-packages list it imports, and
   # desktop's packaged-ade-cli-resources.cjs); the vendored per-target
-  # cr-sqlite and native helpers; the bundle-source helper tsup imports; and
-  # this workflow.
+  # cr-sqlite and native helpers; the bundle-source helper tsup imports; this
+  # workflow, `runtime-binaries.yml`, and `scripts/ci/runtime-binaries-matrix.sh`.
   runtime-binaries-gate:
     runs-on: ubuntu-latest
     outputs:
@@ -722,140 +699,16 @@ jobs:
           REF: ${{ github.ref }}
           HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'runtime-binaries') }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          entry() { printf '{"target":"%s","os":"%s","binary":"%s"}' "$1" "$2" "$3"; }
-          # A fixed Ubuntu, as release-core pins: native modules need the glibc of the image that built them.
-          linux_x64="$(entry linux-x64 ubuntu-24.04 ade-linux-x64)"
-          all="$(entry darwin-arm64 macos-15 ade-darwin-arm64),$(entry darwin-x64 macos-15-intel ade-darwin-x64),$linux_x64,$(entry linux-arm64 ubuntu-24.04-arm ade-linux-arm64),$(entry win32-x64 windows-latest ade-win32-x64.exe)"
-          pick() {
-            echo "matrix={\"include\":[$1]}" >> "$GITHUB_OUTPUT"
-            echo "$2"
-          }
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            pick "$all" "Event push: building all five targets."
-            exit 0
-          elif [[ "$EVENT_NAME" == "pull_request" && "$HAS_LABEL" == "true" ]]; then
-            pick "$all" "The pull request has the runtime-binaries label: building all five targets."
-            exit 0
-          elif ! changed="$(scripts/ci/changed-files.sh)" || [[ -z "$changed" ]]; then
-            # Also every dispatch that is not on a pins/* branch.
-            pick "$all" "No diff to gate $EVENT_NAME on $REF: building all five targets."
-            exit 0
-          fi
-          packaging="$(printf '%s\n' "$changed" | grep -E '^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|darwin-x64-macho-sea|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|\.github/workflows/ci\.yml$)' || true)"
-          if [[ -n "$packaging" ]]; then
-            pick "$all" "Packaging files changed: building all five targets."
-            printf '%s\n' "$packaging" | sed 's/^/  /'
-            exit 0
-          fi
-          pick "$linux_x64" "No packaging files changed: building linux-x64 only. Add the runtime-binaries label to build all five."
+        run: bash scripts/ci/runtime-binaries-matrix.sh
 
   build-runtime-binaries:
     needs: runtime-binaries-gate
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.runtime-binaries-gate.outputs.matrix) }}
-    # Deletes main's cache entries that its save replaces
-    # (scripts/ci/prune-cache-entries.sh).
     permissions:
       contents: read
       actions: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          check-latest: ${{ matrix.target == 'darwin-x64' }}
-
-      # npm's download cache for macOS/Windows only, restored on every run and
-      # saved only from main. Skip Linux: Linux npm ci takes ~15s cold while
-      # Linux X64 + ARM64 npm-dl caches consumed 2.24 GB of GitHub's 10 GB
-      # repo cache limit and helped evict main's iOS build caches.
-      - name: Locate npm download cache
-        id: npm_cache_dir
-        if: runner.os != 'Linux'
-        shell: bash
-        run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
-      - name: Restore npm download cache
-        id: npm_cache
-        if: runner.os != 'Linux'
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ steps.npm_cache_dir.outputs.dir }}
-          key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
-          restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
-
-      - uses: actions/setup-python@v7
-        if: runner.os == 'macOS'
-        with:
-          python-version: "3.11"
-
-      - name: Configure node-gyp Python
-        if: runner.os == 'macOS'
-        run: echo "PYTHON=$(python3 -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
-
-      - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
-
-      - name: Delete retired Linux npm download caches on main
-        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-none" || true
-
-      - name: Delete main's npm download entry this save replaces
-        id: prune_npm
-        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEY: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
-        run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "$KEY"
-
-      - name: Save npm download cache
-        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ steps.npm_cache_dir.outputs.dir }}
-          key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
-
-      - name: Build ADE runtime binary
-        env:
-          # Hosted macOS runners default to a ~2 GiB V8 heap, which tsup can
-          # exhaust while bundling on Node 24+ (seen on both darwin-x64 and
-          # darwin-arm64). Keep the build step sized at 4 GiB across targets.
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: cd apps/ade-cli && npm run build:static -- --target ${{ matrix.target }}
-
-      - name: Smoke test ADE runtime binary
-        shell: bash
-        run: |
-          apps/ade-cli/dist-static/${{ matrix.binary }} --version
-          archive="apps/ade-cli/dist-static/ade-${{ matrix.target }}.native.tar.gz"
-          archive_listing="$RUNNER_TEMP/ade-${{ matrix.target }}-native-files.txt"
-          tar -tzf "$archive" > "$archive_listing"
-          grep -q '^\./node_modules/' "$archive_listing"
-          if grep -Eq '^\./node_modules/@opencode/cli-(darwin|linux|windows)-' "$archive_listing"; then
-            echo "Unexpected duplicate OpenCode platform package in native runtime archive"
-            exit 1
-          fi
-          node apps/ade-cli/scripts/probe-runtime-crsqlite.mjs --archive "$archive" --target "${{ matrix.target }}"
-          # Android streaming on a standalone brain, every OS (package-native-deps.mjs).
-          grep -q '^\./android/scrcpy-server$' "$archive_listing"
-          grep -q '^\./android/scrcpy-LICENSE$' "$archive_listing"
-
-      - name: Upload ADE runtime binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: ade-runtime-${{ matrix.target }}
-          path: |
-            apps/ade-cli/dist-static/${{ matrix.binary }}
-            apps/ade-cli/dist-static/ade-${{ matrix.target }}.native.tar.gz
-          if-no-files-found: error
-          compression-level: 0
+    uses: ./.github/workflows/runtime-binaries.yml
+    with:
+      matrix: ${{ needs.runtime-binaries-gate.outputs.matrix }}
 
   # The Linux lane-screen helper (Rust). Nothing else builds or tests it at PR
   # time, so a PR that touches it gets one build and a ping smoke test; every

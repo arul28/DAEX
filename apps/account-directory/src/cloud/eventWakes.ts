@@ -25,6 +25,7 @@ import { connectionScopesOf } from "./repositoryAddresses";
 import { isMeteredStatus } from "./plans";
 import { CloudProviderError } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure, takeRequest, type CloudEnv, type ComputerRow } from "./store";
+import { constantTimeEqual } from "../../../worker-common/src/crypto";
 
 /**
  * Wakes from events: a resting cloud computer names the event topics it acts
@@ -300,17 +301,7 @@ export function presentsEventWakeSecret(request: Request, env: { CLOUD_EVENT_WAK
   const expected = env.CLOUD_EVENT_WAKE_SECRET?.trim();
   if (!expected) return null;
   const presented = request.headers.get(CLOUD_EVENT_WAKE_HEADER)?.trim() ?? "";
-  return presented !== "" && sameSecret(presented, expected);
-}
-
-/** Constant time: the secret's length is public, its bytes are not. */
-function sameSecret(presented: string, expected: string): boolean {
-  const left = new TextEncoder().encode(presented);
-  const right = new TextEncoder().encode(expected);
-  if (left.length !== right.length) return false;
-  let diff = 0;
-  for (let index = 0; index < left.length; index += 1) diff |= left[index]! ^ right[index]!;
-  return diff === 0;
+  return presented !== "" && constantTimeEqual(presented, expected);
 }
 
 export function isInternalEventWakeRequest(path: string): boolean {

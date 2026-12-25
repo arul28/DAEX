@@ -15,6 +15,7 @@ import { AppleDeviceAttachedNotDeletableError } from "./appleDeviceErrors";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { APPLE_LANE_DEVICE_BUSY_CODE, isAdeOwnedLaneDevice } from "../../../shared/types/iosSimulator";
 import type { LaneDeviceRegistry } from "./laneDeviceRegistry";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * A lane giving up its device: detach, delete, a takeover, and the picker's
@@ -83,8 +84,6 @@ export type LaneDeviceLifecycleDeps<R extends LifecycleLaneRuntime> = {
 };
 
 export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: LaneDeviceLifecycleDeps<R>) {
-  const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
   /**
    * End a lane's hold on its device and leave the simulator's power alone.
    *
@@ -104,7 +103,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
       deps.logger.debug("apple.lane_release_shutdown_failed", {
         laneId: device.laneId,
         udid: device.udid,
-        error: errorText(error),
+        error: errorMessage(error),
       });
     });
     if (runtime.hub?.getDeviceSession()?.deviceUdid === device.udid) {
@@ -118,7 +117,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
         deps.logger.debug("apple.lane_release_close_device_failed", {
           laneId: device.laneId,
           udid: device.udid,
-          error: errorText(error),
+          error: errorMessage(error),
         });
       });
     }
@@ -382,7 +381,7 @@ export function createLaneDeviceLifecycle<R extends LifecycleLaneRuntime>(deps: 
           // The registry powers it off before the delete.
           shutdownDevice: false,
         }).catch((error: unknown) => {
-          deps.logger.debug("apple.delete_installed_close_device_failed", { udid, error: errorText(error) });
+          deps.logger.debug("apple.delete_installed_close_device_failed", { udid, error: errorMessage(error) });
         });
       }
     }

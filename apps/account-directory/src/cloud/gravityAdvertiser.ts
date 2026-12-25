@@ -51,7 +51,7 @@ import {
   sanitizeGravityAttribution,
   type GravityAttribution,
 } from "../../../desktop/src/shared/gravityAttribution";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { CLOUD_PATHS } from "./contract";
 import { fail } from "./http";
 import type { CloudWaitUntil } from "./analytics";

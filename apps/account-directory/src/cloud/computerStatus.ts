@@ -260,8 +260,8 @@ export async function recordActivity(
   const openTerminals = report.openTerminals ?? null;
   const resourcesJson = report.resources ? JSON.stringify(report.resources) : null;
   const saved = await env.DB.prepare(`
-    insert into cloud_computer_activity (instance_id, busy, idle_since, sleeps_at, running_agents, reported_at, open_terminals, resources_json)
-    values (?, ?, ?, ?, ?, ?, ?, ?)
+    insert into cloud_computer_activity (instance_id, busy, idle_since, sleeps_at, running_agents, reported_at, open_terminals, resources_json, agents_quiet_since)
+    values (?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(instance_id) do update set
       busy = excluded.busy,
       idle_since = excluded.idle_since,
@@ -269,9 +269,12 @@ export async function recordActivity(
       running_agents = excluded.running_agents,
       reported_at = excluded.reported_at,
       open_terminals = excluded.open_terminals,
-      resources_json = excluded.resources_json
+      resources_json = excluded.resources_json,
+      agents_quiet_since = case when excluded.running_agents > 0 then null
+        else coalesce(cloud_computer_activity.agents_quiet_since, excluded.reported_at) end
     where excluded.reported_at >= cloud_computer_activity.reported_at
-  `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt, openTerminals, resourcesJson).run();
+  `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt, openTerminals, resourcesJson,
+    report.runningAgents > 0 ? null : report.reportedAt).run();
   const kept = (saved.meta?.changes ?? 0) > 0;
   if (kept && report.drive && isMacRow(computer)) await recordMacLiveDrive(env, instanceId, report.drive, now);
   forgetStatus(env, instanceId, waitUntil);

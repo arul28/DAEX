@@ -16,16 +16,7 @@ import { createCredentialProvenanceStore } from "../../../shared/credentialProve
 import { isRecord, getErrorMessage, isEnoentError } from "../shared/utils";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { findProjectHome } from "../projects/projectHome";
-import {
-  LINEAR_REFRESH_OWNER_RECHECK_MS,
-  linearInvalidGrantLikelyStaleRotation,
-  linearTokenNeedsRefresh,
-  refreshLinearOAuthAccessToken,
-} from "./linearTokenRefresh";
-import {
-  LinearOAuthRefreshLockTimeoutError,
-  withLinearOAuthRefreshLock,
-} from "./linearOAuthRefreshLock";
+import { createLinearTokenRefresher } from "./linearTokenRefresher";
 import { writeFileAtomic } from "../state/durableFile";
 
 // Bundled OAuth client ID — ships with ADE so users get "Sign in with Linear"
@@ -104,8 +95,6 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
   const oauthClientPath = path.join(secretsDir, OAUTH_CLIENT_FILE);
   const importSentinelPath = path.join(secretsDir, IMPORT_SENTINEL);
   const credentialStore = args.credentialStore ?? null;
-  /** Until when another machine is known to own the refresh grant (see LINEAR_REFRESH_OWNER_RECHECK_MS). */
-  let refreshOwnedElsewhereUntilMs = 0;
 
   const unlinkIfExists = (filePath: string): void => {
     try {
@@ -461,8 +450,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     source: CredentialProvenance = deviceCredentialProvenance(),
     refreshSource: CredentialProvenance = source,
   ): void => {
-    // A new or cleared sign-in can move the refresh grant; ask again.
-    refreshOwnedElsewhereUntilMs = 0;
+    tokenRefresher.forgetOtherOwner();
     if (credentialStore) {
       persistMachineTokenLocally(record, source, refreshSource);
       unlinkIfExists(tokenPath);
@@ -707,137 +695,33 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     return null;
   }
 
-  // Refresh the OAuth access token via grant_type=refresh_token when it is at or
-  // near expiry (Linear tokens expire ~24h after sign-in). Concurrent callers
-  // share one in-flight refresh. No-op for manual tokens / API keys (they don't
-  // expire) and when no refresh token is stored.
-  let refreshInFlight: Promise<void> | null = null;
-
-  const ensureFreshToken = async (opts?: { force?: boolean }): Promise<void> => {
-    const stored = getStoredToken();
-    if (!stored || stored.authMode !== "oauth" || !stored.refreshToken) return;
-    if (!opts?.force && !linearTokenNeedsRefresh(stored.expiresAt, Date.now())) return;
-    // A forced refresh follows a 401, which is worth asking the vault about again.
-    if (!opts?.force && Date.now() < refreshOwnedElsewhereUntilMs) return;
-    if (refreshInFlight) {
-      await refreshInFlight;
-      return;
-    }
-    const client = readOAuthClientCredentials();
-    if (!client) return;
-    const refreshToken = stored.refreshToken;
-    refreshInFlight = (async () => {
-      const accountCredential = toAccountCredential(stored);
-      const plan = accountCredential
-        ? await accountSync.planRefresh(accountCredential)
-        : { renew: true, publish: false };
-      if (!plan.renew) {
-        refreshOwnedElsewhereUntilMs = Date.now() + LINEAR_REFRESH_OWNER_RECHECK_MS;
+  const tokenRefresher = createLinearTokenRefresher({
+    logger: args.logger,
+    accountSync,
+    fetchImpl: args.fetchImpl,
+    store: {
+      read: () => toAccountCredential(getStoredToken()),
+      reload: () => {
         invalidateCache();
-        args.logger?.info("linear_sync.oauth_refresh_skipped_other_owner", {});
-        return;
-      }
-      const performRefresh = async (tokenToRefresh: string): Promise<void> => {
-        // The exchange spends the stored refresh token, so it waits for a free store before and after.
-        if (credentialStore?.waitUntilWritable && !(await credentialStore.waitUntilWritable(MACHINE_REFRESH_TOKEN_KEY))) {
-          args.logger?.warn("linear_sync.oauth_refresh_store_busy", {});
-          return;
-        }
-        const result = await refreshLinearOAuthAccessToken({
-          refreshToken: tokenToRefresh,
-          clientId: client.clientId,
-          clientSecret: client.clientSecret,
-          fetchImpl: args.fetchImpl,
-        });
-        if (result.ok) {
-          const renewed: StoredLinearToken = {
-            token: result.accessToken,
-            authMode: "oauth",
-            refreshToken: result.refreshToken ?? tokenToRefresh,
-            expiresAt: result.expiresAt,
-            // The exchange with this client went through: the grant is proven to be its.
-            clientId: client.clientId,
-          };
-          await credentialStore?.waitUntilWritable?.(MACHINE_REFRESH_TOKEN_KEY);
-          persistToken(renewed, undefined, undefined, { publish: false });
-          invalidateCache();
-          // The owner publishes each turn before the lock opens, so a sibling
-          // process here (or another machine) reads it instead of exchanging.
-          const shared = toAccountCredential(renewed);
-          if (plan.publish && shared) await accountSync.publishNow(shared);
-          args.logger?.info("linear_sync.oauth_token_refreshed", {
-            expiresAt: result.expiresAt,
-          });
-          return;
-        }
-        if (result.invalidGrant) {
-          invalidateCache();
-          const reread = getStoredToken();
-          if (
-            linearInvalidGrantLikelyStaleRotation({
-              attemptedRefreshToken: tokenToRefresh,
-              rereadRefreshToken: reread?.refreshToken,
-              rereadExpiresAt: reread?.expiresAt,
-              trustFreshExpiresAt: !opts?.force,
-            })
-          ) {
-            args.logger?.info("linear_sync.oauth_refresh_rotated_elsewhere", {
-              status: result.status,
-              message: result.message,
-            });
-            return;
-          }
-          // Only the owner of a shared grant may say it is dead everywhere.
-          persistToken(null, undefined, undefined, { publish: plan.publish });
-          invalidateCache();
-          args.logger?.warn("linear_sync.oauth_refresh_invalid_grant", {
-            status: result.status,
-            message: result.message,
-          });
-          return;
-        }
-        args.logger?.warn("linear_sync.oauth_refresh_failed", {
-          status: result.status,
-          message: result.message,
-        });
-      };
-
-      if (credentialStore) {
-        try {
-          await withLinearOAuthRefreshLock(secretsDir, async () => {
-            invalidateCache();
-            const latest = getStoredToken();
-            if (
-              !latest
-              || latest.authMode !== "oauth"
-              || !latest.refreshToken
-              || (!opts?.force && !linearTokenNeedsRefresh(latest.expiresAt, Date.now()))
-            ) {
-              return;
-            }
-            const latestCredential = toAccountCredential(latest);
-            if (latestCredential && await accountSync.adoptNewerTurn(latestCredential)) return;
-            await performRefresh(latest.refreshToken);
-          });
-        } catch (error: unknown) {
-          if (!(error instanceof LinearOAuthRefreshLockTimeoutError)) throw error;
-          args.logger?.warn("linear_sync.oauth_refresh_lock_timeout", {
-            message: error.message,
-          });
-        }
-        return;
-      }
-      await performRefresh(refreshToken);
-    })().finally(() => {
-      refreshInFlight = null;
-    });
-    await refreshInFlight;
-  };
+        return toAccountCredential(getStoredToken());
+      },
+      readClient: readOAuthClientCredentials,
+      waitUntilWritable: async () => await credentialStore?.waitUntilWritable?.(MACHINE_REFRESH_TOKEN_KEY) ?? true,
+      lockDir: credentialStore ? secretsDir : null,
+      saveRenewed: (record) => {
+        persistToken(record, undefined, undefined, { publish: false });
+        invalidateCache();
+      },
+      saveRevoked: ({ publish }) => {
+        persistToken(null, undefined, undefined, { publish });
+        invalidateCache();
+      },
+    },
+  });
 
   const hydrateFromVault = async (): Promise<void> => {
     await accountSync.hydrate();
-    // An adopted or republished connection can change who renews; ask again.
-    refreshOwnedElsewhereUntilMs = 0;
+    tokenRefresher.forgetOtherOwner();
   };
 
   return {
@@ -982,7 +866,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
       return credentials?.clientId === BUNDLED_LINEAR_OAUTH_CLIENT_ID ? "ade-app" : "custom";
     },
 
-    ensureFreshToken,
+    ensureFreshToken: tokenRefresher.ensureFresh,
     hydrateFromVault,
   };
 }

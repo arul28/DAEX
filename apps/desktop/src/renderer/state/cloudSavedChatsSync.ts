@@ -7,7 +7,7 @@
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
 import { findMachineProject, remoteProjectBindingKey } from "../../shared/projectIdentity";
 import type { CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cloudSavedChats";
-import type { CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
+import type { CloudLaneOverview, CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import type { LaneSummary } from "../../shared/types/lanes";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
@@ -23,6 +23,7 @@ import { sameMachineKey } from "../../shared/machineAddress";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { sameRepositoryNow } from "./accountProjectListStore";
 import { projectPinOnMachine } from "../lib/machineConnect";
+import { reconcileRowsByKey } from "../lib/stableIdentity";
 import { MachineConnectError } from "../../shared/machineAddress";
 import { adeCloudEnabled } from "./cloudAccess";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
@@ -50,6 +51,7 @@ import {
 import { sendThroughAdeCloudQueue } from "./adeCloudChatQueue";
 import { startAdeCloudRestingReads } from "./adeCloudRestingReads";
 import { isSavedTerminalSession, savedTerminalSession } from "./cloudSavedTerminals";
+import { prRowKey, savedLanePrs } from "./savedPullRequests";
 import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
@@ -928,6 +930,21 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         });
       }
     }
+    // Last, over every slice above: the branch and the pull requests the
+    // account knows of each resting lane. A computer that is live here has its own.
+    const restingLanesByMachineId = new Map<string, CloudLaneOverview[]>();
+    for (const lane of overview?.lanes ?? []) {
+      const machineKey = lane.machineKey;
+      if (!machineKey || deletedAfter(startTick, lane.laneId)) continue;
+      const connection = connectionFor(context.connections, machineKey, lane.computer?.instanceId ?? lane.withoutComputer?.formerInstanceId ?? null);
+      if (liveHere(connection)) continue;
+      for (const machineId of [`${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`, ...(connection ? [connection.target.id] : [])]) {
+        const lanes = restingLanesByMachineId.get(machineId);
+        if (lanes) lanes.push(lane);
+        else restingLanesByMachineId.set(machineId, [lane]);
+      }
+    }
+    for (const [machineId, lanes] of restingLanesByMachineId) addRestingLaneFacts(machineId, lanes, overview?.git ?? []);
     replaceSavedChatLocations(nextLocations);
     const staleSynthetic = Object.keys(store.crossMachineLanesByMachineId)
       .filter((machineId) => isSavedChatsMachineId(machineId) && !keptSyntheticIds.has(machineId));
@@ -971,6 +988,44 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
   }
 }
 
+/**
+ * Puts the account's facts of these resting lanes on their computer's slice: the
+ * branch of each lane row made from saved data (a saved chat names none, and a
+ * pull request matches its lane by branch), and the lanes' pull requests. One
+ * pass and at most one merge per computer, and none when nothing changed.
+ */
+function addRestingLaneFacts(machineId: string, lanes: readonly CloudLaneOverview[], git: CloudProjectOverview["git"]): void {
+  const store = rootAppStoreApi.getState();
+  const slice = store.crossMachineLanesByMachineId[machineId];
+  if (!slice) return;
+  const listed = new Set(slice.lanes.map((lane) => lane.id));
+  const factsByLaneId = new Map(lanes.filter((lane) => listed.has(lane.laneId)).map((lane) => [lane.laneId, lane] as const));
+  if (factsByLaneId.size === 0) return;
+  const nextLanes = slice.lanes.map((lane) => {
+    const branch = factsByLaneId.get(lane.id)?.branch;
+    // A row its computer sent has a worktree, and its own branch.
+    if (!branch || lane.worktreePath) return lane;
+    const branchRef = `refs/heads/${branch}`;
+    return lane.branchRef === branchRef ? lane : { ...lane, branchRef };
+  });
+  const projectId = slice.projectId ?? (slice.binding?.kind === "remote" ? slice.binding.projectId : "");
+  const nextPrs = reconcileRowsByKey(slice.prs, [
+    ...slice.prs.filter((pr) => !factsByLaneId.has(pr.laneId)),
+    ...[...factsByLaneId.values()].flatMap((lane) => {
+      const saved = git.find((row) => row.laneId === lane.laneId && sameMachineKey(row.machineKey, lane.machineKey));
+      return savedLanePrs(lane, slice.prs, { projectId, savedAt: saved ? new Date(saved.checkedAt).toISOString() : null });
+    }),
+  ], prRowKey);
+  const lanesChanged = nextLanes.some((lane, index) => lane !== slice.lanes[index]);
+  if (!lanesChanged && nextPrs === slice.prs) return;
+  store.mergeCrossMachineLanes({
+    machineId,
+    machineName: slice.machineName,
+    ...(lanesChanged ? { lanes: nextLanes } : {}),
+    ...(nextPrs !== slice.prs ? { prs: nextPrs } : {}),
+  });
+}
+
 /** The project's ADE Cloud overview from the account, or null (an older server or ADE, or a failed read). */
 async function readProjectOverview(projectKey: string | null): Promise<CloudProjectOverview | null> {
   const read = window.ade?.adeCloud?.projectOverview;
@@ -1005,7 +1060,8 @@ function savedLaneColors(
 
 /**
  * The one lane an ADE Cloud lane computer holds, as a row while the computer
- * can't answer. Keeps the row's first-seen time so the list does not reorder.
+ * can't answer. Keeps the row's branch, and its first-seen time so the list
+ * does not reorder.
  */
 function laneComputerLane(computer: { laneId: string; laneName: string; laneColor?: string | null }, previous: LaneSummary | undefined): LaneSummary {
   return {
@@ -1013,7 +1069,7 @@ function laneComputerLane(computer: { laneId: string; laneName: string; laneColo
     name: computer.laneName,
     laneType: "worktree",
     baseRef: "",
-    branchRef: "",
+    branchRef: previous?.branchRef ?? "",
     worktreePath: "",
     isEditProtected: false,
     status: { dirty: false, ahead: 0, behind: 0, remoteBehind: -1, rebaseInProgress: false },

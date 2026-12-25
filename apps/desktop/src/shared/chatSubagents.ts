@@ -12,6 +12,7 @@ import {
 import { modelMentionEffortLabel } from "./modelMentions";
 import { resolveModelDescriptor } from "./modelRegistry";
 import { humanizeAgentIdentity } from "./agentIdentity";
+import { isRecord } from "./guards";
 
 export type SubagentSnapshot = {
   id: string;
@@ -157,11 +158,6 @@ export function isUntrueSubagentEvent(
 
 const MAX_WORKFLOW_AGENT_ENTRIES = 300;
 const MAX_WORKFLOW_PHASE_ENTRIES = 50;
-// The main-process preview clip keeps 240 source characters and appends one
-// ellipsis character, so the stored boundary is one character wider.
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 function isFiniteNonNegativeNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;

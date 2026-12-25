@@ -20,12 +20,11 @@ import { spawnAsync } from "./childProcessTree";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { containsSecretToken, redactSecretTokens } from "../../../shared/secretTokenShapes";
 import { existingFileMode, writeFileAtomic } from "../state/durableFile";
+import { isRecord, readRecord } from "../../../shared/guards";
 
 // ── Type guards ─────────────────────────────────────────────────────
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
+export { isRecord, readRecord as asRecord };
 
 // ── Coercion helpers ────────────────────────────────────────────────
 
@@ -47,9 +46,7 @@ export function nowIso(): string {
 
 // ── Error handling ──────────────────────────────────────────────────
 
-export function getErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
+export { errorMessage as getErrorMessage } from "../../../shared/runtimeErrors";
 
 export function isEnoentError(error: unknown): boolean {
   return error != null && typeof error === "object" && "code" in error && (error as { code: unknown }).code === "ENOENT";
@@ -1464,11 +1461,6 @@ export function evictOldestSetEntries<T>(set: Set<T>, maxSize: number): void {
 export function isEnvFlagOff(value: string | null | undefined): boolean {
   const normalized = value?.trim().toLowerCase();
   return normalized === "0" || normalized === "false" || normalized === "off" || normalized === "no";
-}
-
-/** The record when `value` is a plain object, else null. */
-export function asRecord(value: unknown): Record<string, unknown> | null {
-  return isRecord(value) ? value : null;
 }
 
 /** A finite number, or null for anything else (NaN, Infinity, strings). */

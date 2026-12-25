@@ -151,6 +151,29 @@ export function usePaneOffScreen(ref: RefObject<Element | null>, options: { park
 }
 
 /**
+ * True while `element` (the state a ref callback sets) is not on screen, a
+ * parked surface included. For a pane that must read nothing while hidden:
+ * `usePaneOffScreen` says "on screen" until its observer reports, and a chat
+ * that mounts parked would send one read in that time. This one is right from
+ * the first render: true until the element mounts, then whether its surface is
+ * parked, then what the observer says.
+ */
+export function useElementOffScreen(element: Element | null): boolean {
+  const [seen, setSeen] = useState<{ element: Element; offScreen: boolean } | null>(null);
+  useEffect(() => {
+    if (!element || typeof IntersectionObserver !== "function") return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry) setSeen({ element, offScreen: !entry.isIntersecting });
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+  if (!element) return true;
+  return seen?.element === element ? seen.offScreen : isInParkedSurface(element);
+}
+
+/**
  * Calls `onHidden` when the element in `ref` goes off screen because its
  * surface was parked (another app tab or project tab is showing) or hidden.
  * For anything that floats in a viewport layer outside its surface (a popover,

@@ -2,41 +2,32 @@
   "version": 1,
   "files": {
     "apps/account-directory/src/updates/updates.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1918
     },
     "apps/account-directory/test/accountModelFavorites.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/account-directory/test/cloudAccount.test.ts": {
-      "no-kitchen-sink-test": 32
+      "no-kitchen-sink-test": 17319
     },
     "apps/account-directory/test/directory.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1938
     },
-    "apps/account-directory/test/machineWipes.test.ts": {
+    "apps/account-directory/test/welcomeEmail.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/account-directory/test/modelRegistryContract.test.ts": {
+    "apps/ade-cli/scripts/bundle-packages-gate.test.mjs": {
       "no-splinter-test-file": 1
     },
-    "apps/account-directory/test/musicDeveloperToken.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/account-directory/test/trustedOrigin.test.ts": {
+    "apps/ade-cli/scripts/native-archive-verification.test.mjs": {
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/adeRpcServer.test.ts": {
-      "no-kitchen-sink-test": 8
+      "no-kitchen-sink-test": 5485
     },
     "apps/ade-cli/src/cli.test.ts": {
       "no-wall-clock-sleep": 3,
-      "no-kitchen-sink-test": 4
-    },
-    "apps/ade-cli/src/cliChatLocate.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/ade-cli/src/cliDevices.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 3018
     },
     "apps/ade-cli/src/cliLedger.test.ts": {
       "no-splinter-test-file": 1
@@ -44,53 +35,33 @@
     "apps/ade-cli/src/cliRemoteFolder.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/commands/accountDeviceSignIn.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/ade-cli/src/lib/brainVersionSkew.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/lib/jsonRpcClient.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/ade-cli/src/lib/liveRuntimeActions.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/lib/sdkWorkerLoader.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/multiProjectRpcServer.test.ts": {
-      "no-kitchen-sink-test": 1
-    },
-    "apps/ade-cli/src/sentry/brainRestartLoop.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 2000
     },
     "apps/ade-cli/src/serviceManager/common.test.ts": {
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2254
     },
     "apps/ade-cli/src/serviceManager/installWindows.test.ts": {
       "no-wall-clock-sleep": 7,
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 2553
     },
     "apps/ade-cli/src/services/account/accountAuthService.test.ts": {
-      "no-kitchen-sink-test": 5
+      "no-kitchen-sink-test": 4000
     },
     "apps/ade-cli/src/services/account/accountMachinePublisherService.test.ts": {
-      "no-kitchen-sink-test": 4
+      "no-kitchen-sink-test": 3004
     },
     "apps/ade-cli/src/services/account/cloudActivityReporter.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/account/cloudHeadlessApproval.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/account/crossMachineLive.manual.test.ts": {
-      "no-wall-clock-sleep": 3
-    },
-    "apps/ade-cli/src/services/account/machineBridge.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/ade-cli/src/services/account/machineRemovalRequest.test.ts": {
+      "no-wall-clock-sleep": 3,
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/account/removedAccountCleanup.test.ts": {
@@ -99,24 +70,15 @@
     "apps/ade-cli/src/services/bots/botHostRouter.test.ts": {
       "no-wall-clock-sleep": 1
     },
-    "apps/ade-cli/src/services/cloudChats/cloudChatRestore.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/credentials/credentialStore.test.ts": {
       "no-wall-clock-sleep": 6,
-      "no-kitchen-sink-test": 1
-    },
-    "apps/ade-cli/src/services/github/cloudGitIdentity.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 1677
     },
     "apps/ade-cli/src/services/github/savedGithubHeaderCleanup.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/linear/headlessLinearCredentialService.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/power/power.test.ts": {
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 2999
     },
     "apps/ade-cli/src/services/projects/claudeKeychainCarry.test.ts": {
       "no-splinter-test-file": 1
@@ -125,25 +87,19 @@
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/projects/projectScope.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1867
     },
     "apps/ade-cli/src/services/proxy/cliProxyApiManagement.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/push/pushPublisherService.test.ts": {
-      "no-kitchen-sink-test": 1
-    },
-    "apps/ade-cli/src/services/remoteMcp/remoteMcpCommandPolicy.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 1763
     },
     "apps/ade-cli/src/services/remoteMcp/remoteMcpContextBudget.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/runtime/compileCachePrune.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/ade-cli/src/services/runtime/localBrainUpdateAnnouncement.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/runtime/localIpcListenOptions.test.ts": {
       "no-splinter-test-file": 1
@@ -161,15 +117,9 @@
     "apps/ade-cli/src/services/sync/expoMetroTunnelHost.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/sync/hostInstanceGuard.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/ade-cli/src/services/sync/laneShareGuestRouter.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/sync/syncHostService.test.ts": {
       "no-wall-clock-sleep": 16,
-      "no-kitchen-sink-test": 21
+      "no-kitchen-sink-test": 11985
     },
     "apps/ade-cli/src/services/sync/syncHostStartupLoop.test.ts": {
       "no-wall-clock-sleep": 1
@@ -186,6 +136,15 @@
     "apps/ade-cli/src/stdioRpcDaemon.test.ts": {
       "no-wall-clock-sleep": 1
     },
+    "apps/desktop/native/ADEDesktopDriver/Tests/ADEDesktopDriverCoreTests/PermissionRequestTests.swift": {
+      "no-splinter-test-file": 1
+    },
+    "apps/desktop/native/ADEDesktopDriver/Tests/ADEDesktopDriverCoreTests/VirtualDisplayLiveTests.swift": {
+      "no-ios-ui-or-sleep-test": 5
+    },
+    "apps/desktop/scripts/windows-release-contract.test.mjs": {
+      "no-source-file-read": 8
+    },
     "apps/desktop/src/main/saveWindowDraftsBeforeQuit.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -201,29 +160,15 @@
     "apps/desktop/src/main/services/adeCloud/cloudLaneLaunchService.test.ts": {
       "no-wall-clock-sleep": 3
     },
-    "apps/desktop/src/main/services/adeCloud/cloudLaunchFileCopies.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/adeCloud/cloudPhoneNomacTunnel.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/adeCloud/cloudPhoneService.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-wall-clock-sleep": 1,
+      "no-kitchen-sink-test": 1525
     },
     "apps/desktop/src/main/services/ai/grokPermissionPreflight.test.ts": {
       "no-wall-clock-sleep": 1
     },
-    "apps/desktop/src/main/services/ai/providerMachineSettings.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/ai/providerStatusProbe.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/desktop/src/main/services/android/androidMachinePreferences.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/android/androidMemoryGuard.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/android/androidScreenshot.test.ts": {
       "no-splinter-test-file": 1
@@ -232,14 +177,14 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/apple/applePlanResolver.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1601
     },
     "apps/desktop/src/main/services/attention/attentionAccountCoordinator.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/automations/automationService.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1832
     },
     "apps/desktop/src/main/services/automations/automationSessionTriggers.test.ts": {
       "no-wall-clock-sleep": 5
@@ -249,92 +194,89 @@
     },
     "apps/desktop/src/main/services/builtInBrowser/builtInBrowserService.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 5
+      "no-kitchen-sink-test": 4000
     },
     "apps/desktop/src/main/services/chat/acpHost/acpDialects/antigravityWorkflowWork.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/chat/acpHost/acpHost.test.ts": {
-      "no-kitchen-sink-test": 3
-    },
-    "apps/desktop/src/main/services/chat/acpHost/acpProbeSession.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 3000
     },
     "apps/desktop/src/main/services/chat/acpHost/acpTelemetry.test.ts": {
       "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/chat/agentChatServiceAcpRuntime.test.ts": {
       "no-wall-clock-sleep": 5,
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1984
     },
     "apps/desktop/src/main/services/chat/agentChatServiceClaudeStreams.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 2950
     },
     "apps/desktop/src/main/services/chat/agentChatServiceClaudeSubagents.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 10
+      "no-kitchen-sink-test": 6152
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCodexGoals.test.ts": {
       "no-wall-clock-sleep": 2
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCodexPermissions.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1823
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCodexRecovery.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2258
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCodexSubagents.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2157
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCodexTurns.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1937
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCommands.test.ts": {
       "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCompaction.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 6
+      "no-kitchen-sink-test": 4152
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCreate.test.ts": {
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2341
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCursorDroid.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2201
     },
     "apps/desktop/src/main/services/chat/agentChatServiceCursorRecovery.test.ts": {
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 2645
     },
     "apps/desktop/src/main/services/chat/agentChatServiceHandoff.test.ts": {
-      "no-kitchen-sink-test": 9
+      "no-kitchen-sink-test": 5610
     },
     "apps/desktop/src/main/services/chat/agentChatServiceHistory.test.ts": {
-      "no-kitchen-sink-test": 4
+      "no-kitchen-sink-test": 3401
     },
     "apps/desktop/src/main/services/chat/agentChatServiceIdentity.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 2934
     },
     "apps/desktop/src/main/services/chat/agentChatServiceInteractionMode.test.ts": {
       "no-wall-clock-sleep": 5,
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 2639
     },
     "apps/desktop/src/main/services/chat/agentChatServiceLifecycle.test.ts": {
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2123
     },
     "apps/desktop/src/main/services/chat/agentChatServicePendingInput.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1994
     },
     "apps/desktop/src/main/services/chat/agentChatServiceScheduledWork.test.ts": {
-      "no-kitchen-sink-test": 5
+      "no-kitchen-sink-test": 3819
     },
     "apps/desktop/src/main/services/chat/agentChatServiceSteering.test.ts": {
       "no-wall-clock-sleep": 11,
-      "no-kitchen-sink-test": 4
+      "no-kitchen-sink-test": 3151
     },
     "apps/desktop/src/main/services/chat/agentChatServiceTurnLimits.test.ts": {
       "no-wall-clock-sleep": 1
@@ -349,7 +291,7 @@
       "no-wall-clock-sleep": 2
     },
     "apps/desktop/src/main/services/chat/chatScheduledWorkScheduler.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1956
     },
     "apps/desktop/src/main/services/chat/chatWaitRegistry.test.ts": {
       "no-wall-clock-sleep": 1
@@ -360,11 +302,8 @@
     "apps/desktop/src/main/services/chat/claudeSubagentResultGate.test.ts": {
       "no-over-mocked-test": 3
     },
-    "apps/desktop/src/main/services/chat/codexThreadSample.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/chat/crossMachineHandoffOrchestrator.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1631
     },
     "apps/desktop/src/main/services/chat/cursorSdkPool.test.ts": {
       "no-wall-clock-sleep": 3
@@ -372,19 +311,7 @@
     "apps/desktop/src/main/services/chat/draftScheduler.test.ts": {
       "no-wall-clock-sleep": 1
     },
-    "apps/desktop/src/main/services/chat/droidLoopScheduledWork.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/chat/harnessRouteTest.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/chat/openCodeEventMapper.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/chat/parkedProviderThreads.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/chat/readOnlyShellCommand.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/chat/scheduledWorkCheck.test.ts": {
@@ -405,9 +332,6 @@
     "apps/desktop/src/main/services/cua/perception/localPerceptionService.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/desktop/src/main/services/devServers/devServerStop.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/editors/openPathInEditor.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -417,19 +341,16 @@
     "apps/desktop/src/main/services/expo/expoProjectSkills.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/desktop/src/main/services/files/localFileSaveIpc.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/github/githubAppUserAuthService.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1537
     },
     "apps/desktop/src/main/services/github/githubRequestGate.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/github/githubService.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 5
+      "no-kitchen-sink-test": 3729
     },
     "apps/desktop/src/main/services/ios/appleStreamRelay.test.ts": {
       "no-wall-clock-sleep": 1
@@ -438,10 +359,10 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/ios/iosSimulatorService.test.ts": {
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2487
     },
     "apps/desktop/src/main/services/ios/laneDeviceRegistry.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1644
     },
     "apps/desktop/src/main/services/ipc/allowedRendererPath.test.ts": {
       "no-splinter-test-file": 1
@@ -450,48 +371,33 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/ipc/runtimeBridge.test.ts": {
-      "no-kitchen-sink-test": 6
+      "no-kitchen-sink-test": 4499
     },
     "apps/desktop/src/main/services/ipc/runtimeEventSubscriptionRegistry.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/desktop/src/main/services/ipc/trustedRendererSender.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/jev/jevService.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/lanes/deletedLaneSnapshots.test.ts": {
+    "apps/desktop/src/main/services/jira/jiraService.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/lanes/laneService.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 6
+      "no-kitchen-sink-test": 4190
     },
     "apps/desktop/src/main/services/localRuntime/localRuntimeConnectionPool.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 9
+      "no-kitchen-sink-test": 5797
     },
     "apps/desktop/src/main/services/macDesktop/macDesktopFrameRings.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/macDesktop/macDesktopService.test.ts": {
       "no-wall-clock-sleep": 3,
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1746
     },
     "apps/desktop/src/main/services/macDesktop/macDesktopStreamServer.test.ts": {
       "no-wall-clock-sleep": 1
     },
-    "apps/desktop/src/main/services/mcp/laneMcpConfigFile.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/mcp/mcpRegistryCache.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/mcp/mcpRegistryService.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/music/musicDeveloperToken.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/popout/popoutWindowController.test.ts": {
@@ -503,9 +409,6 @@
     "apps/desktop/src/main/services/projects/projectMoveController.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/desktop/src/main/services/projects/projectRemovalGuard.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/main/services/projects/templates/scaffoldProjectTemplate.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -513,23 +416,20 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/prs/prAsync.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1561
     },
     "apps/desktop/src/main/services/prs/prService.test.ts": {
-      "no-kitchen-sink-test": 10
+      "no-kitchen-sink-test": 6347
     },
     "apps/desktop/src/main/services/pty/ptyService.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 19
-    },
-    "apps/desktop/src/main/services/remoteRuntime/remoteAttachmentParts.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 10913
     },
     "apps/desktop/src/main/services/remoteRuntime/remoteConnectionPool.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1762
     },
     "apps/desktop/src/main/services/remoteRuntime/remoteConnectionService.test.ts": {
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2456
     },
     "apps/desktop/src/main/services/remoteRuntime/syncPairedMachineStore.test.ts": {
       "no-wall-clock-sleep": 1
@@ -550,7 +450,7 @@
       "no-wall-clock-sleep": 1
     },
     "apps/desktop/src/main/services/sessions/sessionService.test.ts": {
-      "no-kitchen-sink-test": 4
+      "no-kitchen-sink-test": 3496
     },
     "apps/desktop/src/main/services/sessions/sessionSettle.test.ts": {
       "no-wall-clock-sleep": 1
@@ -558,30 +458,27 @@
     "apps/desktop/src/main/services/shared/jsonChildProcess.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/desktop/src/main/services/shared/secureStorage.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/main/services/startupRecovery/goBackPlan.test.ts": {
+    "apps/desktop/src/main/services/shared/runReapedCommand.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/state/kvDb.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1657
     },
     "apps/desktop/src/main/services/storage/storageInsightsService.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1711
     },
     "apps/desktop/src/main/services/sync/syncHostService.test.ts": {
       "no-wall-clock-sleep": 5,
-      "no-kitchen-sink-test": 5
+      "no-kitchen-sink-test": 3521
     },
     "apps/desktop/src/main/services/sync/syncService.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1901
     },
     "apps/desktop/src/main/services/transcription/persistentTranscriber.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/updates/autoUpdateService.test.ts": {
-      "no-kitchen-sink-test": 7
+      "no-kitchen-sink-test": 4993
     },
     "apps/desktop/src/main/services/updates/clientUpdateGate.test.ts": {
       "no-wall-clock-sleep": 1,
@@ -595,13 +492,10 @@
     },
     "apps/desktop/src/main/services/usage/usageTrackingService.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 7
-    },
-    "apps/desktop/src/main/services/userBrowser/userBrowserAttachService.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 4814
     },
     "apps/desktop/src/preload/preload.test.ts": {
-      "no-kitchen-sink-test": 6
+      "no-kitchen-sink-test": 4404
     },
     "apps/desktop/src/renderer/components/chat/SceneFrame.test.tsx": {
       "no-dom-render-test": 1,
@@ -611,9 +505,6 @@
       "no-dom-render-test": 1
     },
     "apps/desktop/src/renderer/components/chat/heldChatAttachments.test.ts": {
-      "no-dom-render-test": 1
-    },
-    "apps/desktop/src/renderer/components/chat/pendingInput.test.ts": {
       "no-dom-render-test": 1
     },
     "apps/desktop/src/renderer/components/chat/sandboxedFrame.test.ts": {
@@ -626,9 +517,6 @@
     "apps/desktop/src/renderer/components/files/v2/viewers/office/office.test.ts": {
       "no-dom-render-test": 1
     },
-    "apps/desktop/src/renderer/components/remoteTargets/cloudMachineModel.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/renderer/components/settings/providers/signInTransport.test.ts": {
       "no-splinter-test-file": 1
     },
@@ -637,9 +525,6 @@
     },
     "apps/desktop/src/renderer/lib/accountValueSync.test.ts": {
       "no-dom-render-test": 1,
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/renderer/lib/remoteBrowserCallHost.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/renderer/state/accountOwnedCaches.test.ts": {
@@ -658,39 +543,20 @@
     "apps/desktop/src/renderer/state/crossMachineLanes.test.ts": {
       "no-dom-render-test": 1
     },
-    "apps/desktop/src/renderer/webclient/account/inAppBrowser.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/desktop/src/renderer/webclient/adapter/__tests__/adapter.test.ts": {
-      "no-source-file-read": 1,
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1949
     },
     "apps/desktop/src/renderer/webclient/adapter/__tests__/federated.test.ts": {
       "no-dom-render-test": 1
     },
-    "apps/desktop/src/renderer/webclient/adapter/accountSettings.test.ts": {
-      "no-dom-render-test": 1
-    },
     "apps/desktop/src/renderer/webclient/sync/__tests__/sync.test.ts": {
       "no-wall-clock-sleep": 1,
-      "no-kitchen-sink-test": 7
-    },
-    "apps/desktop/src/shared/accountDirectory.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/shared/chatFallbackChain.test.ts": {
-      "no-splinter-test-file": 1
+      "no-kitchen-sink-test": 4958
     },
     "apps/desktop/src/shared/crossMachineMoveLock.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/shared/github/accountAppTokenClient.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/shared/mcpServerImport.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/desktop/src/shared/publicIssueLink.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/shared/secretText.test.ts": {
@@ -704,11 +570,11 @@
     },
     "apps/ios/ADETests/ADETests.swift": {
       "no-ios-ui-or-sleep-test": 1,
-      "no-kitchen-sink-test": 27
+      "no-kitchen-sink-test": 14868
     },
     "apps/ios/ADETests/ChatLaunchTests.swift": {
       "no-ios-ui-or-sleep-test": 2,
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1517
     },
     "apps/ios/ADETests/ChatLogStoreTests.swift": {
       "no-ios-ui-or-sleep-test": 1
@@ -730,28 +596,25 @@
     },
     "apps/ios/ADETests/PairingAndDpopTests.swift": {
       "no-ios-ui-or-sleep-test": 1,
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1594
     },
     "apps/ios/ADETests/SyncRecoveryPolicyTests.swift": {
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 3000
     },
     "apps/push-relay/test/attention.test.ts": {
-      "no-kitchen-sink-test": 14
+      "no-kitchen-sink-test": 8308
     },
     "apps/push-relay/test/relay.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1592
     },
     "apps/tunnel-relay/test/relay.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1737
     },
     "apps/webhook-relay/test/accountPurge.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/webhook-relay/test/linearAgent.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/webhook-relay/test/relay.test.ts": {
-      "no-kitchen-sink-test": 3
+      "no-kitchen-sink-test": 2571
     },
     "packages/chat-ui/test/markdown.test.tsx": {
       "no-dom-render-test": 1,
@@ -759,7 +622,7 @@
     },
     "packages/sdk/test/client.test.ts": {
       "no-wall-clock-sleep": 2,
-      "no-kitchen-sink-test": 2
+      "no-kitchen-sink-test": 2435
     },
     "packages/sdk/test/connect.test.ts": {
       "no-wall-clock-sleep": 1
@@ -768,7 +631,27 @@
       "no-wall-clock-sleep": 1
     },
     "packages/sdk/test/units.test.ts": {
-      "no-kitchen-sink-test": 1
+      "no-kitchen-sink-test": 1826
+    },
+    "scripts/build/asciiBundleSource.test.mjs": {
+      "no-splinter-test-file": 1
+    },
+    "scripts/build/sharedNodeBuiltins.test.mjs": {
+      "no-splinter-test-file": 1
+    },
+    "scripts/check-test-hygiene.test.mjs": {
+      "no-source-file-read": 2,
+      "no-dom-render-test": 1,
+      "no-skipped-test": 5
+    },
+    "scripts/ci/test-shards.test.mjs": {
+      "no-splinter-test-file": 1
+    },
+    "scripts/pin-skills-repo.test.mjs": {
+      "no-splinter-test-file": 1
+    },
+    "scripts/release-pipeline.test.mjs": {
+      "no-source-file-read": 1
     }
   }
 }

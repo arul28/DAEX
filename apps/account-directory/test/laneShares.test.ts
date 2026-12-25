@@ -1,14 +1,11 @@
 import { createHmac } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleLaneShareRequest, type LaneShareEnv } from "../src/laneShares/routes";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import type { LaneShareConnectResponse, LaneShareGiverView, LaneShareHostResponse, LaneShareRedeemResponse } from "../src/laneShares/contract";
 import { cleanupLaneShares, closeLaneSharesForAccount } from "../src/laneShares/routes";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
-import { openMigratedMemoryDb } from "./sqliteD1";
+import { sqliteD1 } from "./sqliteD1";
 
 /**
  * Lane sharing's access rules, through the real route handler on the real
@@ -31,37 +28,6 @@ const LANE = "lane-1111";
 const WEB = "https://app.ade-app.dev";
 const CLERK = "https://api.clerk.com/v1/users/";
 const RESEND = "https://api.resend.com/emails";
-
-/** D1 over node:sqlite with every migration applied; a batch is one transaction, as on D1. */
-function sqliteD1() {
-  const db = openMigratedMemoryDb();
-  const statement = (sql: string, params: unknown[] = []) => ({
-    bind: (...next: unknown[]) => statement(sql, next),
-    run: async () => ({ success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } }),
-    first: async <T>() => (db.prepare(sql).get(...params) ?? null) as T | null,
-    all: async <T>() => ({ success: true, results: db.prepare(sql).all(...params) as T[] }),
-    apply: () => ({ success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } }),
-  });
-  const DB = {
-    prepare: (sql: string) => statement(sql),
-    batch: async (statements: Array<ReturnType<typeof statement>>) => {
-      db.exec("begin");
-      try {
-        const results = statements.map((entry) => entry.apply());
-        db.exec("commit");
-        return results;
-      } catch (error) {
-        db.exec("rollback");
-        throw error;
-      }
-    },
-  } as unknown as D1Database;
-  return {
-    DB,
-    exec: (sql: string, ...params: unknown[]) => { db.prepare(sql).run(...params); },
-    row: (sql: string, ...params: unknown[]) => db.prepare(sql).get(...params) as Record<string, unknown>,
-  };
-}
 
 type ClerkAddress = { email: string; verified: boolean };
 

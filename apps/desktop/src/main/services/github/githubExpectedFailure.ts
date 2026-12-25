@@ -1,6 +1,5 @@
-// No electron (or other main-only) imports here: the brain bundles its own
-// GitHub transport (`apps/ade-cli/src/headlessLinearServices.ts`) and marks
-// its failures through this helper, so the desktop and the brain agree.
+// No electron (or other main-only) imports here: the brain bundles this file
+// with the shared GitHub service (`githubService.ts`).
 import { markExpected, type ExpectedErrorKind } from "../../../shared/expectedError";
 import type { GitHubAuthFailure } from "../../../shared/types/git";
 

@@ -17310,10 +17310,6 @@ describe("provider 524 origin timeout recovery", () => {
     clock += 15_000;
     const polled = await harness.send(OWNER, "GET", `/cloud/launches/${launchId}`);
     expect(polled.status).toBe(200);
-    expect(await polled.json()).toMatchObject({
-      launchId,
-      state: "joining",
-      instanceId: "a37late123",
-    });
+    expect(await polled.json()).toMatchObject({ launchId, state: "joining", instanceId: "a37late123", snapshot: { used: false, eligible: true, buildQueued: true } });
   });
 });

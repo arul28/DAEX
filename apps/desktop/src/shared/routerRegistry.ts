@@ -12,10 +12,9 @@
  * effort) it can run. The route is only offered to signed-in ADE accounts: the
  * Worker answers 401 without a valid account bearer.
  *
- * The Worker keeps its own copy of this contract, because it is a separate
- * deploy unit and must not import from the app. Change one, change both: the
- * Worker's `modelRegistryContract.test.ts` imports this file (shared/routerRegistry.ts) and fails when
- * the two disagree.
+ * The Worker imports this file, so a change here deploys the Worker too
+ * (`.github/workflows/deploy-web.yml`). A released app reads snapshots from a
+ * newer Worker: add fields, and do not rename or remove one.
  *
  * Deliberately free of Node built-ins, like `usageResearch.ts`, so any surface
  * can import it.

@@ -14,7 +14,7 @@
  */
 
 import type { DeleteLaneResult, LaneDeleteProgress } from "./types/lanes";
-import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError } from "./runtimeErrors";
+import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError, errorMessage } from "./runtimeErrors";
 import { BRAND } from "./brand";
 
 /** How often the progress is read while the delete runs there. */
@@ -48,11 +48,7 @@ export type LaneDeleteFollowDeps = {
 /** A failure that says nothing about the delete: the call never reached the machine, or its answer was lost. */
 function isTransientStartError(error: unknown): boolean {
   if (isRemoteOutcomeUnknownError(error)) return true;
-  return isRemoteCallNotSentError(error) || /Remote target is not connected/i.test(errorText(error));
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return isRemoteCallNotSentError(error) || /Remote target is not connected/i.test(errorMessage(error));
 }
 
 function terminalError(progress: LaneDeleteProgress): Error {
@@ -86,7 +82,7 @@ export async function deleteLaneAndFollow(deps: LaneDeleteFollowDeps): Promise<D
         // Done already, gone already, or an older ADE that answers when done.
         return done(answer || null);
       } catch (error) {
-        const message = errorText(error);
+        const message = errorMessage(error);
         // An older ADE answers a start the old way: a running delete is
         // followed, and a lane that is gone counts as deleted (a current ADE
         // answers `alreadyDeleted` instead).
@@ -118,7 +114,7 @@ export async function deleteLaneAndFollow(deps: LaneDeleteFollowDeps): Promise<D
       progresses = await deps.readProgress();
     } catch (error) {
       if (now() - lastReadAt >= LANE_DELETE_FOLLOW_UNREACHABLE_MS) {
-        throw new Error(`${OUTCOME_UNKNOWN_MESSAGE} (${errorText(error)})`);
+        throw new Error(`${OUTCOME_UNKNOWN_MESSAGE} (${errorMessage(error)})`);
       }
       continue;
     }

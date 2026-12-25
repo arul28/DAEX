@@ -4,7 +4,7 @@ import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
 import { findByUserCode, normalizeUserCode, resolveDeviceRequestOptions } from "../deviceAuthorization";
-import { sha256Hex } from "../sinkUtils";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
@@ -20,6 +20,7 @@ import {
   CLOUD_LAUNCH_ENV,
   CLOUD_REPO_SNAPSHOT_METADATA,
   CLOUD_SNAPSHOT_ENV,
+  snapshotInfoFor,
   type CloudLaunchSnapshotInfo,
   CLOUD_KNOWN_FREE_MODELS_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
@@ -62,6 +63,7 @@ import {
   type CloudBotLaunchFacts,
   type CloudRunnerLaunchFacts,
   type CloudComputerOs,
+  type CloudInstance,
   CLOUD_BOT_HAS_COMPUTER_CODE,
   CLOUD_BOT_HOME_ENV,
   CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING,
@@ -91,6 +93,7 @@ import { FILE_ID, handleGetFile, handlePutFile, r2KeyOf, r2PrefixOf } from "./la
 import { LAUNCH_AGENT_STAGE, launchComputerInUse } from "./launchComputerUse";
 import {
   boughtPlanIdOf,
+  linkAdoptedLaunchStatement,
   LAUNCH_COMPUTER_DELETED,
   LEGACY_LAUNCH_COMPUTER_DELETED,
   PENDING_TIMEOUT_MS,
@@ -115,7 +118,7 @@ import {
 } from "./store";
 import { createAnswerOf, type CreateComputerExtras, type CreateComputerOutcome } from "./createOutcome";
 import { accountOnBeta, channelTemplate, launchChannel, readUpdateChannel, readUpdateTargets } from "./updates";
-import { repoSnapshotsEnabled, resolveLaunchSnapshot, snapshotInfoFor } from "./repoSnapshots";
+import { repoSnapshotsEnabled, resolveLaunchSnapshot } from "./repoSnapshots";
 import { MAC_DELETE_FAILED_CODE, MAC_SIZE, isMacRow, macStateForClient, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave } from "./macProvider";
 import { afterComputerDeleted, afterDeleteOptionsFor, type AfterDeleteOptions } from "./computerDeleteAfter";
 import { macReaches } from "./macSwitch";
@@ -227,8 +230,8 @@ export type LaunchRouteDeps = {
   provider: CloudProvider | null;
   now: number;
   createComputer: (userId: string, provider: CloudProvider, extras: CreateComputerExtras) => Promise<CreateComputerOutcome>;
-  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. Returns the adopted instance id, if any. */
-  adoptMakingLaunch?: (launchId: string) => Promise<string | null>;
+  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. Returns the adopted instance, if any. */
+  adoptMakingLaunch?: (launchId: string) => Promise<Pick<CloudInstance, "id" | "metadata" | "os"> | null>;
   /**
    * C4 on the server: refuses a start for a repository a new computer couldn't
    * clone (`serverGitCheck`). Left out, nothing is checked (an automation's run
@@ -341,14 +344,6 @@ export function launchRouteOf(path: string): { launchId: string; action: string 
 export function isLaunchJoinRequest(path: string, method: string): boolean {
   const route = launchRouteOf(path);
   return method === "POST" && route?.action === "join" && route.rest.length === 0;
-}
-
-/** Compares two hex digests without stopping at the first difference. */
-function sameDigest(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let index = 0; index < a.length; index += 1) diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
-  return diff === 0;
 }
 
 const base64Url = (bytes: Uint8Array): string =>
@@ -572,7 +567,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED;
   const computerInUse = !retrying && row.state !== "cancelled" && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
   const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : row.error;
-  const snapshot = parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
+  const snapshot = retrying ? null : parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
   return {
     launchId: row.launch_id,
     state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
@@ -867,14 +862,16 @@ async function startSizeOf(env: CloudEnv, userId: string, parsed: CloudServerLau
 
 /**
  * The disk this repository's setup (same account, origin and lane template)
- * grew its computer to within `CLOUD_AUTO_SIZE_MEMORY_MS`, or null. A read
- * that fails (the table not there yet) is null: the launch starts at 4 GB.
+ * grew its computer to within `CLOUD_AUTO_SIZE_MEMORY_MS`, or null. With no
+ * `setupKey` (a chat's runner, which has no lane template), the most any of
+ * its setups needed. A read that fails (the table not there yet) is null: the
+ * launch starts at 4 GB.
  */
-async function rememberedSetupDiskGb(env: CloudEnv, userId: string, parsed: CloudServerLaunchRequest, now: number): Promise<number | null> {
+async function rememberedSetupDiskGb(env: CloudEnv, userId: string, origin: string, setupKey: string | null, now: number): Promise<number | null> {
   try {
     const row = await env.DB.prepare(`
-      select max(disk_gb) as disk_gb from cloud_repo_disks where user_id = ? and project_origin in (select value from json_each(?)) and setup_key = ? and recorded_at > ?
-    `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, parsed.project.origin)), setupKeyOf(parsed), now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ disk_gb: number | null }>();
+      select max(disk_gb) as disk_gb from cloud_repo_disks where user_id = ? and project_origin in (select value from json_each(?)) and (? is null or setup_key = ?) and recorded_at > ?
+    `).bind(userId, JSON.stringify(await projectKeysOf(env.DB, userId, origin)), setupKey, setupKey, now - CLOUD_AUTO_SIZE_MEMORY_MS).first<{ disk_gb: number | null }>();
     return typeof row?.disk_gb === "number" ? row.disk_gb : null;
   } catch (error) {
     reportCloudFailure("cloud.launch_repo_disk_read_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -1202,7 +1199,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   }
   // Released for the start below; a cancel that landed meanwhile keeps the launch cancelled.
   const released = await env.DB.prepare(`
-    update cloud_launches set state = 'making', instance_id = null, sign_in_free_at = null, sign_in_used_at = null, computer_used_at = null, updated_at = ?
+    update cloud_launches set state = 'making', instance_id = null, sign_in_free_at = null, sign_in_used_at = null, computer_used_at = null, snapshot_info_json = null, updated_at = ?
     where launch_id = ? and user_id = ? and state = 'retrying'
   `).bind(deps.now, launchId, userId).run();
   if ((released.meta?.changes ?? 0) !== 1) return null;
@@ -1441,16 +1438,17 @@ export async function startServerLaunch(
   const effectiveChannel = requestedChannel === "beta" || (!isMac && await accountOnBeta(env, userId, now)) ? "beta" : "stable";
   const activeTemplateVersion = isMac ? null : channelTemplate(targets, effectiveChannel);
   // Strictly server-side snapshot lookup scoped to authenticated `userId`. Clients NEVER pass a snapshot name.
+  const snapshotInstanceType = size.type === "default" || size.type === "vm" ? size.type : null;
   const snapshotsEligible = !isMac
     && (parsed.kind === "chat" || parsed.kind === "lane")
-    && (size.type === "default" || size.type === "vm")
+    && snapshotInstanceType != null
     && await repoSnapshotsEnabled(env);
-  const resolvedSnapshot = snapshotsEligible
+  const resolvedSnapshot = snapshotsEligible && snapshotInstanceType
     ? await resolveLaunchSnapshot(env, {
       userId,
       repoOrigin: parsed.project.origin,
       setupKey: setupKeyOf(parsed),
-      instanceType: size.type as "default" | "vm",
+      instanceType: snapshotInstanceType,
       channel: effectiveChannel,
       activeTemplateVersion,
       maxDiskGb: size.diskMaxGb,
@@ -1471,7 +1469,7 @@ export async function startServerLaunch(
   const outcome = await deps.createComputer(userId, deps.provider, {
     ...(adProof ? { adProof } : {}),
     // The disk this repository's setup needed before: no fill, restart and setup again.
-    setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed, now),
+    setupDiskGb: await rememberedSetupDiskGb(env, userId, parsed.project.origin, setupKeyOf(parsed), now),
     ...(resolvedSnapshot
       ? {
         repoSnapshot: {
@@ -1544,11 +1542,15 @@ export async function startServerLaunch(
   });
   if (outcome.kind === "replayed") {
     // An earlier start made this computer, with the code worked out from the same salt.
+    const replaySnapshotInfo: CloudLaunchSnapshotInfo | null = snapshotsEligible
+      ? snapshotInfoFor(outcome.instance.metadata[CLOUD_REPO_SNAPSHOT_METADATA] === "1")
+      : null;
     await env.DB.prepare(`
       update cloud_launches set instance_id = coalesce(instance_id, ?), join_expires_at = coalesce(join_expires_at, ?),
+        snapshot_info_json = coalesce(snapshot_info_json, ?),
         state = case when state = 'making' then 'joining' else state end, updated_at = ?
       where launch_id = ?
-    `).bind(outcome.instance.id, joinExpiresAt, now, launchId).run();
+    `).bind(outcome.instance.id, joinExpiresAt, replaySnapshotInfo ? JSON.stringify(replaySnapshotInfo) : null, now, launchId).run();
   } else if (outcome.kind !== "made") {
     // Refused (hours, computers, disk): nothing was made, and the launch goes
     // back to what it was (a draft keeps its files), so the same start can be
@@ -2198,16 +2200,17 @@ async function handleRunnerStart(
   const requestedChannel = isMac ? channelRequested ?? "stable" : launchChannel(targets, channelRequested);
   const effectiveChannel = requestedChannel === "beta" || (!isMac && await accountOnBeta(env, userId, now)) ? "beta" : "stable";
   const activeTemplateVersion = isMac ? null : channelTemplate(targets, effectiveChannel);
+  const snapshotInstanceType = size.type === "default" || size.type === "vm" ? size.type : null;
   const snapshotsEligible = !isMac
     && projectOrigin != null
-    && (size.type === "default" || size.type === "vm")
+    && snapshotInstanceType != null
     && await repoSnapshotsEnabled(env);
-  const resolvedSnapshot = snapshotsEligible && projectOrigin
+  const resolvedSnapshot = snapshotsEligible && projectOrigin && snapshotInstanceType
     ? await resolveLaunchSnapshot(env, {
       userId,
       repoOrigin: projectOrigin,
       setupKey: "default",
-      instanceType: size.type as "default" | "vm",
+      instanceType: snapshotInstanceType,
       channel: effectiveChannel,
       activeTemplateVersion,
       maxDiskGb: size.diskMaxGb,
@@ -2237,6 +2240,8 @@ async function handleRunnerStart(
     ...(adProof ? { adProof } : {}),
     ...(isMac ? { mac: true } : {}),
     runner: { chatId: chatSessionId, projectOrigin },
+    // As for a lane: the disk this repository needed before, so its files and packages fit from the start.
+    setupDiskGb: projectOrigin ? await rememberedSetupDiskGb(env, userId, projectOrigin, null, now) : null,
     ...(resolvedSnapshot
       ? {
         repoSnapshot: {
@@ -3204,31 +3209,11 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
     if (request.method === "GET") {
       let current = row;
       if (current.state === "making" && !current.instance_id && deps.now - current.updated_at >= 10_000 && deps.adoptMakingLaunch) {
-        const adoptedInstanceId = await deps.adoptMakingLaunch(current.launch_id);
-        if (adoptedInstanceId) {
-          // `lostStartLinkStatement` links `chat`/`lane` launches inside the adoption batch;
-          // also link `machine`/`bot` launches that hit an upstream create timeout.
-          await env.DB.prepare(`
-            update cloud_launches
-               set instance_id = coalesce(instance_id, ?),
-                   join_expires_at = coalesce(
-                     join_expires_at,
-                     case
-                       when exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
-                       else ?
-                     end
-                   ),
-                   state = case when state = 'making' then 'joining' else state end,
-                   updated_at = ?
-             where launch_id = ? and state = 'making' and instance_id is null
-          `).bind(
-            adoptedInstanceId,
-            adoptedInstanceId,
-            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS + MAC_QUEUE_JOIN_GRACE_MS,
-            deps.now + CLOUD_LAUNCH_JOIN_TTL_MS,
-            deps.now,
-            current.launch_id,
-          ).run();
+        const adoptedInstance = await deps.adoptMakingLaunch(current.launch_id);
+        if (adoptedInstance) {
+          // `lostStartLinkStatement` links `chat`/`lane`/`runner`/`bot` launches inside the adoption batch;
+          // also link `machine` launches (and any previously adopted row) that hit an upstream create timeout.
+          await linkAdoptedLaunchStatement(env, current.launch_id, adoptedInstance, deps.now).run();
         }
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }
@@ -3405,7 +3390,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   const nonce = typeof body.nonce === "string" && body.nonce.length >= 20 && body.nonce.length <= 200 ? body.nonce : null;
   if (!nonce) return fail("join_refused", JOIN_REFUSED, 403);
   const home = await readJoinHome(env, launchId);
-  if (!home?.row.join_hash || !sameDigest(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
+  if (!home?.row.join_hash || !constantTimeEqual(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
   const { table, idColumn, row } = home;
   const { now } = deps;
   // The create's answer was lost and no adoption (the minute tick, or a retried start) linked the computer yet: its code is right, its window not open.

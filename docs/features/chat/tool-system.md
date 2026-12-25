@@ -66,6 +66,10 @@ dropped from the sync wire. Clients read typed fields.
   the worker logs that once. The Pi worker's environment keeps `ProgramFiles`,
   which Pi needs to find Git Bash itself. A Pi CLI in a DAEX terminal gets the
   full environment and has no shell flag, so it picks the same Git Bash.
+- On Windows, a Claude chat gets the same Git Bash in
+  `CLAUDE_CODE_GIT_BASH_PATH`, unless the person set that variable. Claude Code
+  finds Git in Program Files and on `PATH` itself; this adds a Git installed for
+  one user only. Its PowerShell tool stays available.
 - DAEX's `default` mode in Pi means "ask before changing the workspace", not
   read-only.
 - A tool whose factory a Pi build does not export is withheld and reported as
