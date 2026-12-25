@@ -113,6 +113,13 @@ export const THREAD_COMMENT_GONE_MESSAGE = "This comment was already sent or del
  */
 export const THREAD_COMMENT_MISSING_MESSAGE = "That comment no longer exists.";
 
+/**
+ * The host's refusal of a guest-comment tick whose body revision moved since
+ * the owner clicked it: the guest edited the comment meanwhile, so the queued
+ * tick must not silently approve the new text.
+ */
+export const THREAD_COMMENT_REVISION_CHANGED_MESSAGE = "That comment changed before your update reached it.";
+
 /** A comment's note as it is stored: line ends made `\n`, trimmed, capped. Empty when it is no note. */
 export function cleanThreadCommentBody(body: unknown): string {
   if (typeof body !== "string") return "";
@@ -177,6 +184,11 @@ export type ChatThreadCommentUpdateArgs = {
   commentId: string;
   body?: string;
   includeInNextSend?: boolean;
+  /**
+   * When ticking a guest's comment without rewriting its body, the revision the
+   * owner saw: refused if the host's copy moved on meanwhile.
+   */
+  expectedRevision?: number;
 };
 
 export type ChatThreadCommentDeleteArgs = {

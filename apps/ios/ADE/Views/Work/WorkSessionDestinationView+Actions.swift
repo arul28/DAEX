@@ -270,7 +270,9 @@ extension WorkSessionDestinationContent {
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
             dispatchMode: atomicDispatchMode,
-            includeThreadComments: includeThreadComments
+            includeThreadComments: includeThreadComments,
+            sendingThreadComments: includeThreadComments ? sendingThreadComments : nil,
+            sendingThreadCommentsToken: sendingCommentsToken
           )
         } catch where workChatErrorIndicatesUnsupportedDispatchMode(error) {
           // An older host rejects a mode this client offers. On a normal chat,
@@ -285,7 +287,9 @@ extension WorkSessionDestinationContent {
               text: text,
               attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
               dispatchMode: nil,
-              includeThreadComments: includeThreadComments
+              includeThreadComments: includeThreadComments,
+              sendingThreadComments: includeThreadComments ? sendingThreadComments : nil,
+              sendingThreadCommentsToken: sendingCommentsToken
             )
           } else {
             ADEHaptics.error()
@@ -303,6 +307,8 @@ extension WorkSessionDestinationContent {
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
             includeThreadComments: includeThreadComments,
+            sendingThreadComments: includeThreadComments ? sendingThreadComments : nil,
+            sendingThreadCommentsToken: sendingCommentsToken,
             compactFirst: compactFirst,
             cloudFiles: cloudFiles,
             cloudPicks: carriedPick.map { cloudPicksForSend($0) },
@@ -326,6 +332,8 @@ extension WorkSessionDestinationContent {
               text: text,
               attachments: liveRefs.isEmpty ? nil : liveRefs,
               includeThreadComments: includeThreadComments,
+              sendingThreadComments: includeThreadComments ? sendingThreadComments : nil,
+              sendingThreadCommentsToken: sendingCommentsToken,
               compactFirst: compactFirst,
               clientSendId: echoId
             )
@@ -339,7 +347,9 @@ extension WorkSessionDestinationContent {
               text: text,
               attachments: liveRefs.isEmpty ? nil : liveRefs,
               dispatchMode: atomicDispatchMode,
-              includeThreadComments: includeThreadComments
+              includeThreadComments: includeThreadComments,
+              sendingThreadComments: includeThreadComments ? sendingThreadComments : nil,
+              sendingThreadCommentsToken: sendingCommentsToken
             )
           }
         } catch where workChatErrorIndicatesActiveTurn(error) {
@@ -361,7 +371,9 @@ extension WorkSessionDestinationContent {
             text: text,
             attachments: attachmentRefs.isEmpty ? nil : attachmentRefs,
             dispatchMode: atomicDispatchMode,
-            includeThreadComments: includeThreadComments
+            includeThreadComments: includeThreadComments,
+            sendingThreadComments: includeThreadComments ? sendingThreadComments : nil,
+            sendingThreadCommentsToken: sendingCommentsToken
           )
         }
       }

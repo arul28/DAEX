@@ -11,6 +11,7 @@ import {
   MAX_THREAD_COMMENT_EXCERPT_CHARS,
   THREAD_COMMENT_GONE_MESSAGE,
   THREAD_COMMENT_MISSING_MESSAGE,
+  THREAD_COMMENT_REVISION_CHANGED_MESSAGE,
   cleanThreadCommentBody,
   collapseWhitespace,
   formatThreadReviewBlock,
@@ -36,12 +37,53 @@ import {
  */
 export type ThreadCommentService = ReturnType<typeof createThreadCommentService>;
 
+type GoneAuthorClientId = { kind: AdeMessageAuthor["kind"]; userId: string; clientId: string };
+
 /**
- * `goneClientIds`: client ids of comments that left the list (sent or
+ * `goneClientIds`: owner client ids of comments that left the list (sent or
  * deleted), oldest first, so a retry after a restart cannot bring one back.
- * An older build reads only `comments`.
+ * `goneAuthorClientIds`: the same scoped by author (lane sharing), so a guest's
+ * id cannot collide with or probe the owner's or another guest's ids.
+ * An older build reads only `comments` (and `goneClientIds`).
  */
-type ThreadCommentFile = { version: 1; comments: ChatThreadComment[]; goneClientIds?: string[] };
+type ThreadCommentFile = {
+  version: 1;
+  comments: ChatThreadComment[];
+  goneClientIds?: string[];
+  goneAuthorClientIds?: GoneAuthorClientId[];
+};
+
+const AUTHOR_KEY_SEP = "\u0000";
+
+function goneClientKey(clientId: string, author: Pick<AdeMessageAuthor, "kind" | "userId"> | null | undefined): string {
+  return author ? `${author.kind}${AUTHOR_KEY_SEP}${author.userId}${AUTHOR_KEY_SEP}${clientId}` : clientId;
+}
+
+function parseGoneAuthorClientId(entry: unknown): GoneAuthorClientId | null {
+  if (!entry || typeof entry !== "object") return null;
+  const value = entry as Record<string, unknown>;
+  if (value.kind !== "guest") return null;
+  const userId = typeof value.userId === "string" ? value.userId.trim() : "";
+  const clientId = normalizeThreadCommentClientId(value.clientId);
+  if (!userId || userId.length > 200 || !clientId) return null;
+  return { kind: value.kind, userId, clientId };
+}
+
+function splitGoneClientKeys(keys: Iterable<string>): { owner: string[]; authored: GoneAuthorClientId[] } {
+  const owner: string[] = [];
+  const authored: GoneAuthorClientId[] = [];
+  for (const key of keys) {
+    if (!key.includes(AUTHOR_KEY_SEP)) {
+      owner.push(key);
+      continue;
+    }
+    const [kind, userId, clientId] = key.split(AUTHOR_KEY_SEP);
+    if (kind === "guest" && userId && clientId) {
+      authored.push({ kind, userId, clientId });
+    }
+  }
+  return { owner, authored };
+}
 
 /** The one rule for a chat id that may name a comment file. */
 export function isThreadCommentSessionId(sessionId: string): boolean {
@@ -135,8 +177,9 @@ export function createThreadCommentService({
         gone = new Set();
         goneClientIds.set(sessionId, gone);
       }
-      gone.delete(comment.clientId);
-      gone.add(comment.clientId);
+      const key = goneClientKey(comment.clientId, comment.author);
+      gone.delete(key);
+      gone.add(key);
       for (const oldest of gone) {
         if (gone.size <= MAX_GONE_CLIENT_IDS_PER_SESSION) break;
         gone.delete(oldest);
@@ -193,14 +236,27 @@ export function createThreadCommentService({
         });
       }
       const storedGone = parsed && typeof parsed === "object" ? (parsed as { goneClientIds?: unknown }).goneClientIds : null;
+      const storedGoneAuthored = parsed && typeof parsed === "object"
+        ? (parsed as { goneAuthorClientIds?: unknown }).goneAuthorClientIds
+        : null;
+      const gone = new Set<string>();
       if (Array.isArray(storedGone)) {
-        const gone = new Set<string>();
         for (const entry of storedGone.slice(-MAX_GONE_CLIENT_IDS_PER_SESSION)) {
           const clientId = normalizeThreadCommentClientId(entry);
           if (clientId) gone.add(clientId);
         }
-        if (gone.size) goneClientIds.set(sessionId, gone);
       }
+      if (Array.isArray(storedGoneAuthored)) {
+        for (const entry of storedGoneAuthored.slice(-MAX_GONE_CLIENT_IDS_PER_SESSION)) {
+          const parsedEntry = parseGoneAuthorClientId(entry);
+          if (parsedEntry) gone.add(goneClientKey(parsedEntry.clientId, { kind: parsedEntry.kind, userId: parsedEntry.userId }));
+        }
+      }
+      for (const oldest of gone) {
+        if (gone.size <= MAX_GONE_CLIENT_IDS_PER_SESSION) break;
+        gone.delete(oldest);
+      }
+      if (gone.size) goneClientIds.set(sessionId, gone);
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
         logger.warn("agent_chat.thread_comments_read_failed", {
@@ -219,12 +275,17 @@ export function createThreadCommentService({
 
   const persist = (sessionId: string, comments: ChatThreadComment[]): void => {
     const filePath = fileFor(sessionId);
-    const gone = [...(goneClientIds.get(sessionId) ?? [])];
-    if (comments.length === 0 && gone.length === 0) {
+    const { owner, authored } = splitGoneClientKeys(goneClientIds.get(sessionId) ?? []);
+    if (comments.length === 0 && owner.length === 0 && authored.length === 0) {
       fs.rmSync(filePath, { force: true });
     } else {
       fs.mkdirSync(dir, { recursive: true });
-      const file: ThreadCommentFile = { version: 1, comments, ...(gone.length ? { goneClientIds: gone } : {}) };
+      const file: ThreadCommentFile = {
+        version: 1,
+        comments,
+        ...(owner.length ? { goneClientIds: owner } : {}),
+        ...(authored.length ? { goneAuthorClientIds: authored } : {}),
+      };
       writeFileAtomic(filePath, JSON.stringify(file));
     }
   };
@@ -292,7 +353,7 @@ export function createThreadCommentService({
     if (clientId) {
       const existing = current.find((comment) => comment.clientId === clientId && sameAuthor(comment.author, options.author));
       if (existing) return existing;
-      if (goneClientIds.get(args.sessionId)?.has(clientId)) {
+      if (goneClientIds.get(args.sessionId)?.has(goneClientKey(clientId, options.author))) {
         throw new Error(THREAD_COMMENT_GONE_MESSAGE);
       }
     }
@@ -324,6 +385,16 @@ export function createThreadCommentService({
     const index = current.findIndex((comment) => comment.id === args.commentId);
     if (index < 0) throw new Error(THREAD_COMMENT_MISSING_MESSAGE);
     const previous = current[index]!;
+    if (args.expectedRevision !== undefined) {
+      if (
+        typeof args.expectedRevision !== "number"
+        || !Number.isSafeInteger(args.expectedRevision)
+        || args.expectedRevision < 0
+        || args.expectedRevision !== threadCommentRevision(previous)
+      ) {
+        throw new Error(THREAD_COMMENT_REVISION_CHANGED_MESSAGE);
+      }
+    }
     const body = args.body === undefined ? previous.body : cleanThreadCommentBody(args.body);
     if (!body) throw new Error("A comment cannot be empty. Delete it instead.");
     // The owner ticked a guest's comment for the text it had: new text waits for a new tick.
@@ -390,7 +461,7 @@ export function createThreadCommentService({
           const merged = [...taken.filter((comment) => !present.has(comment.id)), ...latest];
           // Back in the list: a retry finds them again instead of being refused.
           const goneIds = goneClientIds.get(sessionId);
-          for (const comment of taken) if (comment.clientId) goneIds?.delete(comment.clientId);
+          for (const comment of taken) if (comment.clientId) goneIds?.delete(goneClientKey(comment.clientId, comment.author));
           try {
             write(sessionId, merged);
           } catch (error) {

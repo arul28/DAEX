@@ -21,6 +21,7 @@ import {
   leadingPromptCommandCharacter,
 } from "../../../../desktop/src/shared/messageAuthor";
 import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
+import { normalizeThreadCommentClientId } from "../../../../desktop/src/shared/threadComments";
 import { toOptionalString } from "../../../../desktop/src/main/services/shared/utils";
 import type { LaneShareMessageClaim, LaneShareRightsStore } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
@@ -757,7 +758,29 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
         if (!laneShareRights || !sessionId) return laneShareRefuse("This computer cannot keep comments for a shared lane.", "lane_share_unavailable");
         const holdId = laneShareRights.holdItem(role.grantId, "comment", sessionId, LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION, true);
         if (!holdId) {
-          return laneShareRefuse(`You can keep ${LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION} comments on one chat.`, "lane_share_limit");
+          // At the cap, an idempotent retry for a comment already owned by this
+          // grant does not consume a new slot.
+          const clientId = normalizeThreadCommentClientId(gateArgs.clientId);
+          let alreadyOwned = false;
+          if (clientId) {
+            try {
+              const existingList = await run("chat.listThreadComments", { sessionId });
+              alreadyOwned = Array.isArray(existingList) && existingList.some((entry) => {
+                if (!entry || typeof entry !== "object") return false;
+                const record = entry as { id?: unknown; clientId?: unknown };
+                return typeof record.id === "string"
+                  && record.clientId === clientId
+                  && laneShareRights.hasItem(role.grantId, "comment", record.id);
+              });
+            } catch {
+              alreadyOwned = false;
+            }
+          }
+          if (!alreadyOwned) {
+            return laneShareRefuse(`You can keep ${LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION} comments on one chat.`, "lane_share_limit");
+          }
+          context.author = laneShareGuestAuthor(role);
+          return { ok: true, args: gateArgs, claim: null };
         }
         context.author = laneShareGuestAuthor(role);
         return { ok: true, args: gateArgs, claim: null, hold: { kind: "comment", holdId } };

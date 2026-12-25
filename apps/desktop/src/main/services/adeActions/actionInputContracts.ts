@@ -1063,7 +1063,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     updateThreadComment: {
       description: "Edit a pending thread comment, or hold it back from the next send. User clients only.",
-      input: "object { sessionId: string, commentId: string, body?: string, includeInNextSend?: boolean }",
+      input: "object { sessionId: string, commentId: string, body?: string, includeInNextSend?: boolean, expectedRevision?: number }",
       example: "daex actions run chat.updateThreadComment --input-json '{\"sessionId\":\"chat-123\",\"commentId\":\"c-1\",\"includeInNextSend\":false}'",
     },
     deleteThreadComment: {

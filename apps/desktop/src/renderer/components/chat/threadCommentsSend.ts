@@ -1,13 +1,13 @@
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   THREAD_COMMENT_GONE_MESSAGE,
+  THREAD_COMMENT_REVISION_CHANGED_MESSAGE,
   isLocalThreadComment,
   threadCommentRevision,
   type ChatThreadComment,
   type ChatThreadCommentSelection,
 } from "../../../shared/threadComments";
 import { BRAND } from "../../../shared/brand";
-import { withChatPin } from "./chatMachinePin";
 import { threadCommentRawError } from "./threadCommentErrors";
 import {
   dropAppliedHeldChange,
@@ -74,10 +74,18 @@ export function threadCommentsUnsyncedForSend(sessionId: string, intended: reado
   const host = hostThreadComments(sessionId) ?? [];
   return chat.changes.some((change) => {
     const comment = host.find((entry) => entry.id === change.commentId);
-    if (!comment) return false;
+    if (!comment) {
+      // Unhydrated after a reload: an edit/tick must land first, and a delete or
+      // untick must land first unless we have its clientId for exclusion.
+      if (change.deleted || (change.body === undefined && change.includeInNextSend === false)) {
+        return !change.clientId;
+      }
+      return true;
+    }
     const goes = !change.deleted && (change.includeInNextSend ?? comment.includeInNextSend);
+    const knownClientId = change.clientId ?? comment.clientId;
     // Taken out here: the send leaves it out by its client id (`threadCommentClientIdsToExclude`).
-    return goes || (comment.includeInNextSend && !comment.clientId);
+    return goes || (comment.includeInNextSend && !knownClientId);
   });
 }
 
@@ -147,6 +155,9 @@ export function threadCommentClientIdsToExclude(
   };
   for (const entry of outbox.comments) add(entry.comment);
   held.comments.forEach(add);
+  for (const change of [...outbox.changes, ...held.changes]) {
+    if ((change.deleted || change.includeInNextSend === false) && change.clientId) ids.add(change.clientId);
+  }
   for (const comment of hostThreadComments(sessionId) ?? []) {
     const change = outboxChange(sessionId, comment.id);
     if (change?.deleted || change?.includeInNextSend === false || isTakenByAnotherSend(sessionId, comment, sending)) add(comment);
@@ -155,13 +166,26 @@ export function threadCommentClientIdsToExclude(
 }
 
 /**
- * The lane-sharing guest comments the owner ticked: a send names each one with
- * the body revision shown here (`includeGuestComments`).
+ * The lane-sharing guest comments the owner saw ticked at Enter (`approved`),
+ * matched against the post-flush/hand-over list (`ready`). A guest edit made
+ * while the send flushed changes the comment's text, so it is left out even if
+ * a stale tick reached an older host. An owner edit that landed keeps the same
+ * text and picks up the host's new revision.
  */
-export function guestCommentsForNextSend(comments: readonly ChatThreadComment[]): ChatThreadCommentSelection[] {
-  return comments
-    .filter((comment) => comment.includeInNextSend && comment.author?.kind === "guest")
-    .map((comment) => ({ id: comment.id, revision: threadCommentRevision(comment) }));
+export function guestCommentsForNextSend(
+  approved: readonly ChatThreadComment[],
+  ready: readonly ChatThreadComment[] = approved,
+): ChatThreadCommentSelection[] {
+  const readyById = new Map(ready.map((comment) => [comment.id, comment]));
+  const selections: ChatThreadCommentSelection[] = [];
+  for (const comment of approved) {
+    if (!comment.includeInNextSend || comment.author?.kind !== "guest") continue;
+    const current = readyById.get(comment.id);
+    if (!current || !current.includeInNextSend || current.author?.kind !== "guest") continue;
+    if (current.body !== comment.body) continue;
+    selections.push({ id: current.id, revision: threadCommentRevision(current) });
+  }
+  return selections;
 }
 
 // ── Handing over what this device holds (`threadCommentsHeldOnDevice.ts`) ──
@@ -180,9 +204,18 @@ async function applyHeldChanges(sessionId: string, api: ThreadCommentsApi, reach
     const [first, ...rest] = heldChat(sessionId).changes;
     if (!first) return;
     const applyOne = async (change: typeof first) => {
-      await writeThreadCommentChange(sessionId, api, change, reach);
-      // Applied, unless it changed again while the call was out.
-      dropAppliedHeldChange(sessionId, change);
+      try {
+        await writeThreadCommentChange(sessionId, api, change, reach);
+        // Applied, unless it changed again while the call was out.
+        dropAppliedHeldChange(sessionId, change);
+      } catch (error) {
+        if (threadCommentRawError(error).includes(THREAD_COMMENT_REVISION_CHANGED_MESSAGE)) {
+          // Guest edited the comment while this tick waited: drop the stale tick
+          // so it cannot block later sends, then abort this send for review.
+          dropAppliedHeldChange(sessionId, change);
+        }
+        throw error;
+      }
     };
     await applyOne(first);
     await Promise.all(rest.map(applyOne));
@@ -196,7 +229,6 @@ async function applyHeldChanges(sessionId: string, api: ThreadCommentsApi, reach
  */
 export async function handOverHeldThreadComments(
   sessionId: string,
-  pin: OpenProjectBinding | null | undefined,
   api: ThreadCommentsApi | null | undefined,
   reach: ThreadCommentSendReach,
 ): Promise<void> {
@@ -261,23 +293,24 @@ export async function handOverHeldThreadComments(
   }
   // Apply any host-comment edits or deletes made while held creates were in flight.
   await applyHeldChanges(sessionId, api, reach);
-  await deleteGoneHostCopies(sessionId, pin, api, reach);
+  await deleteGoneHostCopies(sessionId, api, reach);
 }
 
 async function deleteGoneHostCopies(
   sessionId: string,
-  pin: OpenProjectBinding | null | undefined,
   api: ThreadCommentsApi,
   reach: ThreadCommentSendReach,
 ): Promise<void> {
   const gone = new Set(heldChat(sessionId).gone);
   if (!gone.size) return;
   try {
-    const list = await withChatPin(pin ?? null, (chatPin) => api.list({ sessionId }, chatPin));
+    const list = await reach((callPin) => api.list({ sessionId }, callPin));
     if (!Array.isArray(list)) return;
     const toDelete = list.filter((copy) => copy.clientId && gone.has(copy.clientId));
     if (toDelete.length) {
-      await Promise.all(toDelete.map((copy) => reach((callPin) => api.delete({ sessionId, commentId: copy.id }, callPin))));
+      await Promise.all(toDelete.map((copy) => (
+        writeThreadCommentChange(sessionId, api, { commentId: copy.id, deleted: true }, reach)
+      )));
     }
     forgetGoneHeldCopies(sessionId, gone);
   } catch (error) {

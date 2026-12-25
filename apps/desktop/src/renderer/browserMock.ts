@@ -96,9 +96,11 @@ import { deriveSmartLinkPreview } from "../shared/smartLinks";
 import { buildSponsoredPickCard } from "../shared/sponsoredPick";
 import {
   THREAD_COMMENT_MISSING_MESSAGE,
+  THREAD_COMMENT_REVISION_CHANGED_MESSAGE,
   formatThreadReviewBlock,
   normalizeThreadCommentAnchor,
   prependThreadReview,
+  threadCommentRevision,
   type ChatThreadComment,
   type ChatThreadCommentCreateArgs,
   type ChatThreadCommentUpdateArgs,
@@ -12360,10 +12362,20 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           const current = browserMockThreadComments.get(args.sessionId) ?? [];
           const previous = current.find((comment) => comment.id === args.commentId);
           if (!previous) throw new Error(THREAD_COMMENT_MISSING_MESSAGE);
+          if (args.expectedRevision !== undefined && args.expectedRevision !== threadCommentRevision(previous)) {
+            throw new Error(THREAD_COMMENT_REVISION_CHANGED_MESSAGE);
+          }
+          const body = typeof args.body === "string" ? args.body.trim() : previous.body;
+          const bodyChanged = body !== previous.body;
           const next: ChatThreadComment = {
             ...previous,
-            ...(typeof args.body === "string" ? { body: args.body.trim() } : {}),
-            ...(typeof args.includeInNextSend === "boolean" ? { includeInNextSend: args.includeInNextSend } : {}),
+            body,
+            ...(bodyChanged ? { revision: threadCommentRevision(previous) + 1 } : {}),
+            ...(typeof args.includeInNextSend === "boolean"
+              ? { includeInNextSend: args.includeInNextSend }
+              : previous.author?.kind === "guest" && bodyChanged
+                ? { includeInNextSend: false }
+                : {}),
             updatedAt: new Date().toISOString(),
           };
           setBrowserMockThreadComments(args.sessionId, current.map((comment) => (comment.id === next.id ? next : comment)));

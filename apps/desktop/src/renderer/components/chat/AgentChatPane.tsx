@@ -22833,11 +22833,16 @@ function AgentChatPaneContent({
           : contextAttachmentsSnapshot.length || !includeThreadComments
             ? ISSUE_CONTEXT_ONLY_DISPLAY_TEXT
             : "");
-      // After a hand-over, the store's effective list: an edit applied there gave a guest's comment a new revision.
+      // Match guest comments approved at Enter against the post-flush/hand-over
+      // list: an owner edit keeps the same text and picks up the new revision,
+      // while a remote guest edit changes the text and is left out.
       const guestCommentsForSend = includeThreadComments
-        ? guestCommentsForNextSend(threadCommentsSessionAtSend
-          ? threadCommentsReadyToSend(threadCommentsSessionAtSend, sendingComments)
-          : threadCommentsRef.current)
+        ? guestCommentsForNextSend(
+          intendedCommentsAtEnter,
+          threadCommentsSessionAtSend
+            ? threadCommentsReadyToSend(threadCommentsSessionAtSend, sendingComments)
+            : threadCommentsRef.current,
+        )
         : [];
       const excludedThreadComments = includeThreadComments && threadCommentsSessionAtSend
         ? threadCommentClientIdsToExclude(threadCommentsSessionAtSend, sendingComments)

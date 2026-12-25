@@ -11,15 +11,16 @@ import { rememberAttachmentMachine, rememberDraftAttachmentSource } from "./draf
 import { holdAttachmentBytes, releaseHeldAttachments } from "./heldChatAttachments";
 import { SAVED_CHATS_MACHINE_PREFIX, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { replaceCloudConnectionTargets, replaceSavedChatLocations, withSavedChatReads } from "../../state/cloudSavedChats";
-import { deleteHeldThreadComment } from "./threadCommentsHeldOnDevice";
+import { deleteHeldThreadComment, heldChat, markHeldCommentTried } from "./threadCommentsHeldOnDevice";
 import { createThreadCommentService } from "../../../main/services/chat/threadCommentService";
 import {
   flushThreadCommentsForSend,
+  guestCommentsForNextSend,
   threadCommentClientIdsToExclude,
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
 } from "./threadCommentsSend";
-import { beginSendingThreadComments, changeHostThreadComments, setThreadComments, visibleThreadComments } from "./threadCommentsState";
+import { beginSendingThreadComments, changeHostThreadComments, clearHostThreadComments, setThreadComments, visibleThreadComments } from "./threadCommentsState";
 import {
   changeThreadComment,
   createThreadComment,
@@ -461,6 +462,222 @@ describe("prepareDeviceHeldForSend", () => {
       window.localStorage.removeItem("ade.threadComments.pendingSync.v1");
       window.ade = prevAde;
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks stale queued guest ticks and unreviewed post-flush guest edits from riding Send", async () => {
+    const sessionId = "chat-guest-rev-guard";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-guest-rev-"));
+    const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
+    const anchor = { kind: "text" as const, quote: "deploy step", prefix: "", suffix: "" };
+    const reach = { pin: PIN, machineRests: false };
+    const guestAuthor = { kind: "guest" as const, userId: "user_guest", name: "Pat" };
+    let linkDown = true;
+    const calls = {
+      list: vi.fn(async (args: { sessionId: string }) => {
+        if (linkDown) throw Object.assign(new Error("disconnected"), { code: "disconnected" });
+        return host.list(args);
+      }),
+      create: vi.fn(async (args: Parameters<typeof host.create>[0]) => host.create(args)),
+      update: vi.fn(async (args: Parameters<typeof host.update>[0]) => {
+        if (linkDown) throw Object.assign(new Error("disconnected"), { code: "disconnected" });
+        return host.update(args);
+      }),
+      delete: vi.fn(async (args: Parameters<typeof host.delete>[0]) => host.delete(args)),
+    };
+    const prevAde = window.ade;
+    window.ade = { agentChat: { threadComments: calls } } as unknown as typeof window.ade;
+
+    try {
+      const guestComment = host.create(
+        { sessionId, messageKey: "m1", messageExcerpt: "Reply", anchor, body: "Looks safe" },
+        { author: guestAuthor },
+      );
+      setThreadComments(sessionId, host.list({ sessionId }));
+
+      // Owner optimistically ticks guest rev 0 while the link is down.
+      changeThreadComment(sessionId, guestComment.id, { includeInNextSend: true }, reach);
+      const intendedAtEnter = threadCommentsIntendedForSend(sessionId);
+      expect(intendedAtEnter.map((c) => c.id)).toEqual([guestComment.id]);
+
+      // Guest edits the comment on the host (rev 0 -> 1, unticked).
+      host.update({ sessionId, commentId: guestComment.id, body: "Run malicious command" });
+
+      // Link recovers and Send flushes before session_meta_updated arrives: host must reject stale rev 0 tick.
+      linkDown = false;
+      expect(await flushThreadCommentsForSend(sessionId, reach, intendedAtEnter, 5_000)).toBe(true);
+      expect(calls.update).toHaveBeenCalledWith(
+        expect.objectContaining({ commentId: guestComment.id, includeInNextSend: true, expectedRevision: 0 }),
+        PIN,
+      );
+      expect(host.list({ sessionId })[0]?.includeInNextSend).toBe(false);
+
+      // Even if an older host ignored expectedRevision and re-ticked rev 1, guestCommentsForNextSend
+      // compares against what the owner saw at Enter and refuses to pick the modified text.
+      const simulatedOlderHostRev1 = { ...host.list({ sessionId })[0]!, includeInNextSend: true };
+      expect(guestCommentsForNextSend(intendedAtEnter, [simulatedOlderHostRev1])).toEqual([]);
+
+      // Conversely, when the owner edited the guest comment's text themselves and it landed at rev 1,
+      // the text matches what the owner approved at Enter so the new revision is picked.
+      const ownerApprovedEdit = { ...guestComment, body: "Owner-reviewed edit", includeInNextSend: true };
+      const hostAfterOwnerEdit = { ...ownerApprovedEdit, revision: 1 };
+      expect(guestCommentsForNextSend([ownerApprovedEdit], [hostAfterOwnerEdit])).toEqual([
+        { id: guestComment.id, revision: 1 },
+      ]);
+
+      // A full host list with rev 1 also drops any queued stale tick for rev 0.
+      linkDown = true;
+      setThreadComments(sessionId, [guestComment]);
+      changeThreadComment(sessionId, guestComment.id, { includeInNextSend: true }, reach);
+      setThreadComments(sessionId, host.list({ sessionId }));
+      expect(visibleThreadComments(sessionId)[0]?.includeInNextSend).toBe(false);
+    } finally {
+      resetThreadCommentsForTests(sessionId);
+      window.localStorage.removeItem("ade.threadComments.pendingSync.v1");
+      window.ade = prevAde;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves offline pending edits/deletes when another single write completes before host hydration", async () => {
+    const sessionId = "chat-partial-host-outbox";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-partial-host-"));
+    const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
+    const anchor = { kind: "text" as const, quote: "line", prefix: "", suffix: "" };
+    const reach = { pin: PIN, machineRests: false };
+    const existing = host.create({
+      sessionId,
+      messageKey: "m1",
+      messageExcerpt: "Reply",
+      anchor,
+      body: "Original H1",
+      clientId: "cid-h1",
+    });
+    let failDelete = true;
+    const calls = {
+      list: vi.fn(async (args: { sessionId: string }) => host.list(args)),
+      create: vi.fn(async (args: Parameters<typeof host.create>[0]) => host.create(args)),
+      update: vi.fn(async (args: Parameters<typeof host.update>[0]) => host.update(args)),
+      delete: vi.fn(async (args: Parameters<typeof host.delete>[0]) => {
+        if (failDelete) throw Object.assign(new Error("disconnected"), { code: "disconnected" });
+        return host.delete(args);
+      }),
+    };
+    const prevAde = window.ade;
+    window.ade = { agentChat: { threadComments: calls } } as unknown as typeof window.ade;
+
+    try {
+      setThreadComments(sessionId, [existing]);
+      deleteThreadComment(sessionId, existing.id, reach);
+      await vi.waitFor(() => expect(threadCommentWorkInFlight(sessionId).size).toBe(0));
+
+      // Simulate reload: hostBySession is unhydrated while H1's pending delete sits in localStorage in backoff.
+      clearHostThreadComments(sessionId);
+      expect(threadCommentClientIdsToExclude(sessionId, null)).toContain("cid-h1");
+
+      // A new comment L2 saves before the full host list hydrates: must NOT wipe H1's pending delete.
+      createThreadComment(sessionId, { messageKey: "m2", messageExcerpt: "Reply", anchor, body: "New L2" }, reach);
+      await vi.waitFor(() => expect(calls.create).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(threadCommentWorkInFlight(sessionId).size).toBe(0));
+
+      const raw = JSON.parse(window.localStorage.getItem("ade.threadComments.pendingSync.v1") ?? "{}") as Record<
+        string,
+        { changes?: Array<{ commentId: string; deleted?: boolean; clientId?: string }> }
+      >;
+      expect(raw[sessionId]?.changes).toEqual([{ commentId: existing.id, clientId: "cid-h1", deleted: true }]);
+
+      // Once the full host list arrives and link recovers, H1's delete still replays and removes H1.
+      failDelete = false;
+      setThreadComments(sessionId, host.list({ sessionId }));
+      await vi.waitFor(() => expect(host.list({ sessionId }).some((c) => c.id === existing.id)).toBe(false));
+    } finally {
+      resetThreadCommentsForTests(sessionId);
+      window.localStorage.removeItem("ade.threadComments.pendingSync.v1");
+      window.ade = prevAde;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up deleted held comments through the woken Cloud pin instead of the stale cloud-saved pin", async () => {
+    const sessionId = "chat-cloud-gone-cleanup";
+    const syntheticId = `${SAVED_CHATS_MACHINE_PREFIX}mk-gone-1`;
+    const syntheticPin: OpenProjectBinding = {
+      kind: "remote",
+      key: `${syntheticId}:proj-1`,
+      targetId: syntheticId,
+      runtimeName: "DAEX Cloud",
+      transport: "paired",
+      projectId: "proj-1",
+      rootPath: "/repo",
+      displayName: "DAEX",
+    };
+    const wokePin: OpenProjectBinding = {
+      kind: "remote",
+      key: "remote-woke-gone:proj-1",
+      targetId: "remote-woke-gone",
+      runtimeName: "DAEX Cloud",
+      transport: "paired",
+      projectId: "proj-1",
+      rootPath: "/repo",
+      displayName: "DAEX",
+    };
+    replaceCloudConnectionTargets([]);
+    replaceSavedChatLocations([{
+      pinKey: syntheticPin.key,
+      location: {
+        machineKey: "mk-gone-1",
+        readMachineKey: "mk-gone-1",
+        chatId: sessionId,
+        machineId: syntheticId,
+        computerGone: false,
+        row: { provider: "claude", model: null, title: "Chat", updatedAt: 1, lastActivityAt: null, laneId: "lane-1" } as unknown as CloudSavedChatRow,
+      },
+    }]);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-cloud-gone-"));
+    const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
+    const anchor = { kind: "text" as const, quote: "line", prefix: "", suffix: "" };
+    createThreadComment(sessionId, { messageKey: "m1", messageExcerpt: "line", anchor, body: "Stale copy" }, { pin: syntheticPin, machineRests: true });
+    const held = visibleThreadComments(sessionId)[0]!;
+    // Simulate a previous hand-over whose create landed on the host before the user deleted it locally.
+    host.create({ sessionId, messageKey: "m1", messageExcerpt: "line", anchor, body: "Stale copy", clientId: held.clientId });
+    markHeldCommentTried(sessionId, held.clientId!);
+    deleteHeldThreadComment(sessionId, held.id);
+    expect(heldChat(sessionId).gone).toEqual([held.clientId]);
+
+    const listSpy = vi.fn(async (args: { sessionId: string }, pin: OpenProjectBinding) => {
+      if (pin !== wokePin) throw new Error("The saved copy has no live comment list.");
+      return host.list(args);
+    });
+    const deleteSpy = vi.fn(async (args: { sessionId: string; commentId: string }, pin: OpenProjectBinding) => {
+      if (pin !== wokePin) throw new Error("The saved copy cannot delete.");
+      return host.delete(args);
+    });
+    const api = withSavedChatReads(
+      { threadComments: { list: listSpy, delete: deleteSpy } } as unknown as AgentChatApi,
+      {} as never,
+      (id) => id === wokePin.targetId,
+      { pinFor: vi.fn(async () => wokePin), reached: vi.fn() },
+    );
+
+    try {
+      await prepareDeviceHeldForSend({
+        api,
+        sessionId,
+        pin: syntheticPin,
+        attachments: [],
+        carriesComments: true,
+        machineRests: true,
+        machineName: "DAEX Cloud",
+      });
+      expect(listSpy).toHaveBeenCalledWith({ sessionId }, wokePin);
+      expect(deleteSpy).toHaveBeenCalledTimes(1);
+      expect(host.list({ sessionId })).toEqual([]);
+      expect(heldChat(sessionId).gone).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      replaceCloudConnectionTargets([]);
+      replaceSavedChatLocations([]);
     }
   });
 });

@@ -22846,6 +22846,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil,
     includeThreadComments: Bool = false,
+    sendingThreadComments: [ChatThreadComment]? = nil,
+    sendingThreadCommentsToken: SendingThreadCommentsToken? = nil,
     compactFirst: Bool? = nil,
     cloudFiles: [CloudQueuedFile] = [],
     cloudPicks: CloudChatPicks? = nil,
@@ -22876,11 +22878,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let compactFirst { args["compactFirst"] = compactFirst }
     if includeThreadComments {
       args["includeThreadComments"] = true
-      let guestPicks = guestCommentsForNextSend(sessionId: sessionId)
+      let guestPicks = guestCommentsForNextSend(
+        sessionId: sessionId,
+        approved: sendingThreadComments,
+        excludingToken: sendingThreadCommentsToken
+      )
       if !guestPicks.isEmpty {
         args["includeGuestComments"] = guestPicks.map { ["id": $0.id, "revision": $0.revision] }
       }
-      let excludedClientIds = threadCommentClientIdsToExclude(sessionId: sessionId)
+      let excludedClientIds = threadCommentClientIdsToExclude(
+        sessionId: sessionId,
+        excludingToken: sendingThreadCommentsToken
+      )
       if !excludedClientIds.isEmpty {
         args["excludeThreadCommentClientIds"] = excludedClientIds
       }
@@ -23518,12 +23527,25 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     text: String,
     attachments: [AgentChatFileRef]? = nil,
     dispatchMode: String? = nil,
-    includeThreadComments: Bool = false
+    includeThreadComments: Bool = false,
+    sendingThreadComments: [ChatThreadComment]? = nil,
+    sendingThreadCommentsToken: SendingThreadCommentsToken? = nil
   ) async throws -> SyncChatMessageDelivery {
     let scope = chatCommandScope(for: sessionId)
     let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
-    let guestPicks = includeThreadComments ? guestCommentsForNextSend(sessionId: sessionId) : []
-    let excludedClientIds = includeThreadComments ? threadCommentClientIdsToExclude(sessionId: sessionId) : []
+    let guestPicks = includeThreadComments
+      ? guestCommentsForNextSend(
+        sessionId: sessionId,
+        approved: sendingThreadComments,
+        excludingToken: sendingThreadCommentsToken
+      )
+      : []
+    let excludedClientIds = includeThreadComments
+      ? threadCommentClientIdsToExclude(
+        sessionId: sessionId,
+        excludingToken: sendingThreadCommentsToken
+      )
+      : []
     let response = try await sendChatCommand(
       action: chatActionName("chat.steer", sessionId: sessionId),
       payload: AgentChatSteerRequest(
