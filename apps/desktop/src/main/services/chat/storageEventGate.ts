@@ -176,6 +176,12 @@ export function createStorageEventGate(options: {
           }
           settleRequests(limitError());
           if (own.signal.aborted) return;
+          if (line.length === 0) {
+            // Only requests waited: with none left, nothing is held any more.
+            takeLine();
+            announceEmpty();
+            return;
+          }
           deadline = Date.now() + limitMs;
           continue;
         }

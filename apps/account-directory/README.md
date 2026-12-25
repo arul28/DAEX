@@ -29,14 +29,15 @@ The Worker also hosts ADE's device-authorization bridge for headless sign-in:
   `approved`, `failed`). `POST` mints a 120-second Clerk sign-in ticket for
   the verified caller (`CLERK_SECRET_KEY`) and answers `{ url }`, whose
   `redirect_url` is this sign-in's authorize URL. The computer gets the
-  approver's own session. Errors: 401 `unauthorized`, 404 `not_found`, 410
+  approver's own session. Errors: 401 `unauthorized`, 403 `other_account` (the
+  code of another account's DAEX Cloud computer), 404 `not_found`, 410
   `expired`, 409 `already_used`, 429 `rate_limited`, 503/502 `unavailable`
   (the app then offers the `/device` page).
 - `GET /device/callback` exchanges the Clerk code and holds the token pair
   until `POST /device/token` redeems it once (with a `pairing_grant` when the
   request declared a `machine_key`) or the code expires. The code of a DAEX
   Cloud computer's join is only for the account that owns the computer
-  (`approvalOf`, asked again at `/device/token`); another account gets
+  (`approvalOfAccount`, asked again at `/device/token`); another account gets
   a button that signs in with a different one (`prompt=login`), on the same code.
 
 ## Owner feedback sweeps
