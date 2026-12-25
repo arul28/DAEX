@@ -757,6 +757,9 @@ Work chats
                                                     Attach a picture or file (repeatable; also on chat create
                                                     --prompt and chat launch). A relative path is read in the
                                                     chat's lane; an absolute one must be inside the project.
+    $ daex chat send <session> --text-file brief.md
+                                                    The message from a file, or from stdin with -. Use it for
+                                                    long or multi-line text, always on Windows.
     $ daex chat show <session>                      Session summary (title, provider, model, activity report)
     $ daex chat status <session>                    Live turn status: RUNNING / BLOCKED / WAITING / IDLE
                                                     Exit 0 running or waiting (turn ended, background
@@ -832,7 +835,7 @@ Work chats
     $ daex chat message <session> --kind auto --text-file - <<'EOF'
                                                     Long or multi-line text from a file or stdin (-). Also on
                                                     send, steer and side. On Windows, never pass multi-line
-                                                    text as an argument: ade.cmd cuts it at the first line.
+                                                    text as an argument: daex.cmd cuts it at the first line.
     $ daex chat steer <session> --text "context"    Steer/queue context into an active turn
     $ daex chat steer <session> --text "context" --dispatch interrupt
                                                     Deliver into the running turn: inline | interrupt.
@@ -966,15 +969,21 @@ Work chats
     $ daex new chat --mode cli --lane <lane> --provider <p> --model <id> --parent <session> --type subagent --prompt "fix"
                                                     Start a tracked provider CLI session
 
+  Message text: chat send, chat message, chat steer and chat side take one of
+    --text <text>           The text. Without a flag, the words after the session.
+    --text-file <path|->    The text from a file, or stdin with -. --prompt-file is
+                            the same flag. On Windows, daex.cmd cuts an argument at
+                            its first line break: send multi-line text this way.
+
   Create flags:
     --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text).
     --reasoning-effort <v>  Reasoning tier when the selected model supports it.
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
     --prompt <text>         Create the chat, then send this as the first message.
-    --prompt-file <path|->  The first message from a file, or stdin with -. Use it
-                            for multi-line text (ade.cmd on Windows cuts arguments
-                            at the first line break).
+    --prompt-file <path|->  The first message from a file, or stdin with -. Alias
+                            --text-file. Use it for multi-line text (on Windows,
+                            daex.cmd cuts arguments at the first line break).
     --instance <email>      Provider account, by its email (its id works too).
     --custom-provider <name>, --credential <id>, --via <source>
                             Where the model runs: a saved Custom provider, a
@@ -2675,9 +2684,11 @@ DAEX browser
     --url <url>          URL for panel/open/new-tab. Bare localhost gets http://.
     --new-tab           Open in a new tab instead of this chat's tab.
     --active-tab         Navigate the active tab; aliases: --current-tab, --same-tab.
-    --background         Create a new tab without activating it.
+    --background, --bg   open/new-tab: load the page without activating its tab or
+                         opening the Browser panel, even with --panel.
     --panel, --show-panel
-                         Reveal the Work sidebar Browser panel for this command.
+                         open/new-tab/switch: reveal the Work sidebar Browser panel.
+                         An agent's call keeps it hidden unless you pass this.
     --no-panel           Keep the Work sidebar panel hidden; alias: --hidden.
     --here               Use the browser on the machine this agent runs on. Without
                          it, when the user drives this chat from another computer,
@@ -2733,7 +2744,9 @@ DAEX browser
     --to-selector, --to-text-match, --to-test-id, --to-element, --to-handle, --to-x, --to-y
                          Drag destination for browser drag.
     --option-value/--option-label/--option-index
-                         Option to pick for browser select-option.
+                         Option to pick for browser select-option, or --value. When
+                         another flag (--selector, --handle) names the <select>,
+                         --label and --index pick the option too.
     --file <path>        Repeatable file path for browser upload.
     --trigger <selector>
                          Browser upload: click this element and hand the files to the
