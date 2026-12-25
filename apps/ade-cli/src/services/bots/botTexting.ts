@@ -714,7 +714,9 @@ export function createBotTexting(deps: BotTextingDeps) {
     state.owed = open > 0;
     state.more = Math.max(0, open - 1);
     save();
-    if (!state.owed) stopTyping();
+    if (state.owed) return;
+    stopTyping();
+    endSnagWait();
   };
   /** The scout will never read these. */
   const neverRead = (gone: Handed[]): void => {
@@ -814,6 +816,8 @@ export function createBotTexting(deps: BotTextingDeps) {
   const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
+    // The end of a retry that no message started.
+    goOnWithout();
     for (const handed of state.handed) {
       // Until the turn is settled: below, or after a failure's wait.
       if (!handed.left && state.owed) handed.counted = true;
