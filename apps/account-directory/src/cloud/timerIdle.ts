@@ -10,9 +10,9 @@ import { COMP_PLAN_SQL, reportCloudFailure, type CloudDb, type ComputerRow } fro
  * A wake moves `last_awake_at`, so the cleanup can't read the clock there: a
  * row in `cloud_timer_idle` keeps it from before the first timed wake
  * (`idle_since`), and the cleanup reads that on Free. The row goes at the
- * first sign of a person: a start, a sleep, a stop, an update, a command, a
- * sign-in, a message, a look at a Mac's screen, or the computer's own report of
- * someone working on it (`/use`). Webhook, pull request and shared-lane wakes
+ * first sign of a person: a start, a sleep, a stop, a resize, an update, a
+ * command, a sign-in, a message, a look at a Mac's screen, or the computer's
+ * own report of someone working on it (`/use`). Webhook, pull request and shared-lane wakes
  * count as use as before, also of a computer already awake. On a paid plan timers
  * count as use, so no row is kept. Nor for a computer whose DAEX can't report
  * a person's work (`PERSON_USE_FEATURE`): someone who opens it while a timer

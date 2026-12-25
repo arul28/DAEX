@@ -762,7 +762,7 @@ scout's routine wakes a Free computer as always, but the clock stays where it
 was before the first of those wakes, so an hourly schedule can't hold a
 computer nobody opens. The warning email says so. A person's use drops the row
 and starts the clock over: a start, a command, a sign-in, a message sent there,
-Sleep, Stop, Update or a look at a Mac's screen, or the computer's own
+Sleep, Stop, a resize, Update or a look at a Mac's screen, or the computer's own
 `POST /cloud/instances/:id/use`, which its brain sends at most once an hour
 while a paired person works on it (`syncRemoteUse.ts`). Webhook, event, pull
 request and shared-lane wakes count as use as before, also of a computer a
@@ -1710,8 +1710,8 @@ the only caller of `inference.trygravity.ai`.
   `free_models_gravity_weight_pct` (default 10) percent of what its tokens would
   have cost at `GRAVITY_PRICES` (an answer stopped before its usage, by its
   request's size). At 0% every model stops until midnight UTC (a
-  403, "You've used today's DAEX Free Models"), and the chat offers another
-  model. The account state carries `usage` (`leftPercent`, `resetsAt`); money
+  403, "You've used today's DAEX Free Models"), and the chat's card says when
+  they reset and offers an OpenCode Zen free model or a provider's sign-in. The account state carries `usage` (`leftPercent`, `resetsAt`); money
   never leaves the server. Shown on the picker's Free page and as a second bar
   in the DAEX Cloud card (Usage panel, Settings, iPhone), never in a chat;
   `daex cloud hours` prints it.

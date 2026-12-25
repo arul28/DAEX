@@ -66,7 +66,7 @@ export function classifyFreeModelFailure(
   const detail = event.detail ?? "";
   const lower = `${event.message} ${detail}`.toLowerCase();
 
-  if (detail === OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL || lower.includes("free allowance") || lower.includes("used up") || lower.includes("used today's")) {
+  if (detail === OPENCODE_ZEN_FREE_ALLOWANCE_DETAIL || lower.includes("free allowance") || lower.includes("used up")) {
     return {
       kind: "allowance",
       headline: resolvedName

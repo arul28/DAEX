@@ -47,7 +47,7 @@ describe("free computers", () => {
     }
     const run = () => runIdleCleanup(harness.env, createCloudProvider("provider-key"), clock);
     const emails = () => providerCalls(harness, /POST https:\/\/api\.resend\.com/).map((call) => ({ subject: String(call.body?.subject), text: String(call.body?.text) }));
-    const wokenByTimer = async (used = false) => {
+    const wokenByTimer = async (whileAwake?: () => Promise<void>) => {
       harness.exec("insert or replace into cloud_wakes (user_id, instance_id, wake_url, wake_at, updated_at) values (?, ?, 'https://box.agent37.app', ?, ?)", OWNER, INSTANCE, clock, clock);
       await runCloudWakes(harness.env as never, { now: clock, checkLinuxWake: linuxTimedWakeCheck(harness.env), fetchImpl: async () => new Response("ok") });
       // The tick sees it running, and asleep again ten minutes later.
@@ -55,8 +55,7 @@ describe("free computers", () => {
         const [row] = harness.rows("select * from cloud_computers where instance_id = ?", INSTANCE) as unknown as ComputerRow[];
         await harness.DB.batch(statusChangeStatements(harness.env, row!, status, clock, "seen_by_tick"));
         clock += 10 * MINUTE;
-        // Its own DAEX says someone works on it.
-        if (used && status === "running") expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/use`, {})).status).toBe(200);
+        if (status === "running") await whileAwake?.();
       }
       harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current', backup_report_id = ? where instance_id = ?", clock, "b".repeat(32), INSTANCE);
       provide(harness, INSTANCE, "sleeping");
@@ -80,8 +79,18 @@ describe("free computers", () => {
     expect(computer(harness).last_awake_at).toBeGreaterThan(start + 48 * HOUR);
     expect(emails().map((email) => email.subject)).toEqual(["The computer for pricing-page will be deleted in 1 day"]);
     expect(emails()[0]!.text).toContain("scheduled messages and automations don't count as using it");
-    // The person works on it, awake by a timer or not: the warning goes, and its clock starts there.
-    await wokenByTimer(true);
+    // Awake by a timer: its own disk grow leaves the clock, a person's resize starts it over.
+    await wokenByTimer(async () => {
+      provide(harness, INSTANCE, "running");
+      for (const [origin, disk, kept] of [["auto", 8, 1], ["person", 12, 0]] as const) {
+        expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/resize`, { disk, computerIdle: true, origin })).status).toBe(200);
+        expect(harness.rows("select * from cloud_timer_idle")).toHaveLength(kept);
+      }
+    });
+    // The person works on it, as its own DAEX says: the warning goes, and its clock starts there.
+    await wokenByTimer(async () => {
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/use`, {})).status).toBe(200);
+    });
     const usedAt = clock;
     await run();
     expect(computer(harness).idle_warned_at).toBeNull();

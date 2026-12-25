@@ -53,11 +53,11 @@ import {
  * one, adds what the account's per-repo snapshots cost to store
  * (`snapshotStorage.ts`), and splits every total into compute (a Mac's minutes
  * too), disk, snapshots, iPhone and models (`CostParts`); the month's running
- * estimate, which the owner's cap reads, leaves snapshots out. Income is the plan's price spread over the month and
- * the extra hours reported to Stripe (no extra disk is sold since Pricing v2).
- * Both are estimates:
- * Stripe's fees and taxes are not in them, and a day the provider's meter has
- * not reported yet is corrected by the reconcile a day or two later.
+ * estimate, which the owner's cap reads, leaves snapshots out. Income is the
+ * plan's price spread over the month and the extra hours reported to Stripe (no
+ * extra disk is sold since Pricing v2). Both are estimates: Stripe's fees and
+ * taxes are not in them, and a day the provider's meter has not reported yet is
+ * corrected by the reconcile a day or two later.
  *
  * The owner's cap (`cloud_settings.owner_cost_limit_usd`) limits free use
  * only: it is compared with this calendar month's estimated cost of accounts

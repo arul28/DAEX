@@ -38,6 +38,7 @@ export function FreeModelFailureRecovery({
   event,
   presentation,
   modelLabel,
+  daexDayUsed = false,
   repeatCount = 1,
   disabled,
   onTryAnotherFreeModel,
@@ -46,6 +47,8 @@ export function FreeModelFailureRecovery({
   event: Extract<AgentChatEvent, { type: "error" }>;
   presentation: ChatErrorPresentation;
   modelLabel?: string | null;
+  /** The account's day of DAEX Free Models is used: `presentation` says so, with the time they reset. */
+  daexDayUsed?: boolean;
   repeatCount?: number;
   disabled: boolean;
   onTryAnotherFreeModel?: () => void;
@@ -55,7 +58,9 @@ export function FreeModelFailureRecovery({
   const { retryPending, retryError, retry } = useChatTurnRetry(onRetry);
   const [detailsOpen, setDetailsOpen] = useState(false);
 
-  const info = classifyFreeModelFailure(event, modelLabel);
+  const info = daexDayUsed
+    ? { headline: presentation.title, summary: presentation.body }
+    : classifyFreeModelFailure(event, modelLabel);
   const tone = noticeTone("warning");
   const details = formatChatErrorDetails(presentation, { includeTitle: true });
 

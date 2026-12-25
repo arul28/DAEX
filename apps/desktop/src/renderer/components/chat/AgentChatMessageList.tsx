@@ -3264,7 +3264,7 @@ function renderEvent(
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
     latestCompactionKey?: string | null;
     onChooseProviderFailureModel?: () => void;
-    onSwitchFreeModel?: () => void;
+    onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
     onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
     onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
     onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -5152,7 +5152,11 @@ function renderEvent(
         />
       );
     }
-    const switchFreeModel = options?.onSwitchFreeModel ?? options?.onChooseProviderFailureModel;
+    // The account's day is over for every DAEX Free Model, so the next one is from OpenCode Zen.
+    const daexDayUsed = freeModelsRefusal === "used_up";
+    const switchFreeModel = options?.onSwitchFreeModel
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
+      : options?.onChooseProviderFailureModel;
     const turnModelId = options?.turnModel?.modelId ?? options?.turnModel?.model ?? null;
     if (isFreeModelFailureEvent(event, turnModelId, freeModelsRefusal)) {
       return (
@@ -5161,6 +5165,7 @@ function renderEvent(
             event={event}
             presentation={presentation}
             modelLabel={options?.turnModel?.label ?? null}
+            daexDayUsed={daexDayUsed}
             repeatCount={envelope.repeatCount ?? 1}
             disabled={Boolean(options?.sessionTurnActive)}
             onTryAnotherFreeModel={switchFreeModel}
@@ -6097,7 +6102,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: () => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -7209,7 +7214,7 @@ function AgentChatMessageListMain({
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: () => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;

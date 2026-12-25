@@ -23,7 +23,7 @@ import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
 import { freeModelsAccountState, routeFreeModels } from "./freeModels";
 import { endSignInFreeAt, reportNamesWork } from "./signInWait";
-import { noteUsed } from "./timerIdle";
+import { noteUsed, usedStatement } from "./timerIdle";
 import { freeRuleCharges, noteComputerNetwork, rateMilliFor, smallUsesNoHours, smallUsesNoHoursToday } from "./sponsoredSmall";
 import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
@@ -2099,6 +2099,8 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
         .bind(size.cpu, size.memoryGb, nextDisk, rate, now, computer.instance_id),
       ...statusChangeStatements(env, computer, status, now, "resize"),
       ...launchStatements,
+      // Off a Free computer's timers' clock too (`timerIdle.ts`), unless the computer grew itself.
+      ...(origin === "system" ? [] : [usedStatement(env, computer.instance_id)]),
     );
     // The bigger disk is billed only now that the provider made it; a refused grow gave its room back above.
     if (nextDisk !== currentDisk) statements.push(diskDayStatement(env, account, now));
