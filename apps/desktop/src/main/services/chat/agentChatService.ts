@@ -31185,8 +31185,9 @@ export function createAgentChatService(args: {
         ?? (managed?.awaitingInputAtLoad === true || readPersistedState(sessionId)?.awaitingInput === true),
       capped: !acceptedUpdate && managed != null && restartResumeCapReached(managed),
       archived: Boolean(row?.archivedAt),
-      // It takes no wake (`adeFreeModelBlockReason`): the continue would end as a failed turn.
-      freeModel: chatRunsAdeFreeModel(sessionId),
+      // It takes no wake (`adeFreeModelBlockReason`): the continue would end as
+      // a failed turn. A fallback chain's saved move goes on, on its next model.
+      freeModel: chatRunsAdeFreeModel(sessionId) && !(managed && chatFallbackChains.pendingMoveOwnsRestart(managed)),
     });
   };
   /**
