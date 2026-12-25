@@ -120,14 +120,17 @@ export async function collectCdpSupplementalElements(
   const viewportW = baseSnapshot.viewport.width || 1280;
   const viewportH = baseSnapshot.viewport.height || 800;
 
-  /** Same rule as the in-page list: in view, or in a whole-page read, scrolled to vertically. */
+  /**
+   * Same rule as the in-page list: in view, or in a whole-page read, scrolled to vertically.
+   * A frame lists only what its own box shows: scrolling the page reaches no further into it.
+   */
   const placeInPage = (frame: { x: number; y: number; width: number; height: number }): { offscreen?: boolean } | null => {
     if (frame.x + frame.width < 0 || frame.x > viewportW) return null;
     const offscreen = frame.y + frame.height < 0 || frame.y > viewportH;
     if (offscreen && !wholePage) return null;
     return wholePage ? { offscreen } : {};
   };
-  const collectorInput = () => JSON.stringify({ maxElements: remaining(), ...(wholePage ? { wholePage: true } : {}) });
+  const collectorInput = () => JSON.stringify({ maxElements: remaining() });
 
   const isNearDuplicate = (tagName: string | null, center: { x: number; y: number }): boolean => {
     const matches = (b: BuiltInBrowserElementSnapshot) =>
@@ -193,6 +196,7 @@ export async function collectCdpSupplementalElements(
               ...place,
               index: baseSnapshot.elements.length + extras.length + 1,
               cdpFrameId: frameId,
+              cdpFrameOrigin: { x: offsetX, y: offsetY },
               frame: { x: fx, y: fy, width: el.frame.width, height: el.frame.height },
               center,
             });
@@ -324,6 +328,7 @@ export async function collectCdpSupplementalElements(
                 backendNodeId: frameInfo.backendNodeId,
               });
               const viewportTransform = frameTransformFromBox(box);
+              const frameBox = cdpQuadBounds(box.model?.content);
               let childSessionId = autoAttached.sessions.get(frameInfo.frameId);
               if (!childSessionId) {
                 const direct = await attachCrossSiteIframeTarget(sendDebuggerCommand, wc, frameInfo.frameId, undefined, {
@@ -361,6 +366,7 @@ export async function collectCdpSupplementalElements(
                   ...place,
                   index: baseSnapshot.elements.length + extras.length + 1,
                   cdpFrameId: frameInfo.frameId,
+                  ...(frameBox ? { cdpFrameOrigin: { x: frameBox.x, y: frameBox.y } } : {}),
                   frame: mappedFrame,
                   center: mappedCenter,
                 });

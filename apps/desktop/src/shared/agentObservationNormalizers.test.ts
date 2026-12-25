@@ -253,98 +253,119 @@ describe("action effect", () => {
     })).toBe(false);
   });
 
+  type FakeNode = {
+    nodeType: number;
+    tagName: string;
+    localName: string;
+    id?: string;
+    type?: string;
+    value?: string;
+    checked?: boolean;
+    isContentEditable?: boolean;
+    textContent: string;
+    innerText: string;
+    parentElement: FakeNode | null;
+    children: FakeNode[];
+    ownerDocument?: unknown;
+    shadowRoot?: { activeElement: FakeNode | null; querySelectorAll: () => FakeNode[]; host?: FakeNode };
+    attrs: Record<string, string>;
+    getAttribute: (name: string) => string | null;
+    hasAttribute: (name: string) => boolean;
+    matches: () => boolean;
+    closest: () => FakeNode | null;
+    getBoundingClientRect: () => { x: number; y: number; left: number; top: number; right: number; bottom: number; width: number; height: number };
+    getRootNode: () => unknown;
+    focus?: () => void;
+    select?: () => void;
+    dispatchEvent: () => boolean;
+  };
+
+  const runCollector = (
+    activeNode: FakeNode,
+    payload: Record<string, unknown>,
+    extraNodes: FakeNode[] = [],
+    controls: FakeNode[] = [activeNode],
+    scrollY = 0,
+  ) => {
+    const body = { innerText: "Sign in", nodeType: 1, tagName: "BODY" };
+    const documentElement = { nodeType: 1, tagName: "HTML" };
+    const fakeDoc = {
+      readyState: "complete",
+      title: "Sign in",
+      body,
+      documentElement,
+      activeElement: activeNode,
+      querySelectorAll: (sel: string) => (sel === "*" ? extraNodes : sel.includes("input") ? controls : []),
+      querySelector: () => activeNode,
+      getElementById: () => null,
+      elementFromPoint: () => activeNode,
+    };
+    activeNode.ownerDocument = fakeDoc;
+    for (const n of [...extraNodes, ...controls]) n.ownerDocument = fakeDoc;
+    const fakeWin = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      scrollX: 0,
+      scrollY,
+      getComputedStyle: () => ({ display: "block", visibility: "visible", pointerEvents: "auto", opacity: "1" }),
+    };
+    const fakeLocation = { href: "https://app.test/login" };
+    const fakeNodeCtor = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+    const fakeElementCtor = class {};
+    const fakeEventCtor = class { constructor(public type: string) {} };
+    const runner = new Function(
+      "document",
+      "window",
+      "location",
+      "Node",
+      "Element",
+      "InputEvent",
+      "Event",
+      "NodeFilter",
+      "arg",
+      `return (${AGENT_DOM_COLLECTOR_FUNCTION})(arg);`,
+    );
+    return runner(fakeDoc, fakeWin, fakeLocation, fakeNodeCtor, fakeElementCtor, fakeEventCtor, fakeEventCtor, {}, payload) as Record<string, unknown>;
+  };
+
+  const makeEl = (overrides: Partial<FakeNode> & { tagName: string; attrs?: Record<string, string> }): FakeNode => {
+    const attrs = overrides.attrs ?? {};
+    const node: FakeNode = {
+      nodeType: 1,
+      localName: overrides.tagName.toLowerCase(),
+      textContent: "",
+      innerText: "",
+      parentElement: null,
+      children: [],
+      attrs,
+      getAttribute: (name: string) => (name in attrs ? attrs[name]! : null),
+      hasAttribute: (name: string) => name in attrs,
+      matches: () => true,
+      closest: () => null,
+      getBoundingClientRect: () => ({ x: 10, y: 20, left: 10, top: 20, right: 210, bottom: 52, width: 200, height: 32 }),
+      getRootNode: () => node.ownerDocument,
+      dispatchEvent: () => true,
+      ...overrides,
+    };
+    return node;
+  };
+
+  it("numbers the whole page from what is in view, so a number names one control in both lists", () => {
+    const at = (label: string, y: number) => Object.assign(makeEl({
+      tagName: "BUTTON",
+      attrs: { "aria-label": label },
+      getBoundingClientRect: () => ({ x: 0, y, left: 0, top: y, right: 100, bottom: y + 20, width: 100, height: 20 }),
+    }), { contains: () => true });
+    const controls = [at("above", -500), at("first", 40), at("second", 80), at("below", 2_000)];
+    const labels = (payload: Record<string, unknown>) =>
+      normalizeAgentDomSnapshot(runCollector(controls[1]!, payload, [], controls, 500).snapshot)!.elements.map((element) => element.label);
+    expect(labels({ maxElements: 10 })).toEqual(["first", "second"]);
+    expect(labels({ maxElements: 10, wholePage: true })).toEqual(["first", "second", "above", "below"]);
+    // A long page never cuts off what is on screen.
+    expect(labels({ maxElements: 2, wholePage: true })).toEqual(["first", "second"]);
+  });
+
   it("evaluates the in-page collector privately for password, vault-filled, contenteditable, and shadow-DOM inputs", () => {
-    type FakeNode = {
-      nodeType: number;
-      tagName: string;
-      localName: string;
-      id?: string;
-      type?: string;
-      value?: string;
-      checked?: boolean;
-      isContentEditable?: boolean;
-      textContent: string;
-      innerText: string;
-      parentElement: FakeNode | null;
-      children: FakeNode[];
-      ownerDocument?: unknown;
-      shadowRoot?: { activeElement: FakeNode | null; querySelectorAll: () => FakeNode[]; host?: FakeNode };
-      attrs: Record<string, string>;
-      getAttribute: (name: string) => string | null;
-      hasAttribute: (name: string) => boolean;
-      matches: () => boolean;
-      closest: () => FakeNode | null;
-      getBoundingClientRect: () => { x: number; y: number; left: number; top: number; right: number; bottom: number; width: number; height: number };
-      getRootNode: () => unknown;
-      focus?: () => void;
-      select?: () => void;
-      dispatchEvent: () => boolean;
-    };
-
-    const runCollector = (activeNode: FakeNode, payload: Record<string, unknown>, extraNodes: FakeNode[] = []) => {
-      const body = { innerText: "Sign in", nodeType: 1, tagName: "BODY" };
-      const documentElement = { nodeType: 1, tagName: "HTML" };
-      const fakeDoc = {
-        readyState: "complete",
-        title: "Sign in",
-        body,
-        documentElement,
-        activeElement: activeNode,
-        querySelectorAll: (sel: string) => (sel === "*" ? extraNodes : sel.includes("input") ? [activeNode] : []),
-        querySelector: () => activeNode,
-        getElementById: () => null,
-        elementFromPoint: () => activeNode,
-      };
-      activeNode.ownerDocument = fakeDoc;
-      for (const n of extraNodes) n.ownerDocument = fakeDoc;
-      const fakeWin = {
-        innerWidth: 1280,
-        innerHeight: 800,
-        scrollX: 0,
-        scrollY: 0,
-        getComputedStyle: () => ({ display: "block", visibility: "visible", pointerEvents: "auto", opacity: "1" }),
-      };
-      const fakeLocation = { href: "https://app.test/login" };
-      const fakeNodeCtor = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
-      const fakeElementCtor = class {};
-      const fakeEventCtor = class { constructor(public type: string) {} };
-      const runner = new Function(
-        "document",
-        "window",
-        "location",
-        "Node",
-        "Element",
-        "InputEvent",
-        "Event",
-        "NodeFilter",
-        "arg",
-        `return (${AGENT_DOM_COLLECTOR_FUNCTION})(arg);`,
-      );
-      return runner(fakeDoc, fakeWin, fakeLocation, fakeNodeCtor, fakeElementCtor, fakeEventCtor, fakeEventCtor, {}, payload) as Record<string, unknown>;
-    };
-
-    const makeEl = (overrides: Partial<FakeNode> & { tagName: string; attrs?: Record<string, string> }): FakeNode => {
-      const attrs = overrides.attrs ?? {};
-      const node: FakeNode = {
-        nodeType: 1,
-        localName: overrides.tagName.toLowerCase(),
-        textContent: "",
-        innerText: "",
-        parentElement: null,
-        children: [],
-        attrs,
-        getAttribute: (name: string) => (name in attrs ? attrs[name]! : null),
-        hasAttribute: (name: string) => name in attrs,
-        matches: () => true,
-        closest: () => null,
-        getBoundingClientRect: () => ({ x: 10, y: 20, left: 10, top: 20, right: 210, bottom: 52, width: 200, height: 32 }),
-        getRootNode: () => node.ownerDocument,
-        dispatchEvent: () => true,
-        ...overrides,
-      };
-      return node;
-    };
-
     // 1. Password input: snapshot redacts value, private digest reflects transition without leaking value.
     const typedValue = "example-passphrase";
     const pw = makeEl({ tagName: "INPUT", id: "pw", type: "password", value: "", attrs: { "aria-label": "Password" } });

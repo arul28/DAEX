@@ -1351,8 +1351,15 @@ function(inputArg) {
     });
     return elements;
   };
-  const stable = stableElements(wholePage);
-  const numbered = locateInWholePage && !wholePage ? stableElements(true) : stable;
+  // A whole-page list opens with the default one, unchanged: a number means the
+  // same control in both, and a long page never cuts off what is on screen.
+  const inView = stableElements(false);
+  const wholeElements = () => {
+    const listed = new Set(inView.map((entry) => entry.node));
+    return inView.concat(stableElements(true).filter((entry) => !listed.has(entry.node)));
+  };
+  const stable = wholePage ? wholeElements() : inView;
+  const numbered = locateInWholePage && !wholePage ? wholeElements() : stable;
   const elements = stable
     .slice(0, maxElements)
     .map((entry, index) => describe(entry.node, index + 1, entry.ctx))
@@ -1723,7 +1730,7 @@ function(inputArg) {
     if (Number.isFinite(Number(locate.elementIndex))) {
       const index = Math.max(1, Math.floor(Number(locate.elementIndex)));
       const entry = numbered[index - 1];
-      if (!entry) return { error: "No element exists at index " + index + "." };
+      if (!entry) return { error: "No element exists at index " + index + " in view. Use its handle if it is off screen." };
       return entry;
     }
     return null;

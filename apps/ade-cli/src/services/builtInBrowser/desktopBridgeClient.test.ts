@@ -392,7 +392,7 @@ describe("createBuiltInBrowserDesktopBridgeClient", () => {
           if (!desktopAnswers) vi.advanceTimersByTime(1_000);
         }
       };
-      const slowOpen = client.navigate({ url: "https://slow.test", chatSessionId: "chat-1" });
+      const slowOpen = client.navigate({ url: "slow.test", chatSessionId: "chat-1" });
       await received(1);
       vi.advanceTimersByTime(50_000);
       const click = client.click({ tabId: "tab-mine", selector: "#save" });

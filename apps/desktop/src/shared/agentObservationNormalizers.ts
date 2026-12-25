@@ -123,6 +123,9 @@ export function normalizeAgentElementSnapshot(value: unknown): AgentElementSnaps
     ...(value.fadingOut === true ? { fadingOut: true } : {}),
     ...(typeof value.offscreen === "boolean" ? { offscreen: value.offscreen } : {}),
     ...(stringOrNull(value.cdpFrameId) ? { cdpFrameId: stringOrNull(value.cdpFrameId) } : {}),
+    ...(isRecord(value.cdpFrameOrigin)
+      ? { cdpFrameOrigin: { x: finiteNumber(value.cdpFrameOrigin.x, 0), y: finiteNumber(value.cdpFrameOrigin.y, 0) } }
+      : {}),
     ...(typeof value.cdpBackendNodeId === "number" && Number.isInteger(value.cdpBackendNodeId) && value.cdpBackendNodeId > 0
       ? { cdpBackendNodeId: value.cdpBackendNodeId }
       : {}),

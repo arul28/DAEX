@@ -2049,6 +2049,8 @@ export function createAppControlLaneController(context: AppControlLaneController
     }
     // An attached app keeps running after this, at its own size.
     await pageSizes.release();
+    // The new app may run in the same shell, where a signal would reach it.
+    if (replaced()) return { ok: true, previousSession };
     const terminalSessionId = previousSession?.terminalSessionId ?? null;
     if (terminalSessionId && args.ptyService) {
       args.ptyService.retireAgentShell({ sessionId: terminalSessionId, reason: "stop" });
@@ -2065,7 +2067,7 @@ export function createAppControlLaneController(context: AppControlLaneController
         args.logger.debug("app_control.stop_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     }
-    if (launchedAppPid) {
+    if (launchedAppPid && !replaced()) {
       await killProcessTreeIfAlive(launchedAppPid, {
         force: stopArgs.force === true,
         graceMs: stopArgs.force ? 250 : 1_000,
@@ -2099,7 +2101,7 @@ export function createAppControlLaneController(context: AppControlLaneController
   const sessionIsReplaceable = async (): Promise<boolean> => {
     const leaving = activeSession?.status === "stopping" ? activeSession.id : null;
     const deadline = Date.now() + APP_CONTROL_STOPPING_WAIT_MS;
-    while (leaving && activeSession?.id === leaving && activeSession.status === "stopping" && Date.now() < deadline) {
+    while (!disposed && leaving && activeSession?.id === leaving && activeSession.status === "stopping" && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return !activeSession || ["exited", "failed", "stopped"].includes(activeSession.status)
@@ -2107,6 +2109,7 @@ export function createAppControlLaneController(context: AppControlLaneController
   };
 
   const connectNow = async (connectArgs: AppControlConnectArgs): Promise<AppControlSession> => {
+    throwIfDisposed();
     requireSupportedDriver(connectArgs.driver);
     if (!connectArgs.force && !(await sessionIsReplaceable())) {
       throw new AdeExpectedError("App Control already has an active session on this lane. Pass force=true to replace it.", "user");
@@ -2116,6 +2119,8 @@ export function createAppControlLaneController(context: AppControlLaneController
     const cdpPort = asPositiveInt(connectArgs.cdpPort);
     if (!cdpPort) throw new Error("A valid cdpPort is required.");
     const target = pickCdpTarget(await listCdpTargets(cdpPort));
+    // Nothing would stop the health check and the frames of a session made now.
+    throwIfDisposed();
     // The port answers but lists no page to attach to: a Node inspector (9229), or
     // a debugger already attached. The caller picked the port, so this is its answer.
     if (!target?.webSocketDebuggerUrl) {
@@ -2181,6 +2186,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     if (!launchArgs.force && !(await sessionIsReplaceable())) {
       throw new AdeExpectedError("App Control already has an active session on this lane. Pass --force to replace it.", "user");
     }
+    throwIfDisposed();
     if (!args.ptyService) {
       throw new Error(`App Control terminal launch requires the ${BRAND.NAME} terminal service.`);
     }

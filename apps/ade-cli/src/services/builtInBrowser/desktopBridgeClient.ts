@@ -1,6 +1,7 @@
 import path from "node:path";
-import { JsonRpcClient, JsonRpcResponseError } from "../../lib/jsonRpcClient";
+import { JsonRpcClient, JsonRpcResponseError, RpcRequestTimeoutError } from "../../lib/jsonRpcClient";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import { normalizeBrowserUrl } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserNavigation";
 import { MAX_HANDOFF_TIMEOUT_MS } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoff";
 import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../../desktop/src/shared/demoVideo/demoContract";
 import {
@@ -87,7 +88,8 @@ function openedTabIn(status: unknown, params: Record<string, unknown>): string |
   if (!Array.isArray(tabs) || typeof params.chatSessionId !== "string") return null;
   const address = (value: unknown): string | null => {
     try {
-      return new URL(typeof value === "string" ? value : "").href;
+      // As the desktop reads it: `localhost:3000` and `example.com` name pages too.
+      return typeof value === "string" && value.trim() ? new URL(normalizeBrowserUrl(value)).href : null;
     } catch {
       return null;
     }
@@ -306,9 +308,9 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     } catch (probeError) {
       // An error is an answer too.
       if (!(probeError instanceof JsonRpcResponseError)) {
-        // Nobody else is waiting on this connection, so nothing is lost if the
+        // Only this call is left on the connection, so nothing is lost if the
         // connection, not the app, is what got stuck: the next call makes one.
-        if (callsInFlight === 0 && client === connection) drop(error);
+        if (callsInFlight <= 1 && client === connection) drop(error);
         return new DesktopBridgeTimeoutError(method, timeoutMs,
           `${error.message} ${BRAND.NAME} Desktop is not answering at all, so its app is busy or stuck, not the page. The command may still run once it recovers: check \`${BRAND.CLI} browser status\` before you run it again.`);
       }
@@ -380,16 +382,23 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
         (message) => new DesktopBridgeTimeoutError(method, timeoutMs, message),
       );
     } catch (error) {
-      settled();
       // The desktop answered with an error (a bad selector, a missing
       // element): the socket is fine. A call that ran out of time leaves the
       // connection to every other call on it, which closing it would fail.
       // Anything else drops the connection so the next call reconnects.
-      if (error instanceof DesktopBridgeTimeoutError) {
-        throw isStatusProbe ? error : await explainTimeout(c, error, requestParams);
+      // After a long stall the client's own, later timer can report first.
+      const timedOut = error instanceof RpcRequestTimeoutError
+        ? new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage)
+        : error;
+      if (timedOut instanceof DesktopBridgeTimeoutError) {
+        throw isStatusProbe ? timedOut : await explainTimeout(c, timedOut, requestParams);
       }
+      settled();
       const message = error instanceof Error ? error.message : String(error);
-      if (!(error instanceof JsonRpcResponseError) || OLD_DESKTOP_AUTH_REFUSAL.test(message)) drop(error);
+      if (!(error instanceof JsonRpcResponseError) || OLD_DESKTOP_AUTH_REFUSAL.test(message)) {
+        // Not a newer connection another call has made since.
+        if (!client || client === c) drop(error);
+      }
       if (!retried && isClosedSocketError(error)) {
         if (isStatusProbe && Date.now() >= deadlineMs) {
           throw new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage);

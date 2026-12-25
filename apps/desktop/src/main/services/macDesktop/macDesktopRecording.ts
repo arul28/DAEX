@@ -254,6 +254,8 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
   const uncollected = createUncollectedRecordingSlot<string, MacDesktopRecordingStatus>();
   /** Ended recordings being filed by a later stop that had a caption: one filing each. */
   const lateFilings = new WeakMap<MacDesktopRecordingStatus, Promise<MacDesktopRecordingStatus>>();
+  /** What the demo video of an ended recording cut and added, for a proof filed later. */
+  const endedDemos = new WeakMap<MacDesktopRecordingStatus, DemoArtifactMetadata>();
   /** Told once the helper has closed a lane's recording file (`saveBeforeClose`). */
   const fileClosed = new Map<string, () => void>();
   /** laneId → where the running recording's raw file goes and what it becomes. */
@@ -324,7 +326,9 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
   ): Promise<MacDesktopRecordingStatus> => {
     const fileLate = (ended: MacDesktopRecordingStatus): Promise<MacDesktopRecordingStatus> => {
       if (!stopCaption || !ended.filePath || ended.proofArtifactId || ended.lastError) return Promise.resolve(ended);
-      const filing = lateFilings.get(ended) ?? fileEndedRecording(laneId, ended, ended.filePath, stopperChatSessionId, fileProof, stopCaption);
+      // Another machine files it, and a stop here may still file it too.
+      if (!fileProof) return Promise.resolve({ ...ended, caption: stopCaption });
+      const filing = lateFilings.get(ended) ?? fileEndedRecording(laneId, ended, ended.filePath, stopperChatSessionId, stopCaption);
       lateFilings.set(ended, filing);
       return filing;
     };
@@ -404,7 +408,6 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     ended: MacDesktopRecordingStatus,
     filePath: string,
     stopperChatSessionId: string | null,
-    fileProof: boolean,
     stopCaption: string,
   ): Promise<MacDesktopRecordingStatus> => {
     const startedAtMs = ended.startedAt ? Date.parse(ended.startedAt) : Number.NaN;
@@ -412,15 +415,15 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     const status: MacDesktopRecordingStatus = {
       ...ended,
       caption: stopCaption,
-      proofArtifactId: fileProof ? await fileAsProof(laneId, {
+      proofArtifactId: await fileAsProof(laneId, {
         filePath,
         chatSessionId: ended.chatSessionId ?? stopperChatSessionId,
         title: stopCaption,
         lead: stopCaption,
         finished: ended,
-        demo: null,
+        demo: endedDemos.get(ended) ?? null,
         recordedTo: new Date(recordedTo).toISOString(),
-      }) : null,
+      }),
     };
     if (recordings.get(laneId) === ended) {
       recordings.set(laneId, status);
@@ -571,6 +574,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       bytes: await readCaptureBytes(filePath),
     };
     recordings.set(laneId, status);
+    if (demo) endedDemos.set(status, demo);
     if (reason !== "requested") uncollected.store(laneId, myGen, status);
     stopping.delete(laneId);
     deps.emit({ type: "recording-changed", status });

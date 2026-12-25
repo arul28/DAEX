@@ -1498,6 +1498,8 @@ export function createBuiltInBrowserService(args: {
       restoredState: stateStore?.restore(collection.key) ?? null,
       onStateChange: (state) => stateStore?.record(collection.key, state),
       ...observationRootsForCollection(collection),
+      focusPageInUseInWindow: () =>
+        allWindowEntries().some((entry) => entry.win === win && entry.service.focusPageInUse()),
       permissionController,
       certificateTrust,
       agentAccessController: agentAccessController.forProjectRoot(collection.projectRoot),
@@ -2961,6 +2963,8 @@ function createBuiltInBrowserWindowService(args: {
   observationRootPath: string | null;
   /** What observation paths are relative to; the project root when unset. */
   observationRelativeBasePath?: string | null;
+  /** Gives the keyboard to the page this window shows from another collection, if the person was typing in it. */
+  focusPageInUseInWindow?: (() => boolean) | null;
   permissionController: ReturnType<typeof createBuiltInBrowserPermissionController>;
   /** Shared by every window: an approval holds wherever the profile is open. */
   certificateTrust?: BuiltInBrowserCertificateTrust | null;
@@ -3144,11 +3148,14 @@ function createBuiltInBrowserWindowService(args: {
   let browserSessions: BrowserSessionState[] = [];
   let activeTabId: string | null = null;
   let lastBrowserInput = -Infinity;
-  const noteHumanChromeAction = (input?: { chatSessionId?: string | null; laneId?: string | null } | null): void => {
-    if (visible && !input?.chatSessionId && !input?.laneId) lastBrowserInput = Date.now();
+  type BrowserCaller = Pick<BuiltInBrowserClaimArgs, "laneId" | "chatSessionId" | "agentCaller">;
+  /** An agent with a chat or a lane, which can own tabs. */
+  const isAgentCall = (input: BrowserCaller): boolean => Boolean(input.chatSessionId || input.laneId);
+  /** Not an agent of this app, and not an outside AI app (which carries no chat or lane). */
+  const isPersonCall = (input: BrowserCaller): boolean => !isAgentCall(input) && input.agentCaller !== true;
+  const noteHumanChromeAction = (input?: BrowserCaller | null): void => {
+    if (visible && isPersonCall(input ?? {})) lastBrowserInput = Date.now();
   };
-  const isAgentCall = (input: { chatSessionId?: string | null; laneId?: string | null }): boolean =>
-    Boolean(input.chatSessionId || input.laneId);
   /** A tab an agent opened and no person took over. */
   const isAgentWorkTab = (tab: BrowserTabState): boolean => tab.openedBy === "chat" && !tab.keptByPerson;
   /**
@@ -3773,9 +3780,9 @@ function createBuiltInBrowserWindowService(args: {
 
   const reclaimTabForHumanNavigation = (
     tab: BrowserTabState,
-    input: Pick<BuiltInBrowserClaimArgs, "laneId" | "chatSessionId">,
+    input: BrowserCaller,
   ): void => {
-    if (stringOrNull(input.laneId) || stringOrNull(input.chatSessionId)) return;
+    if (!isPersonCall(input)) return;
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
     tab.ownerLaneId = null;
@@ -3795,10 +3802,9 @@ function createBuiltInBrowserWindowService(args: {
    */
   const assertHandoffAllowsAgentAction = (
     tab: BrowserTabState,
-    input: Pick<BuiltInBrowserClaimArgs, "laneId" | "chatSessionId"> = {},
+    input: BrowserCaller = {},
   ): void => {
-    if (!tab.handoff) return;
-    if (!stringOrNull(input.laneId) && !stringOrNull(input.chatSessionId)) return;
+    if (!tab.handoff || isPersonCall(input)) return;
     throw new BuiltInBrowserHandoffActiveError(tab.id, tab.handoff.reason, tab.handoff.expiresAt);
   };
 
@@ -5666,10 +5672,9 @@ function createBuiltInBrowserWindowService(args: {
       activeTabId = tab.id;
       clearSelectionInternal();
     }
+    // No open request: a popup leads only from a page on screen, where the pane
+    // is open already, or with nothing shown.
     attachViewsToCurrentWindow();
-    if (shouldActivate && openerOnScreen) {
-      requestOpenPanel({ url: popupUrl, tabId: tab.id, laneId: tab.ownerLaneId, chatSessionId: tab.ownerChatSessionId });
-    }
     // Chromium gives a new popup the keyboard, drawn or not.
     if (!shouldActivate) scheduleStrayFocusReturn();
     emitStatus();
@@ -6167,12 +6172,12 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   /** Makes a held off-screen tab draw its page once per wake or navigation. */
-  const flushTabCompositor = async (tab: BrowserTabState, afterPaint = true): Promise<void> => {
+  const flushTabCompositor = async (tab: BrowserTabState): Promise<void> => {
     if (tabIsAttendedOnScreen(tab.id) || captureHoldCompositorFlushed.has(tab.id)) return;
     if (captureHoldStartedHidden.has(tab.id) && !captureHoldWarmed.has(tab.id)) {
       await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
     }
-    if (afterPaint && !tab.webContents.isDestroyed()) await waitForObservationPaint(tab);
+    if (!tab.webContents.isDestroyed()) await waitForObservationPaint(tab);
     if (!tab.webContents.isDestroyed() && typeof tab.webContents.capturePage === "function") {
       try {
         await withTimeout(
@@ -6267,17 +6272,31 @@ function createBuiltInBrowserWindowService(args: {
   const pageIsFocused = (tab: BrowserTabState): boolean =>
     !tab.webContents.isDestroyed() && tab.webContents.isFocused?.() === true;
 
+  /** Give the keyboard to the page on screen the person was typing in. False when there is none here. */
+  const focusPageInUse = (): boolean => {
+    if (disposed || !win || win.isDestroyed() || !win.isFocused?.()) return false;
+    const tab = keyboardTabId && tabIsAttendedOnScreen(keyboardTabId) ? tabById(keyboardTabId) : null;
+    if (!tab) return false;
+    if (!pageIsFocused(tab)) tab.webContents.focus();
+    return true;
+  };
+
+  /**
+   * The keyboard goes back to where the person was: the page on screen, this
+   * project's or the one another collection shows in this window, or the app.
+   */
+  const giveKeyboardBack = (): void => {
+    if (focusPageInUse() || args.focusPageInUseInWindow?.()) return;
+    returnFocusToHostWindow();
+  };
+
   /**
    * Take the keyboard from a page the person cannot see: one Chromium focused
-   * as it was created, loaded or parked, or one an agent's script focused. It
-   * goes back to where the person was: the page on screen, or the app.
+   * as it was created, loaded or parked, or one an agent's script focused.
    */
   const returnStrayFocus = (): void => {
     if (disposed || !win || win.isDestroyed() || !win.isFocused?.()) return;
-    if (!tabs.some((tab) => pageIsFocused(tab) && !tabIsAttendedOnScreen(tab.id))) return;
-    const typingIn = keyboardTabId && tabIsAttendedOnScreen(keyboardTabId) ? tabById(keyboardTabId) : null;
-    if (typingIn) typingIn.webContents.focus();
-    else returnFocusToHostWindow();
+    if (tabs.some((tab) => pageIsFocused(tab) && !tabIsAttendedOnScreen(tab.id))) giveKeyboardBack();
   };
   let strayFocusCheck: ReturnType<typeof setImmediate> | null = null;
   /** After the current turn: Chromium is still moving focus when it reports it. */
@@ -6296,7 +6315,7 @@ function createBuiltInBrowserWindowService(args: {
       const front = activeTab();
       const pageOnScreenHasIt = front != null && tabIsAttendedOnScreen(front.id) && pageIsFocused(front);
       if (win && !win.isDestroyed() && win.isFocused?.()) keyboardTabId = null;
-      if (!pageOnScreenHasIt) returnFocusToHostWindow();
+      if (!pageOnScreenHasIt) giveKeyboardBack();
     }
     returnStrayFocus();
     // macOS and Wayland can settle the restored focus after this event.
@@ -6310,9 +6329,9 @@ function createBuiltInBrowserWindowService(args: {
    */
   const focusPageForPerson = (
     tab: BrowserTabState,
-    input: { chatSessionId?: string | null; laneId?: string | null; agentCaller?: boolean },
+    input: BrowserCaller,
   ): void => {
-    if (isAgentCall(input) || input.agentCaller === true) return;
+    if (!isPersonCall(input)) return;
     const focus = (): void => {
       if (disposed || !tabIsAttendedOnScreen(tab.id) || !win?.isFocused?.() || tab.webContents.isDestroyed()) return;
       if (!pageIsFocused(tab)) tab.webContents.focus?.();
@@ -6394,7 +6413,12 @@ function createBuiltInBrowserWindowService(args: {
       }
       const isActive = tab.id === activeTabId;
       const shouldAttach = visible && isActive;
-      if (drawInStandIn(tab, shouldAttach)) continue;
+      const wasOnScreen = win.contentView.children.includes(tab.view) && !parkedTabIds.has(tab.id);
+      if (drawInStandIn(tab, shouldAttach)) {
+        // Left the screen for good, like the park below: the next keystroke is not for it.
+        if (wasOnScreen && !shouldAttach) returnFocusToHostWindow();
+        continue;
+      }
       if (standIn.holds(tab.view)) {
         standIn.remove(tab.view);
         // Its surface was that window's: the next park warms a new one.
@@ -6405,8 +6429,7 @@ function createBuiltInBrowserWindowService(args: {
         // Leaving the screen: the size it was passing through is not a size
         // the person chose.
         panelRectSettler.cancel(tab.id);
-        const wasAttended = win.contentView.children.includes(tab.view) && !parkedTabIds.has(tab.id);
-        if (wasAttended && surfacedTabIds.has(tab.id)) {
+        if (wasOnScreen && surfacedTabIds.has(tab.id)) {
           recentlyAttendedUntil.set(tab.id, Date.now() + RECENTLY_ATTENDED_GRACE_MS);
           scheduleRecentlyAttendedExpiry();
         }
@@ -7505,11 +7528,11 @@ function createBuiltInBrowserWindowService(args: {
       if (event.type === "navigate") {
         await navigate({ ...target, url: event.url, activate: false }, "started");
       } else if (event.direction === "reload") {
-        await reload(target);
+        await reload(target, false);
       } else if (event.direction === "back" && wc.canGoBack()) {
-        await goBack(target);
+        await goBack(target, false);
       } else if (event.direction === "forward" && wc.canGoForward()) {
-        await goForward(target);
+        await goForward(target, false);
       } else {
         return { ok: false };
       }
@@ -8123,6 +8146,7 @@ function createBuiltInBrowserWindowService(args: {
         chatSessionId: input.chatSessionId,
         force: input.force,
         leaseTtlMs: input.leaseTtlMs,
+        agentCaller: input.agentCaller,
       });
     }
     if (tabId) {
@@ -8134,6 +8158,7 @@ function createBuiltInBrowserWindowService(args: {
         chatSessionId: input.chatSessionId,
         force: input.force,
         leaseTtlMs: input.leaseTtlMs,
+        agentCaller: input.agentCaller,
       });
     }
     return requestOpenPanel(input);
@@ -8240,11 +8265,17 @@ function createBuiltInBrowserWindowService(args: {
     // even one attached to this chat: they may be reading or typing in it.
     const mayReuse = (tab: BrowserTabState): boolean => inRequestedSignIn(tab) && (!isBackground || isAgentWorkTab(tab));
     const reusableOwnedTab = reuseOwnedTab ? reusableOwnedTabForInput(input, mayReuse) : null;
-    // An isolated open never lands in whatever tab happens to be active: that
-    // tab is in some other sign-in.
+    // With no tab named, the page in front is loaded over. That is right for
+    // the person's address bar. An agent may only do it to a tab of its own,
+    // and a background open or one in its own sign-in to none of them.
+    const mayLoadInFront = (): boolean => {
+      if (isolation) return false;
+      if (!isAgentCall(input)) return !isBackground;
+      const front = activeTab();
+      return Boolean(front && tabMatchesOwnerInput(front, input) && mayReuse(front));
+    };
     let createNewTab = explicitNewTab
-      || (reuseOwnedTab && !reusableOwnedTab)
-      || (Boolean(isolation) && !input.tabId && !reusableOwnedTab);
+      || (!input.tabId && !reusableOwnedTab && (reuseOwnedTab || !mayLoadInFront()));
     if (createNewTab && tabs.length >= tabLimit()) {
       throw tabLimitError(input);
     }
@@ -8337,7 +8368,7 @@ function createBuiltInBrowserWindowService(args: {
     if (input.keepRendering != null) setKeepRendering(tab, input.keepRendering);
     setTabBackgroundThrottling(tab, false);
     attachViewsToCurrentWindow();
-    focusPageForPerson(tab, input);
+    if (waitFor === "settled") focusPageForPerson(tab, input);
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
     tab.pendingRestoreUrl = null;
@@ -8549,7 +8580,8 @@ function createBuiltInBrowserWindowService(args: {
     return { ...scopeStatusForInput(getStatus(), input), closedTab };
   }
 
-  async function reload(input: BuiltInBrowserTabTargetArgs = {}): Promise<BuiltInBrowserStatus> {
+  // `atDesk` is false for the person's phone, which leaves this keyboard alone.
+  async function reload(input: BuiltInBrowserTabTargetArgs = {}, atDesk = true): Promise<BuiltInBrowserStatus> {
     const tab = await prepareTabCapability(input, {
       emptyMessage: "No active browser tab. Open a tab before reloading.",
       consentReason: "The agent requested access to reload this browser tab.",
@@ -8558,12 +8590,12 @@ function createBuiltInBrowserWindowService(args: {
     reclaimTabForHumanNavigation(tab, input);
     armAgentNavigationGuard(tab, input);
     tab.webContents.reload();
-    focusPageForPerson(tab, input);
+    if (atDesk) focusPageForPerson(tab, input);
     emitStatus();
     return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
   }
 
-  async function goBack(input: BuiltInBrowserTabTargetArgs = {}): Promise<BuiltInBrowserStatus> {
+  async function goBack(input: BuiltInBrowserTabTargetArgs = {}, atDesk = true): Promise<BuiltInBrowserStatus> {
     const tab = await prepareTabCapability(input, {
       emptyMessage: "No active browser tab. Open a tab before navigating back.",
       consentReason: "The agent requested backward navigation in this browser tab.",
@@ -8573,12 +8605,12 @@ function createBuiltInBrowserWindowService(args: {
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
     if (wc.canGoBack()) wc.goBack();
-    focusPageForPerson(tab, input);
+    if (atDesk) focusPageForPerson(tab, input);
     emitStatus();
     return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
   }
 
-  async function goForward(input: BuiltInBrowserTabTargetArgs = {}): Promise<BuiltInBrowserStatus> {
+  async function goForward(input: BuiltInBrowserTabTargetArgs = {}, atDesk = true): Promise<BuiltInBrowserStatus> {
     const tab = await prepareTabCapability(input, {
       emptyMessage: "No active browser tab. Open a tab before navigating forward.",
       consentReason: "The agent requested forward navigation in this browser tab.",
@@ -8588,7 +8620,7 @@ function createBuiltInBrowserWindowService(args: {
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
     if (wc.canGoForward()) wc.goForward();
-    focusPageForPerson(tab, input);
+    if (atDesk) focusPageForPerson(tab, input);
     emitStatus();
     return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
   }
@@ -8804,10 +8836,8 @@ function createBuiltInBrowserWindowService(args: {
     const startedHidden = captureHoldStartedHidden.has(tab.id);
     const deadline = Date.now() + HIDDEN_TAB_PAINT_BUDGET_MS;
     if (!tabIsAttendedOnScreen(tab.id)) {
-      // An animation starts with the page's first drawn frame. Chromium holds
-      // that back for 500 ms while a new page shows no content, which a page
-      // that fades in does not. Asking for a frame ends the hold.
-      await flushTabCompositor(tab, false);
+      // An animation starts with the page's first drawn frame.
+      await flushTabCompositor(tab);
       await waitForEntranceAnimations(tab, startedHidden);
     }
     if (!startedHidden) return await captureTabPixels(tab);
@@ -10558,6 +10588,44 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
+  /**
+   * Where the center of a sandboxed frame's control is now. Its place was read
+   * against the frame's, which moves when the page scrolls, so this scrolls the
+   * control into the window and moves the point by as much as the frame moved.
+   */
+  const frameTargetCenter = async (
+    tab: BrowserTabState,
+    element: BuiltInBrowserElementSnapshot,
+  ): Promise<{ x: number; y: number }> => {
+    const wc = tab.webContents;
+    const listedAt = element.cdpFrameOrigin ?? null;
+    const box = await withTemporaryDebugger(wc, async () => {
+      await sendDebuggerCommand(wc, "DOM.enable").catch(() => {});
+      const owner = await sendDebuggerCommand<{ backendNodeId?: number }>(wc, "DOM.getFrameOwner", {
+        frameId: element.cdpFrameId!,
+      }).catch(() => null);
+      const backendNodeId = owner?.backendNodeId;
+      if (typeof backendNodeId !== "number") return null;
+      if (listedAt) {
+        await sendDebuggerCommand(wc, "DOM.scrollIntoViewIfNeeded", {
+          backendNodeId,
+          rect: { ...element.frame, x: element.frame.x - listedAt.x, y: element.frame.y - listedAt.y },
+        }).catch(() => {});
+      }
+      const measured = await sendDebuggerCommand<{ model?: { content?: number[] } }>(wc, "DOM.getBoxModel", { backendNodeId })
+        .catch(() => null);
+      return cdpQuadBounds(measured?.model?.content);
+    });
+    if (box && (box.width <= 0 || box.height <= 0)) {
+      throw new Error("Observed iframe element is no longer visible. Observe again before acting.");
+    }
+    const moved = box && listedAt ? { x: box.x - listedAt.x, y: box.y - listedAt.y } : { x: 0, y: 0 };
+    return {
+      x: normalizeDimension(element.center.x + moved.x),
+      y: normalizeDimension(element.center.y + moved.y),
+    };
+  };
+
   const resolveClickTarget = async (
     tab: BrowserTabState,
     input: Pick<BuiltInBrowserClickArgs, "selector" | "text" | "testId" | "elementIndex" | "handle" | "x" | "y" | "maxElements"> & {
@@ -10592,6 +10660,7 @@ function createBuiltInBrowserWindowService(args: {
         const described = await sendDebuggerCommand<{
           node?: { localName?: string; nodeName?: string; attributes?: string[] };
         }>(tab.webContents, "DOM.describeNode", { backendNodeId }).catch(() => null);
+        await sendDebuggerCommand(tab.webContents, "DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
         const box = await sendDebuggerCommand<{ model?: { border?: number[] } }>(tab.webContents, "DOM.getBoxModel", { backendNodeId });
         return { box, described };
       });
@@ -10623,24 +10692,11 @@ function createBuiltInBrowserWindowService(args: {
     }
     if (observed?.element?.cdpFrameId) {
       assertCdpObservedFresh(tab, observed);
-      const frameId = observed.element.cdpFrameId;
-      const ownerBox = await withTemporaryDebugger(tab.webContents, async () => {
-        await sendDebuggerCommand(tab.webContents, "DOM.enable").catch(() => {});
-        const owner = await sendDebuggerCommand<{ backendNodeId?: number }>(tab.webContents, "DOM.getFrameOwner", { frameId }).catch(() => null);
-        if (typeof owner?.backendNodeId !== "number") return null;
-        const box = await sendDebuggerCommand<{ model?: { content?: number[] } }>(tab.webContents, "DOM.getBoxModel", {
-          backendNodeId: owner.backendNodeId,
-        }).catch(() => null);
-        return cdpQuadBounds(box?.model?.content);
-      });
-      if (ownerBox && (ownerBox.width <= 0 || ownerBox.height <= 0)) {
-        throw new Error("Observed iframe element is no longer visible. Observe again before acting.");
-      }
+      const center = await frameTargetCenter(tab, observed.element);
       await captureActionBaseline(tab, input);
       noteAgentActionResolved(tracker, observed.element, input.handle);
       return {
-        x: normalizeDimension(observed.element.center.x),
-        y: normalizeDimension(observed.element.center.y),
+        ...center,
         element: observed.element,
         hasIframes: true,
       };
@@ -10730,12 +10786,9 @@ function createBuiltInBrowserWindowService(args: {
         throw new Error("Matching browser element is not editable.");
       }
       const frameId = observed.element.cdpFrameId;
+      const center = await frameTargetCenter(tab, observed.element);
       await captureActionBaseline(tab, input);
       const wc = tab.webContents;
-      const center = {
-        x: normalizeDimension(observed.element.center.x),
-        y: normalizeDimension(observed.element.center.y),
-      };
       await withTemporaryDebugger(wc, async () => {
         const clickedOopif = await clickInCrossSiteFrameAt(tab, center, { button: "left", clickCount: 1 }, input);
         if (clickedOopif) {
@@ -11498,6 +11551,7 @@ function createBuiltInBrowserWindowService(args: {
     attachToWindow,
     /** Its pages have a window to be drawn in (on screen or parked). */
     hasWindow: (): boolean => Boolean(win && !win.isDestroyed()),
+    focusPageInUse,
     detachFromWindow,
     /** The window's pane is showing this collection. */
     isShowingPane: (): boolean => visible,

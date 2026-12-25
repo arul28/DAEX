@@ -326,6 +326,27 @@ describe("built-in browser — agents beside the person", () => {
     }
   });
 
+  it("loads an agent's page, or a background one, in a tab of its own when none is named", async () => {
+    const { service } = attachedService();
+    try {
+      const user = await service.createTab({ url: "https://draft.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1" };
+      const first = await service.navigate({ ...agent, url: "https://agent.test/1" });
+      await service.navigate({ url: "https://terminal.test", background: true });
+      const { activeTabId, tabs } = service.getStatus();
+      expect(activeTabId).toBe(user.targetTabId);
+      expect(tabs.map((tab) => tab.url)).toEqual(["https://draft.test/", "https://agent.test/1", "https://terminal.test/"]);
+      // Its own page in front is still the one it loads over, and so is the person's for the address bar.
+      await service.switchTab({ tabId: first.targetTabId! });
+      expect((await service.navigate({ ...agent, url: "https://agent.test/2" })).targetTabId).toBe(first.targetTabId);
+      await service.switchTab({ tabId: user.targetTabId! });
+      expect((await service.navigate({ url: "https://typed.test" })).targetTabId).toBe(user.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("keeps an agent's popups, panel requests and keyboard focus away from the person's page", async () => {
     const { service, win, collector } = attachedService();
     const popupFrom = (wc: (typeof fakes.webContentsInstances)[number] | undefined, url: string) => {
@@ -353,8 +374,8 @@ describe("built-in browser — agents beside the person", () => {
       Object.assign(agentPage, { isFocused: () => false });
 
       // The person's own popup still comes to the front.
-      expect(service.getStatus().activeTabId).not.toBe(popupFrom(userPage, "https://user.test/popup") === user.targetTabId);
-      expect(service.getStatus().activeTabId).toBe(service.getStatus().tabs.at(-1)!.id);
+      const ownPopup = popupFrom(userPage, "https://user.test/popup");
+      expect(service.getStatus().activeTabId).toBe(ownPopup);
     } finally {
       service.dispose();
     }
@@ -520,6 +541,8 @@ describe("built-in browser login handoff — agent access", () => {
     await expect(
       service.navigate({ tabId, url: "https://elsewhere.test/", chatSessionId: "chat-1" }),
     ).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
+    // An outside AI app has no chat or lane, and is no more the person than a chat is.
+    await expect(service.reload({ tabId, agentCaller: true })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
   });
 
   it("still lets the agent read status so it can tell when the handoff ended", async () => {

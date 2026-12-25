@@ -61,6 +61,8 @@ export type BuiltInBrowserClaimArgs = BuiltInBrowserProjectScopeArgs & {
   groupLaneId?: string | null;
   force?: boolean;
   leaseTtlMs?: number | null;
+  /** See `BuiltInBrowserTabTargetArgs.agentCaller`. */
+  agentCaller?: boolean;
 };
 
 /**
@@ -81,7 +83,7 @@ export type BuiltInBrowserNavigateArgs = BuiltInBrowserClaimArgs & BuiltInBrowse
   tabId?: string | null;
   newTab?: boolean;
   activate?: boolean;
-  /** Never in front, never the panel, and never a tab the person opened or took over. */
+  /** Never in front of another page, never the panel, and never in a tab the person opened or took over. */
   background?: boolean;
   reuseOwnedTab?: boolean;
   openPanel?: boolean;
@@ -1035,7 +1037,7 @@ export type BuiltInBrowserSessionsResult = {
 export type BuiltInBrowserCreateTabArgs = BuiltInBrowserClaimArgs & BuiltInBrowserIsolationArgs & {
   url?: string | null;
   activate?: boolean;
-  /** Never in front, never the panel, whatever is on screen. */
+  /** Never in front of another page, and never the panel. */
   background?: boolean;
   openPanel?: boolean;
 };

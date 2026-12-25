@@ -50,6 +50,8 @@ export type AgentElementSnapshot = {
   fadingOut?: boolean;
   /** CDP frameId when collected from a same-site sandboxed (e.g. srcdoc) child frame. */
   cdpFrameId?: string | null;
+  /** Where that frame's content box was when the element was listed. */
+  cdpFrameOrigin?: { x: number; y: number };
   /** CDP backendNodeId when collected from a closed shadow root. */
   cdpBackendNodeId?: number | null;
   checked?: boolean | null;

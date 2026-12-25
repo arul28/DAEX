@@ -296,6 +296,7 @@ import { filesProjectCacheKey, releaseFilesProjectCaches } from "../files/v2/fil
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { dispatchWorkSurfaceRevealed } from "../terminals/workSurfaceVisibility";
 import { requestWorkTool } from "../terminals/workToolRequests";
+import { holdAgentBrowserOpens } from "../../lib/agentBrowserOpens";
 import { useWorkToolShowRequestListener } from "../../lib/workToolShowRequests";
 import {
   ADE_NAVIGATE_TARGET_EVENT,
@@ -2970,6 +2971,7 @@ function LaunchGate({ children }: { children: React.ReactNode }) {
 
 export function App() {
   React.useEffect(() => globalVoiceRecorder.connect(), []);
+  React.useEffect(() => holdAgentBrowserOpens(), []);
   const projectRoot = useAppStore(selectActiveProjectRoot);
 
   // Account-scoped preferences follow the signed-in account between machines.

@@ -843,7 +843,12 @@ export function createRemoteBrowserForwarder(args: {
           `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.${next ? ` ${next}` : ""}`,
         );
       }
-      const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
+      let notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
+      // A quiet open has only asked the user's own desktop. Another one that is
+      // open beats no tab at all.
+      if (forwarded && record.background === true && !showToUser && !noDesktopConnected()) {
+        notTaken = await forward(requestInput, null);
+      }
       if (notTaken.acknowledged) return notTaken;
       // Asked to stay out of sight: a window on the lane's screen is not that,
       // and a tab opened there is not one the next `daex browser` can drive.
