@@ -2854,6 +2854,7 @@ func cloudSavedChatFamily(_ chatId: String, chats: [CloudSavedChatRow]) -> Set<S
   return family
 }
 
+extension SyncService {
   private var liveBorrowedInstances: [CloudServerInstance] {
     cloudServerInstances.filter { $0.isBorrowed && !$0.isGone && $0.status != "deleting" }
   }
