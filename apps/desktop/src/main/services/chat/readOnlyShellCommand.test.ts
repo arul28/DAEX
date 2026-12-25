@@ -555,7 +555,7 @@ describe("folders on disk", () => {
     const checkout = fs.mkdtempSync(path.join(cwd, "checkout-"));
     for (const folder of ["src", "tools"]) fs.mkdirSync(path.join(checkout, folder));
     execFileSync("git", ["init", "-q", checkout]);
-    fs.writeFileSync(path.join(checkout, ".git", "more"), '[blame]\n\tignoreRevsFile = tools/"two \\\nparts" # a comment\n');
+    fs.writeFileSync(path.join(checkout, ".git", "more"), '[blame]\n# from C:\\old\\\nignoreRevsFile = tools/"two \\\nparts" # a comment\n');
     const blame = (): boolean => shellCommandIsReadOnly("git blame a.ts", "bash", { cwd: path.join(checkout, "src"), root: checkout });
     expect(blame()).toBe(true);
     fs.symlinkSync(path.join(cwd, ".ade", "secrets", "key"), path.join(checkout, name));

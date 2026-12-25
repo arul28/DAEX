@@ -1,5 +1,5 @@
 import path from "node:path";
-import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, resolveProjectAdeDir, withCurrentAdeDirName } from "./adeDirNames";
+import { ADE_DIR_NAME, ADE_DIR_NAME_PATTERN, LEGACY_ADE_DIR_NAME, resolveProjectAdeDir, withCurrentAdeDirName } from "./adeDirNames";
 import { resolveAdeRuntimeIpcPath } from "./adeRuntimeIpc";
 
 export type AdePathEntryDefinition = {
@@ -256,8 +256,8 @@ export function isVolatileAdeRuntimePath(relPath: string, scope: VolatileAdePath
   return (VOLATILE_ADE_FILES as readonly string[]).includes(inner);
 }
 
-/** The data folder, except the folders that a project shares (`buildAdeGitignore`). */
-const PRIVATE_ADE_PATH = new RegExp(`^${ADE_DIR_NAME.replace(".", "\\.")}/(?!(skills|templates|workflows|project-icons)(/|$))`);
+/** A data folder, also one of a project inside this one, except the folders that a project shares (`buildAdeGitignore`). */
+const PRIVATE_ADE_PATH = new RegExp(`(^|/)${ADE_DIR_NAME_PATTERN}/(?!(skills|templates|workflows|project-icons)(/|$))`);
 
 /**
  * Whether a link of the project leads from one project-relative path to DAEX's

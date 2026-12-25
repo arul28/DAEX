@@ -739,17 +739,21 @@ A `cd` in a POSIX shell must name a real folder from where the shell then is, be
 `b` must be in both.
 `rg` opens `.ignore`, `.rgignore` and `.gitignore` on its own and prints each line that is
 no pattern, so `rg` is refused when such a file is a link into the data folder: in or above
-the searched folder, or tracked by git in the checkout. `git blame` does the same with the
-file of the setting `blame.ignoreRevsFile`, so it is refused when a tracked link, or the file
-that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links
+the searched folder, or tracked by git in the checkout. An untracked link below the searched
+folder is not seen, for example one from a separate clone in the project or from an unpacked
+archive. To find it, the check must read each folder, and the brain does not answer in that
+time. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
+refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links
 from git's index file, and `gitBlameSettings.ts` reads the setting from the config files of
-the checkout and the person (not from the system's file). The check starts no program: that would hold up the brain, and Windows would start a `git.exe` of the
-project.
+the checkout and the person (not from the system's file). The check starts no program: that
+would hold up the brain, and Windows would start a `git.exe` of the project.
 The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
 a link themselves, because they do not start in the shell's folder. For a link, the
 file and diff services refuse the whole data folder except the folders that a project shares
 (`linkLeadsToAdeState`), also the logs that a direct path can open. A skill's second file
-(`daex skill show <name> <file>`) has the same rule as its `SKILL.md`.
+(`daex skill show <name> <file>`) has the same rule as its `SKILL.md`, in project folders and
+in bundled ones. Only a link is judged there, because a remote computer keeps the bundled
+skills in its own data folder (`~/.daex/agent-skills`).
 It looks at 2,000 places at most and refuses a command with more. On Windows a path to
 another computer (`\\host\share`), another name of a file (`x::$DATA`) and a start folder
 whose name ends in a dot or a space are refused.
