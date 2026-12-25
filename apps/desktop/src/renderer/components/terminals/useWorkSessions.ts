@@ -140,6 +140,7 @@ import {
   type WorkGroupWriteTarget,
 } from "../../state/workGroupWrites";
 import { assignSessionWorkGroup } from "./WorkGroupUi";
+import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
@@ -995,12 +996,23 @@ async function changeWorkGroupsOnMachines(args: {
   let firstError: unknown = null;
   await Promise.all([...machines].flatMap(([key, pin]) => args.groupIds.map(async (groupId) => {
     const callKey = `${key}\0${groupId}`;
-    const land = () => {
-      for (const chat of reached) if (chat.callKey === callKey) args.landed.set(chat.sessionId, args.changed(groupId));
+    const next = args.changed(groupId);
+    const land = (ids?: ReadonlySet<string>) => {
+      for (const chat of reached) {
+        if (chat.callKey === callKey && (!ids || ids.has(chat.sessionId))) args.landed.set(chat.sessionId, next);
+      }
     };
     try {
-      if (await args.invoke(groupId, pin ?? args.origin.binding)) land();
+      const targetPin = pin ?? args.origin.binding;
+      const restingIds = reached.filter((chat) => chat.callKey === callKey).map((chat) => chat.sessionId);
+      const resting = await editRestingWorkGroup(targetPin, restingIds, next);
+      if (resting !== null) {
+        if (resting) land();
+      } else if (await args.invoke(groupId, targetPin)) {
+        land();
+      }
     } catch (error) {
+      if (error instanceof PartialSavedChatsSettleError) land(new Set(error.changed));
       const message = error instanceof Error ? error.message : String(error ?? "");
       if (/Workstream group ['"][^'"]+['"] was not found\./i.test(message)) {
         if (args.treatNotFoundAsSuccess) {

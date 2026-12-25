@@ -22,6 +22,7 @@ import {
   CLOUD_INSTANCE_ID,
   cloudChatRowSettingsOf,
   cloudLaneColorOf,
+  cloudWorkGroupOf,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
@@ -153,7 +154,7 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
 }
 
 /** The row's text fields and their lengths; the others are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil">;
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -219,6 +220,7 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
           settledAt: isoTimeOf(record.settledAt),
         }
       : {}),
+    workGroup: cloudWorkGroupOf(record.workGroup),
   };
 }
 
@@ -329,8 +331,10 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     updatedAt: now,
   };
   const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
-  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs }, now);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs, saysGroup: rowInput.workGroup !== undefined }, now);
   const { settledAt: editedSettle, ...edited } = pending.values;
+  // An older computer says nothing about the group: the copy keeps the one it has.
+  const workGroup = rowInput.workGroup !== undefined || !existing || pending.groupEnded ? rowInput.workGroup : cloudWorkGroupOf((await openSummary(keys, existing))?.workGroup);
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,
@@ -345,6 +349,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(row.laneColor ? { laneColor: row.laneColor } : {}),
     ...(rowInput.pinned ? { pinned: true } : {}),
     ...(rowInput.snoozedUntil ? { snoozedUntil: rowInput.snoozedUntil } : {}),
+    ...(workGroup !== undefined ? { workGroup } : {}),
     ...edited,
   })));
   const settledAt = editedSettle !== undefined ? editedSettle : rowInput.settledAt;
@@ -594,6 +599,7 @@ async function noteFirstCloudChat(env: CloudEnv, userId: string, now: number, wa
 }
 
 export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null): CloudChatRow {
+  const workGroup = cloudWorkGroupOf(summary?.workGroup);
   const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
   return {
     machineKey: row.machine_key,
@@ -615,6 +621,7 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     settledAt: row.settled_at != null ? new Date(row.settled_at).toISOString() : null,
     pinned: summary?.pinned === true,
     snoozedUntil: isoTimeOf(summary?.snoozedUntil),
+    ...(workGroup !== undefined ? { workGroup } : {}),
     lastSeq: row.last_seq,
     updatedAt: row.updated_at,
     parentChatId: row.parent_chat_id ?? null,

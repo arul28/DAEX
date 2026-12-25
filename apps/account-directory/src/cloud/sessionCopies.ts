@@ -12,6 +12,7 @@ import {
   type CloudSessionMoveResult,
   CLOUD_INSTANCE_ID,
   cloudLaneColorOf,
+  cloudWorkGroupOf,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
@@ -171,6 +172,7 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     pinned: record.pinned === true,
     snoozedUntil: time("snoozedUntil"),
     settledAt: time("settledAt"),
+    workGroup: cloudWorkGroupOf(record.workGroup),
   };
 }
 
@@ -240,6 +242,7 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
   const text = (key: string): string | null => (typeof record[key] === "string" && record[key] ? record[key] as string : null);
   const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const chatSessionId = text("chatSessionId");
+  const workGroup = cloudWorkGroupOf(record.workGroup);
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
@@ -260,6 +263,7 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     pinned: record.pinned === true,
     snoozedUntil: text("snoozedUntil"),
     settledAt: text("settledAt"),
+    ...(workGroup !== undefined ? { workGroup } : {}),
     lineCount: row.line_count,
     bytes: row.bytes,
     updatedAt: row.updated_at,
@@ -290,25 +294,26 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (plain.byteLength > CLOUD_SESSION_MAX_BYTES) return fail("copy_too_large", "That session copy is too large to save.", 413);
   if (!keys) return unavailable();
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
-  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
-  const [sealed, summary] = await Promise.all([
-    sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text }))),
-    sealJson(keys, summaryAad(userId, machineKey, sessionId), {
-      title: input.title,
-      laneName: input.laneName,
-      toolType: input.toolType,
-      projectId: input.projectId,
-      status: input.status,
-      format,
-      ...(input.laneColor ? { laneColor: input.laneColor } : {}),
-      ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
-      ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
-      ...(input.pinned ? { pinned: true } : {}),
-      ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
-      ...(input.settledAt ? { settledAt: input.settledAt } : {}),
-      ...pending.values,
-    }),
-  ]);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity, saysGroup: input.workGroup !== undefined }, now);
+  const aad = summaryAad(userId, machineKey, sessionId);
+  const sealSummary = (workGroup: CloudSessionRow["workGroup"]) => sealJson(keys, aad, {
+    title: input.title,
+    laneName: input.laneName,
+    toolType: input.toolType,
+    projectId: input.projectId,
+    status: input.status,
+    format,
+    ...(input.laneColor ? { laneColor: input.laneColor } : {}),
+    ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
+    ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
+    ...(input.pinned ? { pinned: true } : {}),
+    ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
+    ...(input.settledAt ? { settledAt: input.settledAt } : {}),
+    ...(workGroup !== undefined ? { workGroup } : {}),
+    ...pending.values,
+  });
+  const sealed = await sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text })));
+  let summary = "";
   const key = newObjectKey(userId, machineKey, sessionId);
   /** Only while the tick has not claimed this save's object: a claimed one is gone. */
   const unclaimed = unclaimedUpload(key);
@@ -317,11 +322,11 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   // Twice at most: a save, move or delete between the read and the write reads again.
   for (let attempt = 0; attempt < 2 && !written; attempt += 1) {
     const [existingResult, totalResult] = await env.DB.batch([
-      env.DB.prepare("select bytes, r2_key from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
+      env.DB.prepare("select bytes, r2_key, summary_sealed from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
         .bind(userId, machineKey, sessionId),
       env.DB.prepare("select coalesce(sum(bytes), 0) as total from cloud_session_copies where user_id = ?").bind(userId),
     ]);
-    const existing = (existingResult?.results?.[0] as { bytes: number; r2_key: string } | undefined) ?? null;
+    const existing = (existingResult?.results?.[0] as { bytes: number; r2_key: string; summary_sealed: string } | undefined) ?? null;
     // The row this save read went since (a move or a delete): a new one here would bring the copy back.
     if (!existing && hadRow) break;
     hadRow ||= existing != null;
@@ -331,6 +336,9 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       logCloud("cloud.session_account_full", { userId, limitBytes: CLOUD_SESSION_MAX_ACCOUNT_BYTES });
       return fail("account_full", "This account's saved sessions are full. Delete some to save new ones.", 413);
     }
+    // An older computer says nothing about the group: the copy keeps the one it has now.
+    const held = input.workGroup === undefined && existing && !pending.groupEnded ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined : null;
+    summary = await sealSummary(input.workGroup !== undefined ? input.workGroup : cloudWorkGroupOf(held?.workGroup));
     if (attempt === 0) {
       // Recorded before the upload: a save that dies before it publishes leaves no object no sweep finds.
       await sweepStatement(env, userId, objectOf(key), now).run();
