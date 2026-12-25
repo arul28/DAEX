@@ -539,7 +539,7 @@ describe("check-repo-invariants", () => {
     }
   });
 
-  it("validates settings map pages, scopes, and rendered card anchors via shared renderer cache", () => {
+  it("validates settings map pages, scopes, and rendered card anchors via shared renderer cache", async () => {
     const dir = makeTempDir();
     try {
       const write = (rel, content) => {
@@ -577,7 +577,8 @@ describe("check-repo-invariants", () => {
         "apps/desktop/src/renderer/browserMock.ts",
         'export const ignored = "missing-anchor";\n',
       );
-      const errors = checkSettingsMap(dir);
+      const { cache } = await prewarmFileCachesAsync(dir);
+      const errors = checkSettingsMap(dir, { cache });
       assert.equal(errors.length, 1);
       assert.match(errors[0], /setting-99.*#missing-anchor/);
     } finally {
@@ -585,7 +586,7 @@ describe("check-repo-invariants", () => {
     }
   });
 
-  it("checks iOS confirmationDialog, @AppStorage, and SVG arc flags via shared iOS cache", () => {
+  it("checks iOS confirmationDialog, @AppStorage, and SVG arc flags via shared iOS cache", async () => {
     const dir = makeTempDir();
     try {
       const write = (rel, content) => {
@@ -599,15 +600,17 @@ describe("check-repo-invariants", () => {
       write("apps/ios/ADE/Icons/bad.svg", '<svg><path d="M0 0a1 1 0 012-3 1 1 0 012-3 1 1 0 012-3"/></svg>\n');
       write("apps/ios/ADE/Icons/good.svg", '<svg><path d="M0 0a1 1 0 0 1 2-3 1 1 0 0 1 2-3 1 1 0 0 1 2-3"/></svg>\n');
 
-      const dialogErrors = checkIosNoConfirmationDialogs(dir);
+      const { cache } = await prewarmFileCachesAsync(dir);
+
+      const dialogErrors = checkIosNoConfirmationDialogs(dir, { cache });
       assert.equal(dialogErrors.length, 1);
       assert.match(dialogErrors[0], /BadDialog\.swift/);
 
-      const storageErrors = checkIosNoAppStorage(dir);
+      const storageErrors = checkIosNoAppStorage(dir, { cache });
       assert.equal(storageErrors.length, 1);
       assert.match(storageErrors[0], /BadStorage\.swift/);
 
-      const svgErrors = checkIosSvgArcFlags(dir);
+      const svgErrors = checkIosSvgArcFlags(dir, { cache });
       assert.equal(svgErrors.length, 1);
       assert.match(svgErrors[0], /bad\.svg/);
     } finally {
