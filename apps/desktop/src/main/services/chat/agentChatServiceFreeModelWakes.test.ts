@@ -9,9 +9,11 @@ import {
   writePersistedChatState,
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { shutdownOpenCodeServers } from "../opencode/openCodeServer";
 
 const FREE_MODEL_ID = "opencode/ade-free/deepseek-v4.1-flash";
 const PAID_MODEL_ID = "opencode/openai/gpt-5.4";
+const OTHER_PAID_MODEL_ID = "opencode/anthropic/claude-sonnet-5";
 const HOUR_MS = 60 * 60_000;
 
 /** Signed in, so only the rule under test can refuse. */
@@ -22,6 +24,8 @@ const freeModelsRelay = {
 };
 
 afterEach(() => {
+  // Chats on other models share a server, which would run the next test's turns.
+  shutdownOpenCodeServers();
   vi.useRealTimers();
 });
 
@@ -125,8 +129,6 @@ describe("scheduled wakes on a DAEX Free Model", () => {
 
   it("continues a limited task on the new model before a wake that came due in the meantime", async () => {
     const chat = await setUp();
-    await chat.service.createScheduledWork({ sessionId: chat.sessionId, delaySeconds: 60, prompt: "Check CI." });
-    await chat.service.updateSession({ sessionId: chat.sessionId, modelId: FREE_MODEL_ID });
     await chat.service.runSessionTurn({ sessionId: chat.sessionId, text: "Start OpenCode." });
     const { client, publish } = mockState.openCodeServer!;
     client.session.prompt.mockImplementationOnce(async ({ sessionID }: { sessionID: string }) => {
@@ -138,10 +140,12 @@ describe("scheduled wakes on a DAEX Free Model", () => {
       return {};
     });
     await chat.service.runSessionTurn({ sessionId: chat.sessionId, text: "Fix the bug." }).catch(() => undefined);
-    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await chat.service.createScheduledWork({ sessionId: chat.sessionId, delaySeconds: 60, prompt: "Check CI." });
+    // Due just after the switch, before its continue goes out.
+    await vi.advanceTimersByTimeAsync(60_000 - 200);
     const before = chat.messages().length;
 
-    await chat.service.updateSession({ sessionId: chat.sessionId, modelId: PAID_MODEL_ID });
+    await chat.service.updateSession({ sessionId: chat.sessionId, modelId: OTHER_PAID_MODEL_ID });
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(chat.messages().slice(before)).toEqual(["usage_limit_move", "wakeup"]);

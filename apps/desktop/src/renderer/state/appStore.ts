@@ -5321,6 +5321,21 @@ function carryWorkViewToCopy(
   toStore?.setState((prev) => ({ workViewByProject: { ...prev.workViewByProject, [toKey]: carried } }));
 }
 
+/**
+ * Every open store of the tab with exactly this key, the one in front first.
+ * Unlike `workViewStoreForProject`, a folder path never means another
+ * machine's copy that is in front with the same path.
+ */
+export function surfaceStoresForProjectKey(projectKey: string): AppStoreApi[] {
+  const stores: AppStoreApi[] = [];
+  let store = _projectSurfaceStores.get(normalizeProjectKey(projectKey));
+  while (store) {
+    stores.push(store);
+    store = _coveredSurfaceStores.get(store);
+  }
+  return stores;
+}
+
 /** The store that owns per-project view state for `projectRootOrKey`. */
 export function workViewStoreForProject(
   projectRootOrKey: string | null | undefined,
