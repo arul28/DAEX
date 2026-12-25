@@ -44,6 +44,9 @@
  *  15. A top-level function whose name starts with `_` is named somewhere
  *      besides its declaration. ESLint's unused check skips `_` names, so a
  *      leftover test hook stays unseen.
+ *  16. Nothing that the brain's GitHub and Linear services import, directly or
+ *      through another file, imports `electron`. The CLI build replaces it with
+ *      a stub that throws when it loads.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -858,6 +861,45 @@ export function checkAccountAddressSource(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const BRAIN_CREDENTIAL_SERVICE_RELS = [
+  "apps/ade-cli/src/headlessLinearServices.ts",
+  "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
+];
+// A static import, or an `import("…")`, `require("…")` or `createRequire(…)("…")` call. `typeof import("…")` and `import("…").Name` are types.
+const RUNTIME_IMPORT_RE = /(?:^|;)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\b(?:require|createRequire\([^()]*\))\(\s*["'`]([^"'`]+)["'`]|(?<!\btypeof\s+)\bimport\(\s*["'`]([^"'`]+)["'`]\s*(?:,|\)(?!\s*\.\s*(?!(?:then|catch|finally)\b)\w))/gm;
+
+/**
+ * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
+ * it `safeStorage` from a file that the brain never imports.
+ */
+export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
+  const errors = [];
+  const importedBy = new Map();
+  const queue = BRAIN_CREDENTIAL_SERVICE_RELS
+    .map((rel) => path.join(root, rel))
+    .filter((file) => fs.existsSync(file))
+    .map((file) => [file, null]);
+  while (queue.length > 0) {
+    const [file, importer] = queue.pop();
+    if (importedBy.has(file)) continue;
+    importedBy.set(file, importer);
+    for (const [, fixed, required, called] of withoutComments(fs.readFileSync(file, "utf8")).matchAll(RUNTIME_IMPORT_RE)) {
+      const specifier = fixed ?? required ?? called;
+      if (/^electron(?:\/|$)/.test(specifier)) {
+        const chain = [];
+        for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));
+        errors.push(`${chain.join(" <- ")}: the brain loads this import of electron. Use "import type", or give it the value from a desktop-only file.`);
+      }
+      if (!specifier.startsWith(".")) continue;
+      const base = path.resolve(path.dirname(file), specifier);
+      const target = [`${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), base, base.replace(/\.([cm]?)js$/, ".$1ts")]
+        .find((candidate) => /\.[cm]?[jt]sx?$/.test(candidate) && fs.existsSync(candidate));
+      if (target) queue.push([target, file]);
+    }
+  }
+  return errors;
+}
+
 const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
 const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
 const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
@@ -1582,6 +1624,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkLightPlaceholderList(root),
     ...checkAppVersionReads(root),
     ...checkAccountAddressSource(root),
+    ...checkBrainServicesWithoutElectron(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),

@@ -217,9 +217,8 @@ export type GithubRequestAdmission = {
 };
 
 /**
- * The gate as each GitHub service's `fetchGitHub` goes through it (the
- * desktop's `githubService.ts` and the brain's `headlessLinearServices.ts`):
- * the request's signal, its slot, and what GitHub charged for it. Rejects
+ * The gate as `fetchGitHub` in `githubService.ts` goes through it: the
+ * request's signal, its slot, and what GitHub charged for it. Rejects
  * with `callerStoppedWaitingError` when the caller left while it waited.
  */
 export async function admitGithubRequest(input: string | URL, init: RequestInit): Promise<GithubRequestAdmission> {

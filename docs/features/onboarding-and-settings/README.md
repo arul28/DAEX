@@ -364,8 +364,9 @@ Renderer components are under `renderer/components/`.
   `githubRateLimit.ts`, `credentialReadState.ts`,
   `shared/githubOperationCredential.ts`, `shared/githubServiceHealth.ts`,
   `githubStatusPage.ts`: GitHub credentials (see [GitHub](#github)).
-- `apps/ade-cli/src/headlessLinearServices.ts`: the runtime's twin of the
-  GitHub and Linear status path.
+- `main/services/github/desktopGithubService.ts`, `desktopGithubPatStorage.ts`:
+  what the desktop supplies to the shared GitHub service. The brain supplies
+  its own in `apps/ade-cli/src/headlessLinearServices.ts`.
 - `main/services/archive/archiveService.ts`, `shared/archive.ts`: the archive
   (see [Archive](#archive)).
 - `apps/ade-cli/src/services/power/brainKeepAwakeService.ts`,
@@ -413,9 +414,11 @@ Renderer components are under `renderer/components/`.
   and some changes (the proxy port) need a restart.
 - **`freshProject`** is computed when `createOnboardingService` is built and
   never updates; a wrong value shows first-run surfaces on a used project.
-- **Two GitHub status owners.** The desktop service and
-  `apps/ade-cli/src/headlessLinearServices.ts` both build `GitHubStatus`. A
-  change to one is dead in the other build.
+- **One GitHub service, two hosts.** `githubService.ts` holds the requests, the
+  credential order and `GitHubStatus` for the desktop and the brain. It must
+  not import `electron` (`check-repo-invariants.mjs`). A difference between
+  the two apps is a field of `GithubServiceHost`. Each app still decides how
+  long it keeps a status (`createStatusReader`).
 - **A provider account is a path, not a credential.** Never add a field to the
   provider-account registry that a token would fit in.
 - **Phone-sync port 8787.** Binding always tries 8787 first; a brain on 8788

@@ -319,9 +319,9 @@ export function classifyGitHubGraphqlCredentialFailure(
  * when the error is not one.
  *
  * Duck-typed rather than `instanceof`: the error classes that carry
- * `authFailure` are module-private to their request helpers, and there are two
- * of them (the desktop service and the headless twin), so a nominal check would
- * silently answer null for whichever owner it was not written against.
+ * `authFailure` are module-private to their request helpers (`githubService.ts`
+ * and `githubRawRequest.ts`), so a nominal check would silently answer null for
+ * whichever one it was not written against.
  */
 export function githubAuthFailureKindOf(error: unknown): GitHubAuthFailure["kind"] | null {
   if (error instanceof GitHubRateLimitError) return "rate_limited";

@@ -57,6 +57,7 @@ afterAll(() => {
 });
 
 import { GIT_PROJECT_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
+import { runClientRequest } from "../../desktop/src/main/services/runtime/callerScope";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
@@ -418,6 +419,44 @@ describe("headlessLinearServices", () => {
       expect(await service.getRemoteStatus()).toMatchObject({ repo: null, originUnknown: true });
       fs.writeFileSync(rules, "");
       expect((await service.getRepoOrThrow()).owner).toBe("original");
+    } finally {
+      environment.restore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not block a saved token when the client leaves during its repository check", async () => {
+    const environment = isolateHeadlessGithubAuth("ade-headless-github-left-", { emptyGhConfig: true });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-headless-left-project-"));
+    const client = new AbortController();
+    let repositoryChecks = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === "/repos/acme/shop") {
+        repositoryChecks += 1;
+        client.abort(new Error("The connection that sent this request closed."));
+        throw client.signal.reason;
+      }
+      return new Response(JSON.stringify(pathname === "/user" ? { login: "octocat" } : { number: 7 }));
+    }) as typeof fetch;
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: root });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/shop.git"], { cwd: root });
+      new EncryptedFileCredentialStore().setSync("github.token.v1", "github_pat_saved");
+      const service = createHeadlessGitHubService(root, createDeps().logger, {
+        ghAuthTokenProvider: () => ({ token: null, ghCliPath: null, ghAuthError: null }),
+      });
+
+      const verified = await runClientRequest(client.signal, () => service.verifyStoredPat());
+      expect(verified.failure?.kind).toBe("unknown");
+      expect(repositoryChecks).toBe(1);
+
+      const issue = await service.apiRequest<{ number: number }>({
+        method: "POST",
+        path: "/repos/acme/shop/issues",
+        body: { title: "Bug" },
+      });
+      expect(issue.data.number).toBe(7);
     } finally {
       environment.restore();
       fs.rmSync(root, { recursive: true, force: true });
