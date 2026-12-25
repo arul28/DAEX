@@ -1,4 +1,4 @@
-import { captureCloudAction } from "./analytics";
+import { captureCloudAction, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PLAN_SENTENCE_NAMES,
   cloudComputersPhrase,
@@ -494,7 +494,7 @@ async function tellOver(env: CloudEnv, account: Pick<AccountRow, "user_id">, ove
  * waiting is finished: cleared, and the person gets the email. With no pick,
  * one indexed read.
  */
-export async function runPlanCleanupPicks(env: CloudEnv, provider: CloudProvider, now = Date.now()): Promise<void> {
+export async function runPlanCleanupPicks(env: CloudEnv, provider: CloudProvider, now = Date.now(), waitUntil?: CloudWaitUntil): Promise<void> {
   // An account the owner blocked is left as it is (freeing would wake its computers).
   const accounts = (await env.DB.prepare(`select * from cloud_accounts where plan_cleanup_choice_json is not null and deleted_at is null and ${notBlockedSql("cloud_accounts.user_id")}`)
     .all<AccountRow>()).results ?? [];
@@ -525,7 +525,7 @@ export async function runPlanCleanupPicks(env: CloudEnv, provider: CloudProvider
       if (owned.some((computer) => computer.moving_from != null || isPendingId(computer.instance_id) || computer.update_state === "updating")) continue;
       const take = waiting.slice(0, budget);
       budget -= take.length;
-      for (const computer of take) runs.push(freePicked(env, provider, account.user_id, choice, computer, now));
+      for (const computer of take) runs.push(freePicked(env, provider, account.user_id, choice, computer, now, waitUntil));
     } catch (error) {
       reportCloudFailure("cloud.plan_cleanup_account_failed", { userId: account.user_id, message: error instanceof Error ? error.message : "unknown" });
     }
@@ -632,13 +632,13 @@ export const BACKUP_NEVER_SAVED_CODE = "backup_never_saved";
 export const BACKUP_STATE_CODES = new Set(["backup_not_current", BACKUP_NEVER_SAVED_CODE]);
 
 /** One picked computer, freed, kept or skipped, and its outcome on the pick's notice. */
-async function freePicked(env: CloudEnv, provider: CloudProvider, userId: string, choice: PlanCleanupChoice, computer: CleanupComputerRow, now: number): Promise<void> {
+async function freePicked(env: CloudEnv, provider: CloudProvider, userId: string, choice: PlanCleanupChoice, computer: CleanupComputerRow, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   try {
     const outcome = await freeComputer(env, provider, choice, computer, now);
     if (outcome.kind === "skipped") return;
     if (outcome.kind === "freed") {
       const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-      captureCloudAction(env, undefined, userId, { action: "delete", plan: choice.planId, origin: "system", tier: tierOf(size) }, computer.instance_id, now);
+      captureCloudAction(env, waitUntil, userId, { action: "delete", plan: choice.planId, origin: "system", tier: tierOf(size) }, computer.instance_id, now);
     }
     await recordOutcome(env, userId, choice, outcome, now);
   } catch (error) {

@@ -43,6 +43,9 @@
       "utm_medium",
       "utm_campaign",
       "$session_id"
+    ],
+    "cloud_analytics": [
+      "is_internal"
     ]
   },
   "events": [

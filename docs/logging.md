@@ -701,7 +701,16 @@ in never resets the daily quota.
 
 Some facts happen on a server, so the account-directory Worker records them
 itself, on the account's `ade_user_…` distinct id with uuids derived from the
-account (so retries dedupe):
+account (so retries dedupe).
+
+Every event `src/cloud/analytics.ts` sends about an account carries
+`is_internal`: `true` when the account's Clerk private or public metadata holds
+`ade_internal: true` (the sign-up's rule, `hasInternalFlag`), else `false`. The
+Worker reads it from Clerk as it sends and keeps an answer up to 10 minutes. An
+event about the server itself, or one sent while Clerk gave no answer, goes
+without it, so the dashboards still count it.
+
+The events:
 
 - `ade_signed_up` and `ade_account_deleted` from Clerk's `user.created` /
   `user.deleted` webhook (`apps/account-directory/src/signupAnalytics.ts`,

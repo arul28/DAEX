@@ -465,7 +465,7 @@ export default Sentry.withSentry(sentryOptions, {
         // then freed, a few a tick. One indexed read when no pick waits.
         settle("cloud_plan_cleanups", async () => {
           const provider = createComputerProvider(env);
-          if (provider) await runPlanCleanupPicks(env, provider);
+          if (provider) await runPlanCleanupPicks(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
         }),
         // Idle cleanup: warnings and follow-up emails for unused computers,
         // then each one's work saved and the computer deleted, its lane kept,
