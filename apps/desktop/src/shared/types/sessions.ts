@@ -593,9 +593,9 @@ export type TerminalSessionSummary = {
   spawnKind?: AgentChatSpawnKind;
   /**
    * Host-computed count of settled same-lane nested subagents (including
-   * grandchildren flattened to this root parent) when a compact session list
-   * omits settled nested subagents (`excludeSettledSubagents: true`). Absent on
-   * older hosts or when 0.
+   * grandchildren flattened to this root parent, stopping below any non-root
+   * DAEX Lead) when a compact session list omits settled nested subagents
+   * (`excludeSettledSubagents: true`). Absent on older hosts or when 0.
    */
   settledSubagentCount?: number;
   /**
