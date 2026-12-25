@@ -23,8 +23,8 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { Dialog, openDialog, type DialogAction } from "../ui/dialog";
 import { checkoutCloudPlanUp } from "../settings/cloudDashboard/cloudPlanMoveUp";
 import { KeepChatsCheckbox, deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
-import { bindingsOfCloudInstances, borrowedRunnersWarningForCloudInstances, useReadBorrowers } from "./cloudRunnerDeleteNotice";
-import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
+import { borrowedLead } from "./borrowedLead";
+import { borrowedRunnersWarningForCloudInstances, useBorrowedWarning } from "./cloudRunnerDeleteNotice";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
@@ -151,7 +151,9 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   // The first computer each step offers: the one used least lately.
   const freeLane = lanes.find((lane) => lane.instanceId === (freeId ?? withLane[0]?.instanceId)) ?? null;
   const deleteLane = lanes.find((lane) => lane.instanceId === (deleteId ?? lanes[0]?.instanceId)) ?? null;
-  useReadBorrowers(bindingsOfCloudInstances(way === "delete" ? [deleteLane?.instanceId] : []));
+  const deleteRunnerWarning = useBorrowedWarning([], () => borrowedRunnersWarningForCloudInstances([deleteLane?.instanceId]));
+  // A computer with no lane keeps no chats, whatever another one's box said.
+  const keepLaneChats = keepChats && deleteLane?.hasLane !== false;
 
   const run = (work: () => Promise<unknown>) => {
     onClose();
@@ -181,9 +183,6 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
       confirm = { label: `Free up ${freeLane.laneName}`, variant: "solid", disabled: !canChange, onClick: () => run(() => freeCloudLaneWithConfirm({ instanceId: freeLane.instanceId, laneName: freeLane.laneName, confirmed: true })) };
     }
   } else if (way === "delete") {
-    const deleteRunnerWarning = deleteLane && deleteLane.hasLane !== false && !keepChats
-      ? borrowedRunnersWarningForCloudInstances([deleteLane.instanceId], "lane")
-      : null;
     step = (
       <>
         <p className="adecl-limit-step-q">Which lane?</p>
@@ -191,16 +190,16 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
         {deleteLane ? (
           <>
             <p className="adecl-limit-what">
-              {withBorrowedLead(
-                deleteRunnerWarning,
+              {borrowedLead(
+                keepLaneChats ? null : deleteRunnerWarning,
                 deleteLane.hasLane === false
-                  ? "This computer has no lane, so only the computer goes."
-                  : keepChats
+                  ? "This computer has no lane. It goes with any chats on it."
+                  : keepLaneChats
                     ? `The lane and its computer are deleted; its chats stay in Work. ${BRAND.NAME} asks first if any work isn't on GitHub.`
                     : `The lane, its computer and its chats are deleted. ${BRAND.NAME} asks first if any work isn't on GitHub.`,
               )}
             </p>
-            {deleteLane.hasLane !== false ? <KeepChatsCheckbox checked={keepChats} onChange={setKeepChats} /> : null}
+            {deleteLane.hasLane !== false ? <KeepChatsCheckbox checked={keepChats} borrowed={deleteRunnerWarning !== null} onChange={setKeepChats} /> : null}
           </>
         ) : null}
       </>
@@ -210,7 +209,7 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
         label: deleteLane.hasLane === false ? "Delete this computer" : "Delete lane and computer",
         variant: "solid",
         disabled: !canChange,
-        onClick: () => run(() => deleteCloudLaneWithCheck({ instanceId: deleteLane.instanceId, laneName: deleteLane.laneName, askFirst: false, keepChats })),
+        onClick: () => run(() => deleteCloudLaneWithCheck({ instanceId: deleteLane.instanceId, laneName: deleteLane.laneName, askFirst: false, keepChats: keepLaneChats })),
       };
     }
   } else if (way === "move" && next) {

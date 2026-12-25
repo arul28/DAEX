@@ -3,14 +3,17 @@
 import { BRAND } from "./brand";
 import { CLOUD_MAC_NAME, type CloudComputerOs } from "./cloudMac";
 
-export type CloudRunnerDeleteSubject = "chat" | "chats" | "session" | "lane" | "lanes" | "scout" | "items";
+export type CloudRunnerDeleteSubject = "chat" | "sideChat" | "chats" | "session" | "lane" | "lanes" | "computer" | "computers" | "scout" | "items";
 
 const BORROWED_BY_PHRASE: Readonly<Record<CloudRunnerDeleteSubject, string>> = {
   chat: "this chat borrowed",
+  sideChat: "the side chat borrowed",
   chats: "these chats borrowed",
   session: "this session borrowed",
   lane: "this lane's chats borrowed",
   lanes: "these lanes' chats borrowed",
+  computer: "this computer's chats borrowed",
+  computers: "these computers' chats borrowed",
   scout: "this scout borrowed",
   items: "they borrowed",
 };
@@ -37,10 +40,6 @@ export function cloudRunnerDeleteSentence(
 }
 
 /** Puts the borrowed computers' sentence in front of a delete question, when there is one. */
-export function withBorrowedLead(
-  warning: string | null | undefined,
-  message: string,
-  separator = " ",
-): string {
-  return warning ? `${warning}${separator}${message}` : message;
+export function withBorrowedLead(warning: string | null | undefined, message: string): string {
+  return warning ? `${warning} ${message}` : message;
 }

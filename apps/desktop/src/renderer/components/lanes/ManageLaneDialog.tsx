@@ -51,8 +51,7 @@ import { sentenceCase } from "../../lib/format";
 import { formatBytes } from "../../../shared/formatting";
 import { CloudLaneComputerPanel } from "../cloudLane/CloudLaneComputerPanel";
 import { KeepChatsCheckbox } from "../cloudLane/deleteCloudLane";
-import { borrowedRunnersWarningForLanes, useReadBorrowers } from "../cloudLane/cloudRunnerDeleteNotice";
-import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { borrowedRunnersWarningForLanes, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import type { CloudLaneDeleteOptions } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
 
@@ -440,11 +439,10 @@ export function lanesToDelete<T extends Pick<LaneSummary, "laneType" | "status">
   return lanes.filter((lane) => lane.laneType !== "primary" && (force || lanes.length === 1 || !lane.status.dirty));
 }
 
-/** Names the cloud computers the chats of these lanes borrowed: they go with the lanes. */
-function BorrowedRunnersNote({ laneIds, binding }: { laneIds: string[]; binding: OpenProjectBinding | null | undefined }) {
-  const { runners } = useAdeCloudLaneComputers();
-  useReadBorrowers([binding]);
-  const warning = borrowedRunnersWarningForLanes(laneIds, laneIds.length === 1 ? "lane" : "lanes", null, runners);
+/** Names the cloud computers the chats of these lanes borrowed: they go with the lanes. `cloudLaneIds`: those on their own computer. */
+function BorrowedRunnersNote({ laneIds, cloudLaneIds, binding }: { laneIds: string[]; cloudLaneIds: string[]; binding: OpenProjectBinding | null | undefined }) {
+  const warning = useBorrowedWarning([binding], () => borrowedRunnersWarningForLanes(
+    laneIds, laneIds.length + cloudLaneIds.length === 1 ? "lane" : "lanes", null, cloudLaneIds));
   if (!warning) return null;
   return (
     <Banner
@@ -453,6 +451,18 @@ function BorrowedRunnersNote({ laneIds, binding }: { laneIds: string[]; binding:
       style={{ marginBottom: 10 }}
     />
   );
+}
+
+/** The choice to keep the chats of cloud lanes. It says so when they borrowed a computer, which stays with them. */
+function KeepCloudChats({ laneIds, binding, checked, disabled, onChange }: {
+  laneIds: string[];
+  binding: OpenProjectBinding | null | undefined;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  const borrowed = useBorrowedWarning([binding], () => borrowedRunnersWarningForLanes([], "lanes", null, laneIds)) !== null;
+  return <KeepChatsCheckbox checked={checked} disabled={disabled} borrowed={borrowed} onChange={onChange} />;
 }
 
 export function ManageLaneDialog({
@@ -980,15 +990,13 @@ export function ManageLaneDialog({
             <ManageLaneTabPanel tone="delete">
               <BorrowedRunnersNote
                 binding={runtimePin}
-                laneIds={[
-                  ...localLanes.filter((lane) => lane.laneType !== "primary").map((lane) => lane.id),
-                  ...(keepCloudChats ? [] : cloudLanes.map((lane) => lane.id)),
-                ]}
+                laneIds={lanesToDelete(localLanes, deleteForce).map((lane) => lane.id)}
+                cloudLaneIds={keepCloudChats ? [] : cloudLanes.map((lane) => lane.id)}
               />
               {onlyCloud ? (
                 <>
                   <CloudLaneDeleteNote count={cloudLanes.length} />
-                  <KeepChatsCheckbox checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
+                  <KeepCloudChats laneIds={cloudLanes.map((lane) => lane.id)} binding={runtimePin} checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
                 </>
               ) : (
               <>
@@ -1003,7 +1011,7 @@ export function ManageLaneDialog({
                   <p className="mt-2 text-xs text-muted-fg/80">
                     {cloudLanes.map((lane) => lane.name).join(", ")} {cloudLanes.length === 1 ? `is a ${BRAND.CLOUD_NAME} lane. It goes` : `are ${BRAND.CLOUD_NAME} lanes. They go`} with {cloudLanes.length === 1 ? "its" : "their"} computer and chats; the choices below do not apply. If work there isn&apos;t on GitHub, {BRAND.NAME} shows it first.
                   </p>
-                  <KeepChatsCheckbox checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
+                  <KeepCloudChats laneIds={cloudLanes.map((lane) => lane.id)} binding={runtimePin} checked={keepCloudChats} disabled={laneActionBusy} onChange={setKeepCloudChats} />
                 </>
               ) : null}
 

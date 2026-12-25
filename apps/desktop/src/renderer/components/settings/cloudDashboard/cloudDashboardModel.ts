@@ -246,7 +246,9 @@ export function dashLanes(input: {
 function noLaneName(machine: CloudMachine): string {
   const name = machine.name?.trim();
   // Never the computer's id: ADE Cloud names lanes, not computers.
-  return name && !isCloudMachineDefaultName(name) ? name : "Computer without a lane";
+  if (name && !isCloudMachineDefaultName(name)) return name;
+  if (machine.runnerChatId) return machine.os === "mac" ? "Borrowed Mac" : "Borrowed computer";
+  return "Computer without a lane";
 }
 
 /** The plan's name, for the header tag. */

@@ -17,7 +17,7 @@ import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
 import { borrowedRunnersWarningForLanes } from "./cloudRunnerDeleteNotice";
-import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
+import { borrowedLead } from "./borrowedLead";
 import { cn } from "../ui/cn";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { listedProjectLanesNow, requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
@@ -139,7 +139,7 @@ export function CloudLaneWithoutComputerNotice({
     const runnerWarning = borrowedRunnersWarningForLanes([lane.laneId], "lane");
     const ok = await confirmDialog({
       title: `Forget ${lane.laneName}?`,
-      message: withBorrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
+      message: borrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
       confirmLabel: "Forget lane",
     });
     if (!ok) return;
