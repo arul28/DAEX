@@ -12,9 +12,9 @@ import { buildMonthRecap, type MonthRecap } from "./usageMonthModel";
 import { drawMonthShareCard, type MonthShareData } from "./monthShareCard";
 
 /**
- * "November so far": the month across every machine on the account, from the
+ * "November so far": the month across every computer on the account, from the
  * account-wide stats read Home already makes (no read of its own). Active
- * days and the streak lead; sessions, PRs landed and tokens follow; one bar a
+ * days and the streak lead; sessions, PRs merged and tokens follow; one bar a
  * day, tall on busy days and tinted by the provider that did most of it; the
  * token split under it. Share draws the same numbers as an image.
  *
@@ -127,7 +127,7 @@ export function UsageMonthCard({ stats, compact = false }: { stats: AdeUsageStat
         </div>
         <div>
           <dd>{recap.counts ? formatCompact(recap.counts.prs) : "—"}</dd>
-          <dt>PRs landed</dt>
+          <dt>PRs merged</dt>
         </div>
         {compact ? null : (
           <div>

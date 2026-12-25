@@ -1,19 +1,17 @@
 import React, { useMemo, useState } from "react";
-import { Desktop, MagnifyingGlass, Moon, Sun } from "@phosphor-icons/react";
+import { MagnifyingGlass, Moon, Sun } from "@phosphor-icons/react";
 import { selectEffectiveThemeId, useAppStore, type ThemeId } from "../../state/appStore";
 import {
   ADE_THEME_FAMILIES,
   THEME_COLLECTIONS,
   resolveTheme,
-  resolveThemeById,
   themeFamilyForId,
   type AdeTheme,
   type AdeThemeFamily,
 } from "../../../shared/theme";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
-import { ThemePreview } from "./ThemePreview";
-import { sentenceCase } from "../../lib/format";
 import { clearThemeHoverPreview, themeHoverPreviewProps } from "./themeHoverPreview";
+import { roveButtons } from "./primitives";
 
 /**
  * The theme picker, as two independent choices.
@@ -23,9 +21,8 @@ import { clearThemeHoverPreview, themeHoverPreviewProps } from "./themeHoverPrev
  * choice never undoes the other. A custom theme has one mode; choosing a mode
  * while one is active moves back to the ADE family.
  *
- * `ThemeStage` is the one place the active theme is shown large, with its name,
- * its palette and the mode switch. `ThemeGallery` is the grid of families, each
- * a swatch split on the diagonal into its light and dark variants.
+ * `ThemeGallery` is the grid of families, each a swatch split on the diagonal
+ * into its light and dark variants.
  */
 
 type Mode = "system" | ThemeId;
@@ -44,35 +41,12 @@ function useThemeSelection() {
   return { themeId, effectiveId, followsSystem, mode, customThemes, setTheme, setThemeFollowsSystem, family };
 }
 
-const RADIUS_TAG = { sharp: "Square corners", soft: "Soft corners", round: "Round corners" } as const;
-const SHADOW_TAG = { flat: "Flat depth", hard: "Hard shadows", glow: "Glow" } as const;
-const FONT_TAG = { mono: "Monospace type", serif: "Serif type", rounded: "Rounded type" } as const;
-const BACKDROP_TAG = { grid: "Grid", dots: "Dot grid", scanlines: "Scanlines", noise: "Paper grain", aurora: "Aurora light" } as const;
-
-/** The parts of a theme that are not colour, as short labels for the stage. */
-function flairTags(theme: AdeTheme): string[] {
-  const flair = theme.flair;
-  if (!flair) return [];
-  const tags: string[] = [];
-  if (flair.radius && flair.radius !== "default") tags.push(RADIUS_TAG[flair.radius]);
-  if (flair.shadow && flair.shadow !== "soft") tags.push(SHADOW_TAG[flair.shadow]);
-  if (flair.sansFont && flair.sansFont !== "default") tags.push(FONT_TAG[flair.sansFont]);
-  if (flair.backdrop && flair.backdrop !== "none") tags.push(BACKDROP_TAG[flair.backdrop]);
-  return tags;
-}
-
-const MODE_OPTIONS: { mode: Mode; label: string; Icon: typeof Sun }[] = [
-  { mode: "system", label: "Auto", Icon: Desktop },
-  { mode: "light", label: "Light", Icon: Sun },
-  { mode: "dark", label: "Dark", Icon: Moon },
-];
-
 export type ThemeMode = Mode;
 
 /**
  * The mode switch on its own: which of Auto / Light / Dark is active (null for
  * a single-mode custom theme) and how to pick one. A custom theme falls back to
- * the ADE family, as the stage always has.
+ * the ADE family.
  */
 export function useThemeMode(): { activeMode: Mode | null; choose: (next: Mode) => void; family: AdeThemeFamily | null } {
   const { followsSystem, mode, family, setTheme, setThemeFollowsSystem } = useThemeSelection();
@@ -87,110 +61,6 @@ export function useThemeMode(): { activeMode: Mode | null; choose: (next: Mode) 
     setTheme((family ?? ADE_FAMILY)[next].id);
   };
   return { activeMode, choose, family: family ?? null };
-}
-
-export function ThemeStage() {
-  const { effectiveId, followsSystem, family, customThemes } = useThemeSelection();
-  const { activeMode, choose } = useThemeMode();
-  const painted = resolveThemeById(effectiveId, customThemes);
-  const palette = useMemo(() => resolveTheme(painted).palette, [painted]);
-  const title = family?.name ?? painted.name;
-
-  const chips: { label: string; color: string }[] = [
-    { label: "Background", color: palette.bg },
-    { label: "Surface", color: palette.surface },
-    { label: "Text", color: palette.fg },
-    { label: "Accent", color: palette.accent },
-    { label: "Success", color: palette.success },
-    { label: "Warning", color: palette.warning },
-    { label: "Error", color: palette.error },
-  ];
-
-  return (
-    <div className="ade-theme-stage" data-active-theme={painted.id}>
-      <div
-        className="ade-theme-stage-canvas"
-        style={{
-          background: `radial-gradient(120% 90% at 20% 0%, color-mix(in srgb, ${palette.accent} 22%, transparent), transparent 60%), ${palette.bg}`,
-        }}
-      >
-        {/* Keyed so a theme change fades the new preview in. */}
-        <div key={painted.id} className="ade-theme-stage-preview">
-          <ThemePreview theme={painted} height={196} />
-        </div>
-      </div>
-
-      <div className="ade-theme-stage-spec">
-        <div>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
-            <span
-              style={{
-                fontFamily: SANS_FONT,
-                fontSize: 22,
-                fontWeight: 600,
-                letterSpacing: "-0.02em",
-                color: COLORS.textPrimary,
-              }}
-            >
-              {title}
-            </span>
-            <span
-              style={{
-                fontFamily: SANS_FONT,
-                fontSize: 11,
-                color: COLORS.textMuted,
-              }}
-            >
-              {sentenceCase(painted.baseMode)}
-              {followsSystem && family ? " · auto" : ""}
-            </span>
-          </div>
-          {painted.description ? (
-            <p style={{ margin: "6px 0 0", fontFamily: SANS_FONT, fontSize: 12.5, lineHeight: 1.5, color: COLORS.textMuted }}>
-              {painted.description}
-            </p>
-          ) : null}
-          {flairTags(painted).length > 0 ? (
-            <div aria-label="Shape and feel" style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 8 }}>
-              {flairTags(painted).map((tag) => (
-                <span key={tag} className="ade-theme-tag">{tag}</span>
-              ))}
-            </div>
-          ) : null}
-        </div>
-
-        <div aria-label="Palette" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {chips.map((chip) => (
-            <span
-              key={chip.label}
-              title={`${chip.label} ${chip.color}`}
-              className="ade-theme-chip"
-              style={{ background: chip.color }}
-            />
-          ))}
-        </div>
-
-        <div role="radiogroup" aria-label="Mode" className="ade-theme-mode">
-          {MODE_OPTIONS.map(({ mode: option, label, Icon }) => {
-            const checked = activeMode === option;
-            return (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                aria-checked={checked}
-                className="ade-theme-mode-option"
-                onClick={() => choose(option)}
-              >
-                <Icon size={13} weight={checked ? "fill" : "regular"} />
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
 }
 
 /** One half of a swatch, drawn from its variant's own palette. */
@@ -299,7 +169,19 @@ function FamilyTile({
   );
 }
 
-function CustomTile({ theme, active, onSelect }: { theme: AdeTheme; active: boolean; onSelect: () => void }) {
+function CustomTile({
+  theme,
+  active,
+  onSelect,
+  asRadio = false,
+  tabIndex,
+}: {
+  theme: AdeTheme;
+  active: boolean;
+  onSelect: () => void;
+  asRadio?: boolean;
+  tabIndex?: number;
+}) {
   const hoverPreview = themeHoverPreviewProps(theme.id);
   const p = useMemo(() => resolveTheme(theme).palette, [theme]);
   const badge = theme.source === "vscode" ? "VS Code" : theme.source === "imported" ? "Imported" : "Custom";
@@ -308,8 +190,11 @@ function CustomTile({ theme, active, onSelect }: { theme: AdeTheme; active: bool
       <div className="ade-swatch">
         <button
           type="button"
+          role={asRadio ? "radio" : undefined}
+          aria-checked={asRadio ? active : undefined}
+          aria-pressed={asRadio ? undefined : active}
+          tabIndex={asRadio ? tabIndex : undefined}
           aria-label={`Use ${theme.name}`}
-          aria-pressed={active}
           className="ade-swatch-single"
           onClick={onSelect}
           style={{ background: `linear-gradient(160deg, ${p.surface}, ${p.bg})` }}
@@ -320,7 +205,13 @@ function CustomTile({ theme, active, onSelect }: { theme: AdeTheme; active: bool
           </span>
         </button>
       </div>
-      <button type="button" aria-pressed={active} className="ade-swatch-name" onClick={onSelect}>
+      <button
+        type="button"
+        aria-pressed={active}
+        tabIndex={asRadio ? -1 : undefined}
+        className="ade-swatch-name"
+        onClick={onSelect}
+      >
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{theme.name}</span>
         <span style={{ marginLeft: "auto", fontSize: 10.5, color: COLORS.textDim, flexShrink: 0 }}>{badge}</span>
       </button>
@@ -355,11 +246,13 @@ function matchesSearch(text: string, needle: string): boolean {
 function FamilySwatchDot({
   family,
   active,
+  tabIndex,
   onSelect,
   previewThemeId,
 }: {
   family: AdeThemeFamily;
   active: boolean;
+  tabIndex: number;
   onSelect: () => void;
   /** The variant a click would apply, previewed while pointed at or focused. */
   previewThemeId: string;
@@ -369,10 +262,12 @@ function FamilySwatchDot({
   return (
     <button
       type="button"
+      role="radio"
+      aria-checked={active}
+      tabIndex={tabIndex}
       className="ade-swatch-dot-tile"
       data-active={active}
       data-theme-family={family.id}
-      aria-pressed={active}
       aria-label={`Use the ${family.name} theme`}
       title={family.name}
       onClick={onSelect}
@@ -402,9 +297,14 @@ export function ThemeGallery({ compact = false }: { compact?: boolean } = {}) {
   );
   const visibleCustom = customThemes.filter((theme) => matchesSearch(theme.name.toLowerCase(), needle));
   const nothing = visible.length === 0 && visibleCustom.length === 0;
+  const anyVisibleActive =
+    visible.some(({ entry }) => family?.id === entry.id)
+    || visibleCustom.some((theme) => themeId === theme.id);
+  const firstVisibleFamilyId = visible[0]?.entry.id ?? null;
+  const firstVisibleCustomId = firstVisibleFamilyId == null ? (visibleCustom[0]?.id ?? null) : null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <label className="ade-theme-search">
         <MagnifyingGlass size={13} aria-hidden />
         <input
@@ -417,73 +317,91 @@ export function ThemeGallery({ compact = false }: { compact?: boolean } = {}) {
         />
       </label>
 
-      {THEME_COLLECTIONS.map((collection) => {
-        const entries = visible.filter(({ entry }) => entry.collection === collection.id);
-        if (entries.length === 0) return null;
-        return (
-          <section key={collection.id} aria-label={collection.label}>
-            <h3 className="ade-theme-shelf-head">
-              <span>{collection.label}</span>
-              <span>{collection.blurb}</span>
-            </h3>
-            <div role="group" aria-label={`${collection.label} themes`} className={compact ? "ade-swatch-dots" : "ade-swatch-grid"}>
-              {entries.map(({ entry }) => compact ? (
-                <FamilySwatchDot
-                  key={entry.id}
-                  family={entry}
-                  active={family?.id === entry.id}
-                  previewThemeId={entry[mode].id}
-                  onSelect={() => {
-                    clearThemeHoverPreview();
-                    setTheme(entry[mode].id);
-                  }}
-                />
-              ) : (
-                <FamilyTile
-                  key={entry.id}
-                  family={entry}
-                  active={family?.id === entry.id}
-                  effectiveId={effectiveId}
-                  previewThemeId={entry[mode].id}
-                  // The name keeps the mode; a swatch half picks its variant and pins it.
-                  onSelect={() => {
-                    clearThemeHoverPreview();
-                    setTheme(entry[mode].id);
-                  }}
-                  onPickVariant={(variant) => {
-                    clearThemeHoverPreview();
-                    setThemeFollowsSystem(false);
-                    setTheme(variant.id);
-                  }}
-                />
-              ))}
-            </div>
-          </section>
-        );
-      })}
+      {!nothing ? (
+        <div
+          style={{ display: "flex", flexDirection: "column", gap: 20 }}
+          role={compact ? "radiogroup" : undefined}
+          aria-label={compact ? "Themes" : undefined}
+          onKeyDown={compact ? (event) => roveButtons(event, "radio") : undefined}
+        >
+          {THEME_COLLECTIONS.map((collection) => {
+            const entries = visible.filter(({ entry }) => entry.collection === collection.id);
+            if (entries.length === 0) return null;
+            return (
+              <section key={collection.id} aria-label={collection.label}>
+                <h3 className="ade-theme-shelf-head">
+                  <span>{collection.label}</span>
+                  <span>{collection.blurb}</span>
+                </h3>
+                <div role="group" aria-label={`${collection.label} themes`} className={compact ? "ade-swatch-dots" : "ade-swatch-grid"}>
+                  {entries.map(({ entry }) => {
+                    const active = family?.id === entry.id;
+                    return compact ? (
+                      <FamilySwatchDot
+                        key={entry.id}
+                        family={entry}
+                        active={active}
+                        tabIndex={active || (!anyVisibleActive && entry.id === firstVisibleFamilyId) ? 0 : -1}
+                        previewThemeId={entry[mode].id}
+                        onSelect={() => {
+                          clearThemeHoverPreview();
+                          setTheme(entry[mode].id);
+                        }}
+                      />
+                    ) : (
+                      <FamilyTile
+                        key={entry.id}
+                        family={entry}
+                        active={active}
+                        effectiveId={effectiveId}
+                        previewThemeId={entry[mode].id}
+                        // The name keeps the mode; a swatch half picks its variant and pins it.
+                        onSelect={() => {
+                          clearThemeHoverPreview();
+                          setTheme(entry[mode].id);
+                        }}
+                        onPickVariant={(variant) => {
+                          clearThemeHoverPreview();
+                          setThemeFollowsSystem(false);
+                          setTheme(variant.id);
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
 
-      {visibleCustom.length > 0 ? (
-        <section aria-label="Your themes">
-          <h3 className="ade-theme-shelf-head">
-            <span>Yours</span>
-            <span>Imported and customized, on this computer.</span>
-          </h3>
-          <div role="group" aria-label="Your themes" className="ade-swatch-grid">
-            {visibleCustom.map((theme) => (
-              <CustomTile
-                key={theme.id}
-                theme={theme}
-                active={themeId === theme.id}
-                // A custom theme has one mode, so "follow the system" does not apply.
-                onSelect={() => {
-                  clearThemeHoverPreview();
-                  setThemeFollowsSystem(false);
-                  setTheme(theme.id);
-                }}
-              />
-            ))}
-          </div>
-        </section>
+          {visibleCustom.length > 0 ? (
+            <section aria-label="Your themes">
+              <h3 className="ade-theme-shelf-head">
+                <span>Yours</span>
+                <span>Imported and customized, on this computer.</span>
+              </h3>
+              <div role="group" aria-label="Your themes" className="ade-swatch-grid">
+                {visibleCustom.map((theme) => {
+                  const active = themeId === theme.id;
+                  return (
+                    <CustomTile
+                      key={theme.id}
+                      theme={theme}
+                      active={active}
+                      asRadio={compact}
+                      tabIndex={active || (!anyVisibleActive && theme.id === firstVisibleCustomId) ? 0 : -1}
+                      // A custom theme has one mode, so "follow the system" does not apply.
+                      onSelect={() => {
+                        clearThemeHoverPreview();
+                        setThemeFollowsSystem(false);
+                        setTheme(theme.id);
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
+        </div>
       ) : null}
 
       {nothing ? (

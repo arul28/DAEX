@@ -1,0 +1,77 @@
+/* ---------------------------------------------------------------------------
+ * Composer Bar D: a calm connecting state. A soft scanning waveform and one
+ * thin hairline sweep; the call button gets a quiet ring that turns instead
+ * of a pulsing halo, and only lights with the accent once the call is live.
+ * --------------------------------------------------------------------------- */
+.ade-voice-bar-shell {
+  position: relative;
+  overflow: hidden;
+}
+
+.ade-voice-bar-shell[data-connecting="true"]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 30%;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--color-fg) 35%, transparent),
+    transparent
+  );
+  animation: ade-voice-shimmer-sweep 2.2s steps(66) infinite;
+  pointer-events: none;
+}
+
+.ade-voice-wave-bar-connecting {
+  height: 12px;
+  transform-origin: center;
+  background: color-mix(in srgb, var(--color-fg) 55%, transparent);
+  animation: ade-voice-wave-scan 1.2s steps(36) infinite;
+}
+
+.ade-voice-btn-connecting {
+  position: relative;
+  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+  color: color-mix(in srgb, var(--color-fg) 80%, transparent);
+}
+
+.ade-voice-btn-connecting::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: 999px;
+  border: 1.5px solid transparent;
+  border-top-color: color-mix(in srgb, var(--color-fg) 55%, transparent);
+  border-right-color: color-mix(in srgb, var(--color-fg) 20%, transparent);
+  animation: ade-voice-spin 0.9s steps(27) infinite;
+  pointer-events: none;
+}
+
+.ade-voice-btn-connecting:hover {
+  background: color-mix(in srgb, var(--color-fg) 11%, transparent);
+}
+
+@keyframes ade-voice-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes ade-voice-wave-scan {
+  0%, 100% { transform: scaleY(0.22); opacity: 0.35; }
+  45% { transform: scaleY(1); opacity: 0.9; }
+}
+
+@keyframes ade-voice-shimmer-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(340%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-voice-bar-shell[data-connecting="true"]::before,
+  .ade-voice-wave-bar-connecting,
+  .ade-voice-btn-connecting::after {
+    animation: none;
+  }
+}
