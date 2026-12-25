@@ -4,6 +4,7 @@ import { createCloudServerProvider } from "./cloudServerProvider";
 import { createCloudBrainAccess } from "./cloudBrainAccess";
 import { cloudAccessDepsFor } from "./cloudAccess";
 import { CloudProviderError } from "./cloudProvider";
+import { adeWithheldAgentSkills, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
 
 const createProvider = ({ fetch }: { fetch: (url: string, init?: RequestInit) => Promise<Response> }) =>
   createCloudServerProvider({ accessToken: async () => "account-token", baseUrl: () => "https://directory.invalid", account: "https://directory.invalid|account", fetch });
@@ -268,6 +269,42 @@ describe("which machines are cloud computers", () => {
     nowMs += 61_000;
     expect(await machines.knowsBox("new-key")).toBe(true);
     expect(reads).toBe(5);
+  });
+});
+
+describe("the account's answer that agents' skills follow", () => {
+  afterEach(() => setAgentSkillAccessRefresh(null));
+
+  // Each answer works out the skills again. Asking there for the next answer
+  // stopped the whole brain, because these answers come without a wait.
+  it.each([
+    ["nobody is signed in", false, 0],
+    ["the account server does not answer", true, 1],
+  ])("does not ask for the next answer when %s", async (_case, signedIn, serverAsks) => {
+    let looks = 0;
+    let asks = 0;
+    const access = createCloudBrainAccess({
+      signedIn: () => {
+        looks += 1;
+        // An endless round would never reach the checks below.
+        if (looks > 100) throw new Error("The answer asks again without an end.");
+        return signedIn;
+      },
+      accountId: () => "account",
+      accessToken: async () => "account-token",
+      directoryBaseUrl: () => "https://directory.invalid",
+      fetch: async () => {
+        asks += 1;
+        throw new TypeError("fetch failed");
+      },
+    });
+
+    await expect(access.client()).resolves.toBeNull();
+    adeWithheldAgentSkills();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(looks).toBeLessThan(10);
+    expect(asks).toBe(serverAsks);
   });
 });
 
