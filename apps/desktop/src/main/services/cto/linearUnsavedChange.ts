@@ -34,6 +34,12 @@ export function createLinearUnsavedChange(args: {
   /** What the last good read showed. A change made while the store cannot be read replaces this token, not a later one. */
   let lastStoredToken: string | null | undefined;
 
+  const current = (): Pick<UnsavedLinearChange, "credential"> | null => {
+    // Another process completed the sign-out. What the store has now came after it.
+    if (change?.isFromRecord && args.disconnect.isGone()) change = null;
+    return change;
+  };
+
   /** False when the store cannot be read now. */
   const readStoredToken = (): boolean => {
     try {
@@ -73,12 +79,7 @@ export function createLinearUnsavedChange(args: {
    */
   const settle = (): Pick<UnsavedLinearChange, "credential"> | null => {
     const readable = readStoredToken();
-    if (!change || !readable) return change;
-    if (change.isFromRecord && !args.disconnect.read()) {
-      // Another process completed it. What the store has now came after it.
-      change = null;
-      return null;
-    }
+    if (!current() || !change || !readable) return change;
     if (change.replaces === undefined) change.replaces = lastStoredToken;
     // Its own token there is a change that stopped halfway, not another process's.
     if (lastStoredToken !== change.replaces && lastStoredToken !== (change.credential?.token ?? null)) {
@@ -96,7 +97,7 @@ export function createLinearUnsavedChange(args: {
   return {
     save,
     settle,
-    current: (): Pick<UnsavedLinearChange, "credential"> | null => change,
+    current,
     /** After another change that the store took. The next change here replaces what that one saved. */
     forget(): void {
       done();
