@@ -210,11 +210,12 @@ same broker.
 - **An agent never moves the person's browser.** The tab in front changes for an
   agent only from that chat's own tab (`agentMayTakeFront`), popups come forward
   only from a tab in front, and a page nobody sees gives the keyboard back
-  (`returnStrayFocus`). An AI app outside DAEX has no chat, but the same
-  rules and tabs of its own (`outsideAppTabs`); its `--panel` shows at once.
-  `--panel` and handoffs emit `open-request` with
+  (`returnStrayFocus`). `--panel` and handoffs emit `open-request` with
   `laneId`/`chatSessionId`; the pane that shows that chat opens the tab, or the
   request waits up to 10 min for it (`renderer/lib/agentBrowserOpens.ts`).
+  An AI app outside DAEX has no chat but follows the same rules, in tabs of its
+  own (`outsideAppTabs`). Its `--panel`, which the CLI sends for it by default,
+  shows at once.
 - **Hidden browser tabs have no compositor surface.** Opening a tab with
   `--background` (`--bg`) keeps it inactive and leaves the Browser panel closed.
   With no DAEX Desktop to hold it, that open fails; other opens fall back to the

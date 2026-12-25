@@ -358,6 +358,7 @@ describe("built-in browser — agents beside the person", () => {
       expect(service.getStatus().activeTabId).toBe(user.targetTabId);
       // A tab the person used, or gave to a chat, is no longer the app's to load over.
       await service.navigate({ tabId: first.targetTabId, url: "https://mine.test" });
+      await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
       const second = await service.navigate({ ...app, url: "https://app.test/3" });
       service.handTabToChat({ tabId: second.targetTabId!, laneId: "lane-9", chatSessionId: "chat-9" });
       const third = await service.navigate({ ...app, url: "https://app.test/4" });

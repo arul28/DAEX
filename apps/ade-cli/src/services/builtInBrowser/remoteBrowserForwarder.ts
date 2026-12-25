@@ -751,6 +751,17 @@ export function createRemoteBrowserForwarder(args: {
     return await runHere(ctx, call);
   }
 
+  /** The chat's newest tab on that desktop that no person took: the one its background open may load over. */
+  async function untouchedTabOn(record: Record<string, unknown>, clientId: string): Promise<string | null> {
+    const { chatSessionId, laneId, tabCollection } = record;
+    if (!stringOrNull(chatSessionId)) return null;
+    const status = await callDesktop("getStatus", { chatSessionId, laneId, tabCollection }, clientId);
+    const tabs = status.taken && status.ok && isRecord(status.result) && Array.isArray(status.result.tabs) ? status.result.tabs : [];
+    const own = tabs.filter((tab) => isRecord(tab) && tab.ownerChatSessionId === chatSessionId
+      && tab.openedBy === "chat" && tab.keptByPerson === false && !tab.isolatedProfile);
+    return stringOrNull(own.at(-1)?.id);
+  }
+
   /** "Put this URL on a screen": `navigate`, `createTab`, `showPanel`. */
   async function routeOpen(
     ctx: RouteContext & { isolated: boolean; userKnown: boolean },
@@ -789,10 +800,12 @@ export function createRemoteBrowserForwarder(args: {
     // path, which brings the Browser pane up. A request to show something
     // may land on any connected desktop when that one does not answer.
     // The request path only navigates; a new tab is its `newTab` flag. It
-    // cannot say "background" either, so that open asks for a new tab too:
-    // reusing one could load over a tab the person took.
-    const wantsNewTab = method === "createTab" || (record.background === true && !stringOrNull(record.tabId));
-    const requestInput = wantsNewTab && isRecord(input) ? { ...input, newTab: true } : input;
+    // cannot say "background" or "an app outside this one" either, so those
+    // ask for a new tab too: they never load over a page the person took.
+    const outsideApp = record.agentCaller === true && !stringOrNull(record.chatSessionId) && !stringOrNull(record.laneId);
+    const wantsNewTab = method === "createTab"
+      || ((record.background === true || outsideApp) && !stringOrNull(record.tabId));
+    let requestInput = wantsNewTab && isRecord(input) ? { ...input, newTab: true } : input;
     let forwarded: BuiltInBrowserForwardedToDesktop | null = null;
     let isolatedStaysHere = false;
     if (ctx.toUserDesktop && remoteTargetId) {
@@ -804,6 +817,10 @@ export function createRemoteBrowserForwarder(args: {
         const host: BrowserHost = { kind: "desktop", clientId: remoteTargetId, label: outcome.taken ? outcome.desktopLabel : UNNAMED_USER_DESKTOP };
         if (outcome.taken && outcome.ok) return finish(ctx, host, outcome.result);
         if (outcome.taken && !outcome.needsPane) throw onMachine(new Error(outcome.error), host, ctx);
+        if (outcome.taken && record.background === true && wantsNewTab && !isolated && record.newTab !== true) {
+          const tabId = await untouchedTabOn(record, remoteTargetId);
+          if (tabId) requestInput = { ...record, tabId };
+        }
         if (isolated && (!outcome.taken || !outcome.requestCarriesSignIn)) isolatedStaysHere = true;
       } else if (isolated) {
         // No command path to confirm the request path keeps the sign-in.

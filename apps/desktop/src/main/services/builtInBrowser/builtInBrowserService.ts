@@ -3163,12 +3163,15 @@ function createBuiltInBrowserWindowService(args: {
   /** An outside app opened it, and neither the person nor a chat has taken it since. */
   const isOutsideAppTab = (tab: BrowserTabState): boolean =>
     outsideAppTabs.has(tab) && !tab.keptByPerson && !tab.ownerChatSessionId && !tab.ownerLaneId;
-  /** The tab an outside app last opened, loaded or switched to; it stays set when that tab closes. */
-  let outsideAppCurrentTab: BrowserTabState | null = null;
+  /** The tab an outside app last opened, loaded or switched to, until the person sends it elsewhere. */
+  let outsideAppCurrentTabId: string | null = null;
+  let outsideAppHadTab = false;
   let lastCurrentOrder = 0;
   const makeCurrentTab = (tab: BrowserTabState, input: BrowserCaller = {}): void => {
     tab.currentOrder = ++lastCurrentOrder;
-    if (isOutsideAppCall(input)) outsideAppCurrentTab = tab;
+    if (!isOutsideAppCall(input)) return;
+    outsideAppCurrentTabId = tab.id;
+    outsideAppHadTab = true;
   };
   const noteHumanChromeAction = (input?: BrowserCaller | null): void => {
     if (visible && isPersonCall(input ?? {})) lastBrowserInput = Date.now();
@@ -3548,7 +3551,7 @@ function createBuiltInBrowserWindowService(args: {
     // front put its clicks and reads in whatever page that was (the user's
     // mail, a form with unsaved work, another agent's idle tab) and claimed it.
     // An outside app whose tab is gone does not move on to the person's either.
-    if (isAgentCall(input) || (isOutsideAppCall(input) && outsideAppCurrentTab)) {
+    if (isAgentCall(input) || (isOutsideAppCall(input) && outsideAppHadTab)) {
       throw new BuiltInBrowserNoTabError(
         `This ${isAgentCall(input) ? "chat" : "app"} has no browser tab here. Open your own with \`${BRAND.CLI} browser open <url>\`, or name a tab with --tab <id> (\`${BRAND.CLI} browser status\` lists them; ask the user before using one of theirs)`,
       );
@@ -3739,7 +3742,10 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     input: BrowserCaller,
   ): void => {
-    if (isOutsideAppCall(input)) outsideAppTabs.add(tab);
+    if (isOutsideAppCall(input)) {
+      outsideAppTabs.add(tab);
+      outsideAppHadTab = true;
+    }
     const chatSessionId = stringOrNull(input.chatSessionId);
     const laneId = stringOrNull(input.laneId);
     tab.openedBy = chatSessionId || laneId ? "chat" : "human";
@@ -3754,10 +3760,8 @@ function createBuiltInBrowserWindowService(args: {
     to.openedByChatSessionId = from.openedByChatSessionId;
     to.openedByLaneId = from.openedByLaneId;
     to.keptByPerson = from.keptByPerson;
-    if (isOutsideAppTab(from)) {
-      outsideAppTabs.add(to);
-      if (outsideAppCurrentTab === from) outsideAppCurrentTab = to;
-    }
+    if (outsideAppTabs.has(from)) outsideAppTabs.add(to);
+    if (outsideAppCurrentTabId === from.id) outsideAppCurrentTabId = to.id;
   };
 
   /**
@@ -3812,6 +3816,7 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
+    if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
     tab.ownerLaneId = null;
@@ -4097,7 +4102,7 @@ function createBuiltInBrowserWindowService(args: {
   ): BrowserTabState | null => {
     pruneDestroyedTabs();
     const outside = isOutsideAppCall(input);
-    const named = outside && outsideAppCurrentTab && tabs.includes(outsideAppCurrentTab) ? outsideAppCurrentTab : null;
+    const named = outside ? tabs.find((entry) => entry.id === outsideAppCurrentTabId) : null;
     if (named && !named.ownerChatSessionId && !named.ownerLaneId && accept(named)) return named;
     const matches = (entry: BrowserTabState): boolean => accept(entry)
       && (outside ? isOutsideAppTab(entry) : tabMatchesOwnerInput(entry, input));

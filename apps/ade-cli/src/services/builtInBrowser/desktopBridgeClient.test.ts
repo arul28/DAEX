@@ -605,6 +605,44 @@ describe("remote browser forwarder", () => {
    * every desktop first, and a holder that does not answer is an error,
    * never a run in a browser that does not have the tab.
    */
+  it("loads a background localhost page over the chat's own tab there, never one the person took", async () => {
+    const run = async (tab: Record<string, unknown>) => {
+      const requests: Record<string, unknown>[] = [];
+      const forwarder = createRemoteBrowserForwarder({
+        emitEvent: (payload) => {
+          const { type, event } = payload as { type: string; event: Record<string, unknown> };
+          const requestId = String(event.requestId);
+          queueMicrotask(() => {
+            if (type === "built_in_browser_remote_request") {
+              requests.push(event);
+              forwarder.acknowledgeRemoteRequest({ requestId, desktopLabel: "MacBook", accepted: true });
+              return;
+            }
+            forwarder.replyRemoteCall({ requestId, clientId: "macbook", phase: "taken" });
+            forwarder.replyRemoteCall({
+              requestId, clientId: "macbook", phase: "done", desktopLabel: "MacBook",
+              ...(event.method === "getStatus"
+                ? { ok: true, result: { tabs: [{ id: "tab-1", openedBy: "chat", ownerChatSessionId: "chat-1", keptByPerson: false, ...tab }] } }
+                : { ok: false, code: "needs_pane", error: "needs pane" }),
+            });
+          });
+        },
+        logger: forwarderLogger,
+        resolveOrigin: () => ({ clientId: "macbook", local: false }),
+        callTakenTimeoutMs: 20,
+        ackTimeoutMs: 20,
+      });
+      await withRemoteBrowserForwarding(makeBridge(), forwarder).navigate({
+        url: "http://localhost:3000/", background: true, openPanel: false, reuseOwnedTab: true, laneId: "lane-1", chatSessionId: "chat-1",
+      } as never);
+      expect(requests).toHaveLength(1);
+      return { tabId: requests[0]!.tabId, newTab: requests[0]!.newTab };
+    };
+    expect(await run({})).toEqual({ tabId: "tab-1", newTab: undefined });
+    expect(await run({ keptByPerson: true })).toEqual({ tabId: undefined, newTab: true });
+    expect(await run({ ownerChatSessionId: "chat-2" })).toEqual({ tabId: undefined, newTab: true });
+  });
+
   it("sends a tab's commands to the machine that holds it", async () => {
     const online = new Map<string, boolean>([["macbook", true], ["windows", true]]);
     const windowsTab = "tab-windows-1";
