@@ -950,7 +950,7 @@ rules as the rest of DAEX:
   `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps,
   and `["daex_voice", "revoke_persist_failed"]` when D1 persistence fails after
   Google confirms token deletion),
-  `["daex_voice", "worker_mint_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
+  `["daex_voice", "worker_mint_failed" | "revoke_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
   on Desktop, `web.voice_cleanup_failed` (via `forwardSignalToSentry`) on hosted
   Web when `/voice/revoke` or `/voice/usage` exhausts retries, and
   `CrashReporting.capture` (`area: "voice_call"`, `op: "revoke_token" | "report_usage"`)

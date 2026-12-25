@@ -667,6 +667,10 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.voiceMintSession:
     case IPC.voiceReportUsage:
       return 45_000;
+    // Managed `/voice/revoke` retries up to 3 attempts x 20 s + 2 s backoff
+    // (`daexVoiceMainService.ts`) to outlive the Worker's 15 s upstream DELETE.
+    case IPC.voiceRevokeToken:
+      return 70_000;
     case IPC.appT3Fork:
       return localRuntimeCallIpcTimeoutMs(T3_HISTORY_CALL_TIMEOUT_MS);
     // The database read is bounded at 30 s. The preferences file waits on a

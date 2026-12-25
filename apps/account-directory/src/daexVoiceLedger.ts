@@ -29,26 +29,40 @@ const REVOKE_DB_RETRY_DELAYS_MS = [50, 150] as const;
 
 // Initial admission hold for a session row (legacy rows minted before migration
 // 0157 have initial_hold_micros = 0 and fall back to reserved/provisional).
-const SQL_INITIAL_HOLD =
-  "case when initial_hold_micros > 0 then initial_hold_micros else max(reserved_cost_micros, provisional_cost_micros) end";
+const sqlInitialHold = (p = ""): string =>
+  `case when ${p}initial_hold_micros > 0 then ${p}initial_hold_micros else max(${p}reserved_cost_micros, ${p}provisional_cost_micros) end`;
 
 // Minimum spend floor (micro-dollars) for a token confirmed revoked at
 // `revokedExpr`: pro-rated across the 10-minute call window, capped at the
 // admission hold. Same-second cancel (<1s) floors to 0; >=10m floors to full hold.
-const sqlRevokedFloor = (revokedExpr: string): string =>
-  `cast(((${SQL_INITIAL_HOLD} * min(${VOICE_FLOOR_WINDOW_SECONDS}, max(0, cast((${revokedExpr} - created_at) / 1000 as integer))) + ${Math.floor(VOICE_FLOOR_WINDOW_SECONDS / 2)}) / ${VOICE_FLOOR_WINDOW_SECONDS}) as integer)`;
+const sqlRevokedFloor = (revokedExpr: string, p = ""): string =>
+  `cast(((${sqlInitialHold(p)} * min(${VOICE_FLOOR_WINDOW_SECONDS}, max(0, cast((${revokedExpr} - ${p}created_at) / 1000 as integer))) + ${Math.floor(VOICE_FLOOR_WINDOW_SECONDS / 2)}) / ${VOICE_FLOOR_WINDOW_SECONDS}) as integer)`;
 
 // Spend already booked on a settled row. Covers both new-Worker settlements
 // (`settled_cost_micros`) and old-Worker settlements made during the
 // migrate-before-deploy window (which reduced `reserved_cost_micros` without
 // populating `settled_cost_micros`).
-const SQL_BOOKED_SETTLED_COST =
-  "max(settled_cost_micros, max(0, initial_hold_micros - reserved_cost_micros))";
+const sqlBookedSettledCost = (p = ""): string =>
+  `max(${p}settled_cost_micros, max(0, ${p}initial_hold_micros - ${p}reserved_cost_micros))`;
 
 // Additional spend to book against a remaining hold when a settled session is
 // later revoked or expires after having already reported lower spend.
-const sqlRevokedShortfall = (revokedExpr: string): string =>
-  `min(reserved_cost_micros, max(0, (${sqlRevokedFloor(revokedExpr)}) - ${SQL_BOOKED_SETTLED_COST}))`;
+const sqlRevokedShortfall = (revokedExpr: string, p = ""): string =>
+  `min(${p}reserved_cost_micros, max(0, (${sqlRevokedFloor(revokedExpr, p)}) - ${sqlBookedSettledCost(p)}))`;
+
+// Spend to book when releasing a remaining hold on expiry or account deletion:
+// - Unsettled (`settled_at is null`): full remaining hold counts as spend.
+// - Pre-0157 settled (`initial_hold_micros = 0`) or rolling-deploy rows
+//   (`auth_token_hash is null`, where the old Worker could not save `revoked_at`):
+//   release residual hold at 0 so honest deploy-window calls are not overcharged.
+// - New-Worker settled & unrevoked (`auth_token_hash is not null`): full remaining hold.
+// - Settled & revoked with residual hold (rolling-deploy split-brain): revoked shortfall.
+const sqlReleaseHoldCharge = (p = ""): string => `case
+  when ${p}settled_at is null then ${p}reserved_cost_micros
+  when ${p}initial_hold_micros = 0 then 0
+  when ${p}revoked_at is null then case when ${p}auth_token_hash is not null then ${p}reserved_cost_micros else 0 end
+  else ${sqlRevokedShortfall(`${p}revoked_at`, p)}
+end`;
 
 // Effective settled spend for `/voice/usage`:
 // - Confirmed revoked: at least the pro-rated floor for how long the token lived.
@@ -56,7 +70,7 @@ const sqlRevokedShortfall = (revokedExpr: string): string =>
 // - Unrevoked while token is still active: reported spend now; residual hold stays locked until revoke or cron.
 const sqlUsageEffectiveCost = (reportedExpr: string, cutoffExpr: string): string => `case
   when revoked_at is not null then max(${reportedExpr}, ${sqlRevokedFloor("revoked_at")})
-  when provisional_cost_micros > 0 or created_at <= ${cutoffExpr} then max(${reportedExpr}, ${SQL_INITIAL_HOLD})
+  when provisional_cost_micros > 0 or created_at <= ${cutoffExpr} then max(${reportedExpr}, ${sqlInitialHold()})
   else ${reportedExpr}
 end`;
 
@@ -356,7 +370,7 @@ export async function settleSessionUsage(
     db.prepare(`
       update voice_sessions
       set settled_at = ?1,
-        initial_hold_micros = ${SQL_INITIAL_HOLD},
+        initial_hold_micros = ${sqlInitialHold()},
         settled_cost_micros = ${sqlUsageEffectiveCost("?2", "?3")},
         provisional_cost_micros = 0,
         reserved_cost_micros = max(0, reserved_cost_micros - (${sqlUsageReservedRelease("?3", "?2")}))
@@ -387,9 +401,8 @@ export function voiceAccountDeletionStatements(db: D1Database, userId: string): 
           select coalesce(sum(s.reserved_cost_micros), 0) from voice_sessions s where s.user_id = ?1 and s.day = voice_usage_days.day
         )),
         estimated_cost_micros = estimated_cost_micros + (
-          select coalesce(sum(s.reserved_cost_micros), 0) from voice_sessions s
-          where s.user_id = ?1 and s.day = voice_usage_days.day
-            and (s.settled_at is null or (s.initial_hold_micros > 0 and s.revoked_at is null))
+          select coalesce(sum(${sqlReleaseHoldCharge("s.")}), 0) from voice_sessions s
+          where s.user_id = ?1 and s.day = voice_usage_days.day and s.reserved_cost_micros > 0
         )
       where user_id = ?2 and day in (select day from voice_sessions where user_id = ?1)
     `).bind(userId, VOICE_FLEET_ROW),
@@ -441,12 +454,7 @@ export async function cleanupVoiceUsageDays(env: { DB: D1Database }, nowMs: numb
   const expired = await env.DB.prepare(
     "select interaction_id, user_id, day from voice_sessions where reserved_cost_micros > 0 and created_at < ? limit 100",
   ).bind(holdCutoffMs).all<{ interaction_id: string; user_id: string; day: string }>();
-  const expiredCharge = `case
-    when settled_at is null then reserved_cost_micros
-    when initial_hold_micros = 0 then 0
-    when revoked_at is null then reserved_cost_micros
-    else ${sqlRevokedShortfall("revoked_at")}
-  end`;
+  const expiredCharge = sqlReleaseHoldCharge();
   for (const row of expired.results ?? []) {
     // Any expired hold that was never settled OR never confirmed revoked at
     // Google becomes spend: an unrevoked token stayed usable for its full TTL.
