@@ -228,7 +228,6 @@ final class MacDesktopLiveSession: ObservableObject {
   /// mode switch (e.g. 1280×800 virtual → 1440×900 shared) waits for the new frame.
   private var pictureChangeCount: UInt64 = 0
   private var pictureCountBeforeDisplayChange: UInt64?
-  private(set) var hostReportsDisplayMode = false
   private(set) var requestedFit: CGSize?
   private(set) var fitDeadline: TimeInterval = 0
 
@@ -237,7 +236,6 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   func syncHostDisplayMode(_ mode: String) {
-    hostReportsDisplayMode = true
     guard displayMode != nil, displayMode != mode, !displayChanges.isChanging, requestedFit == nil else { return }
     displayMode = mode
     wantsVirtualDisplay = (mode == "virtual")
@@ -257,29 +255,23 @@ final class MacDesktopLiveSession: ObservableObject {
 
   /// Both switching back and falling back to sharing are requested changes.
   /// Keep input suspended until status confirms the host's actual point bounds.
-  func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult, previousDisplay: CGSize? = nil) {
+  func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
     displayMode = reply.displayMode
-    if reply.displayUnchanged != nil { hostReportsDisplayMode = true }
-    let nextBounds: CGSize? = if let width = reply.width, let height = reply.height, width > 0, height > 0 {
-      CGSize(width: width, height: height)
-    } else {
-      nil
-    }
-    if let nextBounds {
-      requestedFit = nextBounds
+    if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+      requestedFit = CGSize(width: width, height: height)
     } else if reply.displayMode != "virtual" {
       clearPendingDisplayChange()
       return
     }
     fitDeadline = ProcessInfo.processInfo.systemUptime + 6
-    let unchanged = reply.displayUnchanged == true || (
-      !hostReportsDisplayMode && reply.displayUnchanged == nil
-        && nextBounds.map { previousDisplay == $0 && pictureMatchesDisplayShape($0) } == true
-    )
-    pictureCountBeforeDisplayChange = unchanged ? nil : (pictureCountBeforeDisplayChange ?? pictureChangeCount)
+    pictureCountBeforeDisplayChange = reply.displayUnchanged == true
+      ? nil : (pictureCountBeforeDisplayChange ?? pictureChangeCount)
   }
 
-  private func pictureMatchesDisplayShape(_ size: CGSize) -> Bool {
+  func hasPictureForDisplay(_ size: CGSize) -> Bool {
+    if let before = pictureCountBeforeDisplayChange, pictureChangeCount == before {
+      return false
+    }
     guard size.width > 0, size.height > 0, let width = pictureWidth, let height = pictureHeight,
           width > 0, height > 0 else { return false }
     // Virtual mode uses one encoded pixel per desktop point. A shared Retina or
@@ -287,13 +279,6 @@ final class MacDesktopLiveSession: ObservableObject {
     guard displayMode == "shared" else { return width == Int(size.width) && height == Int(size.height) }
     let error = abs(CGFloat(height) * size.width - CGFloat(width) * size.height)
     return error <= 2 * max(size.width, size.height)
-  }
-
-  func hasPictureForDisplay(_ size: CGSize) -> Bool {
-    if let before = pictureCountBeforeDisplayChange, pictureChangeCount == before {
-      return false
-    }
-    return pictureMatchesDisplayShape(size)
   }
 
   @Published private(set) var displaySubscription: String?
@@ -627,7 +612,6 @@ final class MacDesktopLiveSession: ObservableObject {
     displaySubscription = nil
     pendingPictureSize = nil
     clearPendingDisplayChange()
-    hostReportsDisplayMode = false
     remappingInput = false
     displayMode = nil
     cursorSubscription = nil

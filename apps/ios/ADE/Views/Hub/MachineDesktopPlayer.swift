@@ -267,7 +267,6 @@ struct MachineDesktopPlayer: View {
               session: controller.session, target: target, service: service, lease: lease,
               active: phase == .active && !isLocked,
               canControl: canControl, windows: desktop.platform == "win32",
-              currentDisplay: CGSize(width: display.width, height: display.height),
               refresh: { refreshGeometry(controller.session, resize: false) },
               notice: { lease.notice = $0 }
             )
@@ -857,7 +856,6 @@ private struct MachineDisplaySizing: View {
   let active: Bool
   let canControl: Bool
   let windows: Bool
-  let currentDisplay: CGSize
   let refresh: () -> Void
   let notice: (String) -> Void
 
@@ -914,14 +912,13 @@ private struct MachineDisplaySizing: View {
       "displayMode": next.virtual ? "virtual" : "shared"
     ]
     if next.virtual { args["fit"] = ["width": next.width, "height": next.height] }
-    let previousDisplay = currentDisplay
     session.beginDisplayChange(virtualFit: next.virtual ? fit : nil)
     do {
       let raw = try await target.call("streamSubscribe", args, using: service)
       guard session.displaySubscription == next.subscription else { return }
       let reply = try service.decode(raw, as: MacDesktopStreamSubscribeResult.self)
       if lease.controlling {
-        session.confirmDisplayChange(reply, previousDisplay: previousDisplay)
+        session.confirmDisplayChange(reply)
         if next.virtual && reply.displayMode != "virtual" && request == next {
           session.wantsVirtualDisplay = false
           notice("Virtual Display is unavailable on this monitor. Sharing the screen instead.")
