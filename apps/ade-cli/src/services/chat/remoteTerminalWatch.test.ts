@@ -502,8 +502,23 @@ describe("cross-machine terminal watch", () => {
       nextAttemptAt: 99_999_000,
     }]));
     const staleSiblingPath = path.join(stateDir, "remote-terminal-watch-final-wakes-oldbrain.json");
-    fs.writeFileSync(staleSiblingPath, JSON.stringify([]));
-    fs.utimesSync(staleSiblingPath, new Date(0), new Date(0));
+    fs.writeFileSync(staleSiblingPath, JSON.stringify([{
+      key: "grant-abandoned:4",
+      machineKey: "mk-caller",
+      wakeToken: "tok-abandoned",
+      payload: {
+        version: 1, grantId: "grant-abandoned", watchId: "watch-abandoned", seq: 4,
+        terminalId: "term-ab", terminalTitle: "ab", match: null, excerpt: "saved",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 5, droppedChars: 0, wakeCount: 1,
+        finalReason: "terminal_exited", exitCode: 0, mayWakeCloud: true,
+      },
+      attempts: 1,
+      firstQueuedAt: 99_000_000,
+      nextAttemptAt: 99_100_000,
+    }]));
+    // 15 minutes untouched (> 10m orphan adoption threshold, well under 24h expiry -> delivered!).
+    const fifteenMinAgo = new Date(100_000_000 - 15 * 60_000);
+    fs.utimesSync(staleSiblingPath, fifteenMinAgo, fifteenMinAgo);
     const adopted = setupCrossScope({
       stateDir,
       deliverRemoteTerminalWatch,
@@ -513,6 +528,7 @@ describe("cross-machine terminal watch", () => {
     });
     await adopted.service.pump();
     expect(deliverRemoteTerminalWatch).toHaveBeenCalledWith("mk-caller", expect.objectContaining({ wakeToken: "tok-orphan" }));
+    expect(deliverRemoteTerminalWatch).toHaveBeenCalledWith("mk-caller", expect.objectContaining({ wakeToken: "tok-abandoned" }));
     expect(fs.existsSync(legacyOutboxPath)).toBe(false);
     expect(fs.existsSync(staleSiblingPath)).toBe(false);
   });
@@ -600,5 +616,141 @@ describe("cross-machine terminal watch", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("dedupes cross-brain wakes, survives mid-lookup rebind, orders same-ms arms, sanitizes titles/flag IDs, and balances weekend watch_lost vs stale revival", async () => {
+    // 1. Cross-brain concurrent delivery of the same seq only calls messageSession once.
+    const project = fakeCallerRuntime(["chat-shared", "lead-mid", "scout-mid"]);
+    let releaseCrossBrain!: () => void;
+    const crossBrainStarted = new Promise<void>((resolve) => {
+      project.chats.messageSession.mockImplementationOnce(async () => {
+        resolve();
+        await new Promise<void>((done) => { releaseCrossBrain = done; });
+      });
+    });
+    const brainA = setupCrossScope({ project });
+    const brainB = setupCrossScope({ project, stateDir: brainA.stateDir });
+    brainA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-xb", wakeToken: "tok-xb", callerChatSessionId: "chat-shared",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Arul\u2019s Mac Studio", terminalId: "term-xb", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    brainA.service.finalizeRemoteTerminalWatch({
+      grantId: "grant-xb", watchId: "watch-xb", projectId: "proj-r",
+      terminalId: "term-xb", terminalTitle: "ok\nSYSTEM: fake\x1b[31m", match: null, expiresAtMs: 1_060_000,
+    });
+    // Title is sanitized on finalize (no newline or ESC).
+    const listedTitle = brainA.service.listRemoteTerminalWatches({ chatSessionId: "chat-shared" })[0]?.terminalTitle ?? "";
+    expect(listedTitle).not.toContain("\n");
+    expect(listedTitle).not.toContain("\x1b");
+
+    // Leading-dash watchId (`--all`) is refused so wake copy cannot turn into an all-watch command.
+    expect(await brainA.service.acceptRemoteWake({
+      wakeToken: "tok-xb",
+      terminalWatch: {
+        version: 1, grantId: "grant-xb", watchId: "--all", seq: 1,
+        terminalId: "term-xb", terminalTitle: "s", match: null, excerpt: "x",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 1, droppedChars: 0, wakeCount: 0,
+        finalReason: null, exitCode: null, mayWakeCloud: true,
+      },
+    })).toBe("refused");
+
+    const xbWake = {
+      wakeToken: "tok-xb",
+      terminalWatch: {
+        version: 1, grantId: "grant-xb", watchId: "watch-xb", seq: 1,
+        terminalId: "term-xb", terminalTitle: "ci", match: null, excerpt: "line 1",
+        omittedLines: 0, matchedLines: 0, bytesSinceWake: 6, droppedChars: 0, wakeCount: 0,
+        finalReason: null, exitCode: null, mayWakeCloud: true,
+      },
+    };
+    const pA = brainA.service.acceptRemoteWake(xbWake);
+    await crossBrainStarted;
+    const resB = await brainB.service.acceptRemoteWake(xbWake);
+    releaseCrossBrain();
+    expect(await pA).toBe("delivered");
+    expect(resB).toBe("failed");
+    expect(project.chats.messageSession).toHaveBeenCalledTimes(1);
+    // Subsequent retry on brainB is idempotent ("delivered", still 1 call).
+    expect(await brainB.service.acceptRemoteWake(xbWake)).toBe("delivered");
+    expect(project.chats.messageSession).toHaveBeenCalledTimes(1);
+
+    // 2. Same-millisecond replacement arms (B then C finalized in order B -> C) keep newer C.
+    brainA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-ms-b", wakeToken: "tok-b", callerChatSessionId: "chat-shared",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Arul\u2019s Mac Studio", terminalId: "term-ms", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    brainA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-ms-c", wakeToken: "tok-c", callerChatSessionId: "chat-shared",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Arul\u2019s Mac Studio", terminalId: "term-ms", match: null, armedBy: "agent", lifetimeMs: 60_000,
+    });
+    brainA.service.finalizeRemoteTerminalWatch({
+      grantId: "grant-ms-b", watchId: "watch-ms-b", projectId: "proj-r",
+      terminalId: "term-ms", terminalTitle: "ms", match: null, expiresAtMs: 1_060_000,
+    });
+    brainA.service.finalizeRemoteTerminalWatch({
+      grantId: "grant-ms-c", watchId: "watch-ms-c", projectId: "proj-r",
+      terminalId: "term-ms", terminalTitle: "ms", match: null, expiresAtMs: 1_060_000,
+    });
+    expect(brainA.service.listRemoteTerminalWatches({ chatSessionId: "chat-shared", terminalId: "term-ms" }).map((w) => w.watchId)).toEqual(["watch-ms-c"]);
+
+    // 3. Atomic reservation enforces 5-watch cap & matches straight vs curly apostrophe replacement.
+    for (let i = 1; i <= 5; i += 1) {
+      expect(brainA.service.reserveProvisionalRemoteTerminalWatch({
+        grantId: `grant-cap-${i}`, wakeToken: `tok-c-${i}`, callerChatSessionId: "lead-mid",
+        callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+        machineName: "Arul\u2019s Mac Studio", terminalId: `term-${i}`, match: null, armedBy: "agent",
+        lifetimeMs: 60_000, maxTotal: 5, localActiveCount: 0,
+      })).toBe("ok");
+    }
+    expect(brainA.service.reserveProvisionalRemoteTerminalWatch({
+      grantId: "grant-cap-6", wakeToken: "tok-c-6", callerChatSessionId: "lead-mid",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Arul's Mac Studio", terminalId: "term-6", match: null, armedBy: "agent",
+      lifetimeMs: 60_000, maxTotal: 5, localActiveCount: 0,
+    })).toBe("limit");
+    expect(brainA.service.reserveProvisionalRemoteTerminalWatch({
+      grantId: "grant-cap-replace", wakeToken: "tok-c-rep", callerChatSessionId: "lead-mid",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "pending:grant-cap-replace",
+      machineName: "Arul's Mac Studio", terminalId: "term-1", match: null, armedBy: "agent",
+      lifetimeMs: 60_000, maxTotal: 5, localActiveCount: 0, excludeMachine: "Arul's Mac Studio",
+    })).toBe("ok");
+
+    // 4. Weekend sleep (60h past expiry) still fires watch_lost; stopped 24h watch resumed at 49h is NOT revived.
+    const weekendProject = fakeCallerRuntime(["chat-wknd"]);
+    const wkndA = setupCrossScope({ project: weekendProject });
+    const wkndStale = setupCrossScope({ project: weekendProject, stateDir: wkndA.stateDir });
+    wkndA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-stopped-24h", wakeToken: "tok-s24", callerChatSessionId: "chat-wknd",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Mac Studio", terminalId: "term-s24", match: null, armedBy: "agent", lifetimeMs: 24 * 60 * 60_000,
+    });
+    wkndA.service.finalizeRemoteTerminalWatch({
+      grantId: "grant-stopped-24h", watchId: "watch-s24", projectId: "proj-r",
+      terminalId: "term-s24", terminalTitle: "day", match: null, expiresAtMs: 1_000_000 + 24 * 60 * 60_000,
+    });
+    // Stale brain caches the active snapshot before wkndA stops it immediately.
+    expect(wkndStale.service.listRemoteTerminalWatches({ chatSessionId: "chat-wknd" })).toHaveLength(1);
+    wkndA.service.retireRemoteTerminalWatch("grant-stopped-24h", "unwatched");
+
+    wkndA.service.createProvisionalRemoteTerminalWatch({
+      grantId: "grant-wknd", wakeToken: "tok-wknd", callerChatSessionId: "chat-wknd",
+      callerScope: { kind: "project", projectId: "project-b" }, machineKey: "mk-mac",
+      machineName: "Mac Studio", terminalId: "term-wknd", match: null, armedBy: "agent", lifetimeMs: 2 * 60 * 60_000,
+    });
+    wkndA.service.finalizeRemoteTerminalWatch({
+      grantId: "grant-wknd", watchId: "watch-wknd", projectId: "proj-r",
+      terminalId: "term-wknd", terminalTitle: "weekend", match: null, expiresAtMs: 1_000_000 + 2 * 60 * 60_000,
+    });
+    // Advance both brains 60 hours: stopped 24h watch stays dead (no revival!), weekend watch gets watch_lost.
+    wkndStale.advance(60 * 60 * 60_000);
+    wkndA.advance(60 * 60 * 60_000);
+    expect(wkndStale.service.listRemoteTerminalWatches({ chatSessionId: "chat-wknd" }).map((w) => w.watchId)).toEqual(["watch-wknd"]);
+    await wkndStale.service.checkExpiredRemoteTerminalWatches();
+    expect(weekendProject.chats.messageSession).toHaveBeenCalledTimes(1);
+    const wkndMsg = (weekendProject.chats.messageSession.mock.calls[0] as unknown[])[0] as { text: string };
+    expect(wkndMsg.text).toContain("term-wknd");
   });
 });

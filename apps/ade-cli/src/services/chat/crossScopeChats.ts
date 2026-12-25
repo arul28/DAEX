@@ -64,6 +64,7 @@ import {
   buildTerminalWatchWakeMessage,
   isSafeTerminalWatchId,
   readRemoteTerminalWatchWakePayload,
+  sanitizeTerminalWatchTitle,
   type RemoteTerminalWatchWakePayload,
   type TerminalListWatchesArgs,
   type TerminalUnwatchArgs,
@@ -340,8 +341,18 @@ const REMOTE_CHILD_TOUCH_MS = 60 * 60_000;
 const STALE_REMOTE_CARD_MS = REMOTE_CARD_REPEAT_OPEN_MS + 60_000;
 /** Cap on remembered parent-rebind targets for in-flight outbox wake redirection. */
 const MAX_REBOUND_PARENTS = 256;
-/** Retired remote terminal watch grants stay as tombstones this long so concurrent brains never revive them. */
-const REMOTE_TERMINAL_WATCH_TOMBSTONE_MS = 48 * 60 * 60_000;
+/** Unretired remote watches survive sleep/weekends this long past `expiresAt` so `watch_lost` still fires. */
+const REMOTE_TERMINAL_WATCH_STALE_ACTIVE_MS = 7 * 24 * 60 * 60_000;
+/**
+ * Retired remote terminal watch grants stay as tombstones strictly longer than
+ * `STALE_ACTIVE_MS` (anchored at `max(retiredAtMs, expiresAtMs)`) so a stale
+ * brain can never revive a stopped watch after tombstone pruning.
+ */
+const REMOTE_TERMINAL_WATCH_TOMBSTONE_MS = 8 * 24 * 60 * 60_000;
+/** Cross-brain in-flight delivery reservation lease (recovers automatically if a brain dies mid-delivery). */
+const REMOTE_TERMINAL_WATCH_IN_FLIGHT_LEASE_MS = 30_000;
+/** Abandoned sibling final-wake outboxes untouched longer than this (> MAX_RETRY_MS) are adopted while still deliverable. */
+const REMOTE_TERMINAL_WATCH_ORPHAN_ADOPT_MS = 10 * 60_000;
 /** Caller-side per-grant rate limit for remote terminal watches (matches local `WAKES_PER_HOUR`). */
 const REMOTE_TERMINAL_WATCH_WAKES_PER_HOUR = 20;
 /** Grace window past a remote watch's `expiresAt` before the caller synthesizes a `watch_lost` wake. */
@@ -369,6 +380,8 @@ export type RemoteTerminalWatchGrantRecord = {
   terminalTitle: string;
   match: string | null;
   armedBy: "agent" | "user";
+  /** Monotonic ordering across arms so same-millisecond replacements resolve deterministically. */
+  armOrder: number;
   startedAtMs: number;
   expiresAtMs: number;
   lastSeq: number;
@@ -378,6 +391,10 @@ export type RemoteTerminalWatchGrantRecord = {
   bytesSeen: number;
   retiredAtMs: number | null;
   stopReason: TerminalWatchStopReason | null;
+  /** Cross-brain delivery lease fields to prevent two brains from delivering the same seq or watch_lost. */
+  inFlightSeq?: number | null;
+  inFlightKind?: "wake" | "watch_lost" | null;
+  inFlightAtMs?: number | null;
   updatedAtMs: number;
 };
 
@@ -601,6 +618,9 @@ function readRemoteTerminalWatchGrant(value: unknown): RemoteTerminalWatchGrantR
   const formerCallers = Array.isArray(record.formerCallers)
     ? record.formerCallers.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
     : [];
+  const inFlightAtMs = typeof record.inFlightAtMs === "number" && Number.isFinite(record.inFlightAtMs) ? record.inFlightAtMs : null;
+  const inFlightSeq = typeof record.inFlightSeq === "number" && Number.isSafeInteger(record.inFlightSeq) && record.inFlightSeq >= 0 ? record.inFlightSeq : null;
+  const inFlightKind = record.inFlightKind === "wake" || record.inFlightKind === "watch_lost" ? record.inFlightKind : null;
   return {
     grantId,
     watchId: text("watchId"),
@@ -614,9 +634,10 @@ function readRemoteTerminalWatchGrant(value: unknown): RemoteTerminalWatchGrantR
     projectId: text("projectId"),
     terminalId: text("terminalId") ?? "",
     ...(record.armedByPtyId === true ? { armedByPtyId: true as const } : {}),
-    terminalTitle: text("terminalTitle") ?? "Terminal",
+    terminalTitle: sanitizeTerminalWatchTitle(record.terminalTitle),
     match: text("match"),
     armedBy: record.armedBy === "user" ? "user" : "agent",
+    armOrder: typeof record.armOrder === "number" && Number.isSafeInteger(record.armOrder) && record.armOrder >= 0 ? record.armOrder : 0,
     startedAtMs,
     expiresAtMs,
     lastSeq: typeof record.lastSeq === "number" && Number.isSafeInteger(record.lastSeq) && record.lastSeq >= 0 ? record.lastSeq : 0,
@@ -626,6 +647,7 @@ function readRemoteTerminalWatchGrant(value: unknown): RemoteTerminalWatchGrantR
     bytesSeen: typeof record.bytesSeen === "number" && Number.isFinite(record.bytesSeen) && record.bytesSeen >= 0 ? record.bytesSeen : 0,
     retiredAtMs,
     stopReason: typeof record.stopReason === "string" && record.stopReason ? record.stopReason as TerminalWatchStopReason : null,
+    ...(inFlightAtMs != null && inFlightKind ? { inFlightSeq, inFlightKind, inFlightAtMs } : {}),
     updatedAtMs,
   };
 }
@@ -685,15 +707,21 @@ function mergeRemoteTerminalWatchGrants(
       : record.lastWokeAtMs == null
         ? kept.lastWokeAtMs
         : Math.max(kept.lastWokeAtMs, record.lastWokeAtMs);
-    merged.set(record.grantId, {
+    const mergedLastSeq = Math.max(kept.lastSeq, record.lastSeq);
+    const keepInFlight = newer.inFlightAtMs != null
+      && newer.inFlightKind != null
+      && !(newer.inFlightKind === "wake" && newer.inFlightSeq != null && mergedLastSeq >= newer.inFlightSeq)
+      && !(newer.inFlightKind === "watch_lost" && retiredAtMs != null);
+    const mergedRecord: RemoteTerminalWatchGrantRecord = {
       ...newer,
       armedCallerChatSessionId: kept.armedCallerChatSessionId || record.armedCallerChatSessionId,
+      armOrder: Math.max(kept.armOrder, record.armOrder),
       watchId: newer.watchId ?? older.watchId,
       projectId: newer.projectId ?? older.projectId,
       terminalId: newer.terminalId || older.terminalId,
       callerScope: newer.callerScope ?? older.callerScope,
       ...(former.length ? { formerCallers: former } : {}),
-      lastSeq: Math.max(kept.lastSeq, record.lastSeq),
+      lastSeq: mergedLastSeq,
       wakeCount: Math.max(kept.wakeCount, record.wakeCount),
       lastWokeAtMs,
       wakeTimesMs,
@@ -701,15 +729,26 @@ function mergeRemoteTerminalWatchGrants(
       retiredAtMs,
       stopReason,
       updatedAtMs: Math.max(kept.updatedAtMs, record.updatedAtMs),
-    });
+    };
+    if (keepInFlight) {
+      mergedRecord.inFlightSeq = newer.inFlightSeq ?? null;
+      mergedRecord.inFlightKind = newer.inFlightKind ?? null;
+      mergedRecord.inFlightAtMs = newer.inFlightAtMs ?? null;
+    } else {
+      delete mergedRecord.inFlightSeq;
+      delete mergedRecord.inFlightKind;
+      delete mergedRecord.inFlightAtMs;
+    }
+    merged.set(record.grantId, mergedRecord);
   }
   return [...merged.values()].filter((record) => {
     if (record.retiredAtMs != null) {
-      return at - record.retiredAtMs < REMOTE_TERMINAL_WATCH_TOMBSTONE_MS;
+      // Keep retired tombstones past max(retiredAtMs, expiresAtMs) + TOMBSTONE_MS
+      // (strictly longer than STALE_ACTIVE_MS) so stale brains never revive stopped watches.
+      return at < Math.max(record.retiredAtMs, record.expiresAtMs) + REMOTE_TERMINAL_WATCH_TOMBSTONE_MS;
     }
-    // Drop unretired snapshots long past their expiry + tombstone retention so a
-    // stale brain can never revive a watch whose retirement tombstone was pruned.
-    return at < record.expiresAtMs + REMOTE_TERMINAL_WATCH_TOMBSTONE_MS;
+    // Keep unretired watches across weekends/sleeps so the watchdog still delivers `watch_lost`.
+    return at < record.expiresAtMs + REMOTE_TERMINAL_WATCH_STALE_ACTIVE_MS;
   });
 }
 
@@ -804,7 +843,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     .filter((record) => now() - record.usedAt < REMOTE_CHILD_UNUSED_MS);
   let remoteTerminalWatchGrants: RemoteTerminalWatchGrantRecord[] = readJsonArray(remoteTerminalWatchesPath)
     .flatMap((entry) => readRemoteTerminalWatchGrant(entry) ?? [])
-    .filter((record) => record.retiredAtMs == null || now() - record.retiredAtMs < REMOTE_TERMINAL_WATCH_TOMBSTONE_MS);
+    .filter((record) => (
+      record.retiredAtMs != null
+        ? now() < Math.max(record.retiredAtMs, record.expiresAtMs) + REMOTE_TERMINAL_WATCH_TOMBSTONE_MS
+        : now() < record.expiresAtMs + REMOTE_TERMINAL_WATCH_STALE_ACTIVE_MS
+    ));
   const readRemoteTerminalWatchFinalOutboxFile = (filePath: string): RemoteTerminalWatchFinalOutboxEntry[] =>
     readJsonArray(filePath).flatMap((entry) => readRemoteTerminalWatchFinalOutboxEntry(entry) ?? []);
   let remoteTerminalWatchFinalOutbox: RemoteTerminalWatchFinalOutboxEntry[] = readRemoteTerminalWatchFinalOutboxFile(remoteTerminalWatchFinalOutboxPath);
@@ -818,14 +861,18 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     const sources: string[] = [];
     const known = new Set(remoteTerminalWatchFinalOutbox.map((entry) => entry.key));
+    const at = now();
     for (const name of names) {
       if (!name.startsWith(REMOTE_TERMINAL_WATCH_FINAL_OUTBOX_PREFIX) || !name.endsWith(".json")) continue;
       const filePath = path.join(deps.stateDir, name);
       if (filePath === remoteTerminalWatchFinalOutboxPath) continue;
       const legacy = name === `${REMOTE_TERMINAL_WATCH_FINAL_OUTBOX_PREFIX}.json`;
       try {
-        if (legacy ? !deps.adoptLegacyOutbox : now() - fs.statSync(filePath).mtimeMs < GIVE_UP_AFTER_MS) continue;
-        const taken = readRemoteTerminalWatchFinalOutboxFile(filePath).filter((entry) => !known.has(entry.key));
+        // A live brain retries every <= 5 min (MAX_RETRY_MS) updating mtime; untouched >= 10 min
+        // means the previous endpoint is gone and we can still deliver its entries before 24h expiry.
+        if (legacy ? !deps.adoptLegacyOutbox : at - fs.statSync(filePath).mtimeMs < REMOTE_TERMINAL_WATCH_ORPHAN_ADOPT_MS) continue;
+        const taken = readRemoteTerminalWatchFinalOutboxFile(filePath)
+          .filter((entry) => !known.has(entry.key) && at - entry.firstQueuedAt < GIVE_UP_AFTER_MS);
         for (const entry of taken) known.add(entry.key);
         remoteTerminalWatchFinalOutbox.push(...taken);
         sources.push(filePath);
@@ -846,9 +893,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const previous = remoteWatchGrantLocks.get(grantId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(fn);
     remoteWatchGrantLocks.set(grantId, next);
-    void next.finally(() => {
+    const cleanup = () => {
       if (remoteWatchGrantLocks.get(grantId) === next) remoteWatchGrantLocks.delete(grantId);
-    });
+    };
+    void next.then(cleanup, cleanup);
     return next;
   };
   let stateDirSecured = false;
@@ -1598,7 +1646,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         grant.callerChatSessionId = to;
         grant.callerScope = toScope;
         grant.formerCallers = [...new Set([...(grant.formerCallers ?? []), from])];
-        grant.updatedAtMs = at;
+        grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
       }
       saveRemoteTerminalWatchGrants();
       notifyRemoteWatchChatChanged(from, oldParentScope);
@@ -1769,7 +1817,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     grant: Pick<RemoteTerminalWatchGrantRecord, "grantId" | "watchId" | "machineKey" | "projectId" | "callerChatSessionId" | "armedCallerChatSessionId" | "formerCallers">,
   ): void => {
     const callRemote = deps.callRemote;
-    if (!callRemote) return;
+    if (!callRemote || grant.machineKey.startsWith("pending:")) return;
     const args: Record<string, unknown> = { grantId: grant.grantId };
     if (grant.watchId) args.watchId = grant.watchId;
     // Always unwatch under the chat id that originally armed the watch on the target
@@ -1886,6 +1934,122 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     void pumpRemoteTerminalWatchFinalOutbox();
   };
 
+  const normalizeMachineLabel = (value: string): string =>
+    value.trim().toLowerCase().replace(/[\u2018\u2019\u02bc]/g, "'");
+
+  const matchesMachineSelector = (
+    grant: Pick<RemoteTerminalWatchGrantRecord, "machineKey" | "machineName">,
+    selector: { machineKey?: string | null; machine?: string | null },
+  ): boolean => {
+    const key = selector.machineKey?.trim() || null;
+    if (key) return grant.machineKey === key;
+    const raw = selector.machine?.trim() || null;
+    if (!raw) return true;
+    const norm = normalizeMachineLabel(raw);
+    return normalizeMachineLabel(grant.machineKey) === norm || normalizeMachineLabel(grant.machineName) === norm;
+  };
+
+  const reserveProvisionalRemoteTerminalWatch = (input: {
+    grantId: string;
+    wakeToken: string;
+    callerChatSessionId: string;
+    callerScope: ExternalChatScope | null;
+    machineKey: string;
+    machineName: string;
+    terminalId: string;
+    armedByPtyId?: boolean;
+    match: string | null;
+    armedBy: "agent" | "user";
+    lifetimeMs: number;
+    maxTotal?: number;
+    localActiveCount?: number;
+    excludeMachine?: string | null;
+    excludeMachineKey?: string | null;
+  }): "ok" | "limit" | "save_failed" => {
+    const at = now();
+    const state: { result: "ok" | "limit" | "save_failed" } = { result: "save_failed" };
+    const saved = lockedSave(
+      remoteTerminalWatchesPath,
+      () => {
+        if (!mergeRemoteTerminalWatchGrantsFromDisk({ setAside: true })) return false;
+        if (typeof input.maxTotal === "number") {
+          const exTerminalId = input.armedByPtyId ? null : (input.terminalId.trim() || null);
+          const exKey = input.excludeMachineKey?.trim() || (input.machineKey.startsWith("pending:") ? null : input.machineKey);
+          const exMachine = input.excludeMachine?.trim() || input.machineName;
+          const activeRemote = remoteTerminalWatchGrants.filter((grant) => {
+            if (grant.retiredAtMs != null || grant.callerChatSessionId !== input.callerChatSessionId) return false;
+            if (grant.grantId === input.grantId) return false;
+            if (exTerminalId && grant.terminalId === exTerminalId && matchesMachineSelector(grant, { machineKey: exKey, machine: exMachine })) {
+              return false;
+            }
+            return true;
+          }).length;
+          if ((input.localActiveCount ?? 0) + activeRemote >= input.maxTotal) {
+            state.result = "limit";
+            return false;
+          }
+        }
+        const nextOrder = remoteTerminalWatchGrants.reduce((max, entry) => Math.max(max, entry.armOrder), 0) + 1;
+        remoteTerminalWatchGrants = remoteTerminalWatchGrants.filter((entry) => entry.grantId !== input.grantId);
+        remoteTerminalWatchGrants.push({
+          grantId: input.grantId,
+          watchId: null,
+          wakeToken: input.wakeToken,
+          callerChatSessionId: input.callerChatSessionId,
+          armedCallerChatSessionId: input.callerChatSessionId,
+          callerScope: input.callerScope,
+          machineKey: input.machineKey,
+          machineName: input.machineName.trim() || input.machineKey,
+          projectId: null,
+          terminalId: input.terminalId.trim(),
+          ...(input.armedByPtyId ? { armedByPtyId: true as const } : {}),
+          terminalTitle: "Terminal",
+          match: input.match,
+          armedBy: input.armedBy,
+          armOrder: nextOrder,
+          startedAtMs: at,
+          expiresAtMs: at + input.lifetimeMs,
+          lastSeq: 0,
+          wakeCount: 0,
+          lastWokeAtMs: null,
+          wakeTimesMs: [],
+          bytesSeen: 0,
+          retiredAtMs: null,
+          stopReason: null,
+          updatedAtMs: at,
+        });
+        state.result = "ok";
+        return true;
+      },
+      () => remoteTerminalWatchGrants,
+      "remote_terminal_watches",
+    );
+    if (state.result === "limit") return "limit";
+    return saved ? "ok" : "save_failed";
+  };
+
+  const updateProvisionalRemoteTerminalWatchTarget = (input: {
+    grantId: string;
+    machineKey: string;
+    machineName: string;
+  }): void => {
+    const at = now();
+    lockedSave(
+      remoteTerminalWatchesPath,
+      () => {
+        if (!mergeRemoteTerminalWatchGrantsFromDisk({ setAside: true })) return false;
+        const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === input.grantId);
+        if (!grant || grant.retiredAtMs != null) return false;
+        grant.machineKey = input.machineKey;
+        grant.machineName = input.machineName.trim() || input.machineKey;
+        grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
+        return true;
+      },
+      () => remoteTerminalWatchGrants,
+      "remote_terminal_watches",
+    );
+  };
+
   const createProvisionalRemoteTerminalWatch = (input: {
     grantId: string;
     wakeToken: string;
@@ -1898,42 +2062,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     match: string | null;
     armedBy: "agent" | "user";
     lifetimeMs: number;
-  }): boolean => {
-    const at = now();
-    mergeRemoteTerminalWatchGrantsFromDisk();
-    remoteTerminalWatchGrants = remoteTerminalWatchGrants.filter((entry) => entry.grantId !== input.grantId);
-    remoteTerminalWatchGrants.push({
-      grantId: input.grantId,
-      watchId: null,
-      wakeToken: input.wakeToken,
-      callerChatSessionId: input.callerChatSessionId,
-      armedCallerChatSessionId: input.callerChatSessionId,
-      callerScope: input.callerScope,
-      machineKey: input.machineKey,
-      machineName: input.machineName.trim() || input.machineKey,
-      projectId: null,
-      terminalId: input.terminalId.trim(),
-      ...(input.armedByPtyId ? { armedByPtyId: true as const } : {}),
-      terminalTitle: "Terminal",
-      match: input.match,
-      armedBy: input.armedBy,
-      startedAtMs: at,
-      expiresAtMs: at + input.lifetimeMs,
-      lastSeq: 0,
-      wakeCount: 0,
-      lastWokeAtMs: null,
-      wakeTimesMs: [],
-      bytesSeen: 0,
-      retiredAtMs: null,
-      stopReason: null,
-      updatedAtMs: at,
-    });
-    return saveRemoteTerminalWatchGrants();
-  };
+  }): boolean => reserveProvisionalRemoteTerminalWatch(input) === "ok";
 
   const finalizeRemoteTerminalWatch = (input: {
     grantId: string;
     watchId: string;
+    machineKey?: string | null;
     machineName?: string | null;
     projectId: string | null;
     terminalId: string;
@@ -1943,63 +2077,75 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     expiresAtMs: number;
   }): void => {
     const at = now();
-    mergeRemoteTerminalWatchGrantsFromDisk();
-    const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === input.grantId);
-    if (!grant) return;
-    if (!isSafeTerminalWatchId(input.watchId) || !isSafeTerminalWatchId(input.terminalId)) {
-      grant.retiredAtMs = grant.retiredAtMs ?? at;
-      grant.stopReason = grant.stopReason ?? "delivery_failed";
-      grant.updatedAtMs = at;
-      saveRemoteTerminalWatchGrants();
-      return;
-    }
-    if (grant.retiredAtMs == null) {
-      // If a newer replacement arm for the same (chat, machine, terminal) already
-      // finalized out of order, retire this older arm instead of displacing it.
-      const supersededByNewer = remoteTerminalWatchGrants.some((other) =>
-        other.grantId !== grant.grantId
-        && other.retiredAtMs == null
-        && other.watchId != null
-        && other.callerChatSessionId === grant.callerChatSessionId
-        && other.machineKey === grant.machineKey
-        && other.terminalId === input.terminalId
-        && other.startedAtMs > grant.startedAtMs);
-      if (supersededByNewer) {
+    let notifyTarget: { chatSessionId: string; scope: ExternalChatScope | null } | null = null;
+    lockedSave(
+      remoteTerminalWatchesPath,
+      () => {
+        if (!mergeRemoteTerminalWatchGrantsFromDisk({ setAside: true })) return false;
+        const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === input.grantId);
+        if (!grant) return false;
+        if (input.machineKey?.trim()) grant.machineKey = input.machineKey.trim();
+        if (!isSafeTerminalWatchId(input.watchId) || !isSafeTerminalWatchId(input.terminalId)) {
+          grant.retiredAtMs = grant.retiredAtMs ?? at;
+          grant.stopReason = grant.stopReason ?? "delivery_failed";
+          grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
+          return true;
+        }
+        const isStrictlyNewerArm = (a: RemoteTerminalWatchGrantRecord, b: RemoteTerminalWatchGrantRecord): boolean =>
+          a.startedAtMs > b.startedAtMs || (a.startedAtMs === b.startedAtMs && a.armOrder > b.armOrder);
+        if (grant.retiredAtMs == null) {
+          // If a newer replacement arm for the same (chat, machine, terminal) already
+          // finalized out of order (even within the same ms), retire this older arm instead.
+          const supersededByNewer = remoteTerminalWatchGrants.some((other) =>
+            other.grantId !== grant.grantId
+            && other.retiredAtMs == null
+            && other.watchId != null
+            && other.callerChatSessionId === grant.callerChatSessionId
+            && other.machineKey === grant.machineKey
+            && other.terminalId === input.terminalId
+            && isStrictlyNewerArm(other, grant));
+          if (supersededByNewer) {
+            grant.watchId = input.watchId;
+            grant.projectId = input.projectId;
+            grant.terminalId = input.terminalId;
+            grant.retiredAtMs = at;
+            grant.stopReason = "replaced";
+            grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
+            return true;
+          }
+          for (const other of remoteTerminalWatchGrants) {
+            if (
+              other.grantId !== grant.grantId
+              && other.retiredAtMs == null
+              && other.callerChatSessionId === grant.callerChatSessionId
+              && other.machineKey === grant.machineKey
+              && other.terminalId === input.terminalId
+              && isStrictlyNewerArm(grant, other)
+            ) {
+              other.retiredAtMs = at;
+              other.stopReason = "replaced";
+              other.updatedAtMs = Math.max(at, other.updatedAtMs + 1);
+            }
+          }
+        }
         grant.watchId = input.watchId;
+        if (input.machineName?.trim()) grant.machineName = input.machineName.trim();
         grant.projectId = input.projectId;
         grant.terminalId = input.terminalId;
-        grant.retiredAtMs = at;
-        grant.stopReason = "replaced";
-        grant.updatedAtMs = at;
-        saveRemoteTerminalWatchGrants();
-        return;
-      }
-      for (const other of remoteTerminalWatchGrants) {
-        if (
-          other.grantId !== grant.grantId
-          && other.retiredAtMs == null
-          && other.callerChatSessionId === grant.callerChatSessionId
-          && other.machineKey === grant.machineKey
-          && other.terminalId === input.terminalId
-          && other.startedAtMs <= grant.startedAtMs
-        ) {
-          other.retiredAtMs = at;
-          other.stopReason = "replaced";
-          other.updatedAtMs = at;
-        }
-      }
+        grant.terminalTitle = sanitizeTerminalWatchTitle(input.terminalTitle);
+        // Keep caller's authoritative `match` and provisional `startedAtMs`/`armOrder`.
+        grant.expiresAtMs = input.expiresAtMs;
+        grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
+        notifyTarget = { chatSessionId: grant.callerChatSessionId, scope: grant.callerScope };
+        return true;
+      },
+      () => remoteTerminalWatchGrants,
+      "remote_terminal_watches",
+    );
+    if (notifyTarget) {
+      const target = notifyTarget as { chatSessionId: string; scope: ExternalChatScope | null };
+      notifyRemoteWatchChatChanged(target.chatSessionId, target.scope);
     }
-    grant.watchId = input.watchId;
-    if (input.machineName?.trim()) grant.machineName = input.machineName.trim();
-    grant.projectId = input.projectId;
-    grant.terminalId = input.terminalId;
-    grant.terminalTitle = input.terminalTitle.trim() || "Terminal";
-    // Keep caller's authoritative `match` (never let target overwrite it).
-    if (typeof input.startedAtMs === "number" && Number.isFinite(input.startedAtMs)) grant.startedAtMs = input.startedAtMs;
-    grant.expiresAtMs = input.expiresAtMs;
-    grant.updatedAtMs = at;
-    saveRemoteTerminalWatchGrants();
-    notifyRemoteWatchChatChanged(grant.callerChatSessionId, grant.callerScope);
   };
 
   const retireRemoteTerminalWatch = (
@@ -2015,7 +2161,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (wasActive) {
       grant.retiredAtMs = at;
       grant.stopReason = reason;
-      grant.updatedAtMs = at;
+      grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
       saveRemoteTerminalWatchGrants();
       if (grant.watchId) notifyRemoteWatchChatChanged(grant.callerChatSessionId, grant.callerScope);
     }
@@ -2043,8 +2189,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const touchedChats = new Map<string, ExternalChatScope | null>();
     for (const grant of remoteTerminalWatchGrants) {
       if (grant.retiredAtMs != null) continue;
-      if (machineKey && grant.machineKey !== machineKey) continue;
-      if (machine && grant.machineKey.toLowerCase() !== machine && grant.machineName.toLowerCase() !== machine) continue;
+      if (!matchesMachineSelector(grant, { machineKey, machine })) continue;
       if (grant.callerChatSessionId !== input.callerChatSessionId && !grant.formerCallers?.includes(input.callerChatSessionId)) continue;
       if (watchIdSet) {
         if (!grant.watchId || !watchIdSet.has(grant.watchId)) continue;
@@ -2055,7 +2200,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       }
       grant.retiredAtMs = at;
       grant.stopReason = "unwatched";
-      grant.updatedAtMs = at;
+      grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
       changed += 1;
       touchedChats.set(grant.callerChatSessionId, grant.callerScope);
     }
@@ -2076,8 +2221,6 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   }): Readonly<RemoteTerminalWatchGrantRecord> | null => {
     const caller = input.callerChatSessionId.trim();
     if (!caller) return null;
-    const machine = input.machine?.trim().toLowerCase() || null;
-    const machineKey = input.machineKey?.trim() || null;
     const watchId = input.watchId?.trim() || null;
     const grantId = input.grantId?.trim() || null;
     const terminalId = input.terminalId?.trim() || null;
@@ -2085,13 +2228,26 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return remoteTerminalWatchGrants.find((grant) => {
       if (grant.retiredAtMs != null) return false;
       if (grant.callerChatSessionId !== caller) return false;
-      if (machineKey && grant.machineKey !== machineKey) return false;
-      if (machine && grant.machineKey.toLowerCase() !== machine && grant.machineName.toLowerCase() !== machine) return false;
+      if (!matchesMachineSelector(grant, { machineKey: input.machineKey, machine: input.machine })) return false;
       if (grantId && grant.grantId !== grantId) return false;
       if (watchId && grant.watchId !== watchId && grant.grantId !== watchId) return false;
       if (terminalId && grant.terminalId !== terminalId) return false;
       return true;
     }) ?? null;
+  };
+
+  const listActiveRemoteTerminalWatchGrants = (input: {
+    callerChatSessionId: string;
+    machine?: string | null;
+    machineKey?: string | null;
+  }): ReadonlyArray<Readonly<RemoteTerminalWatchGrantRecord>> => {
+    const caller = input.callerChatSessionId.trim();
+    if (!caller) return [];
+    mergeRemoteTerminalWatchGrantsFromDisk();
+    return remoteTerminalWatchGrants.filter((grant) =>
+      grant.retiredAtMs == null
+      && grant.callerChatSessionId === caller
+      && matchesMachineSelector(grant, { machineKey: input.machineKey, machine: input.machine }));
   };
 
   const retireRemoteTerminalWatchesForChat = (chatSessionId: string): void => {
@@ -2109,7 +2265,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (grant.callerChatSessionId !== target) continue;
       grant.retiredAtMs = at;
       grant.stopReason = reason;
-      grant.updatedAtMs = at;
+      grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
       toStop.push(grant);
     }
     if (!toStop.length) return;
@@ -2135,15 +2291,16 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   ): number => {
     const target = chatSessionId.trim();
     if (!target) return 0;
-    const exMachineKey = excluding?.machineKey?.trim() || null;
-    const exMachine = excluding?.machine?.trim().toLowerCase() || null;
     const exTerminalId = excluding?.terminalId?.trim() || null;
+    const hasMachineEx = Boolean(excluding?.machineKey?.trim() || excluding?.machine?.trim());
     mergeRemoteTerminalWatchGrantsFromDisk();
     return remoteTerminalWatchGrants.filter((grant) => {
       if (grant.retiredAtMs != null || grant.callerChatSessionId !== target) return false;
-      if (exTerminalId && grant.terminalId === exTerminalId) {
-        if (exMachineKey && grant.machineKey === exMachineKey) return false;
-        if (exMachine && (grant.machineKey.toLowerCase() === exMachine || grant.machineName.toLowerCase() === exMachine)) return false;
+      if (exTerminalId && hasMachineEx && grant.terminalId === exTerminalId && matchesMachineSelector(grant, {
+        machineKey: excluding?.machineKey,
+        machine: excluding?.machine,
+      })) {
+        return false;
       }
       return true;
     }).length;
@@ -2184,13 +2341,96 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     for (const grant of matched) {
       grant.retiredAtMs = at;
       grant.stopReason = "unwatched";
-      grant.updatedAtMs = at;
+      grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
       touchedChats.set(grant.callerChatSessionId, grant.callerScope);
     }
     saveRemoteTerminalWatchGrants();
     for (const [chatId, scope] of touchedChats) notifyRemoteWatchChatChanged(chatId, scope);
     for (const grant of matched) sendBestEffortRemoteUnwatch(grant);
     return matched.map(summarizeRemoteTerminalWatch);
+  };
+
+  const isConcreteFinalReason = (reason: TerminalWatchStopReason | null): boolean =>
+    reason === "terminal_exited" || reason === "expired" || reason === "machine_restarted";
+
+  /**
+   * Cross-brain delivery reservation under the grant file lock so two brains sharing
+   * one home never deliver the same wake `seq` or synthesize duplicate `watch_lost` wakes.
+   */
+  const claimRemoteTerminalWatchDelivery = (
+    grantId: string,
+    claim: { kind: "wake"; seq: number; finalReason: TerminalWatchStopReason | null; expectedOwner: string } | { kind: "watch_lost"; expectedOwner: string },
+  ): "claimed" | "already_delivered" | "in_flight" | "owner_changed" | "refused" => {
+    const at = now();
+    const state: { outcome: "claimed" | "already_delivered" | "in_flight" | "owner_changed" | "refused" } = { outcome: "refused" };
+    const saved = lockedSave(
+      remoteTerminalWatchesPath,
+      () => {
+        if (!mergeRemoteTerminalWatchGrantsFromDisk({ setAside: true })) return false;
+        const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === grantId);
+        if (!grant) {
+          state.outcome = "refused";
+          return false;
+        }
+        if (grant.callerChatSessionId !== claim.expectedOwner) {
+          state.outcome = "owner_changed";
+          return false;
+        }
+        if (claim.kind === "wake") {
+          if (claim.seq <= grant.lastSeq) {
+            state.outcome = "already_delivered";
+            return false;
+          }
+          const allowedLateFinal = grant.retiredAtMs != null && grant.stopReason === "watch_lost" && isConcreteFinalReason(claim.finalReason);
+          if (grant.retiredAtMs != null && !allowedLateFinal) {
+            state.outcome = "refused";
+            return false;
+          }
+        } else {
+          if (grant.retiredAtMs != null || grant.watchId == null) {
+            state.outcome = "refused";
+            return false;
+          }
+        }
+        if (
+          grant.inFlightAtMs != null
+          && grant.inFlightKind != null
+          && at - grant.inFlightAtMs < REMOTE_TERMINAL_WATCH_IN_FLIGHT_LEASE_MS
+        ) {
+          state.outcome = "in_flight";
+          return false;
+        }
+        grant.inFlightKind = claim.kind;
+        grant.inFlightSeq = claim.kind === "wake" ? claim.seq : null;
+        grant.inFlightAtMs = at;
+        grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
+        state.outcome = "claimed";
+        return true;
+      },
+      () => remoteTerminalWatchGrants,
+      "remote_terminal_watches",
+    );
+    if (state.outcome === "claimed" && !saved) return "in_flight";
+    return state.outcome;
+  };
+
+  const releaseRemoteTerminalWatchDelivery = (grantId: string): void => {
+    const at = now();
+    lockedSave(
+      remoteTerminalWatchesPath,
+      () => {
+        if (!mergeRemoteTerminalWatchGrantsFromDisk({ setAside: true })) return false;
+        const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === grantId);
+        if (!grant) return false;
+        delete grant.inFlightKind;
+        delete grant.inFlightSeq;
+        delete grant.inFlightAtMs;
+        grant.updatedAtMs = Math.max(at, grant.updatedAtMs + 1);
+        return true;
+      },
+      () => remoteTerminalWatchGrants,
+      "remote_terminal_watches",
+    );
   };
 
   const acceptRemoteTerminalWatchWake = async (record: Record<string, unknown>): Promise<ExternalWakeDeliveryResult> => {
@@ -2216,7 +2456,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (payload.seq <= initialGrant.lastSeq) return "delivered";
       const isDelayedFinalAfterLost = initialGrant.retiredAtMs != null
         && initialGrant.stopReason === "watch_lost"
-        && (payload.finalReason === "terminal_exited" || payload.finalReason === "expired" || payload.finalReason === "machine_restarted");
+        && isConcreteFinalReason(payload.finalReason);
       if (initialGrant.retiredAtMs != null && !isDelayedFinalAfterLost) return "refused";
       // Bind terminalId even while provisional whenever armed by terminalId (not --pty).
       if ((!initialGrant.armedByPtyId || initialGrant.watchId != null) && initialGrant.terminalId && payload.terminalId !== initialGrant.terminalId) {
@@ -2226,19 +2466,23 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         });
         return "refused";
       }
-      const located = await locateChatBootingIfFound(initialGrant.callerChatSessionId, initialGrant.callerScope);
+      const locatedChatId = initialGrant.callerChatSessionId;
+      const located = await locateChatBootingIfFound(locatedChatId, initialGrant.callerScope);
       if (located === undefined) return "failed";
       // Re-merge and re-fetch live grant after await (disk merges clone grant objects).
       mergeRemoteTerminalWatchGrantsFromDisk();
       const grantBeforeDeliver = remoteTerminalWatchGrants.find((entry) => entry.grantId === payload.grantId);
       if (!grantBeforeDeliver) return "refused";
+      // If Lead->Scout rebind moved ownership while `locateChatBootingIfFound` awaited,
+      // do not check the new chat id against the old Lead's runtime; retry cleanly.
+      if (grantBeforeDeliver.callerChatSessionId !== locatedChatId) return "failed";
       if (payload.seq <= grantBeforeDeliver.lastSeq) return "delivered";
       const stillAllowedAfterLost = grantBeforeDeliver.retiredAtMs != null
         && grantBeforeDeliver.stopReason === "watch_lost"
-        && (payload.finalReason === "terminal_exited" || payload.finalReason === "expired" || payload.finalReason === "machine_restarted");
+        && isConcreteFinalReason(payload.finalReason);
       if (grantBeforeDeliver.retiredAtMs != null && !stillAllowedAfterLost) return "refused";
       if (!located?.runtime.agentChatService) {
-        const moved = movedChatOfDeletedCopy(grantBeforeDeliver.callerChatSessionId);
+        const moved = movedChatOfDeletedCopy(locatedChatId);
         const reason: TerminalWatchStopReason = moved ? "chat_moved" : "chat_gone";
         retireRemoteTerminalWatch(grantBeforeDeliver.grantId, reason);
         if (moved) {
@@ -2246,36 +2490,48 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
             reason: "chat_wait",
             forwardId: `terminal-watch-moved:${grantBeforeDeliver.grantId}`,
             title: `Terminal watch on ${grantBeforeDeliver.machineName}`,
-            text: `Your terminal watch on "${grantBeforeDeliver.terminalTitle}" (terminal ${payload.terminalId} on ${grantBeforeDeliver.machineName}) ended because this chat moved to another machine. Re-arm it here if you still need it:\n\`daex terminal watch ${payload.terminalId} --machine ${JSON.stringify(grantBeforeDeliver.machineName)}${grantBeforeDeliver.match ? ` --match ${JSON.stringify(grantBeforeDeliver.match)}` : ""}\``,
+            text: `Your terminal watch on "${sanitizeTerminalWatchTitle(grantBeforeDeliver.terminalTitle)}" (terminal ${payload.terminalId} on ${grantBeforeDeliver.machineName}) ended because this chat moved to another machine. Re-arm it here if you still need it:\n\`daex terminal watch ${payload.terminalId} --machine ${JSON.stringify(grantBeforeDeliver.machineName)}${grantBeforeDeliver.match ? ` --match ${JSON.stringify(grantBeforeDeliver.match)}` : ""}\``,
             projectRoot: moved.projectRoot,
           });
-          if (notice) routePastDeletedCopy(router, grantBeforeDeliver.callerChatSessionId, notice, moved.projectRoot);
+          if (notice) routePastDeletedCopy(router, locatedChatId, notice, moved.projectRoot);
         }
         return "parent_gone";
       }
-      const row = located.runtime.sessionService.get(grantBeforeDeliver.callerChatSessionId);
+      const row = located.runtime.sessionService.get(locatedChatId);
       if (!row || row.archivedAt) {
         retireRemoteTerminalWatch(grantBeforeDeliver.grantId, "chat_gone");
         return "parent_gone";
       }
-      if (located.runtime.agentChatService.getCrossMachineMoveLock?.(grantBeforeDeliver.callerChatSessionId, "terminal_watch")) {
+      if (located.runtime.agentChatService.getCrossMachineMoveLock?.(locatedChatId, "terminal_watch")) {
         retireRemoteTerminalWatch(grantBeforeDeliver.grantId, "chat_moved");
         return "parent_gone";
       }
       if (!payload.finalReason) {
         try {
-          const liveness = await chatLivenessReader(located.runtime.agentChatService)(grantBeforeDeliver.callerChatSessionId);
+          const liveness = await chatLivenessReader(located.runtime.agentChatService)(locatedChatId);
           if (liveness?.status === "active") return "pending";
         } catch {
           // Unknown liveness: deliver normally; chat service queues at turn boundary.
         }
-        // Re-verify retirement/seq after liveness await before posting.
+        // Re-verify ownership/retirement/seq after liveness await before posting.
         mergeRemoteTerminalWatchGrantsFromDisk();
         const afterLiveness = remoteTerminalWatchGrants.find((entry) => entry.grantId === payload.grantId);
         if (!afterLiveness) return "refused";
+        if (afterLiveness.callerChatSessionId !== locatedChatId) return "failed";
         if (payload.seq <= afterLiveness.lastSeq) return "delivered";
         if (afterLiveness.retiredAtMs != null) return "refused";
       }
+      // Atomically claim cross-brain delivery lease so two brains never double-wake.
+      const claimStatus = claimRemoteTerminalWatchDelivery(payload.grantId, {
+        kind: "wake",
+        seq: payload.seq,
+        finalReason: payload.finalReason,
+        expectedOwner: locatedChatId,
+      });
+      if (claimStatus === "already_delivered") return "delivered";
+      if (claimStatus === "refused") return "refused";
+      if (claimStatus === "in_flight" || claimStatus === "owner_changed") return "failed";
+
       const at = now();
       const currentForBuild = remoteTerminalWatchGrants.find((entry) => entry.grantId === payload.grantId) ?? grantBeforeDeliver;
       const hourAgo = at - 60 * 60_000;
@@ -2307,7 +2563,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       });
       try {
         await located.runtime.agentChatService.messageSession({
-          sessionId: currentForBuild.callerChatSessionId,
+          sessionId: locatedChatId,
           kind: "wake",
           text: wake.text,
           metadata: {
@@ -2319,45 +2575,62 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           },
         });
       } catch (error) {
+        releaseRemoteTerminalWatchDelivery(payload.grantId);
         if (isHeldForChatMove(error)) {
           retireRemoteTerminalWatch(currentForBuild.grantId, "chat_moved");
           return "parent_gone";
         }
         logger?.warn("cross_scope_chats.remote_terminal_watch_message_failed", {
           grantId: currentForBuild.grantId,
-          callerChatSessionId: currentForBuild.callerChatSessionId,
+          callerChatSessionId: locatedChatId,
           error: errorMessage(error),
         });
         return "failed";
       }
-      // Re-fetch live array element AFTER await so concurrent disk merges (e.g.
-      // listRemoteTerminalWatches or finalizeRemoteTerminalWatch) never orphan our update.
-      mergeRemoteTerminalWatchGrantsFromDisk();
-      const liveGrant = remoteTerminalWatchGrants.find((entry) => entry.grantId === payload.grantId);
-      if (liveGrant) {
-        const liveRecentWakes = liveGrant.wakeTimesMs.filter((ts) => ts > hourAgo);
-        liveGrant.callerScope = located.scope;
-        liveGrant.watchId ??= payload.watchId;
-        if (liveGrant.armedByPtyId || !liveGrant.terminalId) liveGrant.terminalId = payload.terminalId;
-        liveGrant.terminalTitle = payload.terminalTitle;
-        liveGrant.lastSeq = Math.max(liveGrant.lastSeq, payload.seq);
-        liveGrant.wakeCount += 1;
-        liveGrant.lastWokeAtMs = at;
-        liveGrant.wakeTimesMs = [...liveRecentWakes, at].slice(-30);
-        liveGrant.bytesSeen += payload.bytesSinceWake;
-        liveGrant.updatedAtMs = at;
-        if (effectiveFinalReason) {
-          liveGrant.retiredAtMs = liveGrant.retiredAtMs ?? at;
-          liveGrant.stopReason = effectiveFinalReason;
-        }
-        saveRemoteTerminalWatchGrants();
+      // Re-fetch & persist under lock AFTER await so concurrent disk merges never orphan our update.
+      let grantForUnwatch: RemoteTerminalWatchGrantRecord | null = null;
+      let notifyChatId: string | null = null;
+      lockedSave(
+        remoteTerminalWatchesPath,
+        () => {
+          if (!mergeRemoteTerminalWatchGrantsFromDisk({ setAside: true })) return false;
+          const liveGrant = remoteTerminalWatchGrants.find((entry) => entry.grantId === payload.grantId);
+          if (!liveGrant) return false;
+          const liveRecentWakes = liveGrant.wakeTimesMs.filter((ts) => ts > hourAgo);
+          if (liveGrant.callerChatSessionId === locatedChatId) {
+            liveGrant.callerScope = located.scope;
+          }
+          liveGrant.watchId ??= payload.watchId;
+          if (liveGrant.armedByPtyId || !liveGrant.terminalId) liveGrant.terminalId = payload.terminalId;
+          liveGrant.terminalTitle = sanitizeTerminalWatchTitle(payload.terminalTitle);
+          liveGrant.lastSeq = Math.max(liveGrant.lastSeq, payload.seq);
+          liveGrant.wakeCount += 1;
+          liveGrant.lastWokeAtMs = at;
+          liveGrant.wakeTimesMs = [...liveRecentWakes, at].slice(-30);
+          liveGrant.bytesSeen += payload.bytesSinceWake;
+          delete liveGrant.inFlightKind;
+          delete liveGrant.inFlightSeq;
+          delete liveGrant.inFlightAtMs;
+          liveGrant.updatedAtMs = Math.max(at, liveGrant.updatedAtMs + 1);
+          if (effectiveFinalReason) {
+            liveGrant.retiredAtMs = liveGrant.retiredAtMs ?? at;
+            liveGrant.stopReason = effectiveFinalReason;
+          }
+          notifyChatId = liveGrant.callerChatSessionId;
+          if (hitRateLimit) grantForUnwatch = { ...liveGrant };
+          return true;
+        },
+        () => remoteTerminalWatchGrants,
+        "remote_terminal_watches",
+      );
+      if (notifyChatId) {
         try {
-          located.runtime.sessionService.notifyChanged?.(liveGrant.callerChatSessionId);
+          located.runtime.sessionService.notifyChanged?.(notifyChatId);
         } catch {
           // Best-effort UI refresh hint.
         }
-        if (hitRateLimit) sendBestEffortRemoteUnwatch(liveGrant);
       }
+      if (grantForUnwatch) sendBestEffortRemoteUnwatch(grantForUnwatch);
       return "delivered";
     });
   };
@@ -2368,37 +2641,51 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const candidates = remoteTerminalWatchGrants
       .filter((grant) => grant.retiredAtMs == null)
       .map((grant) => ({ grantId: grant.grantId, watchId: grant.watchId, startedAtMs: grant.startedAtMs, expiresAtMs: grant.expiresAtMs }));
-    for (const candidate of candidates) {
+    await Promise.allSettled(candidates.map(async (candidate) => {
       if (candidate.watchId == null) {
-        if (at - candidate.startedAtMs >= REMOTE_TERMINAL_WATCH_PROVISIONAL_TTL_MS) {
+        if (at - candidate.startedAtMs < REMOTE_TERMINAL_WATCH_PROVISIONAL_TTL_MS) return;
+        await withRemoteTerminalWatchGrantLock(candidate.grantId, async () => {
+          mergeRemoteTerminalWatchGrantsFromDisk();
+          const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === candidate.grantId);
+          if (!grant || grant.retiredAtMs != null || grant.watchId != null) return;
+          if (now() - grant.startedAtMs < REMOTE_TERMINAL_WATCH_PROVISIONAL_TTL_MS) return;
           retireRemoteTerminalWatch(candidate.grantId, "watch_lost", { notifyTarget: true });
-        }
-        continue;
+        });
+        return;
       }
-      if (at < candidate.expiresAtMs + REMOTE_TERMINAL_WATCH_GRACE_MS) continue;
+      if (at < candidate.expiresAtMs + REMOTE_TERMINAL_WATCH_GRACE_MS) return;
       await withRemoteTerminalWatchGrantLock(candidate.grantId, async () => {
         mergeRemoteTerminalWatchGrantsFromDisk();
         const grant = remoteTerminalWatchGrants.find((entry) => entry.grantId === candidate.grantId);
         if (!grant || grant.retiredAtMs != null || grant.watchId == null) return;
         if (now() < grant.expiresAtMs + REMOTE_TERMINAL_WATCH_GRACE_MS) return;
-        const located = await locateChatBootingIfFound(grant.callerChatSessionId, grant.callerScope);
+        const locatedChatId = grant.callerChatSessionId;
+        const located = await locateChatBootingIfFound(locatedChatId, grant.callerScope);
         if (located === undefined) return;
         mergeRemoteTerminalWatchGrantsFromDisk();
         const latest = remoteTerminalWatchGrants.find((entry) => entry.grantId === candidate.grantId);
         if (!latest || latest.retiredAtMs != null) return;
+        // Rebind moved ownership during lookup: bail cleanly so next pass locates the new owner.
+        if (latest.callerChatSessionId !== locatedChatId) return;
         if (!located?.runtime.agentChatService) {
-          retireRemoteTerminalWatch(latest.grantId, movedChatOfDeletedCopy(latest.callerChatSessionId) ? "chat_moved" : "chat_gone");
+          retireRemoteTerminalWatch(latest.grantId, movedChatOfDeletedCopy(locatedChatId) ? "chat_moved" : "chat_gone");
           return;
         }
-        const row = located.runtime.sessionService.get(latest.callerChatSessionId);
+        const row = located.runtime.sessionService.get(locatedChatId);
         if (!row || row.archivedAt) {
           retireRemoteTerminalWatch(latest.grantId, "chat_gone");
           return;
         }
-        if (located.runtime.agentChatService.getCrossMachineMoveLock?.(latest.callerChatSessionId, "terminal_watch")) {
+        if (located.runtime.agentChatService.getCrossMachineMoveLock?.(locatedChatId, "terminal_watch")) {
           retireRemoteTerminalWatch(latest.grantId, "chat_moved");
           return;
         }
+        const claimStatus = claimRemoteTerminalWatchDelivery(latest.grantId, {
+          kind: "watch_lost",
+          expectedOwner: locatedChatId,
+        });
+        if (claimStatus !== "claimed") return;
+
         const wakeAt = now();
         const wake = buildTerminalWatchWakeMessage({
           watchId: latest.watchId ?? latest.grantId,
@@ -2416,7 +2703,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         });
         try {
           await located.runtime.agentChatService.messageSession({
-            sessionId: latest.callerChatSessionId,
+            sessionId: locatedChatId,
             kind: "wake",
             text: wake.text,
             metadata: {
@@ -2427,21 +2714,37 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
               },
             },
           });
-          // Re-fetch live array element AFTER await before mutating & persisting.
-          mergeRemoteTerminalWatchGrantsFromDisk();
-          const live = remoteTerminalWatchGrants.find((entry) => entry.grantId === candidate.grantId);
-          if (live && live.retiredAtMs == null) {
-            live.retiredAtMs = wakeAt;
-            live.stopReason = "watch_lost";
-            live.updatedAtMs = wakeAt;
-            saveRemoteTerminalWatchGrants();
+          // Re-fetch & persist under lock AFTER await.
+          let notifyChatId: string | null = null;
+          lockedSave(
+            remoteTerminalWatchesPath,
+            () => {
+              if (!mergeRemoteTerminalWatchGrantsFromDisk({ setAside: true })) return false;
+              const live = remoteTerminalWatchGrants.find((entry) => entry.grantId === candidate.grantId);
+              if (!live) return false;
+              delete live.inFlightKind;
+              delete live.inFlightSeq;
+              delete live.inFlightAtMs;
+              if (live.retiredAtMs == null) {
+                live.retiredAtMs = wakeAt;
+                live.stopReason = "watch_lost";
+              }
+              live.updatedAtMs = Math.max(wakeAt, live.updatedAtMs + 1);
+              notifyChatId = live.callerChatSessionId;
+              return true;
+            },
+            () => remoteTerminalWatchGrants,
+            "remote_terminal_watches",
+          );
+          if (notifyChatId) {
             try {
-              located.runtime.sessionService.notifyChanged?.(live.callerChatSessionId);
+              located.runtime.sessionService.notifyChanged?.(notifyChatId);
             } catch {
               // Best-effort UI refresh hint.
             }
           }
         } catch (error) {
+          releaseRemoteTerminalWatchDelivery(candidate.grantId);
           if (isHeldForChatMove(error)) {
             retireRemoteTerminalWatch(latest.grantId, "chat_moved");
           } else {
@@ -2452,7 +2755,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           }
         }
       });
-    }
+    }));
   };
 
   /**
@@ -3982,10 +4285,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     recordMovedParentGrant,
     acceptRemoteWake,
     createProvisionalRemoteTerminalWatch,
+    reserveProvisionalRemoteTerminalWatch,
+    updateProvisionalRemoteTerminalWatchTarget,
     finalizeRemoteTerminalWatch,
     retireRemoteTerminalWatch,
     retireMatchingRemoteTerminalWatches,
     findRemoteTerminalWatchGrant,
+    listActiveRemoteTerminalWatchGrants,
     retireRemoteTerminalWatchesForChat,
     countActiveRemoteTerminalWatches,
     listRemoteTerminalWatches,
@@ -4015,14 +4321,19 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     },
     start(): void {
       if (timer) return;
+      const runExpiry = () => {
+        void checkExpiredRemoteTerminalWatches().catch((error: unknown) => {
+          logger?.warn("cross_scope_chats.remote_terminal_watch_expiry_failed", { error: errorMessage(error) });
+        });
+      };
       timer = setInterval(() => {
         void pump();
         void cardSender?.retryDue();
-        void checkExpiredRemoteTerminalWatches();
+        runExpiry();
       }, PUMP_INTERVAL_MS);
       timer.unref?.();
       if (outbox.length || remoteTerminalWatchFinalOutbox.length) void pump();
-      void checkExpiredRemoteTerminalWatches();
+      runExpiry();
     },
     stop(): void {
       if (timer) clearInterval(timer);

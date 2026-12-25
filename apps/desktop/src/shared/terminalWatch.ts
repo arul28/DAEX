@@ -371,10 +371,15 @@ const VALID_STOP_REASONS: ReadonlySet<TerminalWatchStopReason> = new Set([
   "chat_moved",
 ]);
 
-const SAFE_TERMINAL_WATCH_ID_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
+const SAFE_TERMINAL_WATCH_ID_RE = /^[A-Za-z0-9_:@][A-Za-z0-9._:@-]{0,127}$/;
 
 export function isSafeTerminalWatchId(value: unknown): value is string {
   return typeof value === "string" && SAFE_TERMINAL_WATCH_ID_RE.test(value);
+}
+
+export function sanitizeTerminalWatchTitle(value: unknown): string {
+  if (typeof value !== "string") return "Terminal";
+  return stripControlChars(value).slice(0, 120) || "Terminal";
 }
 
 function stripControlChars(text: string): string {
@@ -445,7 +450,7 @@ export function readRemoteTerminalWatchWakePayload(value: unknown): RemoteTermin
   ) {
     return null;
   }
-  const rawTitle = typeof record.terminalTitle === "string" ? stripControlChars(record.terminalTitle).slice(0, 120) : "";
+  const rawTitle = sanitizeTerminalWatchTitle(record.terminalTitle);
   const rawMatch = typeof record.match === "string" ? stripControlChars(record.match).slice(0, TERMINAL_WATCH_MATCH_MAX_CHARS) : null;
   const rawExcerpt = typeof record.excerpt === "string" ? capUtf8Bytes(stripExcerptControlChars(record.excerpt), 4_096) : null;
   const rawFinal = typeof record.finalReason === "string" && VALID_STOP_REASONS.has(record.finalReason as TerminalWatchStopReason)

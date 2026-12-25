@@ -302,9 +302,10 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
       watch.leaseUntilMs = Math.min(watch.expiresAtMs, nowMs + remoteLeaseMs);
     }
     if (watch.finalReason) return;
-    // While backing off an offline remote delivery, keep buffering without
-    // overriding the exponential backoff heldTimer on every burst.
-    if (watch.inFlightRemotePayload != null && watch.deliveryFailures > 0) return;
+    // While a remote wake payload is in flight or backing off offline, keep
+    // buffering without arming a quiet timer that would preempt backoff
+    // (on `"delivered"`, flushRemoteOnce sets `flushAgain` for buffered output).
+    if (watch.inFlightRemotePayload != null) return;
     if (watch.firstPendingAtMs == null) watch.firstPendingAtMs = nowMs;
     clearTimer(watch, "quietTimer");
     watch.quietTimer = unref(setTimeout(() => {
@@ -395,8 +396,10 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
   const hold = (watch: Watch, delayMs = heldRecheckMs) => {
     const wasHolding = watch.holding;
     watch.holding = true;
+    clearTimer(watch, "quietTimer");
     clearTimer(watch, "maxTimer");
     clearTimer(watch, "heldTimer");
+    if (!watch.finalReason) watch.flushAgain = false;
     watch.heldTimer = unref(setTimeout(() => {
       watch.heldTimer = null;
       void flush(watch);
