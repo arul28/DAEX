@@ -264,6 +264,17 @@ class StdioRpcProcess {
     this.child.stdin.end();
   }
 
+  /** Closes both pipes, as an ended SSH channel does. */
+  disconnect(): void {
+    this.child.stdin.destroy();
+    this.child.stdout.destroy();
+  }
+
+  /** The next bytes on stdout, whatever they are. */
+  nextOutput(): Promise<string> {
+    return new Promise((resolve) => this.child.stdout.once("data", (chunk) => resolve(String(chunk))));
+  }
+
   waitForExit(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -397,19 +408,45 @@ describe("ade rpc --stdio daemon bridge", () => {
     }
   }), DAEMON_TEST_TIMEOUT_MS);
 
-  it.concurrent("answers a request piped in with the input already ended while the brain is still being reached", () => withDaemonSlot(async () => {
+  // The desktop writes `ade/initialize` as soon as the relay starts, so its
+  // input holds a request when its SSH channel ends.
+  it.concurrent("leaves with a caller that disconnects after it sent a request", () => withDaemonSlot(async () => {
     const brain = await startHeldBrain();
     const relay = brain.relay();
     try {
-      const answered = relay.request("projects.list");
+      relay.request("ade/initialize").catch(() => undefined);
+      expect((await brain.nextRequest(relay)).method).toBe("ade/initialize");
+      relay.disconnect();
+      await expect(relay.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
+    } finally {
+      relay.kill();
+      brain.close();
+    }
+  }), DAEMON_TEST_TIMEOUT_MS);
+
+  it.concurrent("answers requests piped in with the input already ended while the brain is still being reached", () => withDaemonSlot(async () => {
+    const brain = await startHeldBrain();
+    const relay = brain.relay();
+    try {
+      const initialized = relay.request("ade/initialize");
+      initialized.catch(() => undefined);
+      // Longer than the relay keeps in memory: the rest waits in the pipe.
+      const answered = relay.request("projects.list", { padding: "x".repeat(9 * 1024 * 1024) });
       answered.catch(() => undefined);
       relay.closeInput();
       const handshake = await brain.nextRequest(relay);
       expect(handshake.method).toBe("ade/initialize");
-      handshake.answer({ serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } });
+      // The brain is slow, so the relay looks for its caller: only blanks, which JSON allows before a line.
+      expect((await relay.nextOutput()).trim()).toBe("");
+      const runtimeInfo = { defaultRole: "cto" };
+      handshake.answer({ serverInfo: { name: "test" }, capabilities: {}, runtimeInfo });
+      const first = await brain.nextRequest(relay);
+      expect(first.method).toBe("ade/initialize");
+      first.answer({ runtimeInfo });
       const forwarded = await brain.nextRequest(relay);
       expect(forwarded.method).toBe("projects.list");
       forwarded.answer(["project-1"]);
+      await expect(initialized).resolves.toEqual({ runtimeInfo });
       await expect(answered).resolves.toEqual(["project-1"]);
       await expect(relay.waitForExit()).resolves.toMatchObject({ code: 0, signal: null });
     } finally {

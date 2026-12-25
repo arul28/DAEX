@@ -854,6 +854,50 @@ describe("openSshRuntimeTransport", () => {
       stderr: "beta socket missing",
     });
   });
+
+  // Ended input alone reads as a caller that still waits for its answer
+  // (`watchRelayCaller` in the CLI), so the relay there stayed behind.
+  it("closes the whole channel, so the relay on the other machine loses its output too", async () => {
+    const { Client: SshClient, Server, utils } = await import("ssh2");
+    const hostKey = utils.generateKeyPairSync("ecdsa", { bits: 256 });
+    let relayClosed: () => void = () => {};
+    const relayLostItsCaller = new Promise<void>((resolve) => { relayClosed = resolve; });
+    let received = "";
+    const server = new Server({ hostKeys: [hostKey.private] }, (connection) => {
+      connection.on("error", () => {});
+      connection.on("authentication", (ctx) => ctx.accept());
+      connection.on("session", (acceptSession) => {
+        acceptSession().on("exec", (acceptExec) => {
+          const channel = acceptExec();
+          channel.on("data", (chunk: Buffer) => { received += chunk.toString("utf8"); });
+          channel.on("close", relayClosed);
+        });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = new SshClient();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        client.once("ready", resolve).once("error", reject).connect({
+          host: "127.0.0.1",
+          port: (server.address() as net.AddressInfo).port,
+          username: "test",
+          password: "test",
+        });
+      });
+      const transport = await openSshRuntimeTransport(client, "ade rpc --stdio");
+      transport.onData(() => {});
+      const closedHere = new Promise<void>((resolve) => transport.onClose?.(() => resolve()));
+      transport.write("{\"id\":1}\n");
+      transport.close();
+
+      await Promise.all([relayLostItsCaller, closedHere]);
+      expect(received).toBe("{\"id\":1}\n");
+    } finally {
+      client.end();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe("parseOpenSshHostConfig", () => {

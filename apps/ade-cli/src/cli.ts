@@ -31177,54 +31177,71 @@ function isRetryableSocketConnectError(error: NodeJS.ErrnoException): boolean {
   );
 }
 
+/** How long a dial still gets to say there is no brain once its caller left (`reportMissing`). */
+const ABANDONED_DIAL_VERDICT_MS = 250;
+
 function connectSocket(
   socketPath: string,
   timeoutMs: number,
   label: string,
-  connectWindowMs = 5000,
-  signal?: AbortSignal | null,
+  options: { connectWindowMs?: number; signal?: AbortSignal | null; reportMissing?: boolean } = {},
 ): Promise<net.Socket> {
+  const { connectWindowMs = 5000, signal, reportMissing = false } = options;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted && !reportMissing) {
+      reject(signal.reason);
+      return;
+    }
     const connectTimeoutMs = Math.min(timeoutMs, connectWindowMs);
     const deadline = Date.now() + connectTimeoutMs;
+    let settled = false;
+    let socket: net.Socket | null = null;
+    /** The dial's time limit, or the wait before the next dial. */
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastError: Error | null = null;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const fail = (error: unknown) => finish(() => {
+      socket?.destroy();
+      reject(error);
+    });
+    const onAbort = () => {
+      if (lastError || !reportMissing) {
+        fail(lastError ?? signal?.reason);
+        return;
+      }
+      clearTimeout(timer);
+      // The immediate lets an answer that is already here be read first.
+      timer = setTimeout(() => setImmediate(() => fail(signal?.reason)), ABANDONED_DIAL_VERDICT_MS);
+    };
     const attempt = () => {
-      const socket = createSocketConnection(socketPath);
-      let settled = false;
-      let connectTimer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (connectTimer) clearTimeout(connectTimer);
-        fn();
-      };
-      connectTimer = setTimeout(
-        () => {
-          finish(() => {
-            socket.destroy();
-            reject(
-              new Error(
-                `Timed out connecting to ${label} after ${connectTimeoutMs}ms.`,
-              ),
-            );
-          });
-        },
+      const dialed = createSocketConnection(socketPath);
+      socket = dialed;
+      timer = setTimeout(
+        () => fail(new Error(`Timed out connecting to ${label} after ${connectTimeoutMs}ms.`)),
         Math.max(1, deadline - Date.now()),
       );
-      socket.once("connect", () => {
-        finish(() => resolve(socket));
-      });
-      socket.once("error", (error: NodeJS.ErrnoException) => {
-        finish(() => {
-          socket.destroy();
-          if (isRetryableSocketConnectError(error) && Date.now() < deadline && !signal?.aborted) {
-            setTimeout(attempt, 100);
-            return;
-          }
-          reject(error);
-        });
+      dialed.once("connect", () => finish(() => resolve(dialed)));
+      dialed.once("error", (error: NodeJS.ErrnoException) => {
+        if (settled) return;
+        if (!isRetryableSocketConnectError(error) || Date.now() >= deadline || signal?.aborted) {
+          fail(error);
+          return;
+        }
+        dialed.destroy();
+        lastError = error;
+        clearTimeout(timer);
+        timer = setTimeout(attempt, 100);
       });
     };
+    signal?.addEventListener("abort", onAbort, { once: true });
     attempt();
+    if (signal?.aborted) onAbort();
   });
 }
 
@@ -31281,11 +31298,13 @@ class SocketJsonRpcClient {
       connectWindowMs?: number;
       /** A relay's explanation for calls in flight when the brain's socket goes. */
       describeLoss?: DescribeBrainConnectionLoss | null;
-      /** Aborted: a socket that is not there yet is not tried again. */
+      /** Aborted: a dial under way ends at once, and no other one starts. */
       signal?: AbortSignal | null;
+      /** One dial still gets a moment when `signal` aborts first, so a missing brain is reported. */
+      reportMissing?: boolean;
     } = {},
   ): Promise<SocketJsonRpcClient> {
-    const socket = await connectSocket(socketPath, timeoutMs, label, options.connectWindowMs, options.signal);
+    const socket = await connectSocket(socketPath, timeoutMs, label, options);
     return new SocketJsonRpcClient(
       socket,
       timeoutMs,
@@ -33739,7 +33758,19 @@ async function resolveExpectedMachineRuntimeBuildHash(): Promise<string | null> 
 }
 
 /** How a relay bounds its own handshake: `--timeout-ms` there is for the calls it carries, which run for hours. */
-type RuntimeHandshakeLimits = { timeoutMs: number; signal: AbortSignal };
+type RuntimeHandshakeLimits = {
+  timeoutMs: number;
+  /** Aborts when the relay's caller is known to have left. */
+  signal: AbortSignal;
+  /** Looks for the caller now, and aborts `signal` when it is gone. */
+  checkCaller: () => void;
+};
+
+/** Asked before a brain is started or replaced for a relay's caller. */
+function callerLeft(handshake: RuntimeHandshakeLimits | null | undefined): boolean {
+  handshake?.checkCaller();
+  return handshake?.signal.aborted === true;
+}
 
 /**
  * The relay stopped waiting for a brain that is there: its caller left, or the
@@ -33747,7 +33778,7 @@ type RuntimeHandshakeLimits = { timeoutMs: number; signal: AbortSignal };
  * replace that brain, which can hold live chats.
  */
 function handshakeWasGivenUp(error: unknown, handshake: RuntimeHandshakeLimits | null | undefined): boolean {
-  return handshake != null && (handshake.signal.aborted || error instanceof RpcRequestTimeoutError);
+  return handshake != null && (callerLeft(handshake) || error instanceof RpcRequestTimeoutError);
 }
 
 /**
@@ -34243,7 +34274,7 @@ async function connectMachineRuntimeDaemon(
       socketPath,
       options.timeoutMs,
       label,
-      { describeLoss, signal: handshake?.signal },
+      { describeLoss, signal: handshake?.signal, reportMissing: true },
     );
     const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
       client,
@@ -34300,10 +34331,10 @@ async function connectMachineRuntimeDaemon(
         client.close();
         throw selfShutdownBlock;
       }
-      if (handshake?.signal.aborted) {
-        // The caller left: no brain is replaced for it.
+      if (callerLeft(handshake)) {
+        // No brain is replaced for a caller that is gone.
         client.close();
-        throw handshake.signal.reason;
+        throw handshake?.signal.reason;
       }
       if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
         client.close();
@@ -34376,7 +34407,7 @@ async function connectMachineRuntimeDaemon(
     const repaired = await repairServiceConnection();
     if (repaired) return repaired;
     // The caller left while the service was looked at: start nothing for it.
-    if (handshake?.signal.aborted) throw firstError;
+    if (callerLeft(handshake)) throw firstError;
     if (shouldBlockManualMachineRuntimeSpawn(socketPath)) {
       throw manualMachineRuntimeSpawnBlockedError(socketPath);
     }
@@ -35426,31 +35457,80 @@ async function runDesktopCommand(rest: string[]): Promise<unknown> {
   };
 }
 
+/** Input kept in memory while the brain is being reached; past this, the rest waits in the pipe. */
+const RELAY_EARLY_INPUT_MAX_BYTES = 8 * 1024 * 1024;
+/** How often a caller whose input ended is looked for. A running brain has answered by the first. */
+const RELAY_CALLER_CHECK_MS = 1_000;
+/** What a write to a pipe or socket nobody reads fails with. `EOF` is Windows' own. */
+const NO_READER_ERRORS = new Set(["EPIPE", "ECONNRESET", "ENOTCONN", "EOF"]);
+
 /**
  * Whether the relay's caller is still there while the brain is being reached,
- * when nothing reads the input yet. An ended SSH session closes these pipes;
+ * when no server reads the input yet. An ended SSH session closes these pipes;
  * unwatched, the relay stayed behind for as long as the brain took to answer.
  *
- * Input that ends after a request is a half-close (`echo … | daex rpc
- * --stdio`): that caller still reads the answer, so it does not count as gone.
+ * The input is read all along, because Node reports its end only then. What it
+ * held (`stop` returns it) goes to the server first.
+ *
+ * Input that ends after a request says nothing yet: a half-close (`echo … |
+ * daex rpc --stdio`) still reads the answer, and a caller that left does not.
+ * Only a write tells them apart, so one space is written now and then. It is
+ * legal before a line of JSON; a caller that uses `Content-Length` frames,
+ * where it is not, is never checked.
  */
-function watchRelayCaller(): { signal: AbortSignal; stop: () => void } {
+function watchRelayCaller(): { signal: AbortSignal; check: () => void; stop: () => Buffer[] } {
   const controller = new AbortController();
-  const gone = () => controller.abort(new Error("The caller closed the connection."));
-  // Requests that arrive early stay in the stream for the server. Only with
-  // none waiting is it read, which is what makes an ended stream say so.
-  const onReadable = () => {
-    if (process.stdin.readableLength === 0) process.stdin.read();
+  const early: Buffer[] = [];
+  let earlyBytes = 0;
+  let checks: ReturnType<typeof setInterval> | undefined;
+  const gone = () => {
+    clearInterval(checks);
+    controller.abort(new Error("The caller closed the connection."));
   };
-  process.stdin.on("readable", onReadable);
-  for (const event of ["end", "close", "error"]) process.stdin.on(event, gone);
+  const check = () => {
+    if (!checks || controller.signal.aborted) return;
+    try {
+      // Not `process.stdout`: its error event ends this process on the spot
+      // (`runMainAndExit`), maybe between stopping a brain and starting the next.
+      fs.writeSync(1, " ");
+    } catch (error) {
+      // Any other failure (a full pipe) does not say the reader is gone.
+      if (NO_READER_ERRORS.has((error as NodeJS.ErrnoException).code ?? "")) gone();
+    }
+  };
+  const startChecks = () => {
+    const first = early.map((chunk) => chunk.toString("latin1").trimStart()).find(Boolean)?.[0];
+    const jsonLines = first === "{" || first === "[";
+    // A file or a terminal has no reader to lose.
+    const toPipe = process.stdout instanceof net.Socket && !process.stdout.isTTY;
+    if (!checks && jsonLines && toPipe) checks = setInterval(check, RELAY_CALLER_CHECK_MS);
+  };
+  const onData = (chunk: Buffer) => {
+    early.push(chunk);
+    earlyBytes += chunk.length;
+    if (earlyBytes < RELAY_EARLY_INPUT_MAX_BYTES) return;
+    // Its end can't be seen from here on, so the output is watched instead.
+    process.stdin.pause();
+    startChecks();
+  };
+  const onInputEnd = () => {
+    if (earlyBytes === 0) gone();
+    else startChecks();
+  };
+  process.stdin.on("data", onData);
+  for (const event of ["end", "close"]) process.stdin.on(event, onInputEnd);
+  process.stdin.on("error", gone);
   for (const event of ["close", "error"]) process.stdout.on(event, gone);
   return {
     signal: controller.signal,
+    check,
     stop: () => {
-      process.stdin.off("readable", onReadable);
-      for (const event of ["end", "close", "error"]) process.stdin.off(event, gone);
+      clearInterval(checks);
+      process.stdin.off("data", onData);
+      for (const event of ["end", "close"]) process.stdin.off(event, onInputEnd);
+      process.stdin.off("error", gone);
       for (const event of ["close", "error"]) process.stdout.off(event, gone);
+      return early;
     },
   };
 }
@@ -35473,11 +35553,12 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         // As long as the desktop waits for a relay to a brain that is still starting.
         timeoutMs: Math.min(options.timeoutMs, RUNTIME_SERVICE_START_WAIT_MS),
         signal: caller.signal,
+        checkCaller: caller.check,
       },
     });
     if (caller.signal.aborted) return;
     // From here the server reads the input, and the listeners below end it.
-    caller.stop();
+    const earlyInput = caller.stop();
     const handler: JsonRpcHandler = async (request) => {
       const method = typeof request.method === "string" ? request.method : "";
       if (!method) return null;
@@ -35506,7 +35587,7 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         throw error;
       }
     };
-    stop = startJsonRpcServer(handler, createStdioTransport(), {
+    stop = startJsonRpcServer(handler, createStdioTransport(earlyInput), {
       nonFatal: true,
       onError: reportContainedJsonRpcError,
       onInternalError: reportInternalJsonRpcError,
@@ -35526,6 +35607,7 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
       };
       client?.onClose(finishAfterActiveDispatches);
       // Input ending is a half-close: a piped client still reads the answers.
+      if (process.stdin.readableEnded || process.stdin.destroyed) finishAfterActiveDispatches();
       process.stdin.once("end", finishAfterActiveDispatches);
       process.stdin.once("close", finishAfterActiveDispatches);
       // Output gone means nobody reads them: finish now, and closing the

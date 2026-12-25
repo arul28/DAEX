@@ -1,0 +1,90 @@
+import { getEventListeners } from "node:events";
+import net from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SocketJsonRpcClient } from "../../cli";
+import { connectWhileServiceStarts } from "./connectWhileServiceStarts";
+
+const SOCKET_PATH = "/tmp/daex-abort-test.sock";
+const LONG_WAIT_MS = 10 * 60_000;
+
+/** A caller that can leave, and whether anything still listens for it. */
+function startCaller() {
+  const controller = new AbortController();
+  const left = new Error("The caller left.");
+  return {
+    signal: controller.signal,
+    left,
+    leave: () => controller.abort(left),
+    listeners: () => getEventListeners(controller.signal, "abort").length,
+  };
+}
+
+/** Every dial from here on gets the socket `dial` makes: the OS seam. */
+function onDial(dial: () => net.Socket) {
+  return vi.spyOn(net, "createConnection").mockImplementation(dial);
+}
+
+function connectForRelay(signal: AbortSignal) {
+  return SocketJsonRpcClient.connect(SOCKET_PATH, LONG_WAIT_MS, "test endpoint", { connectWindowMs: LONG_WAIT_MS, signal });
+}
+
+// A relay whose caller left must stop at once: these waits run for up to 90 s.
+describe("reaching a brain for a caller that leaves", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("ends a dial that got no answer, and closes its socket", async () => {
+    const caller = startCaller();
+    const stalled = new net.Socket();
+    onDial(() => stalled);
+
+    const connecting = connectForRelay(caller.signal);
+    caller.leave();
+
+    await expect(connecting).rejects.toBe(caller.left);
+    expect(stalled.destroyed).toBe(true);
+    expect(caller.listeners()).toBe(0);
+  });
+
+  it("does not dial again when it leaves between two dials", async () => {
+    const caller = startCaller();
+    const missing = Object.assign(new Error("connect ENOENT"), { code: "ENOENT" });
+    const dials = onDial(() => {
+      const socket = new net.Socket();
+      // Closed: the refused dial is over, and the wait before the next one runs.
+      socket.once("close", caller.leave);
+      return socket.destroy(missing);
+    });
+
+    // What the last dial found is still said.
+    await expect(connectForRelay(caller.signal)).rejects.toBe(missing);
+    expect(dials).toHaveBeenCalledTimes(1);
+    expect(caller.listeners()).toBe(0);
+
+    await expect(connectForRelay(caller.signal)).rejects.toBe(caller.left);
+    expect(dials).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the wait for a service that is starting, without one more dial", async () => {
+    const caller = startCaller();
+    const missing = new Error("connect ENOENT");
+    const connect = vi.fn(async () => {
+      setImmediate(caller.leave);
+      throw missing;
+    });
+    const wait = () => connectWhileServiceStarts({
+      install: { starting: true, message: "starting" },
+      socketPath: SOCKET_PATH,
+      connect,
+      signal: caller.signal,
+      waitMs: LONG_WAIT_MS,
+      pollMs: LONG_WAIT_MS,
+    });
+
+    await expect(wait()).rejects.toBe(missing);
+    expect(caller.listeners()).toBe(0);
+    await expect(wait()).rejects.toBe(caller.left);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+});

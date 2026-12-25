@@ -4,6 +4,7 @@ import { launchModelRequiredMessage } from "../../../../desktop/src/shared/launc
 import { resolveModelDescriptor } from "../../../../desktop/src/shared/modelRegistry";
 import { redactOutgoingChatText } from "../../../../desktop/src/main/utils/redaction";
 import { CHAT_SETTING_FIELDS } from "../../../../desktop/src/shared/chatTurnStatus";
+import { LIVE_QUOTA_PROVIDERS } from "../../../../desktop/src/shared/types/usage";
 import type { SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
 import { spawnedChatAccess } from "../../../../desktop/src/shared/permissionLadder";
 import { canonicalizeChatProvider } from "../../chatProviderAlias";
@@ -1126,7 +1127,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     properties: {
       provider: {
         type: "string",
-        enum: ["claude", "codex", "cursor", "copilot", "grok", "opencode", "kimi", "muse"],
+        enum: [...LIVE_QUOTA_PROVIDERS],
         description: "Only this provider.",
       },
     },
